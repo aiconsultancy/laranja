@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "format": "oxfmt --write .",
-    "format:check": "oxfmt --check .",
+    "format": "oxfmt --disable-nested-config --write .",
+    "format:check": "oxfmt --disable-nested-config --check .",
     "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc -p tests --noEmit",
     "lint": "effect-tsgo oxlint --type-aware --deny-warnings --disable-nested-config .",
     "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bash scripts/test-quality.sh",
