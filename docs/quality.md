@@ -42,7 +42,7 @@ claude -p --model claude-opus-5-5 --effort xhigh --safe-mode \
   --no-session-persistence --output-format json < "$REVIEW_PROMPT"
 ```
 
-Check the error fields, non-empty result and model usage. For Sol, explicitly request a fresh read-only `gpt-6.2-sol` subagent against the same committed range. Keep each reviewer blind to the other's findings. Record a safe evidence reference such as the repository, head and ordinal of a private review record. Never post raw session identifiers. A reviewer that could access only part of the diff must identify the gap.
+Check the error fields, non-empty result and model usage. For Sol, explicitly request a fresh read-only `gpt-6.2-sol` subagent at xhigh against the same committed range. Keep each reviewer blind to the other's findings. Record a safe evidence reference such as the repository, head and ordinal of a private review record. Never post raw session identifiers. A reviewer that could access only part of the diff must identify the gap.
 
 Use one row per attempt, including superseded attempts. Record the reviewed base, head and policy revision, plus the time in UTC and a non-secret reference to the reviewer output. For external reviews, distinguish a contributor's declaration from independently verified provenance. Keep raw prompts and reports out of public PRs. Verify the returned model and a completed response. A timeout, fallback to another model or missing result leaves that slot open.
 
@@ -79,6 +79,6 @@ GitHub checks the declarations on PR creation, edits and new commits. The check 
 
 ## Defect review declarations
 
-Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. The verifier requires an additional specialist line for workflow and review enforcement changes and known production control paths. Assess indirect effects too. The path list is a minimum. Critical work still requires a third independent specialist and independent human approval before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals.
+Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. Use xhigh effort for both reviewers, including critical work. High and critical changes require independent human approval before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals. The PR workflow itself can change in a candidate. Treat workflow changes as critical and inspect them against the trusted base before approval.
 
 Quality runs for a branch retarget even if the PR head is unchanged. Editing the description only refreshes declarations. Run `bash scripts/test-reviews.sh` for focused fixtures.

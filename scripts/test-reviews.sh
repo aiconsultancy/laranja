@@ -25,20 +25,22 @@ touch example.ts
 git add example.ts
 git commit -qm implementation
 reject "$sha"
-echo "- [x] defect-review claude-opus-5-5 $sha approved ref-a" >>body
+echo "- [x] defect-review claude-opus-5-5 xhigh $sha approved ref-a" >>body
 reject "$sha"
 cp body previous
-echo "- [x] defect-review gpt-6.2-sol $sha approved ref-a" >>body
+echo "- [x] defect-review gpt-6.2-sol xhigh $sha approved ref-a" >>body
 reject "$sha"
 mv previous body
-echo "- [x] defect-review gpt-6.2-sol $sha approved ref-b" >>body
+echo "- [x] defect-review gpt-6.2-sol xhigh $sha approved ref-b" >>body
 verify "$sha"
+cp body valid
+sed 's/sol xhigh/sol high/' valid >body
+reject "$sha"
+mv valid body
 mkdir -p .github/workflows
 touch .github/workflows/quality.yml
 git add .github
 git commit -qm critical
-reject "$sha"
-echo "- [x] defect-review specialist $sha approved ref-c" >>body
 verify "$sha"
 workflow="$root/.github/workflows/quality.yml"
 grep -Fq 'types: [opened, synchronize, reopened, edited]' "$workflow"

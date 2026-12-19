@@ -48,7 +48,7 @@ An agent could discover settings with `config.schema`, read their effective valu
 
 ## How we want to run Laranja itself
 
-Our design for this project favours testing each affected input set once. The planner should explain duplicate work and its cost. Under our proposed adaptive policy, a small change could merge optimistically and run checks on main. A tenant boundary change would require a verified candidate, three independent AI reviews and an authorised human.
+Our design for this project favours testing each affected input set once. The planner should explain duplicate work and its cost. Under our proposed adaptive policy, a small change could merge optimistically and run checks on main. A tenant boundary change would require a verified candidate, two independent AI reviews at xhigh and an authorised human.
 
 A release stamp would require complete passing evidence for the selected main revision, its review history, policy and artefact digests. If main goes red we fix forward while the last healthy release serves traffic. Protected production promotion would require fresh checks and independent human approval. Other installations can choose different rules.
 

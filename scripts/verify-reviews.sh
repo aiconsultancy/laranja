@@ -19,12 +19,9 @@ candidate=${4:?Provide the candidate}
 changed=$(git diff --name-only --no-renames "$base" "$candidate" -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md')
 [[ -n "$changed" ]] || exit 0
 required=(claude-opus-5-5 gpt-6.2-sol)
-if grep -Eq '^([.]github/workflows/|scripts/(prepr|verify-reviews)[.]sh|src/(contract[.]ts|cloud[.]ts|adapters/access[.]ts|hosts/(release|api|archive|environment|cloudflare)[.]ts))' <<<"$changed"; then
-  required+=(specialist)
-fi
 references=" "
 for role in "${required[@]}"; do
-  if ! row=$(tr -d '\r' < "$body" | grep -Ex -- "- \[x\] defect-review $role $head_sha (approved|approved-with-observations) [A-Za-z0-9][A-Za-z0-9._/-]{2,119}"); then
+  if ! row=$(tr -d '\r' < "$body" | grep -Ex -- "- \[x\] defect-review $role xhigh $head_sha (approved|approved-with-observations) [A-Za-z0-9][A-Za-z0-9._/-]{2,119}"); then
     echo "Missing passing defect review for $role on $head_sha with evidence reference" >&2
     exit 1
   fi
