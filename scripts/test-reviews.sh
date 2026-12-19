@@ -21,6 +21,12 @@ echo text >> README.md
 git commit -qam docs
 verify "$sha"
 reject bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+mkdir -p docs
+touch docs/quality.md
+git add docs/quality.md
+git commit -qm policy
+reject "$sha"
+git rm -q docs/quality.md
 touch example.ts
 git add example.ts
 git commit -qm implementation
@@ -34,6 +40,13 @@ mv previous body
 echo "- [x] defect-review gpt-6.2-sol xhigh $sha approved ref-b" >>body
 verify "$sha"
 cp body valid
+sed 's/6[.]2/6X2/' valid >body
+reject "$sha"
+cat valid valid >body
+reject "$sha"
+sed 's/ approved / approved-with-observations /' valid >body
+verify "$sha"
+if bash "$root/scripts/verify-reviews.sh" "$sha" body unknown-base HEAD 2>/dev/null; then exit 1;fi
 sed 's/sol xhigh/sol high/' valid >body
 reject "$sha"
 mv valid body

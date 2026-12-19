@@ -17,11 +17,15 @@ done
 base=${3:?Provide the trusted base}
 candidate=${4:?Provide the candidate}
 changed=$(git diff --name-only --no-renames "$base" "$candidate" -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md')
-[[ -n "$changed" ]] || exit 0
+if [[ -z "$changed" ]]; then
+  policy=$(git diff --name-only --no-renames "$base" "$candidate" -- docs/quality.md)
+  [[ -n "$policy" ]] || exit 0
+fi
 required=(claude-opus-5-5 gpt-6.2-sol)
 references=" "
 for role in "${required[@]}"; do
-  if ! row=$(tr -d '\r' < "$body" | grep -Ex -- "- \[x\] defect-review $role xhigh $head_sha (approved|approved-with-observations) [A-Za-z0-9][A-Za-z0-9._/-]{2,119}"); then
+  pattern=${role//./[.]}
+  if ! row=$(tr -d '\r' < "$body" | grep -Ex -- "- \[x\] defect-review $pattern xhigh $head_sha (approved|approved-with-observations) [A-Za-z0-9][A-Za-z0-9._/-]{2,119}"); then
     echo "Missing passing defect review for $role on $head_sha with evidence reference" >&2
     exit 1
   fi
