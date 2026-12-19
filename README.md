@@ -14,21 +14,17 @@ Push a branch to preview a website. Add a Worker for edge logic and connect a pr
 
 A developer should be able to start a preview in the dashboard, ask an agent to check its logs over MCP and promote the same build from the CLI. All three clients share release IDs, permissions and approval history.
 
-## Proposed product behaviour
+## Choose who builds
 
-Laranja would choose the [review depth](AGENTS.md#risk-based-reviews) and test timing from the impact of a change. Under adaptive policy, a low-risk presentation edit could merge after review and run affected checks on main. A tenant boundary change would need three independent AI reviews, an authorised human and a verified integration candidate before merge. Optional decision models could raise the risk tier. Repository policy sets the minimum.
+The design supports two starting points. Let Laranja detect and build a project, or keep GitHub Actions, another CI service or a private runner. A team using a new language can supply a prebuilt artefact or image. Laranja would verify its identity and digest, deploy it and report each phase through the dashboard, CLI and [MCP Events](https://modelcontextprotocol.io/extensions/events/overview). One system owns each build.
 
-Each release stamp would bind one main revision to its policy, complete passing checks, review evidence and immutable artefact digests. A failed main starts a fix-forward investigation and blocks new stamps for failing revisions. Production keeps serving the last healthy release. Protected production promotion needs fresh environment checks and separate approval by an authorised human independent of the author. An agent could follow each phase through [MCP Events](https://modelcontextprotocol.io/extensions/events/overview).
+Self-hosted operators choose their own languages, review requirements, merge strategy and release gates. Laranja can leave PRs entirely with the repository. Risk scoring is optional. **Decision models are off by default.** No model account or API key is required. An operator can enable advisory suggestions or explicitly allow escalation to additional review.
 
-The planner would reuse identical work and warn before saving a plan with suspected repetition, explaining the extra cost and a safe correction.
+## How we want to run Laranja itself
 
-## Test each set of inputs once
+Our design for this project favours testing each affected input set once. The planner should explain duplicate work and its cost. Under our proposed adaptive policy, a small change could merge optimistically and run checks on main. A tenant boundary change would require a verified candidate, three independent AI reviews and an authorised human.
 
-In the proposed product, people and agents share one release plan. Declare the services, their inputs and the checks they need. Laranja decides which work to run and explains each decision.
-
-- For verified merges, test affected services on a candidate that includes the current base. A change to a shared library selects its consumers.
-- On main, compare actual inputs with available evidence. Reuse matching evidence across commit IDs. Keep failures visible and withhold results for changed inputs.
-- Promote the verified artefact by digest. Check current permissions, migration safety, target state and health at each rollout.
+A release stamp would require complete passing evidence for the selected main revision, its review history, policy and artefact digests. If main goes red we fix forward while the last healthy release serves traffic. Protected production promotion would require fresh checks and independent human approval. Other installations can choose different rules.
 
 **Current repository rules.** Every PR here still requires an up-to-date branch, [merge-candidate CI](docs/quality.md#test-the-merge-candidate-once) and the existing review declarations. Optimistic merging is a product proposal only.
 
