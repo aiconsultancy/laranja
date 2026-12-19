@@ -34,7 +34,7 @@ Both required checks remain on protected main. GitHub tests the proposed merge o
 
 Follow the [risk table](../AGENTS.md#risk-based-reviews) on the trusted base. A review covers a specific change. A commit, test run, PR checkbox or model name alone cannot establish that an independent reviewer approved it.
 
-For Opus, verify Claude Code 2.1.280 or newer and a signed-in session. Use the ask-opus skill or the same read-only invocation below from the repository root. Supply a reviewed, sanitised prompt on stdin. Include the committed diff, constraints and observed test results. Ask for an independent verdict with file references. Never attach credentials or raw logs. Keep the JSON response private.
+For Opus, verify Claude Code 2.1.280 or newer and a signed-in session. Use the ask-opus skill or the same read-only invocation below from the repository root. Supply a reviewed, sanitised prompt on stdin. Include the committed diff, constraints and observed test results. Ask for an independent verdict with file references. Never attach credentials or raw logs. Safe mode disables project customisations. Verify that property in the installed CLI. Keep the JSON response private.
 
 ```sh
 claude -p --model claude-opus-5-5 --effort xhigh --safe-mode \
@@ -61,7 +61,7 @@ Use these references to guide implementation and review. Prefer a focused compil
 
 ## Before opening any pull request
 
-1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk and obtain the required independent AI reviews. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff from the target branch. Resolve blocking findings and repeat both reviews on the final commit.
+1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts for the final commit. Redo reviews after any further commit. High and Critical also require independent human approval before merge.
 2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
 3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 

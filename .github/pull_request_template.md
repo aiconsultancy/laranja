@@ -10,10 +10,10 @@ Record the checks you ran, findings you fixed and any remaining risks.
 
 Tier and reason, affected services, risk to data and recovery path:
 
-Target branch, base SHA and applicable policy revision:
+Target branch and effective policy:
 
-| Head SHA | Reviewer role and actual model or human | UTC | Verdict | Evidence reference and disposition |
-| --- | --- | --- | --- | --- |
+| Base SHA and policy revision | Head SHA | Reviewer role and actual model or human | UTC | Verdict | Evidence reference and disposition |
+| --- | --- | --- | --- | --- | --- |
 
 Keep earlier attempts. Explain any pending requirement or why independent review is unnecessary. Use safe references and omit private transcripts. A pending human approval blocks merge.
 
