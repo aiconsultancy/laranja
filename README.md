@@ -16,9 +16,35 @@ A developer should be able to start a preview in the dashboard, ask an agent to 
 
 ## Choose who builds
 
-The design supports two starting points. Let Laranja detect and build a project, or keep GitHub Actions, another CI service or a private runner. A team using a new language can supply a prebuilt artefact or image. Laranja would verify its identity and digest, deploy it and report each phase through the dashboard, CLI and [MCP Events](https://modelcontextprotocol.io/extensions/events/overview). One system owns each build.
+**CI is optional.** Choose how each service gets its artefact.
+
+- **Direct deployment** lets a person or agent supply a local build without Git or a pipeline. The dashboard can show a healthy site alongside “Tests · Not run”.
+- **External CI** lets GitHub Actions, a private runner or another provider deliver an existing build. A passing result requires trusted evidence linking the producer, run and tested inputs to the exact artefact digest.
+- **Managed CI** lets Laranja detect the project or run your build command and reuse matching results.
+
+A new language only needs to produce a supported output. In each mode the design calls for verifying the artefact, caller and destination and reporting progress through the dashboard, CLI and [MCP Events](https://modelcontextprotocol.io/extensions/events/overview).
 
 Self-hosted operators choose their own languages, review requirements, merge strategy and release gates. Laranja can leave PRs entirely with the repository. Risk scoring is optional. **Decision models are off by default.** No model account or API key is required. An operator can enable advisory suggestions or explicitly allow escalation to additional review.
+
+## Configure a service
+
+The proposed file, MCP tools, CLI and dashboard share the same settings, permissions and approvals. This example would deploy a local build and notify an agent as the deployment progresses.
+
+```yaml
+version: 1
+project: marketing
+environment: production
+services:
+  site:
+    delivery: direct
+    ci: "off"
+    risk: "off"
+    decisionModel: "off"
+    notifications:
+      deploymentPhases: all
+```
+
+An agent could discover settings with `config.schema`, read their effective values and origin with `config.get`, then preview a change with `config.plan`. The proposed `config.apply` operation rechecks the revision, plan, permissions and approvals. Where Git owns the configuration, it proposes a patch for review. Where Laranja owns it, an authorised change can apply directly. Store references to secrets in the file.
 
 ## How we want to run Laranja itself
 
