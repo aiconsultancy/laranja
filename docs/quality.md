@@ -48,7 +48,7 @@ Use one row per attempt, including superseded attempts. Record the reviewed base
 
 Record **approved**, **approved with observations**, **changes requested**, **blocked** or **inconclusive**. Only the first two can count, and observations must be explicitly non-blocking. Resolve blocking findings through the original review or an authorised dispute process. A majority cannot silently cancel a blocker. Keep each verdict tied to the revision actually reviewed.
 
-Today the agent follows this procedure and reports evidence on the PR. The executable declaration check validates the two Cursor lines against the head SHA. It cannot authenticate reviewer identities, count independent verdicts or change GitHub merge rules. A reviewer’s recommendation cannot authorise a release.
+Today the agent follows this procedure and reports evidence on the PR. The executable declaration check validates the Cursor lines and applicable defect-review declarations against the head SHA. It cannot authenticate reviewer identities, count independent verdicts or change GitHub merge rules. A reviewer’s recommendation cannot authorise a release.
 
 ## When to repeat a review
 
@@ -75,4 +75,10 @@ Use these references to guide implementation and review. Prefer a focused compil
 2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
 3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 
-GitHub checks the declarations on PR creation, edits and new commits. The check compares both lines with the PR head. It verifies the contributor’s declaration. The contributor remains responsible for performing both reviews and documenting the findings.
+GitHub checks the declarations on PR creation, edits and new commits. The check compares the applicable lines with the PR head. It verifies the contributor’s declaration. The contributor remains responsible for performing both reviews and documenting the findings.
+
+## Defect review declarations
+
+Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. The verifier requires an additional specialist line for workflow and review enforcement changes and known production control paths. Assess indirect effects too. The path list is a minimum. Critical work still requires a third independent specialist and independent human approval before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals.
+
+Quality runs for a branch retarget even if the PR head is unchanged. Editing the description only refreshes declarations. Run `bash scripts/test-reviews.sh` for focused fixtures.

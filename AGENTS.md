@@ -12,12 +12,14 @@ For Effect work, install [effect-af and effect-af-code-quality-review](https://g
 
 ## Risk-based reviews
 
+Every agent must obtain independent defect reviews for implementation changes before opening a PR. Use Opus and Sol even for small code changes. Apply both Cursor checklists separately. Record evidence with the [PR template](.github/pull_request_template.md). For README and documentation-only wording corrections, follow the reuse rules below.
+
 For every PR, apply the review policy on the **target branch** before opening it. The PR cannot lower its own requirements. A change to merge authority, enforced checks or reviewer eligibility is critical even in a Markdown file. Use the highest applicable tier below. Preserve stricter organisation, repository and branch requirements. Include the affected services, data, callers and recovery path in the assessment. Inspect both sides of renames, generated inputs and indirect effects. A short diff can be critical. AI may raise the tier. If impact is unclear, stop automatic merging and ask a repository maintainer responsible for the affected component to resolve it.
 
 | Tier | Typical impact | Minimum independent reviews |
 | --- | --- | --- |
 | Trivial | Prose or spelling with no behavioural or policy effect | Automated validation |
-| Low | Reversible, isolated presentation change | One AI |
+| Low | Reversible, isolated presentation change | Two AI for implementation, one for copy |
 | Medium | Application behaviour, shared developer guidance or non-enforcing review procedure | Two AI |
 | High | Shared runtime library, API contract or reversible migration | Two AI and an authorised human |
 | Critical | Identity, tenant boundaries, irreversible data change, production control, enforcement or weakening review rules | Three AI and an authorised human |

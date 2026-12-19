@@ -18,10 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Require both reviews for the PR head
         run: |
           jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/body"
           head_sha=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
-          bash scripts/verify-reviews.sh "$head_sha" "$RUNNER_TEMP/body"
+          base=$(jq -er '.pull_request.base.sha' "$GITHUB_EVENT_PATH")
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git rev-parse HEAD^2)" = "$head_sha"
+          git show "$base:scripts/verify-reviews.sh" > "$RUNNER_TEMP/verify"
+          bash "$RUNNER_TEMP/verify" "$head_sha" "$RUNNER_TEMP/body" "$base" HEAD

@@ -83,13 +83,4 @@ if "$root/node_modules/.bin/effect-tsgo" tsc --noEmit >result 2>&1 || ! grep -Fq
   exit 1
 fi
 
-sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-verify() { bash "$root/scripts/verify-reviews.sh" "$1" body; }
-echo "- [x] thermo-nuclear-code-quality-review $sha" > body
-if verify "$sha" 2>/dev/null; then echo 'Missing security review accepted' >&2; exit 1; fi
-echo "- [x] thermo-nuclear-review $sha" > body
-if verify "$sha" 2>/dev/null; then echo 'Missing quality review accepted' >&2; exit 1; fi
-echo "- [x] thermo-nuclear-code-quality-review $sha" >> body
-verify "$sha"
-if verify bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2>/dev/null; then echo 'Stale reviews accepted' >&2; exit 1; fi
-echo 'Quality fixtures and review declarations passed.'
+bash "$root/scripts/test-reviews.sh"
