@@ -7,7 +7,7 @@
     "format:check": "oxfmt --disable-nested-config --check .",
     "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc -p tests --noEmit",
     "lint": "effect-tsgo oxlint --type-aware --deny-warnings --disable-nested-config .",
-    "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bash scripts/test-quality.sh",
+    "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bash scripts/test-quality.sh && bash scripts/test-bootstrap.sh",
     "prepr": "bash scripts/prepr.sh"
   },
   "devDependencies": {

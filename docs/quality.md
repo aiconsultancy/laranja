@@ -14,6 +14,7 @@ bun run check
 | `bun run lint` | Typed Oxlint rejects warnings, unused suppressions, discarded Effects, nested runners, unchecked values and unsafe boundaries. |
 | `bun test ./tests` | Runs the Bun suite, starting with a JavaScript Effect smoke test. |
 | `bash scripts/test-quality.sh` | Exercises passing and failing JavaScript samples against the actual rules and verifies the PR declaration checks. A failure is accepted only when the expected diagnostic appears. |
+| `bash scripts/test-bootstrap.sh` | Exercises the [bootstrap launcher](bootstrap.md) against an offline synthetic release. Requires Bash, jq and shasum or sha256sum. |
 
 The [package manifest](../package.json) and lockfile pin the tools. Check the [Effect compatibility table](https://github.com/Effect-TS/tsgo) when upgrading TypeScript, Oxlint and its type-aware backend. Use the wrapper scripts to keep Effect diagnostics active. CI uses Linux with glibc.
 
