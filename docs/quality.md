@@ -46,9 +46,19 @@ Check the error fields, non-empty result and model usage. For Sol, explicitly re
 
 Use one row per attempt, including superseded attempts. Record the reviewed base, head and policy revision, plus the time in UTC and a non-secret reference to the reviewer output. For external reviews, distinguish a contributor's declaration from independently verified provenance. Keep raw prompts and reports out of public PRs. Verify the returned model and a completed response. A timeout, fallback to another model or missing result leaves that slot open.
 
-Record **approved**, **approved with observations**, **changes requested**, **blocked** or **inconclusive**. Only the first two can count, and observations must be explicitly non-blocking. Resolve blocking findings through the original review or an authorised dispute process. A majority cannot silently cancel a blocker. A replacement head needs fresh verdicts.
+Record **approved**, **approved with observations**, **changes requested**, **blocked** or **inconclusive**. Only the first two can count, and observations must be explicitly non-blocking. Resolve blocking findings through the original review or an authorised dispute process. A majority cannot silently cancel a blocker. Keep each verdict tied to the revision actually reviewed.
 
 Today the agent follows this procedure and reports evidence on the PR. The executable declaration check validates the two Cursor lines against the head SHA. It cannot authenticate reviewer identities, count independent verdicts or change GitHub merge rules. A reviewer’s recommendation cannot authorise a release.
+
+## When to repeat a review
+
+Inspect the delta first. Use the smallest check that can establish the fix. Record the original head, new head, changed scope, verification and who checked it. Never relabel an old verdict as a review of a new SHA.
+
+- For low-risk wording, links, examples and presentation corrections after non-blocking findings, check the changed lines and relevant links or rendering locally. Keep prior evidence for unchanged scope. Skip further model calls.
+- For a blocker, request focused verification of the fix from the responsible reviewer or an authorised independent replacement. Other unaffected verdicts stand. Preserve the finding and its resolution.
+- For changed behaviour or a new risk, reassess and obtain fresh coverage for affected responsibilities. If the base changed, compare the effective diffs and dependencies. Repeat the full review when the earlier scope cannot be established, the change is cross-cutting or trusted policy requires it. Never reuse revoked authority or bypass a required current-head approval.
+
+Current-head Cursor declarations attest to combined coverage after both checklists have been applied. Independent verdicts keep their own SHAs. Branch checks still apply to every new head.
 
 ## Rat Stack engineering checklist
 
@@ -61,7 +71,7 @@ Use these references to guide implementation and review. Prefer a focused compil
 
 ## Before opening any pull request
 
-1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts for the final commit. Redo reviews after any further commit. High and Critical also require independent human approval before merge.
+1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts when required by the tier. For later commits, follow the reuse limits above. High and Critical also require independent human approval before merge.
 2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
 3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 
