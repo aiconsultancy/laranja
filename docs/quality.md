@@ -1,6 +1,6 @@
 # Quality checks
 
-Pin Bun to the version in [`.bun-version`](../.bun-version). The same commands run locally and in CI. The platform’s build and deployment design remains independent of GitHub Actions.
+Pin Bun to the version in [`.bun-version`](../.bun-version). Run focused checks while developing. The full suite belongs to the pull request merge candidate. To reproduce it locally when diagnosing a failure, use the commands below. The platform’s build and deployment design remains independent of GitHub Actions.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
@@ -26,10 +26,14 @@ Keep shared application logic in `src/`. Expose dependencies through services an
 - Keep provider-specific Promise bridges in `src/adapters/`. Run Effects only at the actual entry points in `src/hosts/` or tests. Add host-specific type configurations when the first host is introduced.
 - Keep lint exceptions narrow and documented with a regression case. Static checks do not prove that an alias, indirect dependency or untested provider path is safe. Review those explicitly.
 
+## Test the merge candidate once
+
+Both required checks remain on protected main. GitHub tests the proposed merge of the PR with its base on open, new commits and reopen. The job verifies both parents and records the tree in the run summary. Strict status checks require an up-to-date branch. Refresh a stale branch before merging. Changes confined to README.md or Markdown under docs/ get the whitespace check only. Unknown paths run the suite. A separate declaration workflow handles edits without restarting tests. There is no push-to-main suite. Keep the required PR rule and strict checks enabled. Manual reruns and reopening a PR can still request another run.
+
 ## Before opening any pull request
 
 1. Fetch the target branch. Commit the intended changes on a feature branch. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff from the target branch. Resolve blocking findings and repeat both reviews on the final commit.
 2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
-3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and quality suite. Open the PR only after it passes, using the same body. Repeat after any new commit.
+3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 
 GitHub checks the declarations on PR creation, edits and new commits. The check compares both lines with the PR head. It verifies the contributor’s declaration. The contributor remains responsible for performing both reviews and documenting the findings.

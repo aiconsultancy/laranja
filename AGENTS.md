@@ -4,7 +4,7 @@ Keep this repository suitable for public distribution. Only add reviewed, reusab
 
 ## Quality checks
 
-Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` and run `bun run check`. Fix failing checks at source. Keep TypeScript implementation on hold until maintainers accept the verified baseline.
+Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Keep TypeScript implementation on hold until maintainers accept the verified baseline.
 
 ## Effect skills
 
