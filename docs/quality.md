@@ -30,9 +30,48 @@ Keep shared application logic in `src/`. Expose dependencies through services an
 
 Both required checks remain on protected main. GitHub tests the proposed merge of the PR with its base on open, new commits and reopen. The job verifies both parents and records the tree in the run summary. Strict status checks require an up-to-date branch. Refresh a stale branch before merging. Changes confined to README.md or Markdown under docs/ get the whitespace check only. Unknown paths run the suite. A separate declaration workflow handles edits without restarting tests. There is no push-to-main suite. Keep the required PR rule and strict checks enabled. Manual reruns and reopening a PR can still request another run.
 
+## Review evidence
+
+Follow the [risk table](../AGENTS.md#risk-based-reviews) on the trusted base. A review covers a specific change. A commit, test run, PR checkbox or model name alone cannot establish that an independent reviewer approved it.
+
+For Opus, verify Claude Code 2.1.280 or newer and a signed-in session. Use the ask-opus skill or the same read-only invocation below from the repository root. Supply a reviewed, sanitised prompt on stdin. Include the committed diff, constraints and observed test results. Ask for an independent verdict with file references. Never attach credentials or raw logs. Safe mode disables project customisations. Verify that property in the installed CLI. Keep the JSON response private.
+
+```sh
+claude -p --model claude-opus-5-5 --effort xhigh --safe-mode \
+  --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
+  --no-session-persistence --output-format json < "$REVIEW_PROMPT"
+```
+
+Check the error fields, non-empty result and model usage. For Sol, explicitly request a fresh read-only `gpt-6.2-sol` subagent against the same committed range. Keep each reviewer blind to the other's findings. Record a safe evidence reference such as the repository, head and ordinal of a private review record. Never post raw session identifiers. A reviewer that could access only part of the diff must identify the gap.
+
+Use one row per attempt, including superseded attempts. Record the reviewed base, head and policy revision, plus the time in UTC and a non-secret reference to the reviewer output. For external reviews, distinguish a contributor's declaration from independently verified provenance. Keep raw prompts and reports out of public PRs. Verify the returned model and a completed response. A timeout, fallback to another model or missing result leaves that slot open.
+
+Record **approved**, **approved with observations**, **changes requested**, **blocked** or **inconclusive**. Only the first two can count, and observations must be explicitly non-blocking. Resolve blocking findings through the original review or an authorised dispute process. A majority cannot silently cancel a blocker. Keep each verdict tied to the revision actually reviewed.
+
+Today the agent follows this procedure and reports evidence on the PR. The executable declaration check validates the two Cursor lines against the head SHA. It cannot authenticate reviewer identities, count independent verdicts or change GitHub merge rules. A reviewer’s recommendation cannot authorise a release.
+
+## When to repeat a review
+
+Inspect the delta first. Use the smallest check that can establish the fix. Record the original head, new head, changed scope, verification and who checked it. Never relabel an old verdict as a review of a new SHA.
+
+- For low-risk wording, links, examples and presentation corrections after non-blocking findings, check the changed lines and relevant links or rendering locally. Keep prior evidence for unchanged scope. Skip further model calls.
+- For a blocker, request focused verification of the fix from the responsible reviewer or an authorised independent replacement. Other unaffected verdicts stand. Preserve the finding and its resolution.
+- For changed behaviour or a new risk, reassess and obtain fresh coverage for affected responsibilities. If the base changed, compare the effective diffs and dependencies. Repeat the full review when the earlier scope cannot be established, the change is cross-cutting or trusted policy requires it. Never reuse revoked authority or bypass a required current-head approval.
+
+Current-head Cursor declarations attest to combined coverage after both checklists have been applied. Independent verdicts keep their own SHAs. Branch checks still apply to every new head.
+
+## Rat Stack engineering checklist
+
+Use these references to guide implementation and review. Prefer a focused compiler check, lint fixture or behaviour test over a new dependency.
+
+- [Contracts](https://ratstack.sh/lore/one-capability-every-surface) and [next actions](https://ratstack.sh/lore/hateoas). Define each operation’s inputs, results, errors and approval metadata in Effect Schema. Separate contracts from handlers. Exercise the same success, refusal and allowed actions through every supported interface. Check permission again when executing.
+- [Infrastructure](https://ratstack.sh/lore/infrastructure-as-effects) and [removable components](https://ratstack.sh/README.md). Keep provider bindings in adapters and Effect Layers. Check that removing an optional provider leaves the core usable. Removing a required binding should fail validation before deployment.
+- [The fence](https://ratstack.sh/systems/fence). Give each new enforcement rule at least one permitted and one rejected example under the actual tool. Exercise duplicate work, missing evidence and privilege boundaries where appropriate. Keep checks scoped to their inputs.
+- [Durability](https://ratstack.sh/systems/durability) and [deployment incidents](https://ratstack.sh/lore/shitrat-war-stories). Test interruption, replay and lost observations. A network failure at the observer cannot prove the workload failed. Check response status and decode the result before declaring success.
+
 ## Before opening any pull request
 
-1. Fetch the target branch. Commit the intended changes on a feature branch. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff from the target branch. Resolve blocking findings and repeat both reviews on the final commit.
+1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts when required by the tier. For later commits, follow the reuse limits above. High and Critical also require independent human approval before merge.
 2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
 3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 
