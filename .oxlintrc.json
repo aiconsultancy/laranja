@@ -1,0 +1,164 @@
+{
+  "plugins": ["effecttsgo", "typescript", "oxc"],
+  "options": {
+    "typeAware": true,
+    "reportUnusedDisableDirectives": "error"
+  },
+  "rules": {
+    "effecttsgo/floating-effect": "error",
+    "effecttsgo/run-effect-inside-effect": "error",
+    "effecttsgo/try-catch-in-effect-gen": "error",
+    "effecttsgo/global-date-in-effect": "error",
+    "effecttsgo/process-env-in-effect": "error",
+    "effecttsgo/unsafe-effect-type-assertion": "error",
+    "effecttsgo/missing-effect-error": "error",
+    "effecttsgo/missing-effect-context": "error",
+    "effecttsgo/missing-layer-context": "error",
+    "effecttsgo/any-unknown-in-error-context": "error",
+    "effecttsgo/promise-in-effect-success": "error",
+    "effecttsgo/global-fetch-in-effect": "error",
+    "effecttsgo/global-timers-in-effect": "error",
+    "effecttsgo/global-random-in-effect": "error",
+    "effecttsgo/global-console-in-effect": "error",
+    "effecttsgo/schema-sync-in-effect": "error",
+    "effecttsgo/unknown-in-effect-catch": "error",
+    "effecttsgo/global-error-in-effect-failure": "error",
+    "effecttsgo/scope-in-layer-effect": "error",
+    "effecttsgo/missing-star-in-yield-effect-gen": "error",
+    "effecttsgo/missing-return-yield-star": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-type-assertion": "error",
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/no-floating-promises": "error",
+    "typescript/ban-ts-comment": "error",
+    "typescript/no-non-null-assertion": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-unsafe-return": "error",
+    "typescript/no-unsafe-member-access": "error",
+    "typescript/no-unsafe-call": "error",
+    "typescript/no-misused-promises": "error",
+    "effecttsgo/abort-controller-in-effect": "error",
+    "effecttsgo/crypto-random-uuid-in-effect": "error",
+    "effecttsgo/global-error-in-effect-catch": "error",
+    "effecttsgo/effect-in-failure": "error",
+    "effecttsgo/effect-in-void-success": "error",
+    "effecttsgo/lazy-promise-in-effect-sync": "error"
+  },
+  "ignorePatterns": [
+    "product/**",
+    "upstream/**",
+    ".agents/**",
+    ".quality-test.*/**"
+  ],
+  "overrides": [
+    {
+      "files": ["src/**/*"],
+      "rules": {
+        "oxc/no-async-await": "error",
+        "eslint/no-restricted-globals": [
+          "error",
+          "fetch",
+          "Promise",
+          "Bun",
+          "process",
+          "console",
+          "setTimeout",
+          "setInterval",
+          "Deno",
+          "window",
+          "document",
+          "localStorage",
+          "sessionStorage"
+        ],
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              "node:*",
+              "bun",
+              "bun:*",
+              "cloudflare:*",
+              "async_hooks",
+              "@effect/platform-bun*",
+              "@effect/platform-node*",
+              "@cloudflare/*"
+            ],
+            "paths": [
+              {
+                "name": "effect/Effect",
+                "importNames": [
+                  "runPromise",
+                  "runPromiseExit",
+                  "runSync",
+                  "runSyncExit",
+                  "runFork",
+                  "runCallback"
+                ]
+              }
+            ]
+          }
+        ],
+        "eslint/no-restricted-properties": [
+          "error",
+          {
+            "property": "runPromise",
+            "message": "Run Effects only at a host entry point or in tests."
+          },
+          {
+            "property": "runPromiseExit",
+            "message": "Run Effects only at a host entry point or in tests."
+          },
+          {
+            "property": "runSync",
+            "message": "Run Effects only at a host entry point or in tests."
+          },
+          {
+            "property": "runSyncExit",
+            "message": "Run Effects only at a host entry point or in tests."
+          },
+          {
+            "property": "runFork",
+            "message": "Run Effects only at a host entry point or in tests."
+          },
+          {
+            "property": "runCallback",
+            "message": "Run Effects only at a host entry point or in tests."
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/adapters/**/*", "src/hosts/**/*"],
+      "rules": {
+        "oxc/no-async-await": "off",
+        "eslint/no-restricted-globals": "off",
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "effect/Effect",
+                "importNames": [
+                  "runPromise",
+                  "runPromiseExit",
+                  "runSync",
+                  "runSyncExit",
+                  "runFork",
+                  "runCallback"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/hosts/**/*"],
+      "rules": {
+        "eslint/no-restricted-properties": "off",
+        "eslint/no-restricted-imports": "off"
+      }
+    }
+  ]
+}

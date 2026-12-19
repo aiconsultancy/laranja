@@ -1,0 +1,23 @@
+{
+  "name": "laranja",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc -p tests --noEmit",
+    "lint": "effect-tsgo oxlint --type-aware --deny-warnings --disable-nested-config .",
+    "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bash scripts/test-quality.sh",
+    "prepr": "bash scripts/prepr.sh"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.78.3",
+    "@types/bun": "1.5.0",
+    "effect": "4.2.1",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "typescript": "7.1.2"
+  },
+  "packageManager": "bun@1.5.0"
+}

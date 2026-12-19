@@ -6,7 +6,7 @@ Laranja is in the design phase. There is no installable release yet.
 
 ## One release across the stack
 
-Push a branch to preview a website. Add a Worker for edge logic and connect a private API when you need one. The first target is Cloudflare, with a small controller for private Kubernetes backends.
+Push a branch to preview a website. Add a Worker for edge logic and connect a private API when you need one. The first target is Cloudflare, with a scoped runner and health observer for private Kubernetes backends.
 
 A developer should be able to start a preview in the dashboard, ask an agent to check its logs over MCP and promote the same build from the CLI. All three clients share release IDs, permissions and approval history.
 
@@ -17,9 +17,15 @@ A developer should be able to start a preview in the dashboard, ask an agent to 
 - Promote the tested artefacts after the required checks and approvals.
 - Verify the live application and support rollback to a retained release.
 
-## Code review
+## Release design
 
-[Cursor’s code review skills](AGENTS.md#cursor-code-reviews) are available for manual review of a branch.
+Read the [Alchemy.Domain trial](docs/alchemy-domain.md) for a proposed way to enforce release decisions, independent approvals and recovery.
+
+## Development checks
+
+Use Bun 1.5.0. Run `bun install --frozen-lockfile --ignore-scripts`, then `bun run check`. The [quality guide](docs/quality.md) covers formatting, type checking, Effect diagnostics and tests. Both [Cursor reviews](AGENTS.md#cursor-code-reviews) and `bun run prepr` are mandatory before opening a PR.
+
+For Effect work, `bash scripts/install-effect-skills.sh` installs the two [pinned guidance skills](AGENTS.md#effect-skills) locally.
 
 ## Licence
 

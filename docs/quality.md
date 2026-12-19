@@ -1,0 +1,34 @@
+# Quality checks
+
+Pin Bun to the version in [`.bun-version`](../.bun-version). The same commands run locally and in CI. The platform’s build and deployment design remains independent of GitHub Actions.
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run check
+```
+
+| Command | What it checks |
+| --- | --- |
+| `bun run format:check` | Oxfmt verifies formatting and import order. Use `bun run format` to apply changes. |
+| `bun run typecheck` | Effect-aware TypeScript checks shared code and Bun tests with separate ambient types. |
+| `bun run lint` | Typed Oxlint rejects warnings, unused suppressions, discarded Effects, nested runners, unchecked values and unsafe boundaries. |
+| `bun test ./tests` | Runs the Bun suite, starting with a JavaScript Effect smoke test. |
+| `bash scripts/test-quality.sh` | Exercises passing and failing JavaScript samples against the actual rules and verifies the PR declaration checks. A failure is accepted only when the expected diagnostic appears. |
+
+The [package manifest](../package.json) and lockfile pin the tools. Check the [Effect compatibility table](https://github.com/Effect-TS/tsgo) when upgrading TypeScript, Oxlint and its type-aware backend. Use the wrapper scripts to keep Effect diagnostics active. CI uses Linux with glibc.
+
+## Code boundaries
+
+Keep shared application logic in `src/`. Expose dependencies through services and Layers. Use Effect Schema to decode incoming data and derive CLI, HTTP and MCP contracts. Preserve tagged failures, release resources in scope, propagate cancellation and bound retries. Check idempotency and redaction in review.
+
+- Shared code has no Node or Bun ambient types. Web platform types supply streams and abort signals for Effect. Lint restricts direct host APIs and imports.
+- Keep provider-specific Promise bridges in `src/adapters/`. Run Effects only at the actual entry points in `src/hosts/` or tests. Add host-specific type configurations when the first host is introduced.
+- Keep lint exceptions narrow and documented with a regression case. Static checks do not prove that an alias, indirect dependency or untested provider path is safe. Review those explicitly.
+
+## Before opening any pull request
+
+1. Fetch the target branch. Commit the intended changes on a feature branch. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff from the target branch. Resolve blocking findings and repeat both reviews on the final commit.
+2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
+3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and quality suite. Open the PR only after it passes, using the same body. Repeat after any new commit.
+
+GitHub checks the declarations on PR creation, edits and new commits. The check compares both lines with the PR head. It verifies the contributor’s declaration. The contributor remains responsible for performing both reviews and documenting the findings.

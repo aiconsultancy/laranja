@@ -1,0 +1,31 @@
+# Alchemy.Domain and release decisions
+
+**Design trial.** [`@alchemy.run/domain`](https://alchemy.run/domain/) is a candidate for the rules governing one deployment environment. [Alchemy’s infrastructure API](https://alchemy.run/cli/api/) separately plans and applies changes. The quality toolchain can run without either package.
+
+## One decision per environment
+
+An [aggregate](https://alchemy.run/domain/aggregate/) holds the state and rules that must change together. Key it by organisation, project and environment. The dashboard, CLI and MCP all send the same commands. A human and an agent are distinct principals subject to the same checks. Keep one authority for reservations. The aggregate would take the place of hand-written coordination logic inside the environment object.
+
+| Command | Decision | Recorded result |
+| --- | --- | --- |
+| Request R42 from generation 17 | Check the requester’s grant. Reserve operation P18 if idle. | Record the requester, environment, operation ID and immutable release inputs. |
+| Repeat P18 or submit a competing request | Return the existing result for identical input. Reject a reused ID with different input or a competing promotion. | The original reservation remains. Staging is independent. |
+| Approve P18 | Require another authorised principal. Bind the decision to the base generation, release digests, template and plan fingerprint. | Record the approver and exact plan approved. |
+| Start generation 18 | Recheck both grants and compare a fresh plan with the approved one. Stop on revocation, stale generation or an uncertain comparison. | Authorise one execution. Changed inputs require fresh approval. |
+| Verify generation 18 | Accept evidence only for the matching operation, generation and live versions. | Mark R42 verified only after the route and workload checks pass. |
+| Recover R41 after failure | End the failed operation and use a new protected request with retained artefacts. | Generation 19 selects R41. A late success from 18 cannot complete 19. |
+
+## From a decision to a deployment
+
+A trusted runner creates the plan and releases its stage lock during review. Cloudflare Workflows handles waits and retries. The runner compares the new plan under a fresh lock, conditionally advances the desired pointer in R2 and applies the approved changes. A separate observer reports live health. An approval alone says nothing about whether traffic switched.
+
+[Policy delivery can repeat](https://alchemy.run/domain/policy/). Persist operation and generation identifiers with execution results. On an interruption, read the current pointer and provider state before resuming. Never repeat an uncertain external write blindly. The model, object store and provider do not share a transaction.
+
+## How to decide whether to adopt it
+
+1. Replay the table as stories in memory. Compare with a plain Effect decision function on exactly the same histories.
+2. Enforce the rules in command handlers. Use [verification](https://alchemy.run/domain/verifying-models/) to look for self-approval, two simultaneous promotions and decreasing generations. Record any [unsupported cases](https://alchemy.run/domain/verifiable-code/) separately. A proof about model state cannot verify a live identity provider or cloud call.
+3. Exercise disconnected runners, replayed events, revocation during review and a crash between the pointer write and deployment. Verify recovery against observed versions.
+4. Evaluate the [Durable Objects host](https://alchemy.run/domain/cloudflare/) first. Repeat the histories on [Effect Cluster with PostgreSQL](https://alchemy.run/domain/effect-cluster/) for private hosting. Compare bundle size, dependencies, operational cost and recovery with the plain Effect version.
+
+Adopt Domain only if it simplifies the coordinator or detects additional invalid transitions without creating a second authority for deployment state.
