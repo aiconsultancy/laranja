@@ -29,7 +29,7 @@ jobs:
           test "$(git rev-parse HEAD^1)" = "$BASE"
           test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
           git diff --check "$BASE" HEAD
-          echo "Candidate tree $(git rev-parse HEAD^{tree})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Candidate tree $(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
           if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md'; then
             echo "Documentation only or unchanged tree. Whitespace checked." >> "$GITHUB_STEP_SUMMARY"
           else
