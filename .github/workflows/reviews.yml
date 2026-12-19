@@ -1,0 +1,27 @@
+name: Review declarations
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: declarations-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  reviews:
+    name: Cursor review declarations
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Require both reviews for the PR head
+        run: |
+          jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/body"
+          head_sha=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+          bash scripts/verify-reviews.sh "$head_sha" "$RUNNER_TEMP/body"

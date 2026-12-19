@@ -27,7 +27,7 @@ Read the [Alchemy.Domain trial](docs/alchemy-domain.md) for a proposed way to en
 
 ## Development checks
 
-Use Bun 1.5.0. Run `bun install --frozen-lockfile --ignore-scripts`, then `bun run check`. The [quality guide](docs/quality.md) covers formatting, type checking, Effect diagnostics and tests. Both [Cursor reviews](AGENTS.md#cursor-code-reviews) and `bun run prepr` are mandatory before opening a PR.
+Use Bun 1.5.0. For an optional local reproduction of CI, run `bun install --frozen-lockfile --ignore-scripts`, then `bun run check`. The [quality guide](docs/quality.md) covers formatting, type checking, Effect diagnostics and tests. Both [Cursor reviews](AGENTS.md#cursor-code-reviews) and `bun run prepr` are mandatory before opening a PR.
 
 For Effect work, `bash scripts/install-effect-skills.sh` installs the two [pinned guidance skills](AGENTS.md#effect-skills) locally.
 
