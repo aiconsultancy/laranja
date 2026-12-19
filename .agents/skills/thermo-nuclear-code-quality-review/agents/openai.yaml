@@ -1,0 +1,7 @@
+interface:
+  display_name: "Thermo-Nuclear Code Quality Review"
+  short_description: "Strict maintainability review, run only when asked"
+  default_prompt: "Use $thermo-nuclear-code-quality-review to review this branch against origin/main."
+
+policy:
+  allow_implicit_invocation: false

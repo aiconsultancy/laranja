@@ -17,6 +17,10 @@ A developer should be able to start a preview in the dashboard, ask an agent to 
 - Promote the tested artefacts after the required checks and approvals.
 - Verify the live application and support rollback to a retained release.
 
+## Code review
+
+[Cursor’s code review skills](AGENTS.md#cursor-code-reviews) are available for manual review of a branch.
+
 ## Licence
 
 [Apache License 2.0](LICENSE)
