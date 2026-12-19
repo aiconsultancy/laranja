@@ -4,6 +4,10 @@ An open-source deployment platform for humans and agents, from [AICD](https://ai
 
 Laranja is in the design phase. There is no installable release yet.
 
+## Bootstrap
+
+Try the [Bash bootstrap guide](docs/bootstrap.md) to check a first installation plan locally. The installer will hand control to a pinned release once one ships. Until then, `install` exits before downloading or provisioning anything.
+
 ## One release across the stack
 
 Push a branch to preview a website. Add a Worker for edge logic and connect a private API when you need one. The first target is Cloudflare, with a scoped runner and health observer for private Kubernetes backends.

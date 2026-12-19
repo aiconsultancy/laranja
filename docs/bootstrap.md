@@ -1,0 +1,55 @@
+# Bootstrap Laranja
+
+**Current status.** The Bash launcher, local plan and offline contract tests are available. This checkout has no published control plane or release CLI. The empty release list makes `install` stop before any download or cloud change. The login and self-management flow below is the implementation contract for the first release.
+
+## Try the local plan
+
+Run from a reviewed checkout of [the open-source repository](https://github.com/aiconsultancy/laranja). Use Bash on Linux, macOS or WSL.
+
+```bash
+bash bootstrap.sh plan \
+  --account aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --host deploy.example.org \
+  --owner owner@example.org
+```
+
+The local plan validates the account ID, hostname, owner address and platform and reports the pinned version if available. It cannot verify DNS, permissions or existing cloud resources. Run `bash scripts/test-bootstrap.sh` to exercise the release handover offline with synthetic inputs. Tests require `jq` and either `shasum` or `sha256sum`.
+
+## First install when a release ships
+
+1. Check out the exact reviewed release commit. Inspect `bootstrap.sh` and `bootstrap.lock` together. Use a Cloudflare account with a managed DNS zone, a dedicated unused hostname and a configured Access identity provider. Confirm the intended owner can authenticate. Cloudflare-only hosting requires neither Kubernetes nor a running Laranja instance.
+2. Run the local plan with the real account ID, bare lowercase hostname and one lowercase owner email. Review the destination. Use the same values for `install`. The command can provision billable resources.
+3. Supply a short-lived, account-scoped `CLOUDFLARE_API_TOKEN` from a secret manager in the operator environment. The release must list the minimum permissions for its plan. Keep the token out of command arguments, configuration, logs and chat. The installer needs Bash 3.2+, curl, jq and a SHA-256 tool.
+
+```bash
+bash bootstrap.sh install \
+  --account "$ACCOUNT_ID" \
+  --host "$LARANJA_HOST" \
+  --owner "$OWNER_EMAIL"
+```
+
+4. Open the verified HTTPS address and sign in through Cloudflare Access as the named owner. The first owner sees the default organisation, the Platform team and its protected **Laranja** project. Confirm the installed version, health and recovery instructions. Enrol a second authorised approver before the first protected change. Revoke the temporary provisioning token and remove it from the shell. A successful bootstrap never gives the running web app that token.
+
+## Release boundary
+
+The checkout is the trust anchor. A maintainer adds one line per supported build to `bootstrap.lock` with three space-separated fields, the exact `vMAJOR.MINOR.PATCH` tag, the platform and the lowercase SHA-256 digest. Platforms are `linux-x64`, `linux-arm64`, `darwin-x64` and `darwin-arm64`. Publish the matching standalone `laranja-<platform>` binaries in the OSS GitHub release. The binary contains the reviewed deployment logic and matching control-plane artefacts. Verify provenance and all builds before committing pins. Do not fetch a checksum from the same untrusted download or select a moving branch at runtime.
+
+The launcher downloads one binary over HTTPS into a private temporary directory and verifies its digest before execution. It invokes `laranja installation <operation> --account ID --host HOST --owner EMAIL --version TAG --json`. Only the verified CLI needs the operator credential. Use bounded provider timeouts. Never include a secret in an error or result.
+
+| Operation | Required behaviour |
+| --- | --- |
+| `inspect` | Read-only. Check account, zone, Access policy, permissions, ownership and existing resources. Reject conflicts, ambiguous state, an incompatible release or a different owner. Return one JSON object with the matching `account`, `host`, `owner`, `version` and `state`. For `new` or `partial` include a non-secret `plan` identifier of 1–128 ASCII letters, digits or underscores. For `installed` skip all writes. |
+| `install --plan ID` | Recompute and compare the plan, reserve the installation and create or resume only matching resources. Journal progress outside the new service. Fail on changed inputs or foreign resources. Configure protected ingress before serving the Worker. Provision the API and dashboard, environment coordinator, workflows and data stores. Seed the protected project with its installed revision and pending owner exactly once. Return success only when verification can start. |
+| `verify` | Read back the live target independently. Check the exact release, service health, Access challenge, rejection of alternate public routes and protected project registration. Return one JSON object with matching `account`, `host`, `owner` and `version`, boolean `healthy`, `protected` and `selfManaged` all true, and `claim` equal to `pending` or `claimed`. Only then print the sign-in link using the original hostname. |
+
+The initial installation reserves one named owner. Verify the [Cloudflare Access assertion](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) at the origin, including signature, configured issuer, application audience and validity window. Only the configured human identity provider and verified owner email can claim the pending invitation. Bind the issuer and subject atomically on first sign-in. Deny a different visitor, a service token or a replay. Retrying the installer cannot reset the binding or add an administrator.
+
+## How Laranja manages itself
+
+The Platform team sees Laranja alongside other projects. It can review a pinned update, stage it, inspect the plan, approve, watch health and restore a retained compatible release. The dashboard, CLI and MCP share one policy and audit record. Treat Laranja as protected by default. An agent cannot approve its own change or use a project deployment to change Access, grant itself permissions or delete the recovery path.
+
+Keep the privileged updater independent of the Worker being replaced. It accepts a limited release operation for this installation, verifies approved artefacts and current grants, applies the change, then checks the protected route and sign-in independently. Keep the updater, credentials, Access policy, ownership record and last-known-good deployment receipt outside the replaceable workload. Avoid relying on the candidate to report its own success.
+
+If setup stops, inspect the provider state and retry the same verified checkout and inputs. A conflict requires operator investigation. If a later upgrade breaks login, recover through the independent operator path using the retained receipt and known-good compatible artefacts. Preserve Access and existing data. [Worker rollback](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/) cannot restore a database. Stop for a reviewed forward fix if schema compatibility is uncertain. Bootstrap never doubles as an upgrade, ownership reset or uninstall command.
+
+Before publishing the first pin, rehearse a clean install in an isolated account, interrupt and resume provisioning, race two owner claims, reject an unauthorised visitor, repeat a completed install without mutation, then upgrade and recover with the dashboard unreachable. Record the observed release, identity checks and audit trail.
