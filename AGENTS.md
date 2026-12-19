@@ -8,7 +8,7 @@ Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install
 
 ## Effect skills
 
-For Effect work, install [effect-af and effect-af-code-quality-review](https://github.com/withakay/agent-skills/tree/59f9936bfa2b2ca863586ec172338d603bbca562/skills) locally with `bash scripts/install-effect-skills.sh`. This verifies the pinned files before installation. Use the first skill for design and implementation and the second for focused review. The repository pins take precedence over tool version examples in the skills.
+For Effect work, install [effect-af and effect-af-code-quality-review](https://github.com/aiconsultancy/skills-marketplace/tree/afb30320aeca6a7c72d8b81a82aaa8edd1148c6e/plugins/effect-af) locally with `bash scripts/install-effect-skills.sh`. Move existing local copies outside the checkout before upgrading. This verifies the pinned files before installation. Use the first skill for design and implementation and the second for focused review. The repository pins take precedence over tool version examples in the skills.
 
 ## Cursor code reviews
 
