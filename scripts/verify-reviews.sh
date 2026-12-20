@@ -12,3 +12,27 @@ for review in thermo-nuclear-code-quality-review thermo-nuclear-review; do
     exit 1
   fi
 done
+
+# Compare the actual candidate, never a self-selected risk label.
+base=${3:?Provide the trusted base}
+candidate=${4:?Provide the candidate}
+changed=$(git diff --name-only --no-renames "$base" "$candidate" -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md')
+if [[ -z "$changed" ]]; then
+  policy=$(git diff --name-only --no-renames "$base" "$candidate" -- docs/quality.md)
+  [[ -n "$policy" ]] || exit 0
+fi
+required=(claude-opus-5-5 gpt-6.2-sol)
+references=" "
+for role in "${required[@]}"; do
+  pattern=${role//./[.]}
+  if ! row=$(tr -d '\r' < "$body" | grep -Ex -- "- \[x\] defect-review $pattern xhigh $head_sha (approved|approved-with-observations) [A-Za-z0-9][A-Za-z0-9._/-]{2,119}"); then
+    echo "Missing passing defect review for $role on $head_sha with evidence reference" >&2
+    exit 1
+  fi
+  ref=${row##* }
+  if [[ "$row" = *$'\n'* || "$ref" = REF_* || "$references" = *" $ref "* ]]; then
+    echo "Provide one distinct evidence ID per role" >&2
+    exit 1
+  fi
+  references+="$ref "
+done
