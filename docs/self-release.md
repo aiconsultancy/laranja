@@ -1,6 +1,6 @@
 # Laranja builds its next release
 
-We plan to run Laranja first for our own Platform team. The v1 test is whether a running Laranja can take a change from this public repository, build and preview its successor, promote the tested bytes and recover if the new version breaks sign-in.
+Our [first Change proposal](changes.md#start-with-the-smallest-useful-proposal) defines the operator outcome and the evidence required to verify it. We plan to run Laranja first for our own Platform team. The v1 test is whether a running Laranja can take a change from this public repository, build and preview its successor, promote the tested bytes and recover if the new version breaks sign-in.
 
 **Status.** This is an acceptance plan. The [bootstrap launcher](bootstrap.md) can validate a plan locally. The first installable release, managed build and independent updater are still ahead of us.
 
