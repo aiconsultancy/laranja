@@ -1,6 +1,6 @@
 # Alchemy.Domain and release decisions
 
-**Design trial.** [`@alchemy.run/domain`](https://alchemy.run/domain/) is a candidate for the rules governing one deployment environment. [Alchemy’s infrastructure API](https://alchemy.run/cli/api/) separately plans and applies changes. The quality toolchain can run without either package.
+**Selected for v1.** [`@alchemy.run/domain`](https://alchemy.run/domain/) will govern one deployment environment. [Alchemy’s infrastructure API](https://alchemy.run/cli/api/) separately plans and applies changes. The quality toolchain can run without either package.
 
 ## One decision per environment
 
@@ -21,11 +21,11 @@ A trusted runner creates the plan and releases its stage lock during review. Clo
 
 [Policy delivery can repeat](https://alchemy.run/domain/policy/). Persist operation and generation identifiers with execution results. On an interruption, read the current pointer and provider state before resuming. Never repeat an uncertain external write blindly. The model, object store and provider do not share a transaction.
 
-## How to decide whether to adopt it
+## What the implementation must prove
 
 1. Replay the table as stories in memory. Compare with a plain Effect decision function on exactly the same histories.
 2. Enforce the rules in command handlers. Use [verification](https://alchemy.run/domain/verifying-models/) to look for self-approval, two simultaneous promotions and decreasing generations. Record any [unsupported cases](https://alchemy.run/domain/verifiable-code/) separately. A proof about model state cannot verify a live identity provider or cloud call.
 3. Exercise disconnected runners, replayed events, revocation during review and a crash between the pointer write and deployment. Verify recovery against observed versions.
 4. Evaluate the [Durable Objects host](https://alchemy.run/domain/cloudflare/) first. Repeat the histories on [Effect Cluster with PostgreSQL](https://alchemy.run/domain/effect-cluster/) for private hosting. Compare bundle size, dependencies, operational cost and recovery with the plain Effect version.
 
-Adopt Domain only if it simplifies the coordinator or detects additional invalid transitions without creating a second authority for deployment state.
+Keep one authority for deployment state. Revisit the choice if verification or recovery cannot be made dependable.

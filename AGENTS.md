@@ -1,6 +1,6 @@
 # Laranja
 
-Keep this repository suitable for public distribution. Only add reviewed, reusable changes and synthetic examples.
+Develop reusable Laranja features, tests, release tooling and documentation here under the [review rules](docs/quality.md). Follow the [self-release plan](docs/self-release.md). Keep a clean public checkout sufficient to build and test. Use synthetic examples. Exclude private history, operator configuration, credentials and recovery records.
 
 ## Quality checks
 
