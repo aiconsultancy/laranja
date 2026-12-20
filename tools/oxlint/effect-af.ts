@@ -1273,6 +1273,27 @@ const noTestOnlyFlag = defineRule({
 
 const domainName =
   /(?:Id|Digest|Fingerprint|Revision|Generation|TimestampMillis|GitSha|ServiceRoot|GitRef|RepositoryPath|EntryIdentity|UnmatchedCount|TargetUid|PullNumber)$|^(?:id|team|check|owner|installation|head|namespace|expires|requestedAt|at|approver|now|fallback|org|project|environment|operation|digest|entryIdentity|unmatched|generation|attempt|actor|requester|approver|repository|fingerprint|incident|revision|uid|commit|release)$/;
+function containsPrimitive(value: ESTree.TSType | undefined): boolean {
+  if (!value) return false;
+  if (value.type === "TSUnionType") return value.types.some(containsPrimitive);
+  if (value.type === "TSArrayType") return containsPrimitive(value.elementType);
+  if (
+    value.type === "TSParenthesizedType" ||
+    (value.type === "TSTypeOperator" && value.operator === "readonly")
+  )
+    return containsPrimitive(value.typeAnnotation);
+  if (
+    value.type === "TSTypeReference" &&
+    value.typeName.type === "Identifier" &&
+    ["Array", "ReadonlyArray"].includes(value.typeName.name)
+  )
+    return containsPrimitive(value.typeArguments?.params[0]);
+  return (
+    value.type === "TSStringKeyword" ||
+    value.type === "TSNumberKeyword" ||
+    value.type === "TSBooleanKeyword"
+  );
+}
 const noPrimitiveDomain = defineRule({
   meta: {
     type: "problem",
@@ -1282,20 +1303,9 @@ const noPrimitiveDomain = defineRule({
     function check(
       node: ESTree.Node,
       name: string,
-      value: ESTree.Node | undefined,
+      value: ESTree.TSType | undefined,
     ) {
-      if (!domainName.test(name)) return;
-      if (value?.type === "TSUnionType" || value?.type === "TSArrayType") {
-        const parts =
-          value.type === "TSUnionType" ? value.types : [value.elementType];
-        for (const part of parts) check(node, name, part);
-        return;
-      }
-      if (
-        value?.type === "TSStringKeyword" ||
-        value?.type === "TSNumberKeyword" ||
-        value?.type === "TSBooleanKeyword"
-      ) {
+      if (domainName.test(name) && containsPrimitive(value)) {
         context.report({
           node,
           message: "Use a validated domain type for " + name + ".",
@@ -1305,8 +1315,19 @@ const noPrimitiveDomain = defineRule({
     function field(
       node: ESTree.TSPropertySignature | ESTree.PropertyDefinition,
     ) {
-      if (node.key.type === "Identifier")
-        check(node, node.key.name, node.typeAnnotation?.typeAnnotation);
+      const { key, computed } = node;
+      if (
+        !computed &&
+        (key.type === "Identifier" || key.type === "PrivateIdentifier")
+      )
+        check(node, key.name, node.typeAnnotation?.typeAnnotation);
+      if (key.type === "Literal" && typeof key.value === "string")
+        check(node, key.value, node.typeAnnotation?.typeAnnotation);
+      if (key.type === "TemplateLiteral" && key.expressions.length === 0) {
+        const name = key.quasis[0]?.value.cooked;
+        if (typeof name === "string")
+          check(node, name, node.typeAnnotation?.typeAnnotation);
+      }
     }
     function parameters(
       node:
@@ -1315,11 +1336,21 @@ const noPrimitiveDomain = defineRule({
         | ESTree.TSFunctionType
         | ESTree.TSMethodSignature
         | ESTree.TSCallSignatureDeclaration
-        | ESTree.TSConstructSignatureDeclaration,
+        | ESTree.TSConstructSignatureDeclaration
+        | ESTree.TSConstructorType,
     ) {
       for (const param of node.params) {
         const pattern =
           param.type === "TSParameterProperty" ? param.parameter : param;
+        if (
+          pattern.type === "RestElement" &&
+          pattern.argument.type === "Identifier"
+        )
+          check(
+            pattern,
+            pattern.argument.name,
+            pattern.typeAnnotation?.typeAnnotation,
+          );
         const id =
           pattern.type === "AssignmentPattern" ? pattern.left : pattern;
         if (id.type === "Identifier")
@@ -1327,6 +1358,10 @@ const noPrimitiveDomain = defineRule({
       }
     }
     return {
+      TSDeclareFunction: parameters,
+      TSConstructorType: parameters,
+      TSEmptyBodyFunctionExpression: parameters,
+      TSAbstractPropertyDefinition: field,
       TSFunctionType: parameters,
       TSMethodSignature: parameters,
       TSCallSignatureDeclaration: parameters,
