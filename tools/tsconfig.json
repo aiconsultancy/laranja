@@ -4,6 +4,6 @@
     "types": ["bun"],
     "lib": ["ES2023"]
   },
-  "include": ["**/*.ts", "../oxfmt.config.ts"],
+  "include": ["**/*.ts", "../oxfmt.config.ts", "../oxlint.config.ts"],
   "exclude": []
 }

@@ -50,6 +50,7 @@ interface EffectImportBindings {
   readonly directRunMethods: Map<string, string>;
   readonly directLaunchNames: Set<string>;
   readonly directCatchCause: Set<string>;
+  readonly directCatchCauseIf: Set<string>;
   readonly directFailCause: Set<string>;
   readonly directHasInterruptsOnly: Set<string>;
   readonly directContextService: Set<string>;
@@ -65,6 +66,7 @@ function createEffectBindings(): EffectImportBindings {
     directRunMethods: new Map(),
     directLaunchNames: new Set(),
     directCatchCause: new Set(),
+    directCatchCauseIf: new Set(),
     directFailCause: new Set(),
     directHasInterruptsOnly: new Set(),
     directContextService: new Set(),
@@ -123,6 +125,8 @@ function recordEffectImport(
         bindings.directRunMethods.set(local, imported);
       } else if (imported === "catchCause") {
         bindings.directCatchCause.add(local);
+      } else if (imported === "catchCauseIf") {
+        bindings.directCatchCauseIf.add(local);
       } else if (imported === "failCause") {
         bindings.directFailCause.add(local);
       }
@@ -294,47 +298,33 @@ function collectReturnsInStatement(
   stmt: ESTree.Statement,
   out: ESTree.ReturnStatement[],
 ): void {
-  switch (stmt.type) {
-    case "ReturnStatement":
-      out.push(stmt);
-      return;
-    case "BlockStatement":
-      for (const item of stmt.body) {
-        collectReturnsInStatement(item, out);
-      }
-      return;
-    case "IfStatement":
-      collectReturnsInStatement(stmt.consequent, out);
-      if (stmt.alternate) {
-        collectReturnsInStatement(stmt.alternate, out);
-      }
-      return;
-    case "SwitchStatement":
-      for (const item of stmt.cases) {
-        for (const consequent of item.consequent) {
-          collectReturnsInStatement(consequent, out);
-        }
-      }
-      return;
-    case "TryStatement":
-      collectReturnsInStatement(stmt.block, out);
-      if (stmt.handler) {
-        collectReturnsInStatement(stmt.handler.body, out);
-      }
-      if (stmt.finalizer) {
-        collectReturnsInStatement(stmt.finalizer, out);
-      }
-      return;
-    case "ForStatement":
-    case "ForInStatement":
-    case "ForOfStatement":
-    case "WhileStatement":
-    case "DoWhileStatement":
-    case "LabeledStatement":
-      collectReturnsInStatement(stmt.body, out);
-      return;
-    default:
-      return;
+  // Descend only into statement bodies owned by this callback. Nested
+  // function/class returns belong to another scope.
+  const visit = (child: ESTree.Statement) =>
+    collectReturnsInStatement(child, out);
+  if (stmt.type === "ReturnStatement") {
+    out.push(stmt);
+  } else if (stmt.type === "BlockStatement") {
+    stmt.body.forEach(visit);
+  } else if (stmt.type === "IfStatement") {
+    visit(stmt.consequent);
+    if (stmt.alternate) visit(stmt.alternate);
+  } else if (stmt.type === "SwitchStatement") {
+    for (const item of stmt.cases) item.consequent.forEach(visit);
+  } else if (stmt.type === "TryStatement") {
+    visit(stmt.block);
+    if (stmt.handler) visit(stmt.handler.body);
+    if (stmt.finalizer) visit(stmt.finalizer);
+  } else if (
+    stmt.type === "ForStatement" ||
+    stmt.type === "ForInStatement" ||
+    stmt.type === "ForOfStatement" ||
+    stmt.type === "WhileStatement" ||
+    stmt.type === "DoWhileStatement" ||
+    stmt.type === "LabeledStatement" ||
+    stmt.type === "WithStatement"
+  ) {
+    visit(stmt.body);
   }
 }
 
@@ -342,27 +332,20 @@ function checkReturnTypeForPromise(
   typeNode: ESTree.TSType,
   report: (node: ESTree.Node) => void,
 ): void {
-  switch (typeNode.type) {
-    case "TSTypeReference":
-      if (
-        typeNode.typeName.type === "Identifier" &&
-        (typeNode.typeName.name === "Promise" ||
-          typeNode.typeName.name === "PromiseLike")
-      ) {
-        report(typeNode);
-      }
-      return;
-    case "TSUnionType":
-    case "TSIntersectionType":
-      for (const item of typeNode.types) {
-        checkReturnTypeForPromise(item, report);
-      }
-      return;
-    case "TSParenthesizedType":
-      checkReturnTypeForPromise(typeNode.typeAnnotation, report);
-      return;
-    default:
-      return;
+  if (
+    typeNode.type === "TSTypeReference" &&
+    typeNode.typeName.type === "Identifier" &&
+    (typeNode.typeName.name === "Promise" ||
+      typeNode.typeName.name === "PromiseLike")
+  ) {
+    report(typeNode);
+  } else if (
+    typeNode.type === "TSUnionType" ||
+    typeNode.type === "TSIntersectionType"
+  ) {
+    for (const item of typeNode.types) checkReturnTypeForPromise(item, report);
+  } else if (typeNode.type === "TSParenthesizedType") {
+    checkReturnTypeForPromise(typeNode.typeAnnotation, report);
   }
 }
 
@@ -851,12 +834,18 @@ const testReturnsPromise = defineRule({
         if (!body) {
           return;
         }
+        // Bun types catch a synchronous Effect return. Async callbacks can
+        // conceal it in Promise<Effect>, even when the value is imported.
+        const unexecuted = (value: ESTree.Expression) =>
+          callback.async
+            ? !isRunCallExpression(value, bindings)
+            : isNonRunEffectExpression(value, bindings);
         if (body.type !== "BlockStatement") {
-          if (isNonRunEffectExpression(body, bindings)) {
+          if (unexecuted(body)) {
             context.report({
               node: body,
               message:
-                "bun:test passes silently on an unexecuted Effect; wrap the returned Effect in `Effect.runPromise(...)`.",
+                "Await assertions in an async test block or run the Effect with `Effect.runPromise(...)`.",
             });
           }
           return;
@@ -864,14 +853,11 @@ const testReturnsPromise = defineRule({
         const returns: ESTree.ReturnStatement[] = [];
         collectReturnsInStatement(body, returns);
         for (const stmt of returns) {
-          if (
-            stmt.argument !== null &&
-            isNonRunEffectExpression(stmt.argument, bindings)
-          ) {
+          if (stmt.argument !== null && unexecuted(stmt.argument)) {
             context.report({
               node: stmt,
               message:
-                "bun:test passes silently on an unexecuted Effect; return `Effect.runPromise(...)`.",
+                "Await assertions in an async test block or run the Effect with `Effect.runPromise(...)`.",
             });
           }
         }
@@ -1213,15 +1199,20 @@ const catchCauseGuard = defineRule({
   create(context) {
     const bindings = createEffectBindings();
 
-    function isCatchCauseCall(
+    function matches(
       callee: ESTree.Expression | ESTree.Super,
+      name: "catchCause" | "catchCauseIf",
     ): boolean {
       if (callee.type === "Identifier") {
-        return bindings.directCatchCause.has(callee.name);
+        return (
+          name === "catchCause"
+            ? bindings.directCatchCause
+            : bindings.directCatchCauseIf
+        ).has(callee.name);
       }
       return (
         callee.type === "MemberExpression" &&
-        memberPropertyName(callee) === "catchCause" &&
+        memberPropertyName(callee) === name &&
         isNamespaceRef(
           callee.object,
           bindings.effectNamespaces,
@@ -1236,7 +1227,29 @@ const catchCauseGuard = defineRule({
         recordEffectImport(node, bindings);
       },
       CallExpression(node) {
-        if (!isCatchCauseCall(node.callee)) {
+        if (matches(node.callee, "catchCauseIf")) {
+          // Both data-first and pipeable forms end with the predicate and handler.
+          const predicate = node.arguments.at(-2);
+          if (
+            predicate?.type === "ArrowFunctionExpression" &&
+            predicate.params[0]?.type === "Identifier" &&
+            predicate.body.type === "UnaryExpression" &&
+            predicate.body.operator === "!" &&
+            isHasInterruptsOnlyCall(
+              predicate.body.argument,
+              predicate.params[0].name,
+              bindings,
+            )
+          )
+            return;
+          context.report({
+            node,
+            message:
+              "Use (cause) => !Cause.hasInterruptsOnly(cause) at the outer fault boundary.",
+          });
+          return;
+        }
+        if (!matches(node.callee, "catchCause")) {
           return;
         }
         const handler = node.arguments.find(

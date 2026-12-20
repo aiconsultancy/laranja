@@ -13,14 +13,14 @@ bun run check
 | `bun run typecheck` | Effect-aware tsrs checks shared code, tests and lint tooling using separate type environments. Use `bun run typecheck:tsc` for compiler parity when changing the toolchain. |
 | `bun run lint` | Typed Oxlint rejects warnings, unused suppressions, discarded Effects, nested runners, unchecked values and unsafe boundaries. |
 | `bun test ./tests` | Runs the Bun suite, including architecture checks and isolated examples for each custom lint rule. |
-| `bash scripts/test-quality.sh` | Checks TypeScript-only sources, unchecked indexing and the PR declarations. |
+| `bash scripts/test-quality.sh` | Checks TypeScript-only sources, unchecked indexing, unexecuted test callbacks and the PR declarations. |
 | `bash scripts/test-bootstrap.sh` | Exercises the [bootstrap launcher](bootstrap.md) against an offline synthetic release. Requires Bash, jq and shasum or sha256sum. |
 
 The [package manifest](../package.json) and lockfile pin the tools. Check the [Effect compatibility table](https://github.com/Effect-TS/tsgo) when upgrading TypeScript, Oxlint and its type-aware backend. Use the wrapper scripts to keep Effect diagnostics active. CI uses Linux with glibc.
 
 ## Effect AF engineering standards
 
-The [local guide](../.guides/effect/README.md) describes the source layout. The [architecture test](../tests/architecture.test.ts) checks declared boundaries using the TypeScript parser, including type-only dependencies. Run `bun test tests/architecture.test.ts tests/effect-fence.test.ts` when changing the policy. The second test feeds the real linter valid and invalid files together in one isolated directory. It requires the expected rule on each bad example and no findings on the controls.
+The [local guide](../.guides/effect/README.md) describes the source layout. The [architecture test](../tests/architecture.test.ts) checks declared boundaries using the TypeScript parser, including type-only dependencies. Run `bun test tests/architecture.test.ts tests/effect-fence.test.ts` when changing the policy. The compiler rejects direct returns of an unevaluated Effect from a synchronous Bun test. In async tests, await the assertions and finish without returning a value. The second test feeds the real linter valid and invalid files together in one isolated directory. It requires the expected rule on each bad example and no findings on the controls.
 
 The [Oxlint config](../oxlint.config.ts), [plugin](../tools/oxlint/effect-af.ts), architecture helpers and tests adapt [AICD Effect AF 1.1.0](https://github.com/aiconsultancy/skills-marketplace/tree/37b6c8b227403aa7d821f1f65bb0185308583ee7/plugins/effect-af/skills/effect-project-template) at `37b6c8b`. Keep the [MIT notice](../tools/oxlint/LICENSE) with copies. The plugin stays together to simplify review against its pinned upstream source. Pin Oxlint and its plugin types together. Run the checked-in wrapper commands so a missing tool fails locally.
 

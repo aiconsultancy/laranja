@@ -303,6 +303,36 @@ const PLANTED_CASES: readonly PlantedCase[] = [
     expectRules: ["effect-af(test-returns-promise)"],
   },
   {
+    id: "async-callback-returns-local-effect",
+    path: "tests/bound.test.ts",
+    code: 'import { test, expect } from "bun:test"; import { Effect } from "effect"; const check = Effect.sync(() => expect(1).toBe(2)); test("not run",async () => check);',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
+    id: "async-callback-returns-imported-effect",
+    path: "tests/imported.test.ts",
+    code: 'import { test } from "bun:test"; import { check } from "./check.ts"; test("not run",async () => {return check;});',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
+    id: "interruption-predicate",
+    path: "src/widgets/internal/interrupted.ts",
+    code: 'import { Effect } from "effect"; export const ignored = Effect.interrupt.pipe(Effect.catchCauseIf(() => true, () => Effect.void));',
+    expectRules: ["effect-af(catch-cause-guard)"],
+  },
+  {
+    id: "missing-switch-case",
+    path: "src/widgets/internal/switch.ts",
+    code: 'export function check(value: "a" | "b") { switch(value) {case "a":return true;default:return false;} }',
+    expectRules: ["typescript(switch-exhaustiveness-check)"],
+  },
+  {
+    id: "fetch-only",
+    path: "src/widgets/internal/fetch.ts",
+    code: 'export const load = () => globalThis.fetch("https://example.invalid");',
+    expectRules: ["eslint(no-restricted-globals)"],
+  },
+  {
     id: "lower-layer-imports-slice",
     path: "src/config/f21-layer-leak.ts",
     code: 'import { WidgetStore } from "../widgets/service.ts";\nexport const leaked = WidgetStore;\n',
@@ -376,6 +406,14 @@ const VALID_CASES: readonly FixtureFile[] = [
       "export const handleWebhook = () => Effect.runPromise(Effect.succeed(1));",
       "",
     ].join("\n"),
+  },
+  {
+    path: "tests/check.ts",
+    code: 'import { expect } from "bun:test"; import { Effect } from "effect"; export const check = Effect.sync(() => expect(1).toBe(2));',
+  },
+  {
+    path: "tests/executes.test.ts",
+    code: 'import { test } from "bun:test"; import { Effect } from "effect"; import { check } from "./check.ts"; test("run", () => Effect.runPromise(check));',
   },
   {
     path: "tests/n04-valid.test.ts",
@@ -510,7 +548,7 @@ test("planted-bug fence catches every banned Effect AF pattern and passes valid 
       cwd: workDir,
       stdout: "pipe",
       stderr: "pipe",
-      timeout: 60_000,
+      timeout: 45_000,
     },
   );
 

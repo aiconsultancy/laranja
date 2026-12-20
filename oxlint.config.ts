@@ -1,5 +1,5 @@
 // Adapted from AICD Effect AF 1.1.0 (MIT). See tools/oxlint/LICENSE and docs/quality.md.
-import { defineConfig, type OxlintConfig } from "oxlint";
+import type { OxlintConfig } from "oxlint";
 
 import policy from "./tests/architecture-policy.json" with { type: "json" };
 import {
@@ -54,7 +54,11 @@ const BANNED_SRC_GLOBALS = [
   },
 ];
 
-export default defineConfig({
+// The Effect wrapper adds this plugin at runtime without patching node_modules.
+type Config = Omit<OxlintConfig, "plugins"> & {
+  plugins: Array<NonNullable<OxlintConfig["plugins"]>[number] | "effecttsgo">;
+};
+export default {
   options: {
     reportUnusedDisableDirectives: "error",
     typeAware: true,
@@ -264,10 +268,7 @@ export default defineConfig({
     "typescript/prefer-optional-chain": "error",
     "typescript/require-array-sort-compare": "error",
     "typescript/restrict-template-expressions": "error",
-    "typescript/switch-exhaustiveness-check": [
-      "error",
-      { considerDefaultExhaustiveForUnions: true },
-    ],
+    "typescript/switch-exhaustiveness-check": "error",
     "typescript/triple-slash-reference": "error",
     "typescript/unbound-method": "error",
 
@@ -399,4 +400,4 @@ export default defineConfig({
       },
     },
   ],
-} satisfies OxlintConfig);
+} satisfies Config;

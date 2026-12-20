@@ -1,4 +1,8 @@
 // Adapted from AICD Effect AF 1.1.0 (MIT). See tools/oxlint/LICENSE and docs/quality.md.
+import type { OxlintConfig } from "oxlint";
+type Rules = NonNullable<
+  NonNullable<OxlintConfig["overrides"]>[number]["rules"]
+>;
 export interface ArchitectureSlicePolicy {
   readonly layer: string;
   readonly dir: string;
@@ -28,8 +32,8 @@ export interface RestrictedImportPattern {
 }
 
 export interface GeneratedOverride {
-  readonly files: readonly string[];
-  readonly rules: Readonly<Record<string, unknown>>;
+  readonly files: string[];
+  readonly rules: Rules;
 }
 
 export const BANNED_IMPORT_PATHS: readonly RestrictedImportPath[] = [
@@ -246,7 +250,7 @@ export function buildArchitectureOverrides(
           ]),
       ...banTargetsForSlice(name, slice, policy),
     ];
-    const rules: Record<string, unknown> = {
+    const rules: Rules = {
       "eslint/no-restricted-imports": [
         "error",
         { paths: [...SRC_BANNED_IMPORT_PATHS, RUN_IMPORT], patterns },
@@ -268,7 +272,7 @@ export function buildArchitectureOverrides(
       item.files.includes("src/core/**/*.ts"),
     );
     if (!core) throw new Error("Flat modules require a core policy");
-    overrides.push({ files: policy.rootAllowed, rules: core.rules });
+    overrides.push({ files: [...policy.rootAllowed], rules: core.rules });
   }
 
   // Declared host bridges are the ONLY src/ files permitted to execute Effects.

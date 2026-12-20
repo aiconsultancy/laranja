@@ -1,5 +1,7 @@
 # Laranja
 
+**Run your private stack as easily as a static site.**
+
 An open-source deployment platform for humans and agents, from [AICD](https://aicd.io).
 
 Laranja is in the design phase. There is no installable release yet.
