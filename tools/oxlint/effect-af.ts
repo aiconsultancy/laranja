@@ -1271,9 +1271,69 @@ const noTestOnlyFlag = defineRule({
   },
 });
 
+const domainName =
+  /(?:Id|Digest|Fingerprint|Revision|Generation|TimestampMillis|GitSha|ServiceRoot|GitRef|RepositoryPath|EntryIdentity|UnmatchedCount|TargetUid|PullNumber)$|^(?:id|team|check|owner|installation|head|namespace|expires|requestedAt|at|approver|now|fallback|org|project|environment|operation|digest|entryIdentity|unmatched|generation|attempt|actor|requester|approver|repository|fingerprint|incident|revision|uid|commit|release)$/;
+const noPrimitiveDomain = defineRule({
+  meta: {
+    type: "problem",
+    docs: { description: "Preserve domain types in source contracts." },
+  },
+  create(context) {
+    function check(
+      node: ESTree.Node,
+      name: string,
+      value: ESTree.Node | undefined,
+    ) {
+      if (!domainName.test(name)) return;
+      if (value?.type === "TSUnionType" || value?.type === "TSArrayType") {
+        const parts =
+          value.type === "TSUnionType" ? value.types : [value.elementType];
+        for (const part of parts) check(node, name, part);
+        return;
+      }
+      if (
+        value?.type === "TSStringKeyword" ||
+        value?.type === "TSNumberKeyword" ||
+        value?.type === "TSBooleanKeyword"
+      ) {
+        context.report({
+          node,
+          message: "Use a validated domain type for " + name + ".",
+        });
+      }
+    }
+    function parameters(
+      node:
+        | ESTree.Function
+        | ESTree.ArrowFunctionExpression
+        | ESTree.TSFunctionType,
+    ) {
+      for (const param of node.params) {
+        const id = param.type === "AssignmentPattern" ? param.left : param;
+        if (id.type === "Identifier")
+          check(id, id.name, id.typeAnnotation?.typeAnnotation);
+      }
+    }
+    return {
+      TSFunctionType: parameters,
+      FunctionDeclaration: parameters,
+      FunctionExpression: parameters,
+      ArrowFunctionExpression: parameters,
+      TSPropertySignature(node) {
+        if (node.key.type === "Identifier")
+          check(node, node.key.name, node.typeAnnotation?.typeAnnotation);
+      },
+      TSTypeAliasDeclaration(node) {
+        check(node, node.id.name, node.typeAnnotation);
+      },
+    };
+  },
+});
+
 export default definePlugin({
   meta: { name: "effect-af" },
   rules: {
+    "no-primitive-domain": noPrimitiveDomain,
     "no-module-mutable-state": noModuleMutableState,
     "no-run-effect-outside-entrypoint": noRunEffectOutsideEntrypoint,
     "no-bun-test-module-mock": noBunTestModuleMock,

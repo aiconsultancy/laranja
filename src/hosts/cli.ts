@@ -1,6 +1,6 @@
 import { Console, Effect, Schema } from "effect";
 
-import { Plan, PlanError, plan } from "../preview-plan/index.ts";
+import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
 import { localGit } from "./git.ts";
 
 const usage = "Usage: laranja plan [--base <revision>] [--json]";
@@ -15,18 +15,13 @@ const invalid = () => PlanError.make({ phase: "arguments" });
 const parse = Effect.fn("cli.parse")(function* (args: readonly string[]) {
   if (args[0] !== "plan") return yield* invalid();
   let json = false;
-  let base: string | undefined;
+  let base: typeof GitRef.Type | undefined;
   for (let i = 1; i < args.length; i++) {
     if (args[i] === "--json" && !json) json = true;
     else if (args[i] === "--base" && base === undefined) {
-      base = args[++i];
-      if (
-        !base ||
-        base.startsWith("-") ||
-        base.includes(":") ||
-        base.includes("@{")
-      )
-        return yield* invalid();
+      base = yield* Schema.decodeUnknownEffect(GitRef)(args[++i]).pipe(
+        Effect.mapError(invalid),
+      );
     } else return yield* invalid();
   }
   return { json, base };

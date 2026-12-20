@@ -103,6 +103,30 @@ const BASE_FIXTURES: readonly FixtureFile[] = [
 
 const PLANTED_CASES: readonly PlantedCase[] = [
   {
+    id: "primitive-domain-field",
+    path: "src/widgets/internal/raw-field.ts",
+    code: "export interface Target { readonly project: string }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "primitive-domain-parameter",
+    path: "src/widgets/internal/raw-parameter.ts",
+    code: "export function select(userId: number) { return userId }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "primitive-domain-callback",
+    path: "src/widgets/internal/raw-callback.ts",
+    code: "export type Read = (projectId: string | undefined) => void",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "primitive-domain-alias",
+    path: "src/widgets/internal/raw-alias.ts",
+    code: "export type UserId = string",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
     id: "ambient",
     path: "src/widgets/internal/ambient.ts",
     code: 'import { Effect } from "effect"; export const read = Effect.sync(() => Date.now());',

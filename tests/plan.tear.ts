@@ -86,7 +86,7 @@ export default test<Action, undefined, { repo: typeof repo }>({
     const plan = w.snapshots.repo;
     if (!plan) return;
     // Every edit is a root marker or a documented workspace-wide input.
-    expect(plan.unmatched, "shared-or-root-input").toEqual(0);
+    expect(Number(plan.unmatched), "shared-or-root-input").toEqual(0);
     for (const service of plan.services)
       expect(
         service.action !== "unchanged",
