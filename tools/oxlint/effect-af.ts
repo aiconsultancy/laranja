@@ -1302,27 +1302,40 @@ const noPrimitiveDomain = defineRule({
         });
       }
     }
+    function field(
+      node: ESTree.TSPropertySignature | ESTree.PropertyDefinition,
+    ) {
+      if (node.key.type === "Identifier")
+        check(node, node.key.name, node.typeAnnotation?.typeAnnotation);
+    }
     function parameters(
       node:
         | ESTree.Function
         | ESTree.ArrowFunctionExpression
-        | ESTree.TSFunctionType,
+        | ESTree.TSFunctionType
+        | ESTree.TSMethodSignature
+        | ESTree.TSCallSignatureDeclaration
+        | ESTree.TSConstructSignatureDeclaration,
     ) {
       for (const param of node.params) {
-        const id = param.type === "AssignmentPattern" ? param.left : param;
+        const pattern =
+          param.type === "TSParameterProperty" ? param.parameter : param;
+        const id =
+          pattern.type === "AssignmentPattern" ? pattern.left : pattern;
         if (id.type === "Identifier")
           check(id, id.name, id.typeAnnotation?.typeAnnotation);
       }
     }
     return {
       TSFunctionType: parameters,
+      TSMethodSignature: parameters,
+      TSCallSignatureDeclaration: parameters,
+      TSConstructSignatureDeclaration: parameters,
       FunctionDeclaration: parameters,
       FunctionExpression: parameters,
       ArrowFunctionExpression: parameters,
-      TSPropertySignature(node) {
-        if (node.key.type === "Identifier")
-          check(node, node.key.name, node.typeAnnotation?.typeAnnotation);
-      },
+      TSPropertySignature: field,
+      PropertyDefinition: field,
       TSTypeAliasDeclaration(node) {
         check(node, node.id.name, node.typeAnnotation);
       },

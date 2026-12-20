@@ -121,6 +121,30 @@ const PLANTED_CASES: readonly PlantedCase[] = [
     expectRules: ["effect-af(no-primitive-domain)"],
   },
   {
+    id: "primitive-domain-method",
+    path: "src/widgets/internal/raw-method.ts",
+    code: "export interface Reader { load(projectId: string): void }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "primitive-domain-call",
+    path: "src/widgets/internal/raw-call.ts",
+    code: "export interface Reader { (projectId: string): void }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "primitive-domain-construct",
+    path: "src/widgets/internal/raw-construct.ts",
+    code: "export interface Reader { new (projectId: string): object }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "primitive-domain-class",
+    path: "src/widgets/internal/raw-class.ts",
+    code: 'export class Reader { readonly projectId: string = "demo" }',
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
     id: "primitive-domain-alias",
     path: "src/widgets/internal/raw-alias.ts",
     code: "export type UserId = string",
