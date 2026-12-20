@@ -8,13 +8,13 @@ We plan to run Laranja first for our own Platform team. The v1 test is whether a
 
 Develop reusable source, release tooling, tests and documentation here under Apache-2.0. A fresh checkout must contain everything a maintainer needs to build and verify a release, including pinned dependencies and synthetic examples. Installation-specific settings, credentials and recovery material belong to the operator. Release builds must never need a second private checkout.
 
-We use GitHub for public contributions and discovery. Laranja will consume this repository through its GitHub adapter. New Cloudflare projects can start on Cloudflare Artifacts. Each provider supplies revisions for a Change, which can have several competing solutions. Operators can also bring their own Git server or a prebuilt artefact. Hosting public repositories for other projects is a possible later product, outside v1.
+We use GitHub for public contributions and discovery. Laranja will consume this repository through its GitHub adapter. Cloudflare Artifacts is the planned default for new Cloudflare projects. Each provider supplies revisions for a Change, which can have several competing solutions. Operators can also bring their own Git server or a prebuilt artefact. Hosting public repositories for other projects is a possible later product, outside v1.
 
 ## The first two releases
 
 | Step | Evidence to keep |
 | --- | --- |
-| Bootstrap the first version | A maintainer builds the initial binaries from a reviewed public commit without an existing Laranja. Verify provenance and digests before publishing the release and its reviewed pins. An operator installs from those pins in a clean account, claims the owner once, enrols another approver and revokes the provisioning token. |
+| Bootstrap the first version | A maintainer builds the initial binaries from a reviewed public commit without an existing Laranja. Verify provenance and digests. Rehearse installation, upgrade and recovery with unpublished candidate pins before publishing the first release and its reviewed pins. An operator installs from those pins in a clean account, claims the owner once, enrols another approver and revokes the provisioning token. |
 | Build the successor | The installed version connects this repository as a protected project. Accept a change through the normal dashboard, CLI or MCP contract. In an isolated builder, check the exact merge candidate and build once. Give the preview separate data and no production or updater credentials. Untrusted forks cannot run privately. |
 | Choose the release | Compare integrated inputs with the tested candidate. Reuse matching evidence, rerun affected checks on mismatches and block the stamp until the selected main revision is green. Record source, checks, reviews, policy, plan and immutable artefact digests. Publish only verified outputs. |
 | Update the installation | An authorised human independent of the requester approves the exact plan. A separate updater rechecks identity, authority, generation, compatibility and digests before switching traffic. Verify the served version, protected route, sign-in and release history from outside the candidate. |
@@ -22,7 +22,7 @@ We use GitHub for public contributions and discovery. Laranja will consume this 
 
 For a public contribution, the author cannot replace the policy, approve the change or select privileged build settings through the proposed revision. Keep the updater, its restricted credentials, trusted policy and last healthy receipt outside the workload being replaced. If a data migration makes rollback unsafe, stop for a reviewed forward fix. Keep the previous recovery route available until independent verification succeeds.
 
-Retiring a preview starts with withdrawing its backend grant and closing access to every hostname. Verify denial for the old identity while the API is still healthy. A deletion receipt, timeout or server error cannot prove revocation. Block reuse and raise one incident if the result is uncertain.
+Retiring a preview starts with withdrawing its backend grant and closing access to every hostname. Prove the healthy backend itself denies the retired identity alongside a successful authorised control request. Separately check that every former hostname denies access. A deletion receipt, timeout or server error cannot prove revocation. Block reuse and raise one incident if the result is uncertain.
 
 ## Hand over CI one job at a time
 
