@@ -204,3 +204,25 @@ test("package workspaces include nested changes once and compare modes as well a
     });
   });
 });
+
+test("explain the first matching path across local and shared changes on a named branch", () => {
+  checkout((cwd, commit) => {
+    const base = commit();
+    const ref = "feature/laranja+ação";
+    execFileSync("git", ["branch", ref, base], { cwd, env });
+    writeFileSync(join(cwd, "web/index.html"), "new");
+    writeFileSync(join(cwd, "yarn.lock"), "changed");
+    commit();
+    for (const revision of [base, ref]) {
+      const result = cli(cwd, "plan", "--json", "--base", revision);
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout.toString())).toMatchObject({
+        base,
+        services: [
+          { root: "edge", reason: "yarn.lock" },
+          { root: "web", reason: "web/index.html" },
+        ],
+      });
+    }
+  });
+});

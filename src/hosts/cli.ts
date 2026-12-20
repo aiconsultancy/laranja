@@ -20,7 +20,12 @@ const parse = Effect.fn("cli.parse")(function* (args: readonly string[]) {
     if (args[i] === "--json" && !json) json = true;
     else if (args[i] === "--base" && base === undefined) {
       base = args[++i];
-      if (!base || !/^[a-zA-Z0-9_][a-zA-Z0-9_./~^-]*$/.test(base))
+      if (
+        !base ||
+        base.startsWith("-") ||
+        base.includes(":") ||
+        base.includes("@{")
+      )
         return yield* invalid();
     } else return yield* invalid();
   }

@@ -53,7 +53,7 @@ const snapshot = Effect.fn("git.snapshot")(function* (
     ["ls-tree", "--full-tree", "-rz", revision],
     "tree",
   );
-  const files = new Map<string, { id: string; regular: boolean }>();
+  const files = new Map<string, { entryIdentity: string; regular: boolean }>();
   const entries = listing.split("\0");
   if (entries.pop() !== "") return yield* treeFailure();
   for (const entry of entries) {
@@ -69,7 +69,10 @@ const snapshot = Effect.fn("git.snapshot")(function* (
       )
     )
       return yield* treeFailure();
-    files.set(path, { id: metadata, regular: metadata.startsWith("100") });
+    files.set(path, {
+      entryIdentity: metadata,
+      regular: metadata.startsWith("100"),
+    });
   }
   return { revision, files } satisfies Snapshot;
 });

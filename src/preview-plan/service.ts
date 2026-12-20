@@ -5,9 +5,10 @@ import type { Candidate, Plan } from "./schemas.ts";
 
 export interface Snapshot {
   readonly revision: string;
+  /** entryIdentity must include the file mode, entry type and content identity. */
   readonly files: ReadonlyMap<
     string,
-    { readonly id: string; readonly regular: boolean }
+    { readonly entryIdentity: string; readonly regular: boolean }
   >;
 }
 export class Snapshots extends Context.Service<
@@ -72,17 +73,22 @@ function recordOwners(
 function changes(head: Snapshot, base: Snapshot, roots: ReadonlySet<string>) {
   const reasons = new Map<string, string>();
   let unmatched = 0;
-  let workspace: string | null = null;
   const paths = new Set([...head.files.keys(), ...base.files.keys()]);
   for (const path of [...paths].sort()) {
-    if (head.files.get(path)?.id === base.files.get(path)?.id) continue;
+    if (
+      head.files.get(path)?.entryIdentity ===
+      base.files.get(path)?.entryIdentity
+    )
+      continue;
     if (roots.size && shared.includes(path)) {
-      workspace ??= path;
+      for (const root of roots) {
+        reasons.set(root, reasons.get(root) ?? path);
+      }
       continue;
     }
     if (!recordOwners(path, roots, reasons)) unmatched++;
   }
-  return { reasons, workspace, unmatched };
+  return { reasons, unmatched };
 }
 
 function describe(
@@ -95,7 +101,7 @@ function describe(
   for (const root of [...roots].sort()) {
     const kind = current.get(root);
     const previous = prior.get(root);
-    const reason = diff?.workspace ?? diff?.reasons.get(root) ?? null;
+    const reason = diff?.reasons.get(root) ?? null;
     const action = diff && !reason ? "unchanged" : "preview";
     if (previous && kind !== previous) {
       services.push({ root, kind: previous, action: "review", reason });
