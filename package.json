@@ -3,21 +3,26 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "format": "oxfmt --disable-nested-config --write .",
-    "format:check": "oxfmt --disable-nested-config --check .",
-    "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc -p tests --noEmit",
-    "lint": "effect-tsgo oxlint --type-aware --deny-warnings --disable-nested-config .",
+    "format": "bun x --bun --no-install oxfmt --disable-nested-config --write .",
+    "format:check": "bun x --bun --no-install oxfmt --disable-nested-config --check .",
+    "typecheck": "bun x --bun --no-install effect-tsgo tsrs --noEmit -p tsconfig.json && bun x --bun --no-install effect-tsgo tsrs --noEmit -p tests && bun x --bun --no-install effect-tsgo tsrs --noEmit -p tools",
+    "lint": "bun x --bun --no-install effect-tsgo oxlint -c oxlint.config.ts --type-aware --deny-warnings --disable-nested-config .",
     "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bash scripts/test-quality.sh && bash scripts/test-bootstrap.sh",
-    "prepr": "bash scripts/prepr.sh"
+    "prepr": "bash scripts/prepr.sh",
+    "typecheck:tsc": "bun x --bun --no-install effect-tsgo tsc --noEmit -p tsconfig.json && bun x --bun --no-install effect-tsgo tsc --noEmit -p tests && bun x --bun --no-install effect-tsgo tsc --noEmit -p tools"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.78.3",
+    "@effect/tsgo": "0.79.0",
+    "@oxlint/plugins": "1.98.0",
     "@types/bun": "1.5.0",
     "effect": "4.2.1",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0",
-    "oxlint-tsgolint": "7.1.2000",
+    "tsrs": "7.1.0",
     "typescript": "7.1.2"
+  },
+  "engines": {
+    "bun": "1.5.0"
   },
   "packageManager": "bun@1.5.0"
 }

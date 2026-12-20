@@ -10,20 +10,28 @@ bun run check
 | Command | What it checks |
 | --- | --- |
 | `bun run format:check` | Oxfmt verifies formatting and import order. Use `bun run format` to apply changes. |
-| `bun run typecheck` | Effect-aware TypeScript checks shared code and Bun tests with separate ambient types. |
+| `bun run typecheck` | Effect-aware tsrs checks shared code, tests and lint tooling using separate type environments. Use `bun run typecheck:tsc` for compiler parity when changing the toolchain. |
 | `bun run lint` | Typed Oxlint rejects warnings, unused suppressions, discarded Effects, nested runners, unchecked values and unsafe boundaries. |
-| `bun test ./tests` | Runs the Bun suite, starting with a JavaScript Effect smoke test. |
-| `bash scripts/test-quality.sh` | Exercises passing and failing JavaScript samples against the actual rules and verifies the PR declaration checks. A failure is accepted only when the expected diagnostic appears. |
+| `bun test ./tests` | Runs the Bun suite, including architecture checks and isolated examples for each custom lint rule. |
+| `bash scripts/test-quality.sh` | Checks TypeScript-only sources, unchecked indexing, unexecuted test callbacks and the PR declarations. |
 | `bash scripts/test-bootstrap.sh` | Exercises the [bootstrap launcher](bootstrap.md) against an offline synthetic release. Requires Bash, jq and shasum or sha256sum. |
 
 The [package manifest](../package.json) and lockfile pin the tools. Check the [Effect compatibility table](https://github.com/Effect-TS/tsgo) when upgrading TypeScript, Oxlint and its type-aware backend. Use the wrapper scripts to keep Effect diagnostics active. CI uses Linux with glibc.
+
+## Effect AF engineering standards
+
+The [local guide](../.guides/effect/README.md) describes the source layout. The [architecture test](../tests/architecture.test.ts) checks declared boundaries using the TypeScript parser, including type-only dependencies. Run `bun test tests/architecture.test.ts tests/effect-fence.test.ts` when changing the policy. The compiler rejects direct returns of an unevaluated Effect from a synchronous Bun test. Write inline test callbacks. Use a block with explicit assertions and await any asynchronous work, or return `Effect.runPromise(check)` directly or at the end of a pipe. Bun accepts a promise containing an unexecuted Effect, which can silently skip assertions. The second test feeds the real linter valid and invalid files together in one isolated directory. It requires the expected rule on each bad example and no findings on the controls.
+
+The [Oxlint config](../oxlint.config.ts), [plugin](../tools/oxlint/effect-af.ts), architecture helpers and tests adapt [AICD Effect AF 1.1.0](https://github.com/aiconsultancy/skills-marketplace/tree/37b6c8b227403aa7d821f1f65bb0185308583ee7/plugins/effect-af/skills/effect-project-template) at `37b6c8b`. Keep the [MIT notice](../tools/oxlint/LICENSE) with copies. The plugin stays together to simplify review against its pinned upstream source. Pin Oxlint and its plugin types together. Run the checked-in wrapper commands so a missing tool fails locally.
+
+For the optional developer tools, inspect [mise.toml](../mise.toml) and [prek.toml](../prek.toml), then run `mise trust`, `mise install` and `make deps`. Run `make hooks` for hygiene, a redacted Gitleaks scan of the Git index and offline workflow validation. Use `make hooks-install` to opt in on commit. Hooks run no application tests. `make check` is the explicit local reproduction of CI. Bun saves exact versions and normally waits 24 hours before resolving new releases. Review the [explicit toolchain exceptions](../bunfig.toml) when changing pins.
 
 ## Code boundaries
 
 Keep shared application logic in `src/`. Expose dependencies through services and Layers. Use Effect Schema to decode incoming data and derive CLI, HTTP and MCP contracts. Preserve tagged failures, release resources in scope, propagate cancellation and bound retries. Check idempotency and redaction in review.
 
 - Shared code has no Node or Bun ambient types. Web platform types supply streams and abort signals for Effect. Lint restricts direct host APIs and imports.
-- Keep provider-specific Promise bridges in `src/adapters/`. Run Effects only at the actual entry points in `src/hosts/` or tests. Add host-specific type configurations when the first host is introduced.
+- Keep provider-specific Promise bridges in `src/adapters/`. Run Effects only at the actual entry points in `src/hosts/` or tests. Keep each supported host in its own type environment.
 - Keep lint exceptions narrow and documented with a regression case. Static checks do not prove that an alias, indirect dependency or untested provider path is safe. Review those explicitly.
 
 ## Test the merge candidate once
@@ -72,7 +80,7 @@ Use these references to guide implementation and review. Prefer a focused compil
 ## Before opening any pull request
 
 1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts when required by the tier. For later commits, follow the reuse limits above. High and Critical also require independent human approval before merge.
-2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace both `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
+2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace applicable `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
 3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 
 GitHub checks the declarations on PR creation, edits and new commits. The check compares the applicable lines with the PR head. It verifies the contributor’s declaration. The contributor remains responsible for performing both reviews and documenting the findings.

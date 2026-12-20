@@ -4,8 +4,6 @@
     "module": "NodeNext",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": [],
-    "allowJs": true,
-    "checkJs": true,
     "strict": true,
     "noEmit": true,
     "noImplicitOverride": true,
@@ -18,7 +16,13 @@
     "noUnusedParameters": true,
     "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true,
-    "skipLibCheck": false
+    "skipLibCheck": false,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "isolatedModules": true,
+    "allowUnusedLabels": false,
+    "allowUnreachableCode": false,
+    "noUncheckedSideEffectImports": true
   },
   "include": [
     "src/**/*",
@@ -28,5 +32,6 @@
     "*.mts",
     "*.cts",
     "*.tsx"
-  ]
+  ],
+  "exclude": ["oxlint.config.ts", "oxfmt.config.ts"]
 }
