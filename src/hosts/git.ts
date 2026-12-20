@@ -5,10 +5,15 @@ import { Effect, Layer, Schema } from "effect";
 import {
   Snapshots,
   Revision,
+  RepositoryPath,
+  EntryIdentity,
+  GitRef,
   PlanError,
   type Snapshot,
 } from "../preview-plan/index.ts";
 
+const isPath = Schema.is(RepositoryPath);
+const isEntry = Schema.is(EntryIdentity);
 const treeFailure = () => PlanError.make({ phase: "tree" });
 
 // Synchronous, bounded Git calls keep process ownership inside the CLI.
@@ -30,16 +35,8 @@ function git(args: readonly string[], phase: PlanError["phase"]) {
   });
 }
 
-function validPath(path: string) {
-  return (
-    !path.includes("\\") &&
-    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(path) &&
-    path.split("/").every((p) => p && p !== "." && p !== "..")
-  );
-}
-
 const snapshot = Effect.fn("git.snapshot")(function* (
-  ref: string,
+  ref: typeof GitRef.Type,
   phase: "head" | "base",
 ) {
   const resolved = yield* git(
@@ -53,21 +50,17 @@ const snapshot = Effect.fn("git.snapshot")(function* (
     ["ls-tree", "--full-tree", "-rz", revision],
     "tree",
   );
-  const files = new Map<string, { entryIdentity: string; regular: boolean }>();
+  const files = new Map<
+    typeof RepositoryPath.Type,
+    { entryIdentity: typeof EntryIdentity.Type; regular: boolean }
+  >();
   const entries = listing.split("\0");
   if (entries.pop() !== "") return yield* treeFailure();
   for (const entry of entries) {
     const tab = entry.indexOf("\t");
     const path = entry.slice(tab + 1);
     const metadata = entry.slice(0, tab);
-    if (
-      tab < 0 ||
-      !validPath(path) ||
-      files.has(path) ||
-      !/^(?:100644 blob|100755 blob|120000 blob|160000 commit) (?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(
-        metadata,
-      )
-    )
+    if (tab < 0 || !isPath(path) || files.has(path) || !isEntry(metadata))
       return yield* treeFailure();
     files.set(path, {
       entryIdentity: metadata,
@@ -80,7 +73,7 @@ const snapshot = Effect.fn("git.snapshot")(function* (
 export const localGit = Layer.succeed(
   Snapshots,
   Snapshots.of({
-    head: snapshot("HEAD", "head"),
+    head: snapshot(GitRef.make("HEAD"), "head"),
     base: (ref) => snapshot(ref, "base"),
   }),
 );

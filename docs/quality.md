@@ -91,3 +91,9 @@ GitHub checks the declarations on PR creation, edits and new commits. The check 
 Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. Changes to docs/quality.md also require both reviews. Use xhigh effort for both reviewers, including critical work. High and critical changes require independent human approval before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals. The PR workflow itself can change in a candidate. Treat workflow changes as critical and inspect them against the trusted base before approval.
 
 Quality runs for a branch retarget even if the PR head is unchanged. Editing the description only refreshes declarations. Run `bash scripts/test-reviews.sh` for focused fixtures.
+
+## Domain values
+
+The compiler checks the actual domain contracts in `tests/domain.test.ts` during type checking. The tests also exercise decoding and the wire representation. The Oxlint rule `effect-af/no-primitive-domain` flags direct primitive annotations on selected domain fields, parameters and aliases in source. The planted cases in `tests/effect-fence.test.ts` prove the rule runs. It cannot infer business meaning from arbitrary names or prove the origin of a string.
+
+Start with a validating schema, apply a distinct brand, and derive the TypeScript type from its decoded value. Use the encoded form only for wire data. Validate the complete object at ingress and keep its types until serialisation. For example, two hashes may pass the same format check while identifying different things. A brand prevents accidental substitution after decoding. Runtime checks must still verify the hash against the correct input.

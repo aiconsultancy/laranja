@@ -1,21 +1,35 @@
 import { Context, Effect } from "effect";
 
 import type { PlanError } from "./errors.ts";
-import type { Candidate, Plan } from "./schemas.ts";
+import {
+  type Candidate,
+  type Plan,
+  type RepositoryPath,
+  type EntryIdentity,
+  type Revision,
+  type GitRef,
+  ServiceRoot,
+  UnmatchedCount,
+} from "./schemas.ts";
 
 export interface Snapshot {
-  readonly revision: string;
+  readonly revision: typeof Revision.Type;
   /** entryIdentity must include the file mode, entry type and content identity. */
   readonly files: ReadonlyMap<
-    string,
-    { readonly entryIdentity: string; readonly regular: boolean }
+    typeof RepositoryPath.Type,
+    {
+      readonly entryIdentity: typeof EntryIdentity.Type;
+      readonly regular: boolean;
+    }
   >;
 }
 export class Snapshots extends Context.Service<
   Snapshots,
   {
     readonly head: Effect.Effect<Snapshot, PlanError>;
-    readonly base: (ref: string) => Effect.Effect<Snapshot, PlanError>;
+    readonly base: (
+      ref: typeof GitRef.Type,
+    ) => Effect.Effect<Snapshot, PlanError>;
   }
 >()("laranja/preview-plan/Snapshots") {}
 
@@ -31,7 +45,7 @@ const shared = [
 const worker = ["wrangler.toml", "wrangler.jsonc", "wrangler.json"];
 
 function discover(snapshot: Snapshot) {
-  const roots = new Map<string, Candidate["kind"]>();
+  const roots = new Map<typeof ServiceRoot.Type, Candidate["kind"]>();
   for (const [path, entry] of snapshot.files) {
     if (!entry.regular) continue;
     const parts = path.split("/");
@@ -41,7 +55,7 @@ function discover(snapshot: Snapshot) {
       parts.some((part) => ["dist", "node_modules", ".git"].includes(part))
     )
       continue;
-    const root = parts.join("/") || ".";
+    const root = ServiceRoot.make(parts.join("/") || ".");
     if (worker.includes(file)) roots.set(root, "worker");
     else if (file === "package.json" && roots.get(root) !== "worker")
       roots.set(root, "package");
@@ -53,16 +67,17 @@ function discover(snapshot: Snapshot) {
 
 // A nested service can also be an input of its parent.
 function recordOwners(
-  path: string,
-  roots: ReadonlySet<string>,
-  reasons: Map<string, string>,
+  path: typeof RepositoryPath.Type,
+  roots: ReadonlyMap<string, typeof ServiceRoot.Type>,
+  reasons: Map<typeof ServiceRoot.Type, typeof RepositoryPath.Type>,
 ) {
   let matched = false;
-  let cursor = path;
+  let cursor: string = path;
   while (true) {
-    if (roots.has(cursor)) {
+    const root = roots.get(cursor);
+    if (root !== undefined) {
       matched = true;
-      if (!reasons.has(cursor)) reasons.set(cursor, path);
+      if (!reasons.has(root)) reasons.set(root, path);
     }
     if (cursor === ".") return matched;
     const end = cursor.lastIndexOf("/");
@@ -70,8 +85,17 @@ function recordOwners(
   }
 }
 
-function changes(head: Snapshot, base: Snapshot, roots: ReadonlySet<string>) {
-  const reasons = new Map<string, string>();
+function changes(
+  head: Snapshot,
+  base: Snapshot,
+  roots: ReadonlySet<typeof ServiceRoot.Type>,
+) {
+  const reasons = new Map<
+    typeof ServiceRoot.Type,
+    typeof RepositoryPath.Type
+  >();
+  const lookup = new Map<string, typeof ServiceRoot.Type>();
+  for (const root of roots) lookup.set(root, root);
   let unmatched = 0;
   const paths = new Set([...head.files.keys(), ...base.files.keys()]);
   for (const path of [...paths].sort()) {
@@ -86,15 +110,15 @@ function changes(head: Snapshot, base: Snapshot, roots: ReadonlySet<string>) {
       }
       continue;
     }
-    if (!recordOwners(path, roots, reasons)) unmatched++;
+    if (!recordOwners(path, lookup, reasons)) unmatched++;
   }
   return { reasons, unmatched };
 }
 
 function describe(
-  roots: ReadonlySet<string>,
-  current: Map<string, Candidate["kind"]>,
-  prior: Map<string, Candidate["kind"]>,
+  roots: ReadonlySet<typeof ServiceRoot.Type>,
+  current: Map<typeof ServiceRoot.Type, Candidate["kind"]>,
+  prior: Map<typeof ServiceRoot.Type, Candidate["kind"]>,
   diff: ReturnType<typeof changes> | undefined,
 ) {
   const services: Candidate[] = [];
@@ -113,23 +137,27 @@ function describe(
 }
 
 export const plan = Effect.fn("preview-plan.plan")(function* (
-  ref: string | undefined,
+  ref: typeof GitRef.Type | undefined,
 ) {
   const source = yield* Snapshots;
   const head = yield* source.head;
   let base: Snapshot | undefined;
   if (ref !== undefined)
     base =
-      ref === "HEAD" || ref === head.revision ? head : yield* source.base(ref);
+      ref === "HEAD" || String(ref) === head.revision
+        ? head
+        : yield* source.base(ref);
   const current = discover(head);
-  const prior = base ? discover(base) : new Map<string, Candidate["kind"]>();
+  const prior = base
+    ? discover(base)
+    : new Map<typeof ServiceRoot.Type, Candidate["kind"]>();
   const roots = new Set([...current.keys(), ...prior.keys()]);
   const diff = base ? changes(head, base, roots) : undefined;
   return {
     advisory: true,
     head: head.revision,
     base: base?.revision ?? null,
-    unmatched: diff?.unmatched ?? 0,
+    unmatched: UnmatchedCount.make(diff?.unmatched ?? 0),
     services: describe(roots, current, prior, diff),
   } satisfies Plan;
 });

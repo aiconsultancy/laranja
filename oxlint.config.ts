@@ -326,6 +326,7 @@ export default {
         "eslint/max-lines": ["error", { max: 1000, skipBlankLines: true }],
         "eslint/max-depth": ["error", 3],
         "eslint/max-params": ["error", 5],
+        "effect-af/no-primitive-domain": "error",
         "effect-af/no-module-mutable-state": "error",
         "effect-af/no-run-effect-outside-entrypoint": "error",
         "effect-af/no-promise-in-service-contract": "error",

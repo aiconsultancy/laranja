@@ -2,6 +2,14 @@
 
 Develop reusable Laranja features, tests, release tooling and documentation here under the [review rules](docs/quality.md). Follow the [self-release plan](docs/self-release.md). Keep a clean public checkout sufficient to build and test. Use synthetic examples. Exclude private history, operator configuration, credentials and recovery records.
 
+## Domain values are a core engineering principle
+
+Give each value with distinct business meaning, invariants or lifecycle its own type. Two IDs that happen to be strings must be impossible to swap. Use a named Effect Schema brand for a scalar, a value object for coupled fields (such as amount and currency), and a discriminated union for states with different valid operations. Keep incidental counters, display text and raw transport fields simple.
+
+Decode at trust boundaries. Carry the decoded type through services, collections, persistence and callers. Keep wire formats stable. Derive types from schemas and construct computed values with checked constructors. Never assert a brand, widen a domain argument to satisfy a caller or treat a well-formed identifier as proof of authority. Check authorisation and freshness at runtime.
+
+For each new domain distinction, add a compile-time contract check and exercise invalid inputs and round trips. Extend the domain lint rule and its planted failures when a recurring name needs protection. See [domain checks](docs/quality.md#domain-values).
+
 ## Quality checks
 
 Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Write application code, tests and tooling in strict TypeScript with Effect.
