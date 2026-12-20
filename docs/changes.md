@@ -40,7 +40,7 @@ These are milestones, not eight approval gates. A simple change can pass through
 | Operational | Is that release serving correctly? Verify the digest and user journey independently. An unreachable observer leaves health unknown. |
 | Outcome | Did the intended result occur? Use the agreed evidence, from a human observation to a measured target. Record what remains uncertain. |
 
-For a measured outcome, agree on the source, eligible population, baseline, target, owner and observation window before release. Distinguish relative percentages from percentage points. For example, a 15% relative increase from 50% requires 57.5%. Reaching 52% is a 4% relative increase. A before-and-after comparison alone cannot establish cause.
+For a measured outcome, agree on the source, eligible population, baseline, target, owner and observation window in the proposal before implementation. Distinguish relative percentages from percentage points. For example, a 15% relative increase from 50% requires 57.5%. Reaching 52% is a 4% relative increase. A before-and-after comparison alone cannot establish cause.
 
 Keep an incomplete window pending and missing evidence unknown. A missed target invites investigation, a linked follow-up or an explicit decision to accept the shortfall. Record the reason and retain the miss. Never relabel it as verified or trigger a rollback solely because the business target was missed. A live safety failure follows the recovery policy independently.
 
