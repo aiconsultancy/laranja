@@ -18,6 +18,9 @@ import {
   isExportDeclaration,
   isExternalModuleReference,
   isIdentifier,
+  isPropertyAccessExpression,
+  isNamedImports,
+  type SourceFile,
   isImportDeclaration,
   isImportEqualsDeclaration,
   isImportTypeNode,
@@ -164,11 +167,34 @@ function validatePolicySemantics(activePolicy: Policy): string[] {
   return violations.sort((a, b) => a.localeCompare(b));
 }
 
-function importsOf(
-  node: Node,
+// Collect the common Effect Schema bindings before visiting calls, including
+// aliases and imports placed after a declaration. Ignore unrelated .brand APIs.
+function schemaImports(source: SourceFile) {
+  const names = new Set<string>();
+  for (const statement of source.statements) {
+    if (
+      !isImportDeclaration(statement) ||
+      !isStringLiteral(statement.moduleSpecifier) ||
+      statement.moduleSpecifier.text !== "effect"
+    )
+      continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings || !isNamedImports(bindings)) continue;
+    for (const binding of bindings.elements) {
+      if ((binding.propertyName ?? binding.name).text === "Schema")
+        names.add(binding.name.text);
+    }
+  }
+  return names;
+}
+
+function scanSource(
+  node: SourceFile,
   file: string,
   violations: string[],
+  brands: Map<string, string>,
 ): readonly string[] {
+  const schemas = schemaImports(node);
   const imports = new Set<string>();
 
   const recordLiteral = (value: Node | undefined): boolean => {
@@ -183,6 +209,28 @@ function importsOf(
   };
 
   const visit = (child: Node): void => {
+    if (
+      isCallExpression(child) &&
+      isPropertyAccessExpression(child.expression) &&
+      child.expression.name.text === "brand" &&
+      isIdentifier(child.expression.expression) &&
+      schemas.has(child.expression.expression.text)
+    ) {
+      const key = child.arguments[0];
+      if (
+        !key ||
+        !(isStringLiteral(key) || isNoSubstitutionTemplateLiteral(key))
+      ) {
+        violations.push("nonliteral-brand:" + file);
+      } else {
+        const previous = brands.get(key.text);
+        if (previous)
+          violations.push(
+            "duplicate-brand:" + key.text + ":" + previous + ":" + file,
+          );
+        else brands.set(key.text, file);
+      }
+    }
     if (isImportDeclaration(child) || isExportDeclaration(child)) {
       recordLiteral(child.moduleSpecifier);
     } else if (isImportTypeNode(child) && isLiteralTypeNode(child.argument)) {
@@ -277,6 +325,7 @@ async function buildSourceGraph(
   files: readonly string[],
   violations: string[],
 ): Promise<SourceGraph> {
+  const brands = new Map<string, string>();
   const graph = new Map<string, Set<string>>(
     files.map((file) => [file, new Set<string>()]),
   );
@@ -296,10 +345,11 @@ async function buildSourceGraph(
           continue;
         }
 
-        for (const specifier of importsOf(
+        for (const specifier of scanSource(
           retained.sourceFile,
           file,
           violations,
+          brands,
         )) {
           const target = resolveImportTarget(file, specifier, violations);
           if (!target) {
@@ -560,6 +610,36 @@ test("folder structure, directory ownership, file extensions, and required files
   }
 
   expect(violations).toEqual([]);
+});
+
+test("Effect brands have a single definition across source files", async () => {
+  const api = new API({ cwd: ROOT });
+  const brands = new Map<string, string>();
+  const violations: string[] = [];
+  async function scan(file: string, code: string) {
+    const retained = await api.createSourceFile(join(ROOT, file), code);
+    try {
+      scanSource(retained.sourceFile, file, violations, brands);
+    } finally {
+      await retained.dispose();
+    }
+  }
+  try {
+    await scan(
+      "a.ts",
+      'import {Schema} from "effect"; Schema.String.pipe(Schema.brand("ProjectId"));',
+    );
+    await scan(
+      "b.ts",
+      'import {Schema as S} from "effect"; S.String.pipe(S.brand("ProjectId")); S.brand(key); unrelated.brand("ProjectId"); // S.brand("ProjectId")',
+    );
+    expect(violations).toEqual([
+      "duplicate-brand:ProjectId:a.ts:b.ts",
+      "nonliteral-brand:b.ts",
+    ]);
+  } finally {
+    await api.close();
+  }
 });
 
 test("AST dependency graph, boundaries, Rule of Three, cycles, and file size caps", async () => {

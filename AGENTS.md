@@ -8,6 +8,8 @@ Give each value with distinct business meaning, invariants or lifecycle its own 
 
 Decode at trust boundaries. Carry the decoded type through services, collections, persistence and callers. Keep wire formats stable. Derive types from schemas and construct computed values with checked constructors. Never assert a brand, widen a domain argument to satisfy a caller or treat a well-formed identifier as proof of authority. Check authorisation and freshness at runtime.
 
+Define each brand once per repository with a literal name using `Schema.brand` from the named `effect` import (an alias such as `S` is fine). Import the existing schema wherever that concept recurs. Give values with different invariants distinct names.
+
 For each new domain distinction, add a compile-time contract check and exercise invalid inputs and round trips. Extend the domain lint rule and its planted failures when a recurring name needs protection. See [domain checks](docs/quality.md#domain-values).
 
 ## Quality checks

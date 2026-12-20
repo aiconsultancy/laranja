@@ -103,6 +103,61 @@ const BASE_FIXTURES: readonly FixtureFile[] = [
 
 const PLANTED_CASES: readonly PlantedCase[] = [
   {
+    id: "domain-quoted",
+    path: "src/widgets/internal/domain-quoted.ts",
+    code: 'export class Example { readonly "projectId": string = "demo" }',
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-computed",
+    path: "src/widgets/internal/domain-computed.ts",
+    code: 'export interface Reader { ["projectId"]: number }',
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-readonly",
+    path: "src/widgets/internal/domain-readonly.ts",
+    code: "export interface Reader { projectId: readonly string[] }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-array",
+    path: "src/widgets/internal/domain-array.ts",
+    code: "export interface Reader { projectId: ReadonlyArray<number> }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-rest",
+    path: "src/widgets/internal/domain-rest.ts",
+    code: "export function lookup(...projectId: string[]) { return projectId }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-parameter",
+    path: "src/widgets/internal/domain-parameter.ts",
+    code: "export class Example { constructor(readonly projectId: string) {} }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-factory",
+    path: "src/widgets/internal/domain-factory.ts",
+    code: "export type Factory = new (projectId: string) => object",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-declare",
+    path: "src/widgets/internal/domain-declare.ts",
+    code: "export declare function read(projectId: string): void",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
+    id: "domain-abstract",
+    path: "src/widgets/internal/domain-abstract.ts",
+    code: "export abstract class Reader { abstract projectId: string }",
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+
+  {
     id: "primitive-domain-field",
     path: "src/widgets/internal/raw-field.ts",
     code: "export interface Target { readonly project: string }",
@@ -449,6 +504,10 @@ const PLANTED_CASES: readonly PlantedCase[] = [
 ];
 
 const VALID_CASES: readonly FixtureFile[] = [
+  {
+    path: "src/widgets/internal/typed-field.ts",
+    code: 'import { Schema } from "effect"; const projectId = "label"; const ProjectId = Schema.String.pipe(Schema.brand("ProjectId")); export interface Reader { [projectId]: string; readonly projectId: ReadonlyArray<typeof ProjectId.Type> }',
+  },
   {
     path: "src/adapters/allowed.ts",
     code: 'export const read = () => fetch("https://example.invalid");',
