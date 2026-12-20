@@ -22,6 +22,22 @@ For example, our [self-release test](self-release.md) starts with this proposal.
 | How do we test it? | Break owner sign-in while the health endpoint stays green. Recover with the dashboard offline and repeat after an interruption. |
 | What would convince us? | A matching release digest, an independently verified owner session and a recovery receipt showing one effective restoration. |
 
+## Preview one candidate locally
+
+Run the [compiled CLI](../README.md#try-a-local-preview-plan) in a trusted checkout. Try the [sample agreement](../examples/change.json) before supplying your own.
+
+```sh
+.local/bin/laranja preview examples/change.json --root examples/welcome --json
+```
+
+1. **Agree the outcome.** Supply a local UTF-8 JSON file up to 64 KiB, relative to the current directory or absolute. Use a short alphanumeric Change ID (hyphens and underscores allowed after the first character), a positive integer version, owner, intent, outcome, constraints, examples and evidence. Constraints can be empty. Include at least one example and one evidence item. The CLI rejects extra fields. Keep your agreed copy outside a candidate's control. The local CLI accepts the supplied agreement as input and cannot authenticate the owner or enforce amendment history.
+2. **Choose the candidate.** Pick a static root from `laranja plan`, relative to the repository root. Use `.` for a root site. The preview reads the committed, non-empty `index.html` and optional sibling `styles.css` directly from one Git snapshot. Each must be a regular file up to 16 MiB. Use a relative stylesheet link. Other files stay private. The CLI runs no build scripts. The browser policy blocks scripts, forms and remote styles. Only review content you trust.
+3. **Inspect the result.** The CLI binds to 127.0.0.1 on a random port and checks each served file over HTTP against its SHA-256 before printing the URL. Keep the process running while reviewing. Stop with Ctrl+C or SIGTERM. Treat the URL as private to the machine. Anyone on that machine with the URL can view the site. No cloud resources or credentials are required.
+
+An agent reads one JSON line on stdout and keeps the child process alive. The receipt contains the full proposal (keep logs private), its raw file SHA-256 in `proposalDigest`, the Git `head`, service `root`, `artifactDigest`, temporary `url` and `nextAction` of `review-outcome`. To reproduce the artefact digest, concatenate one line per file in the order above. Each line contains its filename, one space, the lowercase hex SHA-256 of its bytes and a newline. SHA-256 that UTF-8 manifest and encode as lowercase hex. The address and proposal are excluded from this content digest.
+
+Start another process for another candidate. Compare the same proposal digest and examples, even if a contributor reused the version number. Existing previews remain pinned when HEAD moves. A successful response proves byte delivery at startup only. Reviewers still need to assess the outcome. This local receipt grants no selection, promotion or release authority.
+
 ## Keep the agreement stable
 
 Bind each candidate and its evidence to a version of the agreed proposal. Authors can suggest amendments. Only an authorised decision can revise the agreement. Preserve the earlier version and reassess affected checks and approvals. A candidate cannot relax its own acceptance criteria or silently change the target after seeing results.

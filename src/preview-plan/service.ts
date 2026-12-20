@@ -1,10 +1,10 @@
 import { Context, Effect } from "effect";
 
-import type { PlanError } from "./errors.ts";
+import { PlanError } from "./errors.ts";
 import {
   type Candidate,
   type Plan,
-  type RepositoryPath,
+  RepositoryPath,
   type EntryIdentity,
   type Revision,
   type GitRef,
@@ -160,4 +160,23 @@ export const plan = Effect.fn("preview-plan.plan")(function* (
     unmatched: UnmatchedCount.make(diff?.unmatched ?? 0),
     services: describe(roots, current, prior, diff),
   } satisfies Plan;
+});
+
+/** Pin the asset identities in one snapshot, even if HEAD moves during the preview. */
+export const staticInputs = Effect.fn("preview-plan.staticInputs")(function* (
+  root: typeof ServiceRoot.Type,
+) {
+  const snapshot = yield* (yield* Snapshots).head;
+  if (discover(snapshot).get(root) !== "static")
+    return yield* PlanError.make({ phase: "static" });
+  const prefix = root === "." ? "" : root + "/";
+  const files = [];
+  for (const name of ["index.html", "styles.css"] as const) {
+    const path = RepositoryPath.make(prefix + name);
+    const entry = snapshot.files.get(path);
+    if (!entry && name === "styles.css") continue;
+    if (!entry?.regular) return yield* PlanError.make({ phase: "asset" });
+    files.push({ name, entryIdentity: entry.entryIdentity });
+  }
+  return { head: snapshot.revision, root, files };
 });

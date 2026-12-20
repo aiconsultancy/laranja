@@ -52,7 +52,7 @@ function checkout(run: (cwd: string, commit: () => string) => void) {
 function cli(cwd: string, ...args: string[]) {
   return Bun.spawnSync(
     [process.execPath, "--no-env-file", resolve("src/hosts/cli.ts"), ...args],
-    { cwd, env },
+    { cwd, env, timeout: 10000 },
   );
 }
 
@@ -241,6 +241,24 @@ test("explain the first matching path across local and shared changes on a named
           { root: "web", reason: "web/index.html" },
         ],
       });
+    }
+  });
+});
+
+test("preview rejects invalid agreements, Worker roots and symlink assets before listening", () => {
+  checkout((cwd, commit) => {
+    const proposal = resolve("examples/change.json");
+    symlinkSync("../edge/wrangler.jsonc", join(cwd, "web/styles.css"));
+    commit();
+    for (const [path, root, reason] of [
+      ["edge/wrangler.jsonc", "web", "proposal"],
+      [proposal, "edge", "static"],
+      [proposal, "web", "asset"],
+    ] as const) {
+      const result = cli(cwd, "preview", path, "--root", root, "--json");
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toBe("");
+      expect(result.stderr.toString()).toContain(reason);
     }
   });
 });

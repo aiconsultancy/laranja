@@ -23,6 +23,16 @@ bun run build:cli
 
 [Read the plan](docs/local-plan.md) to see which sites, Workers and packages a commit touches. This is a read-only estimate. It does not execute build scripts, deploy a preview or prove that tests passed.
 
+## Try a Change preview
+
+From the same checkout, open the sample [proposal](examples/change.json) and preview its committed welcome page.
+
+```sh
+.local/bin/laranja preview examples/change.json --root examples/welcome
+```
+
+Open the printed loopback URL and check whether someone on a phone can see how to resume their application. Press Ctrl+C to stop. Use `--json` for the [proposal, revision, verified artefact digest and next action](docs/changes.md#preview-one-candidate-locally). This first local preview supports static HTML and CSS.
+
 ## Bootstrap
 
 Try the [Bash bootstrap guide](docs/bootstrap.md) to check a first installation plan locally. The installer will hand control to a pinned release once one ships. Until then, `install` exits before downloading or provisioning anything.

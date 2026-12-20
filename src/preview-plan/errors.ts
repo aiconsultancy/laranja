@@ -1,5 +1,16 @@
 import { Schema } from "effect";
 
 export class PlanError extends Schema.TaggedError<PlanError>()("PlanError", {
-  phase: Schema.Literals(["arguments", "head", "base", "tree", "output"]),
+  phase: Schema.Literals([
+    "arguments",
+    "head",
+    "base",
+    "tree",
+    "output",
+    "proposal",
+    "static",
+    "asset",
+    "listen",
+    "verify",
+  ]),
 }) {}

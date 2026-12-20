@@ -17,22 +17,42 @@ const isEntry = Schema.is(EntryIdentity);
 const treeFailure = () => PlanError.make({ phase: "tree" });
 
 // Synchronous, bounded Git calls keep process ownership inside the CLI.
-function git(args: readonly string[], phase: PlanError["phase"]) {
+function gitBytes(args: readonly string[], phase: PlanError["phase"]) {
   return Effect.try({
     try: () =>
-      new TextDecoder("utf-8", { fatal: true }).decode(
-        execFileSync(
-          "git",
-          ["--no-pager", "--no-replace-objects", "--no-lazy-fetch", ...args],
-          {
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 15000,
-            maxBuffer: 16 * 1024 * 1024,
-          },
-        ),
+      execFileSync(
+        "git",
+        ["--no-pager", "--no-replace-objects", "--no-lazy-fetch", ...args],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 15000,
+          maxBuffer: 16 * 1024 * 1024,
+        },
       ),
     catch: () => PlanError.make({ phase }),
   });
+}
+
+function git(args: readonly string[], phase: PlanError["phase"]) {
+  return gitBytes(args, phase).pipe(
+    Effect.flatMap((bytes) =>
+      Effect.try({
+        try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        catch: () => PlanError.make({ phase }),
+      }),
+    ),
+  );
+}
+
+export function readAsset(entryIdentity: typeof EntryIdentity.Type) {
+  return gitBytes(
+    [
+      "cat-file",
+      "blob",
+      entryIdentity.slice(entryIdentity.lastIndexOf(" ") + 1),
+    ],
+    "asset",
+  );
 }
 
 const snapshot = Effect.fn("git.snapshot")(function* (

@@ -1,0 +1,217 @@
+import { createHash, randomBytes } from "node:crypto";
+import { openSync, closeSync, constants, fstatSync, readSync } from "node:fs";
+import { createServer, get, type Server } from "node:http";
+
+import { Console, Effect, Schema } from "effect";
+
+import {
+  PlanError,
+  PreviewReceipt,
+  Proposal,
+  ServiceRoot,
+  staticInputs,
+} from "../preview-plan/index.ts";
+import { readAsset } from "./git.ts";
+
+const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
+const hash = (bytes: Uint8Array | string) =>
+  createHash("sha256").update(bytes).digest("hex");
+const agreement = Effect.fn("preview.agreement")(function* (path: string) {
+  const invalid = () => failure("proposal");
+  const bytes = yield* Effect.acquireUseRelease(
+    Effect.try({
+      try: () =>
+        openSync(
+          path,
+          constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+        ),
+      catch: invalid,
+    }),
+    (fd) =>
+      Effect.try({
+        try: () => {
+          const stat = fstatSync(fd);
+          if (!stat.isFile() || stat.size > 65536) return;
+          const buffer = Buffer.alloc(stat.size + 1);
+          if (readSync(fd, buffer) !== stat.size) return;
+          return buffer.subarray(0, stat.size);
+        },
+        catch: invalid,
+      }),
+    (fd) => Effect.sync(() => closeSync(fd)),
+  );
+  if (!bytes) return yield* invalid();
+  const source = yield* Effect.try({
+    try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    catch: invalid,
+  });
+  const proposal = yield* Schema.decodeEffect(Schema.fromJsonString(Proposal))(
+    source,
+    { onExcessProperty: "error" },
+  ).pipe(Effect.mapError(invalid));
+  return { proposal, proposalDigest: hash(bytes) };
+});
+
+interface Asset {
+  readonly name: "index.html" | "styles.css";
+  readonly bytes: Uint8Array;
+}
+
+function listen(files: readonly Asset[]) {
+  return Effect.callback<{ server: Server; url: string }, PlanError>(
+    (resume) => {
+      const prefix = "/" + randomBytes(16).toString("hex") + "/";
+      const server = createServer((req, res) => {
+        const address = server.address();
+        const file = files.find(
+          (f) =>
+            req.url === prefix + f.name ||
+            (req.url === prefix && f.name === "index.html"),
+        );
+        if (
+          !address ||
+          typeof address === "string" ||
+          req.headers.host !== "127.0.0.1:" + String(address.port) ||
+          req.method !== "GET" ||
+          !file
+        ) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type":
+            file.name === "index.html"
+              ? "text/html; charset=utf-8"
+              : "text/css; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox allow-same-origin",
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+        });
+        res.end(file.bytes);
+      });
+      server.on("error", () => resume(Effect.fail(failure("listen"))));
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        if (!address || typeof address === "string") {
+          server.close();
+          resume(Effect.fail(failure("listen")));
+          return;
+        }
+        resume(
+          Effect.succeed({
+            server,
+            url: "http://127.0.0.1:" + String(address.port) + prefix,
+          }),
+        );
+      });
+    },
+  );
+}
+
+function verify(url: string, file: Asset) {
+  return Effect.callback<void, PlanError>((resume) => {
+    const fail = () => resume(Effect.fail(failure("verify")));
+    const request = get(
+      url + (file.name === "index.html" ? "" : file.name),
+      { agent: false },
+      (response) => {
+        const observed = createHash("sha256");
+        response.on("error", fail);
+        response.on("data", (chunk: Buffer) => observed.update(chunk));
+        response.on("end", () => {
+          if (
+            response.statusCode === 200 &&
+            observed.digest("hex") === hash(file.bytes)
+          )
+            resume(Effect.void);
+          else fail();
+        });
+      },
+    );
+    request.on("error", fail);
+    return Effect.sync(() => {
+      request.destroy();
+    });
+  }).pipe(
+    Effect.timeout("5 seconds"),
+    Effect.mapError(() => failure("verify")),
+  );
+}
+
+const waitForStop = Effect.callback<void>((resume) => {
+  const stop = () => resume(Effect.void);
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  return Effect.sync(() => {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  });
+});
+
+const display = (value: string) =>
+  value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
+
+export const preview = Effect.fn("cli.preview")(function* (
+  args: readonly string[],
+) {
+  const [, path, flag, root, format] = args;
+  if (
+    !path ||
+    flag !== "--root" ||
+    args.length > 5 ||
+    (format !== undefined && format !== "--json")
+  )
+    return yield* failure("arguments");
+  const selected = yield* Schema.decodeUnknownEffect(ServiceRoot)(root).pipe(
+    Effect.mapError(() => failure("arguments")),
+  );
+  const change = yield* agreement(path);
+  const inputs = yield* staticInputs(selected);
+  const files = yield* Effect.forEach(inputs.files, ({ name, entryIdentity }) =>
+    readAsset(entryIdentity).pipe(Effect.map((bytes) => ({ name, bytes }))),
+  );
+  if (!files[0]?.bytes.length) return yield* failure("asset");
+  const artifactDigest = hash(
+    files.map((f) => f.name + " " + hash(f.bytes) + "\n").join(""),
+  );
+  const { url } = yield* Effect.acquireRelease(listen(files), ({ server }) =>
+    Effect.sync(() => {
+      server.close();
+      server.closeAllConnections();
+    }),
+  );
+  yield* Effect.forEach(files, (file) => verify(url, file));
+  const receipt = yield* Schema.decodeEffect(PreviewReceipt)({
+    ...change,
+    head: inputs.head,
+    root: selected,
+    artifactDigest,
+    url,
+    nextAction: "review-outcome",
+  }).pipe(Effect.mapError(() => failure("output")));
+  const json = yield* Schema.encodeEffect(
+    Schema.fromJsonString(PreviewReceipt),
+  )(receipt).pipe(Effect.mapError(() => failure("output")));
+  yield* Console.log(
+    format
+      ? json
+      : [
+          change.proposal.changeId +
+            " v" +
+            String(change.proposal.version) +
+            " · " +
+            display(change.proposal.outcome),
+          ...change.proposal.evidence.map(
+            (item) => "Review · " + display(item),
+          ),
+          "Preview " + url,
+          "Revision " + inputs.head,
+          "SHA-256 " + artifactDigest,
+          "Review the outcome against the proposal. Ctrl+C stops the preview.",
+        ].join("\n"),
+  );
+  yield* waitForStop;
+}, Effect.scoped);

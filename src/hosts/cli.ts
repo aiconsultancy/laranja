@@ -2,14 +2,23 @@ import { Console, Effect, Schema } from "effect";
 
 import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
 import { localGit } from "./git.ts";
+import { preview } from "./preview.ts";
 
-const usage = "Usage: laranja plan [--base <revision>] [--json]";
+const usage =
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--json]";
 const instructions = {
   arguments: usage,
+  proposal:
+    "Cannot read proposal. Supply a valid local JSON agreement up to 64 KiB. See examples/change.json.",
+  static: "Choose a committed static site root from laranja plan.",
+  asset:
+    "Cannot read a regular committed asset. Check non-empty index.html and optional styles.css (16 MiB each).",
+  listen: "Cannot start a loopback preview.",
+  verify: "Preview failed its HTTP content check.",
   head: "Cannot resolve HEAD. Check Git supports --no-lazy-fetch and the repository has a commit. Each Git call has a 15-second timeout.",
   base: "Cannot resolve the base commit. Check the revision and local history.",
   tree: "Cannot read a complete Git tree. Check object availability, size and path encoding.",
-  output: "Cannot encode the preview plan.",
+  output: "Cannot encode the preview result.",
 };
 const invalid = () => PlanError.make({ phase: "arguments" });
 const parse = Effect.fn("cli.parse")(function* (args: readonly string[]) {
@@ -52,6 +61,7 @@ function render(result: Plan) {
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
+  if (args[0] === "preview") return yield* preview(args);
   const { base, json } = yield* parse(args);
   const result = yield* plan(base);
   if (!json) return yield* Console.log(render(result));
