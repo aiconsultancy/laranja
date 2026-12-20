@@ -233,65 +233,24 @@ function matchRunOrLaunchRef(
   return undefined;
 }
 
-function isRunCallExpression(
+// A test may return the promise that executes its assertions. Other async
+// work belongs in a block with an explicit await.
+function runsTest(
   expr: ESTree.Expression,
   bindings: EffectImportBindings,
 ): boolean {
-  const unwrapped = unwrapExpression(expr);
-  if (unwrapped.type !== "CallExpression") {
+  const call = unwrapExpression(expr);
+  if (call.type !== "CallExpression" || call.callee.type === "Super")
     return false;
-  }
-  if (
-    unwrapped.callee.type !== "Super" &&
-    matchRunOrLaunchRef(unwrapped.callee, bindings)?.kind === "run"
-  ) {
-    return true;
-  }
-  if (
-    unwrapped.callee.type === "MemberExpression" &&
-    memberPropertyName(unwrapped.callee) === "pipe"
-  ) {
-    return unwrapped.arguments.some(
-      (arg) =>
-        arg.type !== "SpreadElement" &&
-        (matchRunOrLaunchRef(arg, bindings)?.kind === "run" ||
-          isRunCallExpression(arg, bindings)),
-    );
-  }
-  return false;
-}
-
-function isNonRunEffectExpression(
-  expr: ESTree.Expression,
-  bindings: EffectImportBindings,
-): boolean {
-  const unwrapped = unwrapExpression(expr);
-  if (unwrapped.type !== "CallExpression") {
-    return false;
-  }
-  if (isRunCallExpression(unwrapped, bindings)) {
-    return false;
-  }
-  if (unwrapped.callee.type !== "MemberExpression") {
-    return false;
-  }
-  const prop = memberPropertyName(unwrapped.callee);
-  if (prop === "pipe") {
-    if (unwrapped.callee.object.type === "Super") {
-      return false;
-    }
-    return isNonRunEffectExpression(unwrapped.callee.object, bindings);
-  }
-  return (
-    prop !== undefined &&
-    !RUN_METHODS.has(prop) &&
-    isNamespaceRef(
-      unwrapped.callee.object,
-      bindings.effectNamespaces,
-      "Effect",
-      bindings.rootNamespaces,
-    )
-  );
+  const last = call.arguments.at(-1);
+  const runner =
+    call.callee.type === "MemberExpression" &&
+    memberPropertyName(call.callee) === "pipe" &&
+    last &&
+    last.type !== "SpreadElement"
+      ? last
+      : call.callee;
+  return matchRunOrLaunchRef(runner, bindings)?.name === "runPromise";
 }
 
 function collectReturnsInStatement(
@@ -774,28 +733,17 @@ const testReturnsPromise = defineRule({
       if (callee.type === "Identifier") {
         return testBindings.has(callee.name);
       }
-      if (callee.type !== "MemberExpression") {
-        return false;
+      // Follow conditional and parameterised calls such as test.if(x).each(rows).
+      if (callee.type === "CallExpression") return isTestCallee(callee.callee);
+      if (callee.type !== "MemberExpression") return false;
+      const name = memberPropertyName(callee);
+      if (
+        callee.object.type === "Identifier" &&
+        bunTestNamespaces.has(callee.object.name)
+      ) {
+        return name === "test" || name === "it";
       }
-      if (callee.object.type === "Identifier") {
-        if (testBindings.has(callee.object.name)) {
-          return true;
-        }
-        const prop = memberPropertyName(callee);
-        return (
-          bunTestNamespaces.has(callee.object.name) &&
-          (prop === "test" || prop === "it")
-        );
-      }
-      if (callee.object.type === "MemberExpression") {
-        const mid = memberPropertyName(callee.object);
-        return (
-          callee.object.object.type === "Identifier" &&
-          bunTestNamespaces.has(callee.object.object.name) &&
-          (mid === "test" || mid === "it")
-        );
-      }
-      return false;
+      return isTestCallee(callee.object);
     }
 
     return {
@@ -819,7 +767,7 @@ const testReturnsPromise = defineRule({
         if (testBindings.size === 0 && bunTestNamespaces.size === 0) {
           return;
         }
-        if (!isTestCallee(node.callee)) {
+        if (node.arguments.length < 2 || !isTestCallee(node.callee)) {
           return;
         }
         const callback = node.arguments.find(
@@ -828,20 +776,19 @@ const testReturnsPromise = defineRule({
             arg.type === "FunctionExpression",
         );
         if (!callback) {
+          context.report({
+            node,
+            message:
+              "Use an inline test callback so its return value can be checked.",
+          });
           return;
         }
         const body = callback.body;
         if (!body) {
           return;
         }
-        // Bun types catch a synchronous Effect return. Async callbacks can
-        // conceal it in Promise<Effect>, even when the value is imported.
-        const unexecuted = (value: ESTree.Expression) =>
-          callback.async
-            ? !isRunCallExpression(value, bindings)
-            : isNonRunEffectExpression(value, bindings);
         if (body.type !== "BlockStatement") {
-          if (unexecuted(body)) {
+          if (!runsTest(body, bindings)) {
             context.report({
               node: body,
               message:
@@ -853,7 +800,7 @@ const testReturnsPromise = defineRule({
         const returns: ESTree.ReturnStatement[] = [];
         collectReturnsInStatement(body, returns);
         for (const stmt of returns) {
-          if (stmt.argument !== null && unexecuted(stmt.argument)) {
+          if (stmt.argument !== null && !runsTest(stmt.argument, bindings)) {
             context.report({
               node: stmt,
               message:

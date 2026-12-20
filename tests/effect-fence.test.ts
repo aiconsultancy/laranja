@@ -315,6 +315,36 @@ const PLANTED_CASES: readonly PlantedCase[] = [
     expectRules: ["effect-af(test-returns-promise)"],
   },
   {
+    id: "named-callback-returns-effect",
+    path: "tests/named.test.ts",
+    code: 'import { test } from "bun:test"; import { check } from "./check.ts"; const body = async () => check; test("not run", body);',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
+    id: "promise-wrapped-effect",
+    path: "tests/wrapped.test.ts",
+    code: 'import { it } from "bun:test"; import { check } from "./check.ts"; it("not run", () => Promise.resolve(check));',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
+    id: "parameterised-callback-returns-effect",
+    path: "tests/rows.test.ts",
+    code: 'import { test } from "bun:test"; import { check } from "./check.ts"; test.each([1])("not run", async () => check);',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
+    id: "ignored-runPromiseExit",
+    path: "tests/runPromiseExit.test.ts",
+    code: 'import { test } from "bun:test"; import { Effect } from "effect"; import { check } from "./check.ts"; test("ignored failure", async () => Effect.runPromiseExit(check));',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
+    id: "ignored-runFork",
+    path: "tests/runFork.test.ts",
+    code: 'import { test } from "bun:test"; import { Effect } from "effect"; import { check } from "./check.ts"; test("ignored failure", async () => Effect.runFork(check));',
+    expectRules: ["effect-af(test-returns-promise)"],
+  },
+  {
     id: "interruption-predicate",
     path: "src/widgets/internal/interrupted.ts",
     code: 'import { Effect } from "effect"; export const ignored = Effect.interrupt.pipe(Effect.catchCauseIf(() => true, () => Effect.void));',
@@ -379,6 +409,7 @@ const VALID_CASES: readonly FixtureFile[] = [
     path: "src/widgets/internal/n01-valid-catch-cause.ts",
     code: [
       'import { Cause, Effect } from "effect";',
+      "export const guarded = Effect.catchCauseIf(Effect.void, (cause) => !Cause.hasInterruptsOnly(cause), () => Effect.void);",
       "export const safe = (eff: Effect.Effect<number, string>) =>",
       "  eff.pipe(",
       "    Effect.catchCauseIf(",
@@ -413,7 +444,11 @@ const VALID_CASES: readonly FixtureFile[] = [
   },
   {
     path: "tests/executes.test.ts",
-    code: 'import { test } from "bun:test"; import { Effect } from "effect"; import { check } from "./check.ts"; test("run", () => Effect.runPromise(check));',
+    code: 'import { test } from "bun:test"; import { Effect } from "effect"; import { check } from "./check.ts"; test("run", () => Effect.runPromise(check)); test("async run", async () => Effect.runPromise(check));',
+  },
+  {
+    path: "tests/awaited.test.ts",
+    code: 'import { test } from "bun:test"; import { Effect } from "effect"; import { check } from "./check.ts"; test("run", async () => { await Effect.runPromise(check); });',
   },
   {
     path: "tests/n04-valid.test.ts",
