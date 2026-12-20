@@ -29,6 +29,6 @@ The planner reads names, modes and object IDs from Git. It does not open the pro
 
 Changed files count towards every containing candidate, including a root package. Changes to package.json, laranja.yaml or a recognised Bun, npm, pnpm or Yarn lockfile at the repository root select all candidates. Deleted files, renames and changes of executable mode count. A symlink cannot declare a service. Git submodules are compared by recorded revision only.
 
-`unmatched` counts changed paths outside the detected roots and shared inputs. Check for cross-service dependencies even when the count is zero. This first planner cannot infer workspace imports, custom shared inputs or whether documentation feeds a build. Never use it to skip a required check or authorise a release.
+`unmatched` counts changed paths outside the detected roots and shared inputs. In a repository with no detected services, a root lockfile alone yields zero unmatched paths and no service rows. Check for cross-service dependencies even when the count is zero. This first planner cannot infer workspace imports, custom shared inputs or whether documentation feeds a build. Never use it to skip a required check or authorise a release.
 
 Each Git command has a 15-second timeout. The CLI expects complete local trees, valid UTF-8 paths without control, format or line separator characters or backslashes, and at most 16 MiB of tree output per revision. It uses the local Git executable and configuration. It is an inspection tool for trusted checkouts, separate from the bootstrap installer.

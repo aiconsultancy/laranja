@@ -80,7 +80,7 @@ function changes(head: Snapshot, base: Snapshot, roots: ReadonlySet<string>) {
       base.files.get(path)?.entryIdentity
     )
       continue;
-    if (roots.size && shared.includes(path)) {
+    if (shared.includes(path)) {
       for (const root of roots) {
         reasons.set(root, reasons.get(root) ?? path);
       }
