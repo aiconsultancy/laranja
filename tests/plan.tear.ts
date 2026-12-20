@@ -40,9 +40,14 @@ type Action = { op: keyof typeof paths };
 const repo = host<string, Action, null, Plan | null>({
   open() {
     const cwd = mkdtempSync(join(tmpdir(), "plan-tear-"));
-    git(cwd, "init", "-q", "-b", "main");
-    commit(cwd);
-    return cwd;
+    try {
+      git(cwd, "init", "-q", "-b", "main");
+      commit(cwd);
+      return cwd;
+    } catch (cause) {
+      rmSync(cwd, { recursive: true, force: true });
+      throw cause;
+    }
   },
   act(cwd, a) {
     const path = join(cwd, paths[a.op]);
