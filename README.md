@@ -4,7 +4,9 @@
 
 An open-source deployment platform for humans and agents, from [AICD](https://aicd.io).
 
-Laranja is in the design phase. There is no installable release yet.
+**Our v1 milestone is to [build Laranja on Laranja](docs/self-release.md).** Install the first release once, then use it to build, preview and ship the next one from this public repository. An independent updater must still be able to recover the installation if sign-in breaks.
+
+Development is under way. There is no installable release yet.
 
 ## Bootstrap
 
@@ -56,16 +58,17 @@ A release stamp would require complete passing evidence for the selected main re
 
 **Current repository rules.** Every PR here still requires an up-to-date branch, [merge-candidate CI](docs/quality.md#test-the-merge-candidate-once) and the existing review declarations. Optimistic merging is a product proposal only.
 
-## First milestone
+## What our first release must prove
 
 - Build a trusted commit and give it a preview URL without requiring GitHub Actions.
 - Show which versions are running in each environment.
 - Promote the tested artefacts after the required checks and approvals.
-- Verify the live application and support rollback to a retained release.
+- Verify the live application and recover a compatible release with the dashboard and API offline.
+- Repeat from a clean public checkout without any private source or build scripts.
 
 ## Release design
 
-Read the [Alchemy.Domain trial](docs/alchemy-domain.md) for a proposed way to enforce release decisions, independent approvals and recovery.
+The [Alchemy.Domain trial](docs/alchemy-domain.md) explains how we plan to enforce release decisions, independent approvals and recovery in v1.
 
 ## Development checks
 
