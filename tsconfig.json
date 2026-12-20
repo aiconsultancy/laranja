@@ -33,5 +33,5 @@
     "*.cts",
     "*.tsx"
   ],
-  "exclude": ["oxlint.config.ts", "oxfmt.config.ts"]
+  "exclude": ["src/hosts", "oxlint.config.ts", "oxfmt.config.ts"]
 }

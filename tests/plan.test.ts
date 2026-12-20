@@ -1,0 +1,206 @@
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdtempSync,
+  symlinkSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const env = {
+  PATH: process.env["PATH"],
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+};
+function checkout(run: (cwd: string, commit: () => string) => void) {
+  const cwd = mkdtempSync(join(tmpdir(), "laranja-plan-"));
+  function git(...args: string[]) {
+    return execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+  }
+  function commit() {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Example",
+      "-c",
+      "user.email=dev@example.org",
+      "-c",
+      "commit.gpgSign=false",
+      "commit",
+      "-qm",
+      "example",
+    );
+    return git("rev-parse", "HEAD");
+  }
+  try {
+    git("init", "-q");
+    git("config", "core.filemode", "true");
+    mkdirSync(join(cwd, "web"));
+    mkdirSync(join(cwd, "edge"));
+    writeFileSync(join(cwd, "web/index.html"), "welcome");
+    writeFileSync(join(cwd, "edge/wrangler.jsonc"), "{}");
+    run(cwd, commit);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+function cli(cwd: string, ...args: string[]) {
+  return Bun.spawnSync(
+    [process.execPath, "--no-env-file", resolve("src/hosts/cli.ts"), ...args],
+    { cwd, env },
+  );
+}
+
+test("plan uses committed objects, pins both commits and explains each decision", () => {
+  checkout((cwd, commit) => {
+    const base = commit();
+    writeFileSync(join(cwd, "web/index.html"), "hello");
+    const head = commit();
+    writeFileSync(join(cwd, "edge/wrangler.jsonc"), "ignored");
+    const result = cli(cwd, "plan", "--json", "--base", base);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toEqual({
+      advisory: true,
+      head,
+      base,
+      unmatched: 0,
+      services: [
+        { root: "edge", kind: "worker", action: "unchanged", reason: null },
+        {
+          root: "web",
+          kind: "static",
+          action: "preview",
+          reason: "web/index.html",
+        },
+      ],
+    });
+    const text = cli(cwd, "plan", "--base", base).stdout.toString();
+    expect(text).toContain("web/index.html");
+    expect(text).toContain("unchanged");
+  });
+});
+
+test("first import, shared locks, removed roots and docs-only changes", () => {
+  checkout((cwd, commit) => {
+    const start = commit();
+    expect(cli(cwd, "plan").stdout.toString()).toContain("worker");
+    writeFileSync(join(cwd, "notes.md"), "docs");
+    const docs = commit();
+    const diff = (base: string): unknown =>
+      JSON.parse(cli(cwd, "plan", "--base", base, "--json").stdout.toString());
+    expect(diff(start)).toMatchObject({
+      unmatched: 1,
+      services: [{ action: "unchanged" }, { action: "unchanged" }],
+    });
+    writeFileSync(join(cwd, "bun.lock"), "change");
+    const locked = commit();
+    expect(diff(docs)).toMatchObject({
+      services: [
+        { action: "preview", reason: "bun.lock" },
+        { action: "preview", reason: "bun.lock" },
+      ],
+    });
+    rmSync(join(cwd, "edge/wrangler.jsonc"));
+    commit();
+    expect(diff(locked)).toMatchObject({
+      services: [{ action: "review", kind: "worker" }, { action: "unchanged" }],
+    });
+  });
+});
+
+test("reject a missing or option-like base without defaulting to a full plan", () => {
+  checkout((cwd, commit) => {
+    commit();
+    for (const args of [
+      ["--base"],
+      ["--base", "--help"],
+      ["--base", "unknown"],
+      ["--bases", "main"],
+      ["--json", "--json"],
+    ]) {
+      const result = cli(cwd, "plan", "--json", ...args);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toMatch(
+        /Usage: laranja|Cannot resolve the base/,
+      );
+      expect(result.stdout.toString()).toBe("");
+      expect(result.stderr.toString()).not.toContain(cwd);
+    }
+  });
+});
+
+test("do not confuse siblings, follow symlinks or suggest a changed kind as deployable", () => {
+  checkout((cwd, commit) => {
+    const base = commit();
+    mkdirSync(join(cwd, "web-app"));
+    writeFileSync(join(cwd, "web-app/index.html"), "new");
+    symlinkSync("../web/index.html", join(cwd, "index.html"));
+    writeFileSync(join(cwd, "edge/index.html"), "fallback");
+    rmSync(join(cwd, "edge/wrangler.jsonc"));
+    commit();
+    const result = cli(cwd, "plan", "--json", "--base", base);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      services: [
+        { root: "edge", kind: "worker", action: "review" },
+        { root: "web", kind: "static", action: "unchanged" },
+        { root: "web-app", kind: "static", action: "preview" },
+      ],
+    });
+  });
+});
+
+test("reject control characters in committed paths without echoing them", () => {
+  checkout((cwd, commit) => {
+    writeFileSync(join(cwd, "web/unsafe\nname"), "hidden");
+    commit();
+    const result = cli(cwd, "plan");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString()).toContain("Git tree");
+    expect(result.stderr.toString()).not.toContain("unsafe");
+  });
+});
+
+test("package workspaces include nested changes once and compare modes as well as content", () => {
+  checkout((cwd, commit) => {
+    writeFileSync(join(cwd, "package.json"), '{"scripts":{"build":"exit 1"}}');
+    writeFileSync(join(cwd, "web/package.json"), "{}");
+    writeFileSync(join(cwd, "edge/package.json"), "{}");
+    const base = commit();
+    chmodSync(join(cwd, "web/index.html"), 0o755);
+    commit();
+    const result = cli(join(cwd, "web"), "plan", "--json", "--base", base);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      advisory: true,
+      services: [
+        {
+          root: ".",
+          kind: "package",
+          action: "preview",
+          reason: "web/index.html",
+        },
+        { root: "edge", kind: "worker", action: "unchanged" },
+        {
+          root: "web",
+          kind: "package",
+          action: "preview",
+          reason: "web/index.html",
+        },
+      ],
+    });
+    const same = cli(cwd, "plan", "--json", "--base", "HEAD");
+    expect(JSON.parse(same.stdout.toString())).toMatchObject({
+      services: [
+        { action: "unchanged" },
+        { action: "unchanged" },
+        { action: "unchanged" },
+      ],
+    });
+  });
+});

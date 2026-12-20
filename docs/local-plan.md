@@ -1,0 +1,34 @@
+# Which services did this change touch?
+
+Build the [local CLI](../README.md#try-a-local-preview-plan) on macOS or Linux using the pinned Bun version. Copy the executable to your preferred location. It only needs a recent Git supporting `--no-lazy-fetch` at runtime. Run it in a trusted local Git checkout, including a subdirectory.
+
+```sh
+laranja plan
+laranja plan --base origin/main
+laranja plan --base HEAD~1 --json
+```
+
+The first command lists candidates at the committed HEAD. The other commands compare two committed trees directly. The CLI resolves a local revision such as a full commit ID, branch or parent. It never fetches missing history. Use an exact base commit for reproducible comparisons, especially when your branch and main have diverged. Staged and uncommitted edits are excluded.
+
+For a change to a site alongside a Worker, the service rows might read
+
+```text
+unchanged  edge (worker)
+preview  web (static) · web/index.html
+```
+
+- **preview** suggests inspecting a candidate. The reason is the first matching changed path in sorted order. A first import lists all candidates without a changed path.
+- **unchanged** means no matching path changed. This does not establish that a cached build or test result is valid.
+- **review** identifies a removed root or a change in its detected kind. The row shows the previous kind. Confirm the intended replacement before acting.
+
+The JSON output contains `advisory: true`, `head`, `base`, `unmatched` and `services`. Each service has a root relative to the repository, a kind, an action and a nullable reason. The root directory is `.`. A missing base, invalid option or unreadable tree exits non-zero with a diagnostic on stderr and no plan on stdout. Omit the base option for first import.
+
+## How matching works
+
+The planner reads names, modes and object IDs from Git. It does not open the project files. A regular Wrangler TOML, JSON or JSONC marker takes precedence over package.json, which takes precedence over index.html. Generated dist, node_modules and .git directories are excluded from discovery. A package might be a library or a workspace rather than an application.
+
+Changed files count towards every containing candidate, including a root package. Changes to package.json, laranja.yaml or a recognised Bun, npm, pnpm or Yarn lockfile at the repository root select all candidates. Deleted files, renames and changes of executable mode count. A symlink cannot declare a service. Git submodules are compared by recorded revision only.
+
+`unmatched` counts changed paths outside the detected roots and shared inputs. Check for cross-service dependencies even when the count is zero. This first planner cannot infer workspace imports, custom shared inputs or whether documentation feeds a build. Never use it to skip a required check or authorise a release.
+
+The CLI expects complete local trees, valid UTF-8 paths without control, format or line separator characters or backslashes, and at most 16 MiB of tree output per revision. It uses the local Git executable and configuration. It is an inspection tool for trusted checkouts, separate from the bootstrap installer.

@@ -12,7 +12,7 @@
   "maxNonBlankLines": 1000,
   "softLineLimit": 500,
   "rootAllowed": [],
-  "hostBridges": [],
+  "hostBridges": ["src/hosts/cli.ts"],
   "slices": {
     "core": {
       "layer": "core",
@@ -33,7 +33,14 @@
       "dir": "src/hosts",
       "required": [],
       "public": [],
-      "neighbours": ["core", "adapters"]
+      "neighbours": ["core", "adapters", "preview-plan"]
+    },
+    "preview-plan": {
+      "layer": "slices",
+      "dir": "src/preview-plan",
+      "required": ["index.ts", "schemas.ts", "service.ts", "errors.ts"],
+      "public": ["src/preview-plan/index.ts"],
+      "neighbours": []
     }
   }
 }
