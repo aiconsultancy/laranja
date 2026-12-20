@@ -46,7 +46,7 @@ The initial installation reserves one named owner. Verify the [Cloudflare Access
 
 ## How Laranja manages itself
 
-The [v1 self-release test](self-release.md) starts where installation ends. The installed version builds its successor from the public repository. A protected updater can restore service even if this installation cannot accept requests.
+The [v1 self-release test](self-release.md) starts where installation ends. The installed version builds its successor from the public repository. A protected updater must be able to restore service even if this installation cannot accept requests.
 
 The Platform team sees Laranja alongside other projects. It can review a pinned update, stage it, inspect the plan, approve, watch health and restore a retained compatible release. The dashboard, CLI and MCP share one policy and audit record. Treat Laranja as protected by default. An agent cannot approve its own change or use a project deployment to change Access, grant itself permissions or delete the recovery path.
 

@@ -68,7 +68,7 @@ A release stamp would require complete passing evidence for the selected main re
 
 ## Release design
 
-The [Alchemy.Domain trial](docs/alchemy-domain.md) explains how we plan to enforce release decisions, independent approvals and recovery in v1.
+The [Alchemy.Domain design](docs/alchemy-domain.md) explains how we plan to enforce release decisions, independent approvals and recovery in v1.
 
 ## Development checks
 
