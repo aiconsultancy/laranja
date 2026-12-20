@@ -113,6 +113,24 @@ test("first import, shared locks, removed roots and docs-only changes", () => {
   });
 });
 
+test("without services only non-shared paths are unmatched", () => {
+  checkout((cwd, commit) => {
+    rmSync(join(cwd, "web/index.html"));
+    rmSync(join(cwd, "edge/wrangler.jsonc"));
+    writeFileSync(join(cwd, "README.md"), "first");
+    const base = commit();
+    writeFileSync(join(cwd, "bun.lock"), "lock");
+    writeFileSync(join(cwd, "README.md"), "second");
+    commit();
+    const result = cli(cwd, "plan", "--json", "--base", base);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      services: [],
+      unmatched: 1,
+    });
+  });
+});
+
 test("reject a missing or option-like base without defaulting to a full plan", () => {
   checkout((cwd, commit) => {
     commit();
