@@ -1,0 +1,10 @@
+{
+  "changeId": "C-24",
+  "version": 1,
+  "owner": "Platform",
+  "intent": "Help people pick up a saved application.",
+  "outcome": "Returning applicants can tell how to resume on a different device.",
+  "constraints": ["Keep personal details off the welcome screen."],
+  "examples": ["After 24 hours, open the welcome page on a second device."],
+  "evidence": ["Check the instructions on a narrow screen."]
+}
