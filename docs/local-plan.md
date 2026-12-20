@@ -8,7 +8,7 @@ laranja plan --base origin/main
 laranja plan --base HEAD~1 --json
 ```
 
-The first command lists candidates at the committed HEAD. The other commands compare two committed trees directly. The CLI resolves a local revision such as a full commit ID, branch or parent. It never fetches missing history. Use an exact base commit for reproducible comparisons, especially when your branch and main have diverged. Staged and uncommitted edits are excluded.
+The first command lists candidates at the committed HEAD. The other commands compare two committed trees directly. The CLI resolves a local revision such as a full commit ID, branch or parent. Use branch names, tags, commit IDs or parent expressions. Options, colon syntax and reflog selectors are excluded. It never fetches missing history. Use an exact base commit for reproducible comparisons, especially when your branch and main have diverged. Staged and uncommitted edits are excluded.
 
 For a change to a site alongside a Worker, the service rows might read
 
@@ -17,7 +17,7 @@ unchanged  edge (worker)
 preview  web (static) · web/index.html
 ```
 
-- **preview** suggests inspecting a candidate. The reason is the first matching changed path in sorted order. A first import lists all candidates without a changed path.
+- **preview** suggests inspecting a candidate. The reason is the first matching changed path in UTF-16 code unit order. A first import lists all candidates without a changed path.
 - **unchanged** means no matching path changed. This does not establish that a cached build or test result is valid.
 - **review** identifies a removed root or a change in its detected kind. The row shows the previous kind. Confirm the intended replacement before acting.
 
@@ -31,4 +31,4 @@ Changed files count towards every containing candidate, including a root package
 
 `unmatched` counts changed paths outside the detected roots and shared inputs. Check for cross-service dependencies even when the count is zero. This first planner cannot infer workspace imports, custom shared inputs or whether documentation feeds a build. Never use it to skip a required check or authorise a release.
 
-The CLI expects complete local trees, valid UTF-8 paths without control, format or line separator characters or backslashes, and at most 16 MiB of tree output per revision. It uses the local Git executable and configuration. It is an inspection tool for trusted checkouts, separate from the bootstrap installer.
+Each Git command has a 15-second timeout. The CLI expects complete local trees, valid UTF-8 paths without control, format or line separator characters or backslashes, and at most 16 MiB of tree output per revision. It uses the local Git executable and configuration. It is an inspection tool for trusted checkouts, separate from the bootstrap installer.

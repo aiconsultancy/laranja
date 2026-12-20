@@ -6,7 +6,7 @@ import { localGit } from "./git.ts";
 const usage = "Usage: laranja plan [--base <revision>] [--json]";
 const instructions = {
   arguments: usage,
-  head: "Cannot resolve HEAD. Run in a local Git repository with a commit.",
+  head: "Cannot resolve HEAD. Check Git supports --no-lazy-fetch and the repository has a commit. Each Git call has a 15-second timeout.",
   base: "Cannot resolve the base commit. Check the revision and local history.",
   tree: "Cannot read a complete Git tree. Check object availability, size and path encoding.",
   output: "Cannot encode the preview plan.",
