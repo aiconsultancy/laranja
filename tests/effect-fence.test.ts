@@ -115,6 +115,12 @@ const PLANTED_CASES: readonly PlantedCase[] = [
     expectRules: ["effect-af(no-primitive-domain)"],
   },
   {
+    id: "domain-template",
+    path: "src/widgets/internal/domain-template.ts",
+    code: 'export class Reader { [`projectId`]: string = "demo" }',
+    expectRules: ["effect-af(no-primitive-domain)"],
+  },
+  {
     id: "domain-readonly",
     path: "src/widgets/internal/domain-readonly.ts",
     code: "export interface Reader { projectId: readonly string[] }",

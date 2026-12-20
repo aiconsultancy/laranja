@@ -1323,6 +1323,11 @@ const noPrimitiveDomain = defineRule({
         check(node, key.name, node.typeAnnotation?.typeAnnotation);
       if (key.type === "Literal" && typeof key.value === "string")
         check(node, key.value, node.typeAnnotation?.typeAnnotation);
+      if (key.type === "TemplateLiteral" && key.expressions.length === 0) {
+        const name = key.quasis[0]?.value.cooked;
+        if (typeof name === "string")
+          check(node, name, node.typeAnnotation?.typeAnnotation);
+      }
     }
     function parameters(
       node:
