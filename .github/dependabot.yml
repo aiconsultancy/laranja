@@ -1,0 +1,55 @@
+version: 2
+
+updates:
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: daily
+      time: "07:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 1
+      exclude:
+        - bun
+        - "@types/bun"
+        - bun-types
+        - effect
+        - "@effect/*"
+        - tsrs
+        - "@tsrs/*"
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      effect-toolchain:
+        patterns:
+          - "effect"
+          - "@effect/*"
+          - "tsrs"
+          - "@tsrs/*"
+          - "oxlint"
+          - "@oxlint/*"
+          - "oxfmt"
+          - "typescript"
+      dependencies:
+        patterns: ["*"]
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+      time: "07:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 1
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]

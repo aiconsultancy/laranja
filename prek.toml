@@ -1,0 +1,42 @@
+minimum_prek_version = "0.6.1"
+default_stages = ["pre-commit"]
+default_install_hook_types = ["pre-commit"]
+fail_fast = true
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-merge-conflict" },
+  { id = "check-case-conflict" },
+  { id = "check-symlinks" },
+  { id = "check-added-large-files", args = ["--maxkb=1024"] },
+  { id = "detect-private-key" },
+  { id = "check-toml" },
+  { id = "check-yaml" },
+]
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "gitleaks"
+name = "Detect secrets in the Git index"
+entry = """
+set -eu
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT HUP INT TERM
+git checkout-index --all --prefix="$snapshot/"
+mise exec -- gitleaks dir --redact --no-banner "$snapshot"
+"""
+shell = "sh"
+language = "system"
+pass_filenames = false
+always_run = true
+
+[[repos.hooks]]
+id = "workflow-lint"
+name = "GitHub Actions validation"
+entry = "mise run workflow-check"
+files = "^\\.github/"
+language = "system"
+pass_filenames = false

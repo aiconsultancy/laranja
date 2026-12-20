@@ -1,0 +1,39 @@
+{
+  "layers": [
+    "lib",
+    "shared",
+    "contracts",
+    "config",
+    "core",
+    "slices",
+    "transports",
+    "app"
+  ],
+  "maxNonBlankLines": 1000,
+  "softLineLimit": 500,
+  "rootAllowed": [],
+  "hostBridges": [],
+  "slices": {
+    "core": {
+      "layer": "core",
+      "dir": "src/core",
+      "required": [],
+      "public": ["*"],
+      "neighbours": []
+    },
+    "adapters": {
+      "layer": "transports",
+      "dir": "src/adapters",
+      "required": [],
+      "public": ["*"],
+      "neighbours": ["core"]
+    },
+    "hosts": {
+      "layer": "app",
+      "dir": "src/hosts",
+      "required": [],
+      "public": [],
+      "neighbours": ["core", "adapters"]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+strict-exit: true
+rules:
+  dependabot-cooldown:
+    days: 1
