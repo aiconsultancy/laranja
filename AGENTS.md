@@ -4,11 +4,13 @@ Keep this repository suitable for public distribution. Only add reviewed, reusab
 
 ## Quality checks
 
-Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Keep TypeScript implementation on hold until maintainers accept the verified baseline.
+Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Write application code, tests and tooling in strict TypeScript with Effect.
 
 ## Effect skills
 
-For Effect work, install [effect-af and effect-af-code-quality-review](https://github.com/aiconsultancy/skills-marketplace/tree/afb30320aeca6a7c72d8b81a82aaa8edd1148c6e/plugins/effect-af) locally with `bash scripts/install-effect-skills.sh`. Move existing local copies outside the checkout before upgrading. This verifies the pinned files before installation. Use the first skill for design and implementation and the second for focused review. The repository pins take precedence over tool version examples in the skills.
+For Effect work, install [Effect AF 1.1.0 skills](https://github.com/aiconsultancy/skills-marketplace/tree/37b6c8b227403aa7d821f1f65bb0185308583ee7/plugins/effect-af) locally with `bash scripts/install-effect-skills.sh`. Move existing local copies outside the checkout before upgrading. This verifies the pinned files before installation. Use `effect-af` for implementation and `effect-af-code-quality-review` for focused review. The repository pins take precedence over tool version examples in the skills.
+
+Read the [local Effect guide](.guides/effect/README.md) before adding a capability. Use the template for engineering conventions. Our merge-candidate CI, both Cursor reviews, independent Opus and Sol reviews at xhigh and human approval rules take precedence over its example workflows, hooks and review instructions. Keep full-suite runs out of hooks and pushes to main.
 
 ## Risk-based reviews
 

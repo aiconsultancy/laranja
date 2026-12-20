@@ -2,3 +2,7 @@ node_modules/
 .quality-test.*/
 .agents/skills/effect-af/
 .agents/skills/effect-af-code-quality-review/
+.arbitre/
+.local/
+tests/.effect-fence-tmp/
+.agents/skills/effect-project-template/
