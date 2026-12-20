@@ -4,7 +4,7 @@
 
 An open-source deployment platform for humans and agents, from [AICD](https://aicd.io).
 
-**[Change-driven development. Outcome-defined. Evidence-verified.](docs/changes.md)** Agree what should improve and how to tell. People and agents can try different solutions against that agreement, then follow the selected release into production and check whether it helped.
+**[Change-driven development. Outcome-defined. Evidence-verified.](docs/changes.md)** Agree what should improve and how to tell. Laranja is designed to let people and agents try different solutions against that agreement, follow the selected release into production and check whether it helped.
 
 **Our v1 milestone is to [build Laranja on Laranja](docs/self-release.md).** Install the first release once, then use it to build, preview and ship the next one from this public repository. An independent updater must still be able to recover the installation if sign-in breaks.
 

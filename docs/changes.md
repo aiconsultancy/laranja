@@ -32,6 +32,8 @@ Compare working previews against the same examples. Record the selected revision
 
 **Proposed → Exploring → Implementing → Evaluating → Selected → Released → Observing → Verified**
 
+If work stops, record **Abandoned** and why. If an authorised person or agent accepts a miss, close as **Shortfall accepted**. Neither counts as Verified.
+
 These are milestones, not eight approval gates. A simple change can pass through several at once. A failed trial can return to exploration. A rollout can be reversed while the Change stays open.
 
 | Evidence | Decision |
@@ -44,4 +46,4 @@ For a measured outcome, agree on the source, eligible population, baseline, targ
 
 Keep an incomplete window pending and missing evidence unknown. A missed target invites investigation, a linked follow-up or an explicit decision to accept the shortfall. Record the reason and retain the miss. Never relabel it as verified or trigger a rollback solely because the business target was missed. A live safety failure follows the recovery policy independently.
 
-Technical and operational evidence are core v1 capabilities. Show the outcome and support a manual evidence record where appropriate. Automated business analytics are a later, optional integration. No analytics account, extra workflow, formal specification or waiting period is required for every release.
+Technical and operational evidence are core v1 capabilities. Show the outcome and support a manual evidence record where appropriate. Automated business analytics are a later, optional integration. Teams can release without an analytics account, extra workflow, formal specification or waiting period.
