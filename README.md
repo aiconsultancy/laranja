@@ -8,6 +8,19 @@ An open-source deployment platform for humans and agents, from [AICD](https://ai
 
 Development is under way. There is no installable release yet.
 
+## Try a local preview plan
+
+Build a standalone CLI from this checkout with Bun 1.5.0. It uses local Git metadata and works without a cloud account or a hosted Git service.
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run build:cli
+.local/bin/laranja plan
+.local/bin/laranja plan --base HEAD~1 --json
+```
+
+[Read the plan](docs/local-plan.md) to see which sites, Workers and packages a commit touches. This is a read-only estimate. It does not execute build scripts, deploy a preview or prove that tests passed.
+
 ## Bootstrap
 
 Try the [Bash bootstrap guide](docs/bootstrap.md) to check a first installation plan locally. The installer will hand control to a pinned release once one ships. Until then, `install` exits before downloading or provisioning anything.
