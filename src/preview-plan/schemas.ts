@@ -70,3 +70,36 @@ export const PreviewReceipt = Schema.Struct({
   ).pipe(Schema.brand("PreviewUrl")),
   nextAction: Schema.Literal("review-outcome"),
 });
+
+export const Build = Schema.Struct({
+  fingerprint: sha256.pipe(Schema.brand("BuildFingerprint")),
+  moduleDigest: sha256.pipe(Schema.brand("ModuleDigest")),
+  reused: Schema.Boolean,
+});
+export const WorkerName = Schema.String.check(
+  Schema.isPattern(/^laranja-[a-f0-9]{32}$/),
+).pipe(Schema.brand("WorkerName"));
+export const Hosted = Schema.Struct({
+  worker: WorkerName,
+  url: Schema.String.check(
+    Schema.isPattern(
+      /^https:\/\/laranja-[a-f0-9]{32}\.[a-z0-9-]+\.workers\.dev\/$/,
+    ),
+  ).pipe(Schema.brand("CloudUrl")),
+});
+const { proposal, proposalDigest, head, root, artifactDigest } =
+  PreviewReceipt.fields;
+export const BuildReceipt = Schema.Struct({
+  proposal,
+  proposalDigest,
+  head,
+  root,
+  artifactDigest,
+  build: Build,
+  nextAction: Schema.Literal("publish-preview"),
+});
+export const CloudReceipt = Schema.Struct({
+  ...BuildReceipt.fields,
+  ...Hosted.fields,
+  nextAction: Schema.Literal("review-outcome"),
+});

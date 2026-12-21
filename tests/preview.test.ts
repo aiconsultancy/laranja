@@ -162,3 +162,46 @@ test(
   () => Effect.runPromise(Effect.promise(exercisePreview)),
   10000,
 );
+
+// A test runner or local HTTP listener would keep the event loop alive and hide this bug.
+async function idlePreview() {
+  const child = spawn(
+    process.execPath,
+    [
+      "--no-env-file",
+      "--eval",
+      `
+    import { Effect } from "effect";
+    import { waitForStop } from "./src/hosts/preview.ts";
+    const stopped = Effect.runPromise(waitForStop);
+    console.log("ready");
+    await stopped;
+    console.log("cleanup");
+  `,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const exit = once(child, "exit");
+  const watchdog = setTimeout(() => child.kill("SIGKILL"), 5000);
+  try {
+    const lines = createInterface({ input: child.stdout })[
+      Symbol.asyncIterator
+    ]();
+    expect((await lines.next()).value).toBe("ready");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(child.exitCode).toBeNull();
+    child.kill("SIGTERM");
+    expect((await lines.next()).value).toBe("cleanup");
+    expect((await exit)[0]).toBe(0);
+  } finally {
+    clearTimeout(watchdog);
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill("SIGKILL");
+    await exit;
+  }
+}
+test(
+  "a hosted preview with no open sockets waits for a signal before cleanup",
+  () => Effect.runPromise(Effect.promise(idlePreview)),
+  8000,
+);

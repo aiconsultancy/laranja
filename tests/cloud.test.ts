@@ -1,0 +1,189 @@
+import { expect, test } from "bun:test";
+
+import { ConfigProvider, Effect, Layer, Schema, Deferred } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+
+import proposal from "../examples/change.json" with { type: "json" };
+import { sha } from "../src/hosts/build.ts";
+import { provider } from "../src/hosts/cloud.ts";
+import { publish } from "../src/hosts/publish.ts";
+import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
+
+const bytes = Buffer.from("bundled");
+const receipt = Schema.decodeUnknownSync(BuildReceipt)({
+  proposal,
+  proposalDigest: sha("proposal"),
+  head: "a".repeat(40),
+  root: "web",
+  artifactDigest: sha("site"),
+  build: { fingerprint: sha("source"), moduleDigest: sha(bytes), reused: true },
+  nextAction: "publish-preview",
+});
+const files = [{ name: "index.html", bytes: Buffer.from("site") }] as const;
+test("a cloud receipt accepts only the generated Worker and workers.dev URL shapes", () => {
+  const worker = "laranja-" + "a".repeat(32);
+  const hosted = { worker, url: "https://" + worker + ".example.workers.dev/" };
+  const decoded = Schema.decodeSync(Hosted)(hosted);
+  expect(Schema.encodeSync(Hosted)(decoded)).toEqual(hosted);
+  expect(Schema.is(WorkerName)("production")).toBe(false);
+  expect(Schema.is(Hosted)({ ...hosted, url: hosted.url + "other" })).toBe(
+    false,
+  );
+});
+
+for (const scenario of [
+  "success",
+  "lost-delete",
+  "retry",
+  "collision",
+  "enable",
+  "cleanup",
+  "replaced",
+  "upload",
+  "mismatch",
+  "tamper",
+] as const) {
+  test("Cloudflare lifecycle · " + scenario, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const calls: string[] = [];
+        let tag: string | undefined;
+        let deletes = 0;
+        const observed = yield* Deferred.make<void>();
+        const client = HttpClient.make((request, url) =>
+          Effect.gen(function* () {
+            const reply = (response: Response) =>
+              HttpClientResponse.fromWeb(request, response);
+            calls.push(request.method);
+            if (url.hostname !== "api.cloudflare.com") {
+              expect(request.headers["authorization"]).toBeUndefined();
+              expect(url.hostname).toEndWith(".example.workers.dev");
+              if (scenario === "mismatch")
+                return reply(new Response("wrong bytes"));
+              yield* Deferred.succeed(observed, undefined);
+              return reply(new Response("site"));
+            }
+            expect(request.headers["authorization"]).toBe("Bearer fake");
+            if (request.method === "GET" && url.pathname.endsWith("/subdomain"))
+              return reply(
+                Response.json({
+                  success: true,
+                  result: { subdomain: "example" },
+                }),
+              );
+            if (request.method === "GET" && tag)
+              return reply(
+                Response.json({
+                  success: true,
+                  result: {
+                    tags: [
+                      scenario === "replaced" && calls.includes("POST")
+                        ? "other"
+                        : tag,
+                    ],
+                  },
+                }),
+              );
+            if (request.method === "GET" && scenario !== "collision")
+              return reply(
+                Response.json(
+                  { success: false, errors: [{ code: 10007 }] },
+                  { status: 404 },
+                ),
+              );
+            if (request.method === "PUT") {
+              expect(request.body._tag).toBe("FormData");
+              if (request.body._tag === "FormData") {
+                const meta = request.body.formData.get("metadata");
+                if (meta instanceof Blob)
+                  tag = (yield* Effect.promise(() => meta.text())).match(
+                    /laranja-preview-[0-9a-f]{32}/,
+                  )?.[0];
+                expect(tag).toBeDefined();
+                const module = request.body.formData.get("worker.mjs");
+                expect(module).toBeInstanceOf(Blob);
+                if (module instanceof Blob)
+                  expect(yield* Effect.promise(() => module.text())).toBe(
+                    "bundled",
+                  );
+              }
+            }
+            if (
+              (request.method === "PUT" && scenario === "upload") ||
+              (request.method === "POST" && scenario === "enable") ||
+              (request.method === "DELETE" && scenario === "cleanup")
+            )
+              return reply(Response.json({ success: false }, { status: 403 }));
+            if (request.method === "DELETE") {
+              deletes++;
+              if (scenario === "retry" && deletes === 1)
+                return reply(
+                  Response.json({ success: false }, { status: 503 }),
+                );
+              tag = undefined;
+              if (scenario === "lost-delete")
+                return reply(new Response("truncated", { status: 502 }));
+            }
+            return reply(Response.json({ success: true }));
+          }),
+        );
+        const layer = provider.pipe(
+          Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+        );
+        const stop = Deferred.await(observed).pipe(Effect.delay("10 millis"));
+        const attempt = publish(
+          receipt,
+          scenario === "tamper" ? Buffer.from("bad") : bytes,
+          files,
+          true,
+          stop,
+        ).pipe(
+          Effect.provide(
+            Layer.merge(
+              layer,
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({
+                  CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+                  CLOUDFLARE_API_TOKEN: "fake",
+                }),
+              ),
+            ),
+          ),
+        );
+        if (
+          scenario === "success" ||
+          scenario === "retry" ||
+          scenario === "lost-delete"
+        )
+          yield* attempt;
+        else
+          expect((yield* Effect.flip(attempt)).phase).toBe(
+            scenario === "mismatch"
+              ? "verify"
+              : scenario === "tamper"
+                ? "store"
+                : scenario === "cleanup" || scenario === "replaced"
+                  ? "cleanup"
+                  : "publish",
+          );
+        if (scenario === "tamper") expect(calls).toEqual([]);
+        else if (scenario === "collision")
+          expect(calls).toEqual(["GET", "GET"]);
+        else
+          expect(calls).toEqual([
+            "GET",
+            "GET",
+            "PUT",
+            ...(scenario === "upload" ? [] : ["GET", "POST"]),
+            ...(scenario === "enable" || scenario === "upload" ? [] : ["GET"]),
+            "GET",
+            ...(scenario === "replaced" ? [] : ["DELETE"]),
+            ...(scenario === "retry" ? ["GET", "GET", "DELETE"] : []),
+            ...(scenario === "replaced" || scenario === "cleanup"
+              ? []
+              : ["GET"]),
+          ]);
+      }).pipe(Effect.scoped),
+    ),
+  );
+}

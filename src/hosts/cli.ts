@@ -1,13 +1,23 @@
-import { Console, Effect, Schema } from "effect";
+import { Console, Effect, Layer, Schema } from "effect";
 
 import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
+import { isolated } from "./build.ts";
+import { cloud } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { preview } from "./preview.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare] [--json]";
 const instructions = {
   arguments: usage,
+  store:
+    "Build store is busy, inaccessible or corrupt. Check ~/.laranja-builds-v1 and its locks.",
+  build:
+    "Isolated build failed. Check Docker, the pinned image and the 2 MiB site limit.",
+  cloud:
+    "Check CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN and your workers.dev subdomain.",
+  publish: "Worker publication failed. Check the named preview in Cloudflare.",
+  cleanup: "Preview removal failed. Remove the named preview in Cloudflare.",
   proposal:
     "Cannot read proposal. Supply a valid local JSON agreement up to 64 KiB. See examples/change.json.",
   static: "Choose a committed static site root from laranja plan.",
@@ -73,7 +83,7 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
 
 process.exitCode = await Effect.runPromise(
   main(process.argv.slice(2)).pipe(
-    Effect.provide(localGit),
+    Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
     Effect.as(0),
     Effect.catchTag("PlanError", (error) =>
       Console.error(instructions[error.phase]).pipe(Effect.as(1)),

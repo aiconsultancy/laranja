@@ -1,21 +1,24 @@
 import { createHash, randomBytes } from "node:crypto";
 import { openSync, closeSync, constants, fstatSync, readSync } from "node:fs";
 import { createServer, get, type Server } from "node:http";
+import { userInfo } from "node:os";
+import { join } from "node:path";
 
 import { Console, Effect, Schema } from "effect";
 
 import {
   PlanError,
+  BuildReceipt,
   PreviewReceipt,
   Proposal,
   ServiceRoot,
   staticInputs,
 } from "../preview-plan/index.ts";
+import { compile, sha as hash, type Asset } from "./build.ts";
 import { readAsset } from "./git.ts";
+import { publish } from "./publish.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
-const hash = (bytes: Uint8Array | string) =>
-  createHash("sha256").update(bytes).digest("hex");
 const agreement = Effect.fn("preview.agreement")(function* (path: string) {
   const invalid = () => failure("proposal");
   const bytes = yield* Effect.acquireUseRelease(
@@ -51,11 +54,6 @@ const agreement = Effect.fn("preview.agreement")(function* (path: string) {
   ).pipe(Effect.mapError(invalid));
   return { proposal, proposalDigest: hash(bytes) };
 });
-
-interface Asset {
-  readonly name: "index.html" | "styles.css";
-  readonly bytes: Uint8Array;
-}
 
 function listen(files: readonly Asset[]) {
   return Effect.callback<{ server: Server; url: string }, PlanError>(
@@ -141,33 +139,45 @@ function verify(url: string, file: Asset) {
   );
 }
 
-const waitForStop = Effect.callback<void>((resume) => {
+// Bun signal listeners alone do not keep an idle hosted preview alive.
+export const waitForStop = Effect.callback<void>((resume) => {
   const stop = () => resume(Effect.void);
+  process.once("SIGHUP", stop);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   return Effect.sync(() => {
+    process.off("SIGHUP", stop);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
   });
-});
+}).pipe(Effect.raceFirst(Effect.forever(Effect.sleep("1 hour"))));
 
 const display = (value: string) =>
   value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
 
-export const preview = Effect.fn("cli.preview")(function* (
+const parsePreview = Effect.fn("cli.parsePreview")(function* (
   args: readonly string[],
 ) {
-  const [, path, flag, root, format] = args;
+  const [, path, flag, root, option] = args;
+  const build = option === "--build" || option === "--cloudflare";
+  const format = args[build ? 5 : 4];
   if (
     !path ||
     flag !== "--root" ||
-    args.length > 5 ||
+    args.length > (build ? 6 : 5) ||
     (format !== undefined && format !== "--json")
   )
     return yield* failure("arguments");
   const selected = yield* Schema.decodeUnknownEffect(ServiceRoot)(root).pipe(
     Effect.mapError(() => failure("arguments")),
   );
+  return { path, selected, build, option, format };
+});
+
+export const preview = Effect.fn("cli.preview")(function* (
+  args: readonly string[],
+) {
+  const { path, selected, build, option, format } = yield* parsePreview(args);
   const change = yield* agreement(path);
   const inputs = yield* staticInputs(selected);
   const files = yield* Effect.forEach(inputs.files, ({ name, entryIdentity }) =>
@@ -177,6 +187,43 @@ export const preview = Effect.fn("cli.preview")(function* (
   const artifactDigest = hash(
     files.map((f) => f.name + " " + hash(f.bytes) + "\n").join(""),
   );
+  if (build) {
+    const dir = yield* Effect.try({
+      try: () => join(userInfo().homedir, ".laranja-builds-v1"),
+      catch: () => failure("store"),
+    });
+    const result = yield* compile(dir, files);
+    const receipt = yield* Schema.decodeEffect(BuildReceipt)({
+      ...change,
+      head: inputs.head,
+      root: selected,
+      artifactDigest,
+      build: result.build,
+      nextAction: "publish-preview",
+    }).pipe(Effect.mapError(() => failure("output")));
+    if (option === "--cloudflare")
+      return yield* publish(
+        receipt,
+        result.bytes,
+        files,
+        format === "--json",
+        waitForStop,
+      );
+    const line = yield* Schema.encodeEffect(
+      Schema.fromJsonString(BuildReceipt),
+    )(receipt).pipe(Effect.mapError(() => failure("output")));
+    return yield* Console.log(
+      format
+        ? line
+        : [
+            change.proposal.changeId +
+              " · " +
+              (receipt.build.reused ? "Reused" : "Built"),
+            "Worker " + join(dir, receipt.build.moduleDigest + ".mjs"),
+            "Revision " + inputs.head,
+          ].join("\n"),
+    );
+  }
   const { url } = yield* Effect.acquireRelease(listen(files), ({ server }) =>
     Effect.sync(() => {
       server.close();
