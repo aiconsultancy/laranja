@@ -1,0 +1,21 @@
+body {
+  margin: 12vh auto;
+  padding: 1.5rem;
+  max-width: 32rem;
+  background: #fffaf3;
+  color: #24211e;
+  font:
+    1.2rem/1.55 system-ui,
+    sans-serif;
+}
+main {
+  border-top: 4px solid #ec6012;
+}
+p:first-child {
+  color: #9c3d07;
+  font-weight: 600;
+}
+h1 {
+  font-size: clamp(2rem, 8vw, 3.5rem);
+  line-height: 1.05;
+}

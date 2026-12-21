@@ -41,3 +41,32 @@ export const Plan = Schema.Struct({
   services: Schema.Array(Candidate),
 });
 export type Plan = typeof Plan.Type;
+
+const text = Schema.NonEmptyString.check(Schema.isPattern(/\S/));
+const identifier = Schema.String.check(
+  Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/),
+);
+const sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export const Proposal = Schema.Struct({
+  changeId: identifier.pipe(Schema.brand("ChangeId")),
+  version: Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+    Schema.brand("ProposalVersion"),
+  ),
+  owner: text.pipe(Schema.brand("ProposalOwner")),
+  intent: text,
+  outcome: text,
+  constraints: Schema.Array(text),
+  examples: Schema.NonEmptyArray(text),
+  evidence: Schema.NonEmptyArray(text),
+});
+export const PreviewReceipt = Schema.Struct({
+  proposal: Proposal,
+  proposalDigest: sha256.pipe(Schema.brand("ProposalDigest")),
+  head: Revision,
+  root: ServiceRoot,
+  artifactDigest: sha256.pipe(Schema.brand("ArtifactDigest")),
+  url: Schema.String.check(
+    Schema.isPattern(/^http:\/\/127\.0\.0\.1:[0-9]+\/[a-f0-9]{32}\/$/),
+  ).pipe(Schema.brand("PreviewUrl")),
+  nextAction: Schema.Literal("review-outcome"),
+});
