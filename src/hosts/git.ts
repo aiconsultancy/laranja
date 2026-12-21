@@ -34,7 +34,7 @@ function gitBytes(args: readonly string[], phase: PlanError["phase"]) {
             LARANJA_CLIENT_SECRET: undefined,
             CLOUDFLARE_API_TOKEN: undefined,
           },
-          timeout: 15000,
+          timeout: phase === "remote" ? 60000 : 15000,
           maxBuffer: 16 * 1024 * 1024,
         },
       ),
@@ -152,7 +152,7 @@ export const fetchRevision = Effect.fn("git.fetchRevision")(function* (
       "--no-auto-maintenance",
       "--refmap=",
       "origin",
-      revision,
+      "+" + revision + ":refs/laranja/watch",
     ],
     "remote",
   );

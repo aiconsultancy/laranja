@@ -22,11 +22,13 @@ git push origin HEAD:refs/heads/changes/42
 
 The runner handles the current tip on startup and checks again 30 seconds after each attempt. It reads a single exact branch, fetches the commit without updating the checkout and rechecks the remote revision before publishing. Rapid pushes can collapse into a single preview. A newer push during upload can still leave a receipt for the earlier revision. Compare the receipt's full `head` with the revision under review. Worktree changes, remote build scripts and the candidate's copy of the proposal have no effect.
 
+Each watcher owns one dedicated clone. It updates only the private fetch ref `refs/laranja/watch` so Git can reuse history. Remote Git calls have a 60-second timeout. For SSH, pin the host key and configure `BatchMode=yes`. Schedule routine Git maintenance on the clone outside the polling loop.
+
 ## Receive the result
 
 Omit `--json` for terminal output. With it, read one JSON line per successfully observed new tip from the runner's stdout. Each receipt carries `changeId`, `version`, `proposalDigest`, `head`, `root`, `artifactDigest`, `key`, `url`, `expires` (Unix milliseconds) and `nextAction`. The CLI checks the private HTML and optional CSS before emitting the result. The preview URL appears on the runner, not in the output of Git push. Keep receipts private. Selection, approval and promotion remain separate.
 
-Failures go to stderr. A missing branch, unavailable origin or failed check never falls back to local HEAD. The watcher retries the latest tip and leaves live traffic untouched. Stop with Ctrl+C. For a trusted event handler, add `--once` to process the current tip once and exit nonzero on failure. Never accept a repository URL, credentials, command or proposal path from an event.
+Failures go to stderr. A missing branch, unavailable origin or failed check never falls back to local HEAD. The watcher retries the latest tip and leaves live traffic untouched. Stop with Ctrl+C. For a trusted event handler, add `--once` to process the current tip once and exit nonzero on failure. Fix the branch, site root, repository URL, credentials, command and proposal path in trusted configuration. An event may only wake the runner.
 
 ## Retries and expiry
 

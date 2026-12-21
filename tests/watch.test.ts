@@ -88,6 +88,7 @@ test("watch pins the exact remote tip and never falls back to local HEAD or upda
       "-qm",
       "site",
     );
+    const expected = git("rev-parse", "HEAD");
     git("push", "origin", "HEAD:refs/heads/changes/42");
     git("rm", "index.html");
     git(
@@ -102,6 +103,8 @@ test("watch pins the exact remote tip and never falls back to local HEAD or upda
     git("push", "origin", "HEAD:refs/heads/another/refs/heads/changes/42");
     const before = git("rev-parse", "HEAD");
     expect(once("changes/42")).toContain("Access denied");
+    expect(git("rev-parse", "refs/laranja/watch")).toBe(expected);
+    git("push", "origin", "HEAD:refs/heads/another/refs/heads/missing");
     expect(once("missing")).toContain("remote branch");
     expect(once("changes/42", "--once")).toContain("Usage:");
     expect(git("rev-parse", "HEAD")).toBe(before);
