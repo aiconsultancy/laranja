@@ -1,18 +1,73 @@
 import { expect, test } from "bun:test";
 
 import { type Brand, Schema } from "effect";
+import {
+  generateKeyPair,
+  SignJWT,
+  customFetch,
+  exportJWK,
+  type JWTPayload,
+} from "jose";
 
+import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
-import worker, { type Store } from "../src/hosts/gateway.ts";
+import { gateway, type Store } from "../src/hosts/gateway.ts";
 import { State, Ticket } from "../src/hosts/release.ts";
 
 type Has<T extends string, V extends Brand.Brand<T>> = V;
 export type Contract = [
+  Has<"TeamId", (typeof Policy.Type.members)[number]["team"]>,
+  Has<"PrincipalId", (typeof Policy.Type.members)[number]["principal"]>,
+  Has<"AccessIssuer", typeof Policy.Type.issuer>,
+  Has<"AccessAudience", typeof Policy.Type.audience>,
   Has<"ReleaseGeneration", typeof State.Type.generation>,
   Has<"ArtifactDigest", NonNullable<typeof State.Type.current>>,
   Has<"PreviewKey", typeof Ticket.Type.key>,
   Has<"PreviewExpiry", typeof Ticket.Type.expires>,
 ];
+const keys = await generateKeyPair("RS256");
+const jwk = await exportJWK(keys.publicKey);
+const issuer = "https://test.cloudflareaccess.com",
+  audience = "a".repeat(64);
+const policy: typeof Policy.Encoded = {
+  issuer,
+  audience,
+  members: [
+    { principal: "user:owner", team: "ops" },
+    { principal: "user:reader", team: "review" },
+    { principal: "service:bot.access", team: "build" },
+    { principal: "user:prod", team: "prod" },
+    { principal: "user:prod", team: "review" },
+  ],
+  grants: [
+    { team: "ops", preview: "Admin", production: "Admin" },
+    { team: "review", preview: "Viewer", production: null },
+    { team: "build", preview: "Developer", production: "Viewer" },
+    { team: "prod", preview: null, production: "Admin" },
+  ],
+};
+const sign = (sub: string, claims: JWTPayload = {}) =>
+  new SignJWT({
+    type: "app",
+    sub,
+    iss: issuer,
+    aud: [audience],
+    iat: Math.floor(Date.now() / 1000),
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    ...(sub ? { email: "owner@example.org" } : { common_name: "bot.access" }),
+    ...claims,
+  })
+    .setProtectedHeader({ alg: "RS256", kid: "test" })
+    .sign(keys.privateKey);
+const owner = await sign("owner");
+const worker = gateway(
+  verifier({
+    [customFetch]: async (url) => {
+      expect(url).toBe(issuer + "/cdn-cgi/access/certs");
+      return Response.json({ keys: [{ ...jwk, kid: "test" }] });
+    },
+  }),
+);
 function fixture() {
   const values = new Map<string, string>();
   const STORE: Store = {
@@ -34,24 +89,26 @@ function fixture() {
       return {};
     },
   };
-  const TOKEN = "a".repeat(64);
-  const call = (path: string, body?: unknown, token = TOKEN) =>
-    worker.fetch(
+  const env = { STORE, ACCESS_POLICY: JSON.stringify(policy) };
+  const call = (path: string, body?: unknown, token = owner, marker = true) => {
+    const headers = new Headers({
+      authorization: "Bearer " + "a".repeat(64),
+      "Cf-Access-Authenticated-User-Email": "owner@example.org",
+    });
+    if (token) headers.set("Cf-Access-Jwt-Assertion", token);
+    if (marker) headers.set("X-Laranja-Command", "1");
+    if (body)
+      headers.set("Content-Length", String(JSON.stringify(body).length));
+    return worker.fetch(
       new Request(
         "https://example.com" + path,
         body
-          ? {
-              method: "POST",
-              headers: {
-                "content-length": String(JSON.stringify(body).length),
-                authorization: "Bearer " + token,
-              },
-              body: JSON.stringify(body),
-            }
-          : {},
+          ? { method: "POST", headers, body: JSON.stringify(body) }
+          : { headers },
       ),
-      { STORE, TOKEN },
+      env,
     );
+  };
   const send = (body: unknown, token?: string) =>
     call("/_release", body, token);
   const stage = async (html: string) => {
@@ -63,7 +120,7 @@ function fixture() {
     });
     return Schema.decodeUnknownSync(Ticket)(await response.json());
   };
-  return { values, call, send, stage };
+  return { env, values, call, send, stage };
 }
 test("persistent snapshots, racing promotions and one-step rollback", async () => {
   const { stage, call, send, values } = fixture();
@@ -136,4 +193,99 @@ test("reuse one bundle and fail closed on corruption or expiry", async () => {
   );
   expect((await call("/")).status).toBe(503);
   expect((await call("/p/" + b.key + "/")).status).toBe(503);
+});
+test("a link alone cannot read either preview asset, even with the legacy token", async () => {
+  const { stage, call } = fixture();
+  const a = await stage("private");
+  for (const file of ["", "index.html", "styles.css"]) {
+    expect((await call("/p/" + a.key + "/" + file, undefined, "")).status).toBe(
+      403,
+    );
+  }
+});
+test("team grants follow verified people and agents across both environments", async () => {
+  const { env, stage, send, call } = fixture();
+  const viewer = await sign("reader"),
+    agent = await sign(""),
+    prod = await sign("prod");
+  const a = await stage("private");
+  const path = "/p/" + a.key + "/";
+  const publish = {
+    action: "preview",
+    html: "YQ==",
+    css: "Yg==",
+    artifactDigest: sha(
+      "index.html " + sha("a") + "\nstyles.css " + sha("b") + "\n",
+    ),
+  };
+  const promote = { action: "promote", key: a.key, generation: 0 };
+  expect((await send(publish, viewer)).status).toBe(403);
+  expect((await send({ action: "status" }, viewer)).status).toBe(403);
+  expect((await call(path, undefined, viewer)).status).toBe(200);
+  const result = await send(publish, agent);
+  const b = Schema.decodeUnknownSync(Ticket)(await result.json());
+  const css = "/p/" + b.key + "/styles.css";
+  expect((await call(css, undefined, "")).status).toBe(403);
+  expect(await (await call(css, undefined, agent)).text()).toBe("b");
+  expect((await send({ action: "status" }, agent)).status).toBe(200);
+  for (const token of [viewer, agent, prod]) {
+    expect((await send(promote, token)).status).toBe(403);
+  }
+  expect((await call("/_release", promote, owner, false)).status).toBe(403);
+  expect((await send(promote)).status).toBe(200);
+  expect(
+    (await send({ action: "promote", key: b.key, generation: 1 })).status,
+  ).toBe(200);
+  expect(
+    (await send({ action: "rollback", generation: 2 }, agent)).status,
+  ).toBe(403);
+  expect((await send({ action: "rollback", generation: 2 }, prod)).status).toBe(
+    200,
+  );
+  env.ACCESS_POLICY = JSON.stringify({ ...policy, members: [] });
+  expect((await call(path, undefined, viewer)).status).toBe(403);
+  expect((await send({ action: "status" })).status).toBe(403);
+  expect(await (await call("/", undefined, "")).text()).toBe("private");
+});
+test("reject invalid policies, forged assertions, other audiences and ambiguous subjects before storage", async () => {
+  const { env, call, send } = fixture();
+  const path = "/p/" + "0".repeat(32) + "/";
+  const wrong = await generateKeyPair("RS256");
+  const forged = await new SignJWT({
+    sub: "owner",
+    email: "owner@example.org",
+    iss: issuer,
+    aud: audience,
+    type: "app",
+  })
+    .setIssuedAt()
+    .setExpirationTime("1h")
+    .setProtectedHeader({ alg: "RS256", kid: "test" })
+    .sign(wrong.privateKey);
+  for (const token of [
+    forged,
+    await sign("stranger"),
+    await sign("owner", { aud: "other" }),
+    await sign("owner", { iss: "other" }),
+    await sign("owner", { iat: 4000000000 }),
+    await sign("owner", { exp: 1 }),
+    await sign("owner", { type: "org" }),
+    await sign("owner", { common_name: "bot.access" }),
+    await sign("", { email: "owner@example.org" }),
+  ]) {
+    expect((await call(path, undefined, token)).status).toBe(403);
+    expect((await send({ action: "status" }, token)).status).toBe(403);
+  }
+  expect(Schema.encodeSync(Policy)(Schema.decodeSync(Policy)(policy))).toEqual(
+    policy,
+  );
+  for (const bad of [
+    {},
+    { ...policy, issuer: "http://example.org" },
+    { ...policy, grants: policy.grants.concat(policy.grants) },
+    { ...policy, unexpected: true },
+  ]) {
+    env.ACCESS_POLICY = JSON.stringify(bad);
+    expect((await call(path)).status).toBe(403);
+  }
 });
