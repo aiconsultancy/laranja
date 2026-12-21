@@ -6,11 +6,14 @@ import { cloud, release } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { preview } from "./preview.ts";
 import { Command } from "./release.ts";
+import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
+  remote:
+    "Cannot pin the remote branch. Check origin, the exact branch name and read credentials, then retry.",
   release:
     "Release or verification failed. Check LARANJA_ORIGIN and Access credentials, expiry and gateway health. Check status before retrying. Traffic may have changed.",
   access:
@@ -113,6 +116,7 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
+  if (args[0] === "watch") return yield* watch(args);
   if (args[0] === "preview") return yield* preview(args);
   if (args[0] === "status" || args[0] === "promote" || args[0] === "rollback")
     return yield* manage(args);

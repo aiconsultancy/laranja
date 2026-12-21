@@ -18,9 +18,12 @@ import { compile, sha as hash, type Asset } from "./build.ts";
 import { release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
 import { publish } from "./publish.ts";
+import { Submission } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
-const agreement = Effect.fn("preview.agreement")(function* (path: string) {
+export const agreement = Effect.fn("preview.agreement")(function* (
+  path: string,
+) {
   const invalid = () => failure("proposal");
   const bytes = yield* Effect.acquireUseRelease(
     Effect.try({
@@ -178,11 +181,9 @@ const parsePreview = Effect.fn("cli.parsePreview")(function* (
   return { path, selected, build, option, format };
 });
 
-export const preview = Effect.fn("cli.preview")(function* (
-  args: readonly string[],
+export const candidate = Effect.fn("preview.candidate")(function* (
+  selected: typeof ServiceRoot.Type,
 ) {
-  const { path, selected, build, option, format } = yield* parsePreview(args);
-  const change = yield* agreement(path);
   const inputs = yield* staticInputs(selected);
   const files = yield* Effect.forEach(inputs.files, ({ name, entryIdentity }) =>
     readAsset(entryIdentity).pipe(Effect.map((bytes) => ({ name, bytes }))),
@@ -191,41 +192,75 @@ export const preview = Effect.fn("cli.preview")(function* (
   const artifactDigest = hash(
     files.map((f) => f.name + " " + hash(f.bytes) + "\n").join(""),
   );
-  if (option === "--persistent") {
-    const [html, css] = files;
-    if (
-      !html ||
-      files.reduce((total, file) => total + file.bytes.length, 0) > 2097152
-    )
-      return yield* failure("asset");
-    const digest = yield* Schema.decodeEffect(
-      PreviewReceipt.fields.artifactDigest,
-    )(artifactDigest).pipe(Effect.mapError(() => failure("asset")));
-    const ticket = yield* release({
-      action: "preview",
-      artifactDigest: digest,
-      html: Buffer.from(html.bytes).toString("base64"),
-      css: css ? Buffer.from(css.bytes).toString("base64") : null,
-    });
-    if (!("key" in ticket)) return yield* failure("release");
-    return yield* Console.log(
-      format
-        ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
-            ...change,
-            head: inputs.head,
-            root: selected,
-            ...ticket,
-            nextAction: "review-outcome",
-          }).pipe(Effect.mapError(() => failure("output")))
-        : "Preview " +
-            ticket.url +
-            "\nKey " +
-            ticket.key +
-            "\nSHA-256 " +
-            ticket.artifactDigest +
-            "\nExpires in 24 hours. Review before promotion.",
-    );
-  }
+  return { head: inputs.head, root: selected, files, artifactDigest };
+});
+
+export const persistent = Effect.fn("preview.persistent")(function* (
+  change: Effect.Success<ReturnType<typeof agreement>>,
+  site: Effect.Success<ReturnType<typeof candidate>>,
+  automatic: boolean,
+  format: boolean,
+) {
+  const { head, root, files, artifactDigest } = site;
+  const scope = automatic
+    ? Submission.make(hash(change.proposalDigest + "\0" + root))
+    : undefined;
+
+  const [html, css] = files;
+  if (
+    !html ||
+    files.reduce((total, file) => total + file.bytes.length, 0) > 2097152
+  )
+    return yield* failure("asset");
+  const digest = yield* Schema.decodeEffect(
+    PreviewReceipt.fields.artifactDigest,
+  )(artifactDigest).pipe(Effect.mapError(() => failure("asset")));
+  const ticket = yield* release({
+    action: "preview",
+    ...(scope ? { submission: scope } : {}),
+    artifactDigest: digest,
+    html: Buffer.from(html.bytes).toString("base64"),
+    css: css ? Buffer.from(css.bytes).toString("base64") : null,
+  });
+  if (!("key" in ticket)) return yield* failure("release");
+  return yield* Console.log(
+    format
+      ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+          ...(automatic
+            ? {
+                changeId: change.proposal.changeId,
+                version: change.proposal.version,
+                proposalDigest: change.proposalDigest,
+              }
+            : change),
+          head,
+          root,
+          ...ticket,
+          nextAction: "review-outcome",
+        }).pipe(Effect.mapError(() => failure("output")))
+      : change.proposal.changeId +
+          " · " +
+          head +
+          "\nPreview " +
+          ticket.url +
+          "\nKey " +
+          ticket.key +
+          "\nSHA-256 " +
+          ticket.artifactDigest +
+          "\nExpires (Unix ms) " +
+          String(ticket.expires) +
+          ". Review before promotion.",
+  );
+});
+export const preview = Effect.fn("cli.preview")(function* (
+  args: readonly string[],
+) {
+  const { path, selected, build, option, format } = yield* parsePreview(args);
+  const change = yield* agreement(path);
+  const inputs = yield* candidate(selected);
+  const { files, artifactDigest } = inputs;
+  if (option === "--persistent")
+    return yield* persistent(change, inputs, false, format === "--json");
   if (build) {
     const dir = yield* Effect.try({
       try: () => join(userInfo().homedir, ".laranja-builds-v1"),

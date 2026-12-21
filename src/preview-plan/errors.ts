@@ -4,6 +4,7 @@ export class PlanError extends Schema.TaggedError<PlanError>()("PlanError", {
   phase: Schema.Literals([
     "arguments",
     "head",
+    "remote",
     "base",
     "tree",
     "output",

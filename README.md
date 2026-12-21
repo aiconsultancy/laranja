@@ -39,6 +39,14 @@ Use [the isolated build guide](docs/cloud-preview.md) to prepare Docker and an o
 
 For a public static site, [configure a persistent R2 gateway](docs/cloud-preview.md#persistent-previews-and-releases). Use `--persistent` for a 24-hour preview, then `status`, `promote` and `rollback` to move between verified bundles. The persistent gateway uses [team grants and Cloudflare Access](docs/team-access.md) for private previews. Promoted content stays public.
 
+## Preview a branch automatically
+
+[Set up a watcher](docs/automatic-previews.md) once on a trusted runner. A push to the chosen branch produces a verified private URL in its output. Use `--json` for agents.
+
+```sh
+laranja watch ../change.json --root examples/welcome --branch changes/42
+```
+
 ## Bootstrap
 
 Try the [Bash bootstrap guide](docs/bootstrap.md) to check a first installation plan locally. The installer will hand control to a pinned release once one ships. Until then, `install` exits before downloading or provisioning anything.

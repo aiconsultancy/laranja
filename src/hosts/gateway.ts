@@ -4,7 +4,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { Schema, Clock, Effect } from "effect";
 
 import { verifier } from "./access.ts";
-import { Bundle, Command, State, Ticket, Key } from "./release.ts";
+import {
+  type Submission,
+  Bundle,
+  Command,
+  State,
+  Ticket,
+  Key,
+} from "./release.ts";
 
 export interface Store {
   get(key: string): Promise<{ etag: string; text(): Promise<string> } | null>;
@@ -89,6 +96,41 @@ const readState = Effect.fn("gateway.state")(function* (store: Store) {
       });
   return { state, etag: item?.etag };
 });
+// Reserve the random URL before publishing. A retry can finish an interrupted write.
+const reserve = Effect.fn("gateway.reserve")(function* (
+  store: Store,
+  scope: typeof Submission.Type,
+  fresh: typeof Ticket.Type,
+) {
+  const path = "automatic/" + hash(scope + fresh.artifactDigest);
+  const existing = yield* get(store, path);
+  const codec = Schema.fromJsonString(Ticket);
+  if (existing) {
+    const previous = yield* Schema.decodeEffect(codec)(yield* read(existing));
+    if (previous.artifactDigest !== fresh.artifactDigest)
+      return yield* Effect.fail(error(503));
+    if (previous.expires > (yield* Clock.currentTimeMillis)) return previous;
+  }
+  const body = yield* Schema.encodeEffect(codec)(fresh);
+  if (
+    yield* put(
+      store,
+      path,
+      body,
+      existing ? { onlyIf: { etagMatches: existing.etag } } : create,
+    )
+  )
+    return fresh;
+  const winner = yield* get(store, path);
+  if (!winner) return yield* Effect.fail(error(409));
+  const ticket = yield* Schema.decodeEffect(codec)(yield* read(winner));
+  if (
+    ticket.artifactDigest !== fresh.artifactDigest ||
+    ticket.expires <= (yield* Clock.currentTimeMillis)
+  )
+    return yield* Effect.fail(error(409));
+  return ticket;
+});
 const stage = Effect.fn("gateway.stage")(function* (
   store: Store,
   cmd: Extract<typeof Command.Type, { action: "preview" }>,
@@ -101,16 +143,27 @@ const stage = Effect.fn("gateway.stage")(function* (
   });
   yield* put(store, "assets/" + artifactDigest, body, create);
   if (!(yield* load(store, artifactDigest))) return error(503);
-  const ticket = yield* Schema.decodeEffect(Ticket)({
+  const fresh = yield* Schema.decodeEffect(Ticket)({
     key: randomBytes(16).toString("hex"),
     artifactDigest,
     expires: (yield* Clock.currentTimeMillis) + 86400000,
   });
+  const ticket = cmd.submission
+    ? yield* reserve(store, cmd.submission, fresh)
+    : fresh;
   const data = yield* Schema.encodeEffect(Schema.fromJsonString(Ticket))(
     ticket,
   );
-  if (!(yield* put(store, "previews/" + ticket.key, data, create)))
-    return error(409);
+  if (!(yield* put(store, "previews/" + ticket.key, data, create))) {
+    if (!cmd.submission) return error(409);
+    const saved = yield* readTicket(store, ticket.key);
+    if (saved instanceof Response) return saved;
+    if (
+      saved.artifactDigest !== ticket.artifactDigest ||
+      saved.expires !== ticket.expires
+    )
+      return error(409);
+  }
   return json(ticket);
 });
 const run = Effect.fn("gateway.run")(function* (
