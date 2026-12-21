@@ -128,7 +128,7 @@ const list = Effect.fn("cli.previews")(function* (args: readonly string[]) {
   }
   if (!result.previews.length)
     return yield* Console.log(
-      "No active previews. Push to a watched branch and check again.",
+      "No active previews among the last 12 submissions.",
     );
   return yield* Console.log(
     result.previews

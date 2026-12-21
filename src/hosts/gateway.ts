@@ -32,7 +32,14 @@ interface Bindings {
 }
 const headers = { "Cache-Control": "no-store" };
 const error = (status: number) => new Response(null, { status, headers });
-const json = (value: unknown) => Response.json(value, { headers });
+const json = (value: unknown) =>
+  Response.json(value, {
+    headers: {
+      ...headers,
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    },
+  });
 const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
 const hash = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex");

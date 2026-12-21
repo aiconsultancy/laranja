@@ -456,5 +456,10 @@ test("the preview list is private even on a fresh install and uses the dashboard
   const response = await get(await sign("reader"));
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("content-type")).toContain("application/json");
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(response.headers.get("cross-origin-resource-policy")).toBe(
+    "same-origin",
+  );
   expect(await response.json()).toEqual([]);
 });
