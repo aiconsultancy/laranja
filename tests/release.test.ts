@@ -289,3 +289,51 @@ test("reject invalid policies, forged assertions, other audiences and ambiguous 
     expect((await call(path)).status).toBe(403);
   }
 });
+test("automatic delivery reuses one expiring ticket per agreement and artefact under competing retries", async () => {
+  const { values, send, call } = fixture();
+  const cmd = {
+    action: "preview",
+    html: "YQ==",
+    css: null,
+    artifactDigest: sha("index.html " + sha("a") + "\n"),
+    submission: "a".repeat(64),
+  };
+  const deliver = async (body: unknown) => {
+    const r = await send(body, await sign(""));
+    expect(r.status).toBe(200);
+    return Schema.decodeUnknownSync(Ticket)(await r.json());
+  };
+  const [a, b] = await Promise.all([deliver(cmd), deliver(cmd)]);
+  expect(b).toEqual(a);
+  expect(await deliver(cmd)).toEqual(a);
+  expect(
+    [...values.keys()].filter((k) => k.startsWith("previews/")),
+  ).toHaveLength(1);
+  const reservation = [...values.keys()].find((k) =>
+    k.startsWith("automatic/"),
+  );
+  if (!reservation) throw new Error("Missing reservation");
+  // A crash between reserving the URL and writing the serving ticket.
+  values.delete("previews/" + a.key);
+  expect(await deliver(cmd)).toEqual(a);
+  const expired = JSON.stringify({ ...a, expires: 1 });
+  values.set(reservation, expired);
+  values.set("previews/" + a.key, expired);
+  const renewed = await deliver(cmd);
+  expect(renewed.key).not.toBe(a.key);
+  expect((await call("/p/" + a.key + "/")).status).toBe(410);
+  expect((await deliver({ ...cmd, submission: "b".repeat(64) })).key).not.toBe(
+    renewed.key,
+  );
+  expect(
+    (
+      await deliver({
+        ...cmd,
+        html: "Yg==",
+        artifactDigest: sha("index.html " + sha("b") + "\n"),
+      })
+    ).key,
+  ).not.toBe(renewed.key);
+  expect((await send({ ...cmd, submission: "bad" })).status).toBe(400);
+  expect((await call("/")).status).toBe(404);
+});

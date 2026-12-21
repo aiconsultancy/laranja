@@ -31,11 +31,15 @@ export const Bundle = Schema.Struct({
   html: Schema.NonEmptyString,
   css: Schema.NullOr(Schema.String),
 });
+export const Submission = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("SubmissionDigest"));
 export const Command = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("preview"),
     artifactDigest,
     ...Bundle.fields,
+    submission: Schema.optionalKey(Submission),
   }),
   Schema.Struct({ action: Schema.Literal("status") }),
   Schema.Struct({

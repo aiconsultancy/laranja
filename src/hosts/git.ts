@@ -25,7 +25,16 @@ function gitBytes(args: readonly string[], phase: PlanError["phase"]) {
         ["--no-pager", "--no-replace-objects", "--no-lazy-fetch", ...args],
         {
           stdio: ["ignore", "pipe", "pipe"],
-          timeout: 15000,
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: "0",
+            LARANJA_TOKEN: undefined,
+            LARANJA_ACCESS_JWT: undefined,
+            LARANJA_CLIENT_ID: undefined,
+            LARANJA_CLIENT_SECRET: undefined,
+            CLOUDFLARE_API_TOKEN: undefined,
+          },
+          timeout: phase === "remote" ? 60000 : 15000,
           maxBuffer: 16 * 1024 * 1024,
         },
       ),
@@ -97,3 +106,57 @@ export const localGit = Layer.succeed(
     base: (ref) => snapshot(ref, "base"),
   }),
 );
+
+export const Branch = Schema.String.check(
+  Schema.isPattern(/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/),
+  Schema.makeFilter(
+    (value) =>
+      !value.includes("..") &&
+      value
+        .split("/")
+        .every(
+          (part) =>
+            part.length > 0 &&
+            !part.startsWith(".") &&
+            !part.endsWith(".lock") &&
+            !part.endsWith("."),
+        ),
+  ),
+).pipe(Schema.brand("WatchedBranch"));
+
+const remoteError = () => PlanError.make({ phase: "remote" });
+export const remoteHead = Effect.fn("git.remoteHead")(function* (
+  branch: typeof Branch.Type,
+) {
+  const ref = "refs/heads/" + branch;
+  const listing = yield* git(
+    ["ls-remote", "--refs", "--heads", "origin", ref],
+    "remote",
+  );
+  const matches = listing.split("\n").filter((row) => row.endsWith("\t" + ref));
+  if (matches.length !== 1) return yield* remoteError();
+  const oid = matches[0]?.slice(0, -ref.length - 1);
+  return yield* Schema.decodeUnknownEffect(Revision)(oid).pipe(
+    Effect.mapError(remoteError),
+  );
+});
+export const fetchRevision = Effect.fn("git.fetchRevision")(function* (
+  revision: typeof Revision.Type,
+) {
+  yield* gitBytes(
+    [
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-write-fetch-head",
+      "--no-auto-maintenance",
+      "--refmap=",
+      "origin",
+      "+" + revision + ":refs/laranja/watch",
+    ],
+    "remote",
+  );
+  const result = yield* snapshot(GitRef.make(revision), "head");
+  if (result.revision !== revision) return yield* remoteError();
+  return result;
+});
