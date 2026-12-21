@@ -323,7 +323,7 @@ test("automatic delivery reuses one expiring ticket per agreement and artefact u
   expect(renewed.key).not.toBe(a.key);
   expect((await call("/p/" + a.key + "/")).status).toBe(410);
   expect((await deliver({ ...cmd, submission: "b".repeat(64) })).key).not.toBe(
-    a.key,
+    renewed.key,
   );
   expect(
     (
@@ -333,7 +333,7 @@ test("automatic delivery reuses one expiring ticket per agreement and artefact u
         artifactDigest: sha("index.html " + sha("b") + "\n"),
       })
     ).key,
-  ).not.toBe(a.key);
+  ).not.toBe(renewed.key);
   expect((await send({ ...cmd, submission: "bad" })).status).toBe(400);
   expect((await call("/")).status).toBe(404);
 });

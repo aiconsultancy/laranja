@@ -133,8 +133,9 @@ export const remoteHead = Effect.fn("git.remoteHead")(function* (
     ["ls-remote", "--refs", "--heads", "origin", ref],
     "remote",
   );
-  const [oid, name, ...extra] = listing.trimEnd().split("\t");
-  if (name !== ref || extra.length) return yield* remoteError();
+  const matches = listing.split("\n").filter((row) => row.endsWith("\t" + ref));
+  if (matches.length !== 1) return yield* remoteError();
+  const oid = matches[0]?.slice(0, -ref.length - 1);
   return yield* Schema.decodeUnknownEffect(Revision)(oid).pipe(
     Effect.mapError(remoteError),
   );

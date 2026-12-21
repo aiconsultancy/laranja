@@ -99,6 +99,7 @@ test("watch pins the exact remote tip and never falls back to local HEAD or upda
       "-qm",
       "removed",
     );
+    git("push", "origin", "HEAD:refs/heads/another/refs/heads/changes/42");
     const before = git("rev-parse", "HEAD");
     expect(once("changes/42")).toContain("Access denied");
     expect(once("missing")).toContain("remote branch");
