@@ -41,7 +41,7 @@ For a public static site, [configure a persistent R2 gateway](docs/cloud-preview
 
 ## Preview a branch automatically
 
-[Set up a watcher](docs/automatic-previews.md) once on a trusted runner. A push to the chosen branch produces a verified private URL in its output. Use `--json` for agents.
+[Set up a watcher](docs/automatic-previews.md) once on a trusted runner. After a push, open `/p/` or call `list_previews` over MCP to [review the same private preview](docs/automatic-previews.md#find-a-preview). [Install a gateway in your own Cloudflare account](docs/install-previews.md) with a fresh Access application and private storage.
 
 ```sh
 laranja watch ../change.json --root examples/welcome --branch changes/42

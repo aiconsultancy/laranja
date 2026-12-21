@@ -18,7 +18,7 @@ import { compile, sha as hash, type Asset } from "./build.ts";
 import { release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
 import { publish } from "./publish.ts";
-import { Submission } from "./release.ts";
+import { Receipt, Submission } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
 export const agreement = Effect.fn("preview.agreement")(function* (
@@ -223,6 +223,19 @@ export const persistent = Effect.fn("preview.persistent")(function* (
     css: css ? Buffer.from(css.bytes).toString("base64") : null,
   });
   if (!("key" in ticket)) return yield* failure("release");
+  if (automatic) {
+    const receipt = yield* Schema.decodeEffect(Receipt)({
+      key: ticket.key,
+      artifactDigest: ticket.artifactDigest,
+      expires: ticket.expires,
+      changeId: change.proposal.changeId,
+      version: change.proposal.version,
+      proposalDigest: change.proposalDigest,
+      head,
+      root,
+    }).pipe(Effect.mapError(() => failure("release")));
+    yield* release({ action: "record", receipt });
+  }
   return yield* Console.log(
     format
       ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({

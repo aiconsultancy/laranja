@@ -4,8 +4,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { Schema, Clock, Effect } from "effect";
 
 import { verifier } from "./access.ts";
+import { dashboard } from "./dashboard.ts";
+import { mcp } from "./mcp.ts";
 import {
   type Submission,
+  Recent,
+  type Receipt,
   Bundle,
   Command,
   State,
@@ -166,10 +170,72 @@ const stage = Effect.fn("gateway.stage")(function* (
   }
   return json(ticket);
 });
+const codec = Schema.fromJsonString(Recent);
+const recent = Effect.fn("gateway.recent")(function* (store: Store) {
+  const item = yield* get(store, "receipts");
+  const entries = item
+    ? yield* Schema.decodeEffect(codec)(yield* read(item), {
+        onExcessProperty: "error",
+      })
+    : [];
+  const now = yield* Clock.currentTimeMillis;
+  return { entries: entries.filter((r) => r.expires > now), etag: item?.etag };
+});
+const sameTicket = (a: typeof Ticket.Type, b: typeof Ticket.Type) =>
+  a.key === b.key &&
+  a.artifactDigest === b.artifactDigest &&
+  a.expires === b.expires;
+const active = Effect.fn("gateway.active")(function* (store: Store) {
+  const { entries } = yield* recent(store);
+  return yield* Effect.filter(
+    entries,
+    (r) =>
+      readTicket(store, r.key).pipe(
+        Effect.map((t) => !(t instanceof Response) && sameTicket(t, r)),
+      ),
+    { concurrency: 4 },
+  );
+});
+const record = Effect.fn("gateway.record")(function* (
+  store: Store,
+  r: typeof Receipt.Type,
+) {
+  const ticket = yield* readTicket(store, r.key);
+  if (ticket instanceof Response) return ticket;
+  const scope = hash(r.proposalDigest + "\0" + r.root);
+  const reservation = yield* get(
+    store,
+    "automatic/" + hash(scope + r.artifactDigest),
+  );
+  if (!reservation || !sameTicket(ticket, r)) return error(409);
+  const reserved = yield* Schema.decodeEffect(Schema.fromJsonString(Ticket))(
+    yield* read(reservation),
+  );
+  if (!sameTicket(ticket, reserved)) return error(409);
+  const { entries, etag } = yield* recent(store);
+  const existing = entries.find((x) => x.key === r.key && x.head === r.head);
+  if (existing)
+    return existing.changeId === r.changeId &&
+      existing.version === r.version &&
+      existing.root === r.root &&
+      existing.proposalDigest === r.proposalDigest &&
+      sameTicket(existing, r)
+      ? json(ticket)
+      : error(409);
+  const body = yield* Schema.encodeEffect(codec)([r, ...entries].slice(0, 12));
+  const saved = yield* put(
+    store,
+    "receipts",
+    body,
+    etag === undefined ? create : { onlyIf: { etagMatches: etag } },
+  );
+  return saved ? json(ticket) : error(409);
+});
 const run = Effect.fn("gateway.run")(function* (
   store: Store,
   cmd: typeof Command.Type,
 ) {
+  if (cmd.action === "record") return yield* record(store, cmd.receipt);
   if (cmd.action === "preview") return yield* stage(store, cmd);
   const { state, etag } = yield* readState(store);
   if (cmd.action === "status") return json(state);
@@ -239,23 +305,13 @@ const serve = Effect.fn("gateway.serve")(function* (
   });
 });
 export function gateway(authorize: ReturnType<typeof verifier>) {
-  const handle = Effect.fn("gateway.request")(function* (
+  const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
     env: Bindings,
   ) {
-    const path = new URL(request.url).pathname;
-    if (request.method === "GET") {
-      const target = route(path);
-      if (!target) return error(404);
-      if (target.preview) {
-        const allowed = yield* authorize(env.ACCESS_POLICY, request);
-        if (!allowed("read")) return error(403);
-      }
-      return yield* serve(env.STORE, target);
-    }
-    if (request.method !== "POST" || path !== "/_release") return error(404);
+    if (request.method !== "POST") return error(404);
     if (request.headers.get("X-Laranja-Command") !== "1") return error(403);
-    const allowed = yield* authorize(env.ACCESS_POLICY, request);
+    const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
     const size = Number(request.headers.get("content-length"));
     if (!Number.isSafeInteger(size) || size <= 0 || size > 3000000)
       return error(413);
@@ -266,6 +322,43 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
     if (command._tag === "None") return error(400);
     if (!allowed(command.value.action)) return error(403);
     return yield* run(env.STORE, command.value);
+  });
+  const workspace = Effect.fn("gateway.workspace")(function* (
+    request: Request,
+    env: Bindings,
+    path: string,
+  ) {
+    const { principal, allowed } = yield* authorize(env.ACCESS_POLICY, request);
+    if (path === "/p/identity" && request.method === "GET")
+      return json({
+        principal,
+        read: allowed("read"),
+        publish: allowed("preview"),
+      });
+    if (!allowed("read")) return error(403);
+    if (path === "/p/mcp") return yield* mcp(request, active(env.STORE));
+    if (request.method !== "GET") return error(405);
+    return dashboard(yield* active(env.STORE));
+  });
+  const handle = Effect.fn("gateway.request")(function* (
+    request: Request,
+    env: Bindings,
+  ) {
+    const path = new URL(request.url).pathname;
+    if (path === "/p/" || path === "/p/mcp" || path === "/p/identity")
+      return yield* workspace(request, env, path);
+    if (request.method === "GET") {
+      const target = route(path);
+      if (!target) return error(404);
+      if (target.preview) {
+        const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
+        if (!allowed("read")) return error(403);
+      }
+      return yield* serve(env.STORE, target);
+    }
+    return path === "/_release"
+      ? yield* commandRequest(request, env)
+      : error(404);
   });
   return {
     fetch(request: Request, env: Bindings) {

@@ -2,6 +2,8 @@
 
 Each gateway serves **one site** from its own private bucket. Its preview paths and release API require a signed Access application token and a current team grant. The promoted site remains public. All teams with preview access to the site can see its previews. Use separate gateways, audiences and buckets for separate trust boundaries. This does not isolate teams inside a site.
 
+For a new site, [create the Access application and both service identities with Terraform](install-previews.md). The following steps cover manual setup.
+
 ## Configure the site
 
 1. Choose a dedicated HTTPS hostname on your Cloudflare zone. Keep its browser origin separate from other applications. Use a single [Access self-hosted application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/) with two public hostname entries covering `/p/*` and `/_release` on this host. Leave the live root, `/index.html` and `/styles.css` public. Use an Allow policy for people and Service Auth for individual agent [service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/). Avoid Bypass policies. Disable caching for this host and disable alternate Worker URLs.
@@ -27,8 +29,8 @@ Each gateway serves **one site** from its own private bucket. Its preview paths 
 
 | Operation | Preview grant | Production grant |
 | --- | --- | --- |
-| Read preview HTML or CSS | Viewer or higher | — |
-| Publish a preview | Developer or Admin | — |
+| Read preview files, dashboard or MCP | Viewer or higher | — |
+| Publish a preview or record a receipt | Developer or Admin | — |
 | Inspect release status | — | Viewer or higher |
 | Promote a preview | Viewer or higher | Admin |
 | Roll back | — | Admin |
