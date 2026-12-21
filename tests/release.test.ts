@@ -442,3 +442,19 @@ test("MCP accepts lengthless JSON but enforces the byte limit and version on not
   expect((await request("é".repeat(9000))).status).toBe(413);
   expect(await (await request("{")).text()).toContain("-32700");
 });
+test("the preview list is private even on a fresh install and uses the dashboard grant", async () => {
+  const { env } = fixture();
+  const get = (token: string) =>
+    worker.fetch(
+      new Request("https://example.com/p/receipts", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env,
+    );
+  expect((await get("")).status).toBe(403);
+  expect((await get(await sign("unassigned"))).status).toBe(403);
+  const response = await get(await sign("reader"));
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.json()).toEqual([]);
+});

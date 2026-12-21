@@ -339,14 +339,15 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
     if (!allowed("read")) return error(403);
     if (path === "/p/mcp") return yield* mcp(request, active(env.STORE));
     if (request.method !== "GET") return error(405);
-    return dashboard(yield* active(env.STORE));
+    const entries = yield* active(env.STORE);
+    return path === "/p/receipts" ? json(entries) : dashboard(entries);
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
     env: Bindings,
   ) {
     const path = new URL(request.url).pathname;
-    if (path === "/p/" || path === "/p/mcp" || path === "/p/identity")
+    if (["/p/", "/p/mcp", "/p/identity", "/p/receipts"].includes(path))
       return yield* workspace(request, env, path);
     if (request.method === "GET") {
       const target = route(path);
