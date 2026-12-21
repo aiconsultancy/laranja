@@ -22,6 +22,10 @@ For Effect work, install [Effect AF 1.1.0 skills](https://github.com/aiconsultan
 
 Read the [local Effect guide](.guides/effect/README.md) before adding a capability. Use the template for engineering conventions. Our merge-candidate CI, both Cursor reviews, independent Opus and Sol reviews at xhigh and human approval rules take precedence over its example workflows, hooks and review instructions. Keep full-suite runs out of hooks and pushes to main.
 
+## Review evidence
+
+Follow [PR and issue evidence](docs/evidence.md). Capture a synthetic baseline before changing UI. Visual PRs need Capn cards and commit-pinned source links under Screenshots before merge. Otherwise write “No UI change” and report checks. For linked Subspace work, record the same cards or checks in one Evidence entry per PR before closing the issue. Update it in place when the head changes.
+
 ## Risk-based reviews
 
 Every agent must obtain independent defect reviews for implementation changes before opening a PR. Use Opus and Sol even for small code changes. Apply both Cursor checklists separately. Record evidence with the [PR template](.github/pull_request_template.md). For README and documentation-only wording corrections, follow the reuse rules below.
