@@ -1,0 +1,218 @@
+import { Buffer } from "node:buffer";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+
+import { Schema, Clock, Effect } from "effect";
+
+import { Bundle, Command, State, Ticket, Key } from "./release.ts";
+
+export interface Store {
+  get(key: string): Promise<{ etag: string; text(): Promise<string> } | null>;
+  put(
+    key: string,
+    value: string,
+    options: { onlyIf: { etagMatches: string } | { etagDoesNotMatch: "*" } },
+  ): Promise<unknown>;
+}
+interface Bindings {
+  STORE: Store;
+  TOKEN: string;
+}
+const headers = { "Cache-Control": "no-store" };
+const error = (status: number) => new Response(null, { status, headers });
+const json = (value: unknown) => Response.json(value, { headers });
+const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
+const hash = (value: string | Uint8Array) =>
+  createHash("sha256").update(value).digest("hex");
+function verified(
+  bundle: typeof Bundle.Type,
+  expected: typeof Ticket.Type.artifactDigest,
+) {
+  const html = Buffer.from(bundle.html, "base64");
+  const css = bundle.css === null ? null : Buffer.from(bundle.css, "base64");
+  if (
+    !html.length ||
+    html.length + (css?.length ?? 0) > 2097152 ||
+    html.toString("base64") !== bundle.html ||
+    (css && css.toString("base64") !== bundle.css)
+  )
+    return;
+  const manifest =
+    "index.html " +
+    hash(html) +
+    "\n" +
+    (css ? "styles.css " + hash(css) + "\n" : "");
+  if (hash(manifest) === expected) return { html, css };
+  return;
+}
+const get = (store: Store, key: string) =>
+  Effect.tryPromise({ try: () => store.get(key), catch: () => error(503) });
+const put = (store: Store, ...args: Parameters<Store["put"]>) =>
+  Effect.tryPromise({ try: () => store.put(...args), catch: () => error(503) });
+const read = (obj: { text(): Promise<string> }) =>
+  Effect.tryPromise({ try: () => obj.text(), catch: () => error(503) });
+const load = Effect.fn("gateway.load")(function* (
+  store: Store,
+  expected: typeof Ticket.Type.artifactDigest,
+) {
+  const stored = yield* get(store, "assets/" + expected);
+  if (!stored) return;
+  const bundle = yield* Schema.decodeEffect(Schema.fromJsonString(Bundle))(
+    yield* read(stored),
+  );
+  return verified(bundle, expected);
+});
+const readTicket = Effect.fn("gateway.ticket")(function* (
+  store: Store,
+  key: typeof Key.Type,
+) {
+  const item = yield* get(store, "previews/" + key);
+  if (!item) return error(404);
+  const ticket = yield* Schema.decodeEffect(Schema.fromJsonString(Ticket))(
+    yield* read(item),
+  );
+  if (ticket.key !== key) return error(503);
+  return ticket.expires <= (yield* Clock.currentTimeMillis)
+    ? error(410)
+    : ticket;
+});
+const readState = Effect.fn("gateway.state")(function* (store: Store) {
+  const item = yield* get(store, "release");
+  const state = item
+    ? yield* Schema.decodeEffect(Schema.fromJsonString(State))(
+        yield* read(item),
+      )
+    : State.make({
+        generation: State.fields.generation.make(0),
+        current: null,
+        previous: null,
+      });
+  return { state, etag: item?.etag };
+});
+const stage = Effect.fn("gateway.stage")(function* (
+  store: Store,
+  cmd: Extract<typeof Command.Type, { action: "preview" }>,
+) {
+  const { html, css, artifactDigest } = cmd;
+  if (!verified(cmd, artifactDigest)) return error(400);
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(Bundle))({
+    html,
+    css,
+  });
+  yield* put(store, "assets/" + artifactDigest, body, create);
+  if (!(yield* load(store, artifactDigest))) return error(503);
+  const ticket = yield* Schema.decodeEffect(Ticket)({
+    key: randomBytes(16).toString("hex"),
+    artifactDigest,
+    expires: (yield* Clock.currentTimeMillis) + 86400000,
+  });
+  const data = yield* Schema.encodeEffect(Schema.fromJsonString(Ticket))(
+    ticket,
+  );
+  if (!(yield* put(store, "previews/" + ticket.key, data, create)))
+    return error(409);
+  return json(ticket);
+});
+const run = Effect.fn("gateway.run")(function* (
+  store: Store,
+  cmd: typeof Command.Type,
+) {
+  if (cmd.action === "preview") return yield* stage(store, cmd);
+  const { state, etag } = yield* readState(store);
+  if (cmd.action === "status") return json(state);
+  if (cmd.generation !== state.generation) return error(409);
+  const ticket =
+    cmd.action === "promote" ? yield* readTicket(store, cmd.key) : null;
+  if (ticket instanceof Response) return ticket;
+  const current = ticket ? ticket.artifactDigest : state.previous;
+  if (!current || current === state.current) return error(409);
+  if (!(yield* load(store, current))) return error(503);
+  const next = yield* Schema.decodeEffect(State)({
+    generation: state.generation + 1,
+    current,
+    previous: ticket ? state.current : null,
+  });
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(State))(next);
+  const result = yield* put(
+    store,
+    "release",
+    body,
+    etag === undefined ? create : { onlyIf: { etagMatches: etag } },
+  );
+  return result ? json(next) : error(409);
+});
+function route(path: string) {
+  const parts = path.split("/");
+  const preview =
+    parts.length === 4 && parts[1] === "p" && Schema.is(Key)(parts[2])
+      ? parts[2]
+      : null;
+  const file = parts.at(-1);
+  if (
+    (!preview && parts.length !== 2) ||
+    (file !== "" && file !== "index.html" && file !== "styles.css")
+  )
+    return;
+  return { preview, css: file === "styles.css" };
+}
+const serve = Effect.fn("gateway.serve")(function* (
+  store: Store,
+  path: string,
+) {
+  const target = route(path);
+  if (!target) return error(404);
+  const { preview, css } = target;
+  const ticket = preview ? yield* readTicket(store, preview) : null;
+  if (ticket instanceof Response) return ticket;
+  const digest = ticket
+    ? ticket.artifactDigest
+    : (yield* readState(store)).state.current;
+  if (!digest) return error(404);
+  const bundle = yield* load(store, digest);
+  if (!bundle) return error(503);
+  const bytes = css ? bundle.css : bundle.html;
+  if (!bytes) return error(404);
+  return new Response(new Uint8Array(bytes), {
+    headers: {
+      ...headers,
+      "Content-Type": css
+        ? "text/css; charset=utf-8"
+        : "text/html; charset=utf-8",
+      "Content-Security-Policy":
+        "default-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox allow-same-origin",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+});
+const handle = Effect.fn("gateway.request")(function* (
+  request: Request,
+  env: Bindings,
+) {
+  const path = new URL(request.url).pathname;
+  if (request.method === "GET") return yield* serve(env.STORE, path);
+  if (request.method !== "POST" || path !== "/_release") return error(404);
+  const supplied = request.headers.get("authorization") ?? "";
+  if (
+    !env.TOKEN ||
+    !/^[a-f0-9]{64}$/.test(env.TOKEN) ||
+    !/^Bearer [a-f0-9]{64}$/.test(supplied) ||
+    !timingSafeEqual(Buffer.from(supplied), Buffer.from("Bearer " + env.TOKEN))
+  )
+    return error(403);
+  if (Number(request.headers.get("content-length") ?? Infinity) > 3000000)
+    return error(413);
+  const command = Schema.decodeOption(Schema.fromJsonString(Command))(
+    yield* read(request),
+    { onExcessProperty: "error" },
+  );
+  return command._tag === "Some"
+    ? yield* run(env.STORE, command.value)
+    : error(400);
+});
+export default {
+  fetch(request: Request, env: Bindings) {
+    return Effect.runPromise(
+      handle(request, env).pipe(Effect.orElseSucceed(() => error(503))),
+    );
+  },
+};

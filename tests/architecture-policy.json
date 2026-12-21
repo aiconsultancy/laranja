@@ -12,7 +12,7 @@
   "maxNonBlankLines": 1000,
   "softLineLimit": 500,
   "rootAllowed": [],
-  "hostBridges": ["src/hosts/cli.ts"],
+  "hostBridges": ["src/hosts/cli.ts", "src/hosts/gateway.ts"],
   "slices": {
     "core": {
       "layer": "core",

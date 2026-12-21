@@ -2,14 +2,19 @@ import { Console, Effect, Layer, Schema } from "effect";
 
 import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
-import { cloud } from "./cloud.ts";
+import { cloud, release } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { preview } from "./preview.ts";
+import { Command } from "./release.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare] [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
+  release:
+    "Release or verification failed. Check LARANJA_ORIGIN and LARANJA_TOKEN, expiry and gateway health. Check status before retrying. Traffic may have changed.",
+  conflict:
+    "Stale generation, unchanged target or no previous release. Run laranja status.",
   store:
     "Build store is busy, inaccessible or corrupt. Check ~/.laranja-builds-v1 and its locks.",
   build:
@@ -68,10 +73,47 @@ function render(result: Plan) {
   return rows.join("\n");
 }
 
+const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
+  const json = args.at(-1) === "--json";
+  const [action, ...rest] = json ? args.slice(0, -1) : args;
+  const key = action === "promote" ? rest.shift() : undefined;
+  const [flag, n] = rest;
+  if (
+    action === "status"
+      ? rest.length !== 0
+      : rest.length !== 2 ||
+        flag !== "--generation" ||
+        !n ||
+        !/^(0|[1-9][0-9]*)$/.test(n)
+  )
+    return yield* invalid();
+  const command = yield* Schema.decodeUnknownEffect(Command)(
+    action === "status"
+      ? { action }
+      : { action, ...(key ? { key } : {}), generation: Number(n) },
+  ).pipe(Effect.mapError(invalid));
+  const state = yield* release(command);
+  if (!("current" in state)) return yield* invalid();
+  const line = yield* Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Unknown),
+  )(state).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+  yield* Console.log(
+    json
+      ? line
+      : [
+          state.url,
+          "Generation " + String(state.generation),
+          "Current " + (state.current ?? "none"),
+          "Rollback " + (state.previous ?? "none"),
+        ].join("\n"),
+  );
+});
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
   if (args[0] === "preview") return yield* preview(args);
+  if (args[0] === "status" || args[0] === "promote" || args[0] === "rollback")
+    return yield* manage(args);
   const { base, json } = yield* parse(args);
   const result = yield* plan(base);
   if (!json) return yield* Console.log(render(result));

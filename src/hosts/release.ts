@@ -1,0 +1,47 @@
+import { Schema } from "effect";
+
+import { PreviewReceipt } from "../preview-plan/index.ts";
+
+const { artifactDigest } = PreviewReceipt.fields;
+export const Generation = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(0),
+).pipe(Schema.brand("ReleaseGeneration"));
+export const Key = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
+  Schema.brand("PreviewKey"),
+);
+export const Ticket = Schema.Struct({
+  key: Key,
+  artifactDigest,
+  expires: Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+    Schema.brand("PreviewExpiry"),
+  ),
+});
+export const State = Schema.Struct({
+  generation: Generation,
+  current: Schema.NullOr(artifactDigest),
+  previous: Schema.NullOr(artifactDigest),
+}).check(
+  Schema.makeFilter((s) =>
+    s.generation === 0
+      ? s.current === null && s.previous === null
+      : s.current !== null && s.current !== s.previous,
+  ),
+);
+export const Bundle = Schema.Struct({
+  html: Schema.NonEmptyString,
+  css: Schema.NullOr(Schema.String),
+});
+export const Command = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literal("preview"),
+    artifactDigest,
+    ...Bundle.fields,
+  }),
+  Schema.Struct({ action: Schema.Literal("status") }),
+  Schema.Struct({
+    action: Schema.Literal("promote"),
+    key: Key,
+    generation: Generation,
+  }),
+  Schema.Struct({ action: Schema.Literal("rollback"), generation: Generation }),
+]);

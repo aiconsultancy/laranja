@@ -15,6 +15,7 @@ import {
   staticInputs,
 } from "../preview-plan/index.ts";
 import { compile, sha as hash, type Asset } from "./build.ts";
+import { release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
 import { publish } from "./publish.ts";
 
@@ -159,7 +160,10 @@ const parsePreview = Effect.fn("cli.parsePreview")(function* (
   args: readonly string[],
 ) {
   const [, path, flag, root, option] = args;
-  const build = option === "--build" || option === "--cloudflare";
+  const build =
+    option === "--persistent" ||
+    option === "--build" ||
+    option === "--cloudflare";
   const format = args[build ? 5 : 4];
   if (
     !path ||
@@ -187,6 +191,41 @@ export const preview = Effect.fn("cli.preview")(function* (
   const artifactDigest = hash(
     files.map((f) => f.name + " " + hash(f.bytes) + "\n").join(""),
   );
+  if (option === "--persistent") {
+    const [html, css] = files;
+    if (
+      !html ||
+      files.reduce((total, file) => total + file.bytes.length, 0) > 2097152
+    )
+      return yield* failure("asset");
+    const digest = yield* Schema.decodeEffect(
+      PreviewReceipt.fields.artifactDigest,
+    )(artifactDigest).pipe(Effect.mapError(() => failure("asset")));
+    const ticket = yield* release({
+      action: "preview",
+      artifactDigest: digest,
+      html: Buffer.from(html.bytes).toString("base64"),
+      css: css ? Buffer.from(css.bytes).toString("base64") : null,
+    });
+    if (!("key" in ticket)) return yield* failure("release");
+    return yield* Console.log(
+      format
+        ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+            ...change,
+            head: inputs.head,
+            root: selected,
+            ...ticket,
+            nextAction: "review-outcome",
+          }).pipe(Effect.mapError(() => failure("output")))
+        : "Preview " +
+            ticket.url +
+            "\nKey " +
+            ticket.key +
+            "\nSHA-256 " +
+            ticket.artifactDigest +
+            "\nExpires in 24 hours. Review before promotion.",
+    );
+  }
   if (build) {
     const dir = yield* Effect.try({
       try: () => join(userInfo().homedir, ".laranja-builds-v1"),
