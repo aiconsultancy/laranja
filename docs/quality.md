@@ -92,7 +92,7 @@ GitHub checks the declarations on PR creation, edits and new commits. The check 
 
 Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. Changes to docs/quality.md also require both reviews. Use xhigh effort for both reviewers, including critical work. High and critical changes require independent human approval before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals. The PR workflow itself can change in a candidate. Treat workflow changes as critical and inspect them against the trusted base before approval.
 
-Quality runs for a branch retarget even if the PR head is unchanged. Editing the description only refreshes declarations. Run `bash scripts/test-reviews.sh` for focused fixtures.
+Only PRs targeting main produce the required Laranja quality check. Title and description edits run declarations alone. After retargeting a PR to main, reopen it or push a new commit to test the new candidate. A missing quality check still blocks merging. Keep edited events out of the quality workflow because a skipped run can displace the required status. Run `bash scripts/test-reviews.sh` for focused fixtures.
 
 ## Domain values
 

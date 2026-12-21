@@ -1,16 +1,16 @@
 name: Laranja checks
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    # A skipped run on a body edit can displace the required check.
+    branches: [main]
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
 
 jobs:
   quality:
-    # A skipped metadata edit must neither cancel nor satisfy a candidate check.
-    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'Metadata edit' || 'Laranja quality' }}
-    if: github.event.action != 'edited' || github.event.changes.base != null
+    name: Laranja quality
     concurrency:
       group: quality-${{ github.event.pull_request.number }}
       cancel-in-progress: true
