@@ -56,8 +56,10 @@ git add .github
 git commit -qm critical
 verify "$sha"
 workflow="$root/.github/workflows/quality.yml"
-grep -Fq 'types: [opened, synchronize, reopened, edited]' "$workflow"
-grep -Fq "    if: github.event.action != 'edited' || github.event.changes.base != null" "$workflow"
-grep -Fq "&& 'Metadata edit' || 'Laranja quality'" "$workflow"
+grep -Fxq '    branches: [main]' "$workflow"
+grep -Fxq '    types: [opened, synchronize, reopened]' "$workflow"
+grep -Fxq '    name: Laranja quality' "$workflow"
+if grep -qw edited "$workflow"; then exit 1; fi
 grep -q '^    concurrency:' "$workflow"
-echo 'Review declarations and base edit triggers passed.'
+grep -q '^    types: .*edited' "$root/.github/workflows/reviews.yml"
+echo 'Review declarations and isolated quality triggers passed.'
