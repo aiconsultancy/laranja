@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Schema, Stream } from "effect";
 
 import type { Recent } from "./release.ts";
 
@@ -7,14 +7,12 @@ const headers = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
 };
-const message = Schema.fromJsonString(
-  Schema.Struct({
-    jsonrpc: Schema.Literal("2.0"),
-    id: Schema.optionalKey(Schema.Union([Schema.String, Schema.Int])),
-    method: Schema.String,
-    params: Schema.optionalKey(Schema.Unknown),
-  }),
-);
+const message = Schema.Struct({
+  jsonrpc: Schema.Literal("2.0"),
+  id: Schema.optionalKey(Schema.Union([Schema.String, Schema.Int])),
+  method: Schema.String,
+  params: Schema.optionalKey(Schema.Unknown),
+});
 const call = Schema.Struct({
   name: Schema.Literal("list_previews"),
   arguments: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),
@@ -38,11 +36,34 @@ function validate(request: Request, origin: string) {
     "application/json"
   )
     return reject(415);
-  const size = Number(request.headers.get("content-length"));
-  if (!Number.isSafeInteger(size) || size <= 0 || size > 16384)
-    return reject(413);
+  const requested = request.headers.get("mcp-protocol-version");
+  if (requested !== null && requested !== version) return reject(400);
   return undefined;
 }
+const readBody = Effect.fn("mcp.body")(function* (
+  body: ReadableStream<Uint8Array> | null,
+) {
+  if (!body) return yield* Effect.fail(reject(400));
+  const bytes = new Uint8Array(16384);
+  let used = 0;
+  yield* Stream.runForEach(
+    Stream.fromReadableStream({
+      evaluate: () => body,
+      onError: () => reject(400),
+    }),
+    (chunk) => {
+      if (chunk.length > bytes.length - used) return Effect.fail(reject(413));
+      bytes.set(chunk, used);
+      used += chunk.length;
+      return Effect.void;
+    },
+  );
+  return yield* Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used)),
+    catch: () => reject(400),
+  });
+});
 export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
@@ -50,12 +71,18 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   const origin = new URL(request.url).origin;
   const rejection = validate(request, origin);
   if (rejection) return rejection;
-  const body = yield* Effect.tryPromise({
-    try: () => request.text(),
-    catch: () => reject(400),
-  });
-  const parsed = Schema.decodeOption(message)(body);
+  const body = yield* readBody(request.body);
   const reply = (value: unknown) => Response.json(value, { headers });
+  const decoded = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
+    body,
+  );
+  if (decoded._tag === "None")
+    return reply({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error" },
+    });
+  const parsed = Schema.decodeUnknownOption(message)(decoded.value);
   if (parsed._tag === "None")
     return reply({
       jsonrpc: "2.0",
@@ -67,8 +94,6 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   const result = (result: unknown) => reply({ jsonrpc: "2.0", id, result });
   const fail = (code: number, message: string) =>
     reply({ jsonrpc: "2.0", id, error: { code, message } });
-  const requested = request.headers.get("mcp-protocol-version");
-  if (requested !== null && requested !== version) return reject(400);
   switch (method) {
     case "initialize":
       return result({

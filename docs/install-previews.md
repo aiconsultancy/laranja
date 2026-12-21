@@ -6,9 +6,9 @@ Start with a clean Laranja checkout and a new site in your own Cloudflare accoun
 
 Use a Cloudflare zone with a dedicated, unused hostname, R2 enabled, and a Zero Trust team with a working login method. Pick one verified reviewer email. Check for overlapping Access applications, cache rules, DNS records and Worker names before continuing. Use a fresh hostname per site. Existing gateways should follow [the upgrade instructions](team-access.md#upgrade-and-recover) instead.
 
-Use Terraform 1.9 or newer, the pinned Bun, Wrangler, jq and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **both service secrets**. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
+Use Terraform 1.9 or newer, the pinned Bun, Wrangler 4, jq and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **both service secrets**. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
 
-From a trusted checkout, first run the offline provider tests. Initialising downloads the pinned provider. Use a separate working directory and state for each site.
+Run these blocks in one private Bash session. From a trusted checkout, first run the offline provider tests. Initialising downloads the pinned provider. Use a separate working directory and state for each site.
 
 ```bash
 set -euo pipefail
@@ -59,7 +59,7 @@ Check for `read: true`, `publish: false`, then visit `/p/`. An empty list confir
 
 ## Connect the runner and agent
 
-In the trusted provisioning environment, pipe each output directly to its own secret manager input. **Never print the JSON**. Replace the illustrative import commands below with your secret store's commands. Each object supplies LARANJA_ORIGIN, LARANJA_CLIENT_ID and LARANJA_CLIENT_SECRET. Keep identities separate. Rotate before the 90-day expiry and refresh the Worker policy and client secrets together.
+In the trusted provisioning environment, pipe each output directly to its own secret manager input. **Never print the JSON**. Replace the illustrative import commands below with your secret store's commands. Each object supplies LARANJA_ORIGIN, LARANJA_CLIENT_ID and LARANJA_CLIENT_SECRET. Keep identities separate. Monitor the token_expiry output. Rotate before the 90-day expiry and refresh the Worker policy and client secrets together.
 
 ```bash
 terraform -chdir="$site" output -json credentials | jq -ce '.runner' | import_runner_secrets
@@ -68,4 +68,4 @@ terraform -chdir="$site" output -json credentials | jq -ce '.reader' | import_re
 
 Use the runner identity for [watch](automatic-previews.md). Use the reader for [MCP](automatic-previews.md#find-a-preview). Check the runner's identity has read and publish, and the reader has read only. Confirm a synthetic push appears on both surfaces. A ticket is private to the site's preview readers, so separate sites with different trust requirements.
 
-To pause, stop the watcher and revoke the corresponding Access service token. Keep the bucket and state. Remove the Worker route before retiring its Access protections. Terraform protects the bucket against routine destruction. Delete stored data only after reviewing retention requirements.
+To pause, stop the watcher and revoke the corresponding Access service token. Keep the bucket and state. Lifecycle rules remove tickets and reservations after two days. The assets prefix is retained for release integrity and rollback. Monitor storage usage. Remove the Worker route before retiring its Access protections. Terraform protects the bucket against routine destruction. Delete stored data only after reviewing retention requirements.

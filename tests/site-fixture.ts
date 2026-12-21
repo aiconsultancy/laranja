@@ -1,0 +1,115 @@
+import { expect } from "bun:test";
+
+import { Schema } from "effect";
+import {
+  generateKeyPair,
+  SignJWT,
+  customFetch,
+  exportJWK,
+  type JWTPayload,
+} from "jose";
+
+import { Policy, verifier } from "../src/hosts/access.ts";
+import { sha } from "../src/hosts/build.ts";
+import { gateway, type Store } from "../src/hosts/gateway.ts";
+import { Ticket } from "../src/hosts/release.ts";
+
+const keys = await generateKeyPair("RS256");
+const jwk = await exportJWK(keys.publicKey);
+const issuer = "https://test.cloudflareaccess.com",
+  audience = "a".repeat(64);
+const policy: typeof Policy.Encoded = {
+  issuer,
+  audience,
+  members: [
+    { principal: "user:owner", team: "ops" },
+    { principal: "user:reader", team: "review" },
+    { principal: "service:bot.access", team: "build" },
+    { principal: "user:prod", team: "prod" },
+    { principal: "user:prod", team: "review" },
+  ],
+  grants: [
+    { team: "ops", preview: "Admin", production: "Admin" },
+    { team: "review", preview: "Viewer", production: null },
+    { team: "build", preview: "Developer", production: "Viewer" },
+    { team: "prod", preview: null, production: "Admin" },
+  ],
+};
+const sign = (sub: string, claims: JWTPayload = {}) =>
+  new SignJWT({
+    type: "app",
+    sub,
+    iss: issuer,
+    aud: [audience],
+    iat: Math.floor(Date.now() / 1000),
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    ...(sub ? { email: "owner@example.org" } : { common_name: "bot.access" }),
+    ...claims,
+  })
+    .setProtectedHeader({ alg: "RS256", kid: "test" })
+    .sign(keys.privateKey);
+const owner = await sign("owner");
+const worker = gateway(
+  verifier({
+    [customFetch]: async (url) => {
+      expect(url).toBe(issuer + "/cdn-cgi/access/certs");
+      return Response.json({ keys: [{ ...jwk, kid: "test" }] });
+    },
+  }),
+);
+function fixture() {
+  const values = new Map<string, string>();
+  const STORE: Store = {
+    async get(key) {
+      const value = values.get(key);
+      return value === undefined
+        ? null
+        : { etag: sha(value), text: async () => value };
+    },
+    async put(key, value, { onlyIf }) {
+      const old = values.get(key);
+      if (
+        old === undefined
+          ? !("etagDoesNotMatch" in onlyIf)
+          : !("etagMatches" in onlyIf) || sha(old) !== onlyIf.etagMatches
+      )
+        return null;
+      values.set(key, value);
+      return {};
+    },
+  };
+  const env = { STORE, ACCESS_POLICY: JSON.stringify(policy) };
+  const call = (path: string, body?: unknown, token = owner, marker = true) => {
+    const headers = new Headers({
+      "content-type": "application/json",
+      authorization: "Bearer " + "a".repeat(64),
+      "Cf-Access-Authenticated-User-Email": "owner@example.org",
+    });
+    if (token) headers.set("Cf-Access-Jwt-Assertion", token);
+    if (marker) headers.set("X-Laranja-Command", "1");
+    if (body)
+      headers.set("Content-Length", String(JSON.stringify(body).length));
+    return worker.fetch(
+      new Request(
+        "https://example.com" + path,
+        body
+          ? { method: "POST", headers, body: JSON.stringify(body) }
+          : { headers },
+      ),
+      env,
+    );
+  };
+  const send = (body: unknown, token?: string) =>
+    call("/_release", body, token);
+  const stage = async (html: string) => {
+    const response = await send({
+      action: "preview",
+      html: Buffer.from(html).toString("base64"),
+      css: null,
+      artifactDigest: sha("index.html " + sha(html) + "\n"),
+    });
+    return Schema.decodeUnknownSync(Ticket)(await response.json());
+  };
+  return { env, values, call, send, stage };
+}
+export { fixture, sign, issuer, audience, owner, worker, policy };

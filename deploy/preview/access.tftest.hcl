@@ -8,6 +8,10 @@ variables {
 run "empty_account" {
   command = apply
   assert {
+    condition     = toset([for rule in cloudflare_r2_bucket_lifecycle.tickets.rules : rule.conditions.prefix]) == toset(["automatic/", "previews/"]) && alltrue([for rule in cloudflare_r2_bucket_lifecycle.tickets.rules : rule.delete_objects_transition.condition.max_age == 172800])
+    error_message = "Only ticket and reservation prefixes should expire after two days."
+  }
+  assert {
     condition     = length(output.policy.members) == 2 && alltrue([for g in output.policy.grants : g.production == null]) && output.wrangler.workers_dev == false && !output.wrangler.preview_urls
     error_message = "The fresh install must grant only preview access and have no alternate host."
   }

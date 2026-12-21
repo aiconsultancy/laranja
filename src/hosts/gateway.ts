@@ -8,6 +8,7 @@ import { dashboard } from "./dashboard.ts";
 import { mcp } from "./mcp.ts";
 import {
   type Submission,
+  submissionDigest,
   Recent,
   type Receipt,
   Bundle,
@@ -202,7 +203,7 @@ const record = Effect.fn("gateway.record")(function* (
 ) {
   const ticket = yield* readTicket(store, r.key);
   if (ticket instanceof Response) return ticket;
-  const scope = hash(r.proposalDigest + "\0" + r.root);
+  const scope = submissionDigest(r);
   const reservation = yield* get(
     store,
     "automatic/" + hash(scope + r.artifactDigest),

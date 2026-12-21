@@ -1,4 +1,5 @@
 terraform {
+  required_version = ">= 1.9"
   required_providers {
     cloudflare = { source = "cloudflare/cloudflare", version = "5.30.0" }
   }
@@ -90,4 +91,18 @@ output "wrangler" {
     routes              = [{ pattern = var.host, custom_domain = true }]
     r2_buckets          = [{ binding = "STORE", bucket_name = cloudflare_r2_bucket.site.name }]
   }
+}
+
+resource "cloudflare_r2_bucket_lifecycle" "tickets" {
+  account_id  = var.account_id
+  bucket_name = cloudflare_r2_bucket.site.name
+  rules = [for prefix in ["automatic/", "previews/"] : {
+    id                        = "expire-${trimsuffix(prefix, "/")}"
+    enabled                   = true
+    conditions                = { prefix = prefix }
+    delete_objects_transition = { condition = { type = "Age", max_age = 172800 } }
+  }]
+}
+output "token_expiry" {
+  value = { for role, token in cloudflare_zero_trust_access_service_token.client : role => token.expires_at }
 }

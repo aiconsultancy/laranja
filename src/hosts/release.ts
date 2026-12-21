@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { Schema } from "effect";
 
 import { PreviewReceipt, Proposal } from "../preview-plan/index.ts";
@@ -41,6 +43,15 @@ export const Report = Schema.Struct({
   head: PreviewReceipt.fields.head,
   root: PreviewReceipt.fields.root.check(Schema.isMaxLength(4096)),
 });
+export const submissionDigest = ({
+  proposalDigest,
+  root,
+}: typeof Report.Type) =>
+  Submission.make(
+    createHash("sha256")
+      .update(proposalDigest + "\0" + root)
+      .digest("hex"),
+  );
 export const Receipt = Schema.Struct({ ...Report.fields, ...Ticket.fields });
 export const Recent = Schema.Array(Receipt).check(Schema.isMaxLength(12));
 export const Command = Schema.Union([
