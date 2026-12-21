@@ -139,7 +139,8 @@ function verify(url: string, file: Asset) {
   );
 }
 
-const waitForStop = Effect.callback<void>((resume) => {
+// Bun signal listeners alone do not keep an idle hosted preview alive.
+export const waitForStop = Effect.callback<void>((resume) => {
   const stop = () => resume(Effect.void);
   process.once("SIGHUP", stop);
   process.once("SIGINT", stop);
@@ -149,7 +150,7 @@ const waitForStop = Effect.callback<void>((resume) => {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
   });
-});
+}).pipe(Effect.raceFirst(Effect.forever(Effect.sleep("1 hour"))));
 
 const display = (value: string) =>
   value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
