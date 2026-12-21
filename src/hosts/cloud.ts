@@ -1,7 +1,17 @@
 import { randomBytes } from "node:crypto";
 
-import { Config, Context, Effect, Layer, Schedule, Schema } from "effect";
 import {
+  Option,
+  Redacted,
+  Config,
+  Context,
+  Effect,
+  Layer,
+  Schedule,
+  Schema,
+} from "effect";
+import {
+  Headers,
   HttpClient,
   HttpClientRequest as Req,
   FetchHttpClient,
@@ -224,9 +234,34 @@ const transport = FetchHttpClient.layer.pipe(
 );
 export const cloud = provider.pipe(Layer.provide(transport));
 const Origin = Schema.String.check(
-  Schema.isPattern(/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/),
+  Schema.isPattern(
+    /^https:\/\/(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/,
+  ),
 ).pipe(Schema.brand("ReleaseOrigin"));
 const bad = () => failed("release");
+const denied = () => failed("access");
+const credentials = Effect.fn("release.credentials")(function* () {
+  const jwt = yield* Config.option(Config.Redacted("LARANJA_ACCESS_JWT"));
+  const id = yield* Config.option(Config.Redacted("LARANJA_CLIENT_ID"));
+  const secret = yield* Config.option(Config.Redacted("LARANJA_CLIENT_SECRET"));
+  if (Option.isSome(jwt) && Option.isNone(id) && Option.isNone(secret)) {
+    const value = Redacted.value(jwt.value);
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value))
+      return yield* denied();
+    return Req.setHeader("Cookie", "CF_Authorization=" + value);
+  }
+  if (Option.isNone(jwt) && Option.isSome(id) && Option.isSome(secret)) {
+    const client = Redacted.value(id.value),
+      key = Redacted.value(secret.value);
+    if (!/^[a-zA-Z0-9_-]+\.access$/.test(client) || !key)
+      return yield* denied();
+    return Req.setHeaders({
+      "CF-Access-Client-Id": client,
+      "CF-Access-Client-Secret": key,
+    });
+  }
+  return yield* denied();
+});
 const checkSite = Effect.fn("release.verify")(function* (
   client: HttpClient.HttpClient,
   url: string,
@@ -247,21 +282,24 @@ const checkSite = Effect.fn("release.verify")(function* (
       : "");
   if (sha(manifest) !== expected) return yield* bad();
 });
-const execute = Effect.fn("release.execute")(function* (
+export const executeRelease = Effect.fn("release.execute")(function* (
   command: typeof Command.Type,
 ) {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
-  const token = yield* Config.Redacted("LARANJA_TOKEN");
+  const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
   const body = yield* Schema.encodeEffect(Schema.fromJsonString(Command))(
     command,
   );
-  const response = yield* client.execute(
+  const protectedClient = HttpClient.mapRequest(client, authenticate);
+  const response = yield* protectedClient.execute(
     Req.post(origin + "/_release").pipe(
-      Req.bearerToken(token),
+      Req.setHeader("X-Laranja-Command", "1"),
       Req.bodyText(body, "application/json"),
     ),
   );
+  if (response.status === 401 || response.status === 403)
+    return yield* denied();
   if (response.status === 409) return yield* failed("conflict");
   if (response.status !== 200) return yield* bad();
   const data = yield* response.json;
@@ -269,7 +307,7 @@ const execute = Effect.fn("release.execute")(function* (
     const ticket = yield* Schema.decodeUnknownEffect(Ticket)(data);
     if (ticket.artifactDigest !== command.artifactDigest) return yield* bad();
     const url = origin + "/p/" + ticket.key + "/";
-    yield* checkSite(client, url, ticket.artifactDigest);
+    yield* checkSite(protectedClient, url, ticket.artifactDigest);
     return { ...ticket, url };
   }
   const state = yield* Schema.decodeUnknownEffect(State)(data);
@@ -282,7 +320,15 @@ const execute = Effect.fn("release.execute")(function* (
   return { ...state, url };
 });
 export const release = (command: typeof Command.Type) =>
-  execute(command).pipe(
+  executeRelease(command).pipe(
+    Effect.provideService(Headers.CurrentRedactedNames, [
+      "authorization",
+      "cookie",
+      "set-cookie",
+      "x-api-key",
+      "cf-access-client-id",
+      "cf-access-client-secret",
+    ]),
     Effect.provide(transport),
     Effect.timeout("30 seconds"),
     Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : bad())),

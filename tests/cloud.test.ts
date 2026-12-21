@@ -5,8 +5,9 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { sha } from "../src/hosts/build.ts";
-import { provider } from "../src/hosts/cloud.ts";
+import { executeRelease, provider } from "../src/hosts/cloud.ts";
 import { publish } from "../src/hosts/publish.ts";
+import { State } from "../src/hosts/release.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
 
 const bytes = Buffer.from("bundled");
@@ -184,6 +185,97 @@ for (const scenario of [
               : ["GET"]),
           ]);
       }).pipe(Effect.scoped),
+    ),
+  );
+}
+
+for (const actor of ["user", "agent", "mixed", "none"] as const) {
+  test("persistent release credentials · " + actor, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const site = "https://site.example.org";
+        const config = {
+          LARANJA_ORIGIN: site,
+          ...(actor === "user" || actor === "mixed"
+            ? { LARANJA_ACCESS_JWT: "test.app.token" }
+            : {}),
+          ...(actor === "agent" || actor === "mixed"
+            ? {
+                LARANJA_CLIENT_ID: "bot.access",
+                LARANJA_CLIENT_SECRET: "test-only",
+              }
+            : {}),
+          LARANJA_TOKEN: "ignored",
+        };
+        const digest = BuildReceipt.fields.artifactDigest.make(
+          sha("index.html " + sha("site") + "\n"),
+        );
+        const calls: string[] = [];
+        const key = "b".repeat(32);
+        const client = HttpClient.make((req, url) =>
+          Effect.sync(() => {
+            calls.push(url.pathname);
+            expect(url.origin).toBe(site);
+            const protectedPath =
+              url.pathname.startsWith("/p/") || url.pathname === "/_release";
+            expect(req.headers["cf-access-client-secret"]).toBe(
+              protectedPath && actor === "agent" ? "test-only" : undefined,
+            );
+            expect(req.headers["cf-access-client-id"]).toBe(
+              protectedPath && actor === "agent" ? "bot.access" : undefined,
+            );
+            expect(req.headers["cookie"]).toBe(
+              protectedPath && actor === "user"
+                ? "CF_Authorization=test.app.token"
+                : undefined,
+            );
+            expect(req.headers["authorization"]).toBeUndefined();
+            if (req.method === "POST")
+              expect(req.headers["x-laranja-command"]).toBe("1");
+            const result =
+              req.method === "POST"
+                ? Response.json(
+                    calls.length === 1
+                      ? { artifactDigest: digest, key, expires: 1000 }
+                      : { current: digest, previous: null, generation: 1 },
+                  )
+                : url.pathname.endsWith("css")
+                  ? new Response(null, { status: 404 })
+                  : new Response("site");
+            return HttpClientResponse.fromWeb(req, result);
+          }),
+        );
+        const layer = Layer.merge(
+          Layer.succeed(HttpClient.HttpClient, client),
+          ConfigProvider.layer(ConfigProvider.fromUnknown(config)),
+        );
+        const attempt = executeRelease({
+          action: "preview",
+          artifactDigest: digest,
+          html: "c2l0ZQ==",
+          css: null,
+        }).pipe(Effect.provide(layer));
+        if (actor === "mixed" || actor === "none") {
+          yield* Effect.flip(attempt);
+          expect(calls).toEqual([]);
+          return;
+        }
+        const result = yield* attempt;
+        if (!("key" in result)) return yield* Effect.die("Missing preview");
+        yield* executeRelease({
+          action: "promote",
+          key: result.key,
+          generation: State.fields.generation.make(0),
+        }).pipe(Effect.provide(layer));
+        expect(calls).toEqual([
+          "/_release",
+          "/p/" + key + "/",
+          "/p/" + key + "/styles.css",
+          "/_release",
+          "/",
+          "/styles.css",
+        ]);
+      }),
     ),
   );
 }

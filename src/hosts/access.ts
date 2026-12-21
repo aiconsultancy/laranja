@@ -1,0 +1,124 @@
+import { Clock, Effect, Schema } from "effect";
+import {
+  createRemoteJWKSet,
+  jwtVerify,
+  type RemoteJWKSetOptions,
+  type JWTPayload,
+} from "jose";
+
+import type { Command } from "./release.ts";
+
+const Team = Schema.String.check(
+  Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
+).pipe(Schema.brand("TeamId"));
+const Principal = Schema.String.check(
+  Schema.isPattern(
+    /^(?:user:[a-zA-Z0-9_-]{1,128}|service:[a-zA-Z0-9_-]{1,128}\.access)$/,
+  ),
+).pipe(Schema.brand("PrincipalId"));
+const Role = Schema.Literals(["Viewer", "Developer", "Admin"]);
+const Grant = Schema.Struct({
+  team: Team,
+  preview: Schema.NullOr(Role),
+  production: Schema.NullOr(Role),
+});
+export const Policy = Schema.Struct({
+  issuer: Schema.String.check(
+    Schema.isPattern(/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/),
+  ).pipe(Schema.brand("AccessIssuer")),
+  audience: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)).pipe(
+    Schema.brand("AccessAudience"),
+  ),
+  members: Schema.Array(Schema.Struct({ principal: Principal, team: Team })),
+  grants: Schema.Array(Grant),
+}).check(
+  Schema.makeFilter(
+    (p) => new Set(p.grants.map((g) => g.team)).size === p.grants.length,
+  ),
+);
+
+type Action = (typeof Command.Type)["action"] | "read";
+function allows(grant: typeof Grant.Type, action: Action) {
+  switch (action) {
+    case "read":
+      return grant.preview !== null;
+    case "preview":
+      return grant.preview === "Developer" || grant.preview === "Admin";
+    case "status":
+      return grant.production !== null;
+    case "promote":
+      return grant.production === "Admin" && grant.preview !== null;
+    case "rollback":
+      return grant.production === "Admin";
+  }
+}
+
+function identity(p: JWTPayload) {
+  if (p["type"] !== "app") return;
+  const service = p["common_name"];
+  if (p.sub === "" && typeof service === "string" && !p["email"])
+    return "service:" + service;
+  if (
+    typeof p.sub === "string" &&
+    p.sub &&
+    typeof p["email"] === "string" &&
+    p["email"] &&
+    !service &&
+    !p["service_token_status"]
+  )
+    return "user:" + p.sub;
+  return;
+}
+
+const denied = () =>
+  new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+export const verifier = (options: RemoteJWKSetOptions = {}) => {
+  let cached:
+    | {
+        issuer: typeof Policy.Type.issuer;
+        keys: ReturnType<typeof createRemoteJWKSet>;
+      }
+    | undefined;
+  return Effect.fn("gateway.authorize")(function* (
+    raw: string,
+    request: Request,
+  ) {
+    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!token || token.length > 16384) return yield* Effect.fail(denied());
+    const policy = yield* Schema.decodeEffect(Schema.fromJsonString(Policy))(
+      raw,
+      { onExcessProperty: "error" },
+    ).pipe(Effect.mapError(denied));
+    const { issuer, audience } = policy;
+    if (cached?.issuer !== issuer)
+      cached = {
+        issuer,
+        keys: createRemoteJWKSet(
+          new URL("/cdn-cgi/access/certs", issuer),
+          options,
+        ),
+      };
+    const { keys } = cached;
+    const { payload } = yield* Effect.tryPromise({
+      try: () =>
+        jwtVerify(token, keys, {
+          issuer,
+          audience,
+          algorithms: ["RS256"],
+          requiredClaims: ["exp", "iat", "sub"],
+        }),
+      catch: denied,
+    });
+    const now = yield* Clock.currentTimeMillis;
+    if (payload.iat === undefined || payload.iat > now / 1000)
+      return yield* Effect.fail(denied());
+    const who = yield* Schema.decodeUnknownEffect(Principal)(
+      identity(payload),
+    ).pipe(Effect.mapError(denied));
+    const teams = new Set(
+      policy.members.filter((m) => m.principal === who).map((m) => m.team),
+    );
+    return (action: Action) =>
+      policy.grants.some((g) => teams.has(g.team) && allows(g, action));
+  });
+};

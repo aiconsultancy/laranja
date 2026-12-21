@@ -41,7 +41,7 @@ The cache persists until the operator removes it. Stop builds before cache maint
 
 ## Persistent previews and releases
 
-Use this experimental path for **one trusted operator, one public static site and one dedicated Worker and private R2 bucket**. Everyone with the operator secret can publish, promote and roll back. Only submit material already approved for public access. Preview and live paths share an origin. Keep sensitive data, cookies, untrusted contributions and other apps away from it. This slice has no team permissions, signing, release policy checks or private previews.
+Use [team access](team-access.md) for private previews and a public live site. Only promote content approved for public access. Both paths share a dedicated origin. Continue to restrict inputs to trusted static content.
 
 ### Prepare once
 
@@ -52,7 +52,7 @@ Use this experimental path for **one trusted operator, one public static site an
    bun build src/hosts/gateway.ts --target browser --external 'node:*' --minify --outfile .local/gateway.mjs
    ```
 
-2. Deploy that ES module to a fresh workers.dev Worker with compatibility date `2026-01-01`, `nodejs_compat`, an R2 binding named `STORE` and a secret named `TOKEN` containing 32 random bytes as 64 lower-case hex characters. Disable version preview URLs. Example Wrangler configuration in `.local/wrangler.jsonc` after replacing the two names with unused dedicated names.
+2. Configure [Access and team grants](team-access.md#configure-the-site) before enabling traffic. Deploy the ES module with a dedicated custom domain and the private R2 binding. Example Wrangler configuration in `.local/wrangler.jsonc` after replacing the site, Worker and bucket names.
 
    ```json
    {
@@ -60,13 +60,14 @@ Use this experimental path for **one trusted operator, one public static site an
      "main": "gateway.mjs",
      "compatibility_date": "2026-01-01",
      "compatibility_flags": ["nodejs_compat"],
-     "workers_dev": true,
+     "workers_dev": false,
+     "routes": [{ "pattern": "site.example.org", "custom_domain": true }],
      "preview_urls": false,
      "r2_buckets": [{ "binding": "STORE", "bucket_name": "my-private-laranja-store" }]
    }
    ```
 
-   Use `wrangler deploy --no-bundle --config .local/wrangler.jsonc` and `wrangler secret put TOKEN --config .local/wrangler.jsonc`. Keep the secret in a trusted operator environment as `LARANJA_TOKEN`. Set `LARANJA_ORIGIN` to the exact trusted origin, e.g. `https://my-laranja-gateway.example.workers.dev` without a trailing slash. Check it before supplying the token. Never use a Cloudflare API credential here or load settings from the candidate. Rotate both ends together if compromised.
+   Use `wrangler deploy --no-bundle --config .local/wrangler.jsonc` and `wrangler secret put ACCESS_POLICY --config .local/wrangler.jsonc`. [Set up the CLI identity](team-access.md#use-it) before continuing.
 
 ### Ship a change
 
@@ -81,10 +82,10 @@ laranja promote <second-key> --generation 1 --json
 laranja rollback --generation 2 --json
 ```
 
-Use the key from the reviewed receipt and the generation you actually observed. The examples start with an empty store. Previews survive CLI exit and expire after 24 hours. The CLI checks the public HTML and CSS against the manifest before reporting success. Review the intended outcome separately.
+Use the key from the reviewed receipt and the generation you actually observed. The examples start with an empty store. Previews survive CLI exit and expire after 24 hours. The CLI checks the served HTML and CSS against the manifest before reporting success. Review the intended outcome separately.
 
 R2 stores bundles under `assets/<digest>` using create-only writes. Each read checks the bytes. A random `previews/<key>` ticket identifies the bundle and expiry. Promotion validates the ticket and bundle, then conditionally writes the single `release` object using its ETag or an initial create condition. Rollback uses the previous digest even after preview expiry and consumes that rollback slot. Both advance the generation without rebuilding. Concurrent requests for HTML and CSS can straddle a cutover.
 
-A conflict leaves the losing request unapplied. On a timeout or failed public check the write may already have succeeded. Check status and the live URL before deciding whether to roll back. Status reads the pointer only. A missing release object means an empty installation. Protect it against deletion and keep an independent backup of the bucket for recovery from operator error. Restore under a write freeze and rotate the token before resuming. Never reset a generation to retry a command.
+A conflict leaves the losing request unapplied. On a timeout or failed public check the write may already have succeeded. Check status and the live URL before deciding whether to roll back. Status reads the pointer only. A missing release object means an empty installation. Protect it against deletion and keep an independent backup of the bucket for recovery from operator error. Restore under a write freeze and revoke old sessions and restore a generation above the highest recorded value before resuming. Never reset a generation to retry a command.
 
-Expiry stops serving a preview. Set an R2 lifecycle rule scoped to `previews/` for removal after two days. Bundles remain until operator cleanup and incur storage and per-request costs. Keep all referenced assets. To retire a disposable installation remove the Worker, revoke its secret and empty and delete only its dedicated bucket.
+Expiry stops serving a preview. Set an R2 lifecycle rule scoped to `previews/` for removal after two days. Bundles remain until operator cleanup and incur storage and per-request costs. Keep all referenced assets. To retire a disposable installation remove the Worker, retire its policy and empty and delete only its dedicated bucket.

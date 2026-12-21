@@ -18,6 +18,7 @@ export class PlanError extends Schema.TaggedError<PlanError>()("PlanError", {
     "publish",
     "release",
     "conflict",
+    "access",
     "cleanup",
   ]),
 }) {}

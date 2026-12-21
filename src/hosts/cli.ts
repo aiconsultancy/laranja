@@ -12,7 +12,9 @@ const usage =
 const instructions = {
   arguments: usage,
   release:
-    "Release or verification failed. Check LARANJA_ORIGIN and LARANJA_TOKEN, expiry and gateway health. Check status before retrying. Traffic may have changed.",
+    "Release or verification failed. Check LARANJA_ORIGIN and Access credentials, expiry and gateway health. Check status before retrying. Traffic may have changed.",
+  access:
+    "Access denied. Check your Access session or client credentials and the team grants for this environment.",
   conflict:
     "Stale generation, unchanged target or no previous release. Run laranja status.",
   store:

@@ -1,8 +1,9 @@
 import { Buffer } from "node:buffer";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { Schema, Clock, Effect } from "effect";
 
+import { verifier } from "./access.ts";
 import { Bundle, Command, State, Ticket, Key } from "./release.ts";
 
 export interface Store {
@@ -15,7 +16,7 @@ export interface Store {
 }
 interface Bindings {
   STORE: Store;
-  TOKEN: string;
+  ACCESS_POLICY: string;
 }
 const headers = { "Cache-Control": "no-store" };
 const error = (status: number) => new Response(null, { status, headers });
@@ -156,10 +157,8 @@ function route(path: string) {
 }
 const serve = Effect.fn("gateway.serve")(function* (
   store: Store,
-  path: string,
+  target: NonNullable<ReturnType<typeof route>>,
 ) {
-  const target = route(path);
-  if (!target) return error(404);
   const { preview, css } = target;
   const ticket = preview ? yield* readTicket(store, preview) : null;
   if (ticket instanceof Response) return ticket;
@@ -181,38 +180,50 @@ const serve = Effect.fn("gateway.serve")(function* (
         "default-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox allow-same-origin",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      ...(preview ? { "X-Robots-Tag": "noindex" } : {}),
     },
   });
 });
-const handle = Effect.fn("gateway.request")(function* (
-  request: Request,
-  env: Bindings,
-) {
-  const path = new URL(request.url).pathname;
-  if (request.method === "GET") return yield* serve(env.STORE, path);
-  if (request.method !== "POST" || path !== "/_release") return error(404);
-  const supplied = request.headers.get("authorization") ?? "";
-  if (
-    !env.TOKEN ||
-    !/^[a-f0-9]{64}$/.test(env.TOKEN) ||
-    !/^Bearer [a-f0-9]{64}$/.test(supplied) ||
-    !timingSafeEqual(Buffer.from(supplied), Buffer.from("Bearer " + env.TOKEN))
-  )
-    return error(403);
-  if (Number(request.headers.get("content-length") ?? Infinity) > 3000000)
-    return error(413);
-  const command = Schema.decodeOption(Schema.fromJsonString(Command))(
-    yield* read(request),
-    { onExcessProperty: "error" },
-  );
-  return command._tag === "Some"
-    ? yield* run(env.STORE, command.value)
-    : error(400);
-});
-export default {
-  fetch(request: Request, env: Bindings) {
-    return Effect.runPromise(
-      handle(request, env).pipe(Effect.orElseSucceed(() => error(503))),
+export function gateway(authorize: ReturnType<typeof verifier>) {
+  const handle = Effect.fn("gateway.request")(function* (
+    request: Request,
+    env: Bindings,
+  ) {
+    const path = new URL(request.url).pathname;
+    if (request.method === "GET") {
+      const target = route(path);
+      if (!target) return error(404);
+      if (target.preview) {
+        const allowed = yield* authorize(env.ACCESS_POLICY, request);
+        if (!allowed("read")) return error(403);
+      }
+      return yield* serve(env.STORE, target);
+    }
+    if (request.method !== "POST" || path !== "/_release") return error(404);
+    if (request.headers.get("X-Laranja-Command") !== "1") return error(403);
+    const allowed = yield* authorize(env.ACCESS_POLICY, request);
+    const size = Number(request.headers.get("content-length"));
+    if (!Number.isSafeInteger(size) || size <= 0 || size > 3000000)
+      return error(413);
+    const command = Schema.decodeOption(Schema.fromJsonString(Command))(
+      yield* read(request),
+      { onExcessProperty: "error" },
     );
-  },
-};
+    if (command._tag === "None") return error(400);
+    if (!allowed(command.value.action)) return error(403);
+    return yield* run(env.STORE, command.value);
+  });
+  return {
+    fetch(request: Request, env: Bindings) {
+      return Effect.runPromise(
+        handle(request, env).pipe(
+          Effect.catch((e) =>
+            Effect.succeed(e instanceof Response ? e : error(503)),
+          ),
+        ),
+      );
+    },
+  };
+}
+export default gateway(verifier());
