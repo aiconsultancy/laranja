@@ -6,6 +6,10 @@ Describe what changed and why.
 
 Record the checks you ran, findings you fixed and any remaining risks.
 
+## Screenshots
+
+Embed Capn cards and link the fixture captures at full commit SHAs, or write “No UI change”. Follow `docs/evidence.md`. For linked Subspace issues, keep one Evidence entry per PR current with the same cards or checks, URL and head SHA before issue completion.
+
 ## Risk and independent reviews
 
 Tier and reason, affected services, risk to data and recovery path:
