@@ -39,12 +39,18 @@ export function recipe(files: readonly Asset[]) {
   const stylesheet = files.some((f) => f.name === "styles.css")
     ? '"' + encode("styles.css") + '"'
     : "null";
-  return `const html="${encode("index.html")}",css=${stylesheet};
+  return `function decode(value:string|null) {
+  if(value===null)return null;
+  const raw=atob(value), bytes=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+  return bytes;
+ }
+ const html=decode("${encode("index.html")}"),css=decode(${stylesheet});
  export default {fetch(request:Request) {
  const path=new URL(request.url).pathname;
  const page=path==="/"||path==="/index.html";
  if (request.method!=="GET"||(!page && (path!=="/styles.css"||css===null))) return new Response(null,{status:404});
- return new Response(Uint8Array.from(atob(page?html:(css??"")),c=>c.charCodeAt(0)),{headers:{
+ return new Response(page?html:css,{headers:{
  "Content-Type":page?"text/html; charset=utf-8":"text/css; charset=utf-8",
  "Content-Security-Policy":"default-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox allow-same-origin",
  "X-Content-Type-Options":"nosniff","Cache-Control":"no-store","Referrer-Policy":"no-referrer"
@@ -101,6 +107,7 @@ export const isolated = Layer.effect(
                 "-i",
                 "--entrypoint=/usr/bin/timeout",
                 image,
+                "--kill-after=3",
                 "25",
                 "/bin/sh",
                 "-c",

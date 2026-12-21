@@ -103,6 +103,12 @@ const BASE_FIXTURES: readonly FixtureFile[] = [
 
 const PLANTED_CASES: readonly PlantedCase[] = [
   {
+    id: "http-unstable",
+    path: "src/hosts/unrelated.ts",
+    code: 'import {HttpClientRequest} from "effect/http";export const other = HttpClientRequest.get("https://example.org");',
+    expectRules: ["effecttsgo(unstable-api-usage)"],
+  },
+  {
     id: "domain-quoted",
     path: "src/widgets/internal/domain-quoted.ts",
     code: 'export class Example { readonly "projectId": string = "demo" }',

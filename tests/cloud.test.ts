@@ -5,7 +5,8 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { sha } from "../src/hosts/build.ts";
-import { provider, publish } from "../src/hosts/cloud.ts";
+import { provider } from "../src/hosts/cloud.ts";
+import { publish } from "../src/hosts/publish.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
 
 const bytes = Buffer.from("bundled");
@@ -32,6 +33,8 @@ test("a cloud receipt accepts only the generated Worker and workers.dev URL shap
 
 for (const scenario of [
   "success",
+  "lost-delete",
+  "retry",
   "collision",
   "enable",
   "cleanup",
@@ -45,6 +48,7 @@ for (const scenario of [
       Effect.gen(function* () {
         const calls: string[] = [];
         let tag: string | undefined;
+        let deletes = 0;
         const observed = yield* Deferred.make<void>();
         const client = HttpClient.make((request, url) =>
           Effect.gen(function* () {
@@ -71,7 +75,13 @@ for (const scenario of [
               return reply(
                 Response.json({
                   success: true,
-                  result: { tags: [scenario === "replaced" ? "other" : tag] },
+                  result: {
+                    tags: [
+                      scenario === "replaced" && calls.includes("POST")
+                        ? "other"
+                        : tag,
+                    ],
+                  },
                 }),
               );
             if (request.method === "GET" && scenario !== "collision")
@@ -104,6 +114,16 @@ for (const scenario of [
               (request.method === "DELETE" && scenario === "cleanup")
             )
               return reply(Response.json({ success: false }, { status: 403 }));
+            if (request.method === "DELETE") {
+              deletes++;
+              if (scenario === "retry" && deletes === 1)
+                return reply(
+                  Response.json({ success: false }, { status: 503 }),
+                );
+              tag = undefined;
+              if (scenario === "lost-delete")
+                return reply(new Response("truncated", { status: 502 }));
+            }
             return reply(Response.json({ success: true }));
           }),
         );
@@ -130,7 +150,12 @@ for (const scenario of [
             ),
           ),
         );
-        if (scenario === "success") yield* attempt;
+        if (
+          scenario === "success" ||
+          scenario === "retry" ||
+          scenario === "lost-delete"
+        )
+          yield* attempt;
         else
           expect((yield* Effect.flip(attempt)).phase).toBe(
             scenario === "mismatch"
@@ -149,10 +174,14 @@ for (const scenario of [
             "GET",
             "GET",
             "PUT",
-            ...(scenario === "upload" ? [] : ["POST"]),
+            ...(scenario === "upload" ? [] : ["GET", "POST"]),
             ...(scenario === "enable" || scenario === "upload" ? [] : ["GET"]),
             "GET",
             ...(scenario === "replaced" ? [] : ["DELETE"]),
+            ...(scenario === "retry" ? ["GET", "GET", "DELETE"] : []),
+            ...(scenario === "replaced" || scenario === "cleanup"
+              ? []
+              : ["GET"]),
           ]);
       }).pipe(Effect.scoped),
     ),

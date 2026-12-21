@@ -1,28 +1,13 @@
 import { randomBytes } from "node:crypto";
 
-import {
-  Config,
-  Console,
-  Context,
-  Effect,
-  Layer,
-  Fiber,
-  Schedule,
-  Schema,
-} from "effect";
+import { Config, Context, Effect, Layer, Schedule, Schema } from "effect";
 import {
   HttpClient,
   HttpClientRequest as Req,
   FetchHttpClient,
 } from "effect/http";
 
-import {
-  Hosted,
-  WorkerName,
-  PlanError,
-  BuildReceipt,
-  CloudReceipt,
-} from "../preview-plan/index.ts";
+import { Hosted, WorkerName, PlanError } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
 
 type Target = typeof Hosted.Type;
@@ -142,6 +127,39 @@ const connect = Effect.fn("cloud.connect")(function* (
   const previous = yield* settings;
   if (previous.status !== 404 || !Schema.is(Missing)(previous.data))
     return yield* failed("publish");
+  const ownership = Effect.gen(function* () {
+    const current = yield* settings;
+    if (current.status === 404 && Schema.is(Missing)(current.data))
+      return "absent";
+    if (current.status === 429 || current.status >= 500)
+      return yield* failed("publish");
+    if (
+      !current.ok ||
+      !Schema.is(Ownership)(current.data) ||
+      !current.data.result.tags.includes(tag)
+    )
+      return yield* failed("cleanup");
+    return "owned";
+  });
+  const remove = Effect.gen(function* () {
+    if ((yield* ownership) === "absent") return;
+    const deletion = yield* api(path, "DELETE");
+    if (
+      !deletion.ok &&
+      deletion.status !== 429 &&
+      deletion.status < 500 &&
+      deletion.status !== 404
+    )
+      return yield* failed("cleanup");
+    if ((yield* ownership) !== "absent") return yield* failed("publish");
+  }).pipe(
+    Effect.retry({
+      times: 2,
+      while: (error) => error.phase === "publish",
+      schedule: Schedule.spaced("1 second"),
+    }),
+    Effect.mapError(() => failed("cleanup")),
+  );
   const target = Hosted.make({
     worker,
     url: Hosted.fields.url.make(
@@ -172,23 +190,19 @@ const connect = Effect.fn("cloud.connect")(function* (
       );
       return requireSuccess(path, "PUT", form);
     },
-    enable: requireSuccess(
-      path + "/subdomain",
-      "POST",
-      '{"enabled":true,"previews_enabled":false}',
+    enable: ownership.pipe(
+      Effect.flatMap((state) =>
+        state === "owned"
+          ? requireSuccess(
+              path + "/subdomain",
+              "POST",
+              '{"enabled":true,"previews_enabled":false}',
+            )
+          : Effect.fail(failed("publish")),
+      ),
     ),
     verify: (files: readonly Asset[]) => verify(client, target.url, files),
-    remove: Effect.gen(function* () {
-      const current = yield* settings;
-      if (current.status === 404 && Schema.is(Missing)(current.data)) return;
-      if (
-        !current.ok ||
-        !Schema.is(Ownership)(current.data) ||
-        !current.data.result.tags.includes(tag)
-      )
-        return yield* failed("cleanup");
-      yield* requireSuccess(path, "DELETE");
-    }).pipe(Effect.mapError(() => failed("cleanup"))),
+    remove,
   } satisfies Session;
 });
 export const provider = Layer.effect(
@@ -211,49 +225,3 @@ export const cloud = provider.pipe(
     ),
   ),
 );
-
-export const publish = Effect.fn("cloud.publish")(function* (
-  receipt: typeof BuildReceipt.Type,
-  bytes: Buffer,
-  files: readonly Asset[],
-  json: boolean,
-  stop: Effect.Effect<void>,
-) {
-  if (sha(bytes) !== receipt.build.moduleDigest) return yield* failed("store");
-  const session = yield* (yield* Provider).connect;
-  const stopped = yield* Effect.forkScoped(stop, { startImmediately: true });
-  yield* Console.error("Temporary public Worker · " + session.target.worker);
-  const serve = Effect.gen(function* () {
-    yield* session.enable;
-    yield* session.verify(files);
-    const line = yield* Schema.encodeEffect(
-      Schema.fromJsonString(CloudReceipt),
-    )({
-      ...receipt,
-      ...session.target,
-      nextAction: "review-outcome",
-    }).pipe(Effect.mapError(() => failed("output")));
-    yield* Console.log(
-      json
-        ? line
-        : [
-            receipt.proposal.changeId + " · " + session.target.url,
-            "Revision " + receipt.head,
-            "Worker SHA-256 " + receipt.build.moduleDigest,
-            "Ctrl+C removes this public preview.",
-          ].join("\n"),
-    );
-    return yield* Effect.never;
-  });
-  // Wait for the upload to settle before looking up ownership, even on interruption.
-  return yield* Effect.uninterruptibleMask((restore) =>
-    Effect.gen(function* () {
-      const active = stopped.pipe(Fiber.join, Effect.raceFirst(serve), restore);
-      const result = yield* Effect.exit(
-        session.upload(bytes).pipe(Effect.andThen(active)),
-      );
-      yield* session.remove;
-      return yield* result;
-    }),
-  );
-});

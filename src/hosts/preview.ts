@@ -15,8 +15,8 @@ import {
   staticInputs,
 } from "../preview-plan/index.ts";
 import { compile, sha as hash, type Asset } from "./build.ts";
-import { publish } from "./cloud.ts";
 import { readAsset } from "./git.ts";
+import { publish } from "./publish.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
 const agreement = Effect.fn("preview.agreement")(function* (path: string) {
@@ -141,9 +141,11 @@ function verify(url: string, file: Asset) {
 
 const waitForStop = Effect.callback<void>((resume) => {
   const stop = () => resume(Effect.void);
+  process.once("SIGHUP", stop);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   return Effect.sync(() => {
+    process.off("SIGHUP", stop);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
   });
