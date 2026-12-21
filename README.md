@@ -33,6 +33,10 @@ From the same checkout, open the sample [proposal](examples/change.json) and pre
 
 Open the printed loopback URL and check whether someone on a phone can see how to resume their application. Press Ctrl+C to stop. Use `--json` for the [proposal, revision, verified artefact digest and next action](docs/changes.md#preview-one-candidate-locally). This first local preview supports static HTML and CSS.
 
+## Share a Cloudflare preview
+
+Use [the isolated build guide](docs/cloud-preview.md) to prepare Docker and an operator account. Add `--build` to compile and store the Worker locally, or `--cloudflare` to share a temporary **public** workers.dev URL. The CLI checks the served bytes before showing the URL. Keep the command running and press Ctrl+C to remove the preview.
+
 ## Bootstrap
 
 Try the [Bash bootstrap guide](docs/bootstrap.md) to check a first installation plan locally. The installer will hand control to a pinned release once one ships. Until then, `install` exits before downloading or provisioning anything.

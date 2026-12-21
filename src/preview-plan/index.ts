@@ -1,6 +1,11 @@
 export { PlanError } from "./errors.ts";
 export {
   Plan,
+  Build,
+  Hosted,
+  WorkerName,
+  BuildReceipt,
+  CloudReceipt,
   Proposal,
   PreviewReceipt,
   ServiceRoot,

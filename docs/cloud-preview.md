@@ -1,0 +1,40 @@
+# Build and share a static preview
+
+Start with the [local Change](changes.md#preview-one-candidate-locally). Run these commands from a trusted checkout using the [compiled CLI](../README.md#try-a-local-preview-plan). The build targets one committed static root with a non-empty `index.html` and optional `styles.css`, at most 2 MiB combined. Other files stay out of the build. Use a relative stylesheet link.
+
+## Build locally
+
+Install Docker and pull the pinned multi-platform image once on your trusted builder. The CLI never pulls it automatically.
+
+```sh
+docker pull oven/bun@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d
+.local/bin/laranja preview examples/change.json --root examples/welcome --build --json
+```
+
+The first invocation compiles a Worker module with Bun in a disposable Linux container. A fixed TypeScript handler embeds the selected files as base64 data. It never runs project commands, dependency installers or candidate code. The container runs as UID 1000 with a read-only root, a small temporary filesystem, no network, no checkout mount, dropped capabilities, and process, CPU, time and memory limits. The Docker client receives a restricted environment. Use a trusted Docker configuration and daemon. Keep credentials and proxy secrets out of daemon defaults. This recipe does not sandbox arbitrary builds.
+
+The build command exits after printing its receipt. Run it twice and compare the receipts.
+
+- `artifactDigest` identifies the same static manifest as the local preview. The proposal and revision remain separate evidence.
+- `build.fingerprint` hashes the pinned image reference, compiler command and generated source with NUL separators. Identical inputs share a build across branches and proposals for this local user. A change to the site or recipe misses the cache.
+- `build.moduleDigest` identifies the compiled module by SHA-256. `build.reused` indicates a verified cache hit. Neither grants release authority.
+
+## Publish a temporary public URL
+
+Use a dedicated Cloudflare account with an existing workers.dev subdomain. Supply `CLOUDFLARE_ACCOUNT_ID` and a restricted `CLOUDFLARE_API_TOKEN` with Workers Scripts edit access through the operator environment. Do not put credentials in the checkout or command line. Only use this with content approved for public access. Anyone with the URL can view the site.
+
+```sh
+.local/bin/laranja preview examples/change.json --root examples/welcome --cloudflare --json
+```
+
+This command builds on a cache miss. It checks the stored module digest, uploads the exact bytes under a fresh random Worker name with no bindings and enables its workers.dev route. Each preview has a dedicated Worker. This does not change traffic on any existing application. The proposal stays local. The Worker serves static data with scripting, embedding and form submission disabled.
+
+The CLI prints a receipt on stdout only after fetching the HTML and any stylesheet over HTTPS without API credentials or redirects and matching their digests. The process stays alive. Agents should read one LF-delimited line, keep the full receipt private, then send SIGTERM and wait for exit. Human users can omit `--json` and press Ctrl+C. Signals during publication may take time while the upload finishes. Check the exit status.
+
+## Recovery and retention
+
+The CLI prints the Worker name on stderr before upload. It checks the ownership tag before deletion on stop or a failed publication. A mismatch blocks deletion. An abrupt kill, lost API response or expired credential may leave a Worker online. There is no independent expiry service. Inspect the printed name in the selected account after an abnormal exit, confirm ownership and remove the abandoned preview. Verify removal before treating access as withdrawn. Keep private applications on the local path until an access gate is available.
+
+The local store is `~/.laranja-builds-v1` under the operating system user's home directory. The CLI takes an exclusive per-fingerprint lock, publishes read-only digest-named modules and matching input references using create-only links, then rereads and verifies the module. Concurrent calls for a busy key fail and can be retried. Corruption fails closed. Use a private local filesystem with hard links. The owner can still modify or remove files. This is a trusted single-user cache and provides no protection against a compromised host.
+
+The cache persists until the operator removes it. To recover a stale lock, prune old builds or investigate corruption, stop builds first, preserve the receipts and move the cache directory aside. Rebuild from trusted inputs. Keep any bytes you still need. There is no remote store, replicated backup or promotion step in this command.

@@ -35,6 +35,8 @@ Keep shared application logic in `src/`. Expose dependencies through services an
 - Keep provider-specific Promise bridges in `src/adapters/`. Run Effects only at the actual entry points in `src/hosts/` or tests. Keep each supported host in its own type environment.
 - Keep lint exceptions narrow and documented with a regression case. Static checks do not prove that an alias, indirect dependency or untested provider path is safe. Review those explicitly.
 
+The pinned Effect HTTP client is marked unstable. Only `src/hosts/cloud.ts` and `tests/cloud.test.ts` opt out of `effecttsgo/unstable-api-usage`. These files contain the Cloudflare adapter and its isolated HTTP contract tests. Reassess the exception on each Effect upgrade. Keep the warning enforced elsewhere.
+
 ## Test the merge candidate once
 
 Both required checks remain on protected main. GitHub tests the proposed merge of the PR with its base on open, new commits and reopen. The job verifies both parents and records the tree in the run summary. Strict status checks require an up-to-date branch. Refresh a stale branch before merging. Changes confined to README.md or Markdown under docs/ get the whitespace check only. Unknown paths run the suite. A separate declaration workflow handles edits without restarting tests. There is no push-to-main suite. Keep the required PR rule and strict checks enabled. Manual reruns and reopening a PR can still request another run.
