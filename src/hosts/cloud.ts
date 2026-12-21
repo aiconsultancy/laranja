@@ -9,6 +9,7 @@ import {
 
 import { Hosted, WorkerName, PlanError } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
+import { Command, Ticket, State } from "./release.ts";
 
 type Target = typeof Hosted.Type;
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
@@ -212,16 +213,77 @@ export const provider = Layer.effect(
     return Provider.of({ connect: connect(client) });
   }),
 );
-export const cloud = provider.pipe(
+const transport = FetchHttpClient.layer.pipe(
   Layer.provide(
-    FetchHttpClient.layer.pipe(
-      Layer.provide(
-        Layer.succeed(FetchHttpClient.RequestInit, {
-          redirect: "error",
-          credentials: "omit",
-          cache: "no-store",
-        }),
-      ),
-    ),
+    Layer.succeed(FetchHttpClient.RequestInit, {
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+    }),
   ),
 );
+export const cloud = provider.pipe(Layer.provide(transport));
+const Origin = Schema.String.check(
+  Schema.isPattern(/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/),
+).pipe(Schema.brand("ReleaseOrigin"));
+const bad = () => failed("release");
+const checkSite = Effect.fn("release.verify")(function* (
+  client: HttpClient.HttpClient,
+  url: string,
+  expected: typeof Ticket.Type.artifactDigest,
+) {
+  const html = yield* client.get(url);
+  const content = yield* html.arrayBuffer;
+  const css = yield* client.get(url + "styles.css");
+  const style = yield* css.arrayBuffer;
+  if (html.status !== 200 || (css.status !== 200 && css.status !== 404))
+    return yield* bad();
+  const manifest =
+    "index.html " +
+    sha(new Uint8Array(content)) +
+    "\n" +
+    (css.status === 200
+      ? "styles.css " + sha(new Uint8Array(style)) + "\n"
+      : "");
+  if (sha(manifest) !== expected) return yield* bad();
+});
+const execute = Effect.fn("release.execute")(function* (
+  command: typeof Command.Type,
+) {
+  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
+  const token = yield* Config.Redacted("LARANJA_TOKEN");
+  const client = yield* HttpClient.HttpClient;
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(Command))(
+    command,
+  );
+  const response = yield* client.execute(
+    Req.post(origin + "/_release").pipe(
+      Req.bearerToken(token),
+      Req.bodyText(body, "application/json"),
+    ),
+  );
+  if (response.status === 409) return yield* failed("conflict");
+  if (response.status !== 200) return yield* bad();
+  const data = yield* response.json;
+  if (command.action === "preview") {
+    const ticket = yield* Schema.decodeUnknownEffect(Ticket)(data);
+    if (ticket.artifactDigest !== command.artifactDigest) return yield* bad();
+    const url = origin + "/p/" + ticket.key + "/";
+    yield* checkSite(client, url, ticket.artifactDigest);
+    return { ...ticket, url };
+  }
+  const state = yield* Schema.decodeUnknownEffect(State)(data);
+  const url = origin + "/";
+  if (command.action !== "status") {
+    if (!state.current || state.generation !== command.generation + 1)
+      return yield* bad();
+    yield* checkSite(client, url, state.current);
+  }
+  return { ...state, url };
+});
+export const release = (command: typeof Command.Type) =>
+  execute(command).pipe(
+    Effect.provide(transport),
+    Effect.timeout("30 seconds"),
+    Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : bad())),
+  );
