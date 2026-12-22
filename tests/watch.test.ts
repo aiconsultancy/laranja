@@ -113,3 +113,81 @@ test("watch pins the exact remote tip and never falls back to local HEAD or upda
     rmSync(dir, { recursive: true, force: true });
   }
 }, 20000);
+
+test("check-preview compares pinned Git bytes before contacting the gateway", () => {
+  const dir = mkdtempSync(join(tmpdir(), "laranja-compare-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  const commit = () => {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Sample",
+      "-c",
+      "user.email=sample@example.org",
+      "commit",
+      "-qm",
+      "test",
+    );
+    return git("rev-parse", "HEAD");
+  };
+  const check = (revision: string, candidate: string, ...flags: string[]) => {
+    const run = spawnSync(
+      process.execPath,
+      [
+        resolve("src/hosts/cli.ts"),
+        "check-preview",
+        resolve("examples/change.json"),
+        "--root",
+        ".",
+        "--key",
+        "c".repeat(32),
+        "--preview-head",
+        revision,
+        "--candidate-head",
+        candidate,
+        ...flags,
+      ],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: 10000,
+        env: {
+          PATH: process.env["PATH"],
+          LARANJA_ORIGIN: "https://site.invalid",
+        },
+      },
+    );
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe("");
+    return run.stderr;
+  };
+  try {
+    git("init", "-q", "-b", "main");
+    const page = join(dir, "index.html");
+    writeFileSync(page, "original");
+    const reviewed = commit();
+    expect(check(reviewed.slice(0, 7), reviewed)).toContain("Usage:");
+    expect(check(reviewed, reviewed, "--extra")).toContain("Usage:");
+    writeFileSync(join(dir, "README.md"), "docs");
+    const docs = commit();
+    expect(check(reviewed, reviewed)).toContain("Candidate revision");
+    expect(check(reviewed, docs.slice(0, 7))).toContain("Usage:");
+    writeFileSync(page, "local");
+    expect(check(reviewed, docs, "--json")).toContain("Access denied");
+    const changed = commit();
+    writeFileSync(page, "original");
+    expect(check(reviewed, changed)).toContain("Preview inputs differ");
+    expect(check(changed, changed)).toContain("Access denied");
+    expect(git("rev-parse", "HEAD")).toBe(changed);
+    writeFileSync(join(dir, "styles.css"), "body{}");
+    const styled = commit();
+    expect(check(reviewed, styled)).toContain("Preview inputs differ");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20000);
