@@ -37,6 +37,8 @@ const instructions = {
     "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
   release:
     "Release or verification failed. Check LARANJA_ORIGIN and Access credentials, expiry and gateway health. Check status before retrying. Traffic may have changed.",
+  privacy:
+    "Preview isolation failed. Verify retirement and investigate Access and production permissions before publishing again.",
   access:
     "Access denied. Check your Access session or client credentials and the team grants for this environment.",
   conflict:

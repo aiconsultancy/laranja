@@ -5,7 +5,13 @@ import { join } from "node:path";
 
 import { DateTime, Effect, Schema, type Brand } from "effect";
 
-import { Lease, decide, Site, singleRunner } from "../src/hosts/successor.ts";
+import {
+  Lease,
+  decide,
+  pollWait,
+  Site,
+  singleRunner,
+} from "../src/hosts/successor.ts";
 import { Revision } from "../src/preview-plan/index.ts";
 type Has<B extends string, T extends Brand.Brand<B>> = T;
 export type Contract = [
@@ -82,4 +88,16 @@ test("a second dispatcher cannot race a live job and the lock is released after 
       ),
     ),
   );
+});
+test("an active lease bounds the retry delay even during a Git outage", () => {
+  const now = DateTime.makeUnsafe(500);
+  expect(
+    pollWait(
+      { ...current, expires: Lease.fields.expires.make(5500) },
+      now,
+      300,
+    ),
+  ).toBe(5000);
+  expect(pollWait(current, DateTime.makeUnsafe(1100), 300)).toBe(1000);
+  expect(pollWait({ ...current, phase: "retiring" }, now, 300)).toBe(300000);
 });

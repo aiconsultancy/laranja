@@ -1046,6 +1046,7 @@ test("partial provisioning checks untracked resource names even on a later page"
         page(["other"], 1, 2),
         page(["laranja-s-fixture"], 2, 2),
       ];
+      let calls = 0;
       const run = checkRemoved(
         account.make("a".repeat(32)),
         "laranja-s-fixture",
@@ -1059,14 +1060,25 @@ test("partial provisioning checks untracked resource names even on a later page"
         Effect.provideService(
           FetchHttpClient.Fetch,
           Object.assign(
-            async () =>
-              responses.shift() ?? new Response(null, { status: 500 }),
+            async () => {
+              calls++;
+              return responses.shift() ?? new Response(null, { status: 500 });
+            },
             { preconnect: fetch.preconnect },
           ),
         ),
       );
       expect((yield* Effect.flip(run)).phase).toBe("cleanup");
-      expect(responses).toHaveLength(0);
+      expect(calls).toBe(4);
+      responses.push(
+        Response.json({
+          success: true,
+          result_info: { page: 1, count: 1, total_count: 1 },
+          result: [{ service: "laranja-s-fixture" }],
+        }),
+      );
+      expect((yield* Effect.flip(run)).phase).toBe("cleanup");
+      expect(calls).toBe(5);
     }),
   ));
 
@@ -1110,7 +1122,54 @@ test("an anonymous successful response stops verification immediately", () =>
           ),
         ),
       );
-      expect((yield* Effect.flip(run)).phase).toBe("verify");
+      expect((yield* Effect.flip(run)).phase).toBe("privacy");
       expect(attempts).toBe(3);
+    }),
+  ));
+test("a clean inventory and confirmed Worker and bucket absence clear a partial apply", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const page = (result: unknown[]) =>
+        Response.json({
+          success: true,
+          result_info: {
+            page: 1,
+            per_page: 50,
+            count: result.length,
+            total_count: result.length,
+          },
+          result,
+        });
+      const responses = [
+        page([{ service: "other" }]),
+        page([{ name: "other" }]),
+        page([]),
+        ...[10007, 10006].map((code) =>
+          Response.json(
+            { success: false, errors: [{ code }] },
+            { status: 404 },
+          ),
+        ),
+      ];
+      yield* checkRemoved(
+        account.make("a".repeat(32)),
+        "laranja-s-fixture",
+        undefined,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () =>
+              responses.shift() ?? new Response(null, { status: 500 }),
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      expect(responses).toHaveLength(0);
     }),
   ));

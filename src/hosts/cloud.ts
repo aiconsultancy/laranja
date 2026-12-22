@@ -718,7 +718,7 @@ const anonymousCheck = Effect.fn("candidate.anonymous")(function* (
   const client = yield* HttpClient.HttpClient;
   for (const part of ["/", "/p/", "/p/identity", "/_release"]) {
     const r = yield* client.get(url + part);
-    if (r.status >= 200 && r.status < 300) return yield* failed("access");
+    if (r.status >= 200 && r.status < 300) return yield* failed("privacy");
     if (r.status !== 302 && r.status !== 403) return yield* failed("verify");
   }
 });
@@ -734,7 +734,7 @@ export const checkCandidate = Effect.fn("candidate.check")(
     const path = "/workers/scripts/" + name;
     const host = yield* api(path + "/subdomain");
     if (host.status !== 200) return yield* failed("verify");
-    if (!Schema.is(off)(yield* host.json)) return yield* failed("access");
+    if (!Schema.is(off)(yield* host.json)) return yield* failed("privacy");
     const raw = yield* api(path);
     if (raw.status !== 200) return yield* failed("verify");
     if ((yield* candidateDigest(raw)) !== digest)
@@ -755,7 +755,7 @@ export const checkCandidate = Effect.fn("candidate.check")(
       !Schema.is(viewer)(identity) ||
       identity.principal !== "service:" + probe.id
     )
-      return yield* failed("access");
+      return yield* failed("privacy");
     const dashboard = yield* access.get(url + "/p/");
     if (
       dashboard.status !== 200 ||
@@ -769,7 +769,7 @@ export const checkCandidate = Effect.fn("candidate.check")(
       ),
     );
     if (denial.status >= 200 && denial.status < 300)
-      return yield* failed("access");
+      return yield* failed("privacy");
     if (denial.status !== 403) return yield* failed("verify");
   },
   (effect) =>
@@ -782,11 +782,13 @@ export const checkCandidate = Effect.fn("candidate.check")(
       }),
       Effect.timeout("25 seconds"),
       Effect.retry({
-        while: (e) => !Schema.is(PlanError)(e) || e.phase !== "access",
+        while: (e) => !Schema.is(PlanError)(e) || e.phase !== "privacy",
         times: 5,
         schedule: Schedule.spaced("4 seconds"),
       }),
-      Effect.mapError(() => failed("verify")),
+      Effect.mapError((e) =>
+        Schema.is(PlanError)(e) && e.phase === "privacy" ? e : failed("verify"),
+      ),
     ),
 );
 const Inventory = Schema.Struct({

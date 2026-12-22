@@ -267,7 +267,17 @@ const start = Effect.fn("successor.start")(function* (
     url,
     l.digest,
     probe,
-  ).pipe(Effect.tapError(() => retire(root, pending)));
+  ).pipe(
+    Effect.tapError((e) =>
+      Effect.gen(function* () {
+        if (e.phase === "privacy")
+          yield* Console.error(
+            "Preview isolation failed. Starting emergency retirement.",
+          );
+        yield* retire(root, pending);
+      }),
+    ),
+  );
   if (
     (yield* remoteTip(l.branch)) !== l.head ||
     (yield* Clock.currentTimeMillis) >= l.expires
@@ -296,6 +306,27 @@ interface Options {
   readonly branch: typeof Branch.Type;
   readonly remove: boolean;
 }
+const currentLease = Effect.fn("successor.currentLease")(function* (
+  root: string,
+) {
+  const path = join(root, "lease.json");
+  return (yield* io(() => existsSync(path)))
+    ? yield* Schema.decodeEffect(Schema.fromJsonString(Lease))(
+        yield* file(path),
+        { onExcessProperty: "error" },
+      ).pipe(Effect.mapError(fail))
+    : undefined;
+});
+export function pollWait(
+  lease: Lease | undefined,
+  now: DateTime.Utc,
+  seconds: number,
+) {
+  const wait = seconds * 1000;
+  if (!lease || lease.phase === "retired" || lease.phase === "retiring")
+    return wait;
+  return Math.min(wait, Math.max(1000, lease.expires - now.epochMilliseconds));
+}
 const setup = Effect.fn("successor.setup")(function* ({
   root,
   branch,
@@ -308,13 +339,7 @@ const setup = Effect.fn("successor.setup")(function* ({
     account,
     "CLOUDFLARE_ACCOUNT_ID",
   ).pipe(Effect.mapError(fail));
-  const path = join(root, "lease.json");
-  const old = (yield* io(() => existsSync(path)))
-    ? yield* Schema.decodeEffect(Schema.fromJsonString(Lease))(
-        yield* file(path),
-        { onExcessProperty: "error" },
-      ).pipe(Effect.mapError(fail))
-    : undefined;
+  const old = yield* currentLease(root);
   if (
     configured !== site.account_id ||
     (old &&
@@ -416,14 +441,23 @@ export const watchSelf = Effect.fn("cli.watchSelf")(function* (
         yield* Console.error(
           "Preview lifecycle failed (" +
             e.phase +
-            "). Retrying in " +
+            "). Retrying within " +
             String(seconds) +
             " seconds.",
         );
         return seconds;
       }),
     ),
-    Effect.flatMap((seconds) => Effect.sleep((seconds ?? 30) * 1000)),
+    Effect.flatMap((seconds) =>
+      Effect.gen(function* () {
+        const lease = yield* currentLease(root).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        yield* Effect.sleep(
+          pollWait(lease, yield* DateTime.now, seconds ?? 30),
+        );
+      }),
+    ),
   );
   yield* Effect.raceFirst(waitForStop, Effect.forever(poll));
 });
