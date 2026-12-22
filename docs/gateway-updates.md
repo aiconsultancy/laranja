@@ -1,6 +1,6 @@
 # Promote a verified gateway and roll it back
 
-Use a separate, reviewed Laranja CLI on a trusted operator machine. These commands switch the gateway Worker. They leave the runner CLI, application releases, Access applications, DNS, bucket contents and database schemas alone. Only use this path for reviewed, backwards-compatible updates to the standard gateway with one STORE bucket and one ACCESS_POLICY secret. Verify storage compatibility, checks, review evidence, private preview access and the exact source before approval. A Worker rollback cannot reverse writes to storage.
+Use a separate, reviewed Laranja CLI on a trusted operator machine. These commands switch the gateway Worker. They leave the runner CLI, application releases, Access applications, DNS, bucket contents and database schemas alone. Only use this path for reviewed, backwards-compatible updates to the standard gateway with one STORE bucket and one ACCESS_POLICY secret, standard usage and no custom limits, placement or static asset configuration. Verify storage compatibility, checks, review evidence, private preview access and the exact source before approval. A Worker rollback cannot reverse writes to storage.
 
 Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises commands in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
@@ -30,11 +30,11 @@ laranja promote-self "$directory" "$approved_digest"
 laranja status-self
 ~~~
 
-Promotion rechecks the approved file, installation, candidate version, preview bytes, branch, lease and current deployment. It switches 100% of traffic and confirms the version, parent and approval message through provider history. A successful result confirms the provider switch only. Check the real public route, anonymous denial, signed-in dashboard, permissions and release history externally. Record the returned deployment ID and checks. Keep the running CLI pinned until separately reviewed.
+Promotion rechecks the approved file, installation, candidate version, preview bytes, branch, lease and current deployment. It switches 100% of traffic and confirms the version, parent and approval message through provider history. A successful result confirms the provider switch only. Check the real public route, anonymous denial, signed-in dashboard, permissions and release history externally. Compare the recovery digest with the retained original gateway. Record the returned deployment ID and checks. Keep the running CLI pinned until separately reviewed.
 
 ## Recover independently
 
-If a command loses its response, check status-self and Cloudflare history before acting. Never resubmit a deployment blindly. If the previous version is still active, investigate before retrying. If the approved version is active but unhealthy, obtain approval to restore its predecessor. Run the following outside the checkout with the same operator directory, account, Worker ID and an independent Workers Scripts credential. Git, R2 downloads, a live preview and a Laranja sign-in are unnecessary.
+If a command loses its response, check status-self and Cloudflare history before acting. Never resubmit a deployment blindly. An unchanged history can mean the previous request is still in flight. Keep the change freeze until Cloudflare confirms the outcome of that attempt. Never retry while the outcome remains uncertain. If the approved version is active but unhealthy, obtain approval to restore its predecessor. Run the following outside the checkout with the same operator directory, account, Worker ID and an independent Workers Scripts credential. Git, R2 downloads, a live preview and a Laranja sign-in are unnecessary.
 
 ~~~bash
 laranja rollback-self "$directory" "$approved_digest" "$current_deployment_id"

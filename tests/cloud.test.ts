@@ -1205,6 +1205,7 @@ test("offline rollback resolves a lost deployment response once and rejects repl
     name,
     bucket,
     previous,
+    recoveryDigest: sha("abc"),
     next,
     manifest: {
       image,
@@ -1243,6 +1244,7 @@ test("offline rollback resolves a lost deployment response once and rejects repl
   };
   const version = {
     id: old,
+    usage_model: "standard",
     main_module: "gateway.mjs",
     compatibility_date: "2026-01-01",
     compatibility_flags: ["nodejs_compat"],
@@ -1258,6 +1260,7 @@ test("offline rollback resolves a lost deployment response once and rejects repl
       { name: "STORE", type: "r2_bucket", bucket_name: bucket },
     ],
   };
+  let drift: unknown = version;
   let posts = 0;
   const requests: string[] = [];
   const mock = Object.assign(
@@ -1272,7 +1275,7 @@ test("offline rollback resolves a lost deployment response once and rejects repl
       const result = route.pathname.endsWith("/deployments")
         ? { deployments: posts ? [reversed, promoted] : [promoted, previous] }
         : route.pathname.endsWith(old)
-          ? version
+          ? drift
           : {
               id: worker,
               name,
@@ -1296,6 +1299,22 @@ test("offline rollback resolves a lost deployment response once and rejects repl
   );
   return Effect.runPromise(
     Effect.gen(function* () {
+      for (const changed of [
+        { ...version, limits: { cpu_ms: 1 } },
+        { ...version, bindings: [] },
+        {
+          ...version,
+          modules: version.modules.map((m) => ({
+            ...m,
+            content_base64: "ZGVm",
+          })),
+        },
+      ]) {
+        drift = changed;
+        expect((yield* Effect.flip(run)).phase).toBe("update");
+        expect(posts).toBe(0);
+      }
+      drift = version;
       expect(yield* run).toContain("rolled-back");
       expect((yield* Effect.flip(run)).phase).toBe("update");
       expect(posts).toBe(1);

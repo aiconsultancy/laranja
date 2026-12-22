@@ -42,6 +42,7 @@ export const Update = Schema.Struct({
   name,
   bucket: Bucket,
   previous: Deployment,
+  recoveryDigest: Lease.fields.digest,
   next: Version,
   manifest: SelfManifest,
   lease: Lease,
@@ -54,6 +55,10 @@ const module = Schema.Struct({
 });
 const bundle = Schema.Struct({
   id: Version,
+  usage_model: Schema.Literal("standard"),
+  limits: Schema.optionalKey(Schema.Never),
+  placement: Schema.optionalKey(Schema.Never),
+  assets: Schema.optionalKey(Schema.Never),
   main_module: Schema.Literal("gateway.mjs"),
   compatibility_date: Schema.Literal("2026-01-01"),
   compatibility_flags: Schema.Tuple([Schema.Literal("nodejs_compat")]),
@@ -73,6 +78,12 @@ const bundle = Schema.Struct({
   ),
 });
 const fail = () => PlanError.make({ phase: "update" });
+const uncertain = () => PlanError.make({ phase: "unconfirmed" });
+const preflight = (error: unknown) =>
+  Schema.is(PlanError)(error) &&
+  (error.phase === "unconfirmed" || error.phase === "arguments")
+    ? error
+    : fail();
 const local = <A>(op: () => A) => Effect.try({ try: op, catch: fail });
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const current = (d: Deployment) => d.versions[0].version_id;
@@ -180,6 +191,7 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
   yield* fresh(lease);
   yield* archivePair(pair, "verify");
   if ((yield* api.preview(preview)) !== lease.digest) return yield* fail();
+  yield* fresh(lease);
   const previous = (yield* historyOf()).active;
   const old = yield* version(current(previous));
   const backup = yield* encode(old.bundle);
@@ -220,6 +232,7 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
     name: info.name,
     bucket: old.bucket,
     previous,
+    recoveryDigest: old.digest,
     next,
     manifest: pair.manifest,
     lease,
@@ -293,6 +306,7 @@ const switchTraffic = Effect.fn("update.switch")(function* (
   const deployment = yield* observe.pipe(
     Effect.retry({ times: 5, schedule: Schedule.spaced("2 seconds") }),
     Effect.timeout("45 seconds"),
+    Effect.mapError(uncertain),
   );
   return {
     approval: digest,
@@ -308,6 +322,11 @@ const sameSite = (
   plan.account === site.api.id &&
   plan.worker === site.target &&
   plan.name === site.info.name;
+const validRecovery = (
+  rollback: typeof generation.Type | undefined,
+  digest: typeof Lease.Type.digest,
+  plan: Update,
+) => !rollback || digest === plan.recoveryDigest;
 const change = Effect.fn("update.change")(function* (
   root: string,
   digest: typeof approval.Type,
@@ -326,6 +345,7 @@ const change = Effect.fn("update.change")(function* (
   const dest = rollback ? current(previous) : next;
   const selected = yield* version(dest);
   if (selected.bucket !== plan.bucket) return yield* fail();
+  if (!validRecovery(rollback, selected.digest, plan)) return yield* fail();
   if (!rollback) {
     if (!matches(plan, selected.digest, api.id)) return yield* fail();
     if ((yield* api.preview("laranja-s-" + lease.nonce)) !== selected.digest)
@@ -344,7 +364,7 @@ export const selfUpdate = Effect.fn("cli.selfUpdate")(
       return yield* encode({
         worker: site.target,
         name: site.info.name,
-        active: (yield* site.historyOf()).active,
+        ...(yield* site.historyOf()),
       });
     }
     if (!dir) return yield* invalid();
@@ -352,7 +372,9 @@ export const selfUpdate = Effect.fn("cli.selfUpdate")(
     const task = Effect.gen(function* () {
       if (command === "stage-self" && args.length === 2)
         return yield* encode(yield* stage(root));
-      const digest = yield* Schema.decodeUnknownEffect(approval)(key);
+      const digest = yield* Schema.decodeUnknownEffect(approval)(key).pipe(
+        Effect.mapError(invalid),
+      );
       if (command === "promote-self" && args.length === 3)
         return yield* encode(yield* change(root, digest, undefined));
       if (command === "rollback-self" && args.length === 4)
@@ -360,17 +382,20 @@ export const selfUpdate = Effect.fn("cli.selfUpdate")(
           yield* change(
             root,
             digest,
-            yield* Schema.decodeUnknownEffect(generation)(restore),
+            yield* Schema.decodeUnknownEffect(generation)(restore).pipe(
+              Effect.mapError(invalid),
+            ),
           ),
         );
       return yield* invalid();
     });
-    return yield* singleRunner(root, task.pipe(Effect.mapError(() => fail())));
+    return yield* singleRunner(root, task.pipe(Effect.mapError(preflight)));
   },
   (effect) =>
     effect.pipe(
       Effect.provide(updateTransport),
+      Effect.mapError(preflight),
       Effect.timeout("12 minutes"),
-      Effect.mapError(() => fail()),
+      Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : uncertain())),
     ),
 );

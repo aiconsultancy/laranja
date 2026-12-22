@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 
-import { Schema, type Brand } from "effect";
+import { Effect, Schema, type Brand } from "effect";
 
 import {
   Deployment,
@@ -8,6 +8,7 @@ import {
   Update,
   checkSwitch,
   observedSwitch,
+  selfUpdate,
   Version,
 } from "../src/hosts/self-update.ts";
 type Has<B extends string, T extends Brand.Brand<B>> = T;
@@ -81,3 +82,11 @@ test("a lost response needs matching deployment history and approval", () => {
     observedSwitch(history, parent, Version.make(before), history.message),
   ).toBe(false);
 });
+test("bad arguments are distinct from rejected plans and unknown traffic state", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      expect((yield* Effect.flip(selfUpdate(["stage-self"]))).phase).toBe(
+        "arguments",
+      );
+    }),
+  ));

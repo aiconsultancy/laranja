@@ -47,7 +47,9 @@ const instructions = {
   dependencies:
     "Dependency files differ from the trusted builder. Review bun.lock, package.json and bunfig.toml before updating its pins.",
   update:
-    "Gateway update unconfirmed. Check status-self before retrying. Keep the approved plan for independent rollback.",
+    "Gateway check failed. Verify the target, build, approval, branch and deployment history.",
+  unconfirmed:
+    "Gateway update unconfirmed. Keep the approved plan. Check status-self and resolve the previous request with Cloudflare before any retry.",
   lifecycle:
     "Preview lifecycle stopped. Check the trusted state directory, provider permissions and Terraform state before retrying.",
   archive:
