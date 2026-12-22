@@ -54,6 +54,15 @@ export const submissionDigest = ({
   );
 export const Receipt = Schema.Struct({ ...Report.fields, ...Ticket.fields });
 export const Recent = Schema.Array(Receipt).check(Schema.isMaxLength(12));
+export function previewList(rows: typeof Recent.Type, endpoint: URL) {
+  return {
+    previews: rows.map((r) => ({
+      ...r,
+      url: endpoint.origin + "/p/" + r.key + "/",
+      nextAction: "review-outcome" as const,
+    })),
+  };
+}
 export const Command = Schema.Union([
   Schema.Struct({ action: Schema.Literal("record"), receipt: Receipt }),
   Schema.Struct({

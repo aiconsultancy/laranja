@@ -1,6 +1,6 @@
 import { Effect, Schema, Stream } from "effect";
 
-import type { Recent } from "./release.ts";
+import { previewList, type Recent } from "./release.ts";
 
 const version = "2025-11-25";
 const headers = {
@@ -68,8 +68,8 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
 ) {
-  const origin = new URL(request.url).origin;
-  const rejection = validate(request, origin);
+  const endpoint = new URL(request.url);
+  const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;
   const body = yield* readBody(request.body);
   const reply = (value: unknown) => Response.json(value, { headers });
@@ -114,13 +114,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
       const rows = yield* Effect.option(active);
       if (rows._tag === "None")
         return fail(-32603, "Preview records unavailable");
-      const structuredContent = {
-        previews: rows.value.map((r) => ({
-          ...r,
-          url: origin + "/p/" + r.key + "/",
-          nextAction: "review-outcome",
-        })),
-      };
+      const structuredContent = previewList(rows.value, endpoint);
       const text = yield* Schema.encodeEffect(
         Schema.fromJsonString(Schema.Unknown),
       )(structuredContent);

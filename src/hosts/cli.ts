@@ -1,19 +1,21 @@
-import { Console, Effect, Layer, Schema } from "effect";
+import { Console, DateTime, Option, Effect, Layer, Schema } from "effect";
 
 import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
-import { cloud, release } from "./cloud.ts";
+import { cloud, release, previews } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { preview } from "./preview.ts";
 import { Command } from "./release.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
     "Cannot pin the remote branch. Check origin, the exact branch name and read credentials, then retry.",
+  listing:
+    "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
   release:
     "Release or verification failed. Check LARANJA_ORIGIN and Access credentials, expiry and gateway health. Check status before retrying. Traffic may have changed.",
   access:
@@ -114,9 +116,43 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
         ].join("\n"),
   );
 });
+const list = Effect.fn("cli.previews")(function* (args: readonly string[]) {
+  if (args.length > 2 || (args.length === 2 && args[1] !== "--json"))
+    return yield* invalid();
+  const result = yield* previews;
+  if (args[1] === "--json") {
+    const output = yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(result).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+    return yield* Console.log(output);
+  }
+  if (!result.previews.length)
+    return yield* Console.log(
+      "No active previews among the last 12 submissions.",
+    );
+  return yield* Console.log(
+    result.previews
+      .map((r) =>
+        [
+          r.changeId + " v" + String(r.version) + " · " + r.root,
+          "Revision " + r.head,
+          "Proposal " + r.proposalDigest,
+          "Artefact " + r.artifactDigest,
+          r.url +
+            " · expires " +
+            DateTime.make(r.expires).pipe(
+              Option.map(DateTime.formatIso),
+              Option.getOrElse(() => "unknown"),
+            ),
+        ].join("\n"),
+      )
+      .join("\n\n"),
+  );
+});
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
+  if (args[0] === "previews") return yield* list(args);
   if (args[0] === "watch") return yield* watch(args);
   if (args[0] === "preview") return yield* preview(args);
   if (args[0] === "status" || args[0] === "promote" || args[0] === "rollback")

@@ -5,7 +5,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { sha } from "../src/hosts/build.ts";
-import { executeRelease, provider } from "../src/hosts/cloud.ts";
+import { executeRelease, fetchPreviews, provider } from "../src/hosts/cloud.ts";
 import { publish } from "../src/hosts/publish.ts";
 import { Report, Ticket, State } from "../src/hosts/release.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
@@ -365,5 +365,72 @@ test("watch verifies served files before recording and retries only a contended 
         "/_release",
       ]);
       expect(values.get("receipts")).toContain(report.head);
+      const listed = yield* fetchPreviews().pipe(Effect.provide(layer));
+      expect(listed.previews).toEqual([
+        { ...report, ...result, nextAction: "review-outcome" },
+      ]);
+      expect(paths.at(-1)).toBe("/p/receipts");
+      values.delete("previews/" + result.key);
+      expect(yield* fetchPreviews().pipe(Effect.provide(layer))).toEqual({
+        previews: [],
+      });
+    }),
+  ));
+
+test("preview listing sends only a read and rejects unauthorised or malformed responses", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const call = (response: Response) =>
+        fetchPreviews().pipe(
+          Effect.provide(
+            Layer.merge(
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make((req, url) =>
+                  Effect.sync(() => {
+                    expect(req.method).toBe("GET");
+                    expect(url.href).toBe(
+                      "https://site.example.org/p/receipts",
+                    );
+                    expect(req.headers["cookie"]).toBe(
+                      "CF_Authorization=test.app.token",
+                    );
+                    expect(req.headers["x-laranja-command"]).toBeUndefined();
+                    return HttpClientResponse.fromWeb(req, response);
+                  }),
+                ),
+              ),
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({
+                  LARANJA_ACCESS_JWT: "test.app.token",
+                  LARANJA_ORIGIN: "https://site.example.org",
+                }),
+              ),
+            ),
+          ),
+        );
+      const denial = yield* Effect.flip(
+        call(new Response(null, { status: 403 })),
+      );
+      expect(denial).toMatchObject({ phase: "access" });
+      yield* Effect.flip(call(Response.json([{ key: "not-a-ticket" }])));
+      yield* Effect.flip(
+        call(
+          Response.json([
+            {
+              changeId: "CH-12",
+              version: 1,
+              head: "a".repeat(40),
+              root: "site",
+              proposalDigest: "a".repeat(64),
+              artifactDigest: "b".repeat(64),
+              expires: 1,
+              key: "c".repeat(32),
+              url: "https://other.example.org/",
+            },
+          ]),
+        ),
+      );
+      yield* Effect.flip(call(new Response("Sign in")));
     }),
   ));

@@ -26,6 +26,8 @@ import {
   type Report,
   type Bundle,
   submissionDigest,
+  Recent,
+  previewList,
 } from "./release.ts";
 
 type Target = typeof Hosted.Type;
@@ -373,8 +375,26 @@ export const executeRelease = Effect.fn("release.execute")(function* (
   );
   return ticket;
 });
-export const release = (command: RequestCommand) =>
-  executeRelease(command).pipe(
+export const fetchPreviews = Effect.fn("release.previews")(function* () {
+  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
+  const authenticate = yield* credentials();
+  const client = yield* HttpClient.HttpClient;
+  const response = yield* client.execute(
+    Req.get(origin + "/p/receipts").pipe(authenticate),
+  );
+  if (response.status === 401 || response.status === 403)
+    return yield* denied();
+  if (response.status !== 200) return yield* failed("listing");
+  const rows = yield* Schema.decodeUnknownEffect(Recent)(yield* response.json, {
+    onExcessProperty: "error",
+  });
+  return previewList(rows, new URL(origin));
+});
+const connected = <A, E>(
+  effect: Effect.Effect<A, E, HttpClient.HttpClient>,
+  phase: "listing" | "release",
+) =>
+  effect.pipe(
     Effect.provideService(Headers.CurrentRedactedNames, [
       "authorization",
       "cookie",
@@ -385,5 +405,8 @@ export const release = (command: RequestCommand) =>
     ]),
     Effect.provide(transport),
     Effect.timeout("30 seconds"),
-    Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : bad())),
+    Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : failed(phase))),
   );
+export const release = (command: RequestCommand) =>
+  connected(executeRelease(command), "release");
+export const previews = connected(fetchPreviews(), "listing");
