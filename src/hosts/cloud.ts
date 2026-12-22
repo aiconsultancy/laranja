@@ -15,6 +15,7 @@ import {
   Headers,
   HttpClient,
   HttpClientRequest as Req,
+  type HttpClientResponse,
   FetchHttpClient,
 } from "effect/http";
 
@@ -276,14 +277,29 @@ const credentials = Effect.fn("release.credentials")(function* () {
   }
   return yield* denied();
 });
+// Only replay reads. Even an error response can follow a committed write.
+const gatewayRead = <E>(
+  read: Effect.Effect<HttpClientResponse.HttpClientResponse, E>,
+) =>
+  Effect.repeat(read, {
+    times: 2,
+    schedule: Schedule.spaced("250 millis"),
+    while: (response: HttpClientResponse.HttpClientResponse) =>
+      response.status === 500
+        ? response.text.pipe(
+            Effect.map((body) => body.trim() === "error code: 1104"),
+            Effect.orElseSucceed(() => false),
+          )
+        : false,
+  });
 const checkSite = Effect.fn("release.verify")(function* (
   client: HttpClient.HttpClient,
   url: string,
   expected: typeof Ticket.Type.artifactDigest,
 ) {
-  const html = yield* client.get(url);
+  const html = yield* client.get(url).pipe(gatewayRead);
   const content = yield* html.arrayBuffer;
-  const css = yield* client.get(url + "styles.css");
+  const css = yield* client.get(url + "styles.css").pipe(gatewayRead);
   const style = yield* css.arrayBuffer;
   if (html.status !== 200 || (css.status !== 200 && css.status !== 404))
     return yield* bad();
@@ -304,12 +320,16 @@ const sendCommand = Effect.fn("release.send")(function* (
   const body = yield* Schema.encodeEffect(Schema.fromJsonString(WireCommand))(
     command,
   );
-  const response = yield* protectedClient.execute(
+  const request = protectedClient.execute(
     Req.post(origin + "/_release").pipe(
       Req.setHeader("X-Laranja-Command", "1"),
       Req.bodyText(body, "application/json"),
     ),
   );
+  const response = yield* command.action === "lookup" ||
+  command.action === "status"
+    ? request.pipe(gatewayRead)
+    : request;
   if (response.status === 401 || response.status === 403)
     return yield* denied();
   if (response.status === 409) return yield* failed("conflict");
@@ -437,9 +457,9 @@ const readPreviews = Effect.fn("release.readPreviews")(function* () {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
-  const response = yield* client.execute(
-    Req.get(origin + "/p/receipts").pipe(authenticate),
-  );
+  const response = yield* client
+    .execute(Req.get(origin + "/p/receipts").pipe(authenticate))
+    .pipe(gatewayRead);
   if (response.status === 401 || response.status === 403)
     return yield* denied();
   if (response.status !== 200) return yield* failed("listing");

@@ -706,3 +706,64 @@ test("watch, verify, register and promote the same bytes across separate authent
       );
     }),
   ));
+
+test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const state = State.make({
+        generation: State.fields.generation.make(0),
+        current: null,
+        previous: null,
+      });
+      const run = (
+        action: "status" | "rollback" | "list",
+        failures: number,
+        code = 500,
+        body = "error code: 1104",
+      ) =>
+        Effect.gen(function* () {
+          let calls = 0;
+          const client = HttpClient.make((req) =>
+            Effect.sync(() => {
+              calls++;
+              const response =
+                calls <= failures
+                  ? new Response(body, { status: code })
+                  : Response.json(action === "list" ? [] : state);
+              return HttpClientResponse.fromWeb(req, response);
+            }),
+          );
+          const request =
+            action === "list"
+              ? fetchPreviews().pipe(Effect.asVoid)
+              : executeRelease(
+                  action === "status"
+                    ? { action }
+                    : { action, generation: state.generation },
+                ).pipe(Effect.asVoid);
+          const ok = yield* request.pipe(
+            Effect.provide(
+              Layer.merge(
+                Layer.succeed(HttpClient.HttpClient, client),
+                ConfigProvider.layer(
+                  ConfigProvider.fromUnknown({
+                    LARANJA_ACCESS_JWT: "test.app.token",
+                    LARANJA_ORIGIN: "https://site.example.org",
+                  }),
+                ),
+              ),
+            ),
+            Effect.isSuccess,
+          );
+          return { ok, calls };
+        });
+      expect(yield* run("status", 1)).toEqual({ ok: true, calls: 2 });
+      expect(yield* run("list", 3)).toEqual({ ok: false, calls: 3 });
+      expect(yield* run("status", 1, 403)).toEqual({ ok: false, calls: 1 });
+      expect(yield* run("status", 1, 500, "other")).toEqual({
+        ok: false,
+        calls: 1,
+      });
+      expect(yield* run("rollback", 1)).toEqual({ ok: false, calls: 1 });
+    }),
+  ));

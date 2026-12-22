@@ -75,6 +75,24 @@ run "verified_promotion" {
     error_message = "Release secrets must stay separate from the preview credential output."
   }
 }
+run "detach_before_deletion" {
+  variables {
+    reviewer_subject      = "example-subject"
+    retain_release_tokens = true
+  }
+  assert {
+    condition = (
+      length(cloudflare_zero_trust_access_service_token.client) == 4 &&
+      cloudflare_zero_trust_access_service_token.client["operator"].client_id == run.verified_promotion.operator_credentials.LARANJA_CLIENT_ID &&
+      cloudflare_zero_trust_access_service_token.client["verifier"].client_id == run.verified_promotion.verifier_credentials.LARANJA_CLIENT_ID &&
+      output.credentials == run.first_login.credentials &&
+      output.policy == run.first_login.policy &&
+      output.verifier_credentials == null && output.operator_credentials == null &&
+      toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for role in ["reader", "runner"] : cloudflare_zero_trust_access_service_token.client[role].id])
+    )
+    error_message = "Detach both release identities and hide their credentials before deleting either token."
+  }
+}
 run "return_to_preview_only" {
   variables { reviewer_subject = "example-subject" }
   assert {
@@ -106,4 +124,12 @@ run "reject_colliding_release_identities" {
     values = { client_id = "shared.access" }
   }
   expect_failures = [output.policy]
+}
+run "reject_ambiguous_shutdown" {
+  command = plan
+  variables {
+    enable_verified_promotion = true
+    retain_release_tokens     = true
+  }
+  expect_failures = [var.retain_release_tokens]
 }
