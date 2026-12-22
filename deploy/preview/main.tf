@@ -40,8 +40,23 @@ variable "reviewer_subject" {
     error_message = "Use the verified Access subject, never an email, session or token."
   }
 }
+variable "enable_verified_promotion" {
+  description = "Create dedicated verifier and production administrator service tokens for this site."
+  type        = bool
+  default     = false
+  nullable    = false
+}
 locals {
-  name = "laranja-${substr(sha256(var.host), 0, 16)}"
+  preview_roles = {
+    reader = { preview = "Viewer", production = null }
+    runner = { preview = "Developer", production = null }
+  }
+  release_roles = var.enable_verified_promotion ? {
+    verifier = { preview = "Viewer", production = "Viewer" }
+    operator = { preview = "Viewer", production = "Admin" }
+  } : {}
+  roles = merge(local.preview_roles, local.release_roles)
+  name  = "laranja-${substr(sha256(var.host), 0, 16)}"
 }
 resource "cloudflare_r2_bucket" "site" {
   account_id    = var.account_id
@@ -50,7 +65,7 @@ resource "cloudflare_r2_bucket" "site" {
   lifecycle { prevent_destroy = true }
 }
 resource "cloudflare_zero_trust_access_service_token" "client" {
-  for_each   = toset(["runner", "reader"])
+  for_each   = local.roles
   account_id = var.account_id
   name       = "${local.name}-${each.key}"
   duration   = "2160h"
@@ -66,18 +81,38 @@ resource "cloudflare_zero_trust_access_application" "site" {
     { name = "Reviewer", precedence = 2, decision = "allow", include = [{ email = { email = var.reviewer_email } }] }
   ]
 }
+locals {
+  clients = cloudflare_zero_trust_access_service_token.client
+  credentials = { for role, token in local.clients : role => {
+    LARANJA_CLIENT_ID     = token.client_id
+    LARANJA_CLIENT_SECRET = token.client_secret
+    LARANJA_ORIGIN        = "https://${var.host}"
+  } }
+}
 output "policy" {
   sensitive = true
-  value = {
+  value = merge({
     issuer   = "https://${var.team}.cloudflareaccess.com"
     audience = cloudflare_zero_trust_access_application.site.aud
-    members  = concat([for role, token in cloudflare_zero_trust_access_service_token.client : { principal = "service:${token.client_id}", team = role }], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = "reader" }])
-    grants   = [{ team = "reader", preview = "Viewer", production = null }, { team = "runner", preview = "Developer", production = null }]
+    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role }], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = "reader" }])
+    grants   = [for team, grant in local.roles : merge({ team = team }, grant)]
+  }, var.enable_verified_promotion ? { verifiers = ["service:${local.clients["verifier"].client_id}"] } : {})
+  precondition {
+    condition     = length(distinct([for client in local.clients : client.client_id])) == length(local.clients)
+    error_message = "Every service role requires a distinct Access client ID."
   }
 }
 output "credentials" {
   sensitive = true
-  value     = { for role, token in cloudflare_zero_trust_access_service_token.client : role => { LARANJA_CLIENT_ID = token.client_id, LARANJA_CLIENT_SECRET = token.client_secret, LARANJA_ORIGIN = "https://${var.host}" } }
+  value     = { for role in keys(local.preview_roles) : role => local.credentials[role] }
+}
+output "verifier_credentials" {
+  sensitive = true
+  value     = var.enable_verified_promotion ? local.credentials["verifier"] : null
+}
+output "operator_credentials" {
+  sensitive = true
+  value     = var.enable_verified_promotion ? local.credentials["operator"] : null
 }
 output "wrangler" {
   value = {
