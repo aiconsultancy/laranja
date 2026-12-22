@@ -8,10 +8,11 @@ import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
 import { archiveSelf } from "./self-archive.ts";
 import { selfBuild, selfDocker, SelfReceipt } from "./self-build.ts";
+import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja build-self <full-commit> [--json]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -42,6 +43,8 @@ const instructions = {
     "Stale generation, unchanged target or no previous release. Run laranja status.",
   dependencies:
     "Dependency files differ from the trusted builder. Review bun.lock, package.json and bunfig.toml before updating its pins.",
+  lifecycle:
+    "Preview lifecycle stopped. Check the trusted state directory, provider permissions and Terraform state before retrying.",
   archive:
     "Could not verify the private R2 archive. Check the bucket, credentials and existing object digests before retrying.",
   self: "Self-build failed. Check the source layout, Linux Docker engine and compiler inputs.",
@@ -52,7 +55,8 @@ const instructions = {
   cloud:
     "Check CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN and your workers.dev subdomain.",
   publish: "Worker publication failed. Check the named preview in Cloudflare.",
-  cleanup: "Preview removal failed. Remove the named preview in Cloudflare.",
+  cleanup:
+    "Preview removal unconfirmed. Retry watch-self with --retire for managed previews or check the named preview in Cloudflare.",
   proposal:
     "Cannot read proposal. Supply a valid local JSON agreement up to 64 KiB. See examples/change.json.",
   static: "Choose a committed static site root from laranja plan.",
@@ -226,7 +230,8 @@ const build = Effect.fn("cli.buildSelf")(function* (args: readonly string[]) {
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
-  if (args[0] === "archive-self" || args[0] === "announce-self")
+  if (args[0] === "watch-self") return yield* watchSelf(args);
+  if (["archive-self", "announce-self"].includes(args[0] ?? ""))
     return yield* archive(args);
   if (args[0] === "build-self") return yield* build(args);
   if (args[0] === "check-preview") return yield* comparePreview(args);

@@ -20,7 +20,12 @@ import {
   FetchHttpClient,
 } from "effect/http";
 
-import { Hosted, WorkerName, PlanError } from "../preview-plan/index.ts";
+import {
+  type BuildReceipt,
+  Hosted,
+  WorkerName,
+  PlanError,
+} from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
 import {
   type Command,
@@ -40,9 +45,9 @@ import { SelfManifest, type loadPair } from "./self-build.ts";
 
 type Target = typeof Hosted.Type;
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
-const account = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
-  Schema.brand("CloudflareAccountId"),
-);
+export const account = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{32}$/),
+).pipe(Schema.brand("CloudflareAccountId"));
 const Domain = Schema.Struct({
   result: Schema.Struct({
     subdomain: Schema.String.check(Schema.isPattern(/^[a-z0-9-]+$/)),
@@ -652,3 +657,161 @@ export const archivePair = Effect.fn("self.archive")(
 
 export const storeArchive = (pair: Pair) =>
   archivePair(pair).pipe(Effect.provide(transport));
+
+const resourceId = Schema.String.check(
+  Schema.isPattern(/^[a-zA-Z0-9-]{1,128}$/),
+);
+export const Resources = Schema.Struct({
+  domain: resourceId,
+  application: resourceId,
+  token: resourceId,
+});
+export const Probe = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]+\.access$/)),
+  secret: Schema.RedactedFromValue(Schema.NonEmptyString),
+});
+const apiClient = Effect.fn("candidate.api")(function* (
+  id: typeof account.Type,
+) {
+  const token = yield* Config.Redacted("CLOUDFLARE_API_TOKEN");
+  const client = yield* HttpClient.HttpClient;
+  return (path: string) =>
+    client.execute(
+      Req.get(
+        "https://api.cloudflare.com/client/v4/accounts/" + id + path,
+      ).pipe(Req.bearerToken(token)),
+    );
+});
+const off = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Struct({
+    enabled: Schema.Literal(false),
+    previews_enabled: Schema.Literal(false),
+  }),
+});
+const viewer = Schema.Struct({
+  principal: Schema.String,
+  read: Schema.Literal(true),
+  publish: Schema.Literal(false),
+});
+const candidateDigest = Effect.fn("candidate.digest")(function* (
+  response: HttpClientResponse.HttpClientResponse,
+) {
+  const form = yield* response.formData;
+  const modules: unknown[] = Array.from(form.values());
+  const mod = modules[0];
+  if (modules.length !== 1) return yield* failed("verify");
+  if (typeof mod === "string") return sha(mod);
+  if (!(mod instanceof Blob)) return yield* failed("verify");
+  return sha(
+    new Uint8Array(
+      yield* Effect.tryPromise({
+        try: () => mod.arrayBuffer(),
+        catch: () => failed("verify"),
+      }),
+    ),
+  );
+});
+export const checkCandidate = Effect.fn("candidate.check")(
+  function* (
+    id: typeof account.Type,
+    name: string,
+    url: string,
+    digest: typeof BuildReceipt.Type.build.moduleDigest,
+    probe: typeof Probe.Type,
+  ) {
+    const api = yield* apiClient(id);
+    const path = "/workers/scripts/" + name;
+    const host = yield* api(path + "/subdomain");
+    if (host.status !== 200 || !Schema.is(off)(yield* host.json))
+      return yield* failed("verify");
+    const raw = yield* api(path);
+    if (raw.status !== 200) return yield* failed("verify");
+    if ((yield* candidateDigest(raw)) !== digest)
+      return yield* failed("verify");
+    const client = yield* HttpClient.HttpClient;
+    for (const part of ["/", "/p/", "/p/identity", "/_release"]) {
+      const r = yield* client.get(url + part);
+      if (r.status !== 302 && r.status !== 403) return yield* failed("verify");
+    }
+    const access = HttpClient.mapRequest(
+      client,
+      Req.setHeaders({
+        "CF-Access-Client-Id": probe.id,
+        "CF-Access-Client-Secret": Redacted.value(probe.secret),
+      }),
+    );
+    const response = yield* access.get(url + "/p/identity");
+    if (response.status !== 200) return yield* failed("verify");
+    const identity = yield* Schema.decodeUnknownEffect(viewer)(
+      yield* response.json,
+    );
+    if (identity.principal !== "service:" + probe.id)
+      return yield* failed("verify");
+    const dashboard = yield* access.get(url + "/p/");
+    if (
+      dashboard.status !== 200 ||
+      !(yield* dashboard.text).includes("<title>Change previews")
+    )
+      return yield* failed("verify");
+    const denial = yield* access.execute(
+      Req.post(url + "/_release").pipe(
+        Req.setHeader("X-Laranja-Command", "1"),
+        Req.bodyText('{"action":"status"}', "application/json"),
+      ),
+    );
+    if (denial.status !== 403) return yield* failed("verify");
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(FetchHttpClient.RequestInit, {
+        redirect: "manual",
+        credentials: "omit",
+        cache: "no-store",
+      }),
+      Effect.timeout("25 seconds"),
+      Effect.retry({ times: 5, schedule: Schedule.spaced("4 seconds") }),
+      Effect.mapError(() => failed("verify")),
+    ),
+);
+export const checkRemoved = Effect.fn("candidate.removed")(
+  function* (
+    id: typeof account.Type,
+    name: string,
+    ids: typeof Resources.Type | undefined,
+  ) {
+    const api = yield* apiClient(id);
+    const targets: [string, number][] = [
+      ["/workers/scripts/" + name + "/script-settings", 10007],
+      ["/r2/buckets/" + name, 10006],
+    ];
+    if (ids)
+      targets.push(
+        ["/workers/domains/" + ids.domain, 100114],
+        ["/access/apps/" + ids.application, 11021],
+        ["/access/service_tokens/" + ids.token, 12135],
+      );
+    for (const [path, code] of targets) {
+      const r = yield* api(path);
+      if (
+        r.status !== 404 ||
+        !Schema.is(
+          Schema.Struct({
+            success: Schema.Literal(false),
+            errors: Schema.Tuple([
+              Schema.Struct({ code: Schema.Literal(code) }),
+            ]),
+          }),
+        )(yield* r.json)
+      )
+        return yield* failed("cleanup");
+    }
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.provide(transport),
+      Effect.timeout("35 seconds"),
+      Effect.mapError(() => failed("cleanup")),
+    ),
+);

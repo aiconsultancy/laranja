@@ -125,7 +125,7 @@ export const Branch = Schema.String.check(
 ).pipe(Schema.brand("WatchedBranch"));
 
 const remoteError = () => PlanError.make({ phase: "remote" });
-export const remoteHead = Effect.fn("git.remoteHead")(function* (
+export const remoteTip = Effect.fn("git.remoteTip")(function* (
   branch: typeof Branch.Type,
 ) {
   const ref = "refs/heads/" + branch;
@@ -133,12 +133,20 @@ export const remoteHead = Effect.fn("git.remoteHead")(function* (
     ["ls-remote", "--refs", "--heads", "origin", ref],
     "remote",
   );
+  if (listing === "") return null;
   const matches = listing.split("\n").filter((row) => row.endsWith("\t" + ref));
   if (matches.length !== 1) return yield* remoteError();
   const oid = matches[0]?.slice(0, -ref.length - 1);
   return yield* Schema.decodeUnknownEffect(Revision)(oid).pipe(
     Effect.mapError(remoteError),
   );
+});
+export const remoteHead = Effect.fn("git.remoteHead")(function* (
+  branch: typeof Branch.Type,
+) {
+  const tip = yield* remoteTip(branch);
+  if (!tip) return yield* remoteError();
+  return tip;
 });
 export const fetchRevision = Effect.fn("git.fetchRevision")(function* (
   revision: typeof Revision.Type,

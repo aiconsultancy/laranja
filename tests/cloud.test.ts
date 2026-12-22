@@ -8,11 +8,16 @@ import {
   type Brand,
   Deferred,
 } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientResponse, FetchHttpClient } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { image, sha } from "../src/hosts/build.ts";
 import {
+  account,
+  Probe,
+  checkCandidate,
+  cloud,
+  checkRemoved,
   archivePair,
   Bucket,
   verifyPreview,
@@ -905,3 +910,109 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
     );
   }
 }
+
+test("teardown needs explicit absence from every provider endpoint", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const id = account.make("a".repeat(32));
+      const resources = {
+        domain: "domain",
+        application: "app",
+        token: "token",
+      };
+      const codes = [10007, 10006, 100114, 11021, 12135];
+      const run = checkRemoved(id, "laranja-s-fixture", resources).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () =>
+              Response.json(
+                { success: false, errors: [{ code: codes.shift() }] },
+                { status: 404 },
+              ),
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      yield* run;
+      expect(codes).toHaveLength(0);
+      codes.push(10007, 10006, 100114, 11021, 999);
+      expect((yield* Effect.flip(run)).phase).toBe("cleanup");
+    }),
+  ));
+
+test("the CLI observes Access redirects without following them or leaking credentials", () => {
+  const mod = new FormData();
+  mod.append("gateway.mjs", "bundled");
+  const responses = [
+    Response.json({
+      success: true,
+      result: { enabled: false, previews_enabled: false },
+    }),
+    new Response(mod),
+    ...Array.from({ length: 4 }, () =>
+      Response.redirect("https://login.example.org/", 302),
+    ),
+    Response.json({
+      principal: "service:test.access",
+      read: true,
+      publish: false,
+    }),
+    new Response("<title>Change previews · Laranja</title>"),
+    new Response(null, { status: 403 }),
+  ];
+  const seen: (string | undefined)[] = [];
+  const auth: boolean[] = [];
+  return Effect.runPromise(
+    checkCandidate(
+      account.make("a".repeat(32)),
+      "fixture",
+      "https://preview.example.org",
+      receipt.build.moduleDigest,
+      Schema.decodeSync(Probe)({ id: "test.access", secret: "synthetic" }),
+    ).pipe(
+      Effect.provide(
+        Layer.merge(
+          cloud,
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+      ),
+      Effect.provideService(
+        FetchHttpClient.Fetch,
+        Object.assign(
+          async (_url: unknown, init?: RequestInit) => {
+            seen.push(init?.redirect);
+            auth.push(
+              new Headers(init?.headers).has("CF-Access-Client-Secret"),
+            );
+            return responses.shift() ?? new Response(null, { status: 500 });
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      ),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          expect(seen).toEqual(Array<string>(9).fill("manual"));
+          expect(auth).toEqual([
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+          ]);
+        }),
+      ),
+    ),
+  );
+});

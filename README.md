@@ -21,7 +21,7 @@ bun run build:cli
 .local/bin/laranja plan --base HEAD~1 --json
 ```
 
-To [build Laranja’s gateway Worker and Linux CLI](docs/self-release.md#build-a-candidate-locally), use a trusted CLI on your path outside the candidate clone. With Docker running, check out the approved revision in that clone and run `laranja build-self "$APPROVED_COMMIT" --json`. Supply the full commit ID from the approval independently of the checkout. Then [archive both outputs and announce a private preview](docs/self-release.md#publish-a-pair-and-review-a-private-successor) on the running installation.
+To [build Laranja’s gateway Worker and Linux CLI](docs/self-release.md#build-a-candidate-locally), use a trusted CLI on your path outside the candidate clone. With Docker running, check out the approved revision in that clone and run `laranja build-self "$APPROVED_COMMIT" --json`. Supply the full commit ID from the approval independently of the checkout. For continuous delivery, [watch a protected branch](docs/managed-successors.md) to dispatch builds and automatically provision and retire private previews. For a manual run, [archive both outputs and announce a private preview](docs/self-release.md#publish-a-pair-and-review-a-private-successor) on the running installation.
 
 [Read the plan](docs/local-plan.md) to see which sites, Workers and packages a commit touches. This is a read-only estimate. It does not execute build scripts, deploy a preview or prove that tests passed.
 
