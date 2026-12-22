@@ -312,6 +312,12 @@ const sendCommand = Effect.fn("release.send")(function* (
   if (response.status !== 200) return yield* bad();
   return yield* response.json;
 });
+const previewFailure = (phase: "lookup" | "upload" | "record" | "verify") =>
+  Effect.mapError((error: unknown) =>
+    Schema.is(PlanError)(error) && error.phase === "access"
+      ? error
+      : failed(phase),
+  );
 const exchange = Effect.fn("release.exchange")(function* (
   command: typeof Command.Type,
 ) {
@@ -325,12 +331,30 @@ const exchange = Effect.fn("release.exchange")(function* (
           action: "lookup",
           artifactDigest: command.artifactDigest,
           submission: command.submission,
-        })
+        }).pipe(previewFailure("lookup"))
       : null;
-  const data =
-    existing === null
-      ? yield* sendCommand(protectedClient, origin, command)
-      : existing;
+  if (command.action === "preview") {
+    const transfer: "uploaded" | "reused" =
+      existing === null ? "uploaded" : "reused";
+    const source =
+      existing === null
+        ? sendCommand(protectedClient, origin, command)
+        : Effect.succeed(existing);
+    const ticket = yield* source.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Ticket)),
+      Effect.filterOrFail(
+        (t) => t.artifactDigest === command.artifactDigest,
+        bad,
+      ),
+      previewFailure(existing === null ? "upload" : "lookup"),
+    );
+    const url = origin + "/p/" + ticket.key + "/";
+    yield* checkSite(protectedClient, url, ticket.artifactDigest).pipe(
+      previewFailure("verify"),
+    );
+    return { ...ticket, url, ...(command.submission ? { transfer } : {}) };
+  }
+  const data = yield* sendCommand(protectedClient, origin, command);
 
   if (command.action === "record") {
     const saved = yield* Schema.decodeUnknownEffect(Ticket)(data);
@@ -341,13 +365,6 @@ const exchange = Effect.fn("release.exchange")(function* (
     )
       return yield* bad();
     return { ...saved, url: origin + "/p/" + saved.key + "/" };
-  }
-  if (command.action === "preview") {
-    const ticket = yield* Schema.decodeUnknownEffect(Ticket)(data);
-    if (ticket.artifactDigest !== command.artifactDigest) return yield* bad();
-    const url = origin + "/p/" + ticket.key + "/";
-    yield* checkSite(protectedClient, url, ticket.artifactDigest);
-    return { ...ticket, url };
   }
   const state = yield* Schema.decodeUnknownEffect(State)(data);
   const url = origin + "/";
@@ -392,6 +409,7 @@ export const executeRelease = Effect.fn("release.execute")(function* (
       while: (e) => Schema.is(PlanError)(e) && e.phase === "conflict",
       schedule: Schedule.spaced("100 millis"),
     }),
+    previewFailure("record"),
   );
   return ticket;
 });
@@ -412,7 +430,7 @@ export const fetchPreviews = Effect.fn("release.previews")(function* () {
 });
 const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
-  phase: "listing" | "release",
+  phase: "listing" | "release" | "watch",
 ) =>
   effect.pipe(
     Effect.provideService(Headers.CurrentRedactedNames, [
@@ -428,5 +446,8 @@ const connected = <A, E>(
     Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : failed(phase))),
   );
 export const release = (command: RequestCommand) =>
-  connected(executeRelease(command), "release");
+  connected(
+    executeRelease(command),
+    command.action === "watch" ? "watch" : "release",
+  );
 export const previews = connected(fetchPreviews(), "listing");
