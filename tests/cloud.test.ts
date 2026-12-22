@@ -5,9 +5,14 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { sha } from "../src/hosts/build.ts";
-import { executeRelease, fetchPreviews, provider } from "../src/hosts/cloud.ts";
+import {
+  verifyPreview,
+  executeRelease,
+  fetchPreviews,
+  provider,
+} from "../src/hosts/cloud.ts";
 import { publish } from "../src/hosts/publish.ts";
-import { Report, Ticket, State } from "../src/hosts/release.ts";
+import { Receipt, Report, Ticket, State } from "../src/hosts/release.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
 import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
@@ -493,5 +498,83 @@ test("preview listing sends only a read and rejects unauthorised or malformed re
         ),
       );
       yield* Effect.flip(call(new Response("Sign in")));
+    }),
+  ));
+
+const row = Schema.decodeSync(Receipt)({
+  changeId: "CH-12",
+  version: 1,
+  proposalDigest: "a".repeat(64),
+  root: "site",
+  head: "b".repeat(40),
+  key: "c".repeat(32),
+  expires: 4102444800000,
+  artifactDigest: sha("index.html " + sha("site") + "\n"),
+});
+
+test("checking an exact preview uses only authenticated reads and verifies the served files", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const paths: string[] = [];
+      const check = (rows: unknown, html = "site") =>
+        verifyPreview(row).pipe(
+          Effect.provide(
+            Layer.merge(
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make((req, url) =>
+                  Effect.sync(() => {
+                    expect(req.method).toBe("GET");
+                    expect(url.origin).toBe("https://site.example.org");
+                    expect(req.headers["cookie"]).toBe(
+                      "CF_Authorization=test.app.token",
+                    );
+                    paths.push(url.pathname);
+                    return HttpClientResponse.fromWeb(
+                      req,
+                      url.pathname === "/p/receipts"
+                        ? Response.json(rows)
+                        : url.pathname.endsWith(".css")
+                          ? new Response(null, { status: 404 })
+                          : new Response(html),
+                    );
+                  }),
+                ),
+              ),
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({
+                  LARANJA_ORIGIN: "https://site.example.org",
+                  LARANJA_ACCESS_JWT: "test.app.token",
+                }),
+              ),
+            ),
+          ),
+        );
+      for (const patch of [
+        { head: "d".repeat(40) },
+        { key: "d".repeat(32) },
+        { version: 2 },
+        { changeId: "CH-13" },
+        { proposalDigest: "d".repeat(64) },
+        { root: "other" },
+        { artifactDigest: "d".repeat(64) },
+        { expires: 1 },
+      ]) {
+        paths.length = 0;
+        yield* Effect.flip(check([{ ...row, ...patch }]));
+        expect(paths).toEqual(["/p/receipts"]);
+      }
+      yield* Effect.flip(check([]));
+      yield* Effect.flip(check([row, row]));
+      yield* Effect.flip(check([row], "wrong"));
+      paths.length = 0;
+      expect(yield* check([{ ...row, head: "e".repeat(40) }, row])).toEqual(
+        row,
+      );
+      expect(paths).toEqual([
+        "/p/receipts",
+        "/p/" + row.key + "/",
+        "/p/" + row.key + "/styles.css",
+      ]);
     }),
   ));

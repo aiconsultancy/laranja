@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import {
+  Clock,
   Option,
   Redacted,
   Config,
@@ -25,6 +26,7 @@ import {
   Ticket,
   State,
   type Report,
+  type Receipt,
   type Bundle,
   submissionDigest,
   Recent,
@@ -421,7 +423,8 @@ export const executeRelease = Effect.fn("release.execute")(function* (
   );
   return ticket;
 });
-export const fetchPreviews = Effect.fn("release.previews")(function* () {
+type PreviewInputs = Omit<typeof Receipt.Type, "expires">;
+const readPreviews = Effect.fn("release.readPreviews")(function* () {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
@@ -434,7 +437,42 @@ export const fetchPreviews = Effect.fn("release.previews")(function* () {
   const rows = yield* Schema.decodeUnknownEffect(Recent)(yield* response.json, {
     onExcessProperty: "error",
   });
+  return { rows, origin, client: HttpClient.mapRequest(client, authenticate) };
+});
+export const fetchPreviews = Effect.fn("release.previews")(function* () {
+  const { rows, origin } = yield* readPreviews();
   return previewList(rows, new URL(origin));
+});
+export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
+  expected: PreviewInputs,
+) {
+  const { rows, origin, client } = yield* readPreviews();
+  const matches = rows.filter(
+    (r) => r.key === expected.key && r.head === expected.head,
+  );
+  const row = matches[0];
+  if (
+    !row ||
+    matches.length !== 1 ||
+    row.expires <= (yield* Clock.currentTimeMillis)
+  )
+    return yield* failed("receipt");
+  if (
+    row.changeId !== expected.changeId ||
+    row.version !== expected.version ||
+    row.proposalDigest !== expected.proposalDigest ||
+    row.root !== expected.root ||
+    row.artifactDigest !== expected.artifactDigest
+  )
+    return yield* failed("mismatch");
+  yield* checkSite(
+    client,
+    origin + "/p/" + row.key + "/",
+    row.artifactDigest,
+  ).pipe(previewFailure("verify"));
+  if (row.expires <= (yield* Clock.currentTimeMillis))
+    return yield* failed("receipt");
+  return row;
 });
 const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
@@ -459,3 +497,6 @@ export const release = (command: RequestCommand) =>
     command.action === "watch" ? "watch" : "release",
   );
 export const previews = connected(fetchPreviews(), "listing");
+
+export const checkPreview = (expected: PreviewInputs) =>
+  connected(verifyPreview(expected), "listing");

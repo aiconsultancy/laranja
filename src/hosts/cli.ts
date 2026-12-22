@@ -4,12 +4,12 @@ import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
 import { cloud, release, previews } from "./cloud.ts";
 import { localGit } from "./git.ts";
-import { preview } from "./preview.ts";
+import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -22,6 +22,10 @@ const instructions = {
     "Could not confirm the verified preview receipt. Check laranja previews for this revision, then retry.",
   watch:
     "Preview attempt failed. Check LARANJA_ORIGIN, Access and connectivity, then retry.",
+  receipt:
+    "No unique active receipt for this key and preview revision. Check laranja previews or request a fresh preview.",
+  mismatch:
+    "Preview inputs differ. Check the proposal, site root and committed files. Request a matching preview before release.",
   listing:
     "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
   release:
@@ -160,6 +164,7 @@ const list = Effect.fn("cli.previews")(function* (args: readonly string[]) {
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
+  if (args[0] === "check-preview") return yield* comparePreview(args);
   if (args[0] === "previews") return yield* list(args);
   if (args[0] === "watch") return yield* watch(args);
   if (args[0] === "preview") return yield* preview(args);
