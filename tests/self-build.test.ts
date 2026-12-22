@@ -56,7 +56,9 @@ test("self builds commit a pair once, verify both on reuse and fail closed on co
       });
       expect(changed.fingerprint).not.toBe(first.fingerprint);
       expect(calls).toBe(2);
-      chmodSync(first.cliPath, 0o600);
+      chmodSync(first.cliPath, 0o400);
+      expect((yield* Effect.flip(run)).phase).toBe("store");
+      chmodSync(first.cliPath, 0o700);
       writeFileSync(first.cliPath, "bad");
       expect((yield* Effect.flip(run)).phase).toBe("store");
       expect(calls).toBe(2);

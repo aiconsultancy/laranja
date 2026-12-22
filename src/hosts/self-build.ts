@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -118,6 +118,8 @@ export const selfInputs = Effect.fn("self.inputs")(function* (
   }
   return { source, dependencies };
 });
+// Bump for Dockerfile or isolation changes outside the hashed commands.
+const recipeVersion = "linux-pair-v2";
 const install = "bun install --frozen-lockfile --ignore-scripts";
 const script = `set -eu
 cd /tmp
@@ -127,8 +129,8 @@ while read -r name data; do
  mkdir -p "$(dirname "$name")"
  printf %s "$data" | base64 -d > "$name"
 done
-bun build src/hosts/gateway.ts --target browser --external 'node:*' --minify --outfile gateway.mjs >&2
-bun compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --tsconfig-override=src/hosts/tsconfig.json src/hosts/cli.ts --outfile=laranja >&2
+bun build --no-macros src/hosts/gateway.ts --target browser --external 'node:*' --minify --outfile gateway.mjs >&2
+bun compile --no-macros --no-compile-autoload-dotenv --no-compile-autoload-bunfig --tsconfig-override=src/hosts/tsconfig.json src/hosts/cli.ts --outfile=laranja >&2
 echo "$(wc -c <gateway.mjs) $(wc -c <laranja)"
 cat gateway.mjs laranja`;
 export function unpack(bytes: Buffer, arch: Arch): Pair | undefined {
@@ -233,6 +235,7 @@ export const buildPair = Effect.fn("self.build")(function* (
         head,
         arch,
         image,
+        recipeVersion,
         inputs.dependencies,
         install,
         script,
@@ -294,6 +297,7 @@ export const buildPair = Effect.fn("self.build")(function* (
           if (
             !worker ||
             !cli ||
+            !(lstatSync(cliPath).mode & 0o100) ||
             sha(worker) !== saved.moduleDigest ||
             sha(cli) !== saved.cliDigest
           )
