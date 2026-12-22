@@ -641,3 +641,69 @@ test("duplicate receipt rows and a deleted ticket block both registration and pr
   expect((await send(a.promote)).status).toBe(404);
   expect(values.has("release")).toBe(false);
 });
+
+test("dashboard binds promotion to checked evidence and protects both writes", async () => {
+  const { env, verified, call, values, send } = fixture();
+  const first = await verified("live", 0);
+  await send(first.promote);
+  const next = await verified("candidate", 1);
+  const reader = await sign("reader");
+  const page = async (token = owner) =>
+    (await call("/p/", undefined, token)).text();
+  const submit = (
+    cmd: unknown,
+    token = owner,
+    origin = "https://example.com",
+    site = "same-origin",
+  ) => {
+    const body = new URLSearchParams({
+      command: JSON.stringify(cmd),
+    }).toString();
+    return worker.fetch(
+      new Request("https://example.com/p/", {
+        method: "POST",
+        body,
+        headers: {
+          Origin: origin,
+          "Sec-Fetch-Site": site,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Length": String(body.length),
+          "Cf-Access-Jwt-Assertion": token,
+        },
+      }),
+      env,
+    );
+  };
+  const initial = await page();
+  expect(initial).toContain(next.promote.evidence);
+  expect(initial).toContain(next.promote.candidateHead);
+  expect(initial).toContain("Confirm promotion");
+  expect(await page(reader)).not.toContain("<form");
+  expect(await page(reader)).not.toContain(next.promote.evidence);
+  expect(await page(await sign("check"))).not.toContain("<form");
+  expect((await submit(next.promote, reader)).status).toBe(403);
+  expect(
+    (await submit(next.promote, owner, "https://other.example.com")).status,
+  ).toBe(403);
+  expect(
+    (await submit(next.promote, owner, "https://example.com", "cross-site"))
+      .status,
+  ).toBe(403);
+  expect((await submit(next.register)).status).toBe(400);
+  expect((await submit({ ...next.promote, key: first.key })).status).toBe(412);
+  const result = await submit(next.promote);
+  expect(result.status).toBe(303);
+  expect(result.headers.get("location")).toBe("/p/");
+  expect((await submit(next.promote)).status).toBe(409);
+  expect(await page()).toContain("Confirm rollback");
+  const undo = { action: "rollback", generation: 2 };
+  expect((await submit(undo, reader)).status).toBe(403);
+  expect((await submit(undo)).status).toBe(303);
+  expect(await (await call("/")).text()).toBe("live");
+  expect(await page()).not.toContain("Confirm rollback");
+  const again = await verified("fresh", 3);
+  env.ACCESS_POLICY = JSON.stringify({ ...policy, verifiers: [] });
+  expect(await page()).not.toContain("Confirm promotion");
+  expect((await submit(again.promote)).status).toBe(403);
+  expect(values.has("release")).toBe(true);
+});

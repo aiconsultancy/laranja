@@ -113,6 +113,55 @@ run "return_to_preview_only" {
     error_message = "Turning off promotion must remove both release identities and their authority."
   }
 }
+run "reject_ambiguous_shutdown" {
+  command = plan
+  variables {
+    enable_verified_promotion = true
+    retain_release_tokens     = true
+  }
+  expect_failures = [var.retain_release_tokens]
+}
+run "operator_enrolment" {
+  variables {
+    enable_verified_promotion = true
+    reviewer_subject          = "verified-human"
+    release_operator_subject  = "verified-human"
+  }
+  assert {
+    condition = (
+      output.policy.members[4].team == "operator" &&
+      output.policy.members[4].principal == "user:verified-human" &&
+      length([for m in output.policy.members : m if m.team == "reader"]) == 1
+    )
+    error_message = "Grant release authority to the specified human only."
+  }
+}
+run "wrong_operator" {
+  command = plan
+  variables {
+    enable_verified_promotion = true
+    reviewer_subject          = "new-human"
+    release_operator_subject  = "old-human"
+  }
+  expect_failures = [var.release_operator_subject]
+}
+run "shutdown_operator" {
+  variables {
+    reviewer_subject         = "verified-human"
+    release_operator_subject = "verified-human"
+    retain_release_tokens    = true
+  }
+  assert {
+    condition     = output.policy.members[2].team == "reader"
+    error_message = "On shutdown stop granting the human release authority."
+  }
+}
+run "finish_operator_shutdown" {
+  assert {
+    condition     = length(output.token_expiry) == 2
+    error_message = "Remove both detached tokens after operator shutdown."
+  }
+}
 run "reject_colliding_release_identities" {
   variables { enable_verified_promotion = true }
   override_resource {
@@ -124,12 +173,4 @@ run "reject_colliding_release_identities" {
     values = { client_id = "shared.access" }
   }
   expect_failures = [output.policy]
-}
-run "reject_ambiguous_shutdown" {
-  command = plan
-  variables {
-    enable_verified_promotion = true
-    retain_release_tokens     = true
-  }
-  expect_failures = [var.retain_release_tokens]
 }

@@ -40,6 +40,15 @@ variable "reviewer_subject" {
     error_message = "Use the verified Access subject, never an email, session or token."
   }
 }
+variable "release_operator_subject" {
+  description = "Explicitly authorise the verified reviewer to promote and roll back when promotion is enabled."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.release_operator_subject == null || var.release_operator_subject == var.reviewer_subject
+    error_message = "The operator must match the verified reviewer subject."
+  }
+}
 variable "enable_verified_promotion" {
   description = "Create dedicated verifier and production administrator service tokens for this site."
   type        = bool
@@ -92,7 +101,8 @@ resource "cloudflare_zero_trust_access_application" "site" {
   ]
 }
 locals {
-  clients = { for role in keys(local.roles) : role => cloudflare_zero_trust_access_service_token.client[role] }
+  reviewer_team = var.enable_verified_promotion && var.release_operator_subject != null ? "operator" : "reader"
+  clients       = { for role in keys(local.roles) : role => cloudflare_zero_trust_access_service_token.client[role] }
   credentials = { for role, token in local.clients : role => {
     LARANJA_CLIENT_ID     = token.client_id
     LARANJA_CLIENT_SECRET = token.client_secret
@@ -104,7 +114,7 @@ output "policy" {
   value = merge({
     issuer   = "https://${var.team}.cloudflareaccess.com"
     audience = cloudflare_zero_trust_access_application.site.aud
-    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role }], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = "reader" }])
+    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role }], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = local.reviewer_team }])
     grants   = [for team, grant in local.roles : merge({ team = team }, grant)]
   }, var.enable_verified_promotion ? { verifiers = ["service:${local.clients["verifier"].client_id}"] } : {})
   precondition {
