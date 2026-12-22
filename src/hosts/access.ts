@@ -11,7 +11,7 @@ import type { WireCommand } from "./release.ts";
 const Team = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
 ).pipe(Schema.brand("TeamId"));
-const Principal = Schema.String.check(
+export const Principal = Schema.String.check(
   Schema.isPattern(
     /^(?:user:[a-zA-Z0-9_-]{1,128}|service:[a-zA-Z0-9_-]{1,128}\.access)$/,
   ),
@@ -29,6 +29,7 @@ export const Policy = Schema.Struct({
   audience: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)).pipe(
     Schema.brand("AccessAudience"),
   ),
+  verifiers: Principal.pipe(Schema.Array, Schema.optionalKey),
   members: Schema.Array(Schema.Struct({ principal: Principal, team: Team })),
   grants: Schema.Array(Grant),
 }).check(
@@ -40,6 +41,7 @@ export const Policy = Schema.Struct({
 type Action = (typeof WireCommand.Type)["action"] | "read";
 function allows(grant: typeof Grant.Type, action: Action) {
   switch (action) {
+    case "register":
     case "read":
       return grant.preview !== null;
     case "lookup":
@@ -117,13 +119,26 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const who = yield* Schema.decodeUnknownEffect(Principal)(
       identity(payload),
     ).pipe(Effect.mapError(denied));
-    const teams = new Set(
-      policy.members.filter((m) => m.principal === who).map((m) => m.team),
-    );
+    const grantsFor = (id: typeof Principal.Type) =>
+      policy.grants.filter((g) =>
+        policy.members.some((m) => m.principal === id && m.team === g.team),
+      );
+    const canVerify = (id: typeof Principal.Type) => {
+      if (!policy.verifiers?.includes(id)) return false;
+      const grants = grantsFor(id);
+      return (
+        grants.some((g) => allows(g, "register")) &&
+        !grants.some((g) => g.production === "Admin")
+      );
+    };
+    const grants = grantsFor(who);
     return {
       principal: who,
+      canVerify,
       allowed: (action: Action) =>
-        policy.grants.some((g) => teams.has(g.team) && allows(g, action)),
+        action === "register"
+          ? canVerify(who)
+          : grants.some((g) => allows(g, action)),
     };
   });
 };

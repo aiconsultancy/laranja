@@ -13,7 +13,13 @@ import {
 } from "../src/hosts/cloud.ts";
 import { comparisonJson } from "../src/hosts/preview.ts";
 import { publish } from "../src/hosts/publish.ts";
-import { Receipt, Report, Ticket, State } from "../src/hosts/release.ts";
+import {
+  EvidenceId,
+  Receipt,
+  Report,
+  Ticket,
+  State,
+} from "../src/hosts/release.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
 import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
@@ -217,6 +223,7 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
         const digest = BuildReceipt.fields.artifactDigest.make(
           sha("index.html " + sha("site") + "\n"),
         );
+        const evidence = EvidenceId.make("f".repeat(64));
         let failVerification = false;
         const calls: string[] = [];
         const key = "b".repeat(32);
@@ -245,7 +252,12 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
                 ? Response.json(
                     calls.length === 1
                       ? { artifactDigest: digest, key, expires: 1000 }
-                      : { current: digest, previous: null, generation: 1 },
+                      : {
+                          current: digest,
+                          currentEvidence: evidence,
+                          previous: null,
+                          generation: 1,
+                        },
                   )
                 : url.pathname.endsWith("css")
                   ? new Response(null, { status: 404 })
@@ -275,6 +287,8 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
         expect(result).not.toHaveProperty("transfer");
         yield* executeRelease({
           action: "promote",
+          candidateHead: receipt.head,
+          evidence,
           key: result.key,
           generation: State.fields.generation.make(0),
         }).pipe(Effect.provide(layer));
@@ -583,5 +597,112 @@ test("checking an exact preview uses only authenticated reads and verifies the s
         "/p/" + row.key + "/",
         "/p/" + row.key + "/styles.css",
       ]);
+    }),
+  ));
+
+test("watch, verify, register and promote the same bytes across separate authenticated clients", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env, values, call } = fixture();
+      let corrupt = true;
+      const layer = (jwt: string) =>
+        Layer.merge(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              LARANJA_ORIGIN: "https://example.com",
+              LARANJA_ACCESS_JWT: jwt,
+            }),
+          ),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((req, url) =>
+              Effect.promise(async () => {
+                const headers = new Headers(req.headers);
+                if (headers.get("cookie") === "CF_Authorization=" + jwt)
+                  headers.set("Cf-Access-Jwt-Assertion", jwt);
+                const body =
+                  req.body._tag === "Uint8Array" ? req.body.text : undefined;
+                if (body)
+                  headers.set(
+                    "Content-Length",
+                    String(Buffer.byteLength(body)),
+                  );
+                const response = await siteGateway.fetch(
+                  new Request(url.href, {
+                    headers,
+                    method: req.method,
+                    ...(body ? { body } : {}),
+                  }),
+                  env,
+                );
+                return HttpClientResponse.fromWeb(
+                  req,
+                  corrupt &&
+                    url.pathname.endsWith("/styles.css") &&
+                    jwt === checker
+                    ? new Response("changed")
+                    : response,
+                );
+              }),
+            ),
+          ),
+        );
+      const checker = yield* Effect.promise(() => sign("check"));
+      const runner = layer(yield* Effect.promise(() => sign("")));
+      const admin = layer(yield* Effect.promise(() => sign("owner")));
+      const report = yield* Schema.decodeEffect(Report)({
+        changeId: "CH-12",
+        version: 1,
+        head: "1".repeat(40),
+        root: "site",
+        proposalDigest: sha("proposal"),
+      });
+      const artifactDigest = Ticket.fields.artifactDigest.make(
+        sha("index.html " + sha("site") + "\nstyles.css " + sha("css") + "\n"),
+      );
+      const preview = yield* executeRelease({
+        action: "watch",
+        report,
+        artifactDigest,
+        html: "c2l0ZQ==",
+        css: "Y3Nz",
+      }).pipe(Effect.provide(runner));
+      if (!("key" in preview)) return yield* Effect.die("Missing preview");
+      const expected = { ...report, key: preview.key, artifactDigest };
+      const generation = State.fields.generation.make(0),
+        candidateHead = Report.fields.head.make("2".repeat(40));
+      const register = verifyPreview(expected, {
+        generation,
+        candidateHead,
+      }).pipe(Effect.provide(layer(checker)));
+      yield* Effect.flip(register);
+      expect(
+        [...values.keys()].some((path) => path.startsWith("verified/")),
+      ).toBe(false);
+      corrupt = false;
+      const receipt = yield* register;
+      if (!("evidence" in receipt))
+        return yield* Effect.die("Missing evidence");
+      expect(values.has("release")).toBe(false);
+      const json = yield* comparisonJson(receipt, candidateHead);
+      expect(json).toContain(receipt.evidence);
+      const state = yield* executeRelease({
+        action: "promote",
+        key: preview.key,
+        candidateHead,
+        evidence: receipt.evidence,
+        generation,
+      }).pipe(Effect.provide(admin));
+      expect(state).toMatchObject({
+        current: artifactDigest,
+        currentEvidence: receipt.evidence,
+        generation: 1,
+      });
+      expect(
+        yield* Effect.promise(async () => (await call("/styles.css")).text()),
+      ).toBe("css");
+      expect([...values.keys()].filter((k) => k.startsWith("assets/"))).toEqual(
+        ["assets/" + artifactDigest],
+      );
     }),
   ));

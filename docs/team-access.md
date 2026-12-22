@@ -14,12 +14,15 @@ For a new site, [create the Access application and both service identities with 
 {
   "issuer": "https://example.cloudflareaccess.com",
   "audience": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verifiers": ["service:checker.access"],
   "members": [
+    { "principal": "service:checker.access", "team": "verification" },
     { "principal": "user:reviewer-subject", "team": "design" },
     { "principal": "service:builder.access", "team": "engineering" },
     { "principal": "user:operator-subject", "team": "operations" }
   ],
   "grants": [
+    { "team": "verification", "preview": "Viewer", "production": "Viewer" },
     { "team": "design", "preview": "Viewer", "production": null },
     { "team": "engineering", "preview": "Developer", "production": "Viewer" },
     { "team": "operations", "preview": "Viewer", "production": "Admin" }
@@ -31,11 +34,14 @@ For a new site, [create the Access application and both service identities with 
 | --- | --- | --- |
 | Read preview files, dashboard or MCP | Viewer or higher | — |
 | Publish a preview or record a receipt | Developer or Admin | — |
+| Register evidence | Viewer or higher and explicitly listed in `verifiers` | No Admin grant on any team |
 | Inspect release status | — | Viewer or higher |
 | Promote a preview | Viewer or higher | Admin |
 | Roll back | — | Admin |
 
-An action must be authorised by one team. Grants from different teams cannot be combined for promotion. Use one grant row per team. A missing grant or `null` denies that environment. Production Developer currently has read access only. Humans and agents follow the same rules. There is no independent approval step or automatic separation of duties here. Assign production Admin accordingly.
+An action must be authorised by one team. Grants from different teams cannot be combined for promotion. Use one grant row per team. A missing grant or `null` denies that environment. Production Developer currently has read access only. Humans and agents follow the same rules. A verifier and promoter must be distinct principals. Only a trusted verifier can attest which Git revision it checked. The gateway checks the receipt and stored bytes itself but has no Git checkout. Anyone controlling verifier credentials can assert a candidate SHA directly, so keep them away from repository code, build jobs and preview runners. Use separate credentials and a trusted CLI on a controlled checkout. This verifies file equivalence only. It does not collect human review or test approvals.
+
+Omitting `verifiers` disables registration and promotion. The default Terraform preview install intentionally grants neither. For production, add the verifier and administrator to the Access application, and maintain the extended policy in your protected operator configuration when refreshing the Worker secret. Remove the verifier from `verifiers` to invalidate outstanding evidence before promotion. Revoking a login alone does not remove a policy grant.
 
 ## Use it
 

@@ -12,7 +12,12 @@ import {
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
-import { Ticket } from "../src/hosts/release.ts";
+import {
+  Ticket,
+  Registered,
+  Report,
+  submissionDigest,
+} from "../src/hosts/release.ts";
 
 const keys = await generateKeyPair("RS256");
 const jwk = await exportJWK(keys.publicKey);
@@ -21,7 +26,9 @@ const issuer = "https://test.cloudflareaccess.com",
 const policy: typeof Policy.Encoded = {
   issuer,
   audience,
+  verifiers: ["user:check"],
   members: [
+    { principal: "user:check", team: "review" },
     { principal: "user:owner", team: "ops" },
     { principal: "user:reader", team: "review" },
     { principal: "service:bot.access", team: "build" },
@@ -114,6 +121,48 @@ function fixture() {
     });
     return Schema.decodeUnknownSync(Ticket)(await response.json());
   };
-  return { env, values, call, send, stage };
+  const verified = async (html: string, generation: number) => {
+    const report = Schema.decodeSync(Report)({
+      changeId: "CH-12",
+      version: 1,
+      proposalDigest: sha("proposal"),
+      head: sha(html),
+      root: "site",
+    });
+    const created = await send(
+      {
+        action: "preview",
+        submission: submissionDigest(report),
+        html: Buffer.from(html).toString("base64"),
+        css: null,
+        artifactDigest: sha("index.html " + sha(html) + "\n"),
+      },
+      await sign(""),
+    );
+    const ticket = Schema.decodeUnknownSync(Ticket)(await created.json());
+    const receipt = { ...report, ...ticket };
+    expect(
+      (await send({ action: "record", receipt }, await sign(""))).status,
+    ).toBe(200);
+    const candidateHead = sha("merge-" + html);
+    const register = { action: "register", receipt, candidateHead, generation };
+    const saved = await send(register, await sign("check"));
+    expect(saved.status).toBe(200);
+    const { evidence } = Schema.decodeUnknownSync(Registered)(
+      await saved.json(),
+    );
+    return {
+      ...ticket,
+      register,
+      promote: {
+        action: "promote",
+        key: ticket.key,
+        generation,
+        candidateHead,
+        evidence,
+      },
+    };
+  };
+  return { env, values, call, send, stage, verified };
 }
 export { fixture, sign, issuer, audience, owner, worker, policy };
