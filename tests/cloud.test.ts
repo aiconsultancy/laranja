@@ -293,12 +293,14 @@ test("watch verifies served files before recording and retries only a contended 
         proposalDigest: "c".repeat(64),
       });
       let corrupt = true;
+      let uploads = 0;
       const paths: string[] = [];
       const client = HttpClient.make((req, url) =>
         Effect.promise(async () => {
           paths.push(url.pathname);
           const body =
             req.body._tag === "Uint8Array" ? req.body.text : undefined;
+          if (body?.includes('"html":')) uploads++;
           const headers = new Headers(req.headers);
           headers.set("Cf-Access-Jwt-Assertion", bot);
           if (body)
@@ -332,17 +334,20 @@ test("watch verifies served files before recording and retries only a contended 
           }),
         ),
       );
-      const attempt = executeRelease({
-        action: "watch",
-        report,
-        artifactDigest: Ticket.fields.artifactDigest.make(
-          sha("index.html " + sha("a") + "\n"),
-        ),
-        html: "YQ==",
-        css: null,
-      }).pipe(Effect.provide(layer));
+      const publish = (revision: typeof Report.Type) =>
+        executeRelease({
+          action: "watch",
+          report: revision,
+          artifactDigest: Ticket.fields.artifactDigest.make(
+            sha("index.html " + sha("a") + "\n"),
+          ),
+          html: "YQ==",
+          css: null,
+        }).pipe(Effect.provide(layer));
+      const attempt = publish(report);
       yield* Effect.flip(attempt);
-      expect(paths).toHaveLength(3);
+      expect(paths).toHaveLength(4);
+      expect(uploads).toBe(1);
       expect(values.has("receipts")).toBe(false);
       corrupt = false;
       paths.length = 0;
@@ -364,12 +369,28 @@ test("watch verifies served files before recording and retries only a contended 
         "/_release",
         "/_release",
       ]);
+      expect(uploads).toBe(1);
       expect(values.get("receipts")).toContain(report.head);
       const listed = yield* fetchPreviews().pipe(Effect.provide(layer));
       expect(listed.previews).toEqual([
         { ...report, ...result, nextAction: "review-outcome" },
       ]);
       expect(paths.at(-1)).toBe("/p/receipts");
+      const moved = {
+        ...report,
+        head: Report.fields.head.make("2".repeat(40)),
+      };
+      corrupt = true;
+      yield* Effect.flip(publish(moved));
+      expect(values.get("receipts")).not.toContain(moved.head);
+      corrupt = false;
+      expect(yield* publish(moved)).toEqual(result);
+      expect(values.get("receipts")).toContain(moved.head);
+      env.STORE.head = async () => {
+        throw new Error("Unavailable");
+      };
+      yield* Effect.flip(publish(moved));
+      expect(uploads).toBe(1);
       values.delete("previews/" + result.key);
       expect(yield* fetchPreviews().pipe(Effect.provide(layer))).toEqual({
         previews: [],

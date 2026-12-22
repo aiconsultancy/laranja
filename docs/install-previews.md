@@ -8,6 +8,8 @@ Use a Cloudflare zone with a dedicated, unused hostname, R2 enabled, and a Zero 
 
 Use Terraform 1.9 or newer, the pinned Bun, Wrangler 4, jq and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **both service secrets**. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
 
+Confirm write access for service tokens and Access applications and policies, including when you can already list them. Check bucket lifecycle and Worker custom domain permissions too. A successful plan alone cannot confirm write access. If an apply fails with a 403, preserve the working directory and state, correct the operator permissions and plan again against the same state so Terraform can reuse resources it already created.
+
 Run these blocks in one private Bash session. From a trusted checkout, first run the offline provider tests. Initialising downloads the pinned provider. Use a separate working directory and state for each site.
 
 ```bash

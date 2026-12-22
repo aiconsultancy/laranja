@@ -12,13 +12,16 @@ import {
   Recent,
   type Receipt,
   Bundle,
-  Command,
+  type Command,
+  type Lookup,
+  WireCommand,
   State,
   Ticket,
   Key,
 } from "./release.ts";
 
 export interface Store {
+  head(key: string): Promise<{ etag: string } | null>;
   get(key: string): Promise<{ etag: string; text(): Promise<string> } | null>;
   put(
     key: string,
@@ -108,13 +111,17 @@ const readState = Effect.fn("gateway.state")(function* (store: Store) {
       });
   return { state, etag: item?.etag };
 });
+const reservationPath = (
+  scope: typeof Submission.Type,
+  digest: typeof Ticket.Type.artifactDigest,
+) => "automatic/" + hash(scope + digest);
 // Reserve the random URL before publishing. A retry can finish an interrupted write.
 const reserve = Effect.fn("gateway.reserve")(function* (
   store: Store,
   scope: typeof Submission.Type,
   fresh: typeof Ticket.Type,
 ) {
-  const path = "automatic/" + hash(scope + fresh.artifactDigest);
+  const path = reservationPath(scope, fresh.artifactDigest);
   const existing = yield* get(store, path);
   const codec = Schema.fromJsonString(Ticket);
   if (existing) {
@@ -204,6 +211,28 @@ const active = Effect.fn("gateway.active")(function* (store: Store) {
     { concurrency: 4 },
   );
 });
+const lookup = Effect.fn("gateway.lookup")(function* (
+  store: Store,
+  query: typeof Lookup.Type,
+) {
+  const { submission, artifactDigest } = query;
+  const item = yield* get(store, reservationPath(submission, artifactDigest));
+  if (!item) return json(null);
+  const reserved = yield* Schema.decodeEffect(Schema.fromJsonString(Ticket))(
+    yield* read(item),
+  );
+  if (reserved.artifactDigest !== artifactDigest) return error(503);
+  if (reserved.expires <= (yield* Clock.currentTimeMillis)) return json(null);
+  const ticket = yield* readTicket(store, reserved.key);
+  if (ticket instanceof Response)
+    return ticket.status === 404 ? json(null) : ticket;
+  if (!sameTicket(ticket, reserved)) return error(503);
+  const asset = yield* Effect.tryPromise({
+    try: () => store.head("assets/" + artifactDigest),
+    catch: () => error(503),
+  });
+  return json(asset ? ticket : null);
+});
 const record = Effect.fn("gateway.record")(function* (
   store: Store,
   r: typeof Receipt.Type,
@@ -213,7 +242,7 @@ const record = Effect.fn("gateway.record")(function* (
   const scope = submissionDigest(r);
   const reservation = yield* get(
     store,
-    "automatic/" + hash(scope + r.artifactDigest),
+    reservationPath(scope, r.artifactDigest),
   );
   if (!reservation || !sameTicket(ticket, r)) return error(409);
   const reserved = yield* Schema.decodeEffect(Schema.fromJsonString(Ticket))(
@@ -241,8 +270,9 @@ const record = Effect.fn("gateway.record")(function* (
 });
 const run = Effect.fn("gateway.run")(function* (
   store: Store,
-  cmd: typeof Command.Type,
+  cmd: typeof WireCommand.Type,
 ) {
+  if (cmd.action === "lookup") return yield* lookup(store, cmd);
   if (cmd.action === "record") return yield* record(store, cmd.receipt);
   if (cmd.action === "preview") return yield* stage(store, cmd);
   const { state, etag } = yield* readState(store);
@@ -323,7 +353,7 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
     const size = Number(request.headers.get("content-length"));
     if (!Number.isSafeInteger(size) || size <= 0 || size > 3000000)
       return error(413);
-    const command = Schema.decodeOption(Schema.fromJsonString(Command))(
+    const command = Schema.decodeOption(Schema.fromJsonString(WireCommand))(
       yield* read(request),
       { onExcessProperty: "error" },
     );

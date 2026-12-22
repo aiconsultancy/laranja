@@ -463,3 +463,48 @@ test("the preview list is private even on a fresh install and uses the dashboard
   );
   expect(await response.json()).toEqual([]);
 });
+test("lookup reuses only live automatic tickets in the same scope and never writes", async () => {
+  const { values, send } = fixture();
+  const bot = await sign(""),
+    reader = await sign("reader");
+  const query = {
+    action: "lookup",
+    artifactDigest: sha("index.html " + sha("a") + "\n"),
+    submission: "a".repeat(64),
+  };
+  const lookup = async (args = query) => {
+    const r = await send(args, bot);
+    expect(r.status).toBe(200);
+    return r.json();
+  };
+  expect((await send(query, reader)).status).toBe(403);
+  expect(await lookup()).toBeNull();
+  expect(values.size).toBe(0);
+  const publish = { ...query, action: "preview", html: "YQ==", css: null };
+  const ticket = Schema.decodeUnknownSync(Ticket)(
+    await (await send(publish, bot)).json(),
+  );
+  const before = [...values.entries()];
+  expect(await lookup()).toEqual(ticket);
+  expect(await lookup({ ...query, submission: "b".repeat(64) })).toBeNull();
+  expect(await lookup({ ...query, artifactDigest: "c".repeat(64) })).toBeNull();
+  expect([...values.entries()]).toEqual(before);
+  values.delete("assets/" + ticket.artifactDigest);
+  expect(await lookup()).toBeNull();
+  expect(await (await send(publish, bot)).json()).toEqual(ticket);
+  const path = "previews/" + ticket.key;
+  values.set(path, JSON.stringify({ ...ticket, expires: 1 }));
+  expect((await send(query, bot)).status).toBe(410);
+  values.delete(path);
+  expect(await lookup()).toBeNull();
+  expect(await (await send(publish, bot)).json()).toEqual(ticket);
+  const slot = before.find(([key]) => key.startsWith("automatic/"))?.[0];
+  if (!slot) throw new Error("Missing reservation");
+  values.set(slot, JSON.stringify({ ...ticket, expires: 1 }));
+  expect(await lookup()).toBeNull();
+  values.set(
+    slot,
+    JSON.stringify({ ...ticket, artifactDigest: "d".repeat(64) }),
+  );
+  expect((await send(query, bot)).status).toBe(503);
+});

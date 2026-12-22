@@ -20,7 +20,8 @@ import {
 import { Hosted, WorkerName, PlanError } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
 import {
-  Command,
+  type Command,
+  WireCommand,
   Ticket,
   State,
   type Report,
@@ -291,16 +292,14 @@ const checkSite = Effect.fn("release.verify")(function* (
       : "");
   if (sha(manifest) !== expected) return yield* bad();
 });
-const exchange = Effect.fn("release.exchange")(function* (
-  command: typeof Command.Type,
+const sendCommand = Effect.fn("release.send")(function* (
+  protectedClient: HttpClient.HttpClient,
+  origin: typeof Origin.Type,
+  command: typeof WireCommand.Type,
 ) {
-  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
-  const authenticate = yield* credentials();
-  const client = yield* HttpClient.HttpClient;
-  const body = yield* Schema.encodeEffect(Schema.fromJsonString(Command))(
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(WireCommand))(
     command,
   );
-  const protectedClient = HttpClient.mapRequest(client, authenticate);
   const response = yield* protectedClient.execute(
     Req.post(origin + "/_release").pipe(
       Req.setHeader("X-Laranja-Command", "1"),
@@ -311,7 +310,28 @@ const exchange = Effect.fn("release.exchange")(function* (
     return yield* denied();
   if (response.status === 409) return yield* failed("conflict");
   if (response.status !== 200) return yield* bad();
-  const data = yield* response.json;
+  return yield* response.json;
+});
+const exchange = Effect.fn("release.exchange")(function* (
+  command: typeof Command.Type,
+) {
+  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
+  const authenticate = yield* credentials();
+  const client = yield* HttpClient.HttpClient;
+  const protectedClient = HttpClient.mapRequest(client, authenticate);
+  const existing =
+    command.action === "preview" && command.submission
+      ? yield* sendCommand(protectedClient, origin, {
+          action: "lookup",
+          artifactDigest: command.artifactDigest,
+          submission: command.submission,
+        })
+      : null;
+  const data =
+    existing === null
+      ? yield* sendCommand(protectedClient, origin, command)
+      : existing;
+
   if (command.action === "record") {
     const saved = yield* Schema.decodeUnknownEffect(Ticket)(data);
     if (

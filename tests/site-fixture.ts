@@ -60,6 +60,10 @@ const worker = gateway(
 function fixture() {
   const values = new Map<string, string>();
   const STORE: Store = {
+    async head(key) {
+      const v = values.get(key);
+      return v === undefined ? null : { etag: sha(v) };
+    },
     async get(key) {
       const value = values.get(key);
       return value === undefined
