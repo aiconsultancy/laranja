@@ -119,22 +119,20 @@ terraform -chdir="$site" output -json policy |
   wrangler secret put ACCESS_POLICY --config "$site/wrangler.json"
 ```
 
-Keep writes frozen throughout. Allow in-flight requests to finish. Check `laranja status` with each release identity repeatedly while the reader can still run `laranja previews`. Wait for sustained explicit denials. We observed a successful read after both clients had already seen a denial. One location cannot prove global propagation. A network failure does not establish revocation.
+Keep writes frozen throughout. Allow in-flight requests to finish. Check `laranja status` with each release identity repeatedly while the reader can still run `laranja previews`. As a local check, require ten consecutive pairs of explicit denials at least a second apart from each release client network. Restart the count on any unexpected response. We observed a successful read after both clients had already seen a denial. One location cannot prove global propagation. A network failure does not establish revocation.
 
 Cloudflare rejects deleting tokens still referenced by an Access policy (12139). Terraform can schedule deletion first. Use two reviewed applies with the updated module in the same site directory and the original state. If a direct disable already failed with 12139, verify both tokens still exist in state and in Access before continuing. Stop on missing tokens, unexpected changes or replacements.
 
-1. In `terraform.tfvars` set `enable_verified_promotion = false` and `retain_release_tokens = true`. Review the plan. Expect only an in-place Access policy update and output changes. Apply it, then refresh the secret from the preview-only policy as shown below. This intermediate setting retains both tokens in state and removes them from Access, Worker grants and credential outputs. Use it only during shutdown. On a fresh site it would create two unused tokens.
+1. In `terraform.tfvars` set `enable_verified_promotion = false` and `retain_release_tokens = true`. Review the plan. Expect only an in-place Access policy update and output changes. Apply it, then refresh the secret from the preview-only policy as shown below. This intermediate setting retains both tokens in state and removes them from Access, Worker grants and credential outputs. Complete deletion promptly. Until then, these tokens could still work with unrelated applications that accept any valid account token. Use it only during shutdown. On a fresh site it would create two unused tokens.
 2. Check both old clients are denied and the reader still works. Set `retain_release_tokens = false`, keeping promotion disabled. Repeat the commands below. Expect only the two release tokens to be destroyed and their expiry entries removed. If interrupted after detachment, keep promotion disabled and complete deletion before re-enabling. Re-enabling early would restore the old identities.
 
 ```bash
-terraform -chdir="$site" plan -out=shutdown.plan
-# Inspect the private plan and confirm the expected changes for this stage.
-terraform -chdir="$site" apply shutdown.plan
-rm "$site/shutdown.plan"
+# Review the interactive plan before confirming each stage.
+terraform -chdir="$site" apply
 terraform -chdir="$site" output -json policy | wrangler secret put ACCESS_POLICY --config "$site/wrangler.json"
 ```
 
-Confirm neither token remains in Access. Check explicit denial with the old credentials, then remove them from clients. Verify preview access and the live site. Terraform alone does not update the Worker secret. Stored releases and evidence survive. Re-enabling after deletion creates fresh identities.
+After stage 2, confirm neither token remains in Access. Check explicit denial with the old credentials, then remove them from clients. Verify preview access and the live site. Terraform alone does not update the Worker secret. Stored releases and evidence survive. Re-enabling after deletion creates fresh identities.
 
 ## Diagnose a new hostname
 
