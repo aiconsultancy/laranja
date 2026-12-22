@@ -2,7 +2,7 @@
 
 Our [first Change proposal](changes.md#start-with-the-smallest-useful-proposal) defines the operator outcome and the evidence required to verify it. We plan to run Laranja first for our own Platform team. The v1 test is whether a running Laranja can take a change from this public repository, build and preview its successor, promote the tested bytes and recover if the new version breaks sign-in.
 
-**Status.** The CLI builds both release artefacts, archives them in R2 and announces an operator-deployed preview. The [bootstrap launcher](bootstrap.md) can validate a plan locally. Scheduling builds from the dashboard, publishing releases and updating the running installation remain acceptance goals.
+**Status.** A [trusted branch runner](managed-successors.md) builds both artefacts, archives them in R2 and manages a private candidate. The [bootstrap launcher](bootstrap.md) can validate a plan locally. Scheduling builds from the dashboard, publishing releases and updating the running installation remain acceptance goals.
 
 ## Build a candidate locally
 
@@ -73,7 +73,7 @@ laranja announce-self "$APPROVED_COMMIT" "$FINGERPRINT" change.json https://cand
 laranja previews
 ```
 
-Open the matching Change on the running dashboard. The runner reports the candidate link and both digests. The CLI verifies the served review page on the original gateway. It never contacts the candidate or verifies the operator’s deployment claim. The ticket digest covers the review page alone. Do not register or promote that page as an update. The 24-hour review link can expire while the dedicated hostname remains active. To retire it, remove the candidate route and Worker first, verify the hostname no longer serves it, then revoke its credentials and remove its Access application. Follow the installer’s bucket retention instructions. Scheduling and automatic teardown are future work.
+Open the matching Change on the running dashboard. The runner reports the candidate link and both digests. The CLI verifies the served review page on the original gateway. It never contacts the candidate or verifies the operator’s deployment claim. The ticket digest covers the review page alone. Do not register or promote that page as an update. The 24-hour review link can expire while the dedicated hostname remains active. To retire it, remove the candidate route and Worker first, verify the hostname no longer serves it, then revoke its credentials and remove its Access application. Follow the installer’s bucket retention instructions. The [automated runner](managed-successors.md) manages teardown for its own deployments.
 
 ## One public source
 

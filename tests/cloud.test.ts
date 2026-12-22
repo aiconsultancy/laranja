@@ -8,11 +8,16 @@ import {
   type Brand,
   Deferred,
 } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientResponse, FetchHttpClient } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { image, sha } from "../src/hosts/build.ts";
 import {
+  account,
+  Probe,
+  checkCandidate,
+  cloud,
+  checkRemoved,
   archivePair,
   Bucket,
   verifyPreview,
@@ -905,3 +910,266 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
     );
   }
 }
+
+test("teardown needs explicit absence from every provider endpoint", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const id = account.make("a".repeat(32));
+      const resources = {
+        domain: "domain",
+        application: "app",
+        token: "token",
+      };
+      const codes = [10007, 10006, 100114, 11021, 12135];
+      const run = checkRemoved(id, "laranja-s-fixture", resources).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () =>
+              Response.json(
+                { success: false, errors: [{ code: codes.shift() }] },
+                { status: 404 },
+              ),
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      yield* run;
+      expect(codes).toHaveLength(0);
+      codes.push(10007, 10006, 100114, 11021, 999);
+      expect((yield* Effect.flip(run)).phase).toBe("cleanup");
+    }),
+  ));
+
+test("the CLI observes Access redirects without following them or leaking credentials", () => {
+  const mod = new FormData();
+  mod.append("gateway.mjs", "bundled");
+  const responses = [
+    Response.json({
+      success: true,
+      result: { enabled: false, previews_enabled: false },
+    }),
+    new Response(mod),
+    ...Array.from({ length: 4 }, () =>
+      Response.redirect("https://login.example.org/", 302),
+    ),
+    Response.json({
+      principal: "service:test.access",
+      read: true,
+      publish: false,
+    }),
+    new Response("<title>Change previews · Laranja</title>"),
+    new Response(null, { status: 403 }),
+  ];
+  const seen: (string | undefined)[] = [];
+  const auth: boolean[] = [];
+  const requests: string[] = [];
+  return Effect.runPromise(
+    checkCandidate(
+      account.make("a".repeat(32)),
+      "fixture",
+      "https://preview.example.org",
+      receipt.build.moduleDigest,
+      Schema.decodeSync(Probe)({ id: "test.access", secret: "synthetic" }),
+    ).pipe(
+      Effect.provide(
+        Layer.merge(
+          cloud,
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+      ),
+      Effect.provideService(
+        FetchHttpClient.Fetch,
+        Object.assign(
+          async (_url: unknown, init?: RequestInit) => {
+            seen.push(init?.redirect);
+            requests.push(
+              new URL(String(_url)).hostname +
+                " " +
+                String(new Headers(init?.headers).has("Authorization")),
+            );
+            auth.push(
+              new Headers(init?.headers).has("CF-Access-Client-Secret"),
+            );
+            return responses.shift() ?? new Response(null, { status: 500 });
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      ),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          expect(seen).toEqual(Array<string>(9).fill("manual"));
+          expect(requests).toEqual([
+            ...Array<string>(2).fill("api.cloudflare.com true"),
+            ...Array<string>(7).fill("preview.example.org false"),
+          ]);
+          expect(auth).toEqual([
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+          ]);
+        }),
+      ),
+    ),
+  );
+});
+
+test("partial provisioning checks untracked resource names even on a later page", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const page = (names: string[], number: number, total: number) =>
+        Response.json({
+          success: true,
+          result_info: {
+            page: number,
+            count: names.length,
+            total_count: total,
+          },
+          result: names.map((name) => ({ name })),
+        });
+      const responses = [
+        page([], 1, 0),
+        page([], 1, 0),
+        page(["other"], 1, 2),
+        page(["laranja-s-fixture"], 2, 2),
+      ];
+      let calls = 0;
+      const run = checkRemoved(
+        account.make("a".repeat(32)),
+        "laranja-s-fixture",
+        undefined,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () => {
+              calls++;
+              return responses.shift() ?? new Response(null, { status: 500 });
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      expect((yield* Effect.flip(run)).phase).toBe("cleanup");
+      expect(calls).toBe(4);
+      responses.push(
+        Response.json({
+          success: true,
+          result_info: { page: 1, count: 1, total_count: 1 },
+          result: [{ service: "laranja-s-fixture" }],
+        }),
+      );
+      expect((yield* Effect.flip(run)).phase).toBe("cleanup");
+      expect(calls).toBe(5);
+    }),
+  ));
+
+test("an anonymous successful response stops verification immediately", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const mod = new FormData();
+      mod.append("gateway.mjs", "bundled");
+      const responses = [
+        Response.json({
+          success: true,
+          result: { enabled: false, previews_enabled: false },
+        }),
+        new Response(mod),
+        new Response("public"),
+      ];
+      let attempts = 0;
+      const run = checkCandidate(
+        account.make("a".repeat(32)),
+        "fixture",
+        "https://preview.example.org",
+        receipt.build.moduleDigest,
+        yield* Schema.decodeEffect(Probe)({
+          id: "test.access",
+          secret: "synthetic",
+        }),
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () => {
+              attempts++;
+              return responses.shift() ?? new Response(null, { status: 500 });
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      expect((yield* Effect.flip(run)).phase).toBe("privacy");
+      expect(attempts).toBe(3);
+    }),
+  ));
+test("a clean inventory and confirmed Worker and bucket absence clear a partial apply", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const page = (result: unknown[]) =>
+        Response.json({
+          success: true,
+          result_info: {
+            page: 1,
+            per_page: 50,
+            count: result.length,
+            total_count: result.length,
+          },
+          result,
+        });
+      const responses = [
+        page([{ service: "other" }]),
+        page([{ name: "other" }]),
+        page([]),
+        ...[10007, 10006].map((code) =>
+          Response.json(
+            { success: false, errors: [{ code }] },
+            { status: 404 },
+          ),
+        ),
+      ];
+      yield* checkRemoved(
+        account.make("a".repeat(32)),
+        "laranja-s-fixture",
+        undefined,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () =>
+              responses.shift() ?? new Response(null, { status: 500 }),
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      expect(responses).toHaveLength(0);
+    }),
+  ));
