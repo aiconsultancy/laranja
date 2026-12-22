@@ -211,6 +211,7 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
         const digest = BuildReceipt.fields.artifactDigest.make(
           sha("index.html " + sha("site") + "\n"),
         );
+        let failVerification = false;
         const calls: string[] = [];
         const key = "b".repeat(32);
         const client = HttpClient.make((req, url) =>
@@ -242,7 +243,9 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
                   )
                 : url.pathname.endsWith("css")
                   ? new Response(null, { status: 404 })
-                  : new Response("site");
+                  : failVerification
+                    ? new Response(null, { status: 503 })
+                    : new Response("site");
             return HttpClientResponse.fromWeb(req, result);
           }),
         );
@@ -263,6 +266,7 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
         }
         const result = yield* attempt;
         if (!("key" in result)) return yield* Effect.die("Missing preview");
+        expect(result).not.toHaveProperty("transfer");
         yield* executeRelease({
           action: "promote",
           key: result.key,
@@ -276,6 +280,9 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
           "/",
           "/styles.css",
         ]);
+        calls.length = 0;
+        failVerification = true;
+        expect(yield* Effect.flip(attempt)).toMatchObject({ phase: "release" });
       }),
     ),
   );
@@ -345,7 +352,7 @@ test("watch verifies served files before recording and retries only a contended 
           css: null,
         }).pipe(Effect.provide(layer));
       const attempt = publish(report);
-      yield* Effect.flip(attempt);
+      expect(yield* Effect.flip(attempt)).toMatchObject({ phase: "verify" });
       expect(paths).toHaveLength(4);
       expect(uploads).toBe(1);
       expect(values.has("receipts")).toBe(false);
@@ -372,8 +379,16 @@ test("watch verifies served files before recording and retries only a contended 
       expect(uploads).toBe(1);
       expect(values.get("receipts")).toContain(report.head);
       const listed = yield* fetchPreviews().pipe(Effect.provide(layer));
+      expect(result).toMatchObject({ transfer: "reused" });
       expect(listed.previews).toEqual([
-        { ...report, ...result, nextAction: "review-outcome" },
+        {
+          ...report,
+          key: result.key,
+          url: result.url,
+          expires: result.expires,
+          artifactDigest: result.artifactDigest,
+          nextAction: "review-outcome",
+        },
       ]);
       expect(paths.at(-1)).toBe("/p/receipts");
       const moved = {
@@ -386,11 +401,36 @@ test("watch verifies served files before recording and retries only a contended 
       corrupt = false;
       expect(yield* publish(moved)).toEqual(result);
       expect(values.get("receipts")).toContain(moved.head);
+      env.STORE.put = async (key, body, options) => {
+        if (key === "receipts") throw new Error("Cannot write receipt");
+        return put(key, body, options);
+      };
+      const next = { ...report, head: Report.fields.head.make("3".repeat(40)) };
+      expect(yield* Effect.flip(publish(next))).toMatchObject({
+        phase: "record",
+      });
+      expect(values.get("receipts")).not.toContain(next.head);
+      env.STORE.put = put;
       env.STORE.head = async () => {
         throw new Error("Unavailable");
       };
-      yield* Effect.flip(publish(moved));
+      expect(yield* Effect.flip(publish(moved))).toMatchObject({
+        phase: "lookup",
+      });
       expect(uploads).toBe(1);
+      values.delete("previews/" + result.key);
+      expect(yield* publish(moved)).toEqual({
+        ...result,
+        transfer: "uploaded",
+      });
+      expect(uploads).toBe(2);
+      env.STORE.put = async () => {
+        throw new Error("Unavailable");
+      };
+      values.delete("previews/" + result.key);
+      expect(yield* Effect.flip(publish(moved))).toMatchObject({
+        phase: "upload",
+      });
       values.delete("previews/" + result.key);
       expect(yield* fetchPreviews().pipe(Effect.provide(layer))).toEqual({
         previews: [],

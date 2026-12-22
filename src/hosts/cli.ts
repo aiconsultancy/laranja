@@ -14,6 +14,14 @@ const instructions = {
   arguments: usage,
   remote:
     "Cannot pin the remote branch. Check origin, the exact branch name and read credentials, then retry.",
+  lookup:
+    "Preview lookup failed. Check gateway version, storage and ticket expiry, then retry.",
+  upload:
+    "Preview upload failed. Check gateway health and storage, then retry.",
+  record:
+    "Could not confirm the verified preview receipt. Check laranja previews for this revision, then retry.",
+  watch:
+    "Preview attempt failed. Check LARANJA_ORIGIN, Access and connectivity, then retry.",
   listing:
     "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
   release:

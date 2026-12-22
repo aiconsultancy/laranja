@@ -312,6 +312,47 @@ const sendCommand = Effect.fn("release.send")(function* (
   if (response.status !== 200) return yield* bad();
   return yield* response.json;
 });
+const previewFailure = (phase: "lookup" | "upload" | "record" | "verify") =>
+  Effect.mapError((error: unknown) =>
+    Schema.is(PlanError)(error) && error.phase === "access"
+      ? error
+      : failed(phase),
+  );
+const exchangePreview = Effect.fn("release.preview")(function* (
+  protectedClient: HttpClient.HttpClient,
+  origin: typeof Origin.Type,
+  command: Extract<typeof Command.Type, { action: "preview" }>,
+) {
+  const existing = command.submission
+    ? yield* sendCommand(protectedClient, origin, {
+        action: "lookup",
+        artifactDigest: command.artifactDigest,
+        submission: command.submission,
+      }).pipe(previewFailure("lookup"))
+    : null;
+  const transfer: "uploaded" | "reused" =
+    existing === null ? "uploaded" : "reused";
+  const source =
+    existing === null
+      ? sendCommand(protectedClient, origin, command)
+      : Effect.succeed(existing);
+  const obtain = source.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(Ticket)),
+    Effect.filterOrFail(
+      (t) => t.artifactDigest === command.artifactDigest,
+      bad,
+    ),
+  );
+  const ticket = yield* command.submission
+    ? obtain.pipe(previewFailure(existing === null ? "upload" : "lookup"))
+    : obtain;
+  const url = origin + "/p/" + ticket.key + "/";
+  const verifySite = checkSite(protectedClient, url, ticket.artifactDigest);
+  yield* command.submission
+    ? verifySite.pipe(previewFailure("verify"))
+    : verifySite;
+  return { ...ticket, url, ...(command.submission ? { transfer } : {}) };
+});
 const exchange = Effect.fn("release.exchange")(function* (
   command: typeof Command.Type,
 ) {
@@ -319,18 +360,9 @@ const exchange = Effect.fn("release.exchange")(function* (
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
   const protectedClient = HttpClient.mapRequest(client, authenticate);
-  const existing =
-    command.action === "preview" && command.submission
-      ? yield* sendCommand(protectedClient, origin, {
-          action: "lookup",
-          artifactDigest: command.artifactDigest,
-          submission: command.submission,
-        })
-      : null;
-  const data =
-    existing === null
-      ? yield* sendCommand(protectedClient, origin, command)
-      : existing;
+  if (command.action === "preview")
+    return yield* exchangePreview(protectedClient, origin, command);
+  const data = yield* sendCommand(protectedClient, origin, command);
 
   if (command.action === "record") {
     const saved = yield* Schema.decodeUnknownEffect(Ticket)(data);
@@ -341,13 +373,6 @@ const exchange = Effect.fn("release.exchange")(function* (
     )
       return yield* bad();
     return { ...saved, url: origin + "/p/" + saved.key + "/" };
-  }
-  if (command.action === "preview") {
-    const ticket = yield* Schema.decodeUnknownEffect(Ticket)(data);
-    if (ticket.artifactDigest !== command.artifactDigest) return yield* bad();
-    const url = origin + "/p/" + ticket.key + "/";
-    yield* checkSite(protectedClient, url, ticket.artifactDigest);
-    return { ...ticket, url };
   }
   const state = yield* Schema.decodeUnknownEffect(State)(data);
   const url = origin + "/";
@@ -392,6 +417,7 @@ export const executeRelease = Effect.fn("release.execute")(function* (
       while: (e) => Schema.is(PlanError)(e) && e.phase === "conflict",
       schedule: Schedule.spaced("100 millis"),
     }),
+    previewFailure("record"),
   );
   return ticket;
 });
@@ -412,7 +438,7 @@ export const fetchPreviews = Effect.fn("release.previews")(function* () {
 });
 const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
-  phase: "listing" | "release",
+  phase: "listing" | "release" | "watch",
 ) =>
   effect.pipe(
     Effect.provideService(Headers.CurrentRedactedNames, [
@@ -428,5 +454,8 @@ const connected = <A, E>(
     Effect.mapError((e) => (Schema.is(PlanError)(e) ? e : failed(phase))),
   );
 export const release = (command: RequestCommand) =>
-  connected(executeRelease(command), "release");
+  connected(
+    executeRelease(command),
+    command.action === "watch" ? "watch" : "release",
+  );
 export const previews = connected(fetchPreviews(), "listing");

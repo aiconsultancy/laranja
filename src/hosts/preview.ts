@@ -237,6 +237,9 @@ export const persistent = Effect.fn("preview.persistent")(function* (
       : change.proposal.changeId +
           " · " +
           head +
+          ("transfer" in ticket && ticket.transfer
+            ? "\nSite " + ticket.transfer
+            : "") +
           "\nPreview " +
           ticket.url +
           "\nKey " +

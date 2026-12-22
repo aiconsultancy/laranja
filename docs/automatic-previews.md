@@ -26,9 +26,11 @@ Each watcher owns one dedicated clone. It updates only the private fetch ref `re
 
 ## Receive the result
 
-Omit `--json` for terminal output. With it, read one JSON line per successfully observed new tip from the runner's stdout. Each receipt carries `changeId`, `version`, `proposalDigest`, `head`, `root`, `artifactDigest`, `key`, `url`, `expires` (Unix milliseconds) and `nextAction`. The CLI checks the private HTML and optional CSS before emitting the result. The preview URL appears on the runner, not in the output of Git push. Keep receipts private. Selection, approval and promotion remain separate.
+Omit `--json` for terminal output. With it, read one JSON line per successfully observed new tip from the runner's stdout. Each receipt carries `changeId`, `version`, `proposalDigest`, `head`, `root`, `artifactDigest`, `key`, `url`, `expires` (Unix milliseconds), `transfer` and `nextAction`. The CLI checks the private HTML and optional CSS before emitting the result. The preview URL appears on the runner, not in the output of Git push. Keep receipts private. Selection, approval and promotion remain separate.
 
-Failures go to stderr. A missing branch, unavailable origin or failed check never falls back to local HEAD. The watcher retries the latest tip and leaves live traffic untouched. Stop with Ctrl+C. For a trusted event handler, add `--once` to process the current tip once and exit nonzero on failure. Fix the branch, site root, repository URL, credentials, command and proposal path in trusted configuration. An event may only wake the runner.
+The watcher reports `transfer: "reused"` when it verified an existing preview without sending the site files. It reports `"uploaded"` whenever it sent the bundle, even if a retry recovered the original URL. This describes the current attempt only. The shared list from `laranja previews` keeps the revision and ticket independently of how each runner obtained them.
+
+Failures go to stderr. Check the gateway version and storage for a lookup or upload failure. A verification failure means the runner could not confirm the served files. If recording fails, check `laranja previews` for the exact revision before retrying. A missing branch, unavailable origin or failed check never falls back to local HEAD. The watcher retries the latest tip and leaves live traffic untouched. Stop with Ctrl+C. For a trusted event handler, add `--once` to process the current tip once and exit nonzero on failure. Fix the branch, site root, repository URL, credentials, command and proposal path in trusted configuration. An event may only wake the runner.
 
 ## Retries and expiry
 
