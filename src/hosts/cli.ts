@@ -9,7 +9,7 @@ import { Command } from "./release.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -24,6 +24,8 @@ const instructions = {
     "Preview attempt failed. Check LARANJA_ORIGIN, Access and connectivity, then retry.",
   receipt:
     "No unique active receipt for this key and preview revision. Check laranja previews or request a fresh preview.",
+  evidence:
+    "Verification missing, expired or inconsistent. Check the preview and generation, then register fresh evidence.",
   candidate:
     "Candidate revision differs from HEAD. Check out the intended commit and retry.",
   mismatch:
@@ -94,10 +96,16 @@ function render(result: Plan) {
   return rows.join("\n");
 }
 
-const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
-  const json = args.at(-1) === "--json";
-  const [action, ...rest] = json ? args.slice(0, -1) : args;
-  const key = action === "promote" ? rest.shift() : undefined;
+const parseManagement = Effect.fn("cli.parseManagement")(function* (
+  args: readonly string[],
+) {
+  const [action, ...rest] = args;
+  const promotion = action === "promote" ? rest.splice(0, 5) : undefined;
+  if (
+    promotion &&
+    (promotion[1] !== "--candidate-head" || promotion[3] !== "--evidence")
+  )
+    return yield* invalid();
   const [flag, n] = rest;
   if (
     action === "status"
@@ -111,9 +119,24 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
   const command = yield* Schema.decodeUnknownEffect(Command)(
     action === "status"
       ? { action }
-      : { action, ...(key ? { key } : {}), generation: Number(n) },
+      : {
+          action,
+          ...(promotion
+            ? {
+                key: promotion[0],
+                candidateHead: promotion[2],
+                evidence: promotion[4],
+              }
+            : {}),
+          generation: Number(n),
+        },
   ).pipe(Effect.mapError(invalid));
   if (command.action === "record") return yield* invalid();
+  return command;
+});
+const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
+  const json = args.at(-1) === "--json";
+  const command = yield* parseManagement(json ? args.slice(0, -1) : args);
   const state = yield* release(command);
   if (!("current" in state)) return yield* invalid();
   const line = yield* Schema.encodeEffect(
@@ -126,7 +149,8 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
           state.url,
           "Generation " + String(state.generation),
           "Current " + (state.current ?? "none"),
-          "Rollback " + (state.previous ?? "none"),
+          "Evidence " + (state.currentEvidence ?? "none"),
+          "Rollback " + (state.previousEvidence ? state.previous : "none"),
         ].join("\n"),
   );
 });

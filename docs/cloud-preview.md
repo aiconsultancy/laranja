@@ -71,20 +71,34 @@ Use [team access](team-access.md) for private previews and a public live site. O
 
 ### Ship a change
 
-Run the trusted compiled CLI from the site repository. Use relative CSS links. The gateway serves the static inputs directly, so this path needs no Docker build. The CLI keeps proposal and Git metadata in the local receipt and sends only the static bundle and its manifest digest. Save the JSON receipt for review.
+Only an [automatic preview](automatic-previews.md) with a matching active receipt can be promoted. Manual `--persistent` links remain available for review. A developer can submit the same kind of automatic receipt through the API. The trusted verifier's Git check is the source of the candidate assertion. Existing key-only clients cannot promote after this upgrade. Back up the private bucket and policy. Remove production Admin grants on the old gateway, wait for propagation and let in-flight requests finish. Confirm the freeze before deploying the new gateway and CLI. Verify the upgraded gateway rejects key-only promotion before restoring production roles and configuring the [trusted verifier](team-access.md#configure-the-site). Never restore a gateway that accepts a bare key while production writes are enabled. The old gateway can ignore the added evidence fields and discard them on its next write.
+
+1. With production read access, run `laranja status --json` and note the current generation, including zero on a new installation.
+2. On the trusted verifier, use an approved proposal outside the checkout. Obtain the expected merge SHA from the trusted merge event. Check out that commit and make the reviewed preview commit available locally. Use the reviewed preview key and full preview SHA. Run the trusted CLI with the verifier identity.
 
 ```sh
-laranja preview examples/change.json --root examples/welcome --persistent --json
-laranja status --json
-laranja promote <preview-key> --generation 0 --json
-# After reviewing a second preview
-laranja promote <second-key> --generation 1 --json
-laranja rollback --generation 2 --json
+laranja check-preview ../change.json --root examples/welcome \
+  --key "$PREVIEW_KEY" --preview-head "$PREVIEW_HEAD" \
+  --candidate-head "$MERGE_SHA" --register-generation "$GENERATION" --json
 ```
 
-Use the key from the reviewed receipt and the generation you actually observed. The examples start with an empty store. Previews survive CLI exit and expire after 24 hours. The CLI checks the served HTML and CSS against the manifest before reporting success. Review the intended outcome separately.
+3. Review the result and outcome. Pass the exact evidence ID, candidate SHA, key, artefact digest and generation through a trusted channel to a different production administrator. Confirm the intended public content and commit. Run under the administrator's identity.
 
-R2 stores bundles under `assets/<digest>` using create-only writes. Each read checks the bytes. A random `previews/<key>` ticket identifies the bundle and expiry. Promotion validates the ticket and bundle, then conditionally writes the single `release` object using its ETag or an initial create condition. Rollback uses the previous digest even after preview expiry and consumes that rollback slot. Both advance the generation without rebuilding. Concurrent requests for HTML and CSS can straddle a cutover.
+```sh
+laranja promote "$PREVIEW_KEY" --candidate-head "$MERGE_SHA" \
+  --evidence "$EVIDENCE_ID" --generation "$GENERATION" --json
+laranja status --json
+```
+
+Compare `currentEvidence` and `current` with the registered evidence ID and artefact digest. The CLI also checks the public files. The gateway rechecks the verifier's grant, generation, key, candidate, unique active receipt, reservation, expiry and stored bytes before updating the single release pointer conditionally. A missing, expired or evicted receipt requires a fresh check and possibly a fresh preview. A newer release invalidates outstanding registrations for the old generation.
+
+The gateway checks access and receipt eligibility during the request. A later revocation, expiry or eviction from the recent list cannot cancel a write already admitted. Only the release pointer participates in the conditional write. A concurrent release that wins the race blocks this one. Stop new writes and drain in-flight requests before emergency maintenance.
+
+R2 stores create-only bundles under `assets/<digest>` and immutable verification records under `verified/<id>`. The ID is the digest of the record, which includes the verifier principal and the full receipt. Keep both prefixes private, backed up and outside preview expiry rules. Registration retries with identical inputs and identity return the same ID. No build runs during promotion or rollback.
+
+To restore the previous verified release, use `laranja rollback --generation "$CURRENT_GENERATION" --json` with the latest observed generation. The gateway checks the previous evidence and bytes even after preview expiry. Removing the verifier blocks new promotion checks but leaves the already promoted rollback slot intact. Status reports the pointer without probing the stored objects. Check for both `previous` and `previousEvidence` in JSON. Legacy status can contain a previous digest alone. If a rollback record or bundle is missing or corrupt, restore the original object from a trusted backup under a write freeze. Re-registering a preview cannot repair a previous pointer. Rollback consumes the slot. Both operations advance generation. Concurrent HTML and CSS requests can straddle a cutover.
+
+Existing live releases continue serving. A legacy digest without evidence cannot be a rollback target. To retain the current site for rollback, verify and promote its matching automatic preview before shipping a different site. Otherwise the first verified promotion starts with an empty rollback slot.
 
 A conflict leaves the losing request unapplied. On a timeout or failed public check the write may already have succeeded. Check status and the live URL before deciding whether to roll back. Status reads the pointer only. A missing release object means an empty installation. Protect it against deletion and keep an independent backup of the bucket for recovery from operator error. Restore under a write freeze and revoke old sessions and restore a generation above the highest recorded value before resuming. Never reset a generation to retry a command.
 

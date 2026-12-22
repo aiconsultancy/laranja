@@ -27,6 +27,8 @@ import {
   State,
   type Report,
   type Receipt,
+  Registered,
+  type Registration,
   type Bundle,
   submissionDigest,
   Recent,
@@ -311,6 +313,8 @@ const sendCommand = Effect.fn("release.send")(function* (
   if (response.status === 401 || response.status === 403)
     return yield* denied();
   if (response.status === 409) return yield* failed("conflict");
+  if (response.status === 412 || response.status === 410)
+    return yield* failed("evidence");
   if (response.status !== 200) return yield* bad();
   return yield* response.json;
 });
@@ -381,6 +385,11 @@ const exchange = Effect.fn("release.exchange")(function* (
   if (command.action !== "status") {
     if (!state.current || state.generation !== command.generation + 1)
       return yield* bad();
+    if (
+      command.action === "promote" &&
+      state.currentEvidence !== command.evidence
+    )
+      return yield* bad();
     yield* checkSite(client, url, state.current);
   }
   return { ...state, url };
@@ -445,6 +454,7 @@ export const fetchPreviews = Effect.fn("release.previews")(function* () {
 });
 export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
   expected: PreviewInputs,
+  registration?: Pick<typeof Registration.Type, "candidateHead" | "generation">,
 ) {
   const { rows, origin, client } = yield* readPreviews();
   const matches = rows.filter(
@@ -472,7 +482,16 @@ export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
   ).pipe(previewFailure("verify"));
   if (row.expires <= (yield* Clock.currentTimeMillis))
     return yield* failed("receipt");
-  return row;
+  if (!registration) return row;
+  const result = yield* sendCommand(client, origin, {
+    action: "register",
+    receipt: row,
+    ...registration,
+  });
+  const saved = yield* Schema.decodeUnknownEffect(Registered)(result, {
+    onExcessProperty: "error",
+  });
+  return { ...row, ...saved, generation: registration.generation };
 });
 const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
@@ -498,5 +517,7 @@ export const release = (command: RequestCommand) =>
   );
 export const previews = connected(fetchPreviews(), "listing");
 
-export const checkPreview = (expected: PreviewInputs) =>
-  connected(verifyPreview(expected), "listing");
+export const checkPreview = (
+  expected: PreviewInputs,
+  registration?: Pick<typeof Registration.Type, "candidateHead" | "generation">,
+) => connected(verifyPreview(expected, registration), "listing");

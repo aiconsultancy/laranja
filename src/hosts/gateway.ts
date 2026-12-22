@@ -3,10 +3,12 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { Schema, Clock, Effect } from "effect";
 
-import { verifier } from "./access.ts";
+import { Principal, verifier } from "./access.ts";
 import { dashboard } from "./dashboard.ts";
 import { mcp } from "./mcp.ts";
 import {
+  EvidenceId,
+  Registration,
   type Submission,
   submissionDigest,
   Recent,
@@ -268,9 +270,129 @@ const record = Effect.fn("gateway.record")(function* (
   );
   return saved ? json(ticket) : error(409);
 });
+const Evidence = Schema.Struct({ ...Registration.fields, verifier: Principal });
+const evidenceCodec = Schema.fromJsonString(Evidence);
+type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
+const evidencePath = (id: typeof EvidenceId.Type) => "verified/" + id;
+const readEvidence = Effect.fn("gateway.readEvidence")(function* (
+  store: Store,
+  id: typeof EvidenceId.Type,
+) {
+  const item = yield* get(store, evidencePath(id));
+  if (!item) return yield* Effect.fail(error(412));
+  const body = yield* read(item);
+  if (hash(body) !== id) return yield* Effect.fail(error(503));
+  return yield* Schema.decodeEffect(evidenceCodec)(body, {
+    onExcessProperty: "error",
+  });
+});
+const validateReceipt = Effect.fn("gateway.validateReceipt")(function* (
+  store: Store,
+  r: typeof Receipt.Type,
+) {
+  const ticket = yield* readTicket(store, r.key);
+  if (ticket instanceof Response) return yield* Effect.fail(ticket);
+  if (!sameTicket(ticket, r)) return yield* Effect.fail(error(412));
+  const matches = (yield* recent(store)).entries.filter(
+    (x) => x.key === r.key && x.head === r.head,
+  );
+  const known = matches[0];
+  if (
+    !known ||
+    matches.length !== 1 ||
+    !sameTicket(known, r) ||
+    known.changeId !== r.changeId ||
+    known.version !== r.version ||
+    known.proposalDigest !== r.proposalDigest ||
+    known.root !== r.root
+  )
+    return yield* Effect.fail(error(412));
+  const reserved = yield* get(
+    store,
+    reservationPath(submissionDigest(r), r.artifactDigest),
+  );
+  if (
+    !reserved ||
+    !sameTicket(
+      yield* Schema.decodeEffect(Schema.fromJsonString(Ticket))(
+        yield* read(reserved),
+      ),
+      ticket,
+    )
+  )
+    return yield* Effect.fail(error(412));
+  if (!(yield* load(store, r.artifactDigest)))
+    return yield* Effect.fail(error(503));
+  if (r.expires <= (yield* Clock.currentTimeMillis))
+    return yield* Effect.fail(error(410));
+});
+const register = Effect.fn("gateway.register")(function* (
+  store: Store,
+  cmd: typeof Registration.Type,
+  actor: Actor,
+) {
+  yield* validateReceipt(store, cmd.receipt);
+  const body = yield* Schema.encodeEffect(evidenceCodec)({
+    ...cmd,
+    verifier: actor.principal,
+  });
+  const evidence = EvidenceId.make(hash(body));
+  if (!(yield* put(store, evidencePath(evidence), body, create)))
+    yield* readEvidence(store, evidence);
+  return json({ evidence });
+});
+const promote = Effect.fn("gateway.promote")(function* (
+  store: Store,
+  cmd: Extract<typeof Command.Type, { action: "promote" }>,
+  actor: Actor,
+  state: typeof State.Type,
+) {
+  const proof = yield* readEvidence(store, cmd.evidence);
+  if (proof.verifier === actor.principal || !actor.canVerify(proof.verifier))
+    return yield* Effect.fail(error(403));
+  if (
+    proof.generation !== cmd.generation ||
+    proof.candidateHead !== cmd.candidateHead ||
+    proof.receipt.key !== cmd.key
+  )
+    return yield* Effect.fail(error(412));
+  yield* validateReceipt(store, proof.receipt);
+  const current = proof.receipt.artifactDigest;
+  if (current === state.current && state.currentEvidence)
+    return yield* Effect.fail(error(409));
+  return {
+    current,
+    currentEvidence: cmd.evidence,
+    previous: state.currentEvidence ? state.current : null,
+    ...(state.currentEvidence
+      ? { previousEvidence: state.currentEvidence }
+      : {}),
+  };
+});
+const rollback = Effect.fn("gateway.rollback")(function* (
+  store: Store,
+  state: typeof State.Type,
+) {
+  if (!state.previous || !state.previousEvidence || !state.currentEvidence)
+    return yield* Effect.fail(error(409));
+  const proof = yield* readEvidence(store, state.previousEvidence);
+  if (
+    proof.receipt.artifactDigest !== state.previous ||
+    proof.generation >= state.generation
+  )
+    return yield* Effect.fail(error(412));
+  if (!(yield* load(store, state.previous)))
+    return yield* Effect.fail(error(503));
+  return {
+    current: state.previous,
+    currentEvidence: state.previousEvidence,
+    previous: null,
+  };
+});
 const run = Effect.fn("gateway.run")(function* (
   store: Store,
   cmd: typeof WireCommand.Type,
+  actor: Actor,
 ) {
   if (cmd.action === "lookup") return yield* lookup(store, cmd);
   if (cmd.action === "record") return yield* record(store, cmd.receipt);
@@ -278,16 +400,14 @@ const run = Effect.fn("gateway.run")(function* (
   const { state, etag } = yield* readState(store);
   if (cmd.action === "status") return json(state);
   if (cmd.generation !== state.generation) return error(409);
-  const ticket =
-    cmd.action === "promote" ? yield* readTicket(store, cmd.key) : null;
-  if (ticket instanceof Response) return ticket;
-  const current = ticket ? ticket.artifactDigest : state.previous;
-  if (!current || current === state.current) return error(409);
-  if (!(yield* load(store, current))) return error(503);
+  if (cmd.action === "register") return yield* register(store, cmd, actor);
+  const transition =
+    cmd.action === "promote"
+      ? yield* promote(store, cmd, actor, state)
+      : yield* rollback(store, state);
   const next = yield* Schema.decodeEffect(State)({
     generation: state.generation + 1,
-    current,
-    previous: ticket ? state.current : null,
+    ...transition,
   });
   const body = yield* Schema.encodeEffect(Schema.fromJsonString(State))(next);
   const result = yield* put(
@@ -349,7 +469,7 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
   ) {
     if (request.method !== "POST") return error(404);
     if (request.headers.get("X-Laranja-Command") !== "1") return error(403);
-    const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
     const size = Number(request.headers.get("content-length"));
     if (!Number.isSafeInteger(size) || size <= 0 || size > 3000000)
       return error(413);
@@ -358,8 +478,8 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
       { onExcessProperty: "error" },
     );
     if (command._tag === "None") return error(400);
-    if (!allowed(command.value.action)) return error(403);
-    return yield* run(env.STORE, command.value);
+    if (!actor.allowed(command.value.action)) return error(403);
+    return yield* run(env.STORE, command.value, actor);
   });
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,

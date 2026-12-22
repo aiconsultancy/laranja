@@ -37,7 +37,7 @@ Open the printed loopback URL and check whether someone on a phone can see how t
 
 Use [the isolated build guide](docs/cloud-preview.md) to prepare Docker and an operator account. Add `--build` to compile and store the Worker locally, or `--cloudflare` to share a temporary **public** workers.dev URL. The CLI checks the served bytes before showing the URL. Keep the command running and press Ctrl+C to remove the preview.
 
-For a public static site, [configure a persistent R2 gateway](docs/cloud-preview.md#persistent-previews-and-releases). Use `--persistent` for a 24-hour preview, then `status`, `promote` and `rollback` to move between verified bundles. The persistent gateway uses [team grants and Cloudflare Access](docs/team-access.md) for private previews. Promoted content stays public.
+For a public static site, [configure a persistent R2 gateway](docs/cloud-preview.md#persistent-previews-and-releases). Use `--persistent` for a private 24-hour review. For production, [register the verified automatic preview](docs/cloud-preview.md#ship-a-change) against the intended merge revision and release generation, then promote those exact bytes with a separate administrator. The persistent gateway uses [team grants and Cloudflare Access](docs/team-access.md) for private previews. Promoted content stays public.
 
 ## Preview a branch automatically
 

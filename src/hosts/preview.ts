@@ -21,7 +21,7 @@ import { compile, sha as hash, type Asset } from "./build.ts";
 import { checkPreview, release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
 import { publish } from "./publish.ts";
-import { Key, Receipt, Report } from "./release.ts";
+import { Key, Receipt, Report, Generation, EvidenceId } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
 export const agreement = Effect.fn("preview.agreement")(function* (
@@ -212,6 +212,8 @@ const selection = Schema.Tuple([
 ]);
 const Comparison = Schema.Struct({
   ...Receipt.fields,
+  evidence: Schema.optionalKey(EvidenceId),
+  generation: Schema.optionalKey(Generation),
   candidateHead: Revision,
   nextAction: Schema.Literal("review-outcome"),
 });
@@ -228,9 +230,19 @@ export const comparePreview = Effect.fn("cli.comparePreview")(function* (
   args: readonly string[],
 ) {
   const json = args.at(-1) === "--json";
+  const input = json ? args.slice(0, -1) : args;
+  const registering = input.at(-2) === "--register-generation";
+  const n = input.at(-1);
+  if (registering && (!n || !/^(0|[1-9][0-9]*)$/.test(n)))
+    return yield* failure("arguments");
+  const generation = registering
+    ? yield* Schema.decodeEffect(Generation)(Number(n)).pipe(
+        Effect.mapError(() => failure("arguments")),
+      )
+    : undefined;
   const [, path, , root, , key, , head, , candidateHead] =
     yield* Schema.decodeUnknownEffect(selection)(
-      json ? args.slice(0, -1) : args,
+      registering ? input.slice(0, -2) : input,
     ).pipe(Effect.mapError(() => failure("arguments")));
   const { proposal, proposalDigest } = yield* agreement(path);
   const site = yield* candidate(root);
@@ -258,13 +270,16 @@ export const comparePreview = Effect.fn("cli.comparePreview")(function* (
     root: site.root,
     head,
   }).pipe(Effect.mapError(() => failure("proposal")));
-  const receipt = yield* checkPreview({
-    ...expected,
-    key,
-    artifactDigest: PreviewReceipt.fields.artifactDigest.make(
-      site.artifactDigest,
-    ),
-  });
+  const receipt = yield* checkPreview(
+    {
+      ...expected,
+      key,
+      artifactDigest: PreviewReceipt.fields.artifactDigest.make(
+        site.artifactDigest,
+      ),
+    },
+    generation === undefined ? undefined : { generation, candidateHead },
+  );
   return yield* Console.log(
     json
       ? yield* comparisonJson(receipt, site.head)
@@ -272,6 +287,14 @@ export const comparePreview = Effect.fn("cli.comparePreview")(function* (
           "Preview inputs match " + site.head,
           "Preview revision " + head,
           "Artefact " + receipt.artifactDigest,
+          ...("evidence" in receipt
+            ? [
+                "Evidence " +
+                  receipt.evidence +
+                  " · generation " +
+                  String(receipt.generation),
+              ]
+            : []),
           "Review the outcome before promotion.",
         ].join("\n"),
   );

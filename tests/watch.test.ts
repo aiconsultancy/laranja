@@ -183,6 +183,12 @@ test("check-preview compares pinned Git bytes before contacting the gateway", ()
     writeFileSync(page, "original");
     expect(check(reviewed, changed)).toContain("Preview inputs differ");
     expect(check(changed, changed)).toContain("Access denied");
+    expect(
+      check(changed, changed, "--register-generation", "0", "--json"),
+    ).toContain("Access denied");
+    expect(check(changed, changed, "--register-generation", "-1")).toContain(
+      "Usage:",
+    );
     expect(git("rev-parse", "HEAD")).toBe(changed);
     writeFileSync(join(dir, "styles.css"), "body{}");
     const styled = commit();

@@ -18,10 +18,15 @@ export const Ticket = Schema.Struct({
     Schema.brand("PreviewExpiry"),
   ),
 });
+export const EvidenceId = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("EvidenceId"));
 export const State = Schema.Struct({
   generation: Generation,
   current: Schema.NullOr(artifactDigest),
   previous: Schema.NullOr(artifactDigest),
+  currentEvidence: Schema.optionalKey(EvidenceId),
+  previousEvidence: Schema.optionalKey(EvidenceId),
 }).check(
   Schema.makeFilter((s) =>
     s.generation === 0
@@ -53,6 +58,13 @@ export const submissionDigest = ({
       .digest("hex"),
   );
 export const Receipt = Schema.Struct({ ...Report.fields, ...Ticket.fields });
+export const Registration = Schema.Struct({
+  action: Schema.Literal("register"),
+  receipt: Receipt,
+  candidateHead: Report.fields.head,
+  generation: Generation,
+});
+export const Registered = Schema.Struct({ evidence: EvidenceId });
 export const Recent = Schema.Array(Receipt).check(Schema.isMaxLength(12));
 export function previewList(rows: typeof Recent.Type, endpoint: URL) {
   return {
@@ -75,6 +87,8 @@ export const Command = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("promote"),
     key: Key,
+    evidence: EvidenceId,
+    candidateHead: Report.fields.head,
     generation: Generation,
   }),
   Schema.Struct({ action: Schema.Literal("rollback"), generation: Generation }),
@@ -85,4 +99,4 @@ export const Lookup = Schema.Struct({
   submission: Submission,
   artifactDigest,
 });
-export const WireCommand = Schema.Union([Lookup, Command]);
+export const WireCommand = Schema.Union([Lookup, Registration, Command]);
