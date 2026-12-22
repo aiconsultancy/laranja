@@ -40,12 +40,20 @@ If the command fails midway, retain the receipt and rerun it. An existing mismat
 
 Use a fresh hostname, new Terraform state and the [preview installer](install-previews.md) from the reviewed operator checkout. Set `private_candidate = true` in the new site’s inputs **before the first apply**. Keep it enabled for the site’s lifetime. Never repurpose the running installation. The entire candidate hostname requires Access. Its own bucket, audience and service tokens are separate. It cannot have production grants. Run only reviewed code and use synthetic data. An isolated bucket does not restrict Worker network egress.
 
-Follow the installer through writing the Wrangler config. Verify the Access policy covers the bare hostname before attaching the route. Replace the installer’s local bundle step with the following in a fresh private directory. Use the independently retained build receipt as `build.json`. Check the account, bucket, manifest, approved commit, fingerprint and object keys against that receipt. The two compared files must match exactly.
+Follow the installer through writing the Wrangler config. Verify the Access policy covers the bare hostname before attaching the route. Replace the installer’s local bundle step with the following in a fresh private directory. Use the independently retained build receipt as `build.json`. Confirm the account and bucket against the operator’s trusted configuration. Compare the approved commit, fingerprint and object keys with the independent local build receipt. Check all three downloads against the retained local files.
 
 ```sh
 set -euo pipefail
 umask 077
 bucket=$(jq -er .bucket archive.json)
+test "$bucket" = "$LARANJA_BUILD_BUCKET"
+test "$(jq -er .head build.json)" = "$APPROVED_COMMIT"
+test "$(jq -er .fingerprint build.json)" = "$FINGERPRINT"
+test "$(jq -er .manifestKey archive.json)" = "self/builds/$FINGERPRINT.json"
+test "$(jq -er .workerKey archive.json)" = "self/sha256/$(jq -er .moduleDigest build.json)"
+test "$(jq -er .cliKey archive.json)" = "self/sha256/$(jq -er .cliDigest build.json)"
+wrangler r2 object get "$bucket/self/builds/$FINGERPRINT.json" --remote --file manifest.json
+cmp manifest.json "$(jq -er .manifestPath build.json)"
 wrangler r2 object get "$bucket/$(jq -er .workerKey archive.json)" --remote --file "$site/gateway.mjs"
 wrangler r2 object get "$bucket/$(jq -er .cliKey archive.json)" --remote --file laranja.cli
 cmp "$site/gateway.mjs" "$(jq -er .workerPath build.json)"

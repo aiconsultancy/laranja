@@ -9,6 +9,7 @@ import {
   Effect,
   Layer,
   Schedule,
+  Stream,
   Schema,
 } from "effect";
 import {
@@ -608,11 +609,16 @@ export const archivePair = Effect.fn("self.archive")(
           return yield* archiveError();
         response = yield* client.get(url);
       }
-      if (
-        response.status !== 200 ||
-        !bytes.equals(Buffer.from(yield* response.arrayBuffer))
-      )
-        return yield* archiveError();
+      if (response.status !== 200) return yield* archiveError();
+      let offset = 0;
+      yield* Stream.runForEach(response.stream, (chunk) => {
+        const next = offset + chunk.byteLength;
+        if (next > bytes.length || !bytes.subarray(offset, next).equals(chunk))
+          return Effect.fail(archiveError());
+        offset = next;
+        return Effect.void;
+      });
+      if (offset !== bytes.length) return yield* archiveError();
       return key;
     });
     if (

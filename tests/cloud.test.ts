@@ -805,11 +805,13 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
     "lost",
     "forbidden",
     "wrong-readback",
+    "oversized",
   ] as const) {
     test("archive · " + scenario, () =>
       Effect.runPromise(
         Effect.gen(function* () {
           const writes: string[] = [];
+          let chunks = 0;
           const objects = new Map<string, Uint8Array>();
           const client = HttpClient.make((request, url) =>
             Effect.sync(() => {
@@ -848,6 +850,17 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
               if (scenario === "forbidden")
                 return reply(new Response(null, { status: 403 }));
               if (scenario === "conflict") return reply(new Response("wrong"));
+              if (scenario === "oversized")
+                return reply(
+                  new Response(
+                    new ReadableStream<Uint8Array>({
+                      pull(controller) {
+                        controller.enqueue(worker);
+                        if (++chunks === 64) controller.close();
+                      },
+                    }),
+                  ),
+                );
               const existing = objects.get(key);
               return reply(
                 existing
@@ -882,6 +895,7 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
             expect(writes.length).toBe(3);
           } else {
             expect((yield* Effect.flip(run)).phase).toBe("archive");
+            if (scenario === "oversized") expect(chunks).toBeLessThan(64);
             expect(writes.length).toBe(
               scenario === "lost" || scenario === "wrong-readback" ? 1 : 0,
             );
