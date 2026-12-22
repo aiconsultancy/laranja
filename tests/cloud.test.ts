@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   ConfigProvider,
@@ -35,6 +38,7 @@ import {
   State,
 } from "../src/hosts/release.ts";
 import { SelfManifest } from "../src/hosts/self-build.ts";
+import { selfUpdate } from "../src/hosts/self-update.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
 import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
@@ -877,20 +881,27 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
               );
             }),
           );
-          const run = archivePair({ manifest, worker, cli }).pipe(
-            Effect.provideService(HttpClient.HttpClient, client),
-            Effect.provide(
-              ConfigProvider.layer(
-                ConfigProvider.fromUnknown({
-                  CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
-                  CLOUDFLARE_API_TOKEN: "fake",
-                  LARANJA_BUILD_BUCKET: "private-builds",
-                }),
+          const attempt = (mode: "publish" | "verify") =>
+            archivePair({ manifest, worker, cli }, mode).pipe(
+              Effect.provideService(HttpClient.HttpClient, client),
+              Effect.provide(
+                ConfigProvider.layer(
+                  ConfigProvider.fromUnknown({
+                    CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+                    CLOUDFLARE_API_TOKEN: "fake",
+                    LARANJA_BUILD_BUCKET: "private-builds",
+                  }),
+                ),
               ),
-            ),
-          );
+            );
+          const run = attempt("publish");
           if (scenario === "success") {
+            expect((yield* Effect.flip(attempt("verify"))).phase).toBe(
+              "archive",
+            );
+            expect(writes).toHaveLength(0);
             const result = yield* run;
+            expect(yield* attempt("verify")).toEqual(result);
             expect(writes).toEqual([
               "self/sha256/" + manifest.moduleDigest,
               "self/sha256/" + manifest.cliDigest,
@@ -1173,3 +1184,135 @@ test("a clean inventory and confirmed Worker and bucket absence clear a partial 
       expect(responses).toHaveLength(0);
     }),
   ));
+
+test("offline rollback resolves a lost deployment response once and rejects replay", () => {
+  const root = mkdtempSync(join(tmpdir(), "laranja-recovery-"));
+  const accountId = "a".repeat(32),
+    worker = "b".repeat(32);
+  const id = "11111111-1111-4111-8111-111111111111",
+    old = "22222222-2222-4222-8222-222222222222",
+    next = "33333333-3333-4333-8333-333333333333",
+    active = "44444444-4444-4444-8444-444444444444";
+  const previous = { id, versions: [{ version_id: old, percentage: 100 }] };
+  const name = "laranja-test",
+    bucket = "private-store",
+    head = "d".repeat(40),
+    fingerprint = sha("inputs"),
+    digest = sha("worker");
+  const plan = {
+    account: accountId,
+    worker,
+    name,
+    bucket,
+    previous,
+    next,
+    manifest: {
+      image,
+      head,
+      arch: "arm64",
+      os: "linux",
+      fingerprint,
+      moduleDigest: digest,
+      cliDigest: sha("cli"),
+    },
+    lease: {
+      account: accountId,
+      head,
+      fingerprint,
+      digest,
+      branch: "main",
+      phase: "ready",
+      nonce: "e".repeat(32),
+      zone: "example.org",
+      expires: 1,
+      resources: { domain: "domain", token: "token", application: "app" },
+    },
+  };
+  const bytes = JSON.stringify(plan),
+    pin = sha(bytes);
+  writeFileSync(join(root, pin + ".json"), bytes);
+  const promoted = {
+    id: active,
+    versions: [{ version_id: next, percentage: 100 }],
+    annotations: { "workers/message": "Laranja promote " + pin },
+  };
+  const reversed = {
+    ...previous,
+    id: old,
+    annotations: { "workers/message": "Laranja rollback " + pin },
+  };
+  const version = {
+    id: old,
+    main_module: "gateway.mjs",
+    compatibility_date: "2026-01-01",
+    compatibility_flags: ["nodejs_compat"],
+    modules: [
+      {
+        name: "gateway.mjs",
+        content_type: "application/javascript+module",
+        content_base64: "YWJj",
+      },
+    ],
+    bindings: [
+      { name: "ACCESS_POLICY", type: "secret_text" },
+      { name: "STORE", type: "r2_bucket", bucket_name: bucket },
+    ],
+  };
+  let posts = 0;
+  const requests: string[] = [];
+  const mock = Object.assign(
+    async (url: unknown, init?: RequestInit) => {
+      const route = new URL(String(url));
+      expect(route.host).toBe("api.cloudflare.com");
+      if (init?.method === "POST") {
+        posts++;
+        requests.push(route.pathname, await new Response(init.body).text());
+        return new Response(null, { status: 503 });
+      }
+      const result = route.pathname.endsWith("/deployments")
+        ? { deployments: posts ? [reversed, promoted] : [promoted, previous] }
+        : route.pathname.endsWith(old)
+          ? version
+          : {
+              id: worker,
+              name,
+              subdomain: { enabled: false, previews_enabled: false },
+            };
+      return Response.json({ success: true, result });
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const run = selfUpdate(["rollback-self", root, pin, active]).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({
+          CLOUDFLARE_ACCOUNT_ID: accountId,
+          CLOUDFLARE_API_TOKEN: "fake",
+          LARANJA_WORKER_ID: worker,
+        }),
+      ),
+    ),
+    Effect.provideService(FetchHttpClient.Fetch, mock),
+  );
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      expect(yield* run).toContain("rolled-back");
+      expect((yield* Effect.flip(run)).phase).toBe("update");
+      expect(posts).toBe(1);
+      expect(requests).toEqual([
+        "/client/v4/accounts/" +
+          accountId +
+          "/workers/scripts/" +
+          name +
+          "/deployments",
+        yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+          strategy: "percentage",
+          versions: previous.versions,
+          annotations: reversed.annotations,
+        }),
+      ]);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => rmSync(root, { recursive: true }))),
+    ),
+  );
+});
