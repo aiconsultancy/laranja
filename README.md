@@ -21,6 +21,8 @@ bun run build:cli
 .local/bin/laranja plan --base HEAD~1 --json
 ```
 
+With Docker running, a trusted CLI can [build Laranja’s gateway Worker and Linux CLI](docs/self-release.md#build-a-candidate-locally) from a reviewed commit in this repository. Run `.local/bin/laranja build-self "$(git rev-parse HEAD)" --json` after checking the revision.
+
 [Read the plan](docs/local-plan.md) to see which sites, Workers and packages a commit touches. This is a read-only estimate. It does not execute build scripts, deploy a preview or prove that tests passed.
 
 ## Try a Change preview

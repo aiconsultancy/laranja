@@ -2,7 +2,23 @@
 
 Our [first Change proposal](changes.md#start-with-the-smallest-useful-proposal) defines the operator outcome and the evidence required to verify it. We plan to run Laranja first for our own Platform team. The v1 test is whether a running Laranja can take a change from this public repository, build and preview its successor, promote the tested bytes and recover if the new version breaks sign-in.
 
-**Status.** This is an acceptance plan. The [bootstrap launcher](bootstrap.md) can validate a plan locally. The first installable release, managed build and independent updater are still ahead of us.
+**Status.** The CLI manages a local build of both release artefacts. The [bootstrap launcher](bootstrap.md) can validate a plan locally. Scheduling builds from the dashboard, publishing releases and updating the running installation remain acceptance goals.
+
+## Build a candidate locally
+
+Use a trusted CLI built from a reviewed checkout using the [README](../README.md). Keep that binary outside the candidate tree. In a trusted local clone, check out the approved commit and supply its full object ID independently. The following example assumes the trusted CLI is on your path.
+
+```sh
+laranja build-self "$APPROVED_COMMIT" --json
+```
+
+The command requires Git and a trusted Linux Docker engine with BuildKit. It targets Linux on the CLI process architecture (arm64 or x64). It checks HEAD and reads committed blobs, so local edits cannot enter the build. Approval is the operator’s responsibility. Never bootstrap the trusted CLI from an unreviewed fork.
+
+1. The builder checks the SHA-256 pins for `package.json`, `bun.lock` and `bunfig.toml` before Docker receives anything. Only those reviewed bytes enter the networked install stage. It uses a digest-pinned Bun image, a frozen lockfile and disabled install scripts. To change dependencies, review those files and their pins in `src/hosts/self-build.ts` and bootstrap a new trusted CLI.
+2. A non-root container with a read-only root, no network and no host mounts receives the committed TypeScript and configuration over stdin. The fixed recipe bundles the gateway for Workers with Node compatibility and compiles a native CLI. It accepts up to 4 MiB of encoded source, a 4 MiB module and a 128 MiB executable. Treat outputs as untrusted until independently verified.
+3. Look for `workerPath`, `cliPath` and `manifestPath` in the receipt. The private local store at `~/.laranja-self-v1` publishes the manifest last. It records the head, toolchain image, target, build fingerprint and both SHA-256 digests. Repeat the command for the same commit and recipe to recheck both files and get `reused: true` without compiling.
+
+A busy lock or damaged artefact stops the build. Wait for any active builder to finish. After an interrupted build, inspect the matching lock before removing it. Quarantine a damaged store and rebuild from the reviewed inputs. The local user and Docker daemon are trusted. A local manifest provides no independent release authorisation. This command neither runs the candidate nor uploads or promotes it.
 
 ## One public source
 

@@ -6,10 +6,11 @@ import { cloud, release, previews } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
+import { selfBuild, selfDocker, SelfReceipt } from "./self-build.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja build-self <full-commit> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -38,8 +39,11 @@ const instructions = {
     "Access denied. Check your Access session or client credentials and the team grants for this environment.",
   conflict:
     "Stale generation, unchanged target or no previous release. Run laranja status.",
+  dependencies:
+    "Dependency files differ from the trusted builder. Review bun.lock, package.json and bunfig.toml before updating its pins.",
+  self: "Self-build failed. Check the source layout, Linux Docker engine and compiler inputs.",
   store:
-    "Build store is busy, inaccessible or corrupt. Check ~/.laranja-builds-v1 and its locks.",
+    "Build store is busy, inaccessible or corrupt. Check ~/.laranja-self-v1 or ~/.laranja-builds-v1 and its locks.",
   build:
     "Isolated build failed. Check Docker, the pinned image and the 2 MiB site limit.",
   cloud:
@@ -190,6 +194,22 @@ const list = Effect.fn("cli.previews")(function* (args: readonly string[]) {
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
+  if (args[0] === "build-self") {
+    const result = yield* selfBuild(args).pipe(Effect.provide(selfDocker));
+    const line = yield* Schema.encodeEffect(Schema.fromJsonString(SelfReceipt))(
+      result,
+    ).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+    return yield* Console.log(
+      args[2]
+        ? line
+        : [
+            result.reused ? "Reused" : "Built",
+            result.workerPath,
+            result.cliPath,
+            result.manifestPath,
+          ].join("\n"),
+    );
+  }
   if (args[0] === "check-preview") return yield* comparePreview(args);
   if (args[0] === "previews") return yield* list(args);
   if (args[0] === "watch") return yield* watch(args);

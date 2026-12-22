@@ -22,7 +22,7 @@ export interface Asset {
 }
 export const sha = (bytes: Uint8Array | string) =>
   createHash("sha256").update(bytes).digest("hex");
-const image =
+export const image =
   "oven/bun@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d";
 const script =
   "cat >/tmp/worker.ts && exec bun build --minify --target browser /tmp/worker.ts";
@@ -65,16 +65,27 @@ export class Compiler extends Context.Service<
   }
 >()("laranja/hosts/Compiler") {}
 
+export const dockerEnvironment = Effect.gen(function* () {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ["PATH", "HOME", "DOCKER_CONTEXT", "DOCKER_HOST"]) {
+    const value = yield* Config.option(Config.String(key)).pipe(
+      Effect.mapError(buildError),
+    );
+    if (Option.isSome(value)) env[key] = value.value;
+  }
+  return env;
+});
+export const noProxy = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "FTP_PROXY",
+].flatMap((key) => ["--env=" + key + "=", "--env=" + key.toLowerCase() + "="]);
 export const isolated = Layer.effect(
   Compiler,
   Effect.gen(function* () {
-    const env: NodeJS.ProcessEnv = {};
-    for (const key of ["PATH", "HOME", "DOCKER_CONTEXT", "DOCKER_HOST"]) {
-      const value = yield* Config.option(Config.String(key)).pipe(
-        Effect.mapError(buildError),
-      );
-      if (Option.isSome(value)) env[key] = value.value;
-    }
+    const env = yield* dockerEnvironment;
     return Compiler.of({
       bundle: (source) =>
         Effect.try({
@@ -86,16 +97,7 @@ export const isolated = Layer.effect(
                 "--rm",
                 "--pull=never",
                 "--network=none",
-                ...[
-                  "HTTP_PROXY",
-                  "HTTPS_PROXY",
-                  "NO_PROXY",
-                  "ALL_PROXY",
-                  "FTP_PROXY",
-                ].flatMap((key) => [
-                  "--env=" + key + "=",
-                  "--env=" + key.toLowerCase() + "=",
-                ]),
+                ...noProxy,
                 "--read-only",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
@@ -128,39 +130,33 @@ export const isolated = Layer.effect(
   }),
 );
 
-function read(path: string) {
+export function read(path: string, maximum = limit) {
   const stat = lstatSync(path);
-  if (!stat.isFile() || stat.size > limit || !stat.size) return;
+  if (!stat.isFile() || stat.size > maximum || !stat.size) return;
   return readFileSync(path);
 }
 
 // Hard-link publication never replaces a previously published file.
-function publish(path: string, bytes: Buffer) {
+export function publish(path: string, bytes: Buffer, mode = 0o400) {
   const tmp = path + "." + randomUUID();
-  writeFileSync(tmp, bytes, { flag: "wx", mode: 0o400 });
+  writeFileSync(tmp, bytes, { flag: "wx", mode });
   try {
     linkSync(tmp, path);
   } catch (error) {
-    if (!read(path)?.equals(bytes)) throw error;
+    if (!read(path, bytes.length)?.equals(bytes)) throw error;
   } finally {
     unlinkSync(tmp);
   }
 }
 
-export const compile = Effect.fn("build.compile")(function* (
+export function withBuildLock<A>(
   dir: string,
-  files: readonly Asset[],
+  index: string,
+  operation: Effect.Effect<A, PlanError>,
 ) {
-  if (files.reduce((sum, f) => sum + f.bytes.length, 0) > 2 * 1024 * 1024)
-    return yield* buildError();
-  const source = recipe(files);
-  const fingerprint = Build.fields.fingerprint.make(
-    sha([image, script, source].join("\0")),
-  );
-  const index = join(dir, fingerprint + ".ref");
   const lock = index + ".lock";
-  const compiler = yield* Compiler;
-  return yield* Effect.acquireUseRelease(
+
+  return Effect.acquireUseRelease(
     Effect.try({
       try: () => {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -179,40 +175,60 @@ export const compile = Effect.fn("build.compile")(function* (
     (locked) =>
       Effect.gen(function* () {
         if (!locked) return yield* invalid();
-        const reused = yield* Effect.try({
-          try: () => existsSync(index),
-          catch: invalid,
-        });
-        if (!reused) {
-          const bytes = yield* compiler.bundle(source);
-          if (!bytes.length || bytes.length > limit) return yield* buildError();
-          const digest = sha(bytes);
-          yield* Effect.try({
-            try: () => {
-              publish(join(dir, digest + ".mjs"), bytes);
-              publish(index, Buffer.from(fingerprint + " " + digest));
-            },
-            catch: invalid,
-          });
-        }
-        const key = yield* Effect.try({
-          try: () => read(index)?.toString("utf8"),
-          catch: invalid,
-        });
-        if (!key?.startsWith(fingerprint + " ")) return yield* invalid();
-        const moduleDigest = yield* Schema.decodeEffect(
-          Build.fields.moduleDigest,
-        )(key.slice(fingerprint.length + 1)).pipe(Effect.mapError(invalid));
-        const bytes = yield* Effect.try({
-          try: () => read(join(dir, moduleDigest + ".mjs")),
-          catch: invalid,
-        });
-        if (!bytes || sha(bytes) !== moduleDigest) return yield* invalid();
-        return { build: { fingerprint, moduleDigest, reused }, bytes };
+        return yield* operation;
       }),
     (locked) =>
       Effect.sync(() => {
         if (locked) rmdirSync(lock);
       }),
+  );
+}
+export const compile = Effect.fn("build.compile")(function* (
+  dir: string,
+  files: readonly Asset[],
+) {
+  if (files.reduce((sum, f) => sum + f.bytes.length, 0) > 2 * 1024 * 1024)
+    return yield* buildError();
+  const source = recipe(files);
+  const fingerprint = Build.fields.fingerprint.make(
+    sha([image, script, source].join("\0")),
+  );
+  const index = join(dir, fingerprint + ".ref");
+  const compiler = yield* Compiler;
+  return yield* withBuildLock(
+    dir,
+    index,
+    Effect.gen(function* () {
+      const reused = yield* Effect.try({
+        try: () => existsSync(index),
+        catch: invalid,
+      });
+      if (!reused) {
+        const bytes = yield* compiler.bundle(source);
+        if (!bytes.length || bytes.length > limit) return yield* buildError();
+        const digest = sha(bytes);
+        yield* Effect.try({
+          try: () => {
+            publish(join(dir, digest + ".mjs"), bytes);
+            publish(index, Buffer.from(fingerprint + " " + digest));
+          },
+          catch: invalid,
+        });
+      }
+      const key = yield* Effect.try({
+        try: () => read(index)?.toString("utf8"),
+        catch: invalid,
+      });
+      if (!key?.startsWith(fingerprint + " ")) return yield* invalid();
+      const moduleDigest = yield* Schema.decodeEffect(
+        Build.fields.moduleDigest,
+      )(key.slice(fingerprint.length + 1)).pipe(Effect.mapError(invalid));
+      const bytes = yield* Effect.try({
+        try: () => read(join(dir, moduleDigest + ".mjs")),
+        catch: invalid,
+      });
+      if (!bytes || sha(bytes) !== moduleDigest) return yield* invalid();
+      return { build: { fingerprint, moduleDigest, reused }, bytes };
+    }),
   );
 });
