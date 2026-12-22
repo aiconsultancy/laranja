@@ -211,6 +211,7 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
         const digest = BuildReceipt.fields.artifactDigest.make(
           sha("index.html " + sha("site") + "\n"),
         );
+        let failVerification = false;
         const calls: string[] = [];
         const key = "b".repeat(32);
         const client = HttpClient.make((req, url) =>
@@ -242,7 +243,9 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
                   )
                 : url.pathname.endsWith("css")
                   ? new Response(null, { status: 404 })
-                  : new Response("site");
+                  : failVerification
+                    ? new Response(null, { status: 503 })
+                    : new Response("site");
             return HttpClientResponse.fromWeb(req, result);
           }),
         );
@@ -277,6 +280,9 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
           "/",
           "/styles.css",
         ]);
+        calls.length = 0;
+        failVerification = true;
+        expect(yield* Effect.flip(attempt)).toMatchObject({ phase: "release" });
       }),
     ),
   );

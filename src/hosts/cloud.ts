@@ -318,6 +318,41 @@ const previewFailure = (phase: "lookup" | "upload" | "record" | "verify") =>
       ? error
       : failed(phase),
   );
+const exchangePreview = Effect.fn("release.preview")(function* (
+  protectedClient: HttpClient.HttpClient,
+  origin: typeof Origin.Type,
+  command: Extract<typeof Command.Type, { action: "preview" }>,
+) {
+  const existing = command.submission
+    ? yield* sendCommand(protectedClient, origin, {
+        action: "lookup",
+        artifactDigest: command.artifactDigest,
+        submission: command.submission,
+      }).pipe(previewFailure("lookup"))
+    : null;
+  const transfer: "uploaded" | "reused" =
+    existing === null ? "uploaded" : "reused";
+  const source =
+    existing === null
+      ? sendCommand(protectedClient, origin, command)
+      : Effect.succeed(existing);
+  const obtain = source.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(Ticket)),
+    Effect.filterOrFail(
+      (t) => t.artifactDigest === command.artifactDigest,
+      bad,
+    ),
+  );
+  const ticket = yield* command.submission
+    ? obtain.pipe(previewFailure(existing === null ? "upload" : "lookup"))
+    : obtain;
+  const url = origin + "/p/" + ticket.key + "/";
+  const verifySite = checkSite(protectedClient, url, ticket.artifactDigest);
+  yield* command.submission
+    ? verifySite.pipe(previewFailure("verify"))
+    : verifySite;
+  return { ...ticket, url, ...(command.submission ? { transfer } : {}) };
+});
 const exchange = Effect.fn("release.exchange")(function* (
   command: typeof Command.Type,
 ) {
@@ -325,35 +360,8 @@ const exchange = Effect.fn("release.exchange")(function* (
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
   const protectedClient = HttpClient.mapRequest(client, authenticate);
-  const existing =
-    command.action === "preview" && command.submission
-      ? yield* sendCommand(protectedClient, origin, {
-          action: "lookup",
-          artifactDigest: command.artifactDigest,
-          submission: command.submission,
-        }).pipe(previewFailure("lookup"))
-      : null;
-  if (command.action === "preview") {
-    const transfer: "uploaded" | "reused" =
-      existing === null ? "uploaded" : "reused";
-    const source =
-      existing === null
-        ? sendCommand(protectedClient, origin, command)
-        : Effect.succeed(existing);
-    const ticket = yield* source.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(Ticket)),
-      Effect.filterOrFail(
-        (t) => t.artifactDigest === command.artifactDigest,
-        bad,
-      ),
-      previewFailure(existing === null ? "upload" : "lookup"),
-    );
-    const url = origin + "/p/" + ticket.key + "/";
-    yield* checkSite(protectedClient, url, ticket.artifactDigest).pipe(
-      previewFailure("verify"),
-    );
-    return { ...ticket, url, ...(command.submission ? { transfer } : {}) };
-  }
+  if (command.action === "preview")
+    return yield* exchangePreview(protectedClient, origin, command);
   const data = yield* sendCommand(protectedClient, origin, command);
 
   if (command.action === "record") {
