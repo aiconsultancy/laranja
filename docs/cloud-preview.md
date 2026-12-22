@@ -71,6 +71,8 @@ Use [team access](team-access.md) for private previews and a public live site. O
 
 ### Ship a change
 
+For a Terraform-managed site, [enable the release identities](install-previews.md#enable-verified-promotion) after upgrading the gateway.
+
 Only an [automatic preview](automatic-previews.md) with a matching active receipt can be promoted. Manual `--persistent` links remain available for review. A developer can submit the same kind of automatic receipt through the API. The trusted verifier's Git check is the source of the candidate assertion. Existing key-only clients cannot promote after this upgrade. Back up the private bucket and policy. Remove production Admin grants on the old gateway, wait for propagation and let in-flight requests finish. Confirm the freeze before deploying the new gateway and CLI. Verify the upgraded gateway rejects key-only promotion before restoring production roles and configuring the [trusted verifier](team-access.md#configure-the-site). Never restore a gateway that accepts a bare key while production writes are enabled. The old gateway can ignore the added evidence fields and discard them on its next write.
 
 1. With production read access, run `laranja status --json` and note the current generation, including zero on a new installation.

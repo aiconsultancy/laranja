@@ -32,3 +32,76 @@ run "reject_wildcard" {
   variables { host = "*.example.org" }
   expect_failures = [var.host]
 }
+
+run "verified_promotion" {
+  variables {
+    enable_verified_promotion = true
+    reviewer_subject          = "example-subject"
+  }
+  assert {
+    condition = (
+      output.credentials == run.first_login.credentials &&
+      toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for client in cloudflare_zero_trust_access_service_token.client : client.id])
+    )
+    error_message = "Keep the original preview tokens and include exactly the active service identities in Access."
+  }
+  assert {
+    condition = (
+      toset(keys(cloudflare_zero_trust_access_service_token.client)) == toset(["runner", "reader", "verifier", "operator"]) &&
+      length(distinct([for client in cloudflare_zero_trust_access_service_token.client : client.client_id])) == 4 &&
+      length(output.policy.members) == 5 &&
+      length(output.policy.verifiers) == 1 &&
+      output.policy.verifiers[0] == "service:${cloudflare_zero_trust_access_service_token.client["verifier"].client_id}" &&
+      alltrue([for role, client in cloudflare_zero_trust_access_service_token.client : contains([for m in output.policy.members : m.principal if m.team == role], "service:${client.client_id}")]) &&
+      contains([for m in output.policy.members : m.team if m.principal == "user:example-subject"], "reader")
+    )
+    error_message = "Use separate Access identities and preserve the enrolled reviewer."
+  }
+  assert {
+    condition = { for g in output.policy.grants : g.team => [g.preview, g.production] } == {
+      runner = ["Developer", null], reader = ["Viewer", null], verifier = ["Viewer", "Viewer"], operator = ["Viewer", "Admin"]
+    }
+    error_message = "Only the operator can promote and only the runner can publish."
+  }
+  assert {
+    condition = (
+      toset(keys(output.credentials)) == toset(["runner", "reader"]) &&
+      output.verifier_credentials.LARANJA_CLIENT_ID == cloudflare_zero_trust_access_service_token.client["verifier"].client_id &&
+      output.operator_credentials.LARANJA_CLIENT_ID == cloudflare_zero_trust_access_service_token.client["operator"].client_id &&
+      output.verifier_credentials.LARANJA_CLIENT_SECRET == cloudflare_zero_trust_access_service_token.client["verifier"].client_secret &&
+      output.operator_credentials.LARANJA_CLIENT_SECRET == cloudflare_zero_trust_access_service_token.client["operator"].client_secret
+    )
+    error_message = "Release secrets must stay separate from the preview credential output."
+  }
+}
+run "return_to_preview_only" {
+  variables { reviewer_subject = "example-subject" }
+  assert {
+    condition = (
+      output.credentials == run.first_login.credentials &&
+      toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for client in cloudflare_zero_trust_access_service_token.client : client.id])
+    )
+    error_message = "Keep the original preview tokens and include exactly the active service identities in Access."
+  }
+  assert {
+    condition = (
+      length(cloudflare_zero_trust_access_service_token.client) == 2 &&
+      length(output.policy.members) == 3 && !can(output.policy.verifiers) &&
+      alltrue([for g in output.policy.grants : g.production == null]) &&
+      output.verifier_credentials == null && output.operator_credentials == null
+    )
+    error_message = "Turning off promotion must remove both release identities and their authority."
+  }
+}
+run "reject_colliding_release_identities" {
+  variables { enable_verified_promotion = true }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["verifier"]
+    values = { client_id = "shared.access" }
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["operator"]
+    values = { client_id = "shared.access" }
+  }
+  expect_failures = [output.policy]
+}

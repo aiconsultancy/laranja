@@ -1,12 +1,12 @@
 # Install a private preview gateway
 
-Start with a clean Laranja checkout and a new site in your own Cloudflare account. No existing Access application, team grants, bucket or Laranja deployment is required. This installs the preview gateway only. The [full control plane](bootstrap.md) has no published release yet.
+Start with a clean Laranja checkout and a new site in your own Cloudflare account. No existing Access application, team grants, bucket or Laranja deployment is required. The default install grants preview access only. [Verified promotion](#enable-verified-promotion) is optional. The [full control plane](bootstrap.md) has no published release yet.
 
 ## Prepare the account
 
 Use a Cloudflare zone with a dedicated, unused hostname, R2 enabled, and a Zero Trust team with a working login method. Pick one verified reviewer email. Check for overlapping Access applications, cache rules, DNS records and Worker names before continuing. Use a fresh hostname per site. Existing gateways should follow [the upgrade instructions](team-access.md#upgrade-and-recover) instead.
 
-Use Terraform 1.9 or newer, the pinned Bun, Wrangler 4, jq and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **both service secrets**. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
+Use Terraform 1.9 or newer, the pinned Bun, Wrangler 4, jq and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two preview service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **all service secrets**, including production credentials when enabled. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
 
 Confirm write access for service tokens and Access applications and policies, including when you can already list them. Check bucket lifecycle and Worker custom domain permissions too. A successful plan alone cannot confirm write access. If an apply fails with a 403, preserve the working directory and state, correct the operator permissions and plan again against the same state so Terraform can reuse resources it already created.
 
@@ -34,7 +34,7 @@ reviewer_email = "reviewer@example.org"
 
 ## Deploy
 
-Review the plan including hostname and account. Stop if anything existing would be replaced. The application protects both `/p/*` and `/_release`. A separate policy allows the named reviewer to sign in. The generated Worker grants both services preview access and only the runner can publish. Production starts unassigned. Keep the public root empty until deliberately configuring [production roles](team-access.md).
+Review the plan including hostname and account. Stop if anything existing would be replaced. The application protects both `/p/*` and `/_release`. A separate policy allows the named reviewer to sign in. The generated Worker grants both services preview access and only the runner can publish. Production starts unassigned. Keep the public root empty until deliberately configuring [verified promotion](#enable-verified-promotion).
 
 ```bash
 terraform -chdir="$site" apply
@@ -71,3 +71,26 @@ terraform -chdir="$site" output -json credentials | jq -ce '.reader' | import_re
 Use the runner identity for [watch](automatic-previews.md). Use the reader for [MCP](automatic-previews.md#find-a-preview). Check the runner's identity has read and publish, and the reader has read only. Confirm a synthetic push appears on both surfaces. A ticket is private to the site's preview readers, so separate sites with different trust requirements.
 
 To pause, stop the watcher and revoke the corresponding Access service token. Keep the bucket and state. Lifecycle rules remove tickets and reservations after two days. The assets prefix is retained for release integrity and rollback. Monitor storage usage. Remove the Worker route before retiring its Access protections. Terraform protects the bucket against routine destruction. Delete stored data only after reviewing retention requirements.
+
+## Enable verified promotion
+
+Leave this off for a preview-only site. To let a trusted verifier register evidence and a different operator promote or roll back, first complete [the gateway upgrade and release freeze](cloud-preview.md#ship-a-change) if upgrading an existing deployment. Use this option only when Terraform owns the site's complete policy. Refreshing the secret replaces any manual grants. The policy and credential outputs are separate for delivery, but anyone with Terraform state access can obtain **both release identities**. Restrict state and provisioning access accordingly.
+
+1. In the site's private `terraform.tfvars`, set `enable_verified_promotion = true`. Keep the same protected state, hostname, reviewer subject and account. Use the current Terraform files and production-capable gateway from the same trusted release.
+2. Run `terraform -chdir="$site" plan`. For an existing default installation expect two additional service tokens and an Access application policy update. Stop on unexpected replacement or destruction. Apply the reviewed changes, then refresh the Worker policy from the same state.
+
+```bash
+terraform -chdir="$site" apply
+terraform -chdir="$site" output -json policy | wrangler secret put ACCESS_POLICY --config "$site/wrangler.json"
+```
+
+3. Deliver the two new sensitive outputs to separate secret stores. Replace these example import commands with your own. Never send either credential to a build job, the preview runner or the reviewer. The original `credentials` output still contains only the runner and reader.
+
+```bash
+terraform -chdir="$site" output -json verifier_credentials | import_verifier_secrets
+terraform -chdir="$site" output -json operator_credentials | import_operator_secrets
+```
+
+4. Verify each identity through `/p/identity`. Both should report preview read access and no publishing access. The verifier can read release status and register evidence from a trusted checkout. Only the operator can promote and roll back. Follow [the release procedure](cloud-preview.md#ship-a-change) and keep each service token rotated before its 90-day expiry.
+
+To disable promotion, stop the release clients, remove the operator and verifier grants from the live Worker policy and allow in-flight requests to finish. Set the flag to `false`, review the plan for removal of just the two release tokens and their Access policy entries, then apply and refresh the Worker secret again. Check that the old identities are denied, remove their secrets from the clients and verify that preview access and the live site still work. Terraform alone does not update the Worker secret. Disabling these identities leaves stored releases and evidence in place.
