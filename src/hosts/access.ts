@@ -6,7 +6,7 @@ import {
   type JWTPayload,
 } from "jose";
 
-import type { Command } from "./release.ts";
+import type { WireCommand } from "./release.ts";
 
 const Team = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
@@ -37,11 +37,12 @@ export const Policy = Schema.Struct({
   ),
 );
 
-type Action = (typeof Command.Type)["action"] | "read";
+type Action = (typeof WireCommand.Type)["action"] | "read";
 function allows(grant: typeof Grant.Type, action: Action) {
   switch (action) {
     case "read":
       return grant.preview !== null;
+    case "lookup":
     case "record":
     case "preview":
       return grant.preview === "Developer" || grant.preview === "Admin";

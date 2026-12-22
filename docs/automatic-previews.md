@@ -32,7 +32,9 @@ Failures go to stderr. A missing branch, unavailable origin or failed check neve
 
 ## Retries and expiry
 
-The runner skips the last successful tip. On a new commit it sends the static files and a submission digest derived from the exact proposal bytes and site root. The gateway combines that digest with the verified artefact digest. Matching inputs reuse the same random ticket and original expiry, even across concurrent runners, unrelated commits and restarts. Changed site bytes or a revised agreement get a separate ticket. No proposal text is sent. The digest is a reuse hint, not proof of authorship.
+The running watcher skips its last successful tip. On a new commit or after a restart it first sends two digests, one for the exact proposal bytes and site root and one for the built files. If a matching preview is still live, even a fresh `--once` run reuses the URL and original expiry without uploading the files. The runner still fetches and verifies the served files before recording the new revision. This saves upload traffic on documentation-only commits. It still costs a lookup request on a cold start.
+
+A missing reservation, ticket or bundle, or an expired reservation, triggers an upload. Concurrent first attempts may both upload but converge on one ticket. Changed site bytes or a revised agreement get a separate ticket. No proposal text is sent. The digest is a reuse hint, not proof of authorship. Upgrade the gateway before the watcher. An older gateway rejects the lookup and the watcher stops that attempt, as it does on permission or storage errors.
 
 Automatic reservations live under `automatic/` in R2. Keep them at least as long as their 24-hour tickets. A two-day lifecycle rule scoped to this prefix is sufficient. A retry can complete a missing ticket from its reservation, so revoke team access through policy. An idle watcher does not extend an expired preview. Restart it or run once to get a new link after expiry. Closing or deleting a branch does not immediately retire an existing link.
 

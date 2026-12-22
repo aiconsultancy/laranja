@@ -79,3 +79,10 @@ export const Command = Schema.Union([
   }),
   Schema.Struct({ action: Schema.Literal("rollback"), generation: Generation }),
 ]);
+
+export const Lookup = Schema.Struct({
+  action: Schema.Literal("lookup"),
+  submission: Submission,
+  artifactDigest,
+});
+export const WireCommand = Schema.Union([Lookup, Command]);
