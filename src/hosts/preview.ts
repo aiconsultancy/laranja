@@ -21,7 +21,7 @@ import { compile, sha as hash, type Asset } from "./build.ts";
 import { checkPreview, release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
 import { publish } from "./publish.ts";
-import { Key, Report } from "./release.ts";
+import { Key, Receipt, Report } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
 export const agreement = Effect.fn("preview.agreement")(function* (
@@ -207,36 +207,55 @@ const selection = Schema.Tuple([
   Key,
   Schema.Literal("--preview-head"),
   Revision,
+  Schema.Literal("--candidate-head"),
+  Revision,
 ]);
+const Comparison = Schema.Struct({
+  ...Receipt.fields,
+  candidateHead: Revision,
+  nextAction: Schema.Literal("review-outcome"),
+});
+export const comparisonJson = (
+  receipt: typeof Receipt.Type,
+  candidateHead: typeof Revision.Type,
+) =>
+  Schema.encodeEffect(Schema.fromJsonString(Comparison))({
+    ...receipt,
+    candidateHead,
+    nextAction: "review-outcome",
+  }).pipe(Effect.mapError(() => failure("output")));
 export const comparePreview = Effect.fn("cli.comparePreview")(function* (
   args: readonly string[],
 ) {
   const json = args.at(-1) === "--json";
-  const [, path, , root, , key, , head] = yield* Schema.decodeUnknownEffect(
-    selection,
-  )(json ? args.slice(0, -1) : args).pipe(
-    Effect.mapError(() => failure("arguments")),
-  );
+  const [, path, , root, , key, , head, , candidateHead] =
+    yield* Schema.decodeUnknownEffect(selection)(
+      json ? args.slice(0, -1) : args,
+    ).pipe(Effect.mapError(() => failure("arguments")));
   const { proposal, proposalDigest } = yield* agreement(path);
   const site = yield* candidate(root);
+  if (site.head !== candidateHead) return yield* failure("candidate");
   if (site.head !== head) {
     const git = yield* Snapshots;
     const source = yield* git.base(GitRef.make(head));
     if (source.revision !== head) return yield* failure("base");
     const reviewed = yield* candidate(root).pipe(
       Effect.provideService(Snapshots, {
-        ...git,
+        base: git.base,
         head: Effect.succeed(source),
       }),
     );
-    if (reviewed.artifactDigest !== site.artifactDigest)
+    if (
+      reviewed.root !== site.root ||
+      reviewed.artifactDigest !== site.artifactDigest
+    )
       return yield* failure("mismatch");
   }
   const expected = yield* Schema.decodeEffect(Report)({
     changeId: proposal.changeId,
     version: proposal.version,
     proposalDigest,
-    root,
+    root: site.root,
     head,
   }).pipe(Effect.mapError(() => failure("proposal")));
   const receipt = yield* checkPreview({
@@ -246,16 +265,9 @@ export const comparePreview = Effect.fn("cli.comparePreview")(function* (
       site.artifactDigest,
     ),
   });
-  const result = {
-    ...receipt,
-    candidateHead: site.head,
-    nextAction: "review-outcome",
-  };
   return yield* Console.log(
     json
-      ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
-          result,
-        ).pipe(Effect.mapError(() => failure("output")))
+      ? yield* comparisonJson(receipt, site.head)
       : [
           "Preview inputs match " + site.head,
           "Preview revision " + head,

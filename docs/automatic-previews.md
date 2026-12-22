@@ -54,13 +54,13 @@ Every preview reader can see the Change ID, version, proposal digest, site root,
 
 ## Check what merged
 
-Before deciding whether to reuse a preview, check out the intended merge commit in a trusted clone. Keep the approved proposal outside the checkout. Use a preview Viewer credential and take the key and full preview commit ID from the receipt you reviewed. Both commits must be available locally.
+Before deciding whether to reuse a preview, check out the intended merge commit in a trusted clone. Keep the approved proposal outside the checkout. Use a preview Viewer credential and take the key and full preview commit ID from the receipt you reviewed. Set `MERGE_SHA` to the full commit ID from the trusted merge event. Both commits must be available locally.
 
 ```sh
 laranja check-preview ../change.json --root examples/welcome \
-  --key "$PREVIEW_KEY" --preview-head "$PREVIEW_HEAD" --json
+  --key "$PREVIEW_KEY" --preview-head "$PREVIEW_HEAD" --candidate-head "$MERGE_SHA" --json
 ```
 
-The command compares committed `index.html` and optional `styles.css` at both Git revisions, ignoring working tree edits. It looks for one active receipt matching that key and preview revision among the last 12 submissions. It checks the Change ID, version, proposal digest, site root and artefact digest, then fetches the private files and checks their bytes. A documentation-only merge can pass with a different commit ID. There is no build, upload, receipt write or traffic change.
+The command requires the pinned checkout revision to equal `MERGE_SHA` and compares committed `index.html` and optional `styles.css` at both Git revisions, ignoring working tree edits. It looks for one active receipt matching that key and preview revision among the last 12 submissions. Missing or duplicate matches fail the check. It checks the Change ID, version, proposal digest, site root and artefact digest, then fetches the private files and checks their bytes. A documentation-only merge can pass with a different commit ID. There is no build, upload, receipt write or traffic change.
 
 On success, JSON includes the original receipt, its preview revision in `head`, the checked commit in `candidateHead` and `nextAction` set to `review-outcome`. Compare `candidateHead` with the intended merge commit before relying on the result. Failure exits nonzero. Fetch missing history, restore reader access or request a fresh matching preview as appropriate. A match only establishes static site equivalence at check time. It cannot establish authorship, transfer approval, validate other services or authorise a release.

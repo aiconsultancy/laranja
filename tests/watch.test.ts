@@ -135,7 +135,7 @@ test("check-preview compares pinned Git bytes before contacting the gateway", ()
     );
     return git("rev-parse", "HEAD");
   };
-  const check = (revision: string, ...flags: string[]) => {
+  const check = (revision: string, candidate: string, ...flags: string[]) => {
     const run = spawnSync(
       process.execPath,
       [
@@ -148,6 +148,8 @@ test("check-preview compares pinned Git bytes before contacting the gateway", ()
         "c".repeat(32),
         "--preview-head",
         revision,
+        "--candidate-head",
+        candidate,
         ...flags,
       ],
       {
@@ -169,17 +171,22 @@ test("check-preview compares pinned Git bytes before contacting the gateway", ()
     const page = join(dir, "index.html");
     writeFileSync(page, "original");
     const reviewed = commit();
-    expect(check(reviewed.slice(0, 7))).toContain("Usage:");
-    expect(check(reviewed, "--extra")).toContain("Usage:");
+    expect(check(reviewed.slice(0, 7), reviewed)).toContain("Usage:");
+    expect(check(reviewed, reviewed, "--extra")).toContain("Usage:");
     writeFileSync(join(dir, "README.md"), "docs");
-    commit();
+    const docs = commit();
+    expect(check(reviewed, reviewed)).toContain("Candidate revision");
+    expect(check(reviewed, docs.slice(0, 7))).toContain("Usage:");
     writeFileSync(page, "local");
-    expect(check(reviewed, "--json")).toContain("Access denied");
+    expect(check(reviewed, docs, "--json")).toContain("Access denied");
     const changed = commit();
     writeFileSync(page, "original");
-    expect(check(reviewed)).toContain("Preview inputs differ");
-    expect(check(changed)).toContain("Access denied");
+    expect(check(reviewed, changed)).toContain("Preview inputs differ");
+    expect(check(changed, changed)).toContain("Access denied");
     expect(git("rev-parse", "HEAD")).toBe(changed);
+    writeFileSync(join(dir, "styles.css"), "body{}");
+    const styled = commit();
+    expect(check(reviewed, styled)).toContain("Preview inputs differ");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

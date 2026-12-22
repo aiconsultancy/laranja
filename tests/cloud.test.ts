@@ -11,6 +11,7 @@ import {
   fetchPreviews,
   provider,
 } from "../src/hosts/cloud.ts";
+import { comparisonJson } from "../src/hosts/preview.ts";
 import { publish } from "../src/hosts/publish.ts";
 import { Receipt, Report, Ticket, State } from "../src/hosts/release.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
@@ -568,9 +569,15 @@ test("checking an exact preview uses only authenticated reads and verifies the s
       yield* Effect.flip(check([row, row]));
       yield* Effect.flip(check([row], "wrong"));
       paths.length = 0;
-      expect(yield* check([{ ...row, head: "e".repeat(40) }, row])).toEqual(
-        row,
-      );
+      const matched = yield* check([{ ...row, head: "e".repeat(40) }, row]);
+      expect(matched).toEqual(row);
+      const candidateHead = Receipt.fields.head.make("f".repeat(40));
+      const encoded = yield* comparisonJson(matched, candidateHead);
+      expect(
+        yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown))(
+          encoded,
+        ),
+      ).toEqual({ ...row, candidateHead, nextAction: "review-outcome" });
       expect(paths).toEqual([
         "/p/receipts",
         "/p/" + row.key + "/",

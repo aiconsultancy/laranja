@@ -9,7 +9,7 @@ import { Command } from "./release.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--json]\n       laranja status | promote <key> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -24,6 +24,8 @@ const instructions = {
     "Preview attempt failed. Check LARANJA_ORIGIN, Access and connectivity, then retry.",
   receipt:
     "No unique active receipt for this key and preview revision. Check laranja previews or request a fresh preview.",
+  candidate:
+    "Candidate revision differs from HEAD. Check out the intended commit and retry.",
   mismatch:
     "Preview inputs differ. Check the proposal, site root and committed files. Request a matching preview before release.",
   listing:
