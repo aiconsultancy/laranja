@@ -1,0 +1,112 @@
+import { expect, test } from "bun:test";
+import {
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { Effect, Layer, Schema, type Brand } from "effect";
+
+import { sha } from "../src/hosts/build.ts";
+import {
+  SelfBuilder,
+  SelfManifest,
+  buildPair,
+  unpack,
+  selfInputs,
+} from "../src/hosts/self-build.ts";
+import { Revision, Snapshots } from "../src/preview-plan/index.ts";
+
+type Has<A extends Brand.Brand<"CliDigest">> = A;
+export type Contract = Has<typeof SelfManifest.Type.cliDigest>;
+const head = Revision.make("a".repeat(40));
+test("self builds commit a pair once, verify both on reuse and fail closed on corruption", () => {
+  const dir = mkdtempSync(join(tmpdir(), "laranja-pair-"));
+  let calls = 0;
+  const worker = Buffer.from("worker");
+  const cli = Buffer.alloc(64);
+  cli.writeUInt32BE(0x7f454c46);
+  cli[4] = 2;
+  cli[5] = 1;
+  cli[18] = 183;
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const run = buildPair(dir, head, "arm64", {
+        dependencies: "",
+        source: "source",
+      });
+      const first = yield* run;
+      expect(first.reused).toBe(false);
+      expect(sha(worker)).toBe(first.moduleDigest);
+      expect(sha(cli)).toBe(first.cliDigest);
+      expect(Schema.is(SelfManifest)({ ...first, cliDigest: "oops" })).toBe(
+        false,
+      );
+      expect(readFileSync(first.workerPath)).toEqual(worker);
+      expect(readFileSync(first.cliPath)).toEqual(cli);
+      expect((yield* run).reused).toBe(true);
+      expect(calls).toBe(1);
+      const changed = yield* buildPair(dir, head, "arm64", {
+        dependencies: "",
+        source: "changed",
+      });
+      expect(changed.fingerprint).not.toBe(first.fingerprint);
+      expect(calls).toBe(2);
+      chmodSync(first.cliPath, 0o400);
+      expect((yield* Effect.flip(run)).phase).toBe("store");
+      chmodSync(first.cliPath, 0o700);
+      writeFileSync(first.cliPath, "bad");
+      expect((yield* Effect.flip(run)).phase).toBe("store");
+      expect(calls).toBe(2);
+    }).pipe(
+      Effect.provide(
+        Layer.succeed(
+          SelfBuilder,
+          SelfBuilder.of({
+            compile: () =>
+              Effect.sync(() => {
+                calls++;
+                return { worker, cli };
+              }),
+          }),
+        ),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+      ),
+    ),
+  );
+});
+test("reject malformed frames and binaries for another architecture", () => {
+  const cli = Buffer.alloc(64);
+  cli.writeUInt32BE(0x7f454c46);
+  cli[4] = 2;
+  cli[5] = 1;
+  cli[18] = 183;
+  const frame = Buffer.concat([Buffer.from("2 64\nok"), cli]);
+  expect(unpack(frame, "arm64")?.worker.toString()).toBe("ok");
+  expect(unpack(frame, "x64")).toBeUndefined();
+  expect(unpack(frame.subarray(0, -1), "arm64")).toBeUndefined();
+  expect(unpack(Buffer.from("0 1\na"), "arm64")).toBeUndefined();
+});
+
+test("the builder refuses stale approvals and missing dependency pins before compilation", () => {
+  const snapshot = Effect.succeed({ revision: head, files: new Map() });
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      expect(
+        (yield* Effect.flip(selfInputs(Revision.make("b".repeat(40))))).phase,
+      ).toBe("candidate");
+      expect((yield* Effect.flip(selfInputs(head))).phase).toBe("dependencies");
+    }).pipe(
+      Effect.provideService(
+        Snapshots,
+        Snapshots.of({ head: snapshot, base: () => snapshot }),
+      ),
+    ),
+  );
+});
