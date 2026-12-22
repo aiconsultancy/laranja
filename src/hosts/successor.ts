@@ -7,7 +7,7 @@ import {
   lstatSync,
   renameSync,
   writeFileSync,
-  unlinkSync,
+  rmSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,6 +19,7 @@ import {
   Console,
   Effect,
   Redacted,
+  Ref,
   Schema,
 } from "effect";
 
@@ -135,6 +136,16 @@ const terraform = Effect.fn("successor.terraform")(function* (
     })
       .toString()
       .trim(),
+  ).pipe(
+    Effect.tapError(() =>
+      Console.error(
+        "Terraform " +
+          args[0] +
+          " failed in " +
+          cwd +
+          ". Inspect the private state before retrying.",
+      ),
+    ),
   );
 });
 const work = (root: string, l: Lease) => join(root, l.nonce);
@@ -155,17 +166,7 @@ const retire = Effect.fn("successor.retire")(function* (
   if ((yield* terraform(dir, ["state", "list"])) !== "") return yield* fail();
   yield* checkRemoved(l.account, "laranja-s-" + l.nonce, l.resources);
   yield* save(root, { ...l, phase: "retired" });
-  yield* io(() => {
-    for (const name of [
-      "terraform.tfstate.backup",
-      "terraform.tfstate",
-      "gateway.mjs",
-      "terraform.tfvars.json",
-    ]) {
-      const path = join(dir, name);
-      if (existsSync(path)) unlinkSync(path);
-    }
-  });
+  yield* io(() => rmSync(dir, { recursive: true }));
   return { status: "retired", head: l.head };
 });
 const dispatch = Effect.fn("successor.dispatch")(function* (
@@ -208,21 +209,23 @@ const dispatch = Effect.fn("successor.dispatch")(function* (
     nonce,
     module_digest: built.moduleDigest,
   }).pipe(Effect.mapError(fail));
-  yield* io(() => {
-    mkdirSync(dir, { mode: 0o700 });
-    for (const name of ["main.tf", ".terraform.lock.hcl"])
-      copyFileSync(join(root, name), join(dir, name));
-    copyFileSync(built.workerPath, join(dir, "gateway.mjs"));
-    writeFileSync(join(dir, "terraform.tfvars.json"), vars, { mode: 0o600 });
-  });
-  yield* terraform(dir, [
-    "init",
-    "-plugin-dir=" + join(root, ".terraform", "providers"),
-    "-input=false",
-    "-lockfile=readonly",
-    "-no-color",
-  ]);
-  yield* save(root, l);
+  yield* io(() => mkdirSync(dir, { mode: 0o700 }));
+  yield* Effect.gen(function* () {
+    yield* io(() => {
+      for (const name of ["main.tf", ".terraform.lock.hcl"])
+        copyFileSync(join(root, name), join(dir, name));
+      copyFileSync(built.workerPath, join(dir, "gateway.mjs"));
+      writeFileSync(join(dir, "terraform.tfvars.json"), vars, { mode: 0o600 });
+    });
+    yield* terraform(dir, [
+      "init",
+      "-plugin-dir=" + join(root, ".terraform", "providers"),
+      "-input=false",
+      "-lockfile=readonly",
+      "-no-color",
+    ]);
+    yield* save(root, l);
+  }).pipe(Effect.tapError(() => io(() => rmSync(dir, { recursive: true }))));
   return l;
 });
 const start = Effect.fn("successor.start")(function* (
@@ -232,13 +235,18 @@ const start = Effect.fn("successor.start")(function* (
 ) {
   const dir = work(root, l);
   yield* Console.error("Provisioning " + origin(l));
-  if (!l.resources)
+  if ((yield* Clock.currentTimeMillis) >= l.expires)
+    return yield* retire(root, l);
+  if (!l.resources) {
+    // A crash mid-apply must recover through removal, never a second apply.
+    yield* save(root, { ...l, phase: "retiring" });
     yield* terraform(dir, [
       "apply",
       "-input=false",
       "-no-color",
       "-auto-approve",
     ]);
+  }
   const resources = yield* Schema.decodeEffect(
     Schema.fromJsonString(Resources),
   )(yield* terraform(dir, ["output", "-json", "resources"])).pipe(
@@ -246,6 +254,8 @@ const start = Effect.fn("successor.start")(function* (
   );
   const pending = { ...l, resources };
   yield* save(root, pending);
+  if ((yield* Clock.currentTimeMillis) >= l.expires)
+    return yield* retire(root, pending);
   const probe = yield* Schema.decodeEffect(Schema.fromJsonString(Probe))(
     yield* terraform(dir, ["output", "-json", "probe"]),
   ).pipe(Effect.mapError(fail));
@@ -257,10 +267,10 @@ const start = Effect.fn("successor.start")(function* (
     url,
     l.digest,
     probe,
-  );
+  ).pipe(Effect.tapError(() => retire(root, pending)));
   if (
-    (yield* Clock.currentTimeMillis) >= l.expires ||
-    (yield* remoteTip(l.branch)) !== l.head
+    (yield* remoteTip(l.branch)) !== l.head ||
+    (yield* Clock.currentTimeMillis) >= l.expires
   )
     return yield* retire(root, pending);
   const result = yield* archiveSelf([
@@ -395,13 +405,25 @@ export const watchSelf = Effect.fn("cli.watchSelf")(function* (
     Effect.flatMap(Console.log),
   );
   if (flag) return yield* tick;
+  const delay = yield* Ref.make(30);
   const poll = tick.pipe(
+    Effect.tap(() => Ref.set(delay, 30)),
     Effect.catchTag("PlanError", (e) =>
-      Console.error(
-        "Preview lifecycle failed (" + e.phase + "). Retrying in 30 seconds.",
-      ),
+      Effect.gen(function* () {
+        const seconds = yield* Ref.getAndUpdate(delay, (n) =>
+          Math.min(n * 2, 300),
+        );
+        yield* Console.error(
+          "Preview lifecycle failed (" +
+            e.phase +
+            "). Retrying in " +
+            String(seconds) +
+            " seconds.",
+        );
+        return seconds;
+      }),
     ),
-    Effect.andThen(Effect.sleep("30 seconds")),
+    Effect.flatMap((seconds) => Effect.sleep((seconds ?? 30) * 1000)),
   );
   yield* Effect.raceFirst(waitForStop, Effect.forever(poll));
 });

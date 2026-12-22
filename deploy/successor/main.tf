@@ -103,7 +103,7 @@ resource "cloudflare_workers_script_subdomain" "preview" {
   previews_enabled = false
 }
 resource "cloudflare_workers_custom_domain" "preview" {
-  depends_on       = [cloudflare_workers_script_subdomain.preview]
+  depends_on       = [cloudflare_workers_script_subdomain.preview, cloudflare_zero_trust_access_application.preview, cloudflare_zero_trust_access_service_token.probe]
   account_id       = var.account_id
   hostname         = local.host
   service          = cloudflare_workers_script.preview.script_name

@@ -712,6 +712,16 @@ const candidateDigest = Effect.fn("candidate.digest")(function* (
     ),
   );
 });
+const anonymousCheck = Effect.fn("candidate.anonymous")(function* (
+  url: string,
+) {
+  const client = yield* HttpClient.HttpClient;
+  for (const part of ["/", "/p/", "/p/identity", "/_release"]) {
+    const r = yield* client.get(url + part);
+    if (r.status >= 200 && r.status < 300) return yield* failed("access");
+    if (r.status !== 302 && r.status !== 403) return yield* failed("verify");
+  }
+});
 export const checkCandidate = Effect.fn("candidate.check")(
   function* (
     id: typeof account.Type,
@@ -723,17 +733,14 @@ export const checkCandidate = Effect.fn("candidate.check")(
     const api = yield* apiClient(id);
     const path = "/workers/scripts/" + name;
     const host = yield* api(path + "/subdomain");
-    if (host.status !== 200 || !Schema.is(off)(yield* host.json))
-      return yield* failed("verify");
+    if (host.status !== 200) return yield* failed("verify");
+    if (!Schema.is(off)(yield* host.json)) return yield* failed("access");
     const raw = yield* api(path);
     if (raw.status !== 200) return yield* failed("verify");
     if ((yield* candidateDigest(raw)) !== digest)
       return yield* failed("verify");
     const client = yield* HttpClient.HttpClient;
-    for (const part of ["/", "/p/", "/p/identity", "/_release"]) {
-      const r = yield* client.get(url + part);
-      if (r.status !== 302 && r.status !== 403) return yield* failed("verify");
-    }
+    yield* anonymousCheck(url);
     const access = HttpClient.mapRequest(
       client,
       Req.setHeaders({
@@ -743,11 +750,12 @@ export const checkCandidate = Effect.fn("candidate.check")(
     );
     const response = yield* access.get(url + "/p/identity");
     if (response.status !== 200) return yield* failed("verify");
-    const identity = yield* Schema.decodeUnknownEffect(viewer)(
-      yield* response.json,
-    );
-    if (identity.principal !== "service:" + probe.id)
-      return yield* failed("verify");
+    const identity = yield* response.json;
+    if (
+      !Schema.is(viewer)(identity) ||
+      identity.principal !== "service:" + probe.id
+    )
+      return yield* failed("access");
     const dashboard = yield* access.get(url + "/p/");
     if (
       dashboard.status !== 200 ||
@@ -760,6 +768,8 @@ export const checkCandidate = Effect.fn("candidate.check")(
         Req.bodyText('{"action":"status"}', "application/json"),
       ),
     );
+    if (denial.status >= 200 && denial.status < 300)
+      return yield* failed("access");
     if (denial.status !== 403) return yield* failed("verify");
   },
   (effect) =>
@@ -771,10 +781,62 @@ export const checkCandidate = Effect.fn("candidate.check")(
         cache: "no-store",
       }),
       Effect.timeout("25 seconds"),
-      Effect.retry({ times: 5, schedule: Schedule.spaced("4 seconds") }),
+      Effect.retry({
+        while: (e) => !Schema.is(PlanError)(e) || e.phase !== "access",
+        times: 5,
+        schedule: Schedule.spaced("4 seconds"),
+      }),
       Effect.mapError(() => failed("verify")),
     ),
 );
+const Inventory = Schema.Struct({
+  success: Schema.Literal(true),
+  result_info: Schema.Struct({
+    page: Schema.Int,
+    count: Schema.Int,
+    total_count: Schema.Int,
+  }),
+  result: Schema.Array(
+    Schema.Struct({
+      name: Schema.optionalKey(Schema.String),
+      service: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
+// A provider can create a resource before its ID reaches Terraform state.
+const orphanCheck = Effect.fn("candidate.inventory")(function* (
+  id: typeof account.Type,
+  name: string,
+) {
+  const api = yield* apiClient(id);
+  for (const path of [
+    "/workers/domains",
+    "/access/apps",
+    "/access/service_tokens",
+  ]) {
+    let seen = 0;
+    for (let page = 1; ; page++) {
+      const r = yield* api(path + "?per_page=50&page=" + String(page));
+      if (r.status !== 200) return yield* failed("cleanup");
+      const { result, result_info: info } = yield* Schema.decodeUnknownEffect(
+        Inventory,
+      )(yield* r.json);
+      if (info.page !== page || info.count !== result.length)
+        return yield* failed("cleanup");
+      if (
+        result.some((item) => {
+          const key = path === "/workers/domains" ? item.service : item.name;
+          return !key || key === name;
+        })
+      )
+        return yield* failed("cleanup");
+      seen += info.count;
+      if (seen === info.total_count) break;
+      if (!info.count || seen > info.total_count)
+        return yield* failed("cleanup");
+    }
+  }
+});
 export const checkRemoved = Effect.fn("candidate.removed")(
   function* (
     id: typeof account.Type,
@@ -792,6 +854,7 @@ export const checkRemoved = Effect.fn("candidate.removed")(
         ["/access/apps/" + ids.application, 11021],
         ["/access/service_tokens/" + ids.token, 12135],
       );
+    if (!ids) yield* orphanCheck(id, name);
     for (const [path, code] of targets) {
       const r = yield* api(path);
       if (

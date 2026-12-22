@@ -968,6 +968,7 @@ test("the CLI observes Access redirects without following them or leaking creden
   ];
   const seen: (string | undefined)[] = [];
   const auth: boolean[] = [];
+  const requests: string[] = [];
   return Effect.runPromise(
     checkCandidate(
       account.make("a".repeat(32)),
@@ -989,6 +990,11 @@ test("the CLI observes Access redirects without following them or leaking creden
         Object.assign(
           async (_url: unknown, init?: RequestInit) => {
             seen.push(init?.redirect);
+            requests.push(
+              new URL(String(_url)).hostname +
+                " " +
+                String(new Headers(init?.headers).has("Authorization")),
+            );
             auth.push(
               new Headers(init?.headers).has("CF-Access-Client-Secret"),
             );
@@ -1000,6 +1006,10 @@ test("the CLI observes Access redirects without following them or leaking creden
       Effect.tap(() =>
         Effect.sync(() => {
           expect(seen).toEqual(Array<string>(9).fill("manual"));
+          expect(requests).toEqual([
+            ...Array<string>(2).fill("api.cloudflare.com true"),
+            ...Array<string>(7).fill("preview.example.org false"),
+          ]);
           expect(auth).toEqual([
             false,
             false,
@@ -1016,3 +1026,91 @@ test("the CLI observes Access redirects without following them or leaking creden
     ),
   );
 });
+
+test("partial provisioning checks untracked resource names even on a later page", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const page = (names: string[], number: number, total: number) =>
+        Response.json({
+          success: true,
+          result_info: {
+            page: number,
+            count: names.length,
+            total_count: total,
+          },
+          result: names.map((name) => ({ name })),
+        });
+      const responses = [
+        page([], 1, 0),
+        page([], 1, 0),
+        page(["other"], 1, 2),
+        page(["laranja-s-fixture"], 2, 2),
+      ];
+      const run = checkRemoved(
+        account.make("a".repeat(32)),
+        "laranja-s-fixture",
+        undefined,
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () =>
+              responses.shift() ?? new Response(null, { status: 500 }),
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      expect((yield* Effect.flip(run)).phase).toBe("cleanup");
+      expect(responses).toHaveLength(0);
+    }),
+  ));
+
+test("an anonymous successful response stops verification immediately", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const mod = new FormData();
+      mod.append("gateway.mjs", "bundled");
+      const responses = [
+        Response.json({
+          success: true,
+          result: { enabled: false, previews_enabled: false },
+        }),
+        new Response(mod),
+        new Response("public"),
+      ];
+      let attempts = 0;
+      const run = checkCandidate(
+        account.make("a".repeat(32)),
+        "fixture",
+        "https://preview.example.org",
+        receipt.build.moduleDigest,
+        yield* Schema.decodeEffect(Probe)({
+          id: "test.access",
+          secret: "synthetic",
+        }),
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
+          ),
+        ),
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(
+            async () => {
+              attempts++;
+              return responses.shift() ?? new Response(null, { status: 500 });
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+      );
+      expect((yield* Effect.flip(run)).phase).toBe("verify");
+      expect(attempts).toBe(3);
+    }),
+  ));

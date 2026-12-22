@@ -38,7 +38,7 @@ Supply secrets to the supervisor outside the checkout. Never put them into the p
 
 - Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for the preview account. The operator needs Workers Scripts, R2 Storage, Access Apps and Policies, Access Service Tokens write permissions and zone read access. The trusted operator can create and delete infrastructure. Restrict its account and zone and arrange credential renewal before expiry.
 - Set `LARANJA_BUILD_BUCKET` to a [private archive](self-release.md#archive-the-build) in that account. Prefer a dedicated bucket. Never use a candidate bucket. Use one writer per build fingerprint.
-- Set `LARANJA_ORIGIN`, `LARANJA_CLIENT_ID` and `LARANJA_CLIENT_SECRET` for the original installation’s preview runner with no production grants. Give Git only read access. The candidate receives its own Viewer policy and scratch bucket.
+- Set `LARANJA_ORIGIN`, `LARANJA_CLIENT_ID` and `LARANJA_CLIENT_SECRET` for the original installation’s preview runner with no production grants. Give Git only read access. The candidate receives its own Viewer policy and scratch bucket. Do not use an account where other applications accept any valid service token.
 
 From the trusted runner clone, pass a reviewed proposal stored outside it. Run the command under a supervisor with restart enabled.
 
@@ -46,22 +46,22 @@ From the trusted runner clone, pass a reviewed proposal stored outside it. Run t
 laranja watch-self ../change.json --branch main --state "$state"
 ```
 
-The CLI prints JSON results to stdout and progress to stderr. Append `--once` for a single reconciliation under an external scheduler. It polls every 30 seconds in continuous mode. Only one process can reconcile a state directory at a time. Normal shutdown leaves the preview in place for the next run. Stopping the runner also stops expiry enforcement.
+The CLI prints JSON results to stdout and progress to stderr. Append `--once` for a single reconciliation under an external scheduler. It polls every 30 seconds in continuous mode. Consecutive failures back off to five minutes. A successful poll resets the delay. Only one process can reconcile a state directory at a time. Normal shutdown leaves the preview in place for the next run. Stopping the runner also stops expiry enforcement.
 
 ## What happens on a push
 
 1. Resolve the exact origin ref and fetch its objects without checking out candidate code. Use the [managed builder](self-release.md#build-a-candidate-locally) to compile the Worker and native CLI, then verify both and the manifest in R2. The operator uploads the same local Worker bytes verified against R2.
-2. Recheck the tip and save a lease before provisioning. Each lease gets a fresh hostname and separate resources. Terraform orders the Access gate before the route. Alternate Worker URLs stay disabled. Only the enrolled reviewer and a short-lived, candidate-only service identity get Viewer access.
-3. Compare the deployed module to the build digest. Check anonymous denial, the probe identity, dashboard and denial of production status. Recheck expiry and the branch before announcing. No production credential goes to the candidate.
+2. Recheck the tip and save a lease before provisioning. Each lease gets a fresh hostname and separate resources. Terraform orders the Access gate before the route. The gateway checks JWTs from first upload. The operator disables alternate Worker URLs before attaching the route and verifies that setting before publication. Only the enrolled reviewer and a short-lived, candidate-only service identity get Viewer access.
+3. Compare the deployed module to the build digest. Check anonymous denial, the probe identity, dashboard and denial of production status. A confirmed privacy violation starts retirement immediately. Transient verification errors get bounded retries before teardown. Recheck the branch and expiry before announcing. No production credential goes to the candidate.
 4. An unchanged live head reuses the lease. A changed tip retires the old deployment before the following poll builds its successor. A retired head stays retired until the tip changes. The original dashboard’s static review ticket has its own 24-hour lifetime. It may still list a removed preview. The ticket gives no authority to update Laranja.
 
 ## Stop and recover
 
 Stop the supervisor, then run the same command with `--retire` for immediate removal. Use the same state and branch. Retirement does not require the Git remote or proposal to be available. A transient Git error is not branch deletion. Expiry takes priority over polling.
 
-The runner persists progress in `lease.json`. On interruption, rerun with the original trusted directory. Check stderr and the per-preview Terraform state if provisioning or teardown stalls. Keep the state and credentials until removal is confirmed. Never force-delete a non-empty bucket. Inspect any unexpected data and preserve it before retrying. If a provider write succeeded without saving state, reconcile ownership using the lease nonce and provider records before importing the resource or removing it manually. Never import an unrelated site.
+The runner persists progress in `lease.json`. On interruption, rerun with the original trusted directory. An interrupted apply defaults to retirement on recovery. A completed apply with recorded IDs can resume verification. Check stderr for the failing Terraform step and inspect the private per-preview Terraform state if provisioning or teardown stalls. Keep the state and credentials until removal is confirmed. The runner removes its generated working directory after verified removal. Retain the root lease file. Never force-delete a non-empty bucket. Inspect any unexpected data and preserve it before retrying. If a provider write succeeded without saving state, reconcile ownership using the lease nonce and provider records before importing the resource or removing it manually. Never import an unrelated site.
 
-After teardown, the runner checks empty Terraform state and explicit missing-resource responses for the Worker and bucket and, when provisioned, the recorded domain, Access application and service token. A transient error leaves retirement pending. Do not reuse the hostname. Keep the archive and independent recovery route described in the [self-release plan](self-release.md).
+After teardown, the runner checks empty Terraform state and explicit missing-resource responses for the Worker and bucket and, when provisioned, the recorded domain, Access application and service token. Without saved IDs it checks the account inventory for the exact lease name or service. It never deletes untracked resources by name. An orphan or transient error leaves retirement pending. Do not reuse the hostname. Keep the archive and independent recovery route described in the [self-release plan](self-release.md).
 
 ## Test the template without provisioning
 
