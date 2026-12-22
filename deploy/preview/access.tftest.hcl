@@ -174,3 +174,25 @@ run "reject_colliding_release_identities" {
   }
   expect_failures = [output.policy]
 }
+
+run "private_candidate" {
+  command = apply
+  variables { private_candidate = true }
+  assert {
+    condition = (
+      cloudflare_zero_trust_access_application.site.domain == var.host &&
+      toset([for d in cloudflare_zero_trust_access_application.site.destinations : d.uri]) == toset([var.host]) &&
+      alltrue([for g in output.policy.grants : g.production == null]) &&
+      !output.wrangler.workers_dev && !output.wrangler.preview_urls
+    )
+    error_message = "Access must protect every path on the isolated candidate."
+  }
+}
+run "reject_candidate_production" {
+  command = plan
+  variables {
+    private_candidate         = true
+    enable_verified_promotion = true
+  }
+  expect_failures = [var.private_candidate]
+}

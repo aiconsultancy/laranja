@@ -2,7 +2,7 @@
 
 Our [first Change proposal](changes.md#start-with-the-smallest-useful-proposal) defines the operator outcome and the evidence required to verify it. We plan to run Laranja first for our own Platform team. The v1 test is whether a running Laranja can take a change from this public repository, build and preview its successor, promote the tested bytes and recover if the new version breaks sign-in.
 
-**Status.** The CLI manages a local build of both release artefacts. The [bootstrap launcher](bootstrap.md) can validate a plan locally. Scheduling builds from the dashboard, publishing releases and updating the running installation remain acceptance goals.
+**Status.** The CLI builds both release artefacts, archives them in R2 and announces an operator-deployed preview. The [bootstrap launcher](bootstrap.md) can validate a plan locally. Scheduling builds from the dashboard, publishing releases and updating the running installation remain acceptance goals.
 
 ## Build a candidate locally
 
@@ -19,6 +19,61 @@ The command requires Git and a trusted Linux Docker engine with BuildKit. It tar
 3. Look for `workerPath`, `cliPath` and `manifestPath` in the receipt. The private local store at `~/.laranja-self-v1` publishes the manifest last. It records the head, toolchain image, target, build fingerprint and both SHA-256 digests. Repeat the command for the same commit and recipe to recheck both files and get `reused: true` without compiling.
 
 A busy lock or damaged artefact stops the build. Wait for any active builder to finish. After an interrupted build, inspect the matching lock before removing it. Quarantine a damaged store and rebuild from the reviewed inputs. The local user and Docker daemon are trusted. A local manifest provides no independent release authorisation. The recipe requests disabled Bun macros. Treat compilation as potentially executing candidate code inside the offline container. The builder does not start the finished programs, upload them or promote them.
+
+## Publish a pair and review a private successor
+
+A trusted operator runs three steps. Keep the approved binary outside the candidate checkout and keep deployment credentials out of the builder. Use the same private local cache for all three steps. A build fingerprint identifies an entry in that trusted cache. It cannot authenticate its producer.
+
+### Archive the build
+
+After `build-self`, copy the fingerprint from the trusted receipt. From a separate trusted directory, provide the publisher with `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `LARANJA_BUILD_BUCKET`. Use a private R2 bucket in the installation account. Prefer a dedicated archive bucket. The token needs bucket domain reads and object reads and writes. A writer to the live gateway bucket could also replace release state. Keep that authority with the operator.
+
+```sh
+laranja archive-self "$APPROVED_COMMIT" "$FINGERPRINT" --json > archive.json
+```
+
+The command rechecks local bytes and refuses enabled public R2 hosting or any custom domain. Independently check for public proxies and untrusted bindings. The publisher reads each object, uploads only on an explicit missing-key response and compares the stored bytes. It writes the manifest last. The keys are `self/sha256/<digest>` and `self/builds/<fingerprint>.json`. Use one trusted writer per fingerprint. These are content-addressed conventions. R2 administrators can still replace or delete objects.
+
+If the command fails midway, retain the receipt and rerun it. An existing mismatch requires investigation. Compare against the independently held digests before recovering. If an object exceeds the account’s single-request upload limit, stop without publishing a manifest. Multipart transfer is outside this command. Apply an explicit retention policy and keep recovery copies beyond the candidate’s reach.
+
+### Run the archived Worker
+
+Use a fresh hostname, new Terraform state and the [preview installer](install-previews.md) from the reviewed operator checkout. Set `private_candidate = true` in the new site’s inputs **before the first apply**. Keep it enabled for the site’s lifetime. Never repurpose the running installation. The entire candidate hostname requires Access. Its own bucket, audience and service tokens are separate. It cannot have production grants. Run only reviewed code and use synthetic data. An isolated bucket does not restrict Worker network egress.
+
+Follow the installer through writing the Wrangler config. Verify the Access policy covers the bare hostname before attaching the route. Replace the installer’s local bundle step with the following in a fresh private directory. Use the independently retained build receipt as `build.json`. Confirm the account and bucket against the operator’s trusted configuration. Compare the approved commit, fingerprint and object keys with the independent local build receipt. Check all three downloads against the retained local files.
+
+```sh
+set -euo pipefail
+umask 077
+bucket=$(jq -er .bucket archive.json)
+test "$bucket" = "$LARANJA_BUILD_BUCKET"
+test "$(jq -er .head build.json)" = "$APPROVED_COMMIT"
+test "$(jq -er .fingerprint build.json)" = "$FINGERPRINT"
+test "$(jq -er .manifestKey archive.json)" = "self/builds/$FINGERPRINT.json"
+test "$(jq -er .workerKey archive.json)" = "self/sha256/$(jq -er .moduleDigest build.json)"
+test "$(jq -er .cliKey archive.json)" = "self/sha256/$(jq -er .cliDigest build.json)"
+wrangler r2 object get "$bucket/self/builds/$FINGERPRINT.json" --remote --file manifest.json
+cmp manifest.json "$(jq -er .manifestPath build.json)"
+wrangler r2 object get "$bucket/$(jq -er .workerKey archive.json)" --remote --file "$site/gateway.mjs"
+wrangler r2 object get "$bucket/$(jq -er .cliKey archive.json)" --remote --file laranja.cli
+cmp "$site/gateway.mjs" "$(jq -er .workerPath build.json)"
+cmp laranja.cli "$(jq -er .cliPath build.json)"
+wrangler deploy --no-bundle --config "$site/wrangler.json"
+terraform -chdir="$site" output -json policy | wrangler secret put ACCESS_POLICY --config "$site/wrangler.json"
+```
+
+Check the uploaded module digest, disabled alternate URLs and anonymous denial at the root, `/p/`, `/p/identity` and `/_release`. Complete reviewer enrolment on the new hostname. Confirm the preview reader can open the dashboard and cannot read production status. Never send live Access credentials to the candidate.
+
+### Announce it on the running dashboard
+
+Use only the original installation’s preview runner credentials and `LARANJA_ORIGIN` for this step. Supply the reviewed proposal and the independently checked HTTPS preview origin without a path.
+
+```sh
+laranja announce-self "$APPROVED_COMMIT" "$FINGERPRINT" change.json https://candidate.example.org --json
+laranja previews
+```
+
+Open the matching Change on the running dashboard. The runner reports the candidate link and both digests. The CLI verifies the served review page on the original gateway. It never contacts the candidate or verifies the operator’s deployment claim. The ticket digest covers the review page alone. Do not register or promote that page as an update. The 24-hour review link can expire while the dedicated hostname remains active. To retire it, remove the candidate route and Worker first, verify the hostname no longer serves it, then revoke its credentials and remove its Access application. Follow the installer’s bucket retention instructions. Scheduling and automatic teardown are future work.
 
 ## One public source
 

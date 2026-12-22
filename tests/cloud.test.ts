@@ -1,11 +1,20 @@
 import { expect, test } from "bun:test";
 
-import { ConfigProvider, Effect, Layer, Schema, Deferred } from "effect";
+import {
+  ConfigProvider,
+  Effect,
+  Layer,
+  Schema,
+  type Brand,
+  Deferred,
+} from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import proposal from "../examples/change.json" with { type: "json" };
-import { sha } from "../src/hosts/build.ts";
+import { image, sha } from "../src/hosts/build.ts";
 import {
+  archivePair,
+  Bucket,
   verifyPreview,
   executeRelease,
   fetchPreviews,
@@ -20,6 +29,7 @@ import {
   Ticket,
   State,
 } from "../src/hosts/release.ts";
+import { SelfManifest } from "../src/hosts/self-build.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
 import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
@@ -767,3 +777,131 @@ test("gateway reads tolerate transient 1104 but never replay a rollback", () =>
       expect(yield* run("rollback", 1)).toEqual({ ok: false, calls: 1 });
     }),
   ));
+
+{
+  type Has<A extends Brand.Brand<"ArchiveBucket">> = A;
+  type Contract = Has<typeof Bucket.Type>;
+  const worker = Buffer.from("gateway");
+  const cli = Buffer.from("native");
+  const manifest = Schema.decodeSync(SelfManifest)({
+    image,
+    head: "a".repeat(40),
+    arch: "arm64",
+    os: "linux",
+    fingerprint: sha("build"),
+    moduleDigest: sha(worker),
+    cliDigest: sha(cli),
+  });
+  test("a bucket is a name, never a URL or object path", () => {
+    expect(Schema.is(Bucket)("abc/123")).toBe(false);
+    const valid: Contract = Bucket.make("abc");
+    expect(Schema.is(Bucket)(valid)).toBe(true);
+  });
+  for (const scenario of [
+    "success",
+    "public",
+    "custom",
+    "conflict",
+    "lost",
+    "forbidden",
+    "wrong-readback",
+    "oversized",
+  ] as const) {
+    test("archive · " + scenario, () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const writes: string[] = [];
+          let chunks = 0;
+          const objects = new Map<string, Uint8Array>();
+          const client = HttpClient.make((request, url) =>
+            Effect.sync(() => {
+              expect(url.hostname).toBe("api.cloudflare.com");
+              expect(request.headers["authorization"]).toBe("Bearer fake");
+              const reply = (r: Response) =>
+                HttpClientResponse.fromWeb(request, r);
+              if (url.pathname.endsWith("/managed"))
+                return reply(
+                  Response.json({
+                    success: true,
+                    result: { enabled: scenario === "public" },
+                  }),
+                );
+              if (url.pathname.endsWith("/custom"))
+                return reply(
+                  Response.json({
+                    success: true,
+                    result: { domains: scenario === "custom" ? [{}] : [] },
+                  }),
+                );
+              const key = url.pathname.split("/objects/")[1] ?? "";
+              expect(key).toStartWith("self/");
+              if (request.method === "PUT") {
+                expect(request.headers["if-none-match"]).toBe("*");
+                writes.push(key);
+                if (request.body._tag !== "Uint8Array") throw Error("body");
+                objects.set(
+                  key,
+                  scenario === "wrong-readback"
+                    ? Buffer.from("bad")
+                    : request.body.body,
+                );
+                return reply(Response.json({ success: scenario !== "lost" }));
+              }
+              if (scenario === "forbidden")
+                return reply(new Response(null, { status: 403 }));
+              if (scenario === "conflict") return reply(new Response("wrong"));
+              if (scenario === "oversized")
+                return reply(
+                  new Response(
+                    new ReadableStream<Uint8Array>({
+                      pull(controller) {
+                        controller.enqueue(worker);
+                        if (++chunks === 64) controller.close();
+                      },
+                    }),
+                  ),
+                );
+              const existing = objects.get(key);
+              return reply(
+                existing
+                  ? new Response(Buffer.from(existing))
+                  : Response.json(
+                      { success: false, errors: [{ code: 10007 }] },
+                      { status: 404 },
+                    ),
+              );
+            }),
+          );
+          const run = archivePair({ manifest, worker, cli }).pipe(
+            Effect.provideService(HttpClient.HttpClient, client),
+            Effect.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({
+                  CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+                  CLOUDFLARE_API_TOKEN: "fake",
+                  LARANJA_BUILD_BUCKET: "private-builds",
+                }),
+              ),
+            ),
+          );
+          if (scenario === "success") {
+            const result = yield* run;
+            expect(writes).toEqual([
+              "self/sha256/" + manifest.moduleDigest,
+              "self/sha256/" + manifest.cliDigest,
+              "self/builds/" + manifest.fingerprint + ".json",
+            ]);
+            expect(yield* run).toEqual(result);
+            expect(writes.length).toBe(3);
+          } else {
+            expect((yield* Effect.flip(run)).phase).toBe("archive");
+            if (scenario === "oversized") expect(chunks).toBeLessThan(64);
+            expect(writes.length).toBe(
+              scenario === "lost" || scenario === "wrong-readback" ? 1 : 0,
+            );
+          }
+        }),
+      ),
+    );
+  }
+}
