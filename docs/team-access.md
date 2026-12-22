@@ -2,7 +2,7 @@
 
 Each gateway serves **one site** from its own private bucket. Its preview paths and release API require a signed Access application token and a current team grant. The promoted site remains public. All teams with preview access to the site can see its previews. Use separate gateways, audiences and buckets for separate trust boundaries. This does not isolate teams inside a site.
 
-For a new site, [create the Access application and both service identities with Terraform](install-previews.md). The following steps cover manual setup.
+For a new site, [create the Access application and the preview service identities with Terraform](install-previews.md). The following steps cover manual setup.
 
 ## Configure the site
 
@@ -39,7 +39,7 @@ For a new site, [create the Access application and both service identities with 
 | Promote a preview | Viewer or higher | Admin |
 | Roll back | — | Admin |
 
-An action must be authorised by one team. Grants from different teams cannot be combined for promotion. Use one grant row per team. A missing grant or `null` denies that environment. Production Developer currently has read access only. Humans and agents follow the same rules. A verifier and promoter must be distinct principals. Only a trusted verifier can attest which Git revision it checked. The gateway checks the receipt and stored bytes itself but has no Git checkout. Anyone controlling verifier credentials can assert a candidate SHA directly, so keep them away from repository code, build jobs and preview runners. Use separate credentials and a trusted CLI on a controlled checkout. Give the verifier preview Viewer only. The policy permits a verifier to hold preview publishing grants, so avoid assigning both responsibilities to the same account. This verifies file equivalence only. It does not collect human review or test approvals.
+An action must be authorised by one team. Grants from different teams cannot be combined for promotion. Use one grant row per team. A missing grant or `null` denies that environment. Production Developer currently has read access only. Humans and agents follow the same rules. A verifier and promoter must be distinct principals. Only a trusted verifier can attest which Git revision it checked. The gateway checks the receipt and stored bytes itself but has no Git checkout. Anyone controlling verifier credentials can assert a candidate SHA directly, so keep them away from repository code, build jobs and preview runners. Use separate credentials and a trusted CLI on a controlled checkout. Use Viewer for the verifier’s preview grant. Terraform also gives it production Viewer so it can check the current generation. The policy permits a verifier to hold preview publishing grants, so avoid assigning both responsibilities to the same account. This verifies file equivalence only. It does not collect human review or test approvals.
 
 Omitting `verifiers` disables registration and promotion. The default Terraform preview install intentionally grants neither. Use [the optional Terraform release identities](install-previews.md#enable-verified-promotion) or manage the verifier and administrator in the Access application and your protected Worker policy yourself. Removing a verifier from `verifiers` blocks new promotions using that identity’s evidence while the grant is absent. Restoring it can reactivate unexpired evidence at the same generation. After compromise, revoke the credential and grant, then provision a different principal. Revoking a login alone does not remove a policy grant.
 

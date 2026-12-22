@@ -40,6 +40,7 @@ run "verified_promotion" {
   }
   assert {
     condition = (
+      keys(output.token_expiry) == keys(cloudflare_zero_trust_access_service_token.client) &&
       output.credentials == run.first_login.credentials &&
       toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for client in cloudflare_zero_trust_access_service_token.client : client.id])
     )
@@ -78,6 +79,7 @@ run "return_to_preview_only" {
   variables { reviewer_subject = "example-subject" }
   assert {
     condition = (
+      keys(output.token_expiry) == keys(cloudflare_zero_trust_access_service_token.client) &&
       output.credentials == run.first_login.credentials &&
       toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for client in cloudflare_zero_trust_access_service_token.client : client.id])
     )
