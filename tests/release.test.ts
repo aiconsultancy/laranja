@@ -1,19 +1,20 @@
 import { expect, test } from "bun:test";
 
 import { type Brand, Schema } from "effect";
-import {
-  generateKeyPair,
-  SignJWT,
-  customFetch,
-  exportJWK,
-  type JWTPayload,
-} from "jose";
+import { generateKeyPair, SignJWT } from "jose";
 
-import { Policy, verifier } from "../src/hosts/access.ts";
+import { Policy } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
-import { gateway, type Store } from "../src/hosts/gateway.ts";
 import { State, Ticket } from "../src/hosts/release.ts";
-
+import {
+  fixture,
+  sign,
+  issuer,
+  audience,
+  owner,
+  worker,
+  policy,
+} from "./site-fixture.ts";
 type Has<T extends string, V extends Brand.Brand<T>> = V;
 export type Contract = [
   Has<"TeamId", (typeof Policy.Type.members)[number]["team"]>,
@@ -25,103 +26,6 @@ export type Contract = [
   Has<"PreviewKey", typeof Ticket.Type.key>,
   Has<"PreviewExpiry", typeof Ticket.Type.expires>,
 ];
-const keys = await generateKeyPair("RS256");
-const jwk = await exportJWK(keys.publicKey);
-const issuer = "https://test.cloudflareaccess.com",
-  audience = "a".repeat(64);
-const policy: typeof Policy.Encoded = {
-  issuer,
-  audience,
-  members: [
-    { principal: "user:owner", team: "ops" },
-    { principal: "user:reader", team: "review" },
-    { principal: "service:bot.access", team: "build" },
-    { principal: "user:prod", team: "prod" },
-    { principal: "user:prod", team: "review" },
-  ],
-  grants: [
-    { team: "ops", preview: "Admin", production: "Admin" },
-    { team: "review", preview: "Viewer", production: null },
-    { team: "build", preview: "Developer", production: "Viewer" },
-    { team: "prod", preview: null, production: "Admin" },
-  ],
-};
-const sign = (sub: string, claims: JWTPayload = {}) =>
-  new SignJWT({
-    type: "app",
-    sub,
-    iss: issuer,
-    aud: [audience],
-    iat: Math.floor(Date.now() / 1000),
-    exp: Math.floor(Date.now() / 1000) + 3600,
-    ...(sub ? { email: "owner@example.org" } : { common_name: "bot.access" }),
-    ...claims,
-  })
-    .setProtectedHeader({ alg: "RS256", kid: "test" })
-    .sign(keys.privateKey);
-const owner = await sign("owner");
-const worker = gateway(
-  verifier({
-    [customFetch]: async (url) => {
-      expect(url).toBe(issuer + "/cdn-cgi/access/certs");
-      return Response.json({ keys: [{ ...jwk, kid: "test" }] });
-    },
-  }),
-);
-function fixture() {
-  const values = new Map<string, string>();
-  const STORE: Store = {
-    async get(key) {
-      const value = values.get(key);
-      return value === undefined
-        ? null
-        : { etag: sha(value), text: async () => value };
-    },
-    async put(key, value, { onlyIf }) {
-      const old = values.get(key);
-      if (
-        old === undefined
-          ? !("etagDoesNotMatch" in onlyIf)
-          : !("etagMatches" in onlyIf) || sha(old) !== onlyIf.etagMatches
-      )
-        return null;
-      values.set(key, value);
-      return {};
-    },
-  };
-  const env = { STORE, ACCESS_POLICY: JSON.stringify(policy) };
-  const call = (path: string, body?: unknown, token = owner, marker = true) => {
-    const headers = new Headers({
-      authorization: "Bearer " + "a".repeat(64),
-      "Cf-Access-Authenticated-User-Email": "owner@example.org",
-    });
-    if (token) headers.set("Cf-Access-Jwt-Assertion", token);
-    if (marker) headers.set("X-Laranja-Command", "1");
-    if (body)
-      headers.set("Content-Length", String(JSON.stringify(body).length));
-    return worker.fetch(
-      new Request(
-        "https://example.com" + path,
-        body
-          ? { method: "POST", headers, body: JSON.stringify(body) }
-          : { headers },
-      ),
-      env,
-    );
-  };
-  const send = (body: unknown, token?: string) =>
-    call("/_release", body, token);
-  const stage = async (html: string) => {
-    const response = await send({
-      action: "preview",
-      html: Buffer.from(html).toString("base64"),
-      css: null,
-      artifactDigest: sha("index.html " + sha(html) + "\n"),
-    });
-    return Schema.decodeUnknownSync(Ticket)(await response.json());
-  };
-  return { env, values, call, send, stage };
-}
 test("persistent snapshots, racing promotions and one-step rollback", async () => {
   const { stage, call, send, values } = fixture();
   const a = await stage("first"),
@@ -336,4 +240,205 @@ test("automatic delivery reuses one expiring ticket per agreement and artefact u
   ).not.toBe(renewed.key);
   expect((await send({ ...cmd, submission: "bad" })).status).toBe(400);
   expect((await call("/")).status).toBe(404);
+});
+
+test("the private dashboard and MCP share checked receipts, never production authority", async () => {
+  const { call, send, values } = fixture();
+  const reader = await sign("reader"),
+    bot = await sign("");
+  const proposalDigest = "c".repeat(64),
+    root = "<script>bad</script>";
+  const artifactDigest = sha("index.html " + sha("a") + "\n");
+  const staged = await send(
+    {
+      action: "preview",
+      html: "YQ==",
+      css: null,
+      artifactDigest,
+      submission: sha(proposalDigest + "\0" + root),
+    },
+    bot,
+  );
+  const ticket = Schema.decodeUnknownSync(Ticket)(await staged.json());
+  const record = {
+    action: "record",
+    receipt: {
+      ...ticket,
+      changeId: "CH-12",
+      version: 1,
+      proposalDigest,
+      head: "1".repeat(40),
+      root,
+    },
+  };
+  const rpc = (method: string, params: unknown = {}, token = bot) =>
+    call("/p/mcp", { jsonrpc: "2.0", id: 1, method, params }, token);
+  const list = () =>
+    rpc("tools/call", { name: "list_previews", arguments: {} });
+  expect((await call("/p/", undefined, "")).status).toBe(403);
+  expect((await rpc("tools/list", {}, "")).status).toBe(403);
+  expect((await send(record, reader)).status).toBe(403);
+  expect(
+    (
+      await send(
+        { ...record, receipt: { ...record.receipt, root: "other" } },
+        bot,
+      )
+    ).status,
+  ).toBe(409);
+  expect((await send(record, bot)).status).toBe(200);
+  expect((await send(record, bot)).status).toBe(200);
+  const page = await call("/p/", undefined, reader);
+  expect(page.headers.get("cache-control")).toBe("no-store");
+  const html = await page.text();
+  expect(html).toContain("CH-12");
+  expect(html).toContain("/p/" + ticket.key + "/");
+  expect(html).not.toContain("<script>");
+  expect(
+    await (
+      await rpc("initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      })
+    ).text(),
+  ).toContain("protocolVersion");
+  expect(await (await rpc("tools/list")).text()).toContain("list_previews");
+  expect(await (await rpc("tools/call", { name: "promote" })).text()).toContain(
+    "-32602",
+  );
+  const rows = await (await list()).text();
+  expect(rows).toContain("https://example.com/p/" + ticket.key + "/");
+  expect(rows).toContain(record.receipt.head);
+  expect(values.has("release")).toBe(false);
+  expect(
+    await (
+      await rpc("tools/call", {
+        name: "list_previews",
+        arguments: { action: "promote" },
+      })
+    ).text(),
+  ).toContain("-32602");
+  const submit = (head: string) =>
+    send({ action: "record", receipt: { ...record.receipt, head } }, bot);
+  const heads = ["2".repeat(40), "3".repeat(40)];
+  const responses = await Promise.all(heads.map(submit));
+  for (const response of responses)
+    expect([200, 409]).toContain(response.status);
+  for (const head of heads) expect((await submit(head)).status).toBe(200);
+  const updated = await (await list()).text();
+  for (const head of heads) expect(updated).toContain(head);
+  for (let i = 4; i <= 13; i++)
+    expect((await submit(i.toString(16).repeat(40))).status).toBe(200);
+  const bounded = await (await list()).text();
+  expect(bounded).not.toContain(record.receipt.head);
+  expect(bounded).toContain("d".repeat(40));
+  values.delete("previews/" + ticket.key);
+  expect(await (await list()).text()).not.toContain(ticket.key);
+  expect(await (await call("/p/")).text()).not.toContain(ticket.key);
+});
+test("a fresh installation can enrol its first viewer without granting access to the first visitor", async () => {
+  const { env, call, values } = fixture();
+  const user = await sign("fresh"),
+    path = "/p/identity";
+  env.ACCESS_POLICY = "";
+  expect((await call(path, undefined, user)).status).toBe(403);
+  env.ACCESS_POLICY = JSON.stringify({ ...policy, members: [] });
+  expect((await call(path, undefined, "")).status).toBe(403);
+  expect(
+    (await call(path, undefined, await sign("fresh", { aud: "wrong" }))).status,
+  ).toBe(403);
+  expect(await (await call(path, undefined, user)).json()).toEqual({
+    principal: "user:fresh",
+    read: false,
+    publish: false,
+  });
+  expect((await call("/p/", undefined, user)).status).toBe(403);
+  expect(
+    (
+      await call(
+        "/p/mcp",
+        { jsonrpc: "2.0", method: "tools/list", id: 2 },
+        user,
+      )
+    ).status,
+  ).toBe(403);
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    members: [{ principal: "user:fresh", team: "review" }],
+  });
+  expect(await (await call(path, undefined, user)).json()).toEqual({
+    principal: "user:fresh",
+    read: true,
+    publish: false,
+  });
+  expect(await (await call("/p/", undefined, user)).text()).toContain(
+    "No active previews",
+  );
+  expect(values.size).toBe(0);
+});
+
+test("MCP rejects foreign browser origins and invalid transports before storage", async () => {
+  const { env } = fixture();
+  const request = (origin: string, version = "2025-11-25", body = "{}") =>
+    worker.fetch(
+      new Request("https://example.com/p/mcp", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": owner,
+          origin,
+          "MCP-Protocol-Version": version,
+          "content-type": "application/json",
+          "content-length": String(body.length),
+        },
+        body,
+      }),
+      env,
+    );
+  expect((await request("https://elsewhere.example.org")).status).toBe(403);
+  expect(
+    (
+      await request(
+        "https://example.com",
+        "bad",
+        JSON.stringify({ jsonrpc: "2.0", method: "ping", id: 2 }),
+      )
+    ).status,
+  ).toBe(400);
+  expect(
+    (await request("https://example.com", undefined, "x".repeat(16385))).status,
+  ).toBe(413);
+  expect(
+    (
+      await request(
+        "https://example.com",
+        undefined,
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      )
+    ).status,
+  ).toBe(202);
+});
+test("MCP accepts lengthless JSON but enforces the byte limit and version on notifications", async () => {
+  const { env } = fixture();
+  const request = (body: string, version = "2025-11-25") =>
+    worker.fetch(
+      new Request("https://example.com/p/mcp", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": owner,
+          "MCP-Protocol-Version": version,
+          "content-type": "application/json",
+        },
+        body,
+      }),
+      env,
+    );
+  const notification = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "notifications/initialized",
+  });
+  expect((await request(notification)).status).toBe(202);
+  expect((await request(notification, "unsupported")).status).toBe(400);
+  expect((await request("é".repeat(9000))).status).toBe(413);
+  expect(await (await request("{")).text()).toContain("-32700");
 });

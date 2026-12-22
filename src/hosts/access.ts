@@ -42,6 +42,7 @@ function allows(grant: typeof Grant.Type, action: Action) {
   switch (action) {
     case "read":
       return grant.preview !== null;
+    case "record":
     case "preview":
       return grant.preview === "Developer" || grant.preview === "Admin";
     case "status":
@@ -118,7 +119,10 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const teams = new Set(
       policy.members.filter((m) => m.principal === who).map((m) => m.team),
     );
-    return (action: Action) =>
-      policy.grants.some((g) => teams.has(g.team) && allows(g, action));
+    return {
+      principal: who,
+      allowed: (action: Action) =>
+        policy.grants.some((g) => teams.has(g.team) && allows(g, action)),
+    };
   });
 };

@@ -1,0 +1,108 @@
+terraform {
+  required_version = ">= 1.9"
+  required_providers {
+    cloudflare = { source = "cloudflare/cloudflare", version = "5.30.0" }
+  }
+}
+variable "account_id" {
+  type = string
+  validation {
+    condition     = can(regex("^[a-f0-9]{32}$", var.account_id))
+    error_message = "Supply the target Cloudflare account ID."
+  }
+}
+variable "host" {
+  type = string
+  validation {
+    condition     = length(var.host) <= 253 && can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", var.host))
+    error_message = "Use a dedicated DNS hostname without paths, wildcards or scheme."
+  }
+}
+variable "team" {
+  type = string
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.team))
+    error_message = "Enter your Zero Trust team slug."
+  }
+}
+variable "reviewer_email" {
+  type = string
+  validation {
+    condition     = can(regex("^[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$", var.reviewer_email))
+    error_message = "Use a single reviewer email."
+  }
+}
+variable "reviewer_subject" {
+  type    = string
+  default = null
+  validation {
+    condition     = var.reviewer_subject == null || can(regex("^[a-zA-Z0-9_-]{1,128}$", var.reviewer_subject))
+    error_message = "Use the verified Access subject, never an email, session or token."
+  }
+}
+locals {
+  name = "laranja-${substr(sha256(var.host), 0, 16)}"
+}
+resource "cloudflare_r2_bucket" "site" {
+  account_id    = var.account_id
+  name          = local.name
+  force_destroy = false
+  lifecycle { prevent_destroy = true }
+}
+resource "cloudflare_zero_trust_access_service_token" "client" {
+  for_each   = toset(["runner", "reader"])
+  account_id = var.account_id
+  name       = "${local.name}-${each.key}"
+  duration   = "2160h"
+}
+resource "cloudflare_zero_trust_access_application" "site" {
+  account_id   = var.account_id
+  type         = "self_hosted"
+  name         = local.name
+  domain       = "${var.host}/p/*"
+  destinations = [for path in ["p/*", "_release"] : { type = "public", uri = "${var.host}/${path}" }]
+  policies = [
+    { name = "Preview services", precedence = 1, decision = "non_identity", include = [for token in cloudflare_zero_trust_access_service_token.client : { service_token = { token_id = token.id } }] },
+    { name = "Reviewer", precedence = 2, decision = "allow", include = [{ email = { email = var.reviewer_email } }] }
+  ]
+}
+output "policy" {
+  sensitive = true
+  value = {
+    issuer   = "https://${var.team}.cloudflareaccess.com"
+    audience = cloudflare_zero_trust_access_application.site.aud
+    members  = concat([for role, token in cloudflare_zero_trust_access_service_token.client : { principal = "service:${token.client_id}", team = role }], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = "reader" }])
+    grants   = [{ team = "reader", preview = "Viewer", production = null }, { team = "runner", preview = "Developer", production = null }]
+  }
+}
+output "credentials" {
+  sensitive = true
+  value     = { for role, token in cloudflare_zero_trust_access_service_token.client : role => { LARANJA_CLIENT_ID = token.client_id, LARANJA_CLIENT_SECRET = token.client_secret, LARANJA_ORIGIN = "https://${var.host}" } }
+}
+output "wrangler" {
+  value = {
+    name                = local.name
+    account_id          = var.account_id
+    main                = "gateway.mjs"
+    compatibility_date  = "2026-01-01"
+    compatibility_flags = ["nodejs_compat"]
+    workers_dev         = false
+    preview_urls        = false
+    routes              = [{ pattern = var.host, custom_domain = true }]
+    r2_buckets          = [{ binding = "STORE", bucket_name = cloudflare_r2_bucket.site.name }]
+  }
+}
+
+resource "cloudflare_r2_bucket_lifecycle" "tickets" {
+  account_id  = var.account_id
+  bucket_name = cloudflare_r2_bucket.site.name
+  rules = [for prefix in ["automatic/", "previews/"] : {
+    id                        = "expire-${trimsuffix(prefix, "/")}"
+    enabled                   = true
+    conditions                = { prefix = prefix }
+    delete_objects_transition = { condition = { type = "Age", max_age = 172800 } }
+  }]
+}
+output "token_expiry" {
+  value = { for role, token in cloudflare_zero_trust_access_service_token.client : role => token.expires_at }
+}

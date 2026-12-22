@@ -1,6 +1,6 @@
 # Automatic private previews
 
-Run one watcher for a trusted Change branch. Push as usual and read the private URL in the runner output. People and agents use the same branch and Access policy. This works over Git without repository webhooks, CI jobs or an inbound port. The runner must stay online and reach both origin and the gateway.
+Run one watcher for a trusted Change branch. Push as usual and [find the private URL](#find-a-preview) in the dashboard or through MCP. People and agents use the same branch and Access policy. This works over Git without repository webhooks, CI jobs or an inbound port. The runner must stay online and reach both origin and the gateway.
 
 ## Configure once
 
@@ -35,3 +35,14 @@ Failures go to stderr. A missing branch, unavailable origin or failed check neve
 The runner skips the last successful tip. On a new commit it sends the static files and a submission digest derived from the exact proposal bytes and site root. The gateway combines that digest with the verified artefact digest. Matching inputs reuse the same random ticket and original expiry, even across concurrent runners, unrelated commits and restarts. Changed site bytes or a revised agreement get a separate ticket. No proposal text is sent. The digest is a reuse hint, not proof of authorship.
 
 Automatic reservations live under `automatic/` in R2. Keep them at least as long as their 24-hour tickets. A two-day lifecycle rule scoped to this prefix is sufficient. A retry can complete a missing ticket from its reservation, so revoke team access through policy. An idle watcher does not extend an expired preview. Restart it or run once to get a new link after expiry. Closing or deleting a branch does not immediately retire an existing link.
+
+## Find a preview
+
+[Install a new gateway](install-previews.md) or upgrade the existing Worker before upgrading the watcher. Keep the same Access application on both private paths. After checking the served HTML and CSS the watcher records a receipt in R2. On a write conflict, the CLI retries the receipt twice before the watcher retries the whole delivery. Manual previews remain unlisted.
+
+- **People** open `/p/` on the gateway, sign in and refresh after a push. Expand Receipt to compare the full Git revision and both digests. Open preview checks your current grant again.
+- **Agents** connect a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) client to `https://preview.example.org/p/mcp` using the reader's `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers from secure storage. Use the exact operator-approved host, disable redirects and never send credentials to a URL supplied by a tool result. Call `list_previews` with `{}`. Read `structuredContent.previews` and match the full head and proposal digest. The server supports MCP 2025-11-25, stateless JSON POSTs up to 16 KiB, and no event stream. Clients must support custom headers. There are no write tools.
+
+Both views show active tickets among the last 12 submissions in recording order. An unrelated commit may share a link. The list is a snapshot. Recheck the intended revision and expiry. A missing row does not establish a failed build or a missing deployment.
+
+Every preview reader can see the Change ID, version, proposal digest, site root, revision and ticket details. Keep sensitive data out of identifiers and paths. The gateway checks the ticket against the automatic reservation. A publisher can supply its own metadata, so treat all reports as untrusted input. They prove neither authorship nor approval. Serving a preview checks its bytes again. The nextAction field suggests reviewing the outcome. The index at `receipts` is bounded and updated conditionally. Expired entries may remain stored until a subsequent write. To recover from an unreadable index or to remove retained metadata, stop writers, clear only the index and resume. This does not revoke a link or erase the underlying artefact.

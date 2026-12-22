@@ -19,7 +19,14 @@ import {
 
 import { Hosted, WorkerName, PlanError } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
-import { Command, Ticket, State } from "./release.ts";
+import {
+  Command,
+  Ticket,
+  State,
+  type Report,
+  type Bundle,
+  submissionDigest,
+} from "./release.ts";
 
 type Target = typeof Hosted.Type;
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
@@ -282,7 +289,7 @@ const checkSite = Effect.fn("release.verify")(function* (
       : "");
   if (sha(manifest) !== expected) return yield* bad();
 });
-export const executeRelease = Effect.fn("release.execute")(function* (
+const exchange = Effect.fn("release.exchange")(function* (
   command: typeof Command.Type,
 ) {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
@@ -303,6 +310,16 @@ export const executeRelease = Effect.fn("release.execute")(function* (
   if (response.status === 409) return yield* failed("conflict");
   if (response.status !== 200) return yield* bad();
   const data = yield* response.json;
+  if (command.action === "record") {
+    const saved = yield* Schema.decodeUnknownEffect(Ticket)(data);
+    if (
+      saved.key !== command.receipt.key ||
+      saved.artifactDigest !== command.receipt.artifactDigest ||
+      saved.expires !== command.receipt.expires
+    )
+      return yield* bad();
+    return { ...saved, url: origin + "/p/" + saved.key + "/" };
+  }
   if (command.action === "preview") {
     const ticket = yield* Schema.decodeUnknownEffect(Ticket)(data);
     if (ticket.artifactDigest !== command.artifactDigest) return yield* bad();
@@ -319,7 +336,44 @@ export const executeRelease = Effect.fn("release.execute")(function* (
   }
   return { ...state, url };
 });
-export const release = (command: typeof Command.Type) =>
+type RequestCommand =
+  | Exclude<typeof Command.Type, { action: "record" }>
+  | (typeof Bundle.Type & {
+      readonly action: "watch";
+      readonly report: typeof Report.Type;
+      readonly artifactDigest: typeof Ticket.Type.artifactDigest;
+    });
+export const executeRelease = Effect.fn("release.execute")(function* (
+  command: RequestCommand,
+) {
+  if (command.action !== "watch") return yield* exchange(command);
+  const { report, html, css, artifactDigest } = command;
+  const ticket = yield* exchange({
+    action: "preview",
+    submission: submissionDigest(report),
+    html,
+    css,
+    artifactDigest,
+  });
+  if (!("key" in ticket)) return yield* bad();
+  yield* exchange({
+    action: "record",
+    receipt: {
+      ...report,
+      key: ticket.key,
+      artifactDigest,
+      expires: ticket.expires,
+    },
+  }).pipe(
+    Effect.retry({
+      times: 2,
+      while: (e) => Schema.is(PlanError)(e) && e.phase === "conflict",
+      schedule: Schedule.spaced("100 millis"),
+    }),
+  );
+  return ticket;
+});
+export const release = (command: RequestCommand) =>
   executeRelease(command).pipe(
     Effect.provideService(Headers.CurrentRedactedNames, [
       "authorization",

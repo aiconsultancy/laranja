@@ -7,8 +7,9 @@ import proposal from "../examples/change.json" with { type: "json" };
 import { sha } from "../src/hosts/build.ts";
 import { executeRelease, provider } from "../src/hosts/cloud.ts";
 import { publish } from "../src/hosts/publish.ts";
-import { State } from "../src/hosts/release.ts";
+import { Report, Ticket, State } from "../src/hosts/release.ts";
 import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
+import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
 const bytes = Buffer.from("bundled");
 const receipt = Schema.decodeUnknownSync(BuildReceipt)({
@@ -279,3 +280,90 @@ for (const actor of ["user", "agent", "mixed", "none"] as const) {
     ),
   );
 }
+test("watch verifies served files before recording and retries only a contended receipt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { values, env } = fixture();
+      const bot = yield* Effect.promise(() => sign(""));
+      const report = yield* Schema.decodeEffect(Report)({
+        changeId: "CH-12",
+        version: 1,
+        head: "1".repeat(40),
+        root: "site",
+        proposalDigest: "c".repeat(64),
+      });
+      let corrupt = true;
+      const paths: string[] = [];
+      const client = HttpClient.make((req, url) =>
+        Effect.promise(async () => {
+          paths.push(url.pathname);
+          const body =
+            req.body._tag === "Uint8Array" ? req.body.text : undefined;
+          const headers = new Headers(req.headers);
+          headers.set("Cf-Access-Jwt-Assertion", bot);
+          if (body)
+            headers.set(
+              "Content-Length",
+              String(new TextEncoder().encode(body).length),
+            );
+          const response = await siteGateway.fetch(
+            new Request(url.href, {
+              headers,
+              method: req.method,
+              ...(body ? { body } : {}),
+            }),
+            env,
+          );
+          return HttpClientResponse.fromWeb(
+            req,
+            corrupt && req.method === "GET" && response.status === 200
+              ? new Response("wrong")
+              : response,
+          );
+        }),
+      );
+      const layer = Layer.merge(
+        Layer.succeed(HttpClient.HttpClient, client),
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            LARANJA_ORIGIN: "https://example.com",
+            LARANJA_CLIENT_ID: "bot.access",
+            LARANJA_CLIENT_SECRET: "test-only",
+          }),
+        ),
+      );
+      const attempt = executeRelease({
+        action: "watch",
+        report,
+        artifactDigest: Ticket.fields.artifactDigest.make(
+          sha("index.html " + sha("a") + "\n"),
+        ),
+        html: "YQ==",
+        css: null,
+      }).pipe(Effect.provide(layer));
+      yield* Effect.flip(attempt);
+      expect(paths).toHaveLength(3);
+      expect(values.has("receipts")).toBe(false);
+      corrupt = false;
+      paths.length = 0;
+      const put = env.STORE.put.bind(env.STORE);
+      let busy = true;
+      env.STORE.put = async (key, body, options) => {
+        if (key === "receipts" && busy) {
+          busy = false;
+          return null;
+        }
+        return put(key, body, options);
+      };
+      const result = yield* attempt;
+      if (!("key" in result)) return yield* Effect.die("Missing ticket");
+      expect(paths).toEqual([
+        "/_release",
+        "/p/" + result.key + "/",
+        "/p/" + result.key + "/styles.css",
+        "/_release",
+        "/_release",
+      ]);
+      expect(values.get("receipts")).toContain(report.head);
+    }),
+  ));

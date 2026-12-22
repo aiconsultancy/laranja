@@ -18,7 +18,7 @@ import { compile, sha as hash, type Asset } from "./build.ts";
 import { release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
 import { publish } from "./publish.ts";
-import { Submission } from "./release.ts";
+import { Report } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
 export const agreement = Effect.fn("preview.agreement")(function* (
@@ -202,10 +202,15 @@ export const persistent = Effect.fn("preview.persistent")(function* (
   format: boolean,
 ) {
   const { head, root, files, artifactDigest } = site;
-  const scope = automatic
-    ? Submission.make(hash(change.proposalDigest + "\0" + root))
+  const report = automatic
+    ? yield* Schema.decodeEffect(Report)({
+        changeId: change.proposal.changeId,
+        version: change.proposal.version,
+        proposalDigest: change.proposalDigest,
+        head,
+        root,
+      }).pipe(Effect.mapError(() => failure("arguments")))
     : undefined;
-
   const [html, css] = files;
   if (
     !html ||
@@ -216,8 +221,7 @@ export const persistent = Effect.fn("preview.persistent")(function* (
     PreviewReceipt.fields.artifactDigest,
   )(artifactDigest).pipe(Effect.mapError(() => failure("asset")));
   const ticket = yield* release({
-    action: "preview",
-    ...(scope ? { submission: scope } : {}),
+    ...(report ? { action: "watch", report } : { action: "preview" }),
     artifactDigest: digest,
     html: Buffer.from(html.bytes).toString("base64"),
     css: css ? Buffer.from(css.bytes).toString("base64") : null,
@@ -226,15 +230,7 @@ export const persistent = Effect.fn("preview.persistent")(function* (
   return yield* Console.log(
     format
       ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
-          ...(automatic
-            ? {
-                changeId: change.proposal.changeId,
-                version: change.proposal.version,
-                proposalDigest: change.proposalDigest,
-              }
-            : change),
-          head,
-          root,
+          ...(report ?? { ...change, head, root }),
           ...ticket,
           nextAction: "review-outcome",
         }).pipe(Effect.mapError(() => failure("output")))

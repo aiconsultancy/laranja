@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
+
 import { Schema } from "effect";
 
-import { PreviewReceipt } from "../preview-plan/index.ts";
+import { PreviewReceipt, Proposal } from "../preview-plan/index.ts";
 
 const { artifactDigest } = PreviewReceipt.fields;
 export const Generation = Schema.Int.check(
@@ -34,7 +36,26 @@ export const Bundle = Schema.Struct({
 export const Submission = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{64}$/),
 ).pipe(Schema.brand("SubmissionDigest"));
+export const Report = Schema.Struct({
+  changeId: Proposal.fields.changeId,
+  version: Proposal.fields.version,
+  proposalDigest: PreviewReceipt.fields.proposalDigest,
+  head: PreviewReceipt.fields.head,
+  root: PreviewReceipt.fields.root.check(Schema.isMaxLength(4096)),
+});
+export const submissionDigest = ({
+  proposalDigest,
+  root,
+}: typeof Report.Type) =>
+  Submission.make(
+    createHash("sha256")
+      .update(proposalDigest + "\0" + root)
+      .digest("hex"),
+  );
+export const Receipt = Schema.Struct({ ...Report.fields, ...Ticket.fields });
+export const Recent = Schema.Array(Receipt).check(Schema.isMaxLength(12));
 export const Command = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("record"), receipt: Receipt }),
   Schema.Struct({
     action: Schema.Literal("preview"),
     artifactDigest,

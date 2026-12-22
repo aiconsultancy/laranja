@@ -6,3 +6,8 @@ node_modules/
 .local/
 tests/.effect-fence-tmp/
 .agents/skills/effect-project-template/
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfvars.json
+*.tfplan

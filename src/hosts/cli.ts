@@ -97,6 +97,7 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
       ? { action }
       : { action, ...(key ? { key } : {}), generation: Number(n) },
   ).pipe(Effect.mapError(invalid));
+  if (command.action === "record") return yield* invalid();
   const state = yield* release(command);
   if (!("current" in state)) return yield* invalid();
   const line = yield* Schema.encodeEffect(
