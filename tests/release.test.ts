@@ -81,7 +81,10 @@ test("reuse one bundle and fail closed on corruption or expiry", async () => {
   expect(
     [...values.keys()].filter((k) => k.startsWith("assets/")),
   ).toHaveLength(1);
-  values.set("previews/" + a.key, JSON.stringify({ ...a, expires: 1 }));
+  values.set(
+    "previews/" + a.key,
+    JSON.stringify({ ...a.register.receipt, expires: 1 }),
+  );
   expect((await send(a.promote)).status).toBe(410);
   expect((await send({ ...a.promote, key: b.key })).status).toBe(412);
   const slot = [...values.keys()].find((k) => k.startsWith("automatic/"));
@@ -609,4 +612,32 @@ test("legacy live bytes stay available but cannot become a rollback target witho
   values.delete("verified/" + a.promote.evidence);
   expect((await send({ action: "rollback", generation: 5 })).status).toBe(412);
   expect(await (await call("/")).text()).toBe("latest");
+});
+
+test("receipt eviction after admission cannot redirect an in-flight conditional release", async () => {
+  const { env, verified, values, send, call } = fixture();
+  const a = await verified("admitted", 0);
+  const put = env.STORE.put.bind(env.STORE);
+  env.STORE.put = async (key, body, options) => {
+    if (key === "release") values.set("receipts", "[]");
+    return put(key, body, options);
+  };
+  expect((await send(a.promote)).status).toBe(200);
+  expect(values.get("receipts")).toBe("[]");
+  expect(await (await call("/")).text()).toBe("admitted");
+});
+
+test("duplicate receipt rows and a deleted ticket block both registration and promotion at the current generation", async () => {
+  const { verified, send, values } = fixture();
+  const a = await verified("unique", 0);
+  const check = await sign("check");
+  const row = a.register.receipt;
+  values.set("receipts", JSON.stringify([row, row]));
+  expect((await send(a.register, check)).status).toBe(412);
+  expect((await send(a.promote)).status).toBe(412);
+  values.set("receipts", JSON.stringify([row]));
+  values.delete("previews/" + a.key);
+  expect((await send(a.register, check)).status).toBe(404);
+  expect((await send(a.promote)).status).toBe(404);
+  expect(values.has("release")).toBe(false);
 });
