@@ -46,16 +46,26 @@ variable "enable_verified_promotion" {
   default     = false
   nullable    = false
 }
+variable "retain_release_tokens" {
+  description = "Temporarily keep detached tokens during promotion shutdown. Set only on an enabled installation when disabling promotion."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !(var.retain_release_tokens && var.enable_verified_promotion)
+    error_message = "Disable promotion before retaining detached tokens."
+  }
+}
 locals {
   preview_roles = {
     reader = { preview = "Viewer", production = null }
     runner = { preview = "Developer", production = null }
   }
-  release_roles = var.enable_verified_promotion ? {
+  release_roles = {
     verifier = { preview = "Viewer", production = "Viewer" }
     operator = { preview = "Viewer", production = "Admin" }
-  } : {}
-  roles = merge(local.preview_roles, local.release_roles)
+  }
+  roles = merge(local.preview_roles, var.enable_verified_promotion ? local.release_roles : {})
   name  = "laranja-${substr(sha256(var.host), 0, 16)}"
 }
 resource "cloudflare_r2_bucket" "site" {
@@ -65,7 +75,7 @@ resource "cloudflare_r2_bucket" "site" {
   lifecycle { prevent_destroy = true }
 }
 resource "cloudflare_zero_trust_access_service_token" "client" {
-  for_each   = local.roles
+  for_each   = var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.roles
   account_id = var.account_id
   name       = "${local.name}-${each.key}"
   duration   = "2160h"
@@ -77,12 +87,12 @@ resource "cloudflare_zero_trust_access_application" "site" {
   domain       = "${var.host}/p/*"
   destinations = [for path in ["p/*", "_release"] : { type = "public", uri = "${var.host}/${path}" }]
   policies = [
-    { name = "Preview services", precedence = 1, decision = "non_identity", include = [for token in cloudflare_zero_trust_access_service_token.client : { service_token = { token_id = token.id } }] },
+    { name = "Preview services", precedence = 1, decision = "non_identity", include = [for token in local.clients : { service_token = { token_id = token.id } }] },
     { name = "Reviewer", precedence = 2, decision = "allow", include = [{ email = { email = var.reviewer_email } }] }
   ]
 }
 locals {
-  clients = cloudflare_zero_trust_access_service_token.client
+  clients = { for role in keys(local.roles) : role => cloudflare_zero_trust_access_service_token.client[role] }
   credentials = { for role, token in local.clients : role => {
     LARANJA_CLIENT_ID     = token.client_id
     LARANJA_CLIENT_SECRET = token.client_secret
