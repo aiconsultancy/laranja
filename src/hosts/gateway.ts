@@ -355,7 +355,10 @@ const register = Effect.fn("gateway.register")(function* (
       evidence,
       prior ? { onlyIf: { etagMatches: prior.etag } } : create,
     );
-    if (!indexed) return error(409);
+    if (!indexed) {
+      const winner = yield* get(store, path);
+      if (!winner || (yield* read(winner)) !== evidence) return error(409);
+    }
   }
   return json({ evidence });
 });
@@ -488,33 +491,36 @@ const dashboardState = Effect.fn("gateway.dashboardState")(function* (
   const { state } = yield* readState(store);
   const offers = yield* Effect.forEach(
     entries,
-    Effect.fn("gateway.offer")(function* (receipt) {
-      if (
-        !actor.allowed("promote") ||
-        (state.currentEvidence && receipt.artifactDigest === state.current)
-      )
-        return;
-      const index = yield* get(store, offerPath(receipt, state.generation));
-      if (!index) return;
-      const evidence = yield* Schema.decodeEffect(EvidenceId)(
-        yield* read(index),
-      );
-      const proof = yield* readEvidence(store, evidence);
-      if (
-        !actor.canVerify(proof.verifier) ||
-        proof.verifier === actor.principal ||
-        proof.generation !== state.generation ||
-        !Schema.toEquivalence(Receipt)(receipt, proof.receipt)
-      )
-        return;
-      return {
-        action: "promote" as const,
-        key: receipt.key,
-        candidateHead: proof.candidateHead,
-        evidence,
-        generation: state.generation,
-      };
-    }),
+    Effect.fn("gateway.offer")(
+      function* (receipt: typeof Receipt.Type) {
+        if (
+          !actor.allowed("promote") ||
+          (state.currentEvidence && receipt.artifactDigest === state.current)
+        )
+          return;
+        const index = yield* get(store, offerPath(receipt, state.generation));
+        if (!index) return;
+        const evidence = yield* Schema.decodeEffect(EvidenceId)(
+          yield* read(index),
+        );
+        const proof = yield* readEvidence(store, evidence);
+        if (
+          !actor.canVerify(proof.verifier) ||
+          proof.verifier === actor.principal ||
+          proof.generation !== state.generation ||
+          !Schema.toEquivalence(Receipt)(receipt, proof.receipt)
+        )
+          return;
+        return {
+          action: "promote" as const,
+          key: receipt.key,
+          candidateHead: proof.candidateHead,
+          evidence,
+          generation: state.generation,
+        };
+      },
+      Effect.orElseSucceed(() => "unavailable" as const),
+    ),
     { concurrency: 4 },
   );
   return { state, offers, canRollback: actor.allowed("rollback") };

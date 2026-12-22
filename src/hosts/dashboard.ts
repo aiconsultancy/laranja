@@ -5,7 +5,7 @@ import { type Recent, type Receipt, Command, type State } from "./release.ts";
 type Promote = Extract<typeof Command.Type, { action: "promote" }>;
 type Production = {
   readonly state: typeof State.Type;
-  readonly offers: readonly (Promote | undefined)[];
+  readonly offers: readonly (Promote | "unavailable" | undefined)[];
   readonly canRollback: boolean;
 };
 function confirmAction(
@@ -44,7 +44,8 @@ function row(
   production: Production | undefined,
   index: number,
 ) {
-  const offer = production?.offers[index];
+  const entry = production?.offers[index];
+  const offer = entry === "unavailable" ? undefined : entry;
   const live =
     production?.state.current === r.artifactDigest &&
     production.state.currentEvidence;
@@ -62,7 +63,7 @@ function row(
  <div><span>Revision</span><code>${r.head.slice(0, 10)}</code></div>
  <div><span>Expires · UTC</span><time datetime="${expiry}">${expiry.slice(5, 16).replace("T", " ")}</time></div>
  <a href="/p/${r.key}/" aria-label="Open preview for ${r.changeId} at ${r.head.slice(0, 10)}">Open preview ↗</a></div>
- <details><summary>Receipt</summary><dl><dt>Git revision</dt><dd>${r.head}</dd><dt>Proposal SHA-256</dt><dd>${r.proposalDigest}</dd><dt>Artefact SHA-256</dt><dd>${r.artifactDigest}</dd></dl></details>${offer ? confirmAction(offer, r.artifactDigest) : ""}</article>`;
+ <details><summary>Receipt</summary><dl><dt>Git revision</dt><dd>${r.head}</dd><dt>Proposal SHA-256</dt><dd>${r.proposalDigest}</dd><dt>Artefact SHA-256</dt><dd>${r.artifactDigest}</dd></dl></details>${entry === "unavailable" ? "<p>Verification unavailable. Refresh to check again.</p>" : ""}${offer ? confirmAction(offer, r.artifactDigest) : ""}</article>`;
 }
 const style = `
 *{box-sizing:border-box}body{margin:0;background:#f8f8f5;color:#20221f;font:15px/1.5 system-ui,sans-serif}

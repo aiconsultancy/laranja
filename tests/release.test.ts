@@ -707,3 +707,36 @@ test("dashboard binds promotion to checked evidence and protects both writes", a
   expect((await submit(again.promote)).status).toBe(403);
   expect(values.has("release")).toBe(true);
 });
+
+test("one unreadable offer leaves rollback and other promotions available", async () => {
+  const { verified, send, call, values } = fixture();
+  await send((await verified("one", 0)).promote);
+  await send((await verified("two", 1)).promote);
+  const broken = await verified("broken", 2);
+  const other = await verified("other", 2);
+  values.delete("verified/" + broken.promote.evidence);
+  const page = await call("/p/");
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  expect(html).toContain("Confirm rollback");
+  expect(html).toContain("Verification unavailable");
+  expect(html).not.toContain(broken.promote.evidence);
+  expect(html).toContain(other.promote.evidence);
+});
+test("simultaneous registration of identical evidence remains idempotent", async () => {
+  const { verified, send, env, values } = fixture();
+  const a = await verified("one", 0);
+  const index = [...values.keys()].find((k) =>
+    k.startsWith("automatic/offers/"),
+  );
+  if (!index) throw new Error("Missing offer");
+  values.delete(index);
+  const put = env.STORE.put.bind(env.STORE);
+  env.STORE.put = async (k, v, o) => {
+    if (k === index) values.set(k, v);
+    return put(k, v, o);
+  };
+  const response = await send(a.register, await sign("check"));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ evidence: a.promote.evidence });
+});
