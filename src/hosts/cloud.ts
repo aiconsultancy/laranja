@@ -35,6 +35,7 @@ import {
   Recent,
   previewList,
 } from "./release.ts";
+import { SelfManifest, type loadPair } from "./self-build.ts";
 
 type Target = typeof Hosted.Type;
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
@@ -248,7 +249,7 @@ const transport = FetchHttpClient.layer.pipe(
   ),
 );
 export const cloud = provider.pipe(Layer.provide(transport));
-const Origin = Schema.String.check(
+export const Origin = Schema.String.check(
   Schema.isPattern(
     /^https:\/\/(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/,
   ),
@@ -541,3 +542,107 @@ export const checkPreview = (
   expected: PreviewInputs,
   registration?: Pick<typeof Registration.Type, "candidateHead" | "generation">,
 ) => connected(verifyPreview(expected, registration), "listing");
+
+export const Bucket = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
+).pipe(Schema.brand("ArchiveBucket"));
+const privateEndpoint = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Struct({ enabled: Schema.Literal(false) }),
+});
+const noDomains = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Struct({ domains: Schema.Tuple([]) }),
+});
+const missing = Schema.Struct({
+  success: Schema.Literal(false),
+  errors: Schema.Tuple([Schema.Struct({ code: Schema.Literal(10007) })]),
+});
+
+const archiveError = () => failed("archive");
+type Pair = Pick<
+  Effect.Success<ReturnType<typeof loadPair>>,
+  "manifest" | "cli" | "worker"
+>;
+
+export const archivePair = Effect.fn("self.archive")(
+  function* ({ manifest, cli, worker }: Pair) {
+    const config = yield* Config.all({
+      account: Config.schema(account, "CLOUDFLARE_ACCOUNT_ID"),
+      token: Config.Redacted("CLOUDFLARE_API_TOKEN"),
+      bucket: Config.schema(Bucket, "LARANJA_BUILD_BUCKET"),
+    });
+    const base =
+      "https://api.cloudflare.com/client/v4/accounts/" +
+      config.account +
+      "/r2/buckets/" +
+      config.bucket;
+    const client = HttpClient.mapRequest(
+      yield* HttpClient.HttpClient,
+      Req.bearerToken(config.token),
+    );
+    const settings = Effect.fn("archive.settings")(function* (suffix: string) {
+      const response = yield* client.get(base + "/domains/" + suffix);
+      if (response.status !== 200) return yield* archiveError();
+      return yield* response.json;
+    });
+    if (
+      !Schema.is(privateEndpoint)(yield* settings("managed")) ||
+      !Schema.is(noDomains)(yield* settings("custom"))
+    )
+      return yield* archiveError();
+    const save = Effect.fn("archive.save")(function* (
+      key: string,
+      bytes: Buffer,
+    ) {
+      const url = base + "/objects/" + key;
+      let response = yield* client.get(url);
+      if (response.status === 404 && Schema.is(missing)(yield* response.json)) {
+        const put = yield* client.execute(
+          Req.put(url).pipe(
+            Req.setHeader("If-None-Match", "*"),
+            Req.bodyUint8Array(bytes, "application/octet-stream"),
+          ),
+        );
+        if (put.status !== 200 || !Schema.is(Success)(yield* put.json))
+          return yield* archiveError();
+        response = yield* client.get(url);
+      }
+      if (
+        response.status !== 200 ||
+        !bytes.equals(Buffer.from(yield* response.arrayBuffer))
+      )
+        return yield* archiveError();
+      return key;
+    });
+    if (
+      sha(worker) !== manifest.moduleDigest ||
+      sha(cli) !== manifest.cliDigest
+    )
+      return yield* archiveError();
+    const workerKey = yield* save(
+      "self/sha256/" + manifest.moduleDigest,
+      worker,
+    );
+    const cliKey = yield* save("self/sha256/" + manifest.cliDigest, cli);
+    const line = yield* Schema.encodeEffect(
+      Schema.fromJsonString(SelfManifest),
+    )(manifest);
+    const manifestKey = yield* save(
+      "self/builds/" + manifest.fingerprint + ".json",
+      Buffer.from(line),
+    );
+    return {
+      ...manifest,
+      bucket: config.bucket,
+      workerKey,
+      cliKey,
+      manifestKey,
+    };
+  },
+  (effect) =>
+    effect.pipe(Effect.timeout("10 minutes"), Effect.mapError(archiveError)),
+);
+
+export const storeArchive = (pair: Pair) =>
+  archivePair(pair).pipe(Effect.provide(transport));

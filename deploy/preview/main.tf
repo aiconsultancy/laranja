@@ -49,6 +49,16 @@ variable "release_operator_subject" {
     error_message = "The operator must match the verified reviewer subject."
   }
 }
+variable "private_candidate" {
+  description = "For a new isolated installation only. Protect the entire hostname and exclude production credentials."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.private_candidate || (!var.enable_verified_promotion && !var.retain_release_tokens && var.release_operator_subject == null)
+    error_message = "A private candidate cannot have production credentials or a release operator."
+  }
+}
 variable "enable_verified_promotion" {
   description = "Create dedicated verifier and production administrator service tokens for this site."
   type        = bool
@@ -93,8 +103,8 @@ resource "cloudflare_zero_trust_access_application" "site" {
   account_id   = var.account_id
   type         = "self_hosted"
   name         = local.name
-  domain       = "${var.host}/p/*"
-  destinations = [for path in ["p/*", "_release"] : { type = "public", uri = "${var.host}/${path}" }]
+  domain       = var.private_candidate ? var.host : "${var.host}/p/*"
+  destinations = [for uri in(var.private_candidate ? [var.host] : ["${var.host}/p/*", "${var.host}/_release"]) : { type = "public", uri = uri }]
   policies = [
     { name = "Preview services", precedence = 1, decision = "non_identity", include = [for token in local.clients : { service_token = { token_id = token.id } }] },
     { name = "Reviewer", precedence = 2, decision = "allow", include = [{ email = { email = var.reviewer_email } }] }

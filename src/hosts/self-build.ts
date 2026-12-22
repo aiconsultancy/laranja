@@ -222,6 +222,51 @@ export const selfDocker = Layer.effect(
   }),
 );
 
+export const loadPair = Effect.fn("self.load")(function* (
+  dir: string,
+  head: typeof Revision.Type,
+  fingerprint: typeof SelfManifest.Type.fingerprint,
+) {
+  const index = join(dir, fingerprint + ".json");
+  const line = yield* Effect.try({
+    try: () => read(index)?.toString() ?? "",
+    catch: corrupt,
+  });
+  const saved = yield* Schema.decodeEffect(codec)(line, {
+    onExcessProperty: "error",
+  }).pipe(Effect.mapError(corrupt));
+  if (saved.head !== head || saved.fingerprint !== fingerprint)
+    return yield* corrupt();
+  const workerPath = join(dir, saved.moduleDigest + ".mjs"),
+    cliPath = join(dir, saved.cliDigest + ".cli");
+  return yield* Effect.try({
+    try: () => {
+      const worker = read(workerPath),
+        cli = read(cliPath, cliLimit);
+      if (
+        !worker ||
+        !cli ||
+        !(lstatSync(cliPath).mode & 0o100) ||
+        sha(worker) !== saved.moduleDigest ||
+        sha(cli) !== saved.cliDigest
+      )
+        throw corrupt();
+      return {
+        manifest: saved,
+        worker,
+        cli,
+        workerPath,
+        cliPath,
+        manifestPath: index,
+      };
+    },
+    catch: corrupt,
+  });
+});
+export const selfDirectory = Effect.try({
+  try: () => join(userInfo().homedir, ".laranja-self-v1"),
+  catch: corrupt,
+});
 export const buildPair = Effect.fn("self.build")(function* (
   dir: string,
   head: typeof Revision.Type,
@@ -275,37 +320,13 @@ export const buildPair = Effect.fn("self.build")(function* (
           catch: corrupt,
         });
       }
-      const line = yield* Effect.try({
-        try: () => read(index)?.toString() ?? "",
-        catch: corrupt,
-      });
-      const saved = yield* Schema.decodeEffect(codec)(line, {
-        onExcessProperty: "error",
-      }).pipe(Effect.mapError(corrupt));
-      if (
-        saved.head !== head ||
-        saved.arch !== arch ||
-        saved.fingerprint !== fingerprint
-      )
-        return yield* corrupt();
-      const workerPath = join(dir, saved.moduleDigest + ".mjs"),
-        cliPath = join(dir, saved.cliDigest + ".cli");
-      return yield* Effect.try({
-        try: () => {
-          const worker = read(workerPath),
-            cli = read(cliPath, cliLimit);
-          if (
-            !worker ||
-            !cli ||
-            !(lstatSync(cliPath).mode & 0o100) ||
-            sha(worker) !== saved.moduleDigest ||
-            sha(cli) !== saved.cliDigest
-          )
-            throw corrupt();
-          return { ...saved, reused, workerPath, cliPath, manifestPath: index };
-        },
-        catch: corrupt,
-      });
+      const { manifest, workerPath, cliPath, manifestPath } = yield* loadPair(
+        dir,
+        head,
+        fingerprint,
+      );
+      if (manifest.arch !== arch) return yield* corrupt();
+      return { ...manifest, reused, workerPath, cliPath, manifestPath };
     }),
   );
 });
@@ -318,10 +339,7 @@ export const selfBuild = Effect.fn("self.command")(function* (
   const arch = yield* Schema.decodeUnknownEffect(Arch)(process.arch).pipe(
     Effect.mapError(failed),
   );
-  const dir = yield* Effect.try({
-    try: () => join(userInfo().homedir, ".laranja-self-v1"),
-    catch: corrupt,
-  });
+  const dir = yield* selfDirectory;
   const inputs = yield* selfInputs(head.value);
   return yield* buildPair(dir, head.value, arch, inputs);
 });

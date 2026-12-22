@@ -11,11 +11,14 @@ import { join } from "node:path";
 
 import { Effect, Layer, Schema, type Brand } from "effect";
 
-import { sha } from "../src/hosts/build.ts";
+import { image, sha } from "../src/hosts/build.ts";
+import { Origin } from "../src/hosts/cloud.ts";
+import { selfCard } from "../src/hosts/self-archive.ts";
 import {
   SelfBuilder,
   SelfManifest,
   buildPair,
+  loadPair,
   unpack,
   selfInputs,
 } from "../src/hosts/self-build.ts";
@@ -41,6 +44,11 @@ test("self builds commit a pair once, verify both on reuse and fail closed on co
       });
       const first = yield* run;
       expect(first.reused).toBe(false);
+      expect(
+        (yield* Effect.flip(
+          loadPair(dir, Revision.make("b".repeat(40)), first.fingerprint),
+        )).phase,
+      ).toBe("store");
       expect(sha(worker)).toBe(first.moduleDigest);
       expect(sha(cli)).toBe(first.cliDigest);
       expect(Schema.is(SelfManifest)({ ...first, cliDigest: "oops" })).toBe(
@@ -109,4 +117,27 @@ test("the builder refuses stale approvals and missing dependency pins before com
       ),
     ),
   );
+});
+
+test("the successor card contains only the approved origin, revision and public digests", () => {
+  const data = SelfManifest.make({
+    head,
+    arch: "arm64",
+    os: "linux",
+    image,
+    fingerprint: SelfManifest.fields.fingerprint.make(sha("build")),
+    moduleDigest: SelfManifest.fields.moduleDigest.make(sha("js")),
+    cliDigest: SelfManifest.fields.cliDigest.make(sha("cli")),
+  });
+  const html = selfCard(data, Origin.make("https://review.example.org"));
+  expect(html).toContain('href="https://review.example.org/p/"');
+  for (const field of [head, data.moduleDigest, data.cliDigest])
+    expect(html).toContain(field);
+  for (const bad of [
+    "http://example.org",
+    "https://example.org/",
+    "https://user@example.org",
+    'https://example.org"><script>',
+  ])
+    expect(Schema.is(Origin)(bad)).toBe(false);
 });
