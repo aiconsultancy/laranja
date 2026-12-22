@@ -641,3 +641,102 @@ test("duplicate receipt rows and a deleted ticket block both registration and pr
   expect((await send(a.promote)).status).toBe(404);
   expect(values.has("release")).toBe(false);
 });
+
+test("dashboard binds promotion to checked evidence and protects both writes", async () => {
+  const { env, verified, call, values, send } = fixture();
+  const first = await verified("live", 0);
+  await send(first.promote);
+  const next = await verified("candidate", 1);
+  const reader = await sign("reader");
+  const page = async (token = owner) =>
+    (await call("/p/", undefined, token)).text();
+  const submit = (
+    cmd: unknown,
+    token = owner,
+    origin = "https://example.com",
+    site = "same-origin",
+  ) => {
+    const body = new URLSearchParams({
+      command: JSON.stringify(cmd),
+    }).toString();
+    return worker.fetch(
+      new Request("https://example.com/p/", {
+        method: "POST",
+        body,
+        headers: {
+          Origin: origin,
+          "Sec-Fetch-Site": site,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Length": String(body.length),
+          "Cf-Access-Jwt-Assertion": token,
+        },
+      }),
+      env,
+    );
+  };
+  const initial = await page();
+  expect(initial).toContain(next.promote.evidence);
+  expect(initial).toContain(next.promote.candidateHead);
+  expect(initial).toContain("Confirm promotion");
+  expect(await page(reader)).not.toContain("<form");
+  expect(await page(reader)).not.toContain(next.promote.evidence);
+  expect(await page(await sign("check"))).not.toContain("<form");
+  expect((await submit(next.promote, reader)).status).toBe(403);
+  expect(
+    (await submit(next.promote, owner, "https://other.example.com")).status,
+  ).toBe(403);
+  expect(
+    (await submit(next.promote, owner, "https://example.com", "cross-site"))
+      .status,
+  ).toBe(403);
+  expect((await submit(next.register)).status).toBe(400);
+  expect((await submit({ ...next.promote, key: first.key })).status).toBe(412);
+  const result = await submit(next.promote);
+  expect(result.status).toBe(303);
+  expect(result.headers.get("location")).toBe("/p/");
+  expect((await submit(next.promote)).status).toBe(409);
+  expect(await page()).toContain("Confirm rollback");
+  const undo = { action: "rollback", generation: 2 };
+  expect((await submit(undo, reader)).status).toBe(403);
+  expect((await submit(undo)).status).toBe(303);
+  expect(await (await call("/")).text()).toBe("live");
+  expect(await page()).not.toContain("Confirm rollback");
+  const again = await verified("fresh", 3);
+  env.ACCESS_POLICY = JSON.stringify({ ...policy, verifiers: [] });
+  expect(await page()).not.toContain("Confirm promotion");
+  expect((await submit(again.promote)).status).toBe(403);
+  expect(values.has("release")).toBe(true);
+});
+
+test("one unreadable offer leaves rollback and other promotions available", async () => {
+  const { verified, send, call, values } = fixture();
+  await send((await verified("one", 0)).promote);
+  await send((await verified("two", 1)).promote);
+  const broken = await verified("broken", 2);
+  const other = await verified("other", 2);
+  values.delete("verified/" + broken.promote.evidence);
+  const page = await call("/p/");
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  expect(html).toContain("Confirm rollback");
+  expect(html).toContain("Verification unavailable");
+  expect(html).not.toContain(broken.promote.evidence);
+  expect(html).toContain(other.promote.evidence);
+});
+test("simultaneous registration of identical evidence remains idempotent", async () => {
+  const { verified, send, env, values } = fixture();
+  const a = await verified("one", 0);
+  const index = [...values.keys()].find((k) =>
+    k.startsWith("automatic/offers/"),
+  );
+  if (!index) throw new Error("Missing offer");
+  values.delete(index);
+  const put = env.STORE.put.bind(env.STORE);
+  env.STORE.put = async (k, v, o) => {
+    if (k === index) values.set(k, v);
+    return put(k, v, o);
+  };
+  const response = await send(a.register, await sign("check"));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ evidence: a.promote.evidence });
+});

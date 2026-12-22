@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Schema, Clock, Effect } from "effect";
 
 import { Principal, verifier } from "./access.ts";
-import { dashboard } from "./dashboard.ts";
+import { dashboard, releaseError } from "./dashboard.ts";
 import { mcp } from "./mcp.ts";
 import {
   EvidenceId,
@@ -12,9 +12,9 @@ import {
   type Submission,
   submissionDigest,
   Recent,
-  type Receipt,
+  Receipt,
   Bundle,
-  type Command,
+  Command,
   type Lookup,
   WireCommand,
   State,
@@ -326,6 +326,13 @@ const validateReceipt = Effect.fn("gateway.validateReceipt")(function* (
   if (r.expires <= (yield* Clock.currentTimeMillis))
     return yield* Effect.fail(error(410));
 });
+// This expiring index only discovers evidence. Promotion still validates the
+// immutable proof and active receipt against the current actor and generation.
+const offerPath = (
+  receipt: typeof Receipt.Type,
+  generation: typeof State.Type.generation,
+) =>
+  "automatic/offers/" + hash([receipt.key, receipt.head, generation].join("/"));
 const register = Effect.fn("gateway.register")(function* (
   store: Store,
   cmd: typeof Registration.Type,
@@ -339,6 +346,20 @@ const register = Effect.fn("gateway.register")(function* (
   const evidence = EvidenceId.make(hash(body));
   if (!(yield* put(store, evidencePath(evidence), body, create)))
     yield* readEvidence(store, evidence);
+  const path = offerPath(cmd.receipt, cmd.generation);
+  const prior = yield* get(store, path);
+  if (!prior || (yield* read(prior)) !== evidence) {
+    const indexed = yield* put(
+      store,
+      path,
+      evidence,
+      prior ? { onlyIf: { etagMatches: prior.etag } } : create,
+    );
+    if (!indexed) {
+      const winner = yield* get(store, path);
+      if (!winner || (yield* read(winner)) !== evidence) return error(409);
+    }
+  }
   return json({ evidence });
 });
 const promote = Effect.fn("gateway.promote")(function* (
@@ -462,6 +483,83 @@ const serve = Effect.fn("gateway.serve")(function* (
     },
   });
 });
+const dashboardState = Effect.fn("gateway.dashboardState")(function* (
+  store: Store,
+  actor: Actor,
+  entries: typeof Recent.Type,
+) {
+  const { state } = yield* readState(store);
+  const offers = yield* Effect.forEach(
+    entries,
+    Effect.fn("gateway.offer")(
+      function* (receipt: typeof Receipt.Type) {
+        if (
+          !actor.allowed("promote") ||
+          (state.currentEvidence && receipt.artifactDigest === state.current)
+        )
+          return;
+        const index = yield* get(store, offerPath(receipt, state.generation));
+        if (!index) return;
+        const evidence = yield* Schema.decodeEffect(EvidenceId)(
+          yield* read(index),
+        );
+        const proof = yield* readEvidence(store, evidence);
+        if (
+          !actor.canVerify(proof.verifier) ||
+          proof.verifier === actor.principal ||
+          proof.generation !== state.generation ||
+          !Schema.toEquivalence(Receipt)(receipt, proof.receipt)
+        )
+          return;
+        return {
+          action: "promote" as const,
+          key: receipt.key,
+          candidateHead: proof.candidateHead,
+          evidence,
+          generation: state.generation,
+        };
+      },
+      Effect.orElseSucceed(() => "unavailable" as const),
+    ),
+    { concurrency: 4 },
+  );
+  return { state, offers, canRollback: actor.allowed("rollback") };
+});
+const submit = Effect.fn("gateway.submit")(function* (
+  request: Request,
+  store: Store,
+  actor: Actor,
+) {
+  const size = Number(request.headers.get("content-length"));
+  if (
+    request.headers.get("Origin") !== new URL(request.url).origin ||
+    request.headers.get("Sec-Fetch-Site") !== "same-origin"
+  )
+    return error(403);
+  if (
+    request.headers.get("Content-Type") !==
+      "application/x-www-form-urlencoded" ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    size > 1024
+  )
+    return error(400);
+  const params = new URLSearchParams(yield* read(request));
+  const parsed = Schema.decodeOption(Schema.fromJsonString(Command))(
+    params.get("command") ?? "",
+    { onExcessProperty: "error" },
+  );
+  if (params.size !== 1 || parsed._tag === "None") return error(400);
+  const cmd = parsed.value;
+  if (cmd.action !== "promote" && cmd.action !== "rollback") return error(400);
+  if (!actor.allowed(cmd.action)) return error(403);
+  const result = yield* run(store, cmd, actor);
+  if (!result.ok) return result;
+  return new Response(null, {
+    status: 303,
+    headers: { ...headers, Location: "/p/" },
+  });
+});
 export function gateway(authorize: ReturnType<typeof verifier>) {
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -486,7 +584,8 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
     env: Bindings,
     path: string,
   ) {
-    const { principal, allowed } = yield* authorize(env.ACCESS_POLICY, request);
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    const { principal, allowed } = actor;
     if (path === "/p/identity" && request.method === "GET")
       return json({
         principal,
@@ -495,9 +594,21 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
       });
     if (!allowed("read")) return error(403);
     if (path === "/p/mcp") return yield* mcp(request, active(env.STORE));
+    if (path === "/p/" && request.method === "POST") {
+      const result = yield* submit(request, env.STORE, actor).pipe(
+        Effect.catch((e) =>
+          Effect.succeed(e instanceof Response ? e : error(503)),
+        ),
+      );
+      return result.status === 303 ? result : releaseError(result.status);
+    }
     if (request.method !== "GET") return error(405);
     const entries = yield* active(env.STORE);
-    return path === "/p/receipts" ? json(entries) : dashboard(entries);
+    if (path === "/p/receipts") return json(entries);
+    const production = allowed("status")
+      ? yield* dashboardState(env.STORE, actor, entries)
+      : undefined;
+    return dashboard(entries, production);
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
