@@ -44,11 +44,13 @@ export const withCandidateCheck = Effect.fnUntraced(function* <E>(
       Ref.set(stage, checkpoint),
     ),
     Effect.timeout("25 seconds"),
+    // New hostnames can return errors while the edge configuration propagates.
     Effect.retry({
       while: (e) => !Schema.is(PlanError)(e) || e.phase !== "privacy",
-      times: 5,
-      schedule: Schedule.spaced("4 seconds"),
+      times: 12,
+      schedule: Schedule.spaced("8 seconds"),
     }),
+    Effect.timeout("2 minutes"),
     Effect.mapError((e) =>
       Schema.is(PlanError)(e) && e.phase === "privacy"
         ? e

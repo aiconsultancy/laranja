@@ -52,8 +52,10 @@ The CLI prints JSON results to stdout and progress to stderr. Append `--once` fo
 
 1. Resolve the exact origin ref and fetch its objects without checking out candidate code. Use the [managed builder](self-release.md#build-a-candidate-locally) to compile the Worker and native CLI, then verify both and the manifest in R2. The operator uploads the same local Worker bytes verified against R2.
 2. Recheck the tip and save a lease before provisioning. Each lease gets a fresh hostname and separate resources. Terraform orders the Access gate before the route. The gateway checks JWTs from first upload. The operator disables alternate Worker URLs before attaching the route and verifies that setting before publication. Only the enrolled reviewer and a short-lived, candidate-only service identity get Viewer access.
-3. Compare the deployed module to the build digest. Check anonymous denial, the probe identity, dashboard and denial of production status. A confirmed privacy violation starts retirement immediately. Transient verification errors get bounded retries before teardown. Recheck the branch and expiry before announcing. No production credential goes to the candidate.
+3. Compare the deployed module to the build digest. Check anonymous denial, the probe identity, dashboard and denial of production status. A confirmed privacy violation starts retirement immediately. If a new hostname returns transient errors, the runner repeats only the verification checks. It waits eight seconds between attempts, with up to 13 attempts, 25 seconds per attempt and a two-minute overall deadline. A short lease can still expire during verification. Recheck the branch and expiry before announcing. No production credential goes to the candidate.
 4. An unchanged live head reuses the lease. A changed tip retires the old deployment before the following poll builds its successor. A retired head stays retired until the tip changes. The original dashboard’s static review ticket has its own 24-hour lifetime. It may still list a removed preview. The ticket gives no authority to update Laranja.
+
+These limits belong to the running CLI. A new build uses the installed runner’s verification policy until the [runner update](runner-updates.md) completes.
 
 ## Stop and recover
 
@@ -61,7 +63,7 @@ Stop the supervisor, then run the same command with `--retire` for immediate rem
 
 The runner persists progress in `lease.json`. On interruption, rerun with the original trusted directory. An interrupted apply defaults to retirement on recovery. A completed apply with recorded IDs can resume verification. Check stderr for the failing Terraform step and inspect the private per-preview Terraform state if provisioning or teardown stalls. Keep the state and credentials until removal is confirmed. The runner removes its generated working directory after verified removal. Retain the root lease file. Never force-delete a non-empty bucket. Inspect any unexpected data and preserve it before retrying. If a provider write succeeded without saving state, reconcile ownership using the lease nonce and provider records before importing the resource or removing it manually. Never import an unrelated site.
 
-If candidate verification exhausts its retries, the runner names the last failed check on stderr before retirement. A privacy failure still stops immediately. The label identifies where to start investigating. It cannot establish the root cause.
+If candidate verification exhausts its retries or reaches the deadline, the runner names the last failed check on stderr before retirement. A privacy failure still stops immediately. The label identifies where to start investigating. It cannot establish the root cause.
 
 | Check | Inspect |
 | --- | --- |
