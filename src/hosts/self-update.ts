@@ -11,14 +11,12 @@ import {
   updateCloud,
   updateTransport,
 } from "./cloud.ts";
+import { gatewayVersionBinding, uuid, Version } from "./gateway-version.ts";
 import { remoteHead } from "./git.ts";
 import { SelfManifest, loadPair } from "./self-build.ts";
 import { Lease, singleRunner } from "./successor.ts";
 
-const uuid = Schema.String.check(
-  Schema.isPattern(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/),
-);
-export const Version = uuid.pipe(Schema.brand("GatewayVersion"));
+export { Version } from "./gateway-version.ts";
 const generation = uuid.pipe(Schema.brand("GatewayDeployment"));
 const worker = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
   Schema.brand("GatewayId"),
@@ -53,7 +51,32 @@ const module = Schema.Struct({
   content_base64: Schema.NonEmptyString,
   content_type: Schema.String,
 });
-const bundle = Schema.Struct({
+const VersionMetadataBinding = Schema.Struct({
+  name: Schema.Literal(gatewayVersionBinding),
+  type: Schema.Literal("version_metadata"),
+});
+const bindings = Schema.Array(
+  Schema.Union([
+    Schema.Struct({
+      name: Schema.Literal("ACCESS_POLICY"),
+      type: Schema.Literal("secret_text"),
+    }),
+    Schema.Struct({
+      name: Schema.Literal("STORE"),
+      type: Schema.Literal("r2_bucket"),
+      bucket_name: Bucket,
+    }),
+    VersionMetadataBinding,
+  ]),
+).check(
+  Schema.makeFilter(
+    (entries) =>
+      new Set(entries.map((entry) => entry.name)).size === entries.length &&
+      entries.some((entry) => entry.name === "STORE") &&
+      entries.some((entry) => entry.name === "ACCESS_POLICY"),
+  ),
+);
+export const GatewayBundle = Schema.Struct({
   id: Version,
   usage_model: Schema.Literal("standard"),
   limits: Schema.optionalKey(Schema.Never),
@@ -63,20 +86,13 @@ const bundle = Schema.Struct({
   compatibility_date: Schema.Literal("2026-01-01"),
   compatibility_flags: Schema.Tuple([Schema.Literal("nodejs_compat")]),
   modules: Schema.Array(module),
-  bindings: Schema.Array(
-    Schema.Union([
-      Schema.Struct({
-        name: Schema.Literal("ACCESS_POLICY"),
-        type: Schema.Literal("secret_text"),
-      }),
-      Schema.Struct({
-        name: Schema.Literal("STORE"),
-        type: Schema.Literal("r2_bucket"),
-        bucket_name: Bucket,
-      }),
-    ]),
-  ),
+  bindings,
 });
+export const StagedGatewayBundle = GatewayBundle.check(
+  Schema.makeFilter((v) =>
+    v.bindings.some((binding) => binding.name === gatewayVersionBinding),
+  ),
+);
 const fail = () => PlanError.make({ phase: "update" });
 const uncertain = () => PlanError.make({ phase: "unconfirmed" });
 const preflight = (error: unknown) =>
@@ -141,20 +157,14 @@ const installation = Effect.fn("update.installation")(function* () {
   });
   const version = Effect.fn("update.version")(function* (
     id: typeof Version.Type,
+    schema: typeof GatewayBundle = GatewayBundle,
   ) {
-    const v = yield* Schema.decodeUnknownEffect(bundle)(
+    const v = yield* Schema.decodeUnknownEffect(schema)(
       yield* api.query(path + "/versions/" + id + "?include=modules"),
     );
     const store = v.bindings.find((b) => b.name === "STORE");
     const entry = v.modules.find((m) => m.name === v.main_module);
-    if (
-      v.id !== id ||
-      !entry ||
-      !store ||
-      v.bindings.length !== 2 ||
-      !v.bindings.some((b) => b.name === "ACCESS_POLICY")
-    )
-      return yield* fail();
+    if (v.id !== id || !entry || !store) return yield* fail();
     return {
       bucket: store.bucket_name,
       bundle: v,
@@ -209,16 +219,22 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
         content_base64: pair.worker.toString("base64"),
       },
     ],
-    bindings: ["STORE", "ACCESS_POLICY"].map((key) => ({
-      name: key,
-      type: "inherit",
-      version_id: current(previous),
-    })),
+    bindings: [
+      ...["STORE", "ACCESS_POLICY"].map((key) => ({
+        name: key,
+        type: "inherit",
+        version_id: current(previous),
+      })),
+      VersionMetadataBinding.make({
+        name: gatewayVersionBinding,
+        type: "version_metadata",
+      }),
+    ],
   });
   const next = (yield* Schema.decodeUnknownEffect(
     Schema.Struct({ id: Version }),
   )(upload)).id;
-  const candidate = yield* version(next);
+  const candidate = yield* version(next, StagedGatewayBundle);
   if (
     candidate.bucket !== old.bucket ||
     candidate.bundle.modules.length !== 1 ||

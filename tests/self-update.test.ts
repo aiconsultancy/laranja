@@ -4,6 +4,8 @@ import { Effect, Schema, type Brand } from "effect";
 
 import {
   Deployment,
+  GatewayBundle,
+  StagedGatewayBundle,
   approval,
   Update,
   checkSwitch,
@@ -23,6 +25,59 @@ const id = "22222222-2222-4222-8222-222222222222";
 const before = "33333333-3333-4333-8333-333333333333";
 const after = "44444444-4444-4444-8444-444444444444";
 const previous = { id, versions: [{ version_id: before, percentage: 100 }] };
+const policyBinding = { name: "ACCESS_POLICY", type: "secret_text" };
+const storeBinding = {
+  name: "STORE",
+  type: "r2_bucket",
+  bucket_name: "private-store",
+};
+const versionBinding = {
+  name: "CF_VERSION_METADATA",
+  type: "version_metadata",
+};
+const legacyBundle = {
+  id: before,
+  usage_model: "standard",
+  main_module: "gateway.mjs",
+  compatibility_date: "2026-01-01",
+  compatibility_flags: ["nodejs_compat"],
+  modules: [
+    {
+      name: "gateway.mjs",
+      content_type: "application/javascript+module",
+      content_base64: "YWJj",
+    },
+  ],
+  bindings: [policyBinding, storeBinding],
+};
+
+test("existing gateway versions accept both binding layouts and staging requires version metadata", () => {
+  const withMetadata = {
+    ...legacyBundle,
+    bindings: [versionBinding, storeBinding, policyBinding],
+  };
+  expect(Schema.is(GatewayBundle)(legacyBundle)).toBe(true);
+  expect(Schema.is(GatewayBundle)(withMetadata)).toBe(true);
+  expect(Schema.is(StagedGatewayBundle)(withMetadata)).toBe(true);
+  expect(Schema.is(StagedGatewayBundle)(legacyBundle)).toBe(false);
+});
+
+test("gateway versions reject missing, duplicate and unexpected bindings", () => {
+  for (const bindings of [
+    [policyBinding, versionBinding],
+    [storeBinding, versionBinding],
+    [policyBinding, storeBinding, policyBinding],
+    [policyBinding, storeBinding, storeBinding],
+    [policyBinding, storeBinding, versionBinding, versionBinding],
+    [policyBinding, storeBinding, { ...versionBinding, name: "OTHER" }],
+    [policyBinding, storeBinding, { ...versionBinding, type: "plain_text" }],
+  ]) {
+    const changed = { ...legacyBundle, bindings };
+    expect(Schema.is(GatewayBundle)(changed)).toBe(false);
+    expect(Schema.is(StagedGatewayBundle)(changed)).toBe(false);
+  }
+});
+
 test("a split or malformed deployment cannot become a recovery point", () => {
   expect(Schema.is(Deployment)(previous)).toBe(true);
   expect(

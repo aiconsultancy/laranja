@@ -16,7 +16,9 @@ import {
   release,
   previews,
   runnerCall,
+  verifySelf,
 } from "./cloud.ts";
+import { Version } from "./gateway-version.ts";
 import { localGit } from "./git.ts";
 import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { encodeImportProposal } from "./import-site.ts";
@@ -30,7 +32,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -69,6 +71,8 @@ const instructions = {
     "Gateway check failed. Verify the target, build, approval, branch and deployment history.",
   unconfirmed:
     "Gateway update unconfirmed. Keep the approved plan. Check status-self and resolve the previous request with Cloudflare before any retry.",
+  "verify-self":
+    "Gateway serving version unconfirmed. Traffic may already have changed. Check laranja status-self and the gateway's Access configuration before taking further action.",
   lifecycle:
     "Preview lifecycle stopped. Check the trusted state directory, provider permissions and Terraform state before retrying.",
   archive:
@@ -306,15 +310,36 @@ const build = Effect.fn("cli.buildSelf")(function* (args: readonly string[]) {
         ].join("\n"),
   );
 });
-const updateCommands = [
+const gatewayCommands = [
   "status-self",
   "stage-self",
   "promote-self",
   "rollback-self",
+  "verify-self",
 ];
+const verifySelfCommand = Effect.fn("cli.verifySelf")(function* (
+  args: readonly string[],
+) {
+  if (args.length !== 2) return yield* invalid();
+  const version = yield* Schema.decodeUnknownEffect(Version)(args[1]).pipe(
+    Effect.mapError(invalid),
+  );
+  const result = yield* verifySelf(version);
+  const output = yield* Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Unknown),
+  )(result).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+  return yield* Console.log(output);
+});
+const gatewayCommand = Effect.fn("cli.gateway")(function* (
+  args: readonly string[],
+) {
+  if (args[0] === "verify-self") return yield* verifySelfCommand(args);
+  return yield* Console.log(yield* selfUpdate(args));
+});
 const isRunner = (command?: string) =>
   ["runner-status", "update-runner"].includes(command ?? "");
-const isUpdate = (command?: string) => updateCommands.includes(command ?? "");
+const isGatewayCommand = (command?: string) =>
+  gatewayCommands.includes(command ?? "");
 const runnerCommand = Effect.fn("cli.runner")(function* (
   args: readonly string[],
 ) {
@@ -339,7 +364,7 @@ const planCommand = Effect.fn("cli.plan")(function* (args: readonly string[]) {
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.join(" ") === "--help") return yield* Console.log(usage);
   if (isRunner(args[0])) return yield* runnerCommand(args);
-  if (isUpdate(args[0])) return yield* Console.log(yield* selfUpdate(args));
+  if (isGatewayCommand(args[0])) return yield* gatewayCommand(args);
   if (args[0] === "watch-self") return yield* watchSelf(args);
   if (["archive-self", "announce-self"].includes(args[0] ?? ""))
     return yield* archive(args);

@@ -165,6 +165,7 @@ output "wrangler" {
     main                = "gateway.mjs"
     compatibility_date  = "2026-01-01"
     compatibility_flags = ["nodejs_compat"]
+    version_metadata    = { binding = "CF_VERSION_METADATA" }
     workers_dev         = false
     preview_urls        = false
     routes              = [{ pattern = var.host, custom_domain = true }]

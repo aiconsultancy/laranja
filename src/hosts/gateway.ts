@@ -11,6 +11,11 @@ import {
   importSuccess,
 } from "./dashboard.ts";
 import {
+  gatewayVersionBinding,
+  GatewayVersionReply,
+  Version,
+} from "./gateway-version.ts";
+import {
   GithubRepository,
   fetchSite,
   type ImportPreviewInput,
@@ -46,7 +51,9 @@ export type { Store } from "./store.ts";
 interface Bindings {
   STORE: Store;
   ACCESS_POLICY: string;
+  [gatewayVersionBinding]?: unknown;
 }
+const GatewayVersionMetadata = Schema.Struct({ id: Version });
 const headers = { "Cache-Control": "no-store" };
 const error = (status: number) => new Response(null, { status, headers });
 const isImportProblem = Schema.is(ImportProblem);
@@ -711,6 +718,23 @@ export function gateway(
     if (!actor.allowed(command.value.action)) return error(403);
     return yield* run(env.STORE, command.value, actor);
   });
+  const versionRequest = Effect.fn("gateway.versionRequest")(function* (
+    request: Request,
+    env: Bindings,
+  ) {
+    const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
+    if (!allowed("read") || !allowed("status")) return error(403);
+    if (request.method !== "GET")
+      return new Response(null, {
+        status: 405,
+        headers: { ...headers, Allow: "GET" },
+      });
+    const { id } = yield* Schema.decodeUnknownEffect(GatewayVersionMetadata)(
+      env[gatewayVersionBinding],
+    ).pipe(Effect.mapError(() => error(503)));
+    const reply: typeof GatewayVersionReply.Type = { version: id };
+    return json(reply);
+  });
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
@@ -761,6 +785,8 @@ export function gateway(
     env: Bindings,
   ) {
     const path = new URL(request.url).pathname;
+    if (path === "/p/gateway-version")
+      return yield* versionRequest(request, env);
     if (
       [
         "/p/import",

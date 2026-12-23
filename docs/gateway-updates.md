@@ -1,6 +1,6 @@
 # Promote a verified gateway and roll it back
 
-Use a separate, reviewed Laranja CLI on a trusted operator machine. These commands switch the gateway Worker. They leave the runner CLI, application releases, Access applications, DNS, bucket contents and database schemas alone. Only use this path for reviewed, backwards-compatible updates to the standard gateway with one STORE bucket and one ACCESS_POLICY secret, standard usage and no custom limits, placement or static asset configuration. Verify storage compatibility, checks, review evidence, private preview access and the exact source before approval. A Worker rollback cannot reverse writes to storage.
+Use a separate, reviewed Laranja CLI on a trusted operator machine. These commands switch the gateway Worker. They leave the runner CLI, application releases, Access applications, DNS, bucket contents and database schemas alone. Only use this path for reviewed, backwards-compatible updates to the standard gateway with one STORE bucket, one ACCESS_POLICY secret, an optional [Cloudflare version metadata binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/) called CF_VERSION_METADATA, standard usage and no custom limits, placement or static asset configuration. Verify storage compatibility, checks, review evidence, private preview access and the exact source before approval. A Worker rollback cannot reverse writes to storage.
 
 Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises commands in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
@@ -19,7 +19,7 @@ laranja stage-self "$directory" > "$directory/staged"
 jq . "$directory/staged"
 ~~~
 
-The updater checks the remote head, local pair, existing private R2 objects and current preview module. It retains the previous code bundle and asks Cloudflare to upload an inactive version inheriting the exact deployed bindings. It compares the uploaded module with the preview digest and checks the deployment has not moved. Staging again creates another inactive version. Avoid repeated staging. [Cloudflare version retention](https://developers.cloudflare.com/workers/versions-and-deployments/) limits recovery. The backup contains code and binding metadata. Keep the installation configuration and original secrets independently.
+The updater checks the remote head, local pair, existing private R2 objects and current preview module. It retains the previous code bundle and asks Cloudflare to upload an inactive version inheriting the deployed STORE and ACCESS_POLICY bindings. New uploads also declare CF_VERSION_METADATA and check that Cloudflare returned it. Keep a reviewed updater with version metadata support for staging, promotion and recovery. Older updaters reject versions with this third binding. It compares the uploaded module with the preview digest and checks the deployment has not moved. Staging again creates another inactive version. Avoid repeated staging. [Cloudflare version retention](https://developers.cloudflare.com/workers/versions-and-deployments/) limits recovery. The backup contains code and binding metadata. Keep the installation configuration and original secrets independently.
 
 ## Approve and promote
 
@@ -31,6 +31,22 @@ laranja status-self
 ~~~
 
 Promotion rechecks the approved file, installation, candidate version, preview bytes, branch, lease and current deployment. It switches 100% of traffic and confirms the version, parent and approval message through provider history. A successful result confirms the provider switch only. Check the real public route, anonymous denial, signed-in dashboard, permissions and release history externally. Compare the recovery digest with the retained original gateway. Record the returned deployment ID and checks. Keep the running CLI pinned until separately reviewed.
+
+## Check which version is serving requests
+
+Cloudflare can report a completed deployment while some requests still reach the previous version. A route added by the new version may briefly return 404. Keep writes paused during verification. Check the provider history first and use the exact Worker version UUID returned by the confirmed switch. Never take the expected version from the route being tested.
+
+Run this read-only check from a separate shell with [Access credentials](team-access.md#use-it) and the configured production `LARANJA_ORIGIN`. The caller needs preview read and production status permissions. The installer’s verifier qualifies when verified promotion is enabled. Keep the Cloudflare operator token out of this shell.
+
+~~~bash
+laranja verify-self "$EXPECTED_VERSION"
+~~~
+
+The CLI reads `GET /p/gateway-version` with caching and redirects disabled. The gateway returns only its runtime version ID. Five consecutive matches over at least five seconds produce a JSON observation for this origin and client location. A stale version, HTTP 404 or HTTP 500 with Cloudflare error 1104 resets the count. The check stops after 16 attempts or 25 seconds. An Access denial, redirect or malformed reply stops it immediately.
+
+Repeat from critical client networks. A local observation cannot establish global propagation, authorise a release or replace the sign-in and application checks. A failed observation leaves traffic untouched. Check `status-self`, the target hostname, permissions and the binding before repeating the read. Never repeat a promotion or rollback to retry verification.
+
+Existing plans and recovery targets without metadata remain valid. A gateway without the route returns 404 and a missing or invalid binding returns 503. For these versions use provider history and the external checks above. Record time, method, path without private keys, response status and Ray ID when investigating mixed responses.
 
 ## Recover independently
 
