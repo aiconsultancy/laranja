@@ -696,7 +696,11 @@ export function gateway(
         ? (input) =>
             importPreview(store, input).pipe(
               Effect.map(({ receipt }) => receipt),
-              Effect.mapError((cause) => error(importStatus(cause))),
+              Effect.mapError((cause) =>
+                isImportProblem(cause) && cause.reason !== undefined
+                  ? cause.reason
+                  : error(importStatus(cause)),
+              ),
             )
         : undefined,
     );

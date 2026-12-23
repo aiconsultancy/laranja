@@ -69,6 +69,15 @@ For MCP, connect as described [below](#find-a-preview). Check `tools/list` for `
 
 Check for an RPC error or `isError` first. On success, MCP returns a single receipt in `structuredContent.previews`. The CLI JSON has the same `previews` array. The CLI validates the returned receipt and URL. To compare the served bytes with a trusted Git revision, [check the imported preview](#check-an-imported-preview). The next action is `review-outcome`. Importing neither verifies the release nor changes production.
 
+When GitHub refuses a source read, the CLI prints a local diagnostic. MCP reports `isError: true` and may include `result._meta["laranja/importFailure"]`. Use that value to decide what to do next.
+
+| Value | Meaning | Next action |
+| --- | --- | --- |
+| `github-rate-limit` | GitHub returned 429 or signalled a limit with 403. | Pause imports until the [GitHub quota](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) resets. |
+| `github-refused` | GitHub returned 403 without a clear limit signal. | Check that the repository is public. A temporary limit is also possible. Try later. |
+
+Check the preview list before another attempt. The gateway makes several public GitHub requests per import and shares the unauthenticated quota with other requests from the same source IP. The CLI never repeats the write automatically. Older gateways may return only the generic error. Keep failures without a recognised reason out of automatic retry loops.
+
 Run the same import to refresh. Unchanged files for the same repository and folder reuse the active URL and original expiry, even at a new revision. If the reply is lost, check `list_previews` or `laranja previews` before retrying. A later import can pick up a newer commit.
 
 ## Find a preview

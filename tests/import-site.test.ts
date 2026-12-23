@@ -6,6 +6,8 @@ import { sha } from "../src/hosts/build.ts";
 import { gateway } from "../src/hosts/gateway.ts";
 import {
   GithubRepository,
+  GithubTransport,
+  readGithubSite,
   SiteError,
   type fetchSite,
 } from "../src/hosts/github-site.ts";
@@ -374,6 +376,67 @@ test("a source failure returns client guidance without writing a ticket", async 
   expect(reply).not.toContain("Synthetic source detail.");
   expect(reply).not.toContain("<html");
   expect(values.size).toBe(0);
+});
+
+test("GitHub refusals have distinct MCP diagnostics and preserve the dashboard error without touching storage", async () => {
+  for (const [status, reason] of [
+    [429, "github-rate-limit"],
+    [403, "github-refused"],
+  ] as const) {
+    let sourceCalls = 0;
+    let storageCalls = 0;
+    const { env, post, rpc } = setup((repository, root) =>
+      readGithubSite(repository, root).pipe(
+        Effect.provideService(GithubTransport, {
+          get: () =>
+            Effect.sync(() => {
+              sourceCalls++;
+              return new Response("Private upstream detail", {
+                status,
+                headers: {
+                  "X-Upstream-Detail": "private-upstream-header",
+                  ...(status === 429 ? { "Retry-After": "30" } : {}),
+                },
+              });
+            }),
+        }),
+      ),
+    );
+    const unexpectedStorage = () => {
+      storageCalls++;
+      throw new Error("A GitHub refusal must not touch storage");
+    };
+    env.STORE = {
+      get: unexpectedStorage,
+      head: unexpectedStorage,
+      put: unexpectedStorage,
+    };
+
+    const dashboard = await post();
+    expect(dashboard.status).toBe(422);
+    const page = await dashboard.text();
+    expect(page).toContain(
+      "GitHub denied or rate-limited the request. Try again later.",
+    );
+    expect(page).not.toContain("Private upstream detail");
+    expect(page).not.toContain(reason);
+
+    const mcp = await rpc("tools/call", {
+      name: "import_preview",
+      arguments: { repository: "example/welcome", root: "site" },
+    });
+    expect(mcp.status).toBe(200);
+    const reply: unknown = await mcp.json();
+    expect(reply).toMatchObject({
+      result: { isError: true, _meta: { "laranja/importFailure": reason } },
+    });
+    expect(mcp.headers.has("X-Upstream-Detail")).toBe(false);
+    expect(mcp.headers.has("Retry-After")).toBe(false);
+    expect(JSON.stringify(reply)).not.toContain("Private upstream detail");
+    expect(JSON.stringify(reply)).not.toContain("private-upstream-header");
+    expect(sourceCalls).toBe(2);
+    expect(storageCalls).toBe(0);
+  }
 });
 
 test("refresh follows the new revision, retains the old preview and tolerates a damaged import index", async () => {
