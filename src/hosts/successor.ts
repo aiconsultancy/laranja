@@ -441,7 +441,7 @@ export const watchSelf = Effect.fn("cli.watchSelf")(function* (
         yield* Console.error(
           "Preview lifecycle failed (" +
             e.phase +
-            "). Retrying within " +
+            "). Checking state again within " +
             String(seconds) +
             " seconds.",
         );

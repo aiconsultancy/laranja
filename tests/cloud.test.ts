@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import {
   ConfigProvider,
+  Console,
   Effect,
   Fiber,
   Layer,
@@ -1306,10 +1307,10 @@ test("teardown needs explicit absence from every provider endpoint", () =>
     }),
   ));
 
-test("the CLI observes Access redirects without following them or leaking credentials", () => {
+function candidateResponses(probeId = "test.access") {
   const mod = new FormData();
   mod.append("gateway.mjs", "bundled");
-  const responses = [
+  return [
     Response.json({
       success: true,
       result: { enabled: false, previews_enabled: false },
@@ -1319,13 +1320,30 @@ test("the CLI observes Access redirects without following them or leaking creden
       Response.redirect("https://login.example.org/", 302),
     ),
     Response.json({
-      principal: "service:test.access",
+      principal: "service:" + probeId,
       read: true,
       publish: false,
     }),
     new Response("<title>Change previews · Laranja</title>"),
     new Response(null, { status: 403 }),
   ];
+}
+
+const captureCandidateErrors = (messages: unknown[][]) =>
+  Effect.map(
+    Console.Console,
+    (current) =>
+      new Proxy(current, {
+        get(target, property, receiver): unknown {
+          if (property === "error")
+            return (...args: unknown[]) => messages.push(args);
+          return Reflect.get(target, property, receiver);
+        },
+      }),
+  );
+
+test("the CLI observes Access redirects without following them or leaking credentials", () => {
+  const responses = candidateResponses();
   const seen: (string | undefined)[] = [];
   const auth: boolean[] = [];
   const requests: string[] = [];
@@ -1387,6 +1405,100 @@ test("the CLI observes Access redirects without following them or leaking creden
   );
 });
 
+for (const [checkpoint, position, terminal] of [
+  ["provider-subdomain", 0, false],
+  ["anonymous-dashboard", 3, true],
+  ["authenticated-release-denial", 8, true],
+] as const) {
+  test(
+    "candidate verification reports only terminal failures at " + checkpoint,
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const messages: unknown[][] = [];
+          const logger = yield* captureCandidateErrors(messages);
+          const probeId = "private-probe.access";
+          let responses = candidateResponses(probeId);
+          let index = 0;
+          let failures = 0;
+          let posts = 0;
+          const run = checkCandidate(
+            account.make("a".repeat(32)),
+            "private-worker",
+            "https://private-preview.example.org",
+            receipt.build.moduleDigest,
+            yield* Schema.decodeEffect(Probe)({
+              id: probeId,
+              secret: "private-probe-secret",
+            }),
+          ).pipe(
+            Effect.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({
+                  CLOUDFLARE_API_TOKEN: "private-provider-token",
+                }),
+              ),
+            ),
+            Effect.provideService(Console.Console, logger),
+            Effect.provideService(
+              FetchHttpClient.Fetch,
+              Object.assign(
+                async (input: unknown, init?: RequestInit) => {
+                  if (init?.method === "POST") {
+                    posts++;
+                    expect(new URL(String(input)).pathname).toBe("/_release");
+                    expect(await new Response(init.body).text()).toBe(
+                      '{"action":"status"}',
+                    );
+                  } else expect(init?.method).toBe("GET");
+
+                  const step = index++;
+                  if (step === position && (terminal || failures === 0)) {
+                    failures++;
+                    index = 0;
+                    responses = candidateResponses(probeId);
+                    return new Response("private response details", {
+                      status: 500,
+                      headers: {
+                        Location: "https://private-login.example.org",
+                      },
+                    });
+                  }
+                  const response = responses.at(step);
+                  if (!response) throw Error("unexpected candidate request");
+                  return response;
+                },
+                { preconnect: fetch.preconnect },
+              ),
+            ),
+            Effect.result,
+            Effect.forkChild,
+          );
+          const check = yield* run;
+          yield* TestClock.adjust("3999 millis");
+          expect(failures).toBe(1);
+          expect(messages).toEqual([]);
+          yield* TestClock.adjust("21 seconds");
+          const outcome = yield* Fiber.join(check);
+          if (terminal) {
+            expect(outcome).toMatchObject({
+              _tag: "Failure",
+              failure: { phase: "verify" },
+            });
+            expect(messages).toEqual([
+              ["Candidate verification failed at " + checkpoint + "."],
+            ]);
+            expect(posts).toBe(position === 8 ? failures : 0);
+          } else {
+            expect(outcome._tag).toBe("Success");
+            expect(messages).toEqual([]);
+            expect(posts).toBe(1);
+          }
+        }).pipe(Effect.provide(TestClock.layer())),
+      ),
+  );
+}
+
 test("partial provisioning checks untracked resource names even on a later page", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -1445,6 +1557,8 @@ test("partial provisioning checks untracked resource names even on a later page"
 test("an anonymous successful response stops verification immediately", () =>
   Effect.runPromise(
     Effect.gen(function* () {
+      const messages: unknown[][] = [];
+      const logger = yield* captureCandidateErrors(messages);
       const mod = new FormData();
       mod.append("gateway.mjs", "bundled");
       const responses = [
@@ -1466,6 +1580,7 @@ test("an anonymous successful response stops verification immediately", () =>
           secret: "synthetic",
         }),
       ).pipe(
+        Effect.provideService(Console.Console, logger),
         Effect.provide(
           ConfigProvider.layer(
             ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fake" }),
@@ -1484,6 +1599,9 @@ test("an anonymous successful response stops verification immediately", () =>
       );
       expect((yield* Effect.flip(run)).phase).toBe("privacy");
       expect(attempts).toBe(3);
+      expect(messages).toEqual([
+        ["Candidate verification failed at anonymous-root."],
+      ]);
     }),
   ));
 test("a clean inventory and confirmed Worker and bucket absence clear a partial apply", () =>
