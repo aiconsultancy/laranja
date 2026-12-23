@@ -2,10 +2,11 @@ import { Console, DateTime, Option, Effect, Layer, Schema } from "effect";
 
 import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
-import { cloud, release, previews } from "./cloud.ts";
+import { cloud, release, previews, runnerCall } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
+import { UpdateId } from "./runner.ts";
 import { archiveSelf } from "./self-archive.ts";
 import { selfBuild, selfDocker, SelfReceipt } from "./self-build.ts";
 import { selfUpdate } from "./self-update.ts";
@@ -13,7 +14,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -240,10 +241,24 @@ const updateCommands = [
   "promote-self",
   "rollback-self",
 ];
+const isRunner = (command?: string) =>
+  ["runner-status", "update-runner"].includes(command ?? "");
 const isUpdate = (command?: string) => updateCommands.includes(command ?? "");
+const runnerCommand = Effect.fn("cli.runner")(function* (
+  args: readonly string[],
+) {
+  if (args[0] === "runner-status" && args.length === 1)
+    return yield* Console.log(yield* runnerCall());
+  if (args[0] === "update-runner" && args.length === 2) {
+    const id = Schema.decodeUnknownOption(UpdateId)(args[1]);
+    if (id._tag === "None") return yield* invalid();
+    return yield* Console.log(yield* runnerCall(id.value));
+  }
+  return yield* invalid();
+});
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
-  if (args.length === 1 && args[0] === "--help")
-    return yield* Console.log(usage);
+  if (args.join(" ") === "--help") return yield* Console.log(usage);
+  if (isRunner(args[0])) return yield* runnerCommand(args);
   if (isUpdate(args[0])) return yield* Console.log(yield* selfUpdate(args));
   if (args[0] === "watch-self") return yield* watchSelf(args);
   if (["archive-self", "announce-self"].includes(args[0] ?? ""))

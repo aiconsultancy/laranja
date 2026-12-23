@@ -196,3 +196,13 @@ run "reject_candidate_production" {
   }
   expect_failures = [var.private_candidate]
 }
+run "separate_controller" {
+  variables {
+    enable_runner_updates     = true
+    enable_verified_promotion = true
+  }
+  assert {
+    condition     = output.policy.runner == "service:${output.controller_credentials.LARANJA_CLIENT_ID}" && alltrue([for m in output.policy.members : m.principal != output.policy.runner])
+    error_message = "The controller must have no workspace or release grant."
+  }
+}

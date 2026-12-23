@@ -55,3 +55,5 @@ Keep the privileged updater independent of the Worker being replaced. It accepts
 If setup stops, inspect the provider state and retry the same verified checkout and inputs. A conflict requires operator investigation. If a later upgrade breaks login, recover through the independent operator path using the retained receipt and known-good compatible artefacts. Preserve Access and existing data. [Worker rollback](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/) cannot restore a database. Stop for a reviewed forward fix if schema compatibility is uncertain. Bootstrap never doubles as an upgrade, ownership reset or uninstall command.
 
 Before publishing the first pin, rehearse a clean install in an isolated account, interrupt and resume provisioning, race two owner claims, reject an unauthorised visitor, repeat a completed install without mutation, then upgrade and recover with the dashboard unreachable. Record the observed release, identity checks and audit trail.
+
+For an existing Linux systemd runner, see [Install runner updates](runner-updates.md).

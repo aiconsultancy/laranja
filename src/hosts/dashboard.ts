@@ -1,6 +1,7 @@
 import { DateTime, Option, Schema } from "effect";
 
 import { type Recent, type Receipt, Command, type State } from "./release.ts";
+import type { RunnerStatus } from "./runner.ts";
 
 type Promote = Extract<typeof Command.Type, { action: "promote" }>;
 type Production = {
@@ -88,9 +89,25 @@ dl{background:#f7f8f5;padding:12px;margin:0}dt{font-weight:600;font-size:13px}dd
 form{margin-top:12px}form dl{margin:10px 0}button{border:none;background:#a53c06;color:white}button:hover{background:#7a2c04}
 @media(max-width:680px){.live a{margin-left:0}section{align-items:flex-start;margin:30px 0 20px}section p{font-size:14px}.row{grid-template-columns:1fr 1fr}.row div:first-child,.row a{grid-column:1/-1}article,aside{padding:16px}header{height:64px}a{padding:10px}summary{padding-top:12px}}
 `;
+function runnerPanel(r: typeof RunnerStatus.Type, time?: DateTime.Utc) {
+  if (!r)
+    return '<article class="production"><strong>Build runner</strong><p>No update staged.</p></article>';
+  const ready =
+    r.phase === "staged" &&
+    time !== undefined &&
+    r.expires > time.epochMilliseconds;
+  const label = r.phase === "staged" && !ready ? "expired" : r.phase;
+  return `<article class="production"><div class="live"><strong>Build runner</strong><span>Host report · ${label}</span></div>
+ <p>Revision <code>${r.head.slice(0, 12)}</code> · CLI <code>${r.current.slice(0, 12)}</code> → <code>${r.candidate.slice(0, 12)}</code></p>
+ <details class="action"><summary>${ready ? "Update runner" : "View update"}</summary>
+ <dl><dt>Candidate SHA-256</dt><dd>${r.candidate}</dd><dt>Update ID</dt><dd>${r.id}</dd><dt>Activation deadline</dt><dd>${DateTime.formatIso(DateTime.makeUnsafe(r.expires))}</dd></dl>
+ ${ready ? '<form action="/p/runner" method="post"><p>The runner will restart. If its health checks fail, the host restores the previous CLI.</p><input type="hidden" name="id" value="' + r.id + '"><button>Request update</button></form>' : ""}</details></article>`;
+}
 export function dashboard(
   entries: typeof Recent.Type,
   production?: Production,
+  runner?: typeof RunnerStatus.Type,
+  time?: DateTime.Utc,
 ) {
   const content =
     entries.length === 0
@@ -101,6 +118,7 @@ export function dashboard(
  <body><main><header><strong>Laranja</strong><span>Private workspace</span></header>
  <section><div><h1>Change previews</h1><p>Review the exact revision before you promote.</p></div><a href="/p/">Refresh ↻</a></section>
  ${production ? productionPanel(production) : ""}
+ ${runner === undefined ? "" : runnerPanel(runner, time)}
  <div class="list"><aside>Recent submissions<span>${entries.length} active</span></aside>${content}</div>
  <footer>Runner reports · Last 12 submissions · Links expire 24 hours after issue</footer></main></body></html>`,
     {
