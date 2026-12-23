@@ -1,0 +1,5 @@
+{
+  "title": "Request a staged runner update at 390 px",
+  "layout": "side-by-side",
+  "panels": [{ "image": "before-390.png" }, { "image": "after-390.png" }]
+}

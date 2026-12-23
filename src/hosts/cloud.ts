@@ -41,6 +41,7 @@ import {
   Recent,
   previewList,
 } from "./release.ts";
+import { RunnerCommand, RunnerStatus, type UpdateId } from "./runner.ts";
 import { SelfManifest, type loadPair } from "./self-build.ts";
 
 type Target = typeof Hosted.Type;
@@ -933,3 +934,39 @@ export const updateCloud = Effect.fn("update.cloud")(function* () {
   return { id, query, preview };
 });
 export const updateTransport = transport;
+
+export const runnerCall = (id?: typeof UpdateId.Type) =>
+  connected(
+    Effect.gen(function* () {
+      const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
+      const authenticate = yield* credentials();
+      const client = yield* HttpClient.HttpClient;
+      const url = origin + "/p/runner";
+      const request = id
+        ? Req.post(url).pipe(
+            Req.setHeader("X-Laranja-Command", "1"),
+            Req.bodyText(
+              yield* Schema.encodeEffect(Schema.fromJsonString(RunnerCommand))({
+                action: "request",
+                id,
+              }),
+              "application/json",
+            ),
+          )
+        : Req.get(url);
+      const response = yield* client.execute(request.pipe(authenticate));
+      if (response.status === 401 || response.status === 403)
+        return yield* denied();
+      if (response.status !== 200) return yield* bad();
+      const row = yield* Schema.decodeUnknownEffect(RunnerStatus)(
+        yield* response.json,
+        { onExcessProperty: "error" },
+      );
+      if (id && (row?.id !== id || row.phase !== "requested"))
+        return yield* bad();
+      return yield* Schema.encodeEffect(Schema.fromJsonString(RunnerStatus))(
+        row,
+      );
+    }),
+    "release",
+  );

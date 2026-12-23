@@ -29,6 +29,7 @@ export const Policy = Schema.Struct({
   audience: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)).pipe(
     Schema.brand("AccessAudience"),
   ),
+  runner: Schema.optionalKey(Principal),
   verifiers: Principal.pipe(Schema.Array, Schema.optionalKey),
   members: Schema.Array(Schema.Struct({ principal: Principal, team: Team })),
   grants: Schema.Array(Grant),
@@ -134,6 +135,12 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const grants = grantsFor(who);
     return {
       principal: who,
+      controller:
+        policy.runner === who &&
+        who.startsWith("service:") &&
+        grants.length === 0,
+      operator:
+        policy.runner !== undefined && grants.some((g) => allows(g, "promote")),
       canVerify,
       allowed: (action: Action) =>
         action === "register"

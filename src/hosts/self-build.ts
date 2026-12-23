@@ -22,6 +22,7 @@ import {
   withBuildLock,
 } from "./build.ts";
 import { readAsset } from "./git.ts";
+import { CliDigest } from "./runner.ts";
 
 const pins = [
   [
@@ -47,9 +48,7 @@ export const SelfManifest = Schema.Struct({
   head: Revision,
   fingerprint: Build.fields.fingerprint,
   moduleDigest: Build.fields.moduleDigest,
-  cliDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
-    Schema.brand("CliDigest"),
-  ),
+  cliDigest: CliDigest,
   arch: Arch,
   os: Schema.Literal("linux"),
   image: Schema.Literal(image),

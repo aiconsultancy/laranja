@@ -9,9 +9,15 @@ unset operator_token
 operator_token=${CLOUDFLARE_API_TOKEN:-}
 unset CLOUDFLARE_API_TOKEN
 
+if [[ ${1:-} == runner ]]; then
+  shift
+  exec /bin/bash "$(dirname "$0")/deploy/runner/install.sh" "$@"
+fi
+
 usage() {
   cat <<'HELP'
 Usage: bash bootstrap.sh plan|install --account ID --host HOST --owner EMAIL
+       bash bootstrap.sh runner ORIGIN CONTROLLER_HEADERS  (Linux systemd)
 
   plan     Check the inputs and release pin locally. No network or credentials.
   install  Verify the pinned CLI, inspect the target, install or resume, then

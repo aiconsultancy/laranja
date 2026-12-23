@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 
-import { Schema, Clock, Effect } from "effect";
+import { Schema, Clock, DateTime, Effect } from "effect";
 
 import { Principal, verifier } from "./access.ts";
 import { dashboard, releaseError } from "./dashboard.ts";
@@ -21,16 +21,9 @@ import {
   Ticket,
   Key,
 } from "./release.ts";
-
-export interface Store {
-  head(key: string): Promise<{ etag: string } | null>;
-  get(key: string): Promise<{ etag: string; text(): Promise<string> } | null>;
-  put(
-    key: string,
-    value: string,
-    options: { onlyIf: { etagMatches: string } | { etagDoesNotMatch: "*" } },
-  ): Promise<unknown>;
-}
+import { runnerControl, runnerRoute } from "./runner.ts";
+import type { Store } from "./store.ts";
+export type { Store } from "./store.ts";
 interface Bindings {
   STORE: Store;
   ACCESS_POLICY: string;
@@ -592,8 +585,22 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
         read: allowed("read"),
         publish: allowed("preview"),
       });
+    if (path === "/p/runner")
+      return yield* runnerRoute(request, env.STORE, actor);
     if (!allowed("read")) return error(403);
-    if (path === "/p/mcp") return yield* mcp(request, active(env.STORE));
+    if (path === "/p/mcp")
+      return yield* mcp(
+        request,
+        active(env.STORE),
+        actor.operator
+          ? (id) =>
+              runnerControl(
+                env.STORE,
+                actor,
+                id ? { action: "request", id } : undefined,
+              )
+          : undefined,
+      );
     if (path === "/p/" && request.method === "POST") {
       const result = yield* submit(request, env.STORE, actor).pipe(
         Effect.catch((e) =>
@@ -608,14 +615,23 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
     const production = allowed("status")
       ? yield* dashboardState(env.STORE, actor, entries)
       : undefined;
-    return dashboard(entries, production);
+    const runner = actor.operator
+      ? yield* runnerControl(env.STORE, actor).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
+      : undefined;
+    return dashboard(entries, production, runner, yield* DateTime.now);
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
     env: Bindings,
   ) {
     const path = new URL(request.url).pathname;
-    if (["/p/", "/p/mcp", "/p/identity", "/p/receipts"].includes(path))
+    if (
+      ["/p/runner", "/p/", "/p/mcp", "/p/identity", "/p/receipts"].includes(
+        path,
+      )
+    )
       return yield* workspace(request, env, path);
     if (request.method === "GET") {
       const target = route(path);

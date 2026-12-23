@@ -65,6 +65,15 @@ variable "enable_verified_promotion" {
   default     = false
   nullable    = false
 }
+variable "enable_runner_updates" {
+  type     = bool
+  default  = false
+  nullable = false
+  validation {
+    condition     = !var.enable_runner_updates || var.enable_verified_promotion
+    error_message = "Runner requests require a release operator."
+  }
+}
 variable "retain_release_tokens" {
   description = "Temporarily keep detached tokens during promotion shutdown. Set only on an enabled installation when disabling promotion."
   type        = bool
@@ -84,8 +93,9 @@ locals {
     verifier = { preview = "Viewer", production = "Viewer" }
     operator = { preview = "Viewer", production = "Admin" }
   }
-  roles = merge(local.preview_roles, var.enable_verified_promotion ? local.release_roles : {})
-  name  = "laranja-${substr(sha256(var.host), 0, 16)}"
+  roles           = merge(local.preview_roles, var.enable_verified_promotion ? local.release_roles : {})
+  clients_enabled = merge(local.roles, var.enable_runner_updates ? { controller = { preview = null, production = null } } : {})
+  name            = "laranja-${substr(sha256(var.host), 0, 16)}"
 }
 resource "cloudflare_r2_bucket" "site" {
   account_id    = var.account_id
@@ -94,7 +104,7 @@ resource "cloudflare_r2_bucket" "site" {
   lifecycle { prevent_destroy = true }
 }
 resource "cloudflare_zero_trust_access_service_token" "client" {
-  for_each   = var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.roles
+  for_each   = var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.clients_enabled
   account_id = var.account_id
   name       = "${local.name}-${each.key}"
   duration   = "2160h"
@@ -112,7 +122,7 @@ resource "cloudflare_zero_trust_access_application" "site" {
 }
 locals {
   reviewer_team = var.enable_verified_promotion && var.release_operator_subject != null ? "operator" : "reader"
-  clients       = { for role in keys(local.roles) : role => cloudflare_zero_trust_access_service_token.client[role] }
+  clients       = { for role in keys(local.clients_enabled) : role => cloudflare_zero_trust_access_service_token.client[role] }
   credentials = { for role, token in local.clients : role => {
     LARANJA_CLIENT_ID     = token.client_id
     LARANJA_CLIENT_SECRET = token.client_secret
@@ -124,9 +134,9 @@ output "policy" {
   value = merge({
     issuer   = "https://${var.team}.cloudflareaccess.com"
     audience = cloudflare_zero_trust_access_application.site.aud
-    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role }], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = local.reviewer_team }])
+    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role } if role != "controller"], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = local.reviewer_team }])
     grants   = [for team, grant in local.roles : merge({ team = team }, grant)]
-  }, var.enable_verified_promotion ? { verifiers = ["service:${local.clients["verifier"].client_id}"] } : {})
+  }, var.enable_runner_updates ? { runner = "service:${local.clients["controller"].client_id}" } : {}, var.enable_verified_promotion ? { verifiers = ["service:${local.clients["verifier"].client_id}"] } : {})
   precondition {
     condition     = length(distinct([for client in local.clients : client.client_id])) == length(local.clients)
     error_message = "Every service role requires a distinct Access client ID."
@@ -139,6 +149,10 @@ output "credentials" {
 output "verifier_credentials" {
   sensitive = true
   value     = var.enable_verified_promotion ? local.credentials["verifier"] : null
+}
+output "controller_credentials" {
+  sensitive = true
+  value     = var.enable_runner_updates ? local.credentials["controller"] : null
 }
 output "operator_credentials" {
   sensitive = true

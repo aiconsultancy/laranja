@@ -2,7 +2,7 @@
 
 Our [first Change proposal](changes.md#start-with-the-smallest-useful-proposal) defines the operator outcome and the evidence required to verify it. We plan to run Laranja first for our own Platform team. The v1 test is whether a running Laranja can take a change from this public repository, build and preview its successor, promote the tested bytes and recover if the new version breaks sign-in.
 
-**Status.** A [trusted branch runner](managed-successors.md) builds both artefacts, archives them in R2 and manages a private candidate. The [bootstrap launcher](bootstrap.md) can validate a plan locally. An independent operator can [promote and roll back the gateway](gateway-updates.md). Dashboard scheduling, automated approval enforcement and updating the runner itself remain acceptance goals.
+**Status.** A [trusted branch runner](managed-successors.md) builds both artefacts, archives them in R2 and manages a private candidate. The [bootstrap launcher](bootstrap.md) can validate a plan locally. An independent operator can [promote and roll back the gateway](gateway-updates.md). Operators can [request a staged runner update](runner-updates.md). Dashboard scheduling and automated approval enforcement remain acceptance goals.
 
 ## Build a candidate locally
 

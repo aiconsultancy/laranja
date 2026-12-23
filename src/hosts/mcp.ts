@@ -1,6 +1,7 @@
 import { Effect, Schema, Stream } from "effect";
 
 import { previewList, type Recent } from "./release.ts";
+import { UpdateId, type RunnerStatus } from "./runner.ts";
 
 const version = "2025-11-25";
 const headers = {
@@ -18,6 +19,38 @@ const call = Schema.Struct({
   arguments: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),
   _meta: Schema.optionalKey(Schema.Unknown),
 });
+const runnerCall = Schema.Union([
+  Schema.Struct({ ...call.fields, name: Schema.Literal("runner_status") }),
+  Schema.Struct({
+    ...call.fields,
+    name: Schema.Literal("request_runner_update"),
+    arguments: Schema.Struct({ id: UpdateId }),
+  }),
+]);
+const runnerTools = [
+  {
+    name: "runner_status",
+    description: "Inspect the host-staged runner CLI and latest result.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "request_runner_update",
+    description:
+      "Request restart with the exact staged CLI after checking runner_status. A request is not confirmation of activation.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string", pattern: "^[a-f0-9]{32}$" } },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+];
 const tool = {
   name: "list_previews",
   description:
@@ -64,9 +97,14 @@ const readBody = Effect.fn("mcp.body")(function* (
     catch: () => reject(400),
   });
 });
+const availableTools = (enabled: boolean) =>
+  enabled ? [tool, ...runnerTools] : [tool];
 export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
+  runner?: (
+    id?: typeof UpdateId.Type,
+  ) => Effect.Effect<typeof RunnerStatus.Type, Response>,
 ) {
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
@@ -104,8 +142,27 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
     case "ping":
       return result({});
     case "tools/list":
-      return result({ tools: [tool] });
+      return result({ tools: availableTools(Boolean(runner)) });
     case "tools/call": {
+      const op = Schema.decodeUnknownOption(runnerCall)(params, {
+        onExcessProperty: "error",
+      });
+      if (runner && op._tag === "Some") {
+        const row = yield* Effect.option(
+          runner(
+            op.value.name === "runner_status"
+              ? undefined
+              : op.value.arguments.id,
+          ),
+        );
+        if (row._tag === "None")
+          return fail(-32603, "Check runner_status before retrying");
+        const structuredContent = { runner: row.value };
+        const text = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(structuredContent);
+        return result({ content: [{ type: "text", text }], structuredContent });
+      }
       if (
         Schema.decodeUnknownOption(call)(params, { onExcessProperty: "error" })
           ._tag === "None"
