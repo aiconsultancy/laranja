@@ -78,6 +78,7 @@ mv past offer
 bash update poll
 bash update poll
 [[ $(jq -r .phase server) == failed && ! -f starts ]]
+jq -e '.phase=="failed" and .requestedBy=="user:example"' "$(jq -r .id server).report" >/dev/null
 request
 touch unhealthy
 if bash update poll; then exit 1;fi
@@ -98,4 +99,5 @@ bash update poll
 bash update poll
 bash update poll
 [[ $(sha live) == "$new" && $(jq -r .phase server) == activated && $(wc -l <starts) == 3 ]]
+jq -e '.phase=="activated" and .requestedBy=="user:example"' "$(jq -r .id server).report" >/dev/null
 echo 'Runner update and offline recovery passed'

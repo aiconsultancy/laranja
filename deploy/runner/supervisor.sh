@@ -125,7 +125,7 @@ poll() {
       api --data "$(jq -cn --arg id "$id" --arg action "$(<"$id.result")" '{id:$id,action:$action}')" >remote
     fi
     jq -e --arg id "$id" --arg phase "$(<"$id.result")" '.id==$id and .phase==$phase' remote >/dev/null
-    cp remote "$id.report"
+    persist "$id.report" "$(<remote)"
     mv offer "$id.json"
     sync -f .
     return
@@ -135,7 +135,11 @@ poll() {
       api --data "$(jq -cn --arg id "$id" '{id:$id,action:"expire"}')" >remote
       jq -e --arg id "$id" '.id==$id and (.phase=="expired" or .phase=="failed")' remote >/dev/null
     fi
+    if jq -e --arg id "$id" '.id==$id and (.phase=="expired" or .phase=="failed")' remote >/dev/null; then
+      persist "$id.report" "$(<remote)"
+    fi
     mv offer "$id.expired"
+    sync -f .
     return
   fi
   if ! jq -e --arg id "$id" '.id==$id' remote >/dev/null; then
