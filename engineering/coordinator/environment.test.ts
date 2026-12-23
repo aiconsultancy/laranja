@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { ok } from "node:assert";
 
 import { type Brand, DateTime, Effect, Result, Schema } from "effect";
 
@@ -331,50 +330,42 @@ test("a failed recovery preserves the last verified version and needs a new gene
   return Effect.runPromise(replay.pipe(Effect.provide(trialLayer)));
 });
 
-test("the static rollback receipt survives redelivery without a second execution", () => {
+test("a request cannot make an execution target eligible for single-operator rollback", () => {
   const replay = Effect.gen(function* () {
-    const client = yield* Environment;
-    const scope = Scope.make(request.scope);
-    for (const [generation, digit] of [
-      [17, "1"],
-      [18, "2"],
-    ] as const) {
-      const plan = {
-        kind: "static",
-        id: digit.repeat(64),
-        release: "b".repeat(63) + digit,
-        evidence: "a".repeat(63) + digit,
-      } as const;
-      const operation = "static-" + digit;
-      for (const step of [request, approve, start]) {
-        yield* send({ ...step, operation, plan, generation });
-      }
-      yield* send({ ...observe, operation, plan, generation: generation + 1 });
-    }
-    const before = yield* client.get(scope);
-    const target = before.previous;
-    ok(target);
-    const undo = {
-      ...request,
-      operation: "undo",
-      generation: 19,
-      plan: { kind: "static", id: target.evidence, ...target },
-      action: { _tag: "Rollback", proofGeneration: 17, artifactVerified: true },
-    } satisfies typeof Change.Encoded;
-    const first = yield* send(undo);
-    expect(first.reply.result).toBe("verified");
-    expect(yield* send(undo)).toEqual(first);
+    const plan = {
+      kind: "static",
+      id: "a".repeat(64),
+      evidence: "b".repeat(64),
+      release: "c".repeat(64),
+    } as const;
+    expect(yield* Effect.flip(send({ ...request, plan }))).toMatchObject({
+      reason: "denied",
+    });
+    yield* send(request);
+    yield* send(approve);
+    yield* send(start);
+    yield* send(observe);
     expect(
       yield* Effect.flip(
-        send({ ...undo, plan: { ...undo.plan, id: "c".repeat(64) } }),
+        send({
+          ...request,
+          generation: 18,
+          operation: "undo",
+          plan,
+          action: {
+            _tag: "Rollback",
+            artifactVerified: true,
+            proof: {
+              generation: 16,
+              id: plan.evidence,
+              promotionId: plan.id,
+              release: plan.release,
+              verifier: approve.actor,
+            },
+          },
+        }),
       ),
-    ).toMatchObject({ _tag: "CommandIdReused" });
-    expect(yield* client.get(scope)).toEqual({
-      _tag: "idle",
-      generation: Generation.make(20),
-      live: target.release,
-      liveEvidence: target.evidence,
-    });
+    ).toMatchObject({ reason: "denied" });
   });
   return Effect.runPromise(replay.pipe(Effect.provide(trialLayer)));
 });

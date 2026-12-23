@@ -9,7 +9,7 @@ bun test tests/dependency-transition.test.ts tests/self-build.test.ts tests/self
 bun test tests/cloud.test.ts -t 'offline rollback'
 ```
 
-The [rehearsal](../tests/dependency-transition.test.ts) assembles synthetic revisions from committed Git blobs. It checks two cases.
+The [rehearsal](../tests/dependency-transition.test.ts) assembles two synthetic revisions from committed Git blobs. Both include the root dependency files and a single CLI source file. The trial adds its manifest, lock and patch. Only the test enforces the additional pins. The checks cover two cases.
 
 - **Existing builder.** The [trusted CLI](../src/hosts/self-build.ts) checks the exact root `package.json`, `bun.lock` and `bunfig.toml`. Replacing the manifest, lock, both together or the Bun configuration fails before compilation.
 - **Side-by-side trial.** The test requires the same root inputs plus the complete coordinator manifest, lock and Domain patch. It checks their exact digests independently. A missing or substituted trial file fails the rehearsal. The existing CLI receives identical dependency and source inputs with or without the trial.

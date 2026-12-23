@@ -7,7 +7,7 @@ import {
 } from "@alchemy.run/domain";
 import { Schema } from "effect";
 
-import { EvidenceId, Principal } from "../../src/release/index.ts";
+import { EvidenceId, Principal, Receipt } from "../../src/release/index.ts";
 
 const slug = "[a-z][a-z0-9-]{0,62}";
 export const Scope = Schema.String.check(
@@ -34,13 +34,24 @@ const samePlan = Schema.toEquivalence(Plan);
 
 // Only a verified static pointer can supply a one-step rollback target.
 const Retained = Schema.Struct({ release: ReleaseId, evidence: EvidenceId });
+// Derived by the trusted host from a separately loaded, digest-checked
+// evidence record. A release pointer or proposed plan cannot supply these facts.
+const StaticProof = Schema.Struct({
+  promotionId: PlanId,
+  id: EvidenceId,
+  release: Receipt.fields.artifactDigest,
+  generation: Generation,
+  verifier: Principal,
+});
 const current = {
+  staticScope: Schema.optionalKey(Scope),
   generation: Generation,
   live: Schema.NullOr(ReleaseId),
   liveEvidence: Schema.optionalKey(EvidenceId),
   previous: Schema.optionalKey(Retained),
 };
 const reservation = {
+  verifier: Schema.optionalKey(Principal),
   scope: Scope,
   operation: OperationId,
   requester: Principal,
@@ -56,8 +67,11 @@ const State = Schema.TaggedUnion({
 
 const Action = Schema.TaggedUnion({
   Cancel: {},
-  Rollback: { artifactVerified: Schema.Boolean, proofGeneration: Generation },
-  Request: { compatible: Schema.Boolean },
+  Rollback: { artifactVerified: Schema.Boolean, proof: StaticProof },
+  Request: {
+    compatible: Schema.Boolean,
+    proof: Schema.optionalKey(StaticProof),
+  },
   Approve: { fresh: Schema.Boolean },
   Start: {
     fresh: Schema.Boolean,
@@ -128,23 +142,47 @@ const requiredPhase = {
 function reserve(
   state: typeof State.Type,
   command: Change,
-  compatible: boolean,
+  action: typeof Action.cases.Request.Type,
 ) {
   if (state._tag !== "idle") return Denied.make({ reason: "busy" });
   if (command.generation !== state.generation)
     return Denied.make({ reason: "stale" });
-  if (!compatible) return Denied.make({ reason: "incompatible" });
+  if (!action.compatible) return Denied.make({ reason: "incompatible" });
   const { scope, operation, actor, plan } = command;
-  if (plan.kind === "static") {
-    if (!plan.evidence || !isDigest(plan.release) || !isDigest(plan.id))
+  const { proof } = action;
+  if (state.staticScope) {
+    if (scope !== state.staticScope) return Denied.make({ reason: "denied" });
+    if (plan.kind !== "static" || !proof || !isDigest(plan.id))
       return Denied.make({ reason: "incompatible" });
+    if (
+      !matchesProof(plan, proof) ||
+      proof.promotionId !== plan.id ||
+      proof.generation !== state.generation
+    )
+      return Denied.make({ reason: "drift" });
+    if (proof.verifier === actor) return Denied.make({ reason: "self" });
     if (state.liveEvidence && state.live === plan.release)
       return Denied.make({ reason: "already-current" });
-  }
-  return [Reserved.make({ scope, operation, requester: actor, plan })];
+  } else if (plan.kind === "static" || proof)
+    return Denied.make({ reason: "denied" });
+  return [
+    Reserved.make({
+      scope,
+      operation,
+      requester: actor,
+      plan,
+      ...(proof ? { verifier: proof.verifier } : {}),
+    }),
+  ];
 }
 
 const isDigest = (reference: string) => /^[a-f0-9]{64}$/.test(reference);
+
+function matchesProof(plan: typeof Plan.Type, proof: typeof StaticProof.Type) {
+  return (
+    plan.evidence === proof.id && plan.release === ReleaseId.make(proof.release)
+  );
+}
 
 function rollback(
   state: typeof State.Type,
@@ -154,6 +192,8 @@ function rollback(
   if (state._tag !== "idle") return Denied.make({ reason: "busy" });
   if (command.generation !== state.generation)
     return Denied.make({ reason: "stale" });
+  if (command.scope !== state.staticScope)
+    return Denied.make({ reason: "denied" });
   const { previous, liveEvidence, generation } = state;
   if (
     !previous ||
@@ -168,7 +208,8 @@ function rollback(
     plan.release !== previous.release ||
     plan.evidence !== previous.evidence ||
     plan.id !== PlanId.make(previous.evidence) ||
-    action.proofGeneration >= generation
+    !matchesProof(plan, action.proof) ||
+    action.proof.generation >= generation
   )
     return Denied.make({ reason: "drift" });
   if (!action.artifactVerified) return Denied.make({ reason: "incompatible" });
@@ -199,6 +240,7 @@ function start(
 }
 
 function pointer({
+  staticScope,
   generation,
   live,
   liveEvidence,
@@ -207,6 +249,7 @@ function pointer({
   return {
     generation,
     live,
+    ...(staticScope ? { staticScope } : {}),
     ...(liveEvidence ? { liveEvidence } : {}),
     ...(previous ? { previous } : {}),
   };
@@ -215,9 +258,10 @@ function pointer({
 function settle(state: typeof State.cases.executing.Type, healthy: boolean) {
   if (!healthy) return State.cases.idle.make(pointer(state));
   const { generation, live, liveEvidence, plan } = state;
-  if (plan.kind === "static" && plan.evidence) {
+  if (state.staticScope && plan.evidence) {
     return State.cases.idle.make({
       generation,
+      staticScope: state.staticScope,
       live: plan.release,
       liveEvidence: plan.evidence,
       ...(live && liveEvidence
@@ -251,8 +295,7 @@ export class Environment extends Aggregate("Environment", {
     Change: (state, command) => {
       const { action, operation, generation, plan, actor } = command;
       if (!command.allowed) return Denied.make({ reason: "denied" });
-      if (action._tag === "Request")
-        return reserve(state, command, action.compatible);
+      if (action._tag === "Request") return reserve(state, command, action);
       if (action._tag === "Rollback") return rollback(state, command, action);
       if (state._tag === "idle") return Denied.make({ reason: "phase" });
       const phaseMatches =
@@ -274,9 +317,10 @@ export class Environment extends Aggregate("Environment", {
         case "Cancel":
           return [Cancelled.make({})];
         case "Approve":
-          return actor === state.requester
-            ? Denied.make({ reason: "self" })
-            : [Approved.make({ approver: actor })];
+          if (actor === state.requester) return Denied.make({ reason: "self" });
+          if (state.verifier && actor !== state.verifier)
+            return Denied.make({ reason: "denied" });
+          return [Approved.make({ approver: actor })];
         case "Start":
           return start(actor, state.generation, action);
         case "Observe":
@@ -296,6 +340,7 @@ export class Environment extends Aggregate("Environment", {
     Reserved: (state, event) =>
       State.cases.reserved.make({
         ...pointer(state),
+        ...(event.verifier ? { verifier: event.verifier } : {}),
         scope: event.scope,
         operation: event.operation,
         requester: event.requester,
@@ -321,8 +366,9 @@ export class Environment extends Aggregate("Environment", {
     Observed: (state, event) =>
       state._tag === "executing" ? settle(state, event.healthy) : state,
     Cancelled: (state) => State.cases.idle.make(pointer(state)),
-    RolledBack: (_, event) =>
+    RolledBack: (state, event) =>
       State.cases.idle.make({
+        ...(state.staticScope ? { staticScope: state.staticScope } : {}),
         generation: event.generation,
         live: event.target.release,
         liveEvidence: event.target.evidence,

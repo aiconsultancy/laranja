@@ -50,14 +50,15 @@ const site = Effect.fnUntraced(function* (
   const encoded = yield* Schema.encodeEffect(Schema.fromJsonString(Evidence))(
     proof,
   );
-  return { proof, evidence: EvidenceId.make(hash(encoded)), digest, html };
+  const fact = yield* staticProof(encoded);
+  return { proof, evidence: fact.id, fact, digest, html };
 });
 export type Site = Effect.Success<ReturnType<typeof site>>;
 
 type Promote = Extract<typeof ReleaseCommand.Type, { action: "promote" }>;
 export const staticPlan = Effect.fnUntraced(function* (
   command: Promote,
-  release: Site["digest"],
+  release: typeof Evidence.Type.receipt.artifactDigest,
 ) {
   const encoded = yield* Schema.encodeEffect(
     Schema.fromJsonString(ReleaseCommand),
@@ -68,6 +69,33 @@ export const staticPlan = Effect.fnUntraced(function* (
     release,
     evidence: command.evidence,
   } satisfies Input["plan"];
+});
+
+// Derive the authorised command independently from the archived bytes.
+export const staticProof = Effect.fnUntraced(function* (bytes: string) {
+  const proof = yield* Schema.decodeEffect(Schema.fromJsonString(Evidence))(
+    bytes,
+    { onExcessProperty: "error" },
+  );
+  const id = EvidenceId.make(hash(bytes));
+  const release = proof.receipt.artifactDigest;
+  const promotion = yield* staticPlan(
+    {
+      action: "promote",
+      key: proof.receipt.key,
+      candidateHead: proof.candidateHead,
+      generation: proof.generation,
+      evidence: id,
+    },
+    release,
+  );
+  return {
+    id,
+    generation: proof.generation,
+    release,
+    verifier: proof.verifier,
+    promotionId: promotion.id,
+  };
 });
 
 export const history = Effect.fnUntraced(function* (
@@ -146,6 +174,10 @@ export const history = Effect.fnUntraced(function* (
   const reserve = {
     ...request,
     plan: yield* promotionPlan(promote),
+    action: {
+      ...request.action,
+      proof: candidate.fact,
+    },
     generation: promote.generation,
     operation: "promotion-" + (promote.generation + 1),
   } satisfies Input;
@@ -164,7 +196,7 @@ export const history = Effect.fnUntraced(function* (
       action: {
         _tag: "Rollback",
         artifactVerified: intact(target.digest),
-        proofGeneration: target.proof.generation,
+        proof: target.fact,
       },
     } satisfies Input;
   }
@@ -187,6 +219,7 @@ export const history = Effect.fnUntraced(function* (
 export function shadow(state: typeof State.Type) {
   return Schema.decodeEffect(Environment.definition.state)({
     _tag: "idle",
+    staticScope: request.scope,
     generation: state.generation,
     live: state.current,
     ...(state.currentEvidence ? { liveEvidence: state.currentEvidence } : {}),

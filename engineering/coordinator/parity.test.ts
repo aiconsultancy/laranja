@@ -102,6 +102,27 @@ test("compare stale generation, independent grants and exact approved promotion 
         "stale",
       );
 
+      // Even if all plan fields agree with each other, the archive is authoritative.
+      yield* refuse(
+        initial,
+        { ...reserve, plan: { ...plan, release: retained.digest } },
+        "drift",
+      );
+      yield* refuse(
+        initial,
+        { ...reserve, plan: { ...plan, evidence: retained.evidence } },
+        "drift",
+      );
+      yield* refuse(
+        initial,
+        { ...reserve, scope: "example/other/staging" },
+        "denied",
+      );
+      yield* refuse(
+        initial,
+        { ...reserve, action: request.action },
+        "incompatible",
+      );
       const reserved = yield* accept(initial, reserve);
       expect(
         yield* Effect.flip(
@@ -121,6 +142,11 @@ test("compare stale generation, independent grants and exact approved promotion 
         reserved,
         { ...approve, plan, scope: "example/other/staging" },
         "stale",
+      );
+      yield* refuse(
+        reserved,
+        { ...approve, plan, actor: "user:other" },
+        "denied",
       );
       const approved = yield* accept(reserved, { ...approve, plan });
       expect(
@@ -145,6 +171,11 @@ test("compare stale generation, independent grants and exact approved promotion 
       expect(yield* Effect.flip(decide(state, changed))).toMatchObject({
         reason: "evidence-mismatch",
       });
+      yield* refuse(
+        initial,
+        { ...reserve, plan: yield* promotionPlan(changed) },
+        "drift",
+      );
       for (const drift of [
         yield* promotionPlan(changed),
         { ...plan, evidence: retained.evidence },
@@ -180,6 +211,7 @@ test("a legacy pointer preserves the serving digest but grants no rollback befor
         yield* Schema.encodeEffect(Environment.definition.state)(initial),
       ).toEqual({
         _tag: "idle",
+        staticScope: request.scope,
         generation: 17,
         live: serving.digest,
       });
@@ -276,6 +308,11 @@ test("rollback wins and a competing promotion cannot replace the restored digest
       const initial = yield* shadow(state);
       // The gateway authorises the actor before calling decideRelease.
       yield* refuse(initial, { ...rollbackRequest, allowed: false }, "denied");
+      yield* refuse(
+        initial,
+        { ...rollbackRequest, scope: "example/elsewhere/staging" },
+        "denied",
+      );
       const restored = yield* decide(state, rollback);
       const recovered = yield* accept(initial, rollbackRequest);
       yield* compare(restored, recovered, Generation.make(18), retained);
@@ -338,7 +375,15 @@ test("rollback rejects evidence for a different digest or from the current gener
         });
         yield* refuse(
           yield* shadow(pointer),
-          recovery(rollback, proof),
+          {
+            ...recovery(rollback, proof),
+            plan: {
+              kind: "static",
+              id: proof.evidence,
+              evidence: proof.evidence,
+              release: digest,
+            },
+          },
           "drift",
         );
       }

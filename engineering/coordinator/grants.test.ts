@@ -19,7 +19,7 @@ import {
 } from "../../tests/site-fixture.ts";
 import { approve, request, start, observe } from "./fixture.ts";
 import { accept, refuse } from "./prediction.ts";
-import { shadow, staticPlan } from "./static-fixture.ts";
+import { shadow, staticPlan, staticProof } from "./static-fixture.ts";
 
 const identity = (token: string) =>
   new Request("https://example.com", {
@@ -50,7 +50,17 @@ test("recheck the gateway's current team grants against the exact approved stati
     const reviewer = yield* caller(checker);
     const service = yield* caller(agent);
     expect(service.principal).toBe(Principal.make("service:bot.access"));
-    const proposal = { ...request, plan, generation: 0 };
+    const stored = site.values.get("verified/" + promote.evidence);
+    const bytes = yield* Schema.decodeUnknownEffect(Schema.String)(stored);
+    const proposal = {
+      ...request,
+      plan,
+      generation: 0,
+      action: {
+        ...request.action,
+        proof: yield* staticProof(bytes),
+      },
+    };
     const push = (token: string) =>
       Effect.promise(() => site.send(promote, token));
     expect((yield* push(agent)).status).toBe(403);
