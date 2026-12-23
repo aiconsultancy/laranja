@@ -1,10 +1,10 @@
 ## Change
 
-Describe what changed and why.
+Name the issue or outcome, the affected [architecture boundary](../docs/architecture.md) and what changed. Link the decision and removal condition for any exception.
 
 ## Verification
 
-Record the checks you ran, findings you fixed and any remaining risks.
+Distinguish local evidence, CI and observed deployment results. Record the remaining gap, next acceptance test and any rollout constraint.
 
 ## Screenshots
 

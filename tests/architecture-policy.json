@@ -33,7 +33,7 @@
       "dir": "src/hosts",
       "required": [],
       "public": [],
-      "neighbours": ["core", "adapters", "preview-plan"]
+      "neighbours": ["core", "adapters", "preview-plan", "release"]
     },
     "preview-plan": {
       "layer": "slices",
@@ -41,6 +41,13 @@
       "required": ["index.ts", "schemas.ts", "service.ts", "errors.ts"],
       "public": ["src/preview-plan/index.ts"],
       "neighbours": []
+    },
+    "release": {
+      "layer": "slices",
+      "dir": "src/release",
+      "required": ["index.ts", "schemas.ts", "service.ts", "errors.ts"],
+      "public": ["src/release/index.ts"],
+      "neighbours": ["preview-plan"]
     }
   }
 }

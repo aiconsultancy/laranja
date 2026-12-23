@@ -2,6 +2,14 @@
 
 **Selected for v1.** [`@alchemy.run/domain`](https://alchemy.run/domain/) will govern one deployment environment. [Alchemy’s infrastructure API](https://alchemy.run/cli/api/) separately plans and applies changes. The quality toolchain can run without either package.
 
+## Migration evidence
+
+The [shared release slice](../src/release/index.ts) owns the static promotion and rollback decisions. The gateway supplies verified caller facts and reads and conditionally persists the release. The [offline model](../engineering/coordinator/environment.ts) exercises a separate candidate for the environment coordinator. It has no production binding or provider credentials. Keep its dependency lock separate until the trusted builder can consume and recover the new dependency set.
+
+Run the [coordinator checks](quality.md#quality-checks) from a clean checkout. [Decision comparison](../engineering/coordinator/parity.test.ts) tests stale inputs, independence, revocation, changed inputs and the release selected after promotion and recovery. The static path treats an eligible verifier and a promoter as separate principals. The trial separates requester and approver. These are analogous constraints with different roles.
+
+The static path commits the serving pointer in one write. One authorised principal can roll back the static pointer. The model requires a separate approver for recovery. It reserves, approves, starts and applies a synthetic observation. The fixture supplies authority and freshness. Independent observation and recovery from a stranded reservation remain unproved. It can record failed observation and a separate recovery request. No test yet establishes parity for those intermediate states, platform updates, runner receipts or a durable restart. Follow the [migration plan](architecture.md#migration-and-change-control) before changing authority.
+
 ## One decision per environment
 
 An [aggregate](https://alchemy.run/domain/aggregate/) holds the state and rules that must change together. Key it by organisation, project and environment. The dashboard, CLI and MCP all send the same commands. A human and an agent are distinct principals subject to the same checks. Keep one authority for reservations. The aggregate would take the place of hand-written coordination logic inside the environment object.

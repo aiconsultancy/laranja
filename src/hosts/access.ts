@@ -6,16 +6,14 @@ import {
   type JWTPayload,
 } from "jose";
 
+import { Principal } from "../release/index.ts";
 import type { WireCommand } from "./release.ts";
+
+export { Principal } from "../release/index.ts";
 
 const Team = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
 ).pipe(Schema.brand("TeamId"));
-export const Principal = Schema.String.check(
-  Schema.isPattern(
-    /^(?:user:[a-zA-Z0-9_-]{1,128}|service:[a-zA-Z0-9_-]{1,128}\.access)$/,
-  ),
-).pipe(Schema.brand("PrincipalId"));
 const Role = Schema.Literals(["Viewer", "Developer", "Admin"]);
 const Grant = Schema.Struct({
   team: Team,
