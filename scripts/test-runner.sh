@@ -28,6 +28,7 @@ cat server
 SH
 cat >bin/journalctl <<'SH'
 #!/bin/bash
+printf '%s\n' '{"MESSAGE":null}' '{"MESSAGE":[1,2]}' '{"MESSAGE":"42"}' '{"MESSAGE":"other"}'
 if [[ -f offline ]]; then exit 1;fi
 if [[ -f unhealthy ]] && cmp -s live next.cli; then
  echo '{"MESSAGE":"Preview lifecycle failed (remote)"}'

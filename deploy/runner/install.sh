@@ -32,6 +32,9 @@ ExecStart=/usr/local/sbin/laranja-runner poll
 Restart=no
 UMask=0077
 PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/etc/laranja-runner /opt/laranja/bin
+NoNewPrivileges=yes
 ProtectHome=true
 UNIT
 cat >/etc/systemd/system/laranja-runner.timer <<'UNIT'

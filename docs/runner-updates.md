@@ -23,7 +23,7 @@ After [gateway promotion](gateway-updates.md), check the active deployment, inst
 sudo /usr/local/sbin/laranja-runner stage "$PLAN_PATH" "$PLAN_SHA" "$RECEIPT_PATH" "$CURRENT_CLI_SHA"
 ```
 
-The supervisor copies the Linux CLI from the build cache as the unprivileged user, verifies the bytes against the approved manifest and keeps a backup. A random single-use ID binds this offer, which expires after at most one hour. The timer publishes it within a polling interval. The gateway never supplies executable bytes, filenames or commands.
+The supervisor copies the Linux CLI from the build cache as the unprivileged user, verifies the bytes against the approved manifest and keeps a backup. A random single-use ID binds this offer, which expires after at most one hour. The timer publishes it within a polling interval. Protect write access to the gateway bucket as operator authority. A writer could request the locally staged update within its approval window. The gateway never supplies executable bytes, filenames or commands.
 
 - **Dashboard** — Open /p/, expand **Update runner**, compare the candidate digest and select **Request update**. Refresh to see the outcome.
 - **CLI** — Use the existing Access environment. Run `laranja runner-status`, then `laranja update-runner <update-id>` and check status again. Both commands return JSON.

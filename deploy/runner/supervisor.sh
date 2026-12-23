@@ -1,6 +1,7 @@
 #!/bin/bash
 # Fixed paths and service. Only local root can stage executable bytes.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "Runner update stopped at line $LINENO" >&2' ERR
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd /etc/laranja-runner
@@ -83,10 +84,10 @@ healthy() {
   while ((SECONDS < until_tick)); do
     systemctl is-active --quiet "$unit"
     [[ $(systemctl show "$unit" -p InvocationID --value) == "$invocation" ]]
-    journalctl -q --no-pager -n6 -o json "_SYSTEMD_INVOCATION_ID=$invocation" "_PID=$pid" >ticks
+    journalctl -q --no-pager --since "100 seconds ago" -n512 -o json "_SYSTEMD_INVOCATION_ID=$invocation" "_PID=$pid" >ticks
     if jq -es --arg head "$head" --argjson count "$2" '
-      if any(.[]; .MESSAGE|startswith("Preview lifecycle failed")) then error("poll failed")
-      else [.[] | select(.MESSAGE|fromjson? | .status=="ready" and .head==$head and .expires>now*1000)
+      if any(.[]; .MESSAGE|strings|startswith("Preview lifecycle failed")) then error("poll failed")
+      else [.[] | select(.MESSAGE|strings|fromjson?|objects| .status=="ready" and .head==$head and (.expires|numbers)>now*1000)
         | .__REALTIME_TIMESTAMP|tonumber] |
         length >= $count and last > (now-45)*1000000 and last-first >= ($count-1)*29000000 end' ticks >/dev/null
     then
@@ -124,6 +125,7 @@ poll() {
       api --data "$(jq -cn --arg id "$id" --arg action "$(<"$id.result")" '{id:$id,action:$action}')" >remote
     fi
     jq -e --arg id "$id" --arg phase "$(<"$id.result")" '.id==$id and .phase==$phase' remote >/dev/null
+    cp remote "$id.report"
     mv offer "$id.json"
     sync -f .
     return
