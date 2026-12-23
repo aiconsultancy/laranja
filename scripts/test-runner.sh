@@ -21,6 +21,7 @@ set -eu
 [[ ! -e offline ]] || exit 1
 case "$*" in
  *--data-binary*) jq 'del(.action)+{phase:"staged"}' offer >server;;
+ *--data*expire*) jq ' .phase="failed"' server >reply; mv reply server;;
  *--data*) jq --arg phase "$(cat "$(jq -r .id offer).result")" '.phase=$phase' server >reply; mv reply server;;
 esac
 cat server

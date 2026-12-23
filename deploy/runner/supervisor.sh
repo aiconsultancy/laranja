@@ -129,11 +129,11 @@ poll() {
     return
   fi
   if jq -e '.expires<=now*1000' offer >/dev/null; then
-    if jq -e --arg id "$id" '.id==$id and .phase=="requested"' remote >/dev/null; then
-      finish failed
-    else
-      mv offer "$id.expired"
+    if jq -e --arg id "$id" '.id==$id and (.phase=="staged" or .phase=="requested")' remote >/dev/null; then
+      api --data "$(jq -cn --arg id "$id" '{id:$id,action:"expire"}')" >remote
+      jq -e --arg id "$id" '.id==$id and (.phase=="expired" or .phase=="failed")' remote >/dev/null
     fi
+    mv offer "$id.expired"
     return
   fi
   if ! jq -e --arg id "$id" '.id==$id' remote >/dev/null; then

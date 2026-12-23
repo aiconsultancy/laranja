@@ -21,7 +21,7 @@ const offer = {
 };
 const outcome = Schema.Literals(["activated", "restored", "failed"]);
 const status = Schema.Union([
-  Schema.Struct({ ...offer, phase: Schema.Literal("staged") }),
+  Schema.Struct({ ...offer, phase: Schema.Literals(["staged", "expired"]) }),
   Schema.Struct({
     ...offer,
     phase: Schema.Union([Schema.Literal("requested"), outcome]),
@@ -32,6 +32,7 @@ export const RunnerStatus = Schema.NullOr(status);
 export const RunnerCommand = Schema.Union([
   Schema.Struct({ action: Schema.Literal("stage"), ...offer }),
   Schema.Struct({ action: Schema.Literal("request"), id: UpdateId }),
+  Schema.Struct({ action: Schema.Literal("expire"), id: UpdateId }),
   Schema.Struct({ action: outcome, id: UpdateId }),
 ]);
 const key = "runner/update-v1";
@@ -65,6 +66,17 @@ function permitted(
   if (!command) return controller || operator;
   return command.action === "request" ? operator : controller;
 }
+const expire = Effect.fn("runner.expire")(function* (
+  prior: typeof status.Type,
+) {
+  if (prior.expires <= (yield* Clock.currentTimeMillis)) {
+    if (prior.phase === "staged")
+      return status.make({ ...prior, phase: "expired" });
+    if (prior.phase === "requested")
+      return status.make({ ...prior, phase: "failed" });
+  }
+  return yield* Effect.fail(reject(409));
+});
 export const runnerControl = Effect.fn("runner.control")(function* (
   store: Store,
   actor: {
@@ -100,7 +112,9 @@ export const runnerControl = Effect.fn("runner.control")(function* (
     next = { phase: "staged", head, id, current, candidate, expires };
   } else {
     if (!prior || prior.id !== command.id) return yield* stale();
-    if (command.action === "request") {
+    if (command.action === "expire") {
+      next = yield* expire(prior);
+    } else if (command.action === "request") {
       if (prior.phase !== "staged" || prior.expires <= now)
         return yield* stale();
       next = { ...prior, phase: "requested", requestedBy: actor.principal };

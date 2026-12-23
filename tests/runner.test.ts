@@ -116,3 +116,20 @@ test("an operator can submit a same-origin form once and a disabled site exposes
   expect((await call(path, request)).status).toBe(409);
   expect((await fixture().call(path)).status).toBe(403);
 });
+test("the controller settles expiry against the latest gateway record", async () => {
+  for (const requested of [false, true]) {
+    const { values, call } = site();
+    await call(path, offer, host);
+    const expire = { action: "expire", id };
+    expect((await call(path, expire, host)).status).toBe(409);
+    if (requested) await call(path, request);
+    const key = "runner/update-v1";
+    const value = values.get(key);
+    if (!value) throw new Error("Missing offer");
+    values.set(key, value.replace(String(offer.expires), "1"));
+    expect(await (await call(path, expire, host)).text()).toContain(
+      requested ? "failed" : "expired",
+    );
+    expect((await call(path, request)).status).toBe(409);
+  }
+});
