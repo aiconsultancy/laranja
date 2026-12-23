@@ -1,9 +1,22 @@
 import { Console, DateTime, Option, Effect, Layer, Schema } from "effect";
 
-import { GitRef, Plan, PlanError, plan } from "../preview-plan/index.ts";
+import {
+  GitRef,
+  Plan,
+  PlanError,
+  ServiceRoot,
+  plan,
+} from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
-import { cloud, release, previews, runnerCall } from "./cloud.ts";
+import {
+  cloud,
+  importPreview,
+  release,
+  previews,
+  runnerCall,
+} from "./cloud.ts";
 import { localGit } from "./git.ts";
+import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
 import { UpdateId } from "./runner.ts";
@@ -14,7 +27,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -37,6 +50,8 @@ const instructions = {
     "Preview inputs differ. Check the proposal, site root and committed files. Request a matching preview before release.",
   listing:
     "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
+  import:
+    "Cannot confirm the imported preview. Check the public GitHub repository, static folder, LARANJA_ORIGIN and Access credentials. Check laranja previews before retrying.",
   release:
     "Release or verification failed. Check LARANJA_ORIGIN and Access credentials, expiry and gateway health. Check status before retrying. Traffic may have changed.",
   privacy:
@@ -173,6 +188,36 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
         ].join("\n"),
   );
 });
+const importCommand = Effect.fn("cli.importPreview")(function* (
+  args: readonly string[],
+) {
+  const repository = args[1];
+  if (!repository || !parseRepository(repository)) return yield* invalid();
+  let json = false;
+  let root: typeof ServiceRoot.Type | undefined;
+  for (let i = 2; i < args.length; i++) {
+    if (args[i] === "--json" && !json) json = true;
+    else if (args[i] === "--root" && root === undefined) {
+      const value = args[++i];
+      if (!value || value.startsWith("--") || value.includes("\uFFFD"))
+        return yield* invalid();
+      root = yield* Schema.decodeEffect(ServiceRoot)(value).pipe(
+        Effect.mapError(invalid),
+      );
+    } else return yield* invalid();
+  }
+  const input = yield* Schema.decodeEffect(ImportPreviewInput)({
+    repository,
+    ...(root === undefined ? {} : { root }),
+  }).pipe(Effect.mapError(invalid));
+  const result = yield* importPreview(input);
+  const output = json
+    ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
+        result,
+      ).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })))
+    : result.previews[0].url;
+  yield* Console.log(output);
+});
 const list = Effect.fn("cli.previews")(function* (args: readonly string[]) {
   if (args.length > 2 || (args.length === 2 && args[1] !== "--json"))
     return yield* invalid();
@@ -256,6 +301,15 @@ const runnerCommand = Effect.fn("cli.runner")(function* (
   }
   return yield* invalid();
 });
+const planCommand = Effect.fn("cli.plan")(function* (args: readonly string[]) {
+  const { base, json } = yield* parse(args);
+  const result = yield* plan(base);
+  if (!json) return yield* Console.log(render(result));
+  const output = yield* Schema.encodeEffect(Schema.fromJsonString(Plan))(
+    result,
+  ).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+  yield* Console.log(output);
+});
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.join(" ") === "--help") return yield* Console.log(usage);
   if (isRunner(args[0])) return yield* runnerCommand(args);
@@ -265,18 +319,13 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
     return yield* archive(args);
   if (args[0] === "build-self") return yield* build(args);
   if (args[0] === "check-preview") return yield* comparePreview(args);
+  if (args[0] === "import-preview") return yield* importCommand(args);
   if (args[0] === "previews") return yield* list(args);
   if (args[0] === "watch") return yield* watch(args);
   if (args[0] === "preview") return yield* preview(args);
   if (["status", "promote", "rollback"].includes(args[0] ?? ""))
     return yield* manage(args);
-  const { base, json } = yield* parse(args);
-  const result = yield* plan(base);
-  if (!json) return yield* Console.log(render(result));
-  const output = yield* Schema.encodeEffect(Schema.fromJsonString(Plan))(
-    result,
-  ).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
-  yield* Console.log(output);
+  return yield* planCommand(args);
 });
 
 process.exitCode = await Effect.runPromise(

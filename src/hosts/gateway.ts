@@ -10,10 +10,16 @@ import {
   importError,
   importSuccess,
 } from "./dashboard.ts";
-import { GithubRepository, fetchSite } from "./github-site.ts";
+import {
+  GithubRepository,
+  fetchSite,
+  type ImportPreviewInput,
+} from "./github-site.ts";
 import {
   bundleDigest,
   hash,
+  ImportProblem,
+  invalidImport,
   prepareSite,
   sourceId,
   sourcePath,
@@ -43,6 +49,9 @@ interface Bindings {
 }
 const headers = { "Cache-Control": "no-store" };
 const error = (status: number) => new Response(null, { status, headers });
+const isImportProblem = Schema.is(ImportProblem);
+const importStatus = (cause: unknown) =>
+  cause instanceof Response || isImportProblem(cause) ? cause.status : 503;
 const json = (value: unknown) =>
   Response.json(value, {
     headers: {
@@ -612,17 +621,11 @@ export function gateway(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = fetchSite,
 ) {
-  const importSite = Effect.fn("gateway.importSite")(function* (
-    request: Request,
+  const importPreview = Effect.fn("gateway.importPreview")(function* (
     store: Store,
-    actor: Actor,
+    input: typeof ImportPreviewInput.Type,
   ) {
-    if (request.method !== "POST") return error(405);
-    if (!actor.allowed("preview")) return error(403);
-    const { repository, report, html, css } = yield* prepareSite(
-      yield* form(request, 5 * 1024),
-      source,
-    );
+    const { repository, report, html, css } = yield* prepareSite(input, source);
     const ticket = yield* stage(store, {
       action: "preview",
       artifactDigest: bundleDigest(html, css),
@@ -640,8 +643,56 @@ export function gateway(
     }
     const result = yield* record(store, receipt);
     if (!result.ok) return yield* Effect.fail(result);
-    return importSuccess(receipt, repository);
+    return { receipt, repository };
   });
+  const importRequest = Effect.fn("gateway.importRequest")(
+    function* (request: Request, store: Store, canImport: boolean) {
+      if (request.method !== "POST") return error(405);
+      if (!canImport) return error(403);
+      const params = yield* form(request, 5 * 1024);
+      const repository = params.get("repository");
+      const root = params.get("root");
+      if (params.size !== 2 || repository === null || root === null)
+        return yield* invalidImport();
+      const preview = yield* importPreview(store, { repository, root });
+      return importSuccess(preview.receipt, preview.repository);
+    },
+    Effect.catch((cause) =>
+      Effect.succeed(
+        importError(
+          importStatus(cause),
+          isImportProblem(cause)
+            ? cause.message
+            : "The preview could not be saved. Return to the dashboard and try again.",
+        ),
+      ),
+    ),
+  );
+  const mcpRequest = (
+    request: Request,
+    store: Store,
+    actor: Actor,
+    canImport: boolean,
+  ) =>
+    mcp(
+      request,
+      active(store),
+      actor.operator
+        ? (id) =>
+            runnerControl(
+              store,
+              actor,
+              id ? { action: "request", id } : undefined,
+            )
+        : undefined,
+      canImport
+        ? (input) =>
+            importPreview(store, input).pipe(
+              Effect.map(({ receipt }) => receipt),
+              Effect.mapError((cause) => error(importStatus(cause))),
+            )
+        : undefined,
+    );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
     env: Bindings,
@@ -676,33 +727,11 @@ export function gateway(
     if (path === "/p/runner")
       return yield* runnerRoute(request, env.STORE, actor);
     if (!allowed("read")) return error(403);
-    if (path === "/p/import") {
-      return yield* importSite(request, env.STORE, actor).pipe(
-        Effect.catch((e) => {
-          if (e instanceof Response && e.body) return Effect.succeed(e);
-          const status = e instanceof Response ? e.status : 503;
-          return Effect.succeed(
-            importError(
-              status,
-              "The preview could not be saved. Return to the dashboard and try again.",
-            ),
-          );
-        }),
-      );
-    }
+    const canImport = allowed("preview") && allowed("record");
+    if (path === "/p/import")
+      return yield* importRequest(request, env.STORE, canImport);
     if (path === "/p/mcp")
-      return yield* mcp(
-        request,
-        active(env.STORE),
-        actor.operator
-          ? (id) =>
-              runnerControl(
-                env.STORE,
-                actor,
-                id ? { action: "request", id } : undefined,
-              )
-          : undefined,
-      );
+      return yield* mcpRequest(request, env.STORE, actor, canImport);
     if (path === "/p/" && request.method === "POST") {
       const result = yield* submit(request, env.STORE, actor).pipe(
         Effect.catch((e) =>
@@ -723,7 +752,7 @@ export function gateway(
         )
       : undefined;
     return dashboard(entries, production, runner, yield* DateTime.now, {
-      canImport: allowed("preview"),
+      canImport,
       sources: yield* sources(env.STORE, entries),
     });
   });

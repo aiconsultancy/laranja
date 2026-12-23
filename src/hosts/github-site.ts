@@ -32,6 +32,16 @@ const MAX_TREE = 2 * 1024 * 1024;
 const MAX_METADATA = 128 * 1024;
 const MAX_DEPTH = 4;
 export const MAX_ROOT_LENGTH = 512;
+export const ImportPreviewInput = Schema.Struct({
+  repository: Schema.NonEmptyString.check(Schema.isMaxLength(160)).annotate({
+    description: "Public GitHub owner/repository or GitHub repository URL.",
+  }),
+  root: Schema.optionalKey(
+    Schema.NonEmptyString.check(Schema.isMaxLength(MAX_ROOT_LENGTH)).annotate({
+      description: "Relative site folder. Omit for the repository root.",
+    }),
+  ),
+});
 const JSON_MEDIA = "application/vnd.github+json";
 const RAW_MEDIA = "application/vnd.github.raw+json";
 const apiUnavailable = () =>

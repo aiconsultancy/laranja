@@ -26,8 +26,11 @@ import {
   verifyPreview,
   executeRelease,
   fetchPreviews,
+  importPreview,
   provider,
 } from "../src/hosts/cloud.ts";
+import { GithubRepository } from "../src/hosts/github-site.ts";
+import { sourceId } from "../src/hosts/import-site.ts";
 import { comparisonJson } from "../src/hosts/preview.ts";
 import { publish } from "../src/hosts/publish.ts";
 import {
@@ -36,10 +39,16 @@ import {
   Report,
   Ticket,
   State,
+  previewList,
 } from "../src/hosts/release.ts";
 import { SelfManifest } from "../src/hosts/self-build.ts";
 import { selfUpdate } from "../src/hosts/self-update.ts";
-import { BuildReceipt, Hosted, WorkerName } from "../src/preview-plan/index.ts";
+import {
+  BuildReceipt,
+  Hosted,
+  ServiceRoot,
+  WorkerName,
+} from "../src/preview-plan/index.ts";
 import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
 const bytes = Buffer.from("bundled");
@@ -545,6 +554,146 @@ const row = Schema.decodeSync(Receipt)({
   expires: 4102444800000,
   artifactDigest: sha("index.html " + sha("site") + "\n"),
 });
+
+test("import preview sends one authenticated MCP POST and only returns a matching receipt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const endpoint = new URL("https://site.example.org/p/mcp");
+      const repository = GithubRepository.make("example/public-site");
+      const [preview] = previewList(
+        [{ ...row, changeId: sourceId(repository, row.root) }],
+        endpoint,
+      ).previews;
+      if (!preview) throw new Error("Missing synthetic receipt");
+      const input = {
+        repository: "https://github.com/Example/Public-Site",
+        root: row.root,
+      };
+      const reply = (previews: readonly unknown[]) => ({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [{ type: "text", text: "untrusted diagnostic" }],
+          structuredContent: { previews },
+        },
+      });
+      const success = reply([preview]);
+      const run = Effect.fnUntraced(function* (
+        response: Response,
+        args: Parameters<typeof importPreview>[0] = input,
+      ) {
+        let calls = 0;
+        const result = yield* importPreview(args).pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                LARANJA_ORIGIN: endpoint.origin,
+                LARANJA_CLIENT_ID: "test.access",
+                LARANJA_CLIENT_SECRET: "synthetic",
+              }),
+            ),
+          ),
+          Effect.provideService(
+            FetchHttpClient.Fetch,
+            Object.assign(
+              async (url: unknown, init?: RequestInit) => {
+                calls++;
+                expect(String(url)).toBe(endpoint.href);
+                expect(init?.method).toBe("POST");
+                expect(init?.redirect).toBe("error");
+                const headers = new Headers(init?.headers);
+                expect(headers.get("cf-access-client-id")).toBe("test.access");
+                expect(headers.get("cf-access-client-secret")).toBe(
+                  "synthetic",
+                );
+                expect(headers.get("origin")).toBeNull();
+                expect(headers.get("x-laranja-command")).toBeNull();
+                expect(headers.get("content-type")).toContain(
+                  "application/json",
+                );
+                expect(await new Response(init?.body).text()).toBe(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "tools/call",
+                    params: { name: "import_preview", arguments: args },
+                  }),
+                );
+                return response;
+              },
+              { preconnect: fetch.preconnect },
+            ),
+          ),
+          Effect.result,
+        );
+        expect(calls).toBe(1);
+        return result;
+      });
+
+      expect(yield* run(Response.json(success))).toMatchObject({
+        _tag: "Success",
+        success: { previews: [preview] },
+      });
+      const wholeRepo = {
+        ...preview,
+        root: ".",
+        changeId: sourceId(repository, ServiceRoot.make(".")),
+      };
+      expect(
+        yield* run(Response.json(reply([wholeRepo])), {
+          repository: "example/public-site",
+        }),
+      ).toMatchObject({ _tag: "Success", success: { previews: [wholeRepo] } });
+      for (const invalid of [
+        reply([]),
+        reply([preview, preview]),
+        reply([{ ...preview, key: "d".repeat(32) }]),
+        reply([{ ...preview, changeId: row.changeId }]),
+        reply([{ ...preview, artifactDigest: "invalid" }]),
+        reply([
+          {
+            ...preview,
+            url: "https://elsewhere.example.org/p/" + row.key + "/",
+          },
+        ]),
+        reply([{ ...preview, url: preview.url + "?token=untrusted" }]),
+        reply([{ ...preview, root: "different-folder" }]),
+        reply([{ ...preview, expires: 1 }]),
+        reply([{ ...preview, nextAction: "release" }]),
+        reply([{ ...preview, detail: "untrusted diagnostic" }]),
+        { ...success, id: 2 },
+        {
+          ...success,
+          error: { code: -32603, message: "untrusted diagnostic" },
+        },
+        { ...success, result: { ...success.result, isError: true } },
+        {
+          ...success,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: "source failed" }],
+          },
+        },
+      ]) {
+        expect(yield* run(Response.json(invalid))).toMatchObject({
+          _tag: "Failure",
+          failure: { phase: "import" },
+        });
+      }
+      expect(
+        yield* run(new Response("service failure", { status: 503 })),
+      ).toMatchObject({
+        _tag: "Failure",
+        failure: { phase: "import" },
+      });
+      expect(yield* run(new Response("denied", { status: 403 }))).toMatchObject(
+        {
+          _tag: "Failure",
+          failure: { phase: "access" },
+        },
+      );
+    }),
+  ));
 
 test("checking an exact preview uses only authenticated reads and verifies the served files", () =>
   Effect.runPromise(

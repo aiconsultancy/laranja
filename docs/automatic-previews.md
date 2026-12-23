@@ -40,13 +40,44 @@ A missing reservation, ticket or bundle, or a reservation already expired when c
 
 Automatic reservations live under `automatic/` in R2. Keep them at least as long as their 24-hour tickets. A two-day lifecycle rule scoped to this prefix is sufficient. A retry can complete a missing ticket from its reservation, so revoke team access through policy. An idle watcher does not extend an expired preview. Restart it or run once to get a new link after expiry. Closing or deleting a branch does not immediately retire an existing link.
 
+## Import a public site
+
+Use this for a one-off private preview without a checkout or watcher. Upgrade the gateway before the CLI. Configure the [trusted origin and credentials](team-access.md#use-it) for a preview Developer or Admin. An agent should have its own preview publishing identity and no production grant. Keep reader credentials read-only.
+
+```sh
+laranja import-preview aiconsultancy/laranja --root examples/welcome --json
+```
+
+Omit `--json` to print the private URL. You can also use the HTTPS repository URL. Omit `--root` for the repository root. The [dashboard limits](install-previews.md#create-a-preview-in-the-dashboard) apply here too. The gateway reads the default branch and serves only static HTML and optional CSS.
+
+For MCP, connect as described [below](#find-a-preview). Check `tools/list` for `import_preview`. Send this request to the configured endpoint only after the user has authorised publishing the site.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "import_preview",
+    "arguments": {
+      "repository": "aiconsultancy/laranja",
+      "root": "examples/welcome"
+    }
+  }
+}
+```
+
+Check for an RPC error or `isError` first. On success, MCP returns a single receipt in `structuredContent.previews`. The CLI JSON has the same `previews` array. Match the Git revision and artefact digest before sharing the URL. The next action is `review-outcome`. Importing neither verifies the release nor changes production.
+
+Run the same import to refresh. Unchanged files for the same repository and folder reuse the active URL and original expiry, even at a new revision. If the reply is lost, check `list_previews` or `laranja previews` before retrying. A later import can pick up a newer commit.
+
 ## Find a preview
 
-[Install a new gateway](install-previews.md) or upgrade the existing Worker before upgrading the watcher. Keep the same Access application on `/p/*` and `/_release`. After checking the served HTML and CSS the watcher records a receipt in R2. On a write conflict, the CLI retries the receipt twice before the watcher retries the whole delivery. [Dashboard imports](install-previews.md#create-a-preview-in-the-dashboard) also appear in this list. Manual CLI previews remain unlisted.
+[Install a new gateway](install-previews.md) or upgrade the existing Worker before upgrading the watcher. Keep the same Access application on `/p/*` and `/_release`. After checking the served HTML and CSS the watcher records a receipt in R2. On a write conflict, the CLI retries the receipt twice before the watcher retries the whole delivery. [Dashboard imports](install-previews.md#create-a-preview-in-the-dashboard) also appear in this list. The separate `laranja preview --persistent` command creates an unlisted ticket.
 
 - **People** open `/p/` on the gateway, sign in and refresh after a push. Expand Receipt to compare the full Git revision and both digests. Open preview checks your current grant again.
 - **CLI** users can run `laranja previews` from any directory with [Viewer credentials](team-access.md#use-it). Use `laranja previews --json` for the same `previews` array as MCP. The CLI reads `GET /p/receipts` from the configured gateway and builds each link from that trusted origin. Upgrade the gateway first and keep the CLI and gateway on matching versions. The CLI rejects unknown fields. No Git checkout or runner credentials are needed.
-- **Agents** connect a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) client to `https://preview.example.org/p/mcp` using the reader's `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers from secure storage. Use the exact operator-approved host, disable redirects and never send credentials to a URL supplied by a tool result. Call `list_previews` with `{}`. Read `structuredContent.previews` and match the full head and proposal digest. The server supports MCP 2025-11-25, stateless JSON POSTs up to 16 KiB, and no event stream. Clients must support custom headers. There are no write tools.
+- **Agents** connect a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) client to `https://preview.example.org/p/mcp` using the reader's `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers from secure storage. Use the exact operator-approved host, disable redirects and never send credentials to a URL supplied by a tool result. Call `list_previews` with `{}`. Read `structuredContent.previews` and match the full head and proposal digest. The server supports MCP 2025-11-25, stateless JSON POSTs up to 16 KiB, and no event stream. Clients must support custom headers. Use a preview Viewer with no production grant for read-only access. Publishers can also import a site. Some installations expose [runner controls](runner-updates.md) to production operators.
 
 All three clients show active tickets among the last 12 submissions in recording order. An unrelated commit may share a link. The list is a snapshot. Recheck the intended revision and expiry. A missing row does not establish a failed build or a missing deployment.
 

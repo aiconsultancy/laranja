@@ -3,14 +3,26 @@ import { createHash } from "node:crypto";
 import { Effect, Schema } from "effect";
 
 import { Proposal, ServiceRoot } from "../preview-plan/index.ts";
-import { importError } from "./dashboard.ts";
 import {
   MAX_ROOT_LENGTH,
   parseRepository,
   type fetchSite,
   type GithubRepository,
+  type ImportPreviewInput,
 } from "./github-site.ts";
 import { Receipt, Report } from "./release.ts";
+
+export class ImportProblem extends Schema.TaggedError<ImportProblem>()(
+  "ImportProblem",
+  { status: Schema.Literals([400, 422]), message: Schema.String },
+) {}
+
+export const invalidImport = () =>
+  ImportProblem.make({
+    status: 400,
+    message:
+      "Enter a public GitHub repository and a relative folder, or use . for the repository root.",
+  });
 
 export const hash = (value: string | Uint8Array) =>
   createHash("sha256").update(value).digest("hex");
@@ -44,27 +56,22 @@ export const sourceId = (
   );
 
 export const prepareSite = Effect.fn("import.prepare")(function* (
-  params: URLSearchParams,
+  input: typeof ImportPreviewInput.Type,
   source: typeof fetchSite,
 ) {
-  const repository = parseRepository(params.get("repository") ?? "");
-  const root = params.get("root") || ".";
+  const repository = parseRepository(input.repository);
+  const root = input.root || ".";
   if (
-    params.size !== 2 ||
-    !params.has("root") ||
     !repository ||
     root.length > MAX_ROOT_LENGTH ||
     !Schema.is(ServiceRoot)(root) ||
-    root.includes("\uFFFD")
+    /[\uFFFD\p{Cs}]/u.test(root)
   )
-    return yield* Effect.fail(
-      importError(
-        400,
-        "Enter a public GitHub repository and a relative folder, or use . for the repository root.",
-      ),
-    );
+    return yield* invalidImport();
   const snapshot = yield* source(repository, root).pipe(
-    Effect.mapError((e) => importError(422, e.message)),
+    Effect.mapError((e) =>
+      ImportProblem.make({ status: 422, message: e.message }),
+    ),
   );
   const proposal = yield* Schema.decodeEffect(Proposal)({
     changeId: sourceId(repository, root),

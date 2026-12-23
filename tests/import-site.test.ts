@@ -19,6 +19,11 @@ const snapshot = {
   css: bytes("body{color:green}"),
 };
 const form = "repository=example%2Fwelcome&root=site";
+const ToolListReply = Schema.Struct({
+  result: Schema.Struct({
+    tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+  }),
+});
 function setup(source: typeof fetchSite = () => Effect.succeed(snapshot)) {
   const site = fixture();
   const worker = gateway(authorize, source);
@@ -38,6 +43,25 @@ function setup(source: typeof fetchSite = () => Effect.succeed(snapshot)) {
       }),
       site.env,
     );
+  const rpc = (method: string, params?: unknown, token = owner) =>
+    worker.fetch(
+      new Request("https://example.com/p/mcp", {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        headers: {
+          "Content-Type": "application/json",
+          "Cf-Access-Jwt-Assertion": token,
+        },
+      }),
+      site.env,
+    );
+  const toolNames = async (token: string) => {
+    const response = await rpc("tools/list", undefined, token);
+    const { result } = Schema.decodeUnknownSync(ToolListReply)(
+      await response.json(),
+    );
+    return result.tools.map((tool) => tool.name);
+  };
   const latest = async () => {
     const [receipt] = Schema.decodeUnknownSync(Recent)(
       await (await site.call("/p/receipts")).json(),
@@ -45,7 +69,7 @@ function setup(source: typeof fetchSite = () => Effect.succeed(snapshot)) {
     if (!receipt) throw new Error("Missing receipt");
     return receipt;
   };
-  return { ...site, post, latest };
+  return { ...site, post, rpc, toolNames, latest };
 }
 test("a dashboard import creates one private static preview, with no release or verification", async () => {
   const { post, latest, call, send, values } = setup((repository, root) => {
@@ -102,9 +126,89 @@ test("a dashboard import creates one private static preview, with no release or 
   ).toBe(false);
   expect((await call("/")).status).toBe(404);
 });
+
+test("MCP creates the same receipt and private preview reused by the dashboard", async () => {
+  const { rpc, post, latest, toolNames, call, values } = setup(
+    (repository, root) => {
+      expect(repository).toBe(GithubRepository.make("example/welcome"));
+      expect(root).toBe(ServiceRoot.make("."));
+      return Effect.succeed(snapshot);
+    },
+  );
+  const developer = await sign("");
+  expect(await toolNames(developer)).toContain("import_preview");
+  const published = await rpc(
+    "tools/call",
+    {
+      name: "import_preview",
+      arguments: { repository: "https://github.com/Example/WELCOME" },
+    },
+    developer,
+  );
+  expect(published.status).toBe(200);
+  const receipt = await latest();
+  expect(receipt.head).toBe(snapshot.head);
+  expect(receipt.root).toBe(ServiceRoot.make("."));
+  const path = "/p/" + receipt.key + "/";
+  const structuredContent = {
+    previews: [
+      {
+        ...receipt,
+        url: "https://example.com" + path,
+        nextAction: "review-outcome",
+      },
+    ],
+  };
+  expect(await published.json()).toMatchObject({
+    result: { structuredContent },
+  });
+  const dashboard = await post("repository=example/welcome&root=");
+  expect(dashboard.status).toBe(200);
+  expect(await dashboard.text()).toContain(path);
+  expect(await (await call("/p/receipts")).json()).toEqual([receipt]);
+  const listed = await (
+    await rpc("tools/call", { name: "list_previews" })
+  ).json();
+  expect(listed).toMatchObject({ result: { structuredContent } });
+  expect((await call(path, undefined, "")).status).toBe(403);
+  expect(await (await call(path)).text()).toBe("<script>bad()</script>Hello");
+  expect(
+    [...values.keys()].filter((key) => key.startsWith("previews/")),
+  ).toEqual(["previews/" + receipt.key]);
+  expect(
+    [...values.keys()].filter((key) => key.startsWith("verified/")),
+  ).toEqual([]);
+  expect(values.has("release")).toBe(false);
+  expect((await call("/")).status).toBe(404);
+});
+
+test("MCP hides and refuses import calls without preview publishing rights", async () => {
+  let calls = 0;
+  const { rpc, toolNames, values } = setup(() => {
+    calls++;
+    return Effect.succeed(snapshot);
+  });
+  const command = {
+    name: "import_preview",
+    arguments: { repository: "example/welcome", root: "site" },
+  };
+  for (const token of [
+    await sign("reader"),
+    await sign("check"),
+    await sign("prod"),
+  ]) {
+    expect(await toolNames(token)).toEqual(["list_previews"]);
+    const denied = await (await rpc("tools/call", command, token)).json();
+    expect(denied).toMatchObject({ error: { code: -32602 } });
+  }
+  expect((await rpc("tools/call", command, "")).status).toBe(403);
+  expect(calls).toBe(0);
+  expect(values.size).toBe(0);
+});
+
 test("reject unauthorised, cross-origin and invalid requests before contacting GitHub", async () => {
   let calls = 0;
-  const { post, values, call, env } = setup(() => {
+  const { post, rpc, values, call, env } = setup(() => {
     calls++;
     return Effect.succeed(snapshot);
   });
@@ -138,6 +242,13 @@ test("reject unauthorised, cross-origin and invalid requests before contacting G
   expect(
     (await post(form, owner, { "Content-Type": "text/plain" })).status,
   ).toBe(400);
+  for (const root of ["../site", "bad\ufffd", "bad\ud800"]) {
+    const invalid = await rpc("tools/call", {
+      name: "import_preview",
+      arguments: { repository: "example/welcome", root },
+    });
+    expect(await invalid.json()).toMatchObject({ result: { isError: true } });
+  }
   env.ACCESS_POLICY = "{}";
   expect((await post()).status).toBe(403);
   expect(calls).toBe(0);
@@ -162,13 +273,23 @@ test("identical files in different repositories or roots never share a ticket, a
   values.set("assets/" + first.artifactDigest, "{}");
   expect((await post()).status).toBe(503);
 });
-test("a source failure returns guidance without writing a ticket", async () => {
-  const { post, values } = setup(() =>
-    Effect.fail(SiteError.make({ message: "Check the repository." })),
+test("a source failure returns client guidance without writing a ticket", async () => {
+  const { post, rpc, values } = setup(() =>
+    Effect.fail(SiteError.make({ message: "Synthetic source detail." })),
   );
   const response = await post();
-  expect(response.ok).toBe(false);
-  expect(await response.text()).toContain("Check the repository.");
+  expect(response.status).toBe(422);
+  expect(await response.text()).toContain("Synthetic source detail.");
+  const agent = await rpc("tools/call", {
+    name: "import_preview",
+    arguments: { repository: "example/welcome", root: "site" },
+  });
+  expect(agent.status).toBe(200);
+  const reply = await agent.text();
+  expect(reply).toContain('"isError":true');
+  expect(reply).not.toContain('"structuredContent"');
+  expect(reply).not.toContain("Synthetic source detail.");
+  expect(reply).not.toContain("<html");
   expect(values.size).toBe(0);
 });
 

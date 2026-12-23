@@ -27,6 +27,8 @@ import {
   PlanError,
 } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
+import type { ImportPreviewInput } from "./github-site.ts";
+import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import {
   type Command,
   WireCommand,
@@ -285,6 +287,16 @@ const credentials = Effect.fn("release.credentials")(function* () {
   }
   return yield* denied();
 });
+const gatewayConnection = Effect.fn("release.connection")(function* () {
+  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
+  const authenticate = yield* credentials();
+  const client = yield* HttpClient.HttpClient;
+  return {
+    origin,
+    client,
+    protectedClient: HttpClient.mapRequest(client, authenticate),
+  };
+});
 // Only replay reads. Even an error response can follow a committed write.
 const gatewayRead = <E>(
   read: Effect.Effect<HttpClientResponse.HttpClientResponse, E>,
@@ -390,10 +402,7 @@ const exchangePreview = Effect.fn("release.preview")(function* (
 const exchange = Effect.fn("release.exchange")(function* (
   command: typeof Command.Type,
 ) {
-  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
-  const authenticate = yield* credentials();
-  const client = yield* HttpClient.HttpClient;
-  const protectedClient = HttpClient.mapRequest(client, authenticate);
+  const { origin, client, protectedClient } = yield* gatewayConnection();
   if (command.action === "preview")
     return yield* exchangePreview(protectedClient, origin, command);
   const data = yield* sendCommand(protectedClient, origin, command);
@@ -462,11 +471,9 @@ export const executeRelease = Effect.fn("release.execute")(function* (
 });
 type PreviewInputs = Omit<typeof Receipt.Type, "expires">;
 const readPreviews = Effect.fn("release.readPreviews")(function* () {
-  const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
-  const authenticate = yield* credentials();
-  const client = yield* HttpClient.HttpClient;
-  const response = yield* client
-    .execute(Req.get(origin + "/p/receipts").pipe(authenticate))
+  const { origin, protectedClient } = yield* gatewayConnection();
+  const response = yield* protectedClient
+    .get(origin + "/p/receipts")
     .pipe(gatewayRead);
   if (response.status === 401 || response.status === 403)
     return yield* denied();
@@ -474,7 +481,7 @@ const readPreviews = Effect.fn("release.readPreviews")(function* () {
   const rows = yield* Schema.decodeUnknownEffect(Recent)(yield* response.json, {
     onExcessProperty: "error",
   });
-  return { rows, origin, client: HttpClient.mapRequest(client, authenticate) };
+  return { rows, origin, client: protectedClient };
 });
 export const fetchPreviews = Effect.fn("release.previews")(function* () {
   const { rows, origin } = yield* readPreviews();
@@ -523,7 +530,7 @@ export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
 });
 const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
-  phase: "listing" | "release" | "watch",
+  phase: "import" | "listing" | "release" | "watch",
 ) =>
   effect.pipe(
     Effect.provideService(Headers.CurrentRedactedNames, [
@@ -544,6 +551,26 @@ export const release = (command: RequestCommand) =>
     command.action === "watch" ? "watch" : "release",
   );
 export const previews = connected(fetchPreviews(), "listing");
+
+export const importPreview = Effect.fn("release.importPreview")(
+  function* (input: typeof ImportPreviewInput.Type) {
+    const { origin, protectedClient } = yield* gatewayConnection();
+    const request = yield* Req.bodyJson(
+      Req.post(origin + "/p/mcp"),
+      importRequest(input),
+    );
+    const response = yield* protectedClient.execute(request);
+    if (response.status === 401 || response.status === 403)
+      return yield* denied();
+    if (response.status !== 200) return yield* failed("import");
+    return yield* readImportPreview(
+      yield* response.json,
+      new URL(origin),
+      input,
+    );
+  },
+  (effect) => connected(effect, "import"),
+);
 
 export const checkPreview = (
   expected: PreviewInputs,
@@ -938,9 +965,7 @@ export const updateTransport = transport;
 export const runnerCall = (id?: typeof UpdateId.Type) =>
   connected(
     Effect.gen(function* () {
-      const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
-      const authenticate = yield* credentials();
-      const client = yield* HttpClient.HttpClient;
+      const { origin, protectedClient } = yield* gatewayConnection();
       const url = origin + "/p/runner";
       const request = id
         ? Req.post(url).pipe(
@@ -954,7 +979,7 @@ export const runnerCall = (id?: typeof UpdateId.Type) =>
             ),
           )
         : Req.get(url);
-      const response = yield* client.execute(request.pipe(authenticate));
+      const response = yield* protectedClient.execute(request);
       if (response.status === 401 || response.status === 403)
         return yield* denied();
       if (response.status !== 200) return yield* bad();

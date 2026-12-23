@@ -102,7 +102,7 @@ terraform -chdir="$site" output -json credentials | jq -ce '.runner' | import_ru
 terraform -chdir="$site" output -json credentials | jq -ce '.reader' | import_reader_secrets
 ```
 
-Use the runner identity for [watch](automatic-previews.md). Use the reader for [MCP](automatic-previews.md#find-a-preview). Check the runner's identity has read and publish, and the reader has read only. Confirm a synthetic push appears on both surfaces. A ticket is private to the site's preview readers, so separate sites with different trust requirements.
+Use the runner identity for [watch](automatic-previews.md). Use the reader to [list previews over MCP](automatic-previews.md#find-a-preview). For [imports](automatic-previews.md#import-a-public-site), use a separate agent identity with preview Developer access. Check the runner's identity has read and publish, and the reader has read only. Confirm a synthetic push appears on both surfaces. A ticket is private to the site's preview readers, so separate sites with different trust requirements.
 
 To pause, stop the watcher and revoke the corresponding Access service token. Keep the bucket and state. Lifecycle rules remove tickets and reservations after two days. The assets prefix is retained for release integrity and rollback. Monitor storage usage. Remove the Worker route before retiring its Access protections. Terraform protects the bucket against routine destruction. Delete stored data only after reviewing retention requirements.
 
