@@ -1,14 +1,29 @@
 # Alchemy.Domain and release decisions
 
-**Selected for v1.** [`@alchemy.run/domain`](https://alchemy.run/domain/) will govern one deployment environment. [Alchemy’s infrastructure API](https://alchemy.run/cli/api/) separately plans and applies changes. The quality toolchain can run without either package.
+**Selected for v1.** [`@alchemy.run/domain`](https://alchemy.run/domain/) will govern one deployment environment. [Alchemy’s infrastructure API](https://alchemy.run/cli/api/) separately plans and applies changes. Both packages stay in the separately locked trial. The deployed gateway and CLI still use the root lockfile.
 
 ## Migration evidence
 
 The [shared release slice](../src/release/index.ts) owns the static promotion and rollback decisions. The gateway supplies verified caller facts and reads and conditionally persists the release. The [offline model](../engineering/coordinator/environment.ts) exercises a separate candidate for the environment coordinator. It has no production binding or provider credentials. Keep its dependency lock separate until the trusted builder can consume and recover the new dependency set.
 
-Run the [coordinator checks](quality.md#quality-checks) from a clean checkout. [Decision comparison](../engineering/coordinator/parity.test.ts) tests stale inputs, independence, revocation, changed inputs and the release selected after promotion and recovery. The static path treats an eligible verifier and a promoter as separate principals. The trial separates requester and approver. These are analogous constraints with different roles.
+Run the [coordinator checks](quality.md#quality-checks) and [dependency transition rehearsal](dependency-transition.md) from a clean Git clone. LAR-10 compares decisions offline. Its synthetic inputs never authorise production. The same cases are acceptance fixtures for the LAR-11 durable host.
 
-The static path commits the serving pointer in one write. One authorised principal can roll back the static pointer. The model requires a separate approver for recovery. It reserves, approves, starts and applies a synthetic observation. The fixture supplies authority and freshness. Independent observation and recovery from a stranded reservation remain unproved. It can record failed observation and a separate recovery request. No test yet establishes parity for those intermediate states, platform updates, runner receipts or a durable restart. Follow the [migration plan](architecture.md#migration-and-change-control) before changing authority.
+### How to interpret a replay
+
+| History | Difference and resolution |
+| --- | --- |
+| [First deployment and legacy pointers](../engineering/coordinator/parity.test.ts) | Project the stored generation and serving digest into the [model snapshot](../engineering/coordinator/static-fixture.ts). Keep the original receipt unchanged. A missing proof grants no rollback, even after the next promotion. Allow a fresh verification of legacy bytes once. Reject another promotion of an already verified digest. |
+| [Promotion and rollback](../engineering/coordinator/parity.test.ts) | The gateway can admit two decisions before the conditional write. The model blocks a competitor at reservation. Replay both serial orders and require the winner’s exact digest, generation and retained evidence. A caller with the losing generation must reload. |
+| [Grants](../engineering/coordinator/grants.test.ts) | The authorised promoter maps to requester and the independent verifier to approver. Recheck both against current team grants. Removing the promoter or making the verifier a production admin blocks execution. A service identity with preview privileges alone cannot promote. |
+| [Cancellation and observation](../engineering/coordinator/environment.test.ts) | An authorised operator can cancel a matching reservation before execution, even after revocation. A repeated operation ID returns its original receipt and cannot open it again. A new attempt needs a new ID. Once execution begins, reconcile it instead of cancelling. Accept a fresh observation only from a principal distinct from the requester, approver and executor. A failed attempt consumes a generation. Missing observation leaves the outcome unknown. |
+| [Gateway](../engineering/coordinator/platform.test.ts) | Preserve the operator’s exact update digest, archived pair, source deployment and observed version. The updater relies on external approval. The model exercises the separate approval step. Recovery binds the original plan and the promoted deployment to a new operation. Refuse an unrelated deployment or stale observation. |
+| [Runner](../engineering/coordinator/runner.test.ts) | The host names the offer by ID. The model also fingerprints its encoded contents, including both CLI digests, revision and expiry. A confirmed restoration keeps the previous CLI. The replay simulates an independent observation of the report. An actual host still needs to check the running executable. |
+
+**Recovery policy.** One authorised operator can select the immediately preceding verified static pointer once. Its retained evidence identifies the rollback plan. The exact digest, evidence age, stored bytes and generation must match. This preserves the existing static permission. A gateway switch or other new execution plan follows the protected request and approval path. The independent recovery CLI and supervisor retain their emergency roles.
+
+The host loads and hashes the original evidence bytes separately from the pointer. The model checks the evidence ID and artefact digest against that record on both promotion and rollback. Promotion also binds the candidate head, preview key, generation and verifier. A request cannot turn an ordinary execution target into a static site. Only a trusted static snapshot identifies the scope eligible for this recovery rule.
+
+The [fixture host](../engineering/coordinator/fixture.ts) scopes receipts by environment. LAR-11 must persist this mapping, use the operation as the admission command ID and retain its receipt across cancellation and restart. A prediction alone cannot enforce single use. Prediction tests supply the starting snapshot and compare transitions. They cannot establish durable ordering or authenticate a provider. The host must derive the target, grants, plan, proof, observation and compatibility facts from trusted sources. Never accept these as client assertions. Keep the existing writers in charge of their respective targets until the [migration checks](architecture.md#migration-and-change-control) pass.
 
 ## One decision per environment
 
@@ -29,9 +44,9 @@ A trusted runner creates the plan and releases its stage lock during review. Clo
 
 [Policy delivery can repeat](https://alchemy.run/domain/policy/). Persist operation and generation identifiers with execution results. On an interruption, read the current pointer and provider state before resuming. Never repeat an uncertain external write blindly. The model, object store and provider do not share a transaction.
 
-## What the implementation must prove
+## Remaining verification
 
-1. Replay the table as stories in memory. Compare with a plain Effect decision function on exactly the same histories.
+1. Run the offline histories through the durable host. Compare settled versions, grants, generation and retained evidence before enabling writes.
 2. Enforce the rules in command handlers. Use [verification](https://alchemy.run/domain/verifying-models/) to look for self-approval, two simultaneous promotions and decreasing generations. Record any [unsupported cases](https://alchemy.run/domain/verifiable-code/) separately. A proof about model state cannot verify a live identity provider or cloud call.
 3. Exercise disconnected runners, replayed events, revocation during review and a crash between the pointer write and deployment. Verify recovery against observed versions.
 4. Evaluate the [Durable Objects host](https://alchemy.run/domain/cloudflare/) first. Repeat the histories on [Effect Cluster with PostgreSQL](https://alchemy.run/domain/effect-cluster/) for private hosting. Compare bundle size, dependencies, operational cost and recovery with the plain Effect version.
