@@ -337,12 +337,29 @@ test("confirm the exact gateway switch and independently recover the retained ve
         parent: promotion.active,
         message: "Laranja rollback " + plan.id,
       };
-      const rolledBack = observedSwitch(
-        rollback,
-        promotion.active,
-        before,
-        rollback.message,
+      const expectedMarker = "Laranja rollback " + (yield* approvalOf(update));
+      const matchesRecovery = (message: string) =>
+        observedSwitch(
+          { ...rollback, message },
+          promotion.active,
+          before,
+          expectedMarker,
+        );
+      const wrongMarker = matchesRecovery(
+        "Laranja rollback " + sha("another plan"),
       );
+      expect(wrongMarker).toBe(false);
+      yield* refuse(
+        recovering,
+        {
+          ...observe,
+          ...recovery,
+          generation: 19,
+          action: { ...observe.action, fresh: wrongMarker },
+        },
+        "stale",
+      );
+      const rolledBack = matchesRecovery(rollback.message);
       expect(rolledBack).toBe(true);
       const restoredProbe = yield* probe(before, before);
       expect(restoredProbe).toMatchObject({
