@@ -12,11 +12,16 @@ import {
   type ImportPreviewInput,
   type SiteError,
 } from "./github-site.ts";
+import { ImportFailure } from "./import-failure.ts";
 import { Receipt, Report } from "./release.ts";
 
 export class ImportProblem extends Schema.TaggedError<ImportProblem>()(
   "ImportProblem",
-  { status: Schema.Literals([400, 422]), message: Schema.String },
+  {
+    status: Schema.Literals([400, 422]),
+    message: Schema.String,
+    reason: Schema.optionalKey(ImportFailure),
+  },
 ) {}
 
 export const invalidImport = () =>
@@ -58,7 +63,11 @@ export const sourceId = (
   );
 
 const importSourceProblem = (problem: SiteError) =>
-  ImportProblem.make({ status: 422, message: problem.message });
+  ImportProblem.make({
+    status: 422,
+    message: problem.message,
+    ...(problem.reason === undefined ? {} : { reason: problem.reason }),
+  });
 
 const importProposal = Effect.fn("import.proposal")(function* (
   input: typeof ImportPreviewInput.Type,

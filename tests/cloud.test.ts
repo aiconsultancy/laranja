@@ -791,6 +791,31 @@ test("import preview sends one authenticated MCP POST and only returns a matchin
           repository: "example/public-site",
         }),
       ).toMatchObject({ _tag: "Success", success: { previews: [wholeRepo] } });
+      const errorReply = (code: string) => ({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: "untrusted diagnostic" }],
+          _meta: { "laranja/importFailure": code },
+        },
+      });
+      for (const phase of ["github-rate-limit", "github-refused"] as const) {
+        const diagnosed = yield* run(Response.json(errorReply(phase)));
+        expect(diagnosed).toMatchObject({
+          _tag: "Failure",
+          failure: { phase },
+        });
+        if (diagnosed._tag === "Failure")
+          expect(diagnosed.failure.message).not.toContain(
+            "untrusted diagnostic",
+          );
+      }
+      const diagnostic = errorReply("github-rate-limit");
+      const diagnosticResult = (changes: object) => ({
+        ...diagnostic,
+        result: { ...diagnostic.result, ...changes },
+      });
       for (const invalid of [
         reply([]),
         reply([preview, preview]),
@@ -821,6 +846,34 @@ test("import preview sends one authenticated MCP POST and only returns a matchin
             content: [{ type: "text", text: "source failed" }],
           },
         },
+        { ...diagnostic, id: 2 },
+        { ...diagnostic, id: "1" },
+        { ...diagnostic, jsonrpc: "1.0" },
+        { ...diagnostic, error: { code: -32603, message: "untrusted" } },
+        errorReply("unknown-failure"),
+        diagnosticResult({ isError: false }),
+        diagnosticResult({ isError: undefined }),
+        diagnosticResult({ content: undefined }),
+        diagnosticResult({ content: [] }),
+        diagnosticResult({ content: [{ type: "text" }] }),
+        diagnosticResult({ content: [{ type: "text", text: 1 }] }),
+        diagnosticResult({ content: [{ type: "image", text: "untrusted" }] }),
+        diagnosticResult({
+          content: [
+            ...diagnostic.result.content,
+            { type: "text", text: "additional diagnostic" },
+          ],
+        }),
+        diagnosticResult({
+          _meta: { ...diagnostic.result._meta, other: true },
+        }),
+        diagnosticResult({
+          structuredContent: success.result.structuredContent,
+        }),
+        {
+          ...success,
+          result: { ...success.result, _meta: diagnostic.result._meta },
+        },
       ]) {
         expect(yield* run(Response.json(invalid))).toMatchObject({
           _tag: "Failure",
@@ -833,12 +886,12 @@ test("import preview sends one authenticated MCP POST and only returns a matchin
         _tag: "Failure",
         failure: { phase: "import" },
       });
-      expect(yield* run(new Response("denied", { status: 403 }))).toMatchObject(
-        {
-          _tag: "Failure",
-          failure: { phase: "access" },
-        },
-      );
+      expect(
+        yield* run(Response.json(diagnostic, { status: 403 })),
+      ).toMatchObject({
+        _tag: "Failure",
+        failure: { phase: "access" },
+      });
     }),
   ));
 

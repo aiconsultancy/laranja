@@ -139,9 +139,12 @@ test("MCP import only dispatches valid requests with IDs and allowed transport",
 test("MCP import reports safe tool errors for source and storage failures", async () => {
   for (const [status, hint] of [
     [400, "repository"],
+    [403, "try again"],
     [422, "index.html"],
     [409, "try again"],
     [503, "try again"],
+    [424, "try again"],
+    [429, "try again"],
   ] as const) {
     const response = await Effect.runPromise(
       mcp(
@@ -157,5 +160,46 @@ test("MCP import reports safe tool errors for source and storage failures", asyn
     expect(body).toContain(hint);
     expect(body).not.toContain("private failure detail");
     expect(body).not.toContain("structuredContent");
+    expect(body).not.toContain("_meta");
+  }
+});
+
+test("MCP import reports GitHub refusal and rate limits without replay or provider details", async () => {
+  for (const [reason, text] of [
+    [
+      "github-rate-limit",
+      "GitHub rate-limited the import. Wait for GitHub's rate limit to reset before trying again.",
+    ],
+    [
+      "github-refused",
+      "GitHub refused the import request. Confirm the repository is public or try again later.",
+    ],
+  ] as const) {
+    let attempts = 0;
+    const response = await Effect.runPromise(
+      mcp(
+        request({ ...importCall, id: 1 }),
+        Effect.succeed([]),
+        undefined,
+        () =>
+          Effect.gen(function* () {
+            attempts++;
+            return yield* Effect.fail(reason);
+          }),
+      ),
+    );
+    expect(attempts).toBe(1);
+    expect(response.status).toBe(200);
+    expect(response.headers.has("Retry-After")).toBe(false);
+    expect(response.headers.has("X-Provider-Detail")).toBe(false);
+    expect(await response.json()).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        isError: true,
+        content: [{ type: "text", text }],
+        _meta: { "laranja/importFailure": reason },
+      },
+    });
   }
 });

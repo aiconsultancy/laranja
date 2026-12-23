@@ -195,6 +195,37 @@ test("fails safely on repository redirects, missing repos and rate limits", asyn
   ).toMatch(/public repository/);
 });
 
+test("classifies only HTTP rate-limit signals and does not retry or use the upstream body", async () => {
+  for (const [status, headers, reason] of [
+    [429, {}, "github-rate-limit"],
+    [403, { "X-RateLimit-Remaining": "0" }, "github-rate-limit"],
+    [403, { "Retry-After": "30" }, "github-rate-limit"],
+    [403, { "Retry-After": "0" }, "github-rate-limit"],
+    [
+      403,
+      { "Retry-After": "Mon, 14 Dec 2026 10:00:00 GMT" },
+      "github-rate-limit",
+    ],
+    [403, {}, "github-refused"],
+    [403, { "X-RateLimit-Remaining": "6" }, "github-refused"],
+    [403, { "Retry-After": "soon" }, "github-refused"],
+    [403, { "Retry-After": "Invalid Date" }, "github-refused"],
+    [403, { "Retry-After": "-30" }, "github-refused"],
+    [403, { "Retry-After": "30, 60" }, "github-refused"],
+    [403, { "Retry-After": "Thu, 31 Apr 2026 10:00:00 GMT" }, "github-refused"],
+    [404, { "X-RateLimit-Remaining": "0", "Retry-After": "30" }, undefined],
+  ] as const) {
+    const github = fixture({
+      [base]: () =>
+        new Response("Untrusted rate-limit message", { status, headers }),
+    });
+    const error = await failure(github.run());
+    expect(error.reason).toBe(reason);
+    expect(error.message).not.toContain("Untrusted");
+    expect(github.calls).toEqual([base]);
+  }
+});
+
 test("rejects unsupported and truncated tree inputs before fetching files", async () => {
   for (const [entries, message] of [
     [[{ ...pageEntry, mode: "120000" }], /regular file/],

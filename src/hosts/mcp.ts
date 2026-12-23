@@ -1,6 +1,7 @@
 import { Effect, Result, Schema, Stream } from "effect";
 
 import { ImportPreviewInput } from "./github-site.ts";
+import type { ImportFailure } from "./import-failure.ts";
 import { previewList, type Receipt, type Recent } from "./release.ts";
 import { UpdateId, type RunnerStatus } from "./runner.ts";
 
@@ -119,14 +120,19 @@ const readBody = Effect.fn("mcp.body")(function* (
     catch: () => reject(400),
   });
 });
-function importFailure(status: number) {
-  switch (status) {
+type PublishFailure = Response | typeof ImportFailure.Type;
+function importFailure(failure: PublishFailure) {
+  switch (failure instanceof Response ? failure.status : failure) {
     case 400:
       return "Enter a public GitHub repository and a relative folder, or omit the folder for the repository root.";
     case 422:
       return "Check that the repository is public and the folder contains a static index.html on the default branch. For GitHub outages or rate limits, try again later.";
     case 409:
       return "A preview record conflicts with this import. Check list_previews before you try again.";
+    case "github-rate-limit":
+      return "GitHub rate-limited the import. Wait for GitHub's rate limit to reset before trying again.";
+    case "github-refused":
+      return "GitHub refused the import request. Confirm the repository is public or try again later.";
     default:
       return "The preview could not be saved. Check list_previews before you try again.";
   }
@@ -137,7 +143,7 @@ type Runner = (
 ) => Effect.Effect<typeof RunnerStatus.Type, Response>;
 type Publisher = (
   input: typeof ImportPreviewInput.Type,
-) => Effect.Effect<typeof Receipt.Type, Response>;
+) => Effect.Effect<typeof Receipt.Type, PublishFailure>;
 const toolError = (code: number, message: string) => ({
   error: { code, message },
 });
@@ -169,15 +175,18 @@ const dispatch = Effect.fn("mcp.tool")(function* <E>(
     case "import_preview": {
       if (!publish) return invalidTool;
       const imported = yield* Effect.result(publish(op.arguments));
-      if (Result.isFailure(imported))
+      if (Result.isFailure(imported)) {
+        const reason = imported.failure;
         return {
           result: {
             isError: true,
-            content: [
-              { type: "text", text: importFailure(imported.failure.status) },
-            ],
+            content: [{ type: "text", text: importFailure(reason) }],
+            ...(typeof reason === "string"
+              ? { _meta: { "laranja/importFailure": reason } }
+              : {}),
           },
         };
+      }
       return yield* structured(previewList([imported.success], endpoint));
     }
     case "runner_status":

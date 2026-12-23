@@ -1,6 +1,7 @@
-import { Context, Effect, Layer, Option, Schema } from "effect";
+import { Context, DateTime, Effect, Layer, Option, Schema } from "effect";
 
 import { Revision, ServiceRoot } from "../preview-plan/index.ts";
+import { ImportFailure } from "./import-failure.ts";
 
 export const GithubRepository = Schema.String.check(
   Schema.isPattern(
@@ -25,6 +26,7 @@ export function parseRepository(
 
 export class SiteError extends Schema.TaggedError<SiteError>()("SiteError", {
   message: Schema.String,
+  reason: Schema.optionalKey(ImportFailure),
 }) {}
 
 const MAX_ASSETS = 2 * 1024 * 1024;
@@ -135,6 +137,16 @@ const readBody = Effect.fnUntraced(function* (
   return yield* overflow();
 });
 
+function validRetryAfter(value: string) {
+  if (/^[0-9]+$/.test(value)) return true;
+  const date = DateTime.make(value);
+  // A permissive date parser can silently accept a malformed HTTP date.
+  return (
+    Option.isSome(date) &&
+    DateTime.toDateUtc(date.value).toUTCString() === value
+  );
+}
+
 function statusError(response: Response, unavailable: string) {
   if (response.status === 200 && !response.redirected) return;
   if (response.redirected || (response.status >= 300 && response.status < 400))
@@ -143,10 +155,17 @@ function statusError(response: Response, unavailable: string) {
     });
   if (response.status === 404 || response.status === 409)
     return SiteError.make({ message: unavailable });
-  if (response.status === 429 || response.status === 403)
+  if (response.status === 429 || response.status === 403) {
+    const retryAfter = response.headers.get("retry-after");
+    const rateLimited =
+      response.status === 429 ||
+      response.headers.get("x-ratelimit-remaining") === "0" ||
+      (retryAfter !== null && validRetryAfter(retryAfter));
     return SiteError.make({
       message: "GitHub denied or rate-limited the request. Try again later.",
+      reason: rateLimited ? "github-rate-limit" : "github-refused",
     });
+  }
   return apiUnavailable();
 }
 

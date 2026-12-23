@@ -57,6 +57,10 @@ const instructions = {
     "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
   import:
     "Cannot confirm the imported preview. Check the public GitHub repository, static folder, LARANJA_ORIGIN and Access credentials. Check laranja previews before retrying.",
+  "github-rate-limit":
+    "GitHub rate-limited the import. Wait for the limit to reset and check laranja previews before retrying.",
+  "github-refused":
+    "GitHub refused the import. This could be a temporary limit or an access restriction. Confirm the repository is public, wait and check laranja previews before retrying.",
   release:
     "Release or verification failed. Check LARANJA_ORIGIN and Access credentials, expiry and gateway health. Check status before retrying. Traffic may have changed.",
   privacy:
