@@ -67,9 +67,13 @@ test("a dashboard import creates one private static preview, with no release or 
     expect((await call(path + file, undefined, "")).status).toBe(403);
   }
   const preview = await call(path, undefined, reader);
-  expect(preview.headers.get("content-security-policy")).toContain(
-    "default-src 'none'",
-  );
+  const directives = preview.headers
+    .get("content-security-policy")
+    ?.split(";")
+    .map((directive) => directive.trim());
+  expect(directives).toContain("default-src 'none'");
+  expect(directives).toContain("form-action 'none'");
+  expect(directives).toContain("sandbox allow-same-origin");
   expect(await preview.text()).toBe("<script>bad()</script>Hello");
   expect(await (await call(path + "styles.css")).text()).toBe(
     "body{color:green}",
@@ -235,4 +239,21 @@ test("a 512-character site folder survives form encoding without changing case",
   const { post, latest } = setup();
   expect((await post(body)).ok).toBe(true);
   expect((await latest()).root).toBe(root);
+});
+
+test("an empty stylesheet is served and has a distinct digest from a missing stylesheet", async () => {
+  let css: typeof snapshot.css | null = bytes("");
+  const { post, latest, call } = setup(() =>
+    Effect.succeed({ ...snapshot, css }),
+  );
+  expect((await post()).ok).toBe(true);
+  const empty = await latest();
+  const response = await call("/p/" + empty.key + "/styles.css");
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("");
+  css = null;
+  expect((await post()).ok).toBe(true);
+  const missing = await latest();
+  expect(missing.artifactDigest).not.toBe(empty.artifactDigest);
+  expect((await call("/p/" + missing.key + "/styles.css")).status).toBe(404);
 });
