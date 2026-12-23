@@ -123,3 +123,6 @@ done
 for MODE in ready managed; do run ok 'download inspect verify' install "${args[@]}"; done
 grep -q 'claimed' out
 echo 'Bootstrap checks passed (offline synthetic release).'
+
+# Keep regression checks outside the byte-pinned dependency manifest.
+(cd "$root" && bash scripts/test-runner.sh)

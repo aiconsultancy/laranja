@@ -8,7 +8,7 @@
     "format:check": "bun x --bun --no-install oxfmt --disable-nested-config --check .",
     "typecheck": "bun x --bun --no-install effect-tsgo tsrs --noEmit -p tsconfig.json && bun x --bun --no-install effect-tsgo tsrs --noEmit -p tests && bun x --bun --no-install effect-tsgo tsrs --noEmit -p tools && bun x --bun --no-install effect-tsgo tsrs --noEmit -p src/hosts",
     "lint": "bun x --bun --no-install effect-tsgo oxlint -c oxlint.config.ts --type-aware --deny-warnings --disable-nested-config .",
-    "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bun run test:tear --seed 42 --runs 3 && bash scripts/test-quality.sh && bash scripts/test-bootstrap.sh && bash scripts/test-runner.sh",
+    "check": "bun run format:check && bun run typecheck && bun run lint && bun test ./tests && bun run test:tear --seed 42 --runs 3 && bash scripts/test-quality.sh && bash scripts/test-bootstrap.sh",
     "prepr": "bash scripts/prepr.sh",
     "typecheck:tsc": "bun x --bun --no-install effect-tsgo tsc --noEmit -p tsconfig.json && bun x --bun --no-install effect-tsgo tsc --noEmit -p tests && bun x --bun --no-install effect-tsgo tsc --noEmit -p tools && bun x --bun --no-install effect-tsgo tsc --noEmit -p src/hosts",
     "build:cli": "bun compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --tsconfig-override=src/hosts/tsconfig.json src/hosts/cli.ts --outfile=.local/bin/laranja"

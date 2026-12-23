@@ -16,6 +16,7 @@ import { Origin } from "../src/hosts/cloud.ts";
 import { selfCard } from "../src/hosts/self-archive.ts";
 import {
   SelfBuilder,
+  dependencyPins,
   SelfManifest,
   buildPair,
   loadPair,
@@ -140,4 +141,12 @@ test("the successor card contains only the approved origin, revision and public 
     'https://example.org"><script>',
   ])
     expect(Schema.is(Origin)(bad)).toBe(false);
+});
+
+test("the checked-out dependency files match the trusted self-build pins", () => {
+  for (const [file, expected] of dependencyPins) {
+    expect(sha(readFileSync(new URL("../" + file, import.meta.url)))).toBe(
+      expected,
+    );
+  }
 });
