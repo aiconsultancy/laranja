@@ -8,6 +8,10 @@ variables {
 run "empty_account" {
   command = apply
   assert {
+    condition     = output.wrangler.version_metadata.binding == "CF_VERSION_METADATA"
+    error_message = "The gateway needs the running Worker version for read-only deployment checks."
+  }
+  assert {
     condition     = toset([for rule in cloudflare_r2_bucket_lifecycle.tickets.rules : rule.conditions.prefix]) == toset(["automatic/", "previews/"]) && alltrue([for rule in cloudflare_r2_bucket_lifecycle.tickets.rules : rule.delete_objects_transition.condition.max_age == 172800])
     error_message = "Only ticket and reservation prefixes should expire after two days."
   }

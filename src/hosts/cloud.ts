@@ -27,6 +27,7 @@ import {
   PlanError,
 } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
+import type { Version } from "./gateway-version.ts";
 import type { ImportPreviewInput } from "./github-site.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import {
@@ -45,6 +46,7 @@ import {
 } from "./release.ts";
 import { RunnerCommand, RunnerStatus, type UpdateId } from "./runner.ts";
 import { SelfManifest, type loadPair } from "./self-build.ts";
+import { observeVersion, readGatewayVersion } from "./verify-self.ts";
 
 type Target = typeof Hosted.Type;
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
@@ -551,6 +553,22 @@ export const release = (command: RequestCommand) =>
     command.action === "watch" ? "watch" : "release",
   );
 export const previews = connected(fetchPreviews(), "listing");
+export const verifySelf = Effect.fn("release.verifySelf")(
+  function* (version: typeof Version.Type) {
+    const { origin, protectedClient } = yield* gatewayConnection();
+    const read = Effect.gen(function* () {
+      const response = yield* HttpClient.withScope(protectedClient).get(
+        origin + "/p/gateway-version",
+      );
+      return yield* readGatewayVersion(response.status, response.stream);
+    }).pipe(Effect.scoped);
+    return { origin, ...(yield* observeVersion(version, read)) };
+  },
+  (effect) =>
+    connected(effect.pipe(Effect.timeout("25 seconds")), "release").pipe(
+      Effect.mapError(() => failed("verify-self")),
+    ),
+);
 
 export const importPreview = Effect.fn("release.importPreview")(
   function* (input: typeof ImportPreviewInput.Type) {

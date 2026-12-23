@@ -6,12 +6,14 @@ import { join } from "node:path";
 import {
   ConfigProvider,
   Effect,
+  Fiber,
   Layer,
   Schema,
   type Brand,
   Deferred,
 } from "effect";
 import { HttpClient, HttpClientResponse, FetchHttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 
 import proposal from "../examples/change.json" with { type: "json" };
 import { image, sha } from "../src/hosts/build.ts";
@@ -23,12 +25,15 @@ import {
   checkRemoved,
   archivePair,
   Bucket,
+  Origin,
   verifyPreview,
   executeRelease,
   fetchPreviews,
   importPreview,
   provider,
+  verifySelf,
 } from "../src/hosts/cloud.ts";
+import { Version } from "../src/hosts/gateway-version.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
 import { sourceId } from "../src/hosts/import-site.ts";
 import { comparisonJson } from "../src/hosts/preview.ts";
@@ -62,6 +67,148 @@ const receipt = Schema.decodeUnknownSync(BuildReceipt)({
   nextAction: "publish-preview",
 });
 const files = [{ name: "index.html", bytes: Buffer.from("site") }] as const;
+const servingVersion = Version.make("11111111-1111-1111-1111-111111111111");
+const previousVersion = Version.make("22222222-2222-2222-2222-222222222222");
+const gatewayOrigin = Origin.make("https://gateway.example.org");
+const verifyAtGateway = (
+  respond: (signal: AbortSignal | undefined) => Response,
+) =>
+  verifySelf(servingVersion).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({
+          LARANJA_ORIGIN: gatewayOrigin,
+          LARANJA_CLIENT_ID: "fixture.access",
+          LARANJA_CLIENT_SECRET: "fixture",
+        }),
+      ),
+    ),
+    Effect.provideService(
+      FetchHttpClient.Fetch,
+      Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          expect(url).toBe(gatewayOrigin + "/p/gateway-version");
+          expect(init?.method).toBe("GET");
+          expect(init?.redirect).toBe("error");
+          expect(init?.cache).toBe("no-store");
+          const headers = new Headers(init?.headers);
+          expect(headers.get("CF-Access-Client-Id")).toBe("fixture.access");
+          expect(headers.get("CF-Access-Client-Secret")).toBe("fixture");
+          expect(headers.get("Authorization")).toBeNull();
+          return respond(init?.signal ?? undefined);
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    ),
+  );
+
+for (const [label, disruption] of [
+  ["old version", () => Response.json({ version: previousVersion })],
+  ["old route", () => new Response(null, { status: 404 })],
+  [
+    "Cloudflare propagation",
+    () => new Response("error code: 1104", { status: 500 }),
+  ],
+] as const) {
+  test("verify-self restarts the observation after " + label, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        let calls = 0;
+        const result = yield* verifyAtGateway(() =>
+          ++calls === 4
+            ? disruption()
+            : Response.json({ version: servingVersion }),
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("9999 millis");
+        expect(calls).toBe(8);
+        yield* TestClock.adjust("1 millis");
+        expect(yield* Fiber.join(result)).toEqual({
+          observation: "gateway-version",
+          origin: gatewayOrigin,
+          version: servingVersion,
+          consecutiveMatches: 5,
+          minimumObservationMillis: 5000,
+        });
+        expect(calls).toBe(9);
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+  );
+}
+
+for (const [label, rejected] of [
+  ["401", () => new Response(null, { status: 401 })],
+  ["403", () => new Response(null, { status: 403 })],
+  ["redirect", () => Response.redirect("https://login.example.org/", 302)],
+  ["malformed JSON", () => new Response("{")],
+  ["invalid version", () => Response.json({ version: "invalid" })],
+  [
+    "extra fields",
+    () => Response.json({ version: servingVersion, other: true }),
+  ],
+  [
+    "oversized body",
+    () =>
+      new Response(
+        JSON.stringify({ version: servingVersion }) + " ".repeat(256),
+      ),
+  ],
+  [
+    "unrecognised server error",
+    () => new Response("server error", { status: 500 }),
+  ],
+] as const) {
+  test("verify-self stops immediately on " + label, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        let calls = 0;
+        const result = yield* verifyAtGateway(() => {
+          calls++;
+          return rejected();
+        }).pipe(Effect.flip);
+        expect(result.phase).toBe("verify-self");
+        expect(calls).toBe(1);
+      }),
+    ),
+  );
+}
+
+test("verify-self bounds the number of propagation reads", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      let calls = 0;
+      const result = yield* verifyAtGateway(() => {
+        calls++;
+        return Response.json({ version: previousVersion });
+      }).pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("20 seconds");
+      expect((yield* Fiber.join(result)).phase).toBe("verify-self");
+      expect(calls).toBe(16);
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("verify-self aborts a stalled response at its deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      let requestSignal: AbortSignal | undefined;
+      let cancelled = false;
+      const result = yield* verifyAtGateway((signal) => {
+        requestSignal = signal;
+        return new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        );
+      }).pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("25 seconds");
+      expect((yield* Fiber.join(result)).phase).toBe("verify-self");
+      expect(requestSignal?.aborted).toBe(true);
+      expect(cancelled).toBe(true);
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
 test("a cloud receipt accepts only the generated Worker and workers.dev URL shapes", () => {
   const worker = "laranja-" + "a".repeat(32);
   const hosted = { worker, url: "https://" + worker + ".example.workers.dev/" };

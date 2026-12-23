@@ -170,6 +170,8 @@ After stage 2, confirm neither token remains in Access. Check explicit denial wi
 
 ## Diagnose a new hostname
 
+When switching gateway versions, [check the serving version](gateway-updates.md#check-which-version-is-serving-requests) before using new routes. A brief 404 can mean a request reached the previous version. Check the exact path and existing receipts before attempting another import.
+
 Check DNS resolution from the runner first. A cached negative answer can persist after the record appears. For an HTTP 500, retain the UTC time, path without private keys, Cloudflare Ray ID and error code. Correlate with Worker traces without saving credentials. We observed `error code: 1104` shortly after deployment on a route with no storage or authentication work and no matching invocation in the tail. A missing trace alone cannot identify the cause.
 
 The CLI repeats a gateway read at most twice, 250 ms apart, for HTTP 500 with that exact trimmed body. This covers receipt listing, status, automatic lookup and file checks within the existing command timeout. This rule never repeats a write. After an uncertain promotion or rollback, check status and served bytes before deciding what to do.
