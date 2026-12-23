@@ -27,6 +27,13 @@ import {
   PlanError,
 } from "../preview-plan/index.ts";
 import { sha, type Asset } from "./build.ts";
+import {
+  anonymousProbes,
+  CandidateCheckpoint,
+  CandidateSubdomainDisabled,
+  CandidateViewer,
+  withCandidateCheck,
+} from "./candidate-check.ts";
 import type { Version } from "./gateway-version.ts";
 import type { ImportPreviewInput } from "./github-site.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
@@ -735,18 +742,6 @@ const apiClient = Effect.fn("candidate.api")(function* (
       ).pipe(Req.bearerToken(token)),
     );
 });
-const off = Schema.Struct({
-  success: Schema.Literal(true),
-  result: Schema.Struct({
-    enabled: Schema.Literal(false),
-    previews_enabled: Schema.Literal(false),
-  }),
-});
-const viewer = Schema.Struct({
-  principal: Schema.String,
-  read: Schema.Literal(true),
-  publish: Schema.Literal(false),
-});
 const candidateDigest = Effect.fn("candidate.digest")(function* (
   response: HttpClientResponse.HttpClientResponse,
 ) {
@@ -769,7 +764,9 @@ const anonymousCheck = Effect.fn("candidate.anonymous")(function* (
   url: string,
 ) {
   const client = yield* HttpClient.HttpClient;
-  for (const part of ["/", "/p/", "/p/identity", "/_release"]) {
+  const checkpoint = yield* CandidateCheckpoint;
+  for (const [part, stage] of anonymousProbes) {
+    yield* checkpoint(stage);
     const r = yield* client.get(url + part);
     if (r.status >= 200 && r.status < 300) return yield* failed("privacy");
     if (r.status !== 302 && r.status !== 403) return yield* failed("verify");
@@ -783,38 +780,43 @@ export const checkCandidate = Effect.fn("candidate.check")(
     digest: typeof BuildReceipt.Type.build.moduleDigest,
     probe: typeof Probe.Type,
   ) {
+    const checkpoint = yield* CandidateCheckpoint;
     const api = yield* apiClient(id);
     const path = "/workers/scripts/" + name;
     const host = yield* api(path + "/subdomain");
     if (host.status !== 200) return yield* failed("verify");
-    if (!Schema.is(off)(yield* host.json)) return yield* failed("privacy");
+    if (!Schema.is(CandidateSubdomainDisabled)(yield* host.json))
+      return yield* failed("privacy");
+    yield* checkpoint("provider-module");
     const raw = yield* api(path);
     if (raw.status !== 200) return yield* failed("verify");
     if ((yield* candidateDigest(raw)) !== digest)
       return yield* failed("verify");
-    const client = yield* HttpClient.HttpClient;
     yield* anonymousCheck(url);
     const access = HttpClient.mapRequest(
-      client,
+      yield* HttpClient.HttpClient,
       Req.setHeaders({
         "CF-Access-Client-Id": probe.id,
         "CF-Access-Client-Secret": Redacted.value(probe.secret),
       }),
     );
+    yield* checkpoint("authenticated-identity");
     const response = yield* access.get(url + "/p/identity");
     if (response.status !== 200) return yield* failed("verify");
     const identity = yield* response.json;
     if (
-      !Schema.is(viewer)(identity) ||
+      !Schema.is(CandidateViewer)(identity) ||
       identity.principal !== "service:" + probe.id
     )
       return yield* failed("privacy");
+    yield* checkpoint("authenticated-dashboard");
     const dashboard = yield* access.get(url + "/p/");
     if (
       dashboard.status !== 200 ||
       !(yield* dashboard.text).includes("<title>Change previews")
     )
       return yield* failed("verify");
+    yield* checkpoint("authenticated-release-denial");
     const denial = yield* access.execute(
       Req.post(url + "/_release").pipe(
         Req.setHeader("X-Laranja-Command", "1"),
@@ -833,15 +835,7 @@ export const checkCandidate = Effect.fn("candidate.check")(
         credentials: "omit",
         cache: "no-store",
       }),
-      Effect.timeout("25 seconds"),
-      Effect.retry({
-        while: (e) => !Schema.is(PlanError)(e) || e.phase !== "privacy",
-        times: 5,
-        schedule: Schedule.spaced("4 seconds"),
-      }),
-      Effect.mapError((e) =>
-        Schema.is(PlanError)(e) && e.phase === "privacy" ? e : failed("verify"),
-      ),
+      withCandidateCheck,
     ),
 );
 const Inventory = Schema.Struct({
@@ -970,7 +964,8 @@ export const updateCloud = Effect.fn("update.cloud")(function* () {
   });
   const preview = Effect.fn("update.preview")(function* (name: string) {
     const path = "scripts/" + name;
-    if (!Schema.is(off.fields.result)(yield* query(path + "/subdomain")))
+    const subdomain = yield* query(path + "/subdomain");
+    if (!Schema.is(CandidateSubdomainDisabled.fields.result)(subdomain))
       return yield* updateFailure();
     const r = yield* client.get(base + path);
     if (r.status !== 200) return yield* updateFailure();

@@ -61,6 +61,16 @@ Stop the supervisor, then run the same command with `--retire` for immediate rem
 
 The runner persists progress in `lease.json`. On interruption, rerun with the original trusted directory. An interrupted apply defaults to retirement on recovery. A completed apply with recorded IDs can resume verification. Check stderr for the failing Terraform step and inspect the private per-preview Terraform state if provisioning or teardown stalls. Keep the state and credentials until removal is confirmed. The runner removes its generated working directory after verified removal. Retain the root lease file. Never force-delete a non-empty bucket. Inspect any unexpected data and preserve it before retrying. If a provider write succeeded without saving state, reconcile ownership using the lease nonce and provider records before importing the resource or removing it manually. Never import an unrelated site.
 
+If candidate verification exhausts its retries, the runner names the last failed check on stderr before retirement. A privacy failure still stops immediately. The label identifies where to start investigating. It cannot establish the root cause.
+
+| Check | Inspect |
+| --- | --- |
+| `provider-subdomain`, `provider-module` | Alternate Worker URLs, provider permissions and whether the deployed module matches the archived digest. |
+| `anonymous-root`, `anonymous-dashboard`, `anonymous-identity`, `anonymous-release` | DNS and certificate readiness, hostname and the Access gate on that path. An anonymous success requires immediate investigation. |
+| `authenticated-identity`, `authenticated-dashboard`, `authenticated-release-denial` | The candidate-only probe, Viewer grant, expected dashboard and denial of production status. Keep production credentials off the candidate. |
+
+Record the UTC time, revision and check. Confirm the lease reaches `retired` and that the generated resources are gone. The next poll can report `idle` for that same revision. It will not reprovision the retired preview. Keep the lease file and use the next reviewed change on the protected branch.
+
 After teardown, the runner checks empty Terraform state and explicit missing-resource responses for the Worker and bucket and, when provisioned, the recorded domain, Access application and service token. Without saved IDs it checks the account inventory for the exact lease name or service. It never deletes untracked resources by name. An orphan or transient error leaves retirement pending. Do not reuse the hostname. Keep the archive and independent recovery route described in the [self-release plan](self-release.md).
 
 ## Test the template without provisioning
