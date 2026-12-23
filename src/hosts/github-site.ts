@@ -1,38 +1,19 @@
 import { Context, DateTime, Effect, Layer, Option, Schema } from "effect";
 
 import { Revision, ServiceRoot } from "../preview-plan/index.ts";
-import { ImportFailure } from "./import-failure.ts";
+import { GithubBranchName, GithubRepository } from "./github-repository.ts";
+import { apiUnavailable, SiteError } from "./github-site-error.ts";
+import { GithubTransport, githubTransportLayer } from "./github-transport.ts";
 
-export const GithubRepository = Schema.String.check(
-  Schema.isPattern(
-    /^(?!.*[\r\n])[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}\/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}$/,
-  ),
-).pipe(Schema.brand("GithubRepository"));
-
-const decodeRepository = Schema.decodeUnknownOption(GithubRepository);
-
-export function parseRepository(
-  input: string,
-): typeof GithubRepository.Type | undefined {
-  const cleaned = input
-    .trim()
-    .replace(/^https:\/\/github\.com\//i, "")
-    .replace(/\/$/, "");
-  const repository = decodeRepository(cleaned);
-  return Option.isSome(repository)
-    ? GithubRepository.make(repository.value.toLowerCase())
-    : undefined;
-}
-
-export class SiteError extends Schema.TaggedError<SiteError>()("SiteError", {
-  message: Schema.String,
-  reason: Schema.optionalKey(ImportFailure),
-}) {}
+export { GithubRepository, parseRepository } from "./github-repository.ts";
+export { SiteError } from "./github-site-error.ts";
+export { GithubTransport } from "./github-transport.ts";
 
 const MAX_ASSETS = 2 * 1024 * 1024;
 const MAX_TREE = 2 * 1024 * 1024;
 const MAX_METADATA = 128 * 1024;
 const MAX_DEPTH = 4;
+const MAX_SNAPSHOTS = 4;
 export const MAX_ROOT_LENGTH = 512;
 export const ImportPreviewInput = Schema.Struct({
   repository: Schema.NonEmptyString.check(Schema.isMaxLength(160)).annotate({
@@ -46,8 +27,6 @@ export const ImportPreviewInput = Schema.Struct({
 });
 const JSON_MEDIA = "application/vnd.github+json";
 const RAW_MEDIA = "application/vnd.github.raw+json";
-const apiUnavailable = () =>
-  SiteError.make({ message: "GitHub is unavailable. Try again later." });
 const invalidReply = () =>
   SiteError.make({ message: "GitHub returned an unexpected response." });
 const unsupportedRoot = () =>
@@ -59,37 +38,13 @@ const tooLarge = () =>
     message: "The preview files must be at most 2 MiB combined.",
   });
 
-export class GithubTransport extends Context.Service<
-  GithubTransport,
-  {
-    readonly get: (request: Request) => Effect.Effect<Response, SiteError>;
-  }
->()("laranja/hosts/GithubTransport") {
-  static readonly layer = Layer.succeed(GithubTransport, {
-    get: (request) =>
-      Effect.tryPromise({
-        // The Worker host supplies the Web Fetch boundary.
-        // oxlint-disable-next-line effecttsgo/global-fetch-in-effect
-        try: (signal) => fetch(request, { signal }),
-        catch: apiUnavailable,
-      }),
-  });
-}
-
-const branchName = Schema.String.check(
-  Schema.makeFilter(
-    (name) =>
-      name.length <= 255 &&
-      !/[\p{Cc}\p{Cs}]/u.test(name) &&
-      name.split("/").every((part) => part.length > 0 && !part.startsWith(".")),
-  ),
-);
 const Repository = Schema.Struct({
   private: Schema.Boolean,
-  default_branch: branchName,
+  visibility: Schema.optionalKey(Schema.String),
+  default_branch: GithubBranchName,
 });
 const Branch = Schema.Struct({
-  name: branchName,
+  name: GithubBranchName,
   commit: Schema.Struct({
     sha: Revision,
     commit: Schema.Struct({ tree: Schema.Struct({ sha: Revision }) }),
@@ -108,6 +63,47 @@ const Tree = Schema.Struct({
   truncated: Schema.Boolean,
   tree: Schema.Array(TreeEntry),
 });
+
+type SiteSnapshot = {
+  readonly html: Uint8Array;
+  readonly css: Uint8Array | null;
+};
+
+const copySnapshot = (snapshot: SiteSnapshot): SiteSnapshot => ({
+  html: snapshot.html.slice(),
+  css: snapshot.css?.slice() ?? null,
+});
+
+export class GithubSnapshotCache extends Context.Service<
+  GithubSnapshotCache,
+  {
+    readonly get: (key: string) => Effect.Effect<SiteSnapshot | undefined>;
+    readonly set: (key: string, snapshot: SiteSnapshot) => Effect.Effect<void>;
+  }
+>()("laranja/hosts/GithubSnapshotCache") {
+  static makeLayer() {
+    const snapshots = new Map<string, SiteSnapshot>();
+    return Layer.succeed(GithubSnapshotCache, {
+      get: (key) =>
+        Effect.sync(() => {
+          const hit = snapshots.get(key);
+          if (!hit) return;
+          snapshots.delete(key);
+          snapshots.set(key, hit);
+          return copySnapshot(hit);
+        }),
+      set: (key, snapshot) =>
+        Effect.sync(() => {
+          snapshots.delete(key);
+          snapshots.set(key, copySnapshot(snapshot));
+          if (snapshots.size > MAX_SNAPSHOTS) {
+            const oldest = snapshots.keys().next();
+            if (!oldest.done) snapshots.delete(oldest.value);
+          }
+        }),
+    });
+  }
+}
 
 const readBody = Effect.fnUntraced(function* (
   reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read">,
@@ -181,11 +177,7 @@ const getBytes = Effect.fnUntraced(function* (
     redirect: "manual",
     credentials: "omit",
     cache: "no-store",
-    headers: {
-      Accept: media,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "Laranja",
-    },
+    headers: { Accept: media },
   });
   return yield* Effect.acquireUseRelease(
     transport.get(request).pipe(
@@ -352,13 +344,19 @@ export const readGithubSite = Effect.fn("github-site.fetch")(
   function* (
     repo: typeof GithubRepository.Type,
     root: typeof ServiceRoot.Type,
+    requirePublicVisibility = false,
   ) {
     const parts = yield* githubRootParts(root);
-    const base = "https://api.github.com/repos/" + repo;
+    const repository = GithubRepository.make(repo.toLowerCase());
+    const base = "https://api.github.com/repos/" + repository;
     const missing =
       "GitHub could not find a public repository at that address.";
     const metadata = yield* getJson(Repository, base, missing);
-    if (metadata.private) return yield* SiteError.make({ message: missing });
+    const visibilityIsPublic =
+      metadata.visibility === "public" ||
+      (metadata.visibility === undefined && !requirePublicVisibility);
+    if (metadata.private || !visibilityIsPublic)
+      return yield* SiteError.make({ message: missing });
     const branch = yield* getJson(
       Branch,
       base + "/branches/" + encodeURIComponent(metadata.default_branch),
@@ -367,17 +365,22 @@ export const readGithubSite = Effect.fn("github-site.fetch")(
     if (branch.name !== metadata.default_branch) return yield* invalidReply();
 
     const head = branch.commit.sha;
-    // Everything fetched after resolving the branch uses an immutable object ID.
-    const entries = yield* siteEntries(
-      base,
-      branch.commit.commit.tree.sha,
-      parts,
+    const tree = branch.commit.commit.tree.sha;
+    // Repository visibility and the branch are checked afresh even on a hit.
+    const cache = Option.getOrUndefined(
+      yield* Effect.serviceOption(GithubSnapshotCache),
     );
+    const key = [repository, root, tree].join("\0");
+    const hit = yield* cache?.get(key) ?? Effect.undefined;
+    if (hit) return { head, ...hit };
+
+    const entries = yield* siteEntries(base, tree, parts);
     const { page, style } = yield* siteAssets(entries);
     const html = yield* readAsset(base, page.sha, page.size, "index.html");
     const css = style
       ? yield* readAsset(base, style.sha, style.size, "styles.css")
       : null;
+    if (cache) yield* cache.set(key, { html, css });
     return { head, html, css };
   },
   Effect.timeoutOrElse({
@@ -394,4 +397,14 @@ export const readGithubSite = Effect.fn("github-site.fetch")(
 export const fetchSite = (
   repo: typeof GithubRepository.Type,
   root: typeof ServiceRoot.Type,
-) => readGithubSite(repo, root).pipe(Effect.provide(GithubTransport.layer));
+  token?: unknown,
+) =>
+  readGithubSite(repo, root, token !== undefined).pipe(
+    Effect.provide(githubTransportLayer(token)),
+  );
+
+export function makeGithubSource(): typeof fetchSite {
+  const cache = GithubSnapshotCache.makeLayer();
+  return (repo, root, token) =>
+    fetchSite(repo, root, token).pipe(Effect.provide(cache));
+}

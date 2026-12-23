@@ -55,10 +55,11 @@ const VersionMetadataBinding = Schema.Struct({
   name: Schema.Literal(gatewayVersionBinding),
   type: Schema.Literal("version_metadata"),
 });
+const githubImportBinding = "GITHUB_IMPORT_TOKEN";
 const bindings = Schema.Array(
   Schema.Union([
     Schema.Struct({
-      name: Schema.Literal("ACCESS_POLICY"),
+      name: Schema.Literals(["ACCESS_POLICY", githubImportBinding]),
       type: Schema.Literal("secret_text"),
     }),
     Schema.Struct({
@@ -93,6 +94,28 @@ export const StagedGatewayBundle = GatewayBundle.check(
     v.bindings.some((binding) => binding.name === gatewayVersionBinding),
   ),
 );
+type GatewayBundle = typeof GatewayBundle.Type;
+const hasImportBinding = (bundle: GatewayBundle) =>
+  bundle.bindings.some((binding) => binding.name === githubImportBinding);
+export const preservesImportBinding = (
+  previous: GatewayBundle,
+  candidate: GatewayBundle,
+) => hasImportBinding(previous) === hasImportBinding(candidate);
+export function gatewayUploadBindings(previous: GatewayBundle) {
+  const inherited = ["STORE", "ACCESS_POLICY"];
+  if (hasImportBinding(previous)) inherited.push(githubImportBinding);
+  return [
+    ...inherited.map((name) => ({
+      name,
+      type: "inherit",
+      version_id: previous.id,
+    })),
+    VersionMetadataBinding.make({
+      name: gatewayVersionBinding,
+      type: "version_metadata",
+    }),
+  ];
+}
 const fail = () => PlanError.make({ phase: "update" });
 const uncertain = () => PlanError.make({ phase: "unconfirmed" });
 const preflight = (error: unknown) =>
@@ -219,17 +242,7 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
         content_base64: pair.worker.toString("base64"),
       },
     ],
-    bindings: [
-      ...["STORE", "ACCESS_POLICY"].map((key) => ({
-        name: key,
-        type: "inherit",
-        version_id: current(previous),
-      })),
-      VersionMetadataBinding.make({
-        name: gatewayVersionBinding,
-        type: "version_metadata",
-      }),
-    ],
+    bindings: gatewayUploadBindings(old.bundle),
   });
   const next = (yield* Schema.decodeUnknownEffect(
     Schema.Struct({ id: Version }),
@@ -237,6 +250,7 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
   const candidate = yield* version(next, StagedGatewayBundle);
   if (
     candidate.bucket !== old.bucket ||
+    !preservesImportBinding(old.bundle, candidate.bundle) ||
     candidate.bundle.modules.length !== 1 ||
     candidate.digest !== lease.digest ||
     !checkSwitch((yield* historyOf()).active, previous, next, undefined)
@@ -364,6 +378,9 @@ const change = Effect.fn("update.change")(function* (
   if (!validRecovery(rollback, selected.digest, plan)) return yield* fail();
   if (!rollback) {
     if (!matches(plan, selected.digest, api.id)) return yield* fail();
+    const old = yield* version(current(previous));
+    if (!preservesImportBinding(old.bundle, selected.bundle))
+      return yield* fail();
     if ((yield* api.preview("laranja-s-" + lease.nonce)) !== selected.digest)
       return yield* fail();
     yield* fresh(lease);

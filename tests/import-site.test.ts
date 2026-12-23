@@ -31,8 +31,13 @@ const ToolListReply = Schema.Struct({
     tools: Schema.Array(Schema.Struct({ name: Schema.String })),
   }),
 });
-function setup(source: typeof fetchSite = () => Effect.succeed(snapshot)) {
+function setup(
+  source: typeof fetchSite = () => Effect.succeed(snapshot),
+  binding?: unknown,
+) {
   const site = fixture();
+  if (binding !== undefined)
+    Object.assign(site.env, { GITHUB_IMPORT_TOKEN: binding });
   const worker = gateway(authorize, source);
   const post = (body = form, token = owner, headers = {}) =>
     worker.fetch(
@@ -523,4 +528,40 @@ test("an empty stylesheet is served and has a distinct digest from a missing sty
   const missing = await latest();
   expect(missing.artifactDigest).not.toBe(empty.artifactDigest);
   expect((await call("/p/" + missing.key + "/styles.css")).status).toBe(404);
+});
+
+test("only authorised imports use the installation GitHub binding, never caller input", async () => {
+  const marker = "synthetic-binding-only";
+  const observed: unknown[] = [];
+  const { post, rpc, values } = setup((_repository, _root, binding) => {
+    observed.push(binding);
+    return Effect.succeed(snapshot);
+  }, marker);
+  const params = {
+    name: "import_preview",
+    arguments: { repository: "example/welcome", root: "site" },
+  };
+  const reader = await sign("reader");
+  expect((await post(form, reader)).status).toBe(403);
+  expect(await (await rpc("tools/call", params, reader)).text()).toContain(
+    "-32602",
+  );
+  expect((await post(form + "&token=not-accepted")).status).toBe(400);
+  const invalid = await rpc("tools/call", {
+    ...params,
+    arguments: { ...params.arguments, token: "not-accepted" },
+  });
+  expect(await invalid.text()).toContain("-32602");
+  expect(observed).toEqual([]);
+  const dashboard = await post();
+  expect(dashboard.status).toBe(200);
+  expect(await dashboard.text()).not.toContain(marker);
+  const reply = await (await rpc("tools/call", params)).text();
+  expect(reply).toContain("structuredContent");
+  expect(reply).not.toContain(marker);
+  expect(observed).toEqual([marker, marker]);
+  for (const [key, value] of values) {
+    expect(key).not.toContain(marker);
+    expect(value).not.toContain(marker);
+  }
 });
