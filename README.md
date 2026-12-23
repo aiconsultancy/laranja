@@ -16,7 +16,7 @@ On an [installed gateway](docs/install-previews.md#create-a-preview-in-the-dashb
 
 The gateway takes a snapshot of `index.html` and optional `styles.css` from the default branch. The link lasts up to 24 hours and requires preview access. Choose **Create fresh preview** to check for changes. For automatic updates, [set up a watcher](docs/automatic-previews.md).
 
-You can also [import the same site from the CLI or MCP](docs/automatic-previews.md#import-a-public-site). With preview publishing access, run `laranja import-preview aiconsultancy/laranja --root examples/welcome` or call `import_preview` with the same repository and folder. All three clients share the private link when the files are unchanged.
+You can also [import the same site from the CLI or MCP](docs/automatic-previews.md#import-a-public-site). With preview publishing access, run `laranja import-preview aiconsultancy/laranja --root examples/welcome` or call `import_preview` with the same repository and folder. All three clients share the private link when the files are unchanged. A verifier can [reproduce the proposal and check the served files](docs/automatic-previews.md#check-an-imported-preview) without another import.
 
 ## Try a local preview plan
 

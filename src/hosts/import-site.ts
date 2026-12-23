@@ -4,11 +4,13 @@ import { Effect, Schema } from "effect";
 
 import { Proposal, ServiceRoot } from "../preview-plan/index.ts";
 import {
+  githubRootParts,
   MAX_ROOT_LENGTH,
   parseRepository,
   type fetchSite,
   type GithubRepository,
   type ImportPreviewInput,
+  type SiteError,
 } from "./github-site.ts";
 import { Receipt, Report } from "./release.ts";
 
@@ -55,9 +57,11 @@ export const sourceId = (
     "github-" + hash(repository + "\0" + root).slice(0, 24),
   );
 
-export const prepareSite = Effect.fn("import.prepare")(function* (
+const importSourceProblem = (problem: SiteError) =>
+  ImportProblem.make({ status: 422, message: problem.message });
+
+const importProposal = Effect.fn("import.proposal")(function* (
   input: typeof ImportPreviewInput.Type,
-  source: typeof fetchSite,
 ) {
   const repository = parseRepository(input.repository);
   const root = input.root || ".";
@@ -68,11 +72,7 @@ export const prepareSite = Effect.fn("import.prepare")(function* (
     /[\uFFFD\p{Cs}]/u.test(root)
   )
     return yield* invalidImport();
-  const snapshot = yield* source(repository, root).pipe(
-    Effect.mapError((e) =>
-      ImportProblem.make({ status: 422, message: e.message }),
-    ),
-  );
+  yield* githubRootParts(root).pipe(Effect.mapError(importSourceProblem));
   const proposal = yield* Schema.decodeEffect(Proposal)({
     changeId: sourceId(repository, root),
     version: 1,
@@ -85,6 +85,20 @@ export const prepareSite = Effect.fn("import.prepare")(function* (
   });
   const encoded = yield* Schema.encodeEffect(Schema.fromJsonString(Proposal))(
     proposal,
+  );
+  return { repository, root, proposal, encoded };
+});
+
+export const encodeImportProposal = (input: typeof ImportPreviewInput.Type) =>
+  importProposal(input).pipe(Effect.map(({ encoded }) => encoded));
+
+export const prepareSite = Effect.fn("import.prepare")(function* (
+  input: typeof ImportPreviewInput.Type,
+  source: typeof fetchSite,
+) {
+  const { repository, root, proposal, encoded } = yield* importProposal(input);
+  const snapshot = yield* source(repository, root).pipe(
+    Effect.mapError(importSourceProblem),
   );
   const report = Report.make({
     changeId: proposal.changeId,

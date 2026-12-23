@@ -2,14 +2,19 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
+import { sha } from "../src/hosts/build.ts";
 import { gateway } from "../src/hosts/gateway.ts";
 import {
   GithubRepository,
   SiteError,
   type fetchSite,
 } from "../src/hosts/github-site.ts";
-import { Recent } from "../src/hosts/release.ts";
-import { Revision, ServiceRoot } from "../src/preview-plan/index.ts";
+import {
+  bundleDigest,
+  encodeImportProposal,
+} from "../src/hosts/import-site.ts";
+import { Receipt, Recent, Registered } from "../src/hosts/release.ts";
+import { Proposal, Revision, ServiceRoot } from "../src/preview-plan/index.ts";
 import { authorize, fixture, owner, sign } from "./site-fixture.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -125,6 +130,84 @@ test("a dashboard import creates one private static preview, with no release or 
     ),
   ).toBe(false);
   expect((await call("/")).status).toBe(404);
+});
+
+test("the locally generated import proposal can register and promote the original preview", async () => {
+  let fetches = 0;
+  const { post, latest, send, call, values } = setup(() =>
+    Effect.sync(() => {
+      fetches++;
+      return snapshot;
+    }),
+  );
+  expect((await post(form, await sign(""))).status).toBe(200);
+  const receipt = await latest();
+  const verifier = await sign("check");
+  const generation = 0;
+  const candidateHead = Revision.make("b".repeat(40));
+  const registration = async (repository: string, root: string) => {
+    const encoded = await Effect.runPromise(
+      encodeImportProposal({ repository, root }),
+    );
+    const { changeId, version } = Schema.decodeSync(
+      Schema.fromJsonString(Proposal),
+    )(encoded);
+    return {
+      action: "register",
+      candidateHead,
+      generation,
+      receipt: Receipt.make({
+        ...receipt,
+        changeId,
+        version,
+        proposalDigest: Receipt.fields.proposalDigest.make(sha(encoded)),
+        head: snapshot.head,
+        root: ServiceRoot.make(root),
+        artifactDigest: bundleDigest(snapshot.html, snapshot.css),
+      }),
+    };
+  };
+  for (const [repository, root] of [
+    ["example/other", "site"],
+    ["example/welcome", "other"],
+  ] as const) {
+    expect(
+      (await send(await registration(repository, root), verifier)).status,
+    ).toBe(412);
+  }
+  expect([...values.keys()].some((key) => key.startsWith("verified/"))).toBe(
+    false,
+  );
+  const exact = await registration(
+    "https://github.com/Example/Welcome/",
+    "site",
+  );
+  expect(exact.receipt).toEqual(receipt);
+  const registered = await send(exact, verifier);
+  expect(registered.status).toBe(200);
+  const { evidence } = Schema.decodeUnknownSync(Registered)(
+    await registered.json(),
+  );
+  expect((await call("/")).status).toBe(404);
+  const promoted = await send(
+    {
+      action: "promote",
+      key: receipt.key,
+      candidateHead,
+      evidence,
+      generation,
+    },
+    owner,
+  );
+  expect(promoted.status).toBe(200);
+  expect(await promoted.json()).toMatchObject({
+    current: receipt.artifactDigest,
+    currentEvidence: evidence,
+    generation: 1,
+  });
+  expect(await (await call("/")).text()).toBe("<script>bad()</script>Hello");
+  expect(await (await call("/p/receipts")).json()).toEqual([receipt]);
+  expect(fetches).toBe(1);
 });
 
 test("MCP creates the same receipt and private preview reused by the dashboard", async () => {

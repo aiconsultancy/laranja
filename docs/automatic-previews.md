@@ -67,7 +67,7 @@ For MCP, connect as described [below](#find-a-preview). Check `tools/list` for `
 }
 ```
 
-Check for an RPC error or `isError` first. On success, MCP returns a single receipt in `structuredContent.previews`. The CLI JSON has the same `previews` array. Match the Git revision and artefact digest before sharing the URL. The next action is `review-outcome`. Importing neither verifies the release nor changes production.
+Check for an RPC error or `isError` first. On success, MCP returns a single receipt in `structuredContent.previews`. The CLI JSON has the same `previews` array. The CLI validates the returned receipt and URL. To compare the served bytes with a trusted Git revision, [check the imported preview](#check-an-imported-preview). The next action is `review-outcome`. Importing neither verifies the release nor changes production.
 
 Run the same import to refresh. Unchanged files for the same repository and folder reuse the active URL and original expiry, even at a new revision. If the reply is lost, check `list_previews` or `laranja previews` before retrying. A later import can pick up a newer commit.
 
@@ -82,6 +82,24 @@ Run the same import to refresh. Unchanged files for the same repository and fold
 All three clients show active tickets among the last 12 submissions in recording order. An unrelated commit may share a link. The list is a snapshot. Recheck the intended revision and expiry. A missing row does not establish a failed build or a missing deployment.
 
 Every preview reader can see the Change ID, version, proposal digest, site root, revision and ticket details. Keep sensitive data out of identifiers and paths. The gateway checks the ticket against the automatic reservation. A publisher can supply its own metadata, so treat all reports as untrusted input. They prove neither authorship nor approval. Serving a preview checks its bytes again. The nextAction field suggests reviewing the outcome. The index at `receipts` is bounded and updated conditionally. Expired entries may remain stored until a subsequent write. To recover from an unreadable index or to remove retained metadata, stop writers, clear only the index and resume. This does not revoke a link or erase the underlying artefact.
+
+## Check an imported preview
+
+For a dashboard, CLI or MCP import, reproduce the proposal from the **independently approved repository and folder**. Use a trusted CLI outside the candidate checkout. Confirm the checkout belongs to the intended repository and that the revision came from the expected source. The proposal and receipt cannot establish repository ownership.
+
+The following Bash example uses a new private directory outside the checkout. Supply the reviewed preview key and full revision from the receipt, and the full candidate revision from your trusted merge event. Both revisions must be present in the checkout. The example uses a preview Viewer to check the served files.
+
+```bash
+set -euo pipefail
+proof=$(mktemp -d)
+laranja import-proposal aiconsultancy/laranja --root examples/welcome > "$proof/change.json"
+laranja check-preview "$proof/change.json" --root examples/welcome \
+  --key "$PREVIEW_KEY" --preview-head "$PREVIEW_HEAD" --candidate-head "$MERGE_SHA" --json
+```
+
+`import-proposal` works offline without credentials. It writes the exact UTF-8 proposal bytes to standard output. Keep the file unchanged, including the absence of a trailing newline. Omit `--root` for the repository root and pass `--root .` to the check. Repository names ignore case. Folder names preserve it.
+
+A matching check establishes static file equivalence. The proposal itself grants no authority. A designated verifier may [register evidence](#check-what-merged) after reviewing the outcome. A separate production Admin decides whether to promote the checked artefact. For a watcher, keep using its original approved proposal file.
 
 ## Check what merged
 

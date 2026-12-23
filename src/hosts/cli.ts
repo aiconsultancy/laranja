@@ -1,3 +1,5 @@
+import { writeSync } from "node:fs";
+
 import { Console, DateTime, Option, Effect, Layer, Schema } from "effect";
 
 import {
@@ -17,6 +19,7 @@ import {
 } from "./cloud.ts";
 import { localGit } from "./git.ts";
 import { ImportPreviewInput, parseRepository } from "./github-site.ts";
+import { encodeImportProposal } from "./import-site.ts";
 import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
 import { UpdateId } from "./runner.ts";
@@ -27,7 +30,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -90,7 +93,7 @@ const instructions = {
   head: "Cannot resolve HEAD. Check Git supports --no-lazy-fetch and the repository has a commit. Each Git call has a 15-second timeout.",
   base: "Cannot resolve the base commit. Check the revision and local history.",
   tree: "Cannot read a complete Git tree. Check object availability, size and path encoding.",
-  output: "Cannot encode the preview result.",
+  output: "Cannot encode or write the result.",
 };
 const invalid = () => PlanError.make({ phase: "arguments" });
 const parse = Effect.fn("cli.parse")(function* (args: readonly string[]) {
@@ -188,7 +191,7 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
         ].join("\n"),
   );
 });
-const importCommand = Effect.fn("cli.importPreview")(function* (
+const parseImport = Effect.fn("cli.parseImport")(function* (
   args: readonly string[],
 ) {
   const repository = args[1];
@@ -196,7 +199,8 @@ const importCommand = Effect.fn("cli.importPreview")(function* (
   let json = false;
   let root: typeof ServiceRoot.Type | undefined;
   for (let i = 2; i < args.length; i++) {
-    if (args[i] === "--json" && !json) json = true;
+    if (args[i] === "--json" && args[0] === "import-preview" && !json)
+      json = true;
     else if (args[i] === "--root" && root === undefined) {
       const value = args[++i];
       if (!value || value.startsWith("--") || value.includes("\uFFFD"))
@@ -210,6 +214,28 @@ const importCommand = Effect.fn("cli.importPreview")(function* (
     repository,
     ...(root === undefined ? {} : { root }),
   }).pipe(Effect.mapError(invalid));
+  return { input, json };
+});
+const importCommand = Effect.fn("cli.import")(function* (
+  args: readonly string[],
+) {
+  const { input, json } = yield* parseImport(args);
+  if (args[0] === "import-proposal") {
+    const proposal = yield* encodeImportProposal(input).pipe(
+      Effect.mapError(invalid),
+    );
+    const bytes = Buffer.from(proposal, "utf8");
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = yield* Effect.try({
+        try: () => writeSync(process.stdout.fd, bytes.subarray(offset)),
+        catch: () => PlanError.make({ phase: "output" }),
+      });
+      if (written === 0) return yield* PlanError.make({ phase: "output" });
+      offset += written;
+    }
+    return;
+  }
   const result = yield* importPreview(input);
   const output = json
     ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
@@ -319,7 +345,8 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
     return yield* archive(args);
   if (args[0] === "build-self") return yield* build(args);
   if (args[0] === "check-preview") return yield* comparePreview(args);
-  if (args[0] === "import-preview") return yield* importCommand(args);
+  if (["import-preview", "import-proposal"].some((name) => name === args[0]))
+    return yield* importCommand(args);
   if (args[0] === "previews") return yield* list(args);
   if (args[0] === "watch") return yield* watch(args);
   if (args[0] === "preview") return yield* preview(args);
