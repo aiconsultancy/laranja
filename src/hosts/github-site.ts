@@ -315,20 +315,26 @@ const siteAssets = Effect.fnUntraced(function* (entries: readonly TreeEntry[]) {
   return { page: { sha: page.sha, size: page.size }, style: css };
 });
 
+export const githubRootParts = Effect.fn("github-site.root")(function* (
+  root: typeof ServiceRoot.Type,
+) {
+  const parts = root === "." ? [] : root.split("/");
+  if (root.length > MAX_ROOT_LENGTH || parts.length > MAX_DEPTH)
+    return yield* SiteError.make({
+      message:
+        "Choose a site folder at most four directories deep with a path up to 512 characters.",
+    });
+  if (parts.some((part) => [".git", "dist", "node_modules"].includes(part)))
+    return yield* unsupportedRoot();
+  return parts;
+});
+
 export const readGithubSite = Effect.fn("github-site.fetch")(
   function* (
     repo: typeof GithubRepository.Type,
     root: typeof ServiceRoot.Type,
   ) {
-    const parts = root === "." ? [] : root.split("/");
-    if (root.length > MAX_ROOT_LENGTH || parts.length > MAX_DEPTH)
-      return yield* SiteError.make({
-        message:
-          "Choose a site folder at most four directories deep with a path up to 512 characters.",
-      });
-    if (parts.some((part) => [".git", "dist", "node_modules"].includes(part)))
-      return yield* unsupportedRoot();
-
+    const parts = yield* githubRootParts(root);
     const base = "https://api.github.com/repos/" + repo;
     const missing =
       "GitHub could not find a public repository at that address.";
