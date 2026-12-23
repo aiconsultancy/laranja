@@ -21,12 +21,13 @@ set -eu
 [[ ! -e offline ]] || exit 1
 case "$*" in
  *--data-binary*) jq 'del(.action)+{phase:"staged"}' offer >server;;
- *--data*) jq --arg phase "$(cat result)" '.phase=$phase' server >reply; mv reply server;;
+ *--data*) jq --arg phase "$(cat "$(jq -r .id offer).result")" '.phase=$phase' server >reply; mv reply server;;
 esac
 cat server
 SH
 cat >bin/journalctl <<'SH'
 #!/bin/bash
+if [[ -f offline ]]; then exit 1;fi
 if [[ -f unhealthy ]] && cmp -s live next.cli; then
  echo '{"MESSAGE":"Preview lifecycle failed (remote)"}'
 else
@@ -63,19 +64,33 @@ request(){
  jq '.phase="requested" | .requestedBy="user:example"' server >request
  mv request server
 }
+cp plan unapproved
+echo " " >>unapproved
+if bash update stage "$PWD/unapproved" "$(sha plan)" "$PWD/receipt" "$old"; then exit 1;fi
 echo bad >"$new.cli"
 if stage;then exit 1;fi
 cp new "$new.cli"
+request
+jq '.expires=1' offer >past
+mv past offer
+bash update poll
+bash update poll
+[[ $(jq -r .phase server) == failed && ! -f starts ]]
 request
 touch unhealthy
 if bash update poll; then exit 1;fi
 [[ -e pending ]]
 touch offline
 if bash update poll; then exit 1;fi
-[[ $(sha live) == "$old" && $(cat result) == restored ]]
+[[ $(sha live) == "$old" && $(cat "$(jq -r .id offer).result") == restored ]]
 rm offline unhealthy
+cp offer saved
 bash update poll
 [[ $(jq -r .phase server) == restored ]]
+# Replaying interrupted archival cannot restart the runner.
+cp saved offer
+bash update poll
+[[ ! -e offer ]]
 request
 bash update poll
 bash update poll
