@@ -1,10 +1,23 @@
 import { Buffer } from "node:buffer";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 
-import { Schema, Clock, DateTime, Effect } from "effect";
+import { Schema, Clock, DateTime, Effect, Stream } from "effect";
 
 import { Principal, verifier } from "./access.ts";
-import { dashboard, releaseError } from "./dashboard.ts";
+import {
+  dashboard,
+  releaseError,
+  importError,
+  importSuccess,
+} from "./dashboard.ts";
+import { GithubRepository, fetchSite } from "./github-site.ts";
+import {
+  bundleDigest,
+  hash,
+  prepareSite,
+  sourceId,
+  sourcePath,
+} from "./import-site.ts";
 import { mcp } from "./mcp.ts";
 import {
   EvidenceId,
@@ -39,8 +52,6 @@ const json = (value: unknown) =>
     },
   });
 const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
-const hash = (value: string | Uint8Array) =>
-  createHash("sha256").update(value).digest("hex");
 function verified(
   bundle: typeof Bundle.Type,
   expected: typeof Ticket.Type.artifactDigest,
@@ -54,12 +65,7 @@ function verified(
     (css && css.toString("base64") !== bundle.css)
   )
     return;
-  const manifest =
-    "index.html " +
-    hash(html) +
-    "\n" +
-    (css ? "styles.css " + hash(css) + "\n" : "");
-  if (hash(manifest) === expected) return { html, css };
+  if (bundleDigest(html, css) === expected) return { html, css };
   return;
 }
 const get = (store: Store, key: string) =>
@@ -178,7 +184,7 @@ const stage = Effect.fn("gateway.stage")(function* (
     )
       return error(409);
   }
-  return json(ticket);
+  return ticket;
 });
 const codec = Schema.fromJsonString(Recent);
 const recent = Effect.fn("gateway.recent")(function* (store: Store) {
@@ -410,7 +416,10 @@ const run = Effect.fn("gateway.run")(function* (
 ) {
   if (cmd.action === "lookup") return yield* lookup(store, cmd);
   if (cmd.action === "record") return yield* record(store, cmd.receipt);
-  if (cmd.action === "preview") return yield* stage(store, cmd);
+  if (cmd.action === "preview") {
+    const ticket = yield* stage(store, cmd);
+    return ticket instanceof Response ? ticket : json(ticket);
+  }
   const { state, etag } = yield* readState(store);
   if (cmd.action === "status") return json(state);
   if (cmd.generation !== state.generation) return error(409);
@@ -518,26 +527,49 @@ const dashboardState = Effect.fn("gateway.dashboardState")(function* (
   );
   return { state, offers, canRollback: actor.allowed("rollback") };
 });
-const submit = Effect.fn("gateway.submit")(function* (
+const form = Effect.fn("gateway.form")(function* (
   request: Request,
-  store: Store,
-  actor: Actor,
+  limit: number,
 ) {
   const size = Number(request.headers.get("content-length"));
   if (
     request.headers.get("Origin") !== new URL(request.url).origin ||
     request.headers.get("Sec-Fetch-Site") !== "same-origin"
   )
-    return error(403);
+    return yield* Effect.fail(error(403));
   if (
     request.headers.get("Content-Type") !==
       "application/x-www-form-urlencoded" ||
     !Number.isSafeInteger(size) ||
     size <= 0 ||
-    size > 1024
+    size > limit
   )
-    return error(400);
-  const params = new URLSearchParams(yield* read(request));
+    return yield* Effect.fail(error(400));
+  const body = request.body;
+  if (!body) return yield* Effect.fail(error(400));
+  const bytes = new Uint8Array(size);
+  let used = 0;
+  yield* Stream.runForEach(
+    Stream.fromReadableStream({
+      evaluate: () => body,
+      onError: () => error(400),
+    }),
+    (chunk) => {
+      if (chunk.length > size - used) return Effect.fail(error(400));
+      bytes.set(chunk, used);
+      used += chunk.length;
+      return Effect.void;
+    },
+  );
+  if (used !== size) return yield* Effect.fail(error(400));
+  return new URLSearchParams(new TextDecoder().decode(bytes));
+});
+const submit = Effect.fn("gateway.submit")(function* (
+  request: Request,
+  store: Store,
+  actor: Actor,
+) {
+  const params = yield* form(request, 1024);
   const parsed = Schema.decodeOption(Schema.fromJsonString(Command))(
     params.get("command") ?? "",
     { onExcessProperty: "error" },
@@ -553,7 +585,63 @@ const submit = Effect.fn("gateway.submit")(function* (
     headers: { ...headers, Location: "/p/" },
   });
 });
-export function gateway(authorize: ReturnType<typeof verifier>) {
+const sources = Effect.fn("gateway.sources")(function* (
+  store: Store,
+  entries: typeof Recent.Type,
+) {
+  const result = new Map<typeof Receipt.Type, typeof GithubRepository.Type>();
+  yield* Effect.forEach(
+    entries.filter((r) => r.changeId.startsWith("github-")),
+    Effect.fn("gateway.source")(
+      function* (r: typeof Receipt.Type) {
+        const item = yield* get(store, yield* sourcePath(r));
+        if (!item) return;
+        const repository = yield* Schema.decodeEffect(GithubRepository)(
+          yield* read(item),
+        );
+        if (sourceId(repository, r.root) === r.changeId)
+          result.set(r, repository);
+      },
+      Effect.orElseSucceed(() => undefined),
+    ),
+    { concurrency: 4, discard: true },
+  );
+  return result;
+});
+export function gateway(
+  authorize: ReturnType<typeof verifier>,
+  source: typeof fetchSite = fetchSite,
+) {
+  const importSite = Effect.fn("gateway.importSite")(function* (
+    request: Request,
+    store: Store,
+    actor: Actor,
+  ) {
+    if (request.method !== "POST") return error(405);
+    if (!actor.allowed("preview")) return error(403);
+    const { repository, report, html, css } = yield* prepareSite(
+      yield* form(request, 5 * 1024),
+      source,
+    );
+    const ticket = yield* stage(store, {
+      action: "preview",
+      artifactDigest: bundleDigest(html, css),
+      submission: submissionDigest(report),
+      html: Buffer.from(html).toString("base64"),
+      css: css ? Buffer.from(css).toString("base64") : null,
+    });
+    if (ticket instanceof Response) return yield* Effect.fail(ticket);
+    const receipt = Receipt.make({ ...report, ...ticket });
+    const path = yield* sourcePath(receipt);
+    if (!(yield* put(store, path, repository, create))) {
+      const prior = yield* get(store, path);
+      if (!prior || (yield* read(prior)) !== repository)
+        return yield* Effect.fail(error(503));
+    }
+    const result = yield* record(store, receipt);
+    if (!result.ok) return yield* Effect.fail(result);
+    return importSuccess(receipt, repository);
+  });
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
     env: Bindings,
@@ -588,6 +676,20 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
     if (path === "/p/runner")
       return yield* runnerRoute(request, env.STORE, actor);
     if (!allowed("read")) return error(403);
+    if (path === "/p/import") {
+      return yield* importSite(request, env.STORE, actor).pipe(
+        Effect.catch((e) => {
+          if (e instanceof Response && e.body) return Effect.succeed(e);
+          const status = e instanceof Response ? e.status : 503;
+          return Effect.succeed(
+            importError(
+              status,
+              "The preview could not be saved. Return to the dashboard and try again.",
+            ),
+          );
+        }),
+      );
+    }
     if (path === "/p/mcp")
       return yield* mcp(
         request,
@@ -620,7 +722,10 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
           Effect.orElseSucceed(() => undefined),
         )
       : undefined;
-    return dashboard(entries, production, runner, yield* DateTime.now);
+    return dashboard(entries, production, runner, yield* DateTime.now, {
+      canImport: allowed("preview"),
+      sources: yield* sources(env.STORE, entries),
+    });
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
@@ -628,9 +733,14 @@ export function gateway(authorize: ReturnType<typeof verifier>) {
   ) {
     const path = new URL(request.url).pathname;
     if (
-      ["/p/runner", "/p/", "/p/mcp", "/p/identity", "/p/receipts"].includes(
-        path,
-      )
+      [
+        "/p/import",
+        "/p/runner",
+        "/p/",
+        "/p/mcp",
+        "/p/identity",
+        "/p/receipts",
+      ].includes(path)
     )
       return yield* workspace(request, env, path);
     if (request.method === "GET") {

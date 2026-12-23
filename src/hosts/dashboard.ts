@@ -1,6 +1,7 @@
 import { DateTime, Option, Schema } from "effect";
 
-import { type Recent, type Receipt, Command, type State } from "./release.ts";
+import { GithubRepository } from "./github-site.ts";
+import { type Recent, Receipt, Command, type State } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
 
 type Promote = Extract<typeof Command.Type, { action: "promote" }>;
@@ -40,10 +41,36 @@ function productionPanel({ state, canRollback }: Production) {
  ${previous ? `<div><span>Previous artefact</span><code>${previous.slice(0, 16)}</code></div>` : ""}
  ${current ? '<a href="/">Open live ↗</a>' : ""}</div>${undo}</article></div>`;
 }
+function escapeHtml(text: string) {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+function snapshotForm(
+  repository: typeof GithubRepository.Type,
+  root: typeof Receipt.Type.root,
+  label: string,
+) {
+  return `<form method="post" action="/p/import">
+ <input type="hidden" name="repository" value="${escapeHtml(repository)}">
+ <input type="hidden" name="root" value="${escapeHtml(root)}">
+ <button class="secondary">${label}</button></form>`;
+}
+function expiryIso(r: typeof Receipt.Type) {
+  return DateTime.make(r.expires).pipe(
+    Option.map(DateTime.formatIso),
+    Option.getOrElse(() => ""),
+  );
+}
 function row(
   r: typeof Receipt.Type,
   production: Production | undefined,
   index: number,
+  source: typeof GithubRepository.Type | undefined,
+  canRefresh: boolean,
 ) {
   const entry = production?.offers[index];
   const offer = entry === "unavailable" ? undefined : entry;
@@ -52,19 +79,14 @@ function row(
     production.state.currentEvidence;
   const badge = live ? "In production" : offer ? "Verified" : "";
 
-  const root = r.root
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-  const expiry = DateTime.make(r.expires).pipe(
-    Option.map(DateTime.formatIso),
-    Option.getOrElse(() => ""),
-  );
-  return `<article><div class="row"><div><b>${r.changeId}</b><small>v${r.version}</small>${badge ? `<small class="badge">${badge}</small>` : ""}<p><bdi>${root}</bdi></p></div>
+  const root = escapeHtml(r.root);
+  const expiry = expiryIso(r);
+  const title = source ? escapeHtml(source) : r.changeId;
+  return `<article><div class="row"><div><b><bdi>${title}</bdi></b>${source ? "" : `<small>v${r.version}</small>`}${badge ? `<small class="badge">${badge}</small>` : ""}<p><bdi>${root}</bdi></p></div>
  <div><span>Revision</span><code>${r.head.slice(0, 10)}</code></div>
  <div><span>Expires · UTC</span><time datetime="${expiry}">${expiry.slice(5, 16).replace("T", " ")}</time></div>
- <a href="/p/${r.key}/" aria-label="Open preview for ${r.changeId} at ${r.head.slice(0, 10)}">Open preview ↗</a></div>
- <details><summary>Receipt</summary><dl><dt>Git revision</dt><dd>${r.head}</dd><dt>Proposal SHA-256</dt><dd>${r.proposalDigest}</dd><dt>Artefact SHA-256</dt><dd>${r.artifactDigest}</dd></dl></details>${entry === "unavailable" ? "<p>Verification unavailable. Refresh to check again.</p>" : ""}${offer ? confirmAction(offer, r.artifactDigest) : ""}</article>`;
+ <a href="/p/${r.key}/" aria-label="Open preview for ${title} at ${r.head.slice(0, 10)}">Open preview ↗</a></div>
+ <details><summary>Receipt</summary><dl><dt>Git revision</dt><dd>${r.head}</dd><dt>Proposal SHA-256</dt><dd>${r.proposalDigest}</dd><dt>Artefact SHA-256</dt><dd>${r.artifactDigest}</dd></dl></details>${entry === "unavailable" ? "<p>Verification unavailable. Refresh to check again.</p>" : ""}${offer ? confirmAction(offer, r.artifactDigest) : ""}${source && canRefresh ? snapshotForm(source, r.root, "Create fresh preview") : ""}</article>`;
 }
 const style = `
 *{box-sizing:border-box}body{margin:0;background:#f8f8f5;color:#20221f;font:15px/1.5 system-ui,sans-serif}
@@ -87,6 +109,15 @@ dl{background:#f7f8f5;padding:12px;margin:0}dt{font-weight:600;font-size:13px}dd
 .action summary{color:#863405;background:#fff2e6;list-style:none;border:1px solid #f4caa7}.action summary:hover{background:#ffe5cb}
 .action[open] summary:after{content:" · Cancel"}
 form{margin-top:12px}form dl{margin:10px 0}button{border:none;background:#a53c06;color:white}button:hover{background:#7a2c04}
+.connect,.result{margin:0 0 24px;padding:24px;border:1px solid #dedfd9;border-radius:16px;background:#fff}
+.connect h2{margin:0 0 5px;font-size:22px;letter-spacing:-.03em;line-height:1.2}.connect p{max-width:62ch}.connect p+p{margin-top:7px}
+.import-fields{display:grid;grid-template-columns:2fr 1fr auto;align-items:end;gap:12px;margin:19px 0}
+.import-fields label{min-width:0;font-size:14px;font-weight:600}.import-fields input{display:block;width:100%;margin-top:5px;border:1px solid #adafa7;border-radius:8px;padding:10px 12px;color:#20221f;font:inherit;font-weight:400;background:#fff}
+.import-fields button{min-height:43px}.secondary{display:inline-block;background:#fff;color:#252924;border:1px solid #d5d6d1}.secondary:hover{background:#f8f8f5;border-color:#e56616}
+.example{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid #e4e6df}.example form{margin:0}.example p{font-size:14px}.example-label{font-size:14px;letter-spacing:0}.example-label:before{content:none}
+.result{margin-top:28px}.result p{margin-bottom:16px}.result dl{margin:18px 0}.result dd:last-child{margin-bottom:0}.links{display:flex;gap:10px;flex-wrap:wrap}.primary{background:#a53c06;color:white;border-color:#a53c06}.primary:hover{background:#7a2c04}
+:where(a,button,input,summary):focus-visible{outline:2px solid #a53c06;outline-offset:3px}
+@media(max-width:680px){.connect,.result{padding:16px}.import-fields{grid-template-columns:1fr;gap:11px}.example{flex-wrap:wrap}.example form,.example button{width:100%}.result{margin-top:20px}}
 @media(max-width:680px){.live a{margin-left:0}section{align-items:flex-start;margin:30px 0 20px}section p{font-size:14px}.row{grid-template-columns:1fr 1fr}.row div:first-child,.row a{grid-column:1/-1}article,aside{padding:16px}header{height:64px}a{padding:10px}summary{padding-top:12px}}
 `;
 function runnerPanel(r: typeof RunnerStatus.Type, time?: DateTime.Utc) {
@@ -103,35 +134,101 @@ function runnerPanel(r: typeof RunnerStatus.Type, time?: DateTime.Utc) {
  <dl><dt>Candidate SHA-256</dt><dd>${r.candidate}</dd><dt>Update ID</dt><dd>${r.id}</dd><dt>Activation deadline</dt><dd>${DateTime.formatIso(DateTime.makeUnsafe(r.expires))}</dd></dl>
  ${ready ? '<form action="/p/runner" method="post"><p>The runner will restart. If its health checks fail, the host restores the previous CLI.</p><input type="hidden" name="id" value="' + r.id + '"><button>Request update</button></form>' : ""}</details></article>`;
 }
-export function dashboard(
-  entries: typeof Recent.Type,
-  production?: Production,
-  runner?: typeof RunnerStatus.Type,
-  time?: DateTime.Utc,
-) {
-  const content =
-    entries.length === 0
-      ? '<p class="empty">No active previews. Push to a watched branch, then refresh this page.</p>'
-      : entries.map((r, i) => row(r, production, i)).join("");
+const welcomeRepository = GithubRepository.make("aiconsultancy/laranja");
+const welcomeRoot = Receipt.fields.root.make("examples/welcome");
+
+function connectPanel() {
+  return `<div class="connect" aria-labelledby="connect-title">
+ <h2 id="connect-title">Connect repository</h2>
+ <p>Create a one-off snapshot from a public GitHub repository’s default branch. The preview serves only <code>index.html</code> and optional <code>styles.css</code>. Changes won’t sync automatically.</p>
+ <p>People with access to previews on this Laranja site can open the link.</p>
+ <form method="post" action="/p/import">
+ <div class="import-fields">
+ <label for="repository">GitHub repository<input id="repository" name="repository" placeholder="HTTPS GitHub URL or owner/repo" spellcheck="false" autocapitalize="none" required></label>
+ <label for="root">Site folder<input id="root" name="root" value="." spellcheck="false" autocapitalize="none" aria-describedby="folder-hint"></label>
+ <button>Connect repository</button></div>
+ <p id="folder-hint">Leave the site folder blank or use <code>.</code> for the repository root.</p></form>
+ <div class="example"><p><strong class="example-label">Welcome example</strong><br><code>${welcomeRepository} · ${welcomeRoot}</code></p>
+ ${snapshotForm(welcomeRepository, welcomeRoot, "Try the example")}</div></div>`;
+}
+function page(title: string, content: string, status = 200, canPost = false) {
   return new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Change previews · Laranja</title><style>${style}</style></head>
- <body><main><header><strong>Laranja</strong><span>Private workspace</span></header>
- <section><div><h1>Change previews</h1><p>Review the exact revision before you promote.</p></div><a href="/p/">Refresh ↻</a></section>
- ${production ? productionPanel(production) : ""}
- ${runner === undefined ? "" : runnerPanel(runner, time)}
- <div class="list"><aside>Recent submissions<span>${entries.length} active</span></aside>${content}</div>
- <footer>Runner reports · Last 12 submissions · Links expire 24 hours after issue</footer></main></body></html>`,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · Laranja</title><style>${style}</style></head>
+ <body><main><header><strong>Laranja</strong><span>Private workspace</span></header>${content}</main></body></html>`,
     {
+      status,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "Content-Security-Policy":
-          "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action '${canPost ? "self" : "none"}'`,
         "Referrer-Policy": "same-origin",
         "X-Robots-Tag": "noindex",
         "X-Content-Type-Options": "nosniff",
       },
     },
+  );
+}
+type Imports = {
+  readonly canImport: boolean;
+  readonly sources: ReadonlyMap<
+    typeof Receipt.Type,
+    typeof GithubRepository.Type
+  >;
+};
+
+export function dashboard(
+  entries: typeof Recent.Type,
+  production?: Production,
+  runner?: typeof RunnerStatus.Type,
+  time?: DateTime.Utc,
+  { canImport, sources }: Imports = { canImport: false, sources: new Map() },
+) {
+  const shownSources = new Set<string>();
+  const rows = entries.map((r, i) => {
+    const source = sources.get(r);
+    const sourceId = source && `${source.toLowerCase()}/${r.root}`;
+    const canRefresh =
+      canImport && sourceId !== undefined && !shownSources.has(sourceId);
+    if (canRefresh) shownSources.add(sourceId);
+    return row(r, production, i, source, canRefresh);
+  });
+  const content = entries.length
+    ? rows.join("")
+    : `<p class="empty">${canImport ? "Your first preview will appear here." : "No active previews. Push to a watched branch, then refresh this page."}</p>`;
+  return page(
+    "Change previews",
+    `<section><div><h1>Change previews</h1><p>${canImport ? "Open private previews and review the exact revision." : "Review the exact revision before you promote."}</p></div><a href="/p/">Refresh ↻</a></section>
+ ${canImport ? connectPanel() : ""}
+ ${production ? productionPanel(production) : ""}
+ ${runner === undefined ? "" : runnerPanel(runner, time)}
+ <div class="list"><aside>Recent submissions<span>${entries.length} active</span></aside>${content}</div>
+ <footer>Last 12 submissions · Links expire 24 hours after issue</footer>`,
+    200,
+    true,
+  );
+}
+
+export function importError(status: number, message: string) {
+  return page(
+    "Repository connection failed",
+    `<div class="result"><h1>Couldn’t create a preview</h1><p>${escapeHtml(message)}</p><a href="/p/">Back to dashboard</a></div>`,
+    status,
+  );
+}
+
+export function importSuccess(
+  receipt: typeof Receipt.Type,
+  repository: typeof GithubRepository.Type,
+) {
+  const expiry = expiryIso(receipt);
+  return page(
+    "Private preview ready",
+    `<div class="result"><h1>Your private preview is ready</h1><p>Share the preview link with people who have access to previews on this Laranja site.</p>
+ <dl><dt>GitHub repository</dt><dd><bdi>${escapeHtml(repository)}</bdi></dd>
+ <dt>Site folder</dt><dd><bdi>${escapeHtml(receipt.root)}</bdi></dd>
+ <dt>Revision</dt><dd>${receipt.head.slice(0, 10)}</dd>
+ <dt>Expires</dt><dd><time datetime="${expiry}">${expiry.slice(0, 16).replace("T", " ")} UTC</time></dd></dl>
+ <div class="links"><a class="primary" href="/p/${receipt.key}/">Open private preview ↗</a><a href="/p/">Back to dashboard</a></div></div>`,
   );
 }
 

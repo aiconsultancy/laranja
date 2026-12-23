@@ -655,9 +655,10 @@ test("dashboard binds promotion to checked evidence and protects both writes", a
     token = owner,
     origin = "https://example.com",
     site = "same-origin",
+    padding = "",
   ) => {
     const body = new URLSearchParams({
-      command: JSON.stringify(cmd),
+      command: JSON.stringify(cmd) + padding,
     }).toString();
     return worker.fetch(
       new Request("https://example.com/p/", {
@@ -690,6 +691,17 @@ test("dashboard binds promotion to checked evidence and protects both writes", a
       .status,
   ).toBe(403);
   expect((await submit(next.register)).status).toBe(400);
+  expect(
+    (
+      await submit(
+        next.promote,
+        owner,
+        "https://example.com",
+        "same-origin",
+        " ".repeat(1024),
+      )
+    ).status,
+  ).toBe(400);
   expect((await submit({ ...next.promote, key: first.key })).status).toBe(412);
   const result = await submit(next.promote);
   expect(result.status).toBe(303);

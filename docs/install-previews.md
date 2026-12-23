@@ -59,6 +59,40 @@ terraform -chdir="$site" output -json policy | wrangler secret put ACCESS_POLICY
 
 Check for `read: true`, `publish: false`, then visit `/p/`. An empty list confirms the gateway can read the new store. A 403 after successful login points to the issuer, audience, secret or grant. A 503 calls for checking the STORE binding and private bucket. Validate identity and permissions again after changing the reviewer, and revoke the old user's sessions and grant.
 
+## Create a preview in the dashboard
+
+Sign in at `https://preview.example.org/p/`. You need **Developer** or **Admin** in preview. If **Connect repository** is missing, [enable publishing for the verified reviewer](#enable-dashboard-publishing) first.
+
+1. Choose **Try the example** to preview `aiconsultancy/laranja` at `examples/welcome`. For your own site, enter a public GitHub repository as `owner/repo` or `https://github.com/owner/repo`. Enter the folder containing `index.html`, or leave it blank for the repository root. Choose **Connect repository**.
+2. Check the revision and expiry, then choose **Open private preview**. Share that link with people who have preview access to the site. All preview readers can see the repository and folder in the dashboard.
+3. Return to `/p/` and expand **Receipt** for the full commit ID and digests. After a push, choose **Create fresh preview** to read the default branch again. If the files are unchanged for the same repository and folder, Laranja reuses the active link and its original expiry. After 24 hours or if the row is gone, enter the repository and folder again.
+
+The gateway reads one pinned commit through GitHub’s public API. It needs no GitHub credentials, build runner or webhook. Only a non-empty `index.html` and optional `styles.css` are served. Use regular UTF-8 files totalling at most 2 MiB. Scripts cannot run. Images, dependencies, symbolic links and Git LFS pointers are unsupported. Keep the folder path within 512 characters and four levels. Choose a static folder outside `.git`, `node_modules` and `dist`, without a package or Wrangler manifest. If GitHub is busy or rate-limited, retry later.
+
+Each import records a [shared preview receipt](automatic-previews.md#find-a-preview) using a generated proposal for the repository and folder. The dashboard looks up the source under `automatic/imports/`, covered by the two-day lifecycle. A missing source record leaves the receipt readable. Importing never changes production or registers release evidence. For automatic updates and release verification against your own approved proposal, [configure a watcher](automatic-previews.md).
+
+### Enable dashboard publishing
+
+The Terraform installer enrols a human as preview Viewer, including when that person is a production operator. Publishing grants permission to create previews and record receipts through the API as well as the dashboard. Keep the default for people who only need to review.
+
+For a Terraform-managed site, [enrol the reviewer](#enrol-the-reviewer) first. In the private provisioning session, set `subject` to the independently verified `reviewer_subject` without `user:`. The following filter checks that exact membership and adds a separate preview-only team for that person. It leaves service identities and production grants unchanged. Use the complete reviewed policy for your site if it has other custom grants, since each secret update replaces the whole policy.
+
+```bash
+set -eo pipefail
+subject='verified-reviewer-subject'
+policy=$(terraform -chdir="$site" output -json policy |
+  jq -ce --arg principal "user:$subject" '
+    select(any(.members[]; .principal == $principal))
+    | select(all(.grants[], .members[]; .team != "dashboard-publishers"))
+    | .members += [{principal: $principal, team: "dashboard-publishers"}]
+    | .grants += [{team: "dashboard-publishers", preview: "Developer", production: null}]
+  ')
+printf '%s' "$policy" | wrangler secret put ACCESS_POLICY --config "$site/wrangler.json"
+unset policy
+```
+
+Confirm `read: true` and `publish: true` at `/p/identity` and check that the reader service still has `publish: false`. Apply this filter again on each policy refresh that should retain publishing. To revoke the additional grant, refresh from the unmodified Terraform policy and verify `publish: false`.
+
 ## Connect the runner and agent
 
 In the trusted provisioning environment, pipe each output directly to its own secret manager input. **Never print the JSON**. Replace the illustrative import commands below with your secret store's commands. Each object supplies LARANJA_ORIGIN, LARANJA_CLIENT_ID and LARANJA_CLIENT_SECRET. Keep identities separate. Monitor the token_expiry output. Rotate before the 90-day expiry and refresh the Worker policy and client secrets together.

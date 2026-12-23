@@ -10,6 +10,12 @@ An open-source deployment platform for humans and agents, from [AICD](https://ai
 
 Development is under way. There is no installable release yet.
 
+## Create a private preview in the dashboard
+
+On an [installed gateway](docs/install-previews.md#create-a-preview-in-the-dashboard), sign in at `/p/` with preview Developer or Admin access. Choose **Try the example** to preview this repository’s welcome page. For your own static site, enter a public GitHub repository and site folder, then choose **Connect repository** and **Open private preview**.
+
+The gateway takes a snapshot of `index.html` and optional `styles.css` from the default branch. The link lasts up to 24 hours and requires preview access. Choose **Create fresh preview** to check for changes. For automatic updates, [set up a watcher](docs/automatic-previews.md).
+
 ## Try a local preview plan
 
 Build a standalone CLI from this checkout with Bun 1.5.0. It uses local Git metadata and works without a cloud account or a hosted Git service.
