@@ -379,9 +379,9 @@ const reconcile = Effect.fn("successor.reconcile")(function* (
   return yield* start(root, l, proposal);
 });
 // A process exit releases the SQLite writer lock, even after a hard stop.
-export function singleRunner<A>(
+export function singleRunner<A, R>(
   root: string,
-  task: Effect.Effect<A, PlanError>,
+  task: Effect.Effect<A, PlanError, R>,
 ) {
   return Effect.acquireUseRelease(
     io(() => {

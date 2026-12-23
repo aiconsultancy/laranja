@@ -8,11 +8,12 @@ import { comparePreview, preview } from "./preview.ts";
 import { Command } from "./release.ts";
 import { archiveSelf } from "./self-archive.ts";
 import { selfBuild, selfDocker, SelfReceipt } from "./self-build.ts";
+import { selfUpdate } from "./self-update.ts";
 import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -45,6 +46,10 @@ const instructions = {
     "Stale generation, unchanged target or no previous release. Run laranja status.",
   dependencies:
     "Dependency files differ from the trusted builder. Review bun.lock, package.json and bunfig.toml before updating its pins.",
+  update:
+    "Gateway check failed. Verify the target, build, approval, branch and deployment history.",
+  unconfirmed:
+    "Gateway update unconfirmed. Keep the approved plan. Check status-self and resolve the previous request with Cloudflare before any retry.",
   lifecycle:
     "Preview lifecycle stopped. Check the trusted state directory, provider permissions and Terraform state before retrying.",
   archive:
@@ -229,9 +234,17 @@ const build = Effect.fn("cli.buildSelf")(function* (args: readonly string[]) {
         ].join("\n"),
   );
 });
+const updateCommands = [
+  "status-self",
+  "stage-self",
+  "promote-self",
+  "rollback-self",
+];
+const isUpdate = (command?: string) => updateCommands.includes(command ?? "");
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.length === 1 && args[0] === "--help")
     return yield* Console.log(usage);
+  if (isUpdate(args[0])) return yield* Console.log(yield* selfUpdate(args));
   if (args[0] === "watch-self") return yield* watchSelf(args);
   if (["archive-self", "announce-self"].includes(args[0] ?? ""))
     return yield* archive(args);
@@ -240,7 +253,7 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args[0] === "previews") return yield* list(args);
   if (args[0] === "watch") return yield* watch(args);
   if (args[0] === "preview") return yield* preview(args);
-  if (args[0] === "status" || args[0] === "promote" || args[0] === "rollback")
+  if (["status", "promote", "rollback"].includes(args[0] ?? ""))
     return yield* manage(args);
   const { base, json } = yield* parse(args);
   const result = yield* plan(base);

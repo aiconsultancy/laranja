@@ -572,7 +572,10 @@ type Pair = Pick<
 >;
 
 export const archivePair = Effect.fn("self.archive")(
-  function* ({ manifest, cli, worker }: Pair) {
+  function* (
+    { manifest, cli, worker }: Pair,
+    mode: "publish" | "verify" = "publish",
+  ) {
     const config = yield* Config.all({
       account: Config.schema(account, "CLOUDFLARE_ACCOUNT_ID"),
       token: Config.Redacted("CLOUDFLARE_API_TOKEN"),
@@ -603,7 +606,11 @@ export const archivePair = Effect.fn("self.archive")(
     ) {
       const url = base + "/objects/" + key;
       let response = yield* client.get(url);
-      if (response.status === 404 && Schema.is(missing)(yield* response.json)) {
+      if (
+        mode === "publish" &&
+        response.status === 404 &&
+        Schema.is(missing)(yield* response.json)
+      ) {
         const put = yield* client.execute(
           Req.put(url).pipe(
             Req.setHeader("If-None-Match", "*"),
@@ -880,3 +887,49 @@ export const checkRemoved = Effect.fn("candidate.removed")(
       Effect.mapError(() => failed("cleanup")),
     ),
 );
+
+const updateFailure = () => failed("update");
+export const updateCloud = Effect.fn("update.cloud")(function* () {
+  const id = yield* Config.schema(account, "CLOUDFLARE_ACCOUNT_ID");
+  const token = yield* Config.Redacted("CLOUDFLARE_API_TOKEN");
+  const client = HttpClient.mapRequest(
+    yield* HttpClient.HttpClient,
+    Req.bearerToken(token),
+  );
+  const base =
+    "https://api.cloudflare.com/client/v4/accounts/" + id + "/workers/";
+  const query = Effect.fn("update.query")(function* (
+    path: string,
+    body?: unknown,
+  ) {
+    const url = base + path;
+    const req =
+      body === undefined
+        ? Req.get(url)
+        : Req.post(url).pipe(
+            Req.bodyText(
+              yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
+                body,
+              ),
+              "application/json",
+            ),
+          );
+    const response = yield* client.execute(req);
+    if (response.status !== 200 && response.status !== 201)
+      return yield* updateFailure();
+    const data = yield* Schema.decodeUnknownEffect(
+      Schema.Struct({ success: Schema.Literal(true), result: Schema.Unknown }),
+    )(yield* response.json);
+    return data.result;
+  });
+  const preview = Effect.fn("update.preview")(function* (name: string) {
+    const path = "scripts/" + name;
+    if (!Schema.is(off.fields.result)(yield* query(path + "/subdomain")))
+      return yield* updateFailure();
+    const r = yield* client.get(base + path);
+    if (r.status !== 200) return yield* updateFailure();
+    return yield* candidateDigest(r);
+  });
+  return { id, query, preview };
+});
+export const updateTransport = transport;
