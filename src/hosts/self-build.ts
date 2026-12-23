@@ -24,7 +24,7 @@ import {
 import { readAsset } from "./git.ts";
 import { CliDigest } from "./runner.ts";
 
-const pins = [
+export const dependencyPins = [
   [
     "bun.lock",
     "0078d14837111207236e03b036783607bb6a85e7044999013e60bf1ca5177cc3",
@@ -88,7 +88,7 @@ export const selfInputs = Effect.fn("self.inputs")(function* (
   if (snapshot.revision !== head)
     return yield* PlanError.make({ phase: "candidate" });
   let dependencies = "";
-  for (const [name, expected] of pins) {
+  for (const [name, expected] of dependencyPins) {
     const file = snapshot.files.get(RepositoryPath.make(name));
     if (!file?.regular) return yield* PlanError.make({ phase: "dependencies" });
     const bytes = yield* readAsset(file.entryIdentity);
