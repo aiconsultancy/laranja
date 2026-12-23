@@ -7,6 +7,8 @@ import {
 } from "@alchemy.run/domain";
 import { Schema } from "effect";
 
+import { EvidenceId, Principal } from "../../src/release/index.ts";
+
 const slug = "[a-z][a-z0-9-]{0,62}";
 export const Scope = Schema.String.check(
   Schema.isPattern(new RegExp(`^${slug}/${slug}/${slug}$`)),
@@ -15,28 +17,46 @@ const identifier = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
 );
 const OperationId = identifier.pipe(Schema.brand("TrialOperationId"));
-const PrincipalId = identifier.pipe(Schema.brand("TrialPrincipalId"));
 export const CommandId = identifier.pipe(Schema.brand("TrialCommandId"));
-export const ReleaseId = identifier.pipe(Schema.brand("TrialReleaseId"));
-const PlanId = identifier.pipe(Schema.brand("TrialPlanId"));
+const reference = Schema.String.check(
+  Schema.isPattern(/^(?:[a-z][a-z0-9-]{0,62}|[a-f0-9]{64})$/),
+);
+export const ReleaseId = reference.pipe(Schema.brand("TrialReleaseId"));
+const PlanId = reference.pipe(Schema.brand("TrialPlanId"));
 export const Generation = Schema.Natural.pipe(Schema.brand("TrialGeneration"));
-const Plan = Schema.Struct({ release: ReleaseId, id: PlanId });
+const Plan = Schema.Struct({
+  release: ReleaseId,
+  id: PlanId,
+  evidence: Schema.optionalKey(EvidenceId),
+  kind: Schema.optionalKey(Schema.Literal("static")),
+});
+const samePlan = Schema.toEquivalence(Plan);
 
-const current = { generation: Generation, live: ReleaseId };
+// Only a verified static pointer can supply a one-step rollback target.
+const Retained = Schema.Struct({ release: ReleaseId, evidence: EvidenceId });
+const current = {
+  generation: Generation,
+  live: Schema.NullOr(ReleaseId),
+  liveEvidence: Schema.optionalKey(EvidenceId),
+  previous: Schema.optionalKey(Retained),
+};
 const reservation = {
+  scope: Scope,
   operation: OperationId,
-  requester: PrincipalId,
+  requester: Principal,
   plan: Plan,
 };
-const approved = { ...current, ...reservation, approver: PrincipalId };
+const approved = { ...current, ...reservation, approver: Principal };
 const State = Schema.TaggedUnion({
   idle: current,
   reserved: { ...current, ...reservation },
   approved,
-  executing: approved,
+  executing: { ...approved, executor: Principal },
 });
 
 const Action = Schema.TaggedUnion({
+  Cancel: {},
+  Rollback: { artifactVerified: Schema.Boolean, proofGeneration: Generation },
   Request: { compatible: Schema.Boolean },
   Approve: { fresh: Schema.Boolean },
   Start: {
@@ -49,8 +69,16 @@ const Action = Schema.TaggedUnion({
 });
 
 class Reserved extends Event("Reserved", reservation) {}
-class Approved extends Event("Approved", { approver: PrincipalId }) {}
-class Executing extends Event("Executing", { generation: Generation }) {}
+class Approved extends Event("Approved", { approver: Principal }) {}
+class Executing extends Event("Executing", {
+  generation: Generation,
+  executor: Principal,
+}) {}
+class Cancelled extends Event("Cancelled", {}) {}
+class RolledBack extends Event("RolledBack", {
+  generation: Generation,
+  target: Retained,
+}) {}
 class Observed extends Event("Observed", { healthy: Schema.Boolean }) {}
 class Denied extends Rejection("Denied", {
   reason: Schema.Literals([
@@ -62,6 +90,8 @@ class Denied extends Rejection("Denied", {
     "drift",
     "self",
     "exhausted",
+    "no-target",
+    "already-current",
   ]),
 }) {}
 
@@ -69,13 +99,13 @@ export class Change extends Command("Change", {
   input: {
     scope: Scope,
     operation: OperationId,
-    actor: PrincipalId,
+    actor: Principal,
     generation: Generation,
     plan: Plan,
     allowed: Schema.Boolean,
     action: Action,
   },
-  events: [Reserved, Approved, Executing, Observed],
+  events: [Reserved, Approved, Executing, Observed, Cancelled, RolledBack],
   rejects: [Denied],
   reply: {
     result: Schema.Literals([
@@ -84,6 +114,7 @@ export class Change extends Command("Change", {
       "executing",
       "verified",
       "failed",
+      "cancelled",
     ]),
   },
 }) {}
@@ -103,11 +134,56 @@ function reserve(
   if (command.generation !== state.generation)
     return Denied.make({ reason: "stale" });
   if (!compatible) return Denied.make({ reason: "incompatible" });
-  const { operation, actor, plan } = command;
-  return [Reserved.make({ operation, requester: actor, plan })];
+  const { scope, operation, actor, plan } = command;
+  if (plan.kind === "static") {
+    if (!plan.evidence || !isDigest(plan.release) || !isDigest(plan.id))
+      return Denied.make({ reason: "incompatible" });
+    if (state.liveEvidence && state.live === plan.release)
+      return Denied.make({ reason: "already-current" });
+  }
+  return [Reserved.make({ scope, operation, requester: actor, plan })];
+}
+
+const isDigest = (reference: string) => /^[a-f0-9]{64}$/.test(reference);
+
+function rollback(
+  state: typeof State.Type,
+  command: Change,
+  action: typeof Action.cases.Rollback.Type,
+) {
+  if (state._tag !== "idle") return Denied.make({ reason: "busy" });
+  if (command.generation !== state.generation)
+    return Denied.make({ reason: "stale" });
+  const { previous, liveEvidence, generation } = state;
+  if (
+    !previous ||
+    !liveEvidence ||
+    !state.live ||
+    state.live === previous.release
+  )
+    return Denied.make({ reason: "no-target" });
+  const { plan } = command;
+  if (
+    plan.kind !== "static" ||
+    plan.release !== previous.release ||
+    plan.evidence !== previous.evidence ||
+    plan.id !== PlanId.make(previous.evidence) ||
+    action.proofGeneration >= generation
+  )
+    return Denied.make({ reason: "drift" });
+  if (!action.artifactVerified) return Denied.make({ reason: "incompatible" });
+  if (generation === Number.MAX_SAFE_INTEGER)
+    return Denied.make({ reason: "exhausted" });
+  return [
+    RolledBack.make({
+      generation: Generation.make(generation + 1),
+      target: previous,
+    }),
+  ];
 }
 
 function start(
+  executor: typeof Principal.Type,
   generation: typeof Generation.Type,
   action: typeof Action.cases.Start.Type,
 ) {
@@ -117,7 +193,39 @@ function start(
   if (!action.compatible) return Denied.make({ reason: "incompatible" });
   if (generation === Number.MAX_SAFE_INTEGER)
     return Denied.make({ reason: "exhausted" });
-  return [Executing.make({ generation: Generation.make(generation + 1) })];
+  return [
+    Executing.make({ executor, generation: Generation.make(generation + 1) }),
+  ];
+}
+
+function pointer({
+  generation,
+  live,
+  liveEvidence,
+  previous,
+}: typeof State.Type) {
+  return {
+    generation,
+    live,
+    ...(liveEvidence ? { liveEvidence } : {}),
+    ...(previous ? { previous } : {}),
+  };
+}
+
+function settle(state: typeof State.cases.executing.Type, healthy: boolean) {
+  if (!healthy) return State.cases.idle.make(pointer(state));
+  const { generation, live, liveEvidence, plan } = state;
+  if (plan.kind === "static" && plan.evidence) {
+    return State.cases.idle.make({
+      generation,
+      live: plan.release,
+      liveEvidence: plan.evidence,
+      ...(live && liveEvidence
+        ? { previous: Retained.make({ release: live, evidence: liveEvidence }) }
+        : {}),
+    });
+  }
+  return State.cases.idle.make({ generation, live: plan.release });
 }
 
 export class Environment extends Aggregate("Environment", {
@@ -145,27 +253,41 @@ export class Environment extends Aggregate("Environment", {
       if (!command.allowed) return Denied.make({ reason: "denied" });
       if (action._tag === "Request")
         return reserve(state, command, action.compatible);
-      if (state._tag === "idle" || state._tag !== requiredPhase[action._tag]) {
-        return Denied.make({ reason: "phase" });
-      }
+      if (action._tag === "Rollback") return rollback(state, command, action);
+      if (state._tag === "idle") return Denied.make({ reason: "phase" });
+      const phaseMatches =
+        action._tag === "Cancel"
+          ? state._tag !== "executing"
+          : state._tag === requiredPhase[action._tag];
+      if (!phaseMatches) return Denied.make({ reason: "phase" });
       if (
+        command.scope !== state.scope ||
         operation !== state.operation ||
         generation !== state.generation ||
-        !action.fresh
-      ) {
+        (action._tag !== "Cancel" && !action.fresh)
+      )
         return Denied.make({ reason: "stale" });
-      }
-      if (plan.id !== state.plan.id || plan.release !== state.plan.release) {
+      if (!samePlan(plan, state.plan)) {
         return Denied.make({ reason: "drift" });
       }
       switch (action._tag) {
+        case "Cancel":
+          return [Cancelled.make({})];
         case "Approve":
           return actor === state.requester
             ? Denied.make({ reason: "self" })
             : [Approved.make({ approver: actor })];
         case "Start":
-          return start(state.generation, action);
+          return start(actor, state.generation, action);
         case "Observe":
+          if (state._tag !== "executing")
+            return Denied.make({ reason: "phase" });
+          if (
+            actor === state.requester ||
+            actor === state.approver ||
+            actor === state.executor
+          )
+            return Denied.make({ reason: "self" });
           return [Observed.make({ healthy: action.healthy })];
       }
     },
@@ -173,8 +295,8 @@ export class Environment extends Aggregate("Environment", {
   evolve: {
     Reserved: (state, event) =>
       State.cases.reserved.make({
-        generation: state.generation,
-        live: state.live,
+        ...pointer(state),
+        scope: event.scope,
         operation: event.operation,
         requester: event.requester,
         plan: event.plan,
@@ -193,25 +315,32 @@ export class Environment extends Aggregate("Environment", {
             ...state,
             _tag: "executing",
             generation: event.generation,
+            executor: event.executor,
           })
         : state,
     Observed: (state, event) =>
-      state._tag === "executing"
-        ? State.cases.idle.make({
-            generation: state.generation,
-            live: event.healthy ? state.plan.release : state.live,
-          })
-        : state,
+      state._tag === "executing" ? settle(state, event.healthy) : state,
+    Cancelled: (state) => State.cases.idle.make(pointer(state)),
+    RolledBack: (_, event) =>
+      State.cases.idle.make({
+        generation: event.generation,
+        live: event.target.release,
+        liveEvidence: event.target.evidence,
+      }),
   },
   reply: {
-    Change: (state, events) => ({
-      result:
-        state._tag === "idle"
-          ? events[0]?._tag === "Observed" && events[0].healthy
+    Change: (state, events) => {
+      if (state._tag !== "idle") return { result: state._tag };
+      const event = events[0];
+      if (event?._tag === "Cancelled") return { result: "cancelled" };
+      return {
+        result:
+          event?._tag === "RolledBack" ||
+          (event?._tag === "Observed" && event.healthy)
             ? "verified"
-            : "failed"
-          : state._tag,
-    }),
+            : "failed",
+      };
+    },
   },
 }) {}
 

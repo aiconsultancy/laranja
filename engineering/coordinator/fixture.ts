@@ -10,7 +10,7 @@ export const request = {
   _tag: "Change",
   scope: "example/demo/staging",
   operation: "promotion-18",
-  actor: "requester",
+  actor: "user:owner",
   generation: 17,
   plan: { id: "plan-a", release: "r42" },
   allowed: true,
@@ -18,12 +18,12 @@ export const request = {
 } satisfies Input;
 export const approve = {
   ...request,
-  actor: "reviewer",
+  actor: "user:check",
   action: { _tag: "Approve", fresh: true },
 } satisfies Input;
 export const start = {
   ...request,
-  actor: "runner",
+  actor: "service:runner.access",
   action: {
     _tag: "Start",
     fresh: true,
@@ -34,7 +34,7 @@ export const start = {
 } satisfies Input;
 export const observe = {
   ...request,
-  actor: "observer",
+  actor: "service:observer.access",
   generation: 18,
   action: { _tag: "Observe", fresh: true, healthy: true },
 } satisfies Input;
@@ -60,6 +60,12 @@ export const send = Effect.fnUntraced(function* (
 ) {
   const client = yield* Environment;
   const change = yield* Schema.decodeEffect(Change)(input);
+  // Reserve the operation ID once per scope, even after cancellation. A
+  // transport retry cannot re-open the old operation under a fresh request ID.
+  if (change.action._tag === "Request" || change.action._tag === "Rollback")
+    return yield* client.send(change, {
+      commandId: "operation:" + change.operation,
+    });
   if (commandId === undefined) return yield* client.send(change);
   const id = yield* Schema.decodeEffect(CommandId)(commandId);
   return yield* client.send(change, { commandId: id });

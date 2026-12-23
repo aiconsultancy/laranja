@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ok } from "node:assert";
 
 import { type Brand, DateTime, Effect, Result, Schema } from "effect";
 
@@ -15,6 +16,7 @@ import {
   history,
   observe,
   request,
+  restore,
   send,
   start,
   trialLayer,
@@ -32,11 +34,19 @@ export type CoordinatorContract = [
   >,
   Has<"TrialEnvironmentScope", Change["scope"]>,
   Has<"TrialOperationId", Change["operation"]>,
-  Has<"TrialPrincipalId", Change["actor"]>,
+  Has<"PrincipalId", Change["actor"]>,
   Has<"TrialGeneration", Change["generation"]>,
   Has<"TrialPlanId", Change["plan"]["id"]>,
   Has<"TrialReleaseId", Change["plan"]["release"]>,
   Has<"TrialCommandId", typeof CommandId.Type>,
+  Has<"EvidenceId", NonNullable<Change["plan"]["evidence"]>>,
+  Has<
+    "PrincipalId",
+    Extract<
+      typeof Environment.definition.state.Type,
+      { _tag: "executing" }
+    >["executor"]
+  >,
 ];
 
 test("replays a failed promotion and independently approved recovery", () => {
@@ -105,7 +115,7 @@ test("returns original receipts after settlement and scopes command IDs per envi
   const replay = Effect.gen(function* () {
     const client = yield* Environment;
     const scope = yield* Schema.decodeEffect(Scope)(request.scope);
-    const requestReceipt = yield* send(request, "request-receipt");
+    const requestReceipt = yield* send(request);
     yield* send(approve);
     const startReceipt = yield* send(start, "start-receipt");
     expect((yield* send(observe)).reply.result).toBe("verified");
@@ -115,16 +125,13 @@ test("returns original receipts after settlement and scopes command IDs per envi
       live: ReleaseId.make("r42"),
     } satisfies typeof Environment.definition.state.Type;
     expect(yield* client.get(scope)).toEqual(verified);
-    expect(yield* send(request, "request-receipt")).toEqual(requestReceipt);
+    expect(yield* send(request)).toEqual(requestReceipt);
     expect(yield* send(start, "start-receipt")).toEqual(startReceipt);
     const changed = { ...request, plan: { ...request.plan, id: "plan-b" } };
-    expect(yield* Effect.flip(send(changed, "request-receipt"))).toMatchObject({
+    expect(yield* Effect.flip(send(changed))).toMatchObject({
       _tag: "CommandIdReused",
     });
-    const other = yield* send(
-      { ...request, scope: "example/demo/testing" },
-      "request-receipt",
-    );
+    const other = yield* send({ ...request, scope: "example/demo/testing" });
     expect(other.stream).not.toBe(requestReceipt.stream);
     expect(other.reply.result).toBe("reserved");
     expect(other.version).toBe(1);
@@ -149,6 +156,8 @@ test("round-trips fixture inputs and rejects invalid or missing scope and domain
         { ...request, generation: -1 },
         { ...request, generation: Number.MAX_SAFE_INTEGER + 1 },
         { ...request, plan: { ...request.plan, release: "" } },
+        { ...request, plan: { ...request.plan, evidence: "truncated" } },
+        { ...request, plan: { ...request.plan, id: "g".repeat(64) } },
         { ...request, plan: { ...request.plan, id: "" } },
         { ...request, action: { _tag: "Observe", fresh: true } },
       ];
@@ -179,6 +188,7 @@ test("refuses execution at the largest supported generation", () =>
         _tag: "approved",
         generation,
         live: "r41",
+        scope: change.scope,
         operation: change.operation,
         requester: request.actor,
         approver: approve.actor,
@@ -192,3 +202,179 @@ test("refuses execution at the largest supported generation", () =>
       });
     }),
   ));
+
+test("release a revoked reservation without letting delayed commands run", () => {
+  const replay = Effect.gen(function* () {
+    const client = yield* Environment;
+    const scope = Scope.make(request.scope);
+    const cancel = {
+      ...request,
+      actor: "user:operator",
+      action: { _tag: "Cancel" },
+    } satisfies typeof Change.Encoded;
+    const accepted = yield* send(request);
+    yield* send(approve);
+    const revoked = {
+      ...start,
+      action: { ...start.action, approverGranted: false },
+    };
+    expect(yield* Effect.flip(send(revoked))).toMatchObject({
+      reason: "denied",
+    });
+    for (const input of [
+      { ...cancel, allowed: false },
+      { ...cancel, operation: "other" },
+      { ...cancel, generation: 16 },
+      { ...cancel, plan: restore.plan },
+      { ...cancel, scope: "example/other/staging" },
+    ]) {
+      expect(yield* Effect.flip(send(input))).toMatchObject({ _tag: "Denied" });
+    }
+    expect((yield* send(cancel)).reply.result).toBe("cancelled");
+    expect(
+      yield* Effect.flip(send({ ...request, plan: restore.plan })),
+    ).toMatchObject({ _tag: "CommandIdReused" });
+    expect(yield* send(request)).toEqual(accepted);
+    expect(yield* client.get(scope)).toMatchObject({
+      _tag: "idle",
+      generation: Generation.make(17),
+    });
+    const replacement = { operation: "replacement" };
+    yield* send({ ...request, ...replacement });
+    expect(yield* Effect.flip(send(approve))).toMatchObject({
+      reason: "stale",
+    });
+    yield* send({ ...approve, ...replacement });
+    expect(yield* Effect.flip(send(start))).toMatchObject({ reason: "stale" });
+    yield* send({ ...start, ...replacement });
+    expect(
+      yield* Effect.flip(send({ ...cancel, ...replacement, generation: 18 })),
+    ).toMatchObject({ reason: "phase" });
+    expect((yield* client.get(scope))._tag).toBe("executing");
+  });
+  return Effect.runPromise(replay.pipe(Effect.provide(trialLayer)));
+});
+
+test("bind evidence and require an independent fresh observation", () => {
+  const replay = Effect.gen(function* () {
+    const scope = Scope.make(request.scope);
+    const client = yield* Environment;
+    const plan = { ...request.plan, evidence: "1".repeat(64) };
+    const changed = { ...plan, evidence: "2".repeat(64) };
+    yield* send({ ...request, plan });
+    for (const step of [approve, start, observe]) {
+      expect(
+        yield* Effect.flip(send({ ...step, plan: changed })),
+      ).toMatchObject({ reason: "drift" });
+      if (step.action._tag !== "Observe") yield* send({ ...step, plan });
+    }
+    for (const actor of [request.actor, approve.actor, start.actor]) {
+      expect(
+        yield* Effect.flip(send({ ...observe, plan, actor })),
+      ).toMatchObject({ reason: "self" });
+    }
+    expect(
+      yield* Effect.flip(send({ ...observe, plan, allowed: false })),
+    ).toMatchObject({ reason: "denied" });
+    expect(
+      yield* Effect.flip(
+        send({ ...observe, plan, scope: "example/other/staging" }),
+      ),
+    ).toMatchObject({ reason: "phase" });
+    expect(yield* Effect.flip(send(observe))).toMatchObject({
+      reason: "drift",
+    });
+    expect((yield* client.get(scope))._tag).toBe("executing");
+    expect((yield* send({ ...observe, plan })).reply.result).toBe("verified");
+  });
+  return Effect.runPromise(replay.pipe(Effect.provide(trialLayer)));
+});
+
+test("a failed recovery preserves the last verified version and needs a new generation", () => {
+  const replay = Effect.gen(function* () {
+    const client = yield* Environment;
+    const scope = Scope.make(request.scope);
+    for (const step of [request, approve, start, observe]) yield* send(step);
+    for (const step of [request, approve, start])
+      yield* send({ ...step, ...restore });
+    const attempt = { ...observe, ...restore, generation: 19 };
+    const failed = yield* send(
+      { ...attempt, action: { ...observe.action, healthy: false } },
+      "failed-recovery",
+    );
+    expect(failed.reply.result).toBe("failed");
+    expect(yield* Effect.flip(send(attempt))).toMatchObject({
+      reason: "phase",
+    });
+    expect(yield* client.get(scope)).toMatchObject({
+      _tag: "idle",
+      generation: Generation.make(19),
+      live: ReleaseId.make("r42"),
+    });
+    const retry = { ...restore, operation: "recovery-20", generation: 19 };
+    yield* send({ ...request, ...retry });
+    expect(yield* Effect.flip(send({ ...start, ...retry }))).toMatchObject({
+      reason: "phase",
+    });
+    yield* send({ ...approve, ...retry });
+    yield* send({ ...start, ...retry });
+    expect(yield* Effect.flip(send(attempt))).toMatchObject({
+      reason: "stale",
+    });
+    yield* send({ ...observe, ...retry, generation: 20 });
+    expect(yield* client.get(scope)).toMatchObject({
+      _tag: "idle",
+      generation: Generation.make(20),
+      live: ReleaseId.make("r41"),
+    });
+  });
+  return Effect.runPromise(replay.pipe(Effect.provide(trialLayer)));
+});
+
+test("the static rollback receipt survives redelivery without a second execution", () => {
+  const replay = Effect.gen(function* () {
+    const client = yield* Environment;
+    const scope = Scope.make(request.scope);
+    for (const [generation, digit] of [
+      [17, "1"],
+      [18, "2"],
+    ] as const) {
+      const plan = {
+        kind: "static",
+        id: digit.repeat(64),
+        release: "b".repeat(63) + digit,
+        evidence: "a".repeat(63) + digit,
+      } as const;
+      const operation = "static-" + digit;
+      for (const step of [request, approve, start]) {
+        yield* send({ ...step, operation, plan, generation });
+      }
+      yield* send({ ...observe, operation, plan, generation: generation + 1 });
+    }
+    const before = yield* client.get(scope);
+    const target = before.previous;
+    ok(target);
+    const undo = {
+      ...request,
+      operation: "undo",
+      generation: 19,
+      plan: { kind: "static", id: target.evidence, ...target },
+      action: { _tag: "Rollback", proofGeneration: 17, artifactVerified: true },
+    } satisfies typeof Change.Encoded;
+    const first = yield* send(undo);
+    expect(first.reply.result).toBe("verified");
+    expect(yield* send(undo)).toEqual(first);
+    expect(
+      yield* Effect.flip(
+        send({ ...undo, plan: { ...undo.plan, id: "c".repeat(64) } }),
+      ),
+    ).toMatchObject({ _tag: "CommandIdReused" });
+    expect(yield* client.get(scope)).toEqual({
+      _tag: "idle",
+      generation: Generation.make(20),
+      live: target.release,
+      liveEvidence: target.evidence,
+    });
+  });
+  return Effect.runPromise(replay.pipe(Effect.provide(trialLayer)));
+});

@@ -4,160 +4,343 @@ import { Effect, Schema } from "effect";
 
 import root from "../../package.json" with { type: "json" };
 import {
-  decideRelease,
   Evidence,
-  EvidenceId,
   Generation,
-  Principal,
-  Receipt,
-  ReleaseChecks,
-  ReleaseError,
-  ReleaseCommand,
+  initialState,
   State,
 } from "../../src/release/index.ts";
-import { Environment, Scope } from "./environment.ts";
-import {
-  approve,
-  observe,
-  request,
-  restore,
-  send,
-  start,
-  trialLayer,
-} from "./fixture.ts";
+import { Environment } from "./environment.ts";
+import { approve, observe, request, start, type Input } from "./fixture.ts";
 import trial from "./package.json" with { type: "json" };
+import { accept, refuse, type Model } from "./prediction.ts";
+import { history, promoter, shadow, type Site } from "./static-fixture.ts";
 
 test("the two installs pin the same Effect version", () => {
   expect(trial.dependencies.effect).toBe(root.devDependencies.effect);
 });
 
-// Compare the common decisions. The static pointer has no provider callback,
-// approval journal or failed-observation phase. Never substitute one for the other.
-test("compare admission and the versions selected after promotion and recovery", () => {
-  const run = Effect.gen(function* () {
-    const client = yield* Environment;
-    const scope = yield* Schema.decodeEffect(Scope)(request.scope);
-    const previous = Receipt.fields.artifactDigest.make("1".repeat(64));
-    const candidate = Receipt.fields.artifactDigest.make("2".repeat(64));
-    const oldProof = EvidenceId.make("a".repeat(64));
-    const newProof = EvidenceId.make("b".repeat(64));
-    const head = "c".repeat(40);
-    const verifier = Principal.make("user:" + approve.actor);
-    const actor = Principal.make("user:" + request.actor);
-    const state = yield* Schema.decodeEffect(State)({
-      generation: request.generation,
-      current: previous,
-      previous: null,
-      currentEvidence: oldProof,
-    });
-    const admission = yield* Schema.decodeEffect(Evidence)({
-      action: "register",
-      generation: state.generation,
-      candidateHead: head,
-      verifier,
-      receipt: {
-        changeId: "example",
-        version: 1,
-        proposalDigest: "3".repeat(64),
-        head,
-        root: ".",
-        key: "4".repeat(32),
-        artifactDigest: candidate,
-        expires: 1000,
-      },
-    });
-    const previousAdmission = Evidence.make({
-      ...admission,
-      generation: Generation.make(16),
-      receipt: Receipt.make({ ...admission.receipt, artifactDigest: previous }),
-    });
-    const checks = ReleaseChecks.of({
-      evidence: (id) => {
-        if (id === newProof) return Effect.succeed(admission);
-        if (id === oldProof) return Effect.succeed(previousAdmission);
-        return Effect.fail(ReleaseError.make({ reason: "evidence-missing" }));
-      },
-      validateReceipt: () => Effect.void,
-      verifyArtifact: (digest) => Effect.succeed(digest === previous),
-    });
-    const promote = {
-      action: "promote",
-      key: admission.receipt.key,
-      candidateHead: head,
-      generation: state.generation,
-      evidence: newProof,
-    } satisfies typeof ReleaseCommand.Encoded;
-    const decide = Effect.fnUntraced(function* (
-      current: typeof State.Type,
-      input: typeof ReleaseCommand.Encoded,
-      principal: typeof Principal.Type = actor,
-      eligible: boolean = true,
-    ) {
-      const command = yield* Schema.decodeEffect(ReleaseCommand)(input);
-      return yield* decideRelease(current, command, {
-        principal,
-        canVerify: (id) => eligible && id === verifier,
-      }).pipe(Effect.provideService(ReleaseChecks, checks));
-    });
-
-    expect(
-      yield* Effect.flip(decide(state, { ...promote, generation: 16 })),
-    ).toMatchObject({ reason: "stale-generation" });
-    expect(
-      yield* Effect.flip(send({ ...request, generation: 16 })),
-    ).toMatchObject({ reason: "stale" });
-    yield* send(request);
-    expect(yield* Effect.flip(decide(state, promote, verifier))).toMatchObject({
-      reason: "verifier-not-independent",
-    });
-    expect(
-      yield* Effect.flip(send({ ...approve, actor: request.actor })),
-    ).toMatchObject({ reason: "self" });
-    yield* send(approve);
-    expect(
-      yield* Effect.flip(decide(state, promote, actor, false)),
-    ).toMatchObject({ reason: "verifier-not-independent" });
-    expect(
-      yield* Effect.flip(
-        send({ ...start, action: { ...start.action, approverGranted: false } }),
-      ),
-    ).toMatchObject({ reason: "denied" });
-    expect(
-      yield* Effect.flip(
-        decide(state, { ...promote, candidateHead: "d".repeat(40) }),
-      ),
-    ).toMatchObject({ reason: "evidence-mismatch" });
-    expect(
-      yield* Effect.flip(
-        send({ ...start, plan: { ...start.plan, id: "plan-b" } }),
-      ),
-    ).toMatchObject({ reason: "drift" });
-
-    const promoted = yield* decide(state, promote);
-    yield* send(start);
-    yield* send(observe);
-    const check = Effect.fnUntraced(function* (
-      actual: typeof State.Type,
-      expected: 18 | 19,
-    ) {
-      const recorded = yield* client.get(scope);
-      expect(recorded._tag).toBe("idle");
-      expect(Number(recorded.generation)).toBe(expected);
-      expect(actual.generation).toBe(Generation.make(expected));
-      expect([String(recorded.live), actual.current]).toEqual(
-        expected === 18 ? ["r42", candidate] : ["r41", previous],
-      );
-    });
-    yield* check(promoted, 18);
-    const restored = yield* decide(promoted, {
-      action: "rollback",
-      generation: promoted.generation,
-    });
-    yield* send({ ...request, ...restore });
-    yield* send({ ...approve, ...restore });
-    yield* send({ ...start, ...restore });
-    yield* send({ ...observe, ...restore, generation: 19 });
-    yield* check(restored, 19);
+const finishPromotion = Effect.fnUntraced(function* (
+  reserved: Model,
+  reserve: Input,
+) {
+  const { operation, generation, plan } = reserve;
+  const approved = yield* accept(reserved, {
+    ...approve,
+    operation,
+    generation,
+    plan,
   });
-  return Effect.runPromise(run.pipe(Effect.provide(trialLayer)));
+  expect(approved).toMatchObject({
+    _tag: "approved",
+    requester: request.actor,
+    approver: approve.actor,
+    operation,
+    plan,
+  });
+  const executing = yield* accept(approved, {
+    ...start,
+    operation,
+    generation,
+    plan,
+  });
+  expect(executing).toMatchObject({
+    _tag: "executing",
+    generation: generation + 1,
+    live: reserved.live,
+    plan,
+  });
+  return yield* accept(executing, {
+    ...observe,
+    operation,
+    generation: generation + 1,
+    plan,
+  });
 });
+
+const compare = Effect.fnUntraced(function* (
+  pointer: typeof State.Type,
+  model: Model,
+  generation: typeof Generation.Type,
+  live: Site,
+  previous?: Site,
+) {
+  expect(pointer).toEqual({
+    generation,
+    current: live.digest,
+    currentEvidence: live.evidence,
+    previous: previous?.digest ?? null,
+    ...(previous ? { previousEvidence: previous.evidence } : {}),
+  });
+  expect(model).toEqual(yield* shadow(pointer));
+});
+
+test("compare stale generation, independent grants and exact approved promotion inputs", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const {
+        state,
+        promote,
+        reserve,
+        decide,
+        candidate,
+        retained,
+        promotionPlan,
+      } = yield* history();
+      const { plan } = reserve;
+      const initial = yield* shadow(state);
+      const stale = { ...promote, generation: Generation.make(16) };
+      expect(yield* Effect.flip(decide(state, stale))).toMatchObject({
+        reason: "stale-generation",
+      });
+      yield* refuse(
+        initial,
+        {
+          ...reserve,
+          generation: stale.generation,
+          plan: yield* promotionPlan(stale),
+        },
+        "stale",
+      );
+
+      const reserved = yield* accept(initial, reserve);
+      expect(
+        yield* Effect.flip(
+          decide(state, promote, {
+            ...promoter,
+            principal: candidate.proof.verifier,
+          }),
+        ),
+      ).toMatchObject({ reason: "verifier-not-independent" });
+      yield* refuse(
+        reserved,
+        { ...approve, plan, actor: request.actor },
+        "self",
+      );
+
+      yield* refuse(
+        reserved,
+        { ...approve, plan, scope: "example/other/staging" },
+        "stale",
+      );
+      const approved = yield* accept(reserved, { ...approve, plan });
+      expect(
+        yield* Effect.flip(
+          decide(state, promote, { ...promoter, canVerify: () => false }),
+        ),
+      ).toMatchObject({ reason: "verifier-not-independent" });
+      yield* refuse(
+        approved,
+        {
+          ...start,
+          plan,
+          action: { ...start.action, approverGranted: false },
+        },
+        "denied",
+      );
+
+      const changed = {
+        ...promote,
+        candidateHead: Evidence.fields.candidateHead.make("d".repeat(40)),
+      };
+      expect(yield* Effect.flip(decide(state, changed))).toMatchObject({
+        reason: "evidence-mismatch",
+      });
+      for (const drift of [
+        yield* promotionPlan(changed),
+        { ...plan, evidence: retained.evidence },
+        { ...plan, release: retained.digest },
+      ]) {
+        yield* refuse(approved, { ...start, plan: drift }, "drift");
+      }
+    }),
+  ));
+
+test("a legacy pointer preserves the serving digest but grants no rollback before or after promotion", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const {
+        state,
+        serving,
+        retained,
+        candidate,
+        rollback,
+        rollbackRequest,
+        decide,
+        promote,
+        reserve,
+        recovery,
+      } = yield* history("legacy");
+      expect(yield* Schema.encodeEffect(State)(state)).toEqual({
+        generation: 17,
+        current: serving.digest,
+        previous: retained.digest,
+      });
+      const initial = yield* shadow(state);
+      expect(
+        yield* Schema.encodeEffect(Environment.definition.state)(initial),
+      ).toEqual({
+        _tag: "idle",
+        generation: 17,
+        live: serving.digest,
+      });
+      expect(yield* Effect.flip(decide(state, rollback))).toMatchObject({
+        reason: "no-rollback-target",
+      });
+      yield* refuse(initial, rollbackRequest, "no-target");
+
+      const next = yield* decide(state, promote);
+      const observed = yield* finishPromotion(
+        yield* accept(initial, reserve),
+        reserve,
+      );
+      yield* compare(next, observed, Generation.make(18), candidate);
+      const retry = { ...rollback, generation: next.generation };
+      expect(yield* Effect.flip(decide(next, retry))).toMatchObject({
+        reason: "no-rollback-target",
+      });
+      yield* refuse(observed, recovery(retry, serving), "no-target");
+    }),
+  ));
+
+test("first deployment and in-place verification of legacy bytes create evidence without a recovery target", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const base of ["empty", "unverified"] as const) {
+        const { state, candidate, promote, reserve, decide } =
+          yield* history(base);
+        if (base === "empty") expect(state).toEqual(initialState);
+        else expect(state.current).toBe(candidate.digest);
+        const next = yield* decide(state, promote);
+        const reserved = yield* accept(yield* shadow(state), reserve);
+        const observed = yield* finishPromotion(reserved, reserve);
+        yield* compare(
+          next,
+          observed,
+          Generation.make(base === "empty" ? 1 : 18),
+          candidate,
+        );
+      }
+    }),
+  ));
+
+// Both contenders read generation 17. Replay each serial order at the decision
+// boundary. The gateway's conditional write and live storage are outside this test.
+test("promotion wins, the competing rollback loses and fresh recovery restores exact bytes once", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const {
+        state,
+        serving,
+        candidate,
+        rollback,
+        rollbackRequest,
+        decide,
+        promote,
+        reserve,
+        recovery,
+      } = yield* history();
+      const reserved = yield* accept(yield* shadow(state), reserve);
+      yield* refuse(reserved, rollbackRequest, "busy");
+      const next = yield* decide(state, promote);
+      const observed = yield* finishPromotion(reserved, reserve);
+      yield* compare(next, observed, Generation.make(18), candidate, serving);
+      expect(yield* Effect.flip(decide(next, rollback))).toMatchObject({
+        reason: "stale-generation",
+      });
+      yield* refuse(observed, rollbackRequest, "stale");
+
+      const fresh = { ...rollback, generation: next.generation };
+      const restored = yield* decide(next, fresh);
+      const recovered = yield* accept(observed, recovery(fresh, serving));
+      yield* compare(restored, recovered, Generation.make(19), serving);
+      const retry = { ...rollback, generation: restored.generation };
+      expect(yield* Effect.flip(decide(restored, retry))).toMatchObject({
+        reason: "no-rollback-target",
+      });
+      yield* refuse(recovered, recovery(retry, serving), "no-target");
+    }),
+  ));
+
+test("rollback wins and a competing promotion cannot replace the restored digest", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const {
+        state,
+        retained,
+        rollback,
+        rollbackRequest,
+        decide,
+        promote,
+        reserve,
+      } = yield* history();
+      const initial = yield* shadow(state);
+      // The gateway authorises the actor before calling decideRelease.
+      yield* refuse(initial, { ...rollbackRequest, allowed: false }, "denied");
+      const restored = yield* decide(state, rollback);
+      const recovered = yield* accept(initial, rollbackRequest);
+      yield* compare(restored, recovered, Generation.make(18), retained);
+      expect(yield* Effect.flip(decide(restored, promote))).toMatchObject({
+        reason: "stale-generation",
+      });
+      yield* refuse(recovered, reserve, "stale");
+    }),
+  ));
+
+test("retained evidence cannot recover missing bytes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { state, decide, rollback, rollbackRequest } = yield* history(
+        "admitted",
+        "missing",
+      );
+      expect(yield* Effect.flip(decide(state, rollback))).toMatchObject({
+        reason: "unavailable",
+      });
+      yield* refuse(yield* shadow(state), rollbackRequest, "incompatible");
+    }),
+  ));
+
+test("fresh evidence for the already verified digest cannot advance the generation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { state, promote, reserve, decide } = yield* history("verified");
+      expect(state.currentEvidence).not.toBe(promote.evidence);
+      expect(yield* Effect.flip(decide(state, promote))).toMatchObject({
+        reason: "already-current",
+      });
+      yield* refuse(yield* shadow(state), reserve, "already-current");
+    }),
+  ));
+
+test("rollback rejects evidence for a different digest or from the current generation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const {
+        state,
+        serving,
+        candidate,
+        retained,
+        decide,
+        rollback,
+        recovery,
+      } = yield* history();
+      for (const [digest, proof] of [
+        [retained.digest, serving],
+        [candidate.digest, candidate],
+      ] as const) {
+        const pointer = State.make({
+          ...state,
+          previous: digest,
+          previousEvidence: proof.evidence,
+        });
+        expect(yield* Effect.flip(decide(pointer, rollback))).toMatchObject({
+          reason: "evidence-mismatch",
+        });
+        yield* refuse(
+          yield* shadow(pointer),
+          recovery(rollback, proof),
+          "drift",
+        );
+      }
+    }),
+  ));
