@@ -8,7 +8,7 @@ The [shared release slice](../src/release/index.ts) owns the static promotion an
 
 Run the [coordinator checks](quality.md#quality-checks) from a clean checkout. [Decision comparison](../engineering/coordinator/parity.test.ts) tests stale inputs, independence, revocation, changed inputs and the release selected after promotion and recovery. The static path treats an eligible verifier and a promoter as separate principals. The trial separates requester and approver. These are analogous constraints with different roles.
 
-The static path commits the serving pointer in one write. The model reserves, approves, starts and independently observes a release. It can record failed observation and a separate recovery request. No test yet establishes parity for those intermediate states, platform updates, runner receipts or a durable restart. Follow the [migration plan](architecture.md#migration-and-change-control) before changing authority.
+The static path commits the serving pointer in one write. One authorised principal can roll back the static pointer. The model requires a separate approver for recovery. It reserves, approves, starts and applies a synthetic observation. The fixture supplies authority and freshness. Independent observation and recovery from a stranded reservation remain unproved. It can record failed observation and a separate recovery request. No test yet establishes parity for those intermediate states, platform updates, runner receipts or a durable restart. Follow the [migration plan](architecture.md#migration-and-change-control) before changing authority.
 
 ## One decision per environment
 

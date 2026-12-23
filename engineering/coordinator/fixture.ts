@@ -56,7 +56,7 @@ export const trialLayer = Layer.unwrap(
 
 export const send = Effect.fnUntraced(function* (
   input: Input,
-  commandId?: string,
+  commandId?: typeof CommandId.Encoded,
 ) {
   const client = yield* Environment;
   const change = yield* Schema.decodeEffect(Change)(input);

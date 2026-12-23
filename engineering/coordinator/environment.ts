@@ -14,13 +14,13 @@ export const Scope = Schema.String.check(
 const identifier = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
 );
-export const OperationId = identifier.pipe(Schema.brand("TrialOperationId"));
-export const PrincipalId = identifier.pipe(Schema.brand("TrialPrincipalId"));
+const OperationId = identifier.pipe(Schema.brand("TrialOperationId"));
+const PrincipalId = identifier.pipe(Schema.brand("TrialPrincipalId"));
 export const CommandId = identifier.pipe(Schema.brand("TrialCommandId"));
 export const ReleaseId = identifier.pipe(Schema.brand("TrialReleaseId"));
-export const PlanId = identifier.pipe(Schema.brand("TrialPlanId"));
+const PlanId = identifier.pipe(Schema.brand("TrialPlanId"));
 export const Generation = Schema.Natural.pipe(Schema.brand("TrialGeneration"));
-export const Plan = Schema.Struct({ release: ReleaseId, id: PlanId });
+const Plan = Schema.Struct({ release: ReleaseId, id: PlanId });
 
 const current = { generation: Generation, live: ReleaseId };
 const reservation = {

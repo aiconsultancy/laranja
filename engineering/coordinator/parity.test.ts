@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
+import root from "../../package.json" with { type: "json" };
 import {
   decideRelease,
   Evidence,
@@ -24,10 +25,15 @@ import {
   start,
   trialLayer,
 } from "./fixture.ts";
+import trial from "./package.json" with { type: "json" };
+
+test("the two installs pin the same Effect version", () => {
+  expect(trial.dependencies.effect).toBe(root.devDependencies.effect);
+});
 
 // Compare the common decisions. The static pointer has no provider callback,
 // approval journal or failed-observation phase. Never substitute one for the other.
-test("static and coordinated releases agree on admission, promotion and restoration", () => {
+test("compare admission and the versions selected after promotion and recovery", () => {
   const run = Effect.gen(function* () {
     const client = yield* Environment;
     const scope = yield* Schema.decodeEffect(Scope)(request.scope);

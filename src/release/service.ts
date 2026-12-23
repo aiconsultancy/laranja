@@ -99,6 +99,7 @@ const nextState = (
     ...release,
   }).pipe(Effect.mapError(() => ReleaseError.make({ reason: "unavailable" })));
 
+/** The host must authenticate and authorise this principal for the requested action first. */
 export const decideRelease = Effect.fn("release.decideRelease")(function* (
   state: ReleaseState,
   command: typeof ReleaseCommand.Type,

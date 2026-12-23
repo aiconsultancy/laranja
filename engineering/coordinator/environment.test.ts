@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type Brand, Effect, Result, Schema } from "effect";
+import { type Brand, DateTime, Effect, Result, Schema } from "effect";
 
 import {
   Change,
@@ -19,11 +19,16 @@ import {
   start,
   trialLayer,
 } from "./fixture.ts";
+
 type Has<T extends string, Value extends Brand.Brand<T>> = Value;
+type Same<Left, Right> = [Left, Right] extends [Right, Left] ? true : false;
+type Assert<Value extends true> = Value;
 export type CoordinatorContract = [
-  Has<
-    "TrialEnvironmentScope",
-    Extract<Parameters<Environment["Service"]["get"]>[0], string>
+  Assert<
+    Same<
+      Extract<Parameters<Environment["Service"]["get"]>[0], string>,
+      typeof Scope.Type
+    >
   >,
   Has<"TrialEnvironmentScope", Change["scope"]>,
   Has<"TrialOperationId", Change["operation"]>,
@@ -159,5 +164,31 @@ test("round-trips fixture inputs and rejects invalid or missing scope and domain
       expect(
         yield* Effect.flip(Schema.decodeEffect(CommandId)("")),
       ).toMatchObject({ _tag: "SchemaError" });
+    }),
+  ));
+
+test("refuses execution at the largest supported generation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const generation = Number.MAX_SAFE_INTEGER;
+      const change = yield* Schema.decodeEffect(Change)({
+        ...start,
+        generation,
+      });
+      const state = yield* Schema.decodeEffect(Environment.definition.state)({
+        _tag: "approved",
+        generation,
+        live: "r41",
+        operation: change.operation,
+        requester: request.actor,
+        approver: approve.actor,
+        plan: change.plan,
+      });
+      expect(
+        Environment.predict(state, change, { now: DateTime.makeUnsafe(0) }),
+      ).toMatchObject({
+        _tag: "Rejected",
+        rejection: { _tag: "Denied", reason: "exhausted" },
+      });
     }),
   ));

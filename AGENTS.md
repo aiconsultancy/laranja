@@ -6,6 +6,7 @@ Develop reusable Laranja features, tests, release tooling and documentation here
 
 Read the [architecture and delivery order](docs/architecture.md) before choosing the next slice. For tracked v1 work, check LAR-2, the owning issue, its blockers, latest status and evidence. Verify the branch, base, open PRs and relevant deployment receipts. Resume the first unproved acceptance test for the requested outcome. If the tracker is unavailable, use the public delivery order and PR history and record what remains unverified.
 
+- Start each new Laranja issue or tracker with an architecture check. Link the [public guide](https://github.com/aiconsultancy/laranja/blob/main/docs/architecture.md) and, in Subspace, LAR-DOC-1 on LAR-2. Name the affected boundary and the acceptance evidence required.
 - Keep one Change independent of its source host. Use one release contract and one decision authority per environment. Preserve the independent recovery route. Distinguish the target design, offline evidence, merged code and observed production behaviour.
 - State the affected architecture boundary, issue or outcome, checks and recovery impact in the PR. For a change of direction follow [change control](docs/architecture.md#migration-and-change-control). Keep temporary adapters explicit and give them a removal condition.
 - At handover update the owning issue or PR with the verified revision, evidence, remaining gap, next test and any rollout constraint. Never rely on chat history alone. Keep private operational details out of public evidence.

@@ -49,6 +49,18 @@ test("persistent snapshots, racing promotions and one-step rollback", async () =
   expect(await (await call("/")).text()).toBe("first");
   expect((await send({ action: "rollback", generation: 3 })).status).toBe(409);
 });
+test("rollback leaves the current release intact if previous bytes are missing", async () => {
+  const { verified, send, values, call } = fixture();
+  const first = await verified("first", 0);
+  expect((await send(first.promote)).status).toBe(200);
+  const second = await verified("second", 1);
+  expect((await send(second.promote)).status).toBe(200);
+  expect(values.delete("assets/" + first.artifactDigest)).toBe(true);
+  const before = values.get("release");
+  expect((await send({ action: "rollback", generation: 2 })).status).toBe(503);
+  expect(values.get("release")).toEqual(before);
+  expect(await (await call("/")).text()).toBe("second");
+});
 test("a rollback committed during promotion wins the release write", async () => {
   const { env, verified, call, send } = fixture();
   const first = await verified("first", 0);
