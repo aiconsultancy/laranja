@@ -19,6 +19,10 @@ import { TestClock } from "effect/testing";
 import proposal from "../examples/change.json" with { type: "json" };
 import { image, sha } from "../src/hosts/build.ts";
 import {
+  CandidateCheckpoint,
+  withCandidateCheck,
+} from "../src/hosts/candidate-check.ts";
+import {
   account,
   Probe,
   checkCandidate,
@@ -1407,27 +1411,38 @@ test("the CLI observes Access redirects without following them or leaking creden
 
 const candidateCheckpoints = {
   "provider-subdomain": { method: "GET", path: "/subdomain" },
+  "anonymous-root": { method: "GET", path: "/" },
   "anonymous-dashboard": { method: "GET", path: "/p/" },
   "authenticated-release-denial": { method: "POST", path: "/_release" },
 };
 
-for (const [name, firstFailure, laterFailure, statusReads] of [
-  ["stays quiet after a recovered retry", "provider-subdomain", undefined, 1],
+for (const [name, firstFailure, firstFailures, laterFailure, statusReads] of [
+  [
+    "stays quiet after a recovered retry",
+    "provider-subdomain",
+    1,
+    undefined,
+    1,
+  ],
+  ["waits for new hostname propagation", "anonymous-root", 6, undefined, 1],
   [
     "reports a terminal anonymous dashboard failure",
     "anonymous-dashboard",
+    1,
     "anonymous-dashboard",
     0,
   ],
   [
     "reports a terminal release denial check",
     "authenticated-release-denial",
+    1,
     "authenticated-release-denial",
     "failures",
   ],
   [
     "reports the final checkpoint when the failure moves",
     "authenticated-release-denial",
+    1,
     "provider-subdomain",
     1,
   ],
@@ -1474,7 +1489,8 @@ for (const [name, firstFailure, laterFailure, statusReads] of [
                   );
                 } else expect(method).toBe("GET");
 
-                const checkpoint = failures === 0 ? firstFailure : laterFailure;
+                const checkpoint =
+                  failures < firstFailures ? firstFailure : laterFailure;
                 const target = checkpoint && candidateCheckpoints[checkpoint];
                 if (
                   target &&
@@ -1502,13 +1518,13 @@ for (const [name, firstFailure, laterFailure, statusReads] of [
           Effect.forkChild,
         );
         const check = yield* run;
-        yield* TestClock.adjust("3999 millis");
+        yield* TestClock.adjust("7999 millis");
         expect(failures).toBe(1);
         expect(messages).toEqual([]);
-        yield* TestClock.adjust("21 seconds");
+        yield* TestClock.adjust("89 seconds");
         const outcome = yield* Fiber.join(check);
         if (laterFailure) {
-          expect(failures).toBe(6);
+          expect(failures).toBe(13);
           expect(outcome).toMatchObject({
             _tag: "Failure",
             failure: { phase: "verify" },
@@ -1517,6 +1533,7 @@ for (const [name, firstFailure, laterFailure, statusReads] of [
             ["Candidate verification failed at " + laterFailure + "."],
           ]);
         } else {
+          expect(failures).toBe(firstFailures);
           expect(outcome._tag).toBe("Success");
           expect(messages).toEqual([]);
         }
@@ -1525,6 +1542,41 @@ for (const [name, firstFailure, laterFailure, statusReads] of [
     ),
   );
 }
+
+test("candidate verification interrupts slow probes at the overall deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const messages: unknown[][] = [];
+      const logger = yield* captureCandidateErrors(messages);
+      let interrupted = 0;
+      const check = yield* withCandidateCheck(
+        Effect.gen(function* () {
+          const checkpoint = yield* CandidateCheckpoint;
+          yield* checkpoint("anonymous-root");
+          return yield* Effect.never.pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                interrupted++;
+              }),
+            ),
+          );
+        }),
+      ).pipe(
+        Effect.provideService(Console.Console, logger),
+        Effect.flip,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("119999 millis");
+      expect(messages).toEqual([]);
+      expect(interrupted).toBe(3);
+      yield* TestClock.adjust("1 millis");
+      expect((yield* Fiber.join(check)).phase).toBe("verify");
+      expect(interrupted).toBe(4);
+      expect(messages).toEqual([
+        ["Candidate verification failed at anonymous-root."],
+      ]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
 
 test("partial provisioning checks untracked resource names even on a later page", () =>
   Effect.runPromise(
