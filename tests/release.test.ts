@@ -49,6 +49,32 @@ test("persistent snapshots, racing promotions and one-step rollback", async () =
   expect(await (await call("/")).text()).toBe("first");
   expect((await send({ action: "rollback", generation: 3 })).status).toBe(409);
 });
+test("a rollback committed during promotion wins the release write", async () => {
+  const { env, verified, call, send } = fixture();
+  const first = await verified("first", 0);
+  expect((await send(first.promote)).status).toBe(200);
+  const second = await verified("second", 1);
+  expect((await send(second.promote)).status).toBe(200);
+  const candidate = await verified("candidate", 2);
+
+  const put = env.STORE.put.bind(env.STORE);
+  env.STORE.put = async (key, body, options) => {
+    if (key === "release") {
+      env.STORE.put = put;
+      await send({ action: "rollback", generation: 2 });
+    }
+    return put(key, body, options);
+  };
+
+  expect((await send(candidate.promote)).status).toBe(409);
+  expect(await (await send({ action: "status" })).json()).toEqual({
+    generation: 3,
+    current: first.artifactDigest,
+    currentEvidence: first.promote.evidence,
+    previous: null,
+  });
+  expect(await (await call("/")).text()).toBe("first");
+});
 test("reject unauthorised, malformed, expired or corrupt releases", async () => {
   const { stage, verified, call, send, values } = fixture();
   expect((await send({ action: "status" }, "wrong")).status).toBe(403);
@@ -558,6 +584,26 @@ test("only a designated non-admin verifier can register a matching automatic rec
   expect((await send(a.register)).status).toBe(403);
   expect((await send(a.promote)).status).toBe(403);
   expect([...values]).toEqual(before);
+});
+test("a verifier who gains production admin can no longer admit a release", async () => {
+  const { env, verified, send, call } = fixture();
+  const first = await verified("first", 0);
+  expect((await send(first.promote)).status).toBe(200);
+  const second = await verified("second", 1);
+  expect((await send(second.promote)).status).toBe(200);
+  const candidate = await verified("candidate", 2);
+
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    members: [...policy.members, { principal: "user:check", team: "prod" }],
+  });
+  expect((await send(candidate.register, await sign("check"))).status).toBe(
+    403,
+  );
+  expect((await send(candidate.promote)).status).toBe(403);
+  expect(await (await call("/")).text()).toBe("second");
+  expect((await send({ action: "rollback", generation: 2 })).status).toBe(200);
+  expect(await (await call("/")).text()).toBe("first");
 });
 test("evidence cannot be swapped, evicted, edited or replayed across release generations", async () => {
   const { send, verified, values, call } = fixture();

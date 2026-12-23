@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Exercise the real config in isolation. Keep fixtures out of normal lint discovery.
 root=$PWD
-sources=(tools tests scripts)
+sources=(tools tests scripts engineering/coordinator)
 if [[ -d src ]]; then sources+=(src); fi
 unexpected=$(find "${sources[@]}" -name node_modules -prune -o \
   -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.jsx' \) -print)

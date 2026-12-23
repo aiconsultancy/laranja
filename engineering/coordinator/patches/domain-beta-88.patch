@@ -1,0 +1,26 @@
+diff --git a/lib/Query.d.ts b/lib/Query.d.ts
+index e387f022d02c84feed42052ff7460151e9314294..21eb3ca239460a8e4a6b709a1493158c2aba2b7f 100644
+--- a/lib/Query.d.ts
++++ b/lib/Query.d.ts
+@@ -84,7 +84,7 @@ export interface Implementation {
+ /** A query's declaration, widened. @internal */
+ export interface AnyDefinition {
+     readonly input?: Fields;
+-    readonly success?: Schema.Top;
++    readonly success?: Schema.Top | undefined;
+     readonly paged?: boolean;
+     readonly waitsFor?: ReadonlyArray<Waitable>;
+     readonly middleware?: Middleware.List;
+diff --git a/src/Query.ts b/src/Query.ts
+index d8cb83cde2d5ec18b3ca9cc34d8c1abc32254abe..47e72424a307bb8160cfeac426a72758f123e21a 100644
+--- a/src/Query.ts
++++ b/src/Query.ts
+@@ -112,7 +112,7 @@ export interface Implementation {
+ /** A query's declaration, widened. @internal */
+ export interface AnyDefinition {
+   readonly input?: Fields;
+-  readonly success?: Schema.Top;
++  readonly success?: Schema.Top | undefined;
+   readonly paged?: boolean;
+   readonly waitsFor?: ReadonlyArray<Waitable>;
+   readonly middleware?: Middleware.List;

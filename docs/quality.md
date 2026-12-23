@@ -4,7 +4,9 @@ Pin Bun to the version in [`.bun-version`](../.bun-version). Run focused checks 
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
+(cd engineering/coordinator && bun install --frozen-lockfile --ignore-scripts)
 bun run check
+(cd engineering/coordinator && bun run check)
 ```
 
 | Command | What it checks |
@@ -14,6 +16,7 @@ bun run check
 | `bun run lint` | Typed Oxlint rejects warnings, unused suppressions, discarded Effects, nested runners, unchecked values and unsafe boundaries. |
 | `bun test ./tests` | Runs the Bun suite, including architecture checks and isolated examples for each custom lint rule. |
 | `bun run test:tear --seed 42 --runs 3` | Runs short sequences of root marker and lockfile edits through the CLI against disposable Git repositories. The merge check uses this fixed seed to include the markerless case. |
+| `(cd engineering/coordinator && bun run check)` | Checks the isolated Domain model and compares shared release decisions with synthetic inputs. CI runs this once alongside the root suite. |
 | `bash scripts/test-quality.sh` | Checks TypeScript-only sources, unchecked indexing, unexecuted test callbacks and the PR declarations. |
 | `bash scripts/test-bootstrap.sh` | Exercises the [bootstrap launcher](bootstrap.md) against an offline synthetic release. Requires Bash, jq and shasum or sha256sum. |
 

@@ -43,5 +43,13 @@ jobs:
           bun-version-file: .bun-version
       - run: bun install --frozen-lockfile --ignore-scripts
         if: steps.scope.outputs.test == 'true'
+      - name: Install the isolated release model
+        if: steps.scope.outputs.test == 'true'
+        working-directory: engineering/coordinator
+        run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run check
         if: steps.scope.outputs.test == 'true'
+      - name: Compare release decisions with Alchemy.Domain
+        if: steps.scope.outputs.test == 'true'
+        working-directory: engineering/coordinator
+        run: bun run check

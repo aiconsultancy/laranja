@@ -8,7 +8,7 @@ An open-source deployment platform for humans and agents, from [AICD](https://ai
 
 **Our v1 milestone is to [build Laranja on Laranja](docs/self-release.md).** Install the first release once, then use it to build, preview and ship the next one from this public repository. An independent updater must still be able to recover the installation if sign-in breaks.
 
-Development is under way. There is no installable release yet.
+Development is under way. There is no installable release yet. See the [architecture and delivery order](docs/architecture.md) for what runs today and the evidence required for v1.
 
 ## Create a private preview in the dashboard
 

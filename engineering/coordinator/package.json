@@ -1,0 +1,26 @@
+{
+  "name": "laranja-coordinator-trial",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "bun run typecheck && bun test",
+    "typecheck": "bun x --bun --no-install effect-tsgo tsrs --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@alchemy.run/domain": "2.0.0-beta.88",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "4.2.1",
+    "@types/bun": "1.5.0",
+    "@types/react": "19.3.0"
+  },
+  "engines": {
+    "bun": "1.5.0"
+  },
+  "packageManager": "bun@1.5.0",
+  "patchedDependencies": {
+    "@alchemy.run/domain@2.0.0-beta.88": "patches/domain-beta-88.patch"
+  }
+}
