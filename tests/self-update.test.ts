@@ -9,7 +9,9 @@ import {
   approval,
   Update,
   checkSwitch,
+  gatewayUploadBindings,
   observedSwitch,
+  preservesImportBinding,
   selfUpdate,
   Version,
 } from "../src/hosts/self-update.ts";
@@ -26,6 +28,7 @@ const before = "33333333-3333-4333-8333-333333333333";
 const after = "44444444-4444-4444-8444-444444444444";
 const previous = { id, versions: [{ version_id: before, percentage: 100 }] };
 const policyBinding = { name: "ACCESS_POLICY", type: "secret_text" };
+const importBinding = { name: "GITHUB_IMPORT_TOKEN", type: "secret_text" };
 const storeBinding = {
   name: "STORE",
   type: "r2_bucket",
@@ -51,15 +54,76 @@ const legacyBundle = {
   bindings: [policyBinding, storeBinding],
 };
 
-test("existing gateway versions accept both binding layouts and staging requires version metadata", () => {
-  const withMetadata = {
+test("existing gateway versions accept an optional import secret and staging requires version metadata", () => {
+  for (const extra of [[], [importBinding]]) {
+    const original = {
+      ...legacyBundle,
+      bindings: [...legacyBundle.bindings, ...extra],
+    };
+    const withMetadata = {
+      ...original,
+      bindings: [versionBinding, ...original.bindings],
+    };
+    expect(Schema.is(GatewayBundle)(original)).toBe(true);
+    expect(Schema.is(GatewayBundle)(withMetadata)).toBe(true);
+    expect(Schema.is(StagedGatewayBundle)(withMetadata)).toBe(true);
+    expect(Schema.is(StagedGatewayBundle)(original)).toBe(false);
+  }
+});
+
+test("staging inherits only the existing bindings from the exact previous version", () => {
+  const original = Schema.decodeUnknownSync(GatewayBundle)(legacyBundle);
+  const withImport = Schema.decodeUnknownSync(GatewayBundle)({
     ...legacyBundle,
-    bindings: [versionBinding, storeBinding, policyBinding],
-  };
-  expect(Schema.is(GatewayBundle)(legacyBundle)).toBe(true);
-  expect(Schema.is(GatewayBundle)(withMetadata)).toBe(true);
-  expect(Schema.is(StagedGatewayBundle)(withMetadata)).toBe(true);
-  expect(Schema.is(StagedGatewayBundle)(legacyBundle)).toBe(false);
+    bindings: [
+      ...legacyBundle.bindings,
+      { ...importBinding, text: "synthetic", value: "synthetic" },
+      versionBinding,
+    ],
+  });
+  expect(withImport.bindings).toEqual<readonly unknown[]>([
+    ...legacyBundle.bindings,
+    importBinding,
+    versionBinding,
+  ]);
+  const inherit = (name: string) => ({
+    name,
+    type: "inherit",
+    version_id: before,
+  });
+  const required = [inherit("STORE"), inherit("ACCESS_POLICY")];
+  expect(gatewayUploadBindings(original)).toEqual<readonly unknown[]>([
+    ...required,
+    versionBinding,
+  ]);
+  expect(gatewayUploadBindings(withImport)).toEqual<readonly unknown[]>([
+    ...required,
+    inherit("GITHUB_IMPORT_TOKEN"),
+    versionBinding,
+  ]);
+});
+
+test("a candidate preserves the original gateway's import binding presence", () => {
+  for (const previousBindings of [[], [importBinding]]) {
+    const original = Schema.decodeUnknownSync(GatewayBundle)({
+      ...legacyBundle,
+      bindings: [...legacyBundle.bindings, ...previousBindings],
+    });
+    for (const candidateBindings of [[], [importBinding]]) {
+      const candidate = Schema.decodeUnknownSync(StagedGatewayBundle)({
+        ...legacyBundle,
+        id: after,
+        bindings: [
+          ...legacyBundle.bindings,
+          ...candidateBindings,
+          versionBinding,
+        ],
+      });
+      expect(preservesImportBinding(original, candidate)).toBe(
+        previousBindings.length === candidateBindings.length,
+      );
+    }
+  }
 });
 
 test("gateway versions reject missing, duplicate and unexpected bindings", () => {
@@ -69,6 +133,9 @@ test("gateway versions reject missing, duplicate and unexpected bindings", () =>
     [policyBinding, storeBinding, policyBinding],
     [policyBinding, storeBinding, storeBinding],
     [policyBinding, storeBinding, versionBinding, versionBinding],
+    [policyBinding, storeBinding, importBinding, importBinding],
+    [policyBinding, storeBinding, { ...importBinding, type: "plain_text" }],
+    [policyBinding, storeBinding, { ...importBinding, name: "OTHER" }],
     [policyBinding, storeBinding, { ...versionBinding, name: "OTHER" }],
     [policyBinding, storeBinding, { ...versionBinding, type: "plain_text" }],
   ]) {

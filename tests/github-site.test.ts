@@ -6,6 +6,7 @@ import { TestClock } from "effect/testing";
 import {
   fetchSite,
   GithubRepository,
+  GithubSnapshotCache,
   GithubTransport,
   parseRepository,
   readGithubSite,
@@ -59,19 +60,32 @@ const pageEntry = asset("index.html", page, html);
 const cssEntry = asset("styles.css", styles, css);
 
 type Reply = () => Response;
-function fixture(replies: Readonly<Record<string, Reply>> = {}) {
+function fixture(
+  replies: Readonly<Record<string, Reply>> = {},
+  repository = repo,
+) {
   const calls: string[] = [];
+  const repositoryPath = "/repos/" + repository.toLowerCase();
   const routes = {
-    [base]: metadata,
-    [getBranch]: branchReply,
-    [gitTree + project]: () => tree(project, [pageEntry]),
-    [gitBlob + page]: () => new Response(html),
+    [repositoryPath]: metadata,
+    [repositoryPath + "/branches/release%2Fsite"]: branchReply,
+    [repositoryPath + "/git/trees/" + project]: () =>
+      tree(project, [pageEntry]),
+    [repositoryPath + "/git/blobs/" + page]: () => new Response(html),
     ...replies,
   };
   return {
     calls,
-    run: (root = ".") =>
-      readGithubSite(repo, ServiceRoot.make(root)).pipe(
+    run: (
+      root = ".",
+      cache?: ReturnType<typeof GithubSnapshotCache.makeLayer>,
+      requirePublicVisibility = false,
+    ) => {
+      const read = readGithubSite(
+        repository,
+        ServiceRoot.make(root),
+        requirePublicVisibility,
+      ).pipe(
         Effect.provideService(GithubTransport, {
           get: (request) =>
             Effect.sync(() => {
@@ -84,7 +98,7 @@ function fixture(replies: Readonly<Record<string, Reply>> = {}) {
               expect(request.headers.has("authorization")).toBe(false);
               expect(request.headers.has("cookie")).toBe(false);
               expect(request.headers.get("Accept")).toBe(
-                url.pathname.startsWith(gitBlob)
+                url.pathname.startsWith(repositoryPath + "/git/blobs/")
                   ? "application/vnd.github.raw+json"
                   : "application/vnd.github+json",
               );
@@ -95,7 +109,9 @@ function fixture(replies: Readonly<Record<string, Reply>> = {}) {
               return reply();
             }),
         }),
-      ),
+      );
+      return cache ? read.pipe(Effect.provide(cache)) : read;
+    },
   };
 }
 const failure = <A>(effect: Effect.Effect<A, SiteError>) =>
@@ -164,6 +180,184 @@ test("a missing optional stylesheet needs no request", async () => {
     css: null,
   });
   expect(github.calls).toHaveLength(4);
+});
+
+test("repeat imports read live metadata and branch while reusing independent asset bytes", async () => {
+  const cache = GithubSnapshotCache.makeLayer();
+  let currentHead = head;
+  const nextHead = Revision.make("f".repeat(40));
+  const github = fixture({
+    [getBranch]: () =>
+      Response.json({
+        name: branch,
+        commit: { sha: currentHead, commit: { tree: { sha: project } } },
+      }),
+    [gitTree + project]: () => tree(project, [pageEntry, cssEntry]),
+    [gitBlob + styles]: () => new Response(css),
+  });
+
+  const initial = await Effect.runPromise(github.run(".", cache));
+  expect(initial.head).toBe(head);
+  initial.html.fill(0);
+  initial.css?.fill(0);
+
+  currentHead = nextHead;
+  const current = await Effect.runPromise(github.run(".", cache));
+  expect(current).toEqual({
+    head: nextHead,
+    html: encoder.encode(html),
+    css: encoder.encode(css),
+  });
+  current.html.fill(0);
+  current.css?.fill(0);
+  expect(await Effect.runPromise(github.run(".", cache))).toEqual({
+    head: nextHead,
+    html: encoder.encode(html),
+    css: encoder.encode(css),
+  });
+  expect(github.calls).toEqual([
+    base,
+    getBranch,
+    gitTree + project,
+    gitBlob + page,
+    gitBlob + styles,
+    base,
+    getBranch,
+    base,
+    getBranch,
+  ]);
+});
+
+test("selection changes and cache instances take independent paths", async () => {
+  const cache = GithubSnapshotCache.makeLayer();
+  const nested = fixture({
+    [gitTree + project]: () =>
+      tree(project, [
+        pageEntry,
+        { path: "site", type: "tree", mode: "040000", sha: folder },
+      ]),
+    [gitTree + folder]: () => tree(folder, [pageEntry]),
+  });
+  const otherRepo = fixture({}, GithubRepository.make("example/other"));
+  const sameRepo = fixture({}, GithubRepository.make("Example/Fixture"));
+
+  await Effect.runPromise(nested.run(".", cache));
+  await Effect.runPromise(nested.run("site", cache));
+  expect(nested.calls.slice(4)).toEqual([
+    base,
+    getBranch,
+    gitTree + project,
+    gitTree + folder,
+    gitBlob + page,
+  ]);
+  await Effect.runPromise(sameRepo.run(".", cache));
+  expect(sameRepo.calls).toEqual([base, getBranch]);
+  await Effect.runPromise(otherRepo.run(".", cache));
+  expect(otherRepo.calls).toHaveLength(4);
+
+  const otherCache = GithubSnapshotCache.makeLayer();
+  await Effect.runPromise(nested.run(".", otherCache));
+  expect(nested.calls.slice(-4)).toEqual([
+    base,
+    getBranch,
+    gitTree + project,
+    gitBlob + page,
+  ]);
+});
+
+test("a new tree reloads the snapshot and only four successful snapshots are retained", async () => {
+  const cache = GithubSnapshotCache.makeLayer();
+  const firstTree = Revision.make("1".repeat(40));
+  const secondTree = Revision.make("2".repeat(40));
+  const trees = [
+    firstTree,
+    secondTree,
+    ...["3", "4", "5"].map((value) => Revision.make(value.repeat(40))),
+  ];
+  let currentTree = firstTree;
+  const github = fixture({
+    [getBranch]: () =>
+      Response.json({
+        name: branch,
+        commit: { sha: head, commit: { tree: { sha: currentTree } } },
+      }),
+    ...Object.fromEntries(
+      trees.map((sha) => [gitTree + sha, () => tree(sha, [pageEntry])]),
+    ),
+  });
+  for (const sha of trees) {
+    currentTree = sha;
+    await Effect.runPromise(github.run(".", cache));
+    expect(github.calls.slice(-4)).toEqual([
+      base,
+      getBranch,
+      gitTree + sha,
+      gitBlob + page,
+    ]);
+  }
+  currentTree = secondTree;
+  await Effect.runPromise(github.run(".", cache));
+  expect(github.calls).toHaveLength(22);
+  currentTree = firstTree;
+  await Effect.runPromise(github.run(".", cache));
+  expect(github.calls).toHaveLength(26);
+});
+
+test("invalid assets are read again and a warm snapshot cannot bypass visibility or branch failures", async () => {
+  const cache = GithubSnapshotCache.makeLayer();
+  let repositoryReply = metadata;
+  let refReply = branchReply;
+  let file = "invalid";
+  const github = fixture({
+    [base]: () => repositoryReply(),
+    [getBranch]: () => refReply(),
+    [gitBlob + page]: () => new Response(file),
+  });
+
+  expect((await failure(github.run(".", cache))).message).toMatch(/index.html/);
+  file = html;
+  await Effect.runPromise(github.run(".", cache));
+  expect(github.calls).toHaveLength(8);
+
+  repositoryReply = () =>
+    Response.json({
+      private: false,
+      visibility: "internal",
+      default_branch: branch,
+    });
+  expect((await failure(github.run(".", cache))).message).toMatch(
+    /public repository/,
+  );
+  expect(github.calls).toHaveLength(9);
+
+  repositoryReply = metadata;
+  refReply = () => new Response(null, { status: 429 });
+  expect((await failure(github.run(".", cache))).reason).toBe(
+    "github-rate-limit",
+  );
+  expect(github.calls).toHaveLength(11);
+});
+
+test("authenticated reads require explicit public visibility before resolving the branch", async () => {
+  const cache = GithubSnapshotCache.makeLayer();
+  const unspecified = fixture();
+  expect((await failure(unspecified.run(".", cache, true))).message).toMatch(
+    /public repository/,
+  );
+  expect(unspecified.calls).toEqual([base]);
+
+  const explicit = fixture({
+    [base]: () =>
+      Response.json({
+        private: false,
+        visibility: "public",
+        default_branch: branch,
+      }),
+  });
+  expect((await Effect.runPromise(explicit.run(".", cache, true))).head).toBe(
+    head,
+  );
+  expect(explicit.calls).toHaveLength(4);
 });
 
 test("fails safely on repository redirects, missing repos and rate limits", async () => {

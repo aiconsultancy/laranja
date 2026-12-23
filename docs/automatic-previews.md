@@ -76,7 +76,11 @@ When GitHub refuses a source read, the CLI prints a local diagnostic. MCP report
 | `github-rate-limit` | GitHub returned 429 or signalled a limit with 403. | Pause imports until the [GitHub quota](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) resets. |
 | `github-refused` | GitHub returned 403 without a clear limit signal. | Check that the repository is public. A temporary limit is also possible. Try later. |
 
-Check the preview list before another attempt. The gateway makes several public GitHub requests per import and shares the unauthenticated quota with other requests from the same source IP. The CLI never repeats the write automatically. Older gateways may return only the generic error. Keep failures without a recognised reason out of automatic retry loops.
+Check the preview list before another attempt. Anonymous imports share the quota of the gateway’s outbound IP. Operators can [configure a dedicated read-only token](install-previews.md#optional-github-authentication).
+
+Every import checks public visibility and resolves the default branch again. A warm gateway keeps up to four validated HTML and CSS snapshots in memory. An exact repository, folder and root tree match needs just those two GitHub requests. A cold instance, eviction or changed tree requires fresh tree and file reads. The receipt still uses the newly resolved commit.
+
+The CLI never repeats the write automatically. Older gateways may return only the generic error. Keep failures without a recognised reason out of automatic retry loops.
 
 Run the same import to refresh. Unchanged files for the same repository and folder reuse the active URL and original expiry, even at a new revision. If the reply is lost, check `list_previews` or `laranja previews` before retrying. A later import can pick up a newer commit.
 

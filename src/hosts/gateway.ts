@@ -17,7 +17,8 @@ import {
 } from "./gateway-version.ts";
 import {
   GithubRepository,
-  fetchSite,
+  makeGithubSource,
+  type fetchSite,
   type ImportPreviewInput,
 } from "./github-site.ts";
 import {
@@ -52,6 +53,7 @@ interface Bindings {
   STORE: Store;
   ACCESS_POLICY: string;
   [gatewayVersionBinding]?: unknown;
+  GITHUB_IMPORT_TOKEN?: unknown;
 }
 const GatewayVersionMetadata = Schema.Struct({ id: Version });
 const headers = { "Cache-Control": "no-store" };
@@ -626,13 +628,17 @@ const sources = Effect.fn("gateway.sources")(function* (
 });
 export function gateway(
   authorize: ReturnType<typeof verifier>,
-  source: typeof fetchSite = fetchSite,
+  source: typeof fetchSite = makeGithubSource(),
 ) {
   const importPreview = Effect.fn("gateway.importPreview")(function* (
-    store: Store,
+    env: Bindings,
     input: typeof ImportPreviewInput.Type,
   ) {
-    const { repository, report, html, css } = yield* prepareSite(input, source);
+    const store = env.STORE;
+    const { repository, report, html, css } = yield* prepareSite(
+      input,
+      (repository, root) => source(repository, root, env.GITHUB_IMPORT_TOKEN),
+    );
     const ticket = yield* stage(store, {
       action: "preview",
       artifactDigest: bundleDigest(html, css),
@@ -653,7 +659,7 @@ export function gateway(
     return { receipt, repository };
   });
   const importRequest = Effect.fn("gateway.importRequest")(
-    function* (request: Request, store: Store, canImport: boolean) {
+    function* (request: Request, env: Bindings, canImport: boolean) {
       if (request.method !== "POST") return error(405);
       if (!canImport) return error(403);
       const params = yield* form(request, 5 * 1024);
@@ -661,7 +667,7 @@ export function gateway(
       const root = params.get("root");
       if (params.size !== 2 || repository === null || root === null)
         return yield* invalidImport();
-      const preview = yield* importPreview(store, { repository, root });
+      const preview = yield* importPreview(env, { repository, root });
       return importSuccess(preview.receipt, preview.repository);
     },
     Effect.catch((cause) =>
@@ -677,24 +683,24 @@ export function gateway(
   );
   const mcpRequest = (
     request: Request,
-    store: Store,
+    env: Bindings,
     actor: Actor,
     canImport: boolean,
   ) =>
     mcp(
       request,
-      active(store),
+      active(env.STORE),
       actor.operator
         ? (id) =>
             runnerControl(
-              store,
+              env.STORE,
               actor,
               id ? { action: "request", id } : undefined,
             )
         : undefined,
       canImport
         ? (input) =>
-            importPreview(store, input).pipe(
+            importPreview(env, input).pipe(
               Effect.map(({ receipt }) => receipt),
               Effect.mapError((cause) =>
                 isImportProblem(cause) && cause.reason !== undefined
@@ -757,9 +763,9 @@ export function gateway(
     if (!allowed("read")) return error(403);
     const canImport = allowed("preview") && allowed("record");
     if (path === "/p/import")
-      return yield* importRequest(request, env.STORE, canImport);
+      return yield* importRequest(request, env, canImport);
     if (path === "/p/mcp")
-      return yield* mcpRequest(request, env.STORE, actor, canImport);
+      return yield* mcpRequest(request, env, actor, canImport);
     if (path === "/p/" && request.method === "POST") {
       const result = yield* submit(request, env.STORE, actor).pipe(
         Effect.catch((e) =>

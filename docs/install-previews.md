@@ -71,6 +71,18 @@ The gateway reads one pinned commit through GitHub’s public API. It needs no G
 
 Each import records a [shared preview receipt](automatic-previews.md#find-a-preview) using a generated proposal for the repository and folder. The dashboard looks up the source under `automatic/imports/`, covered by the two-day lifecycle. A missing source record leaves the receipt readable. Importing never changes production or registers release evidence. For automatic updates and release verification against your own approved proposal, [configure a watcher](automatic-previews.md).
 
+### Optional GitHub authentication
+
+If imports regularly hit the [shared GitHub limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), configure one dedicated [fine-grained token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) on the gateway. Choose **Public repositories** with read-only access, no extra permissions and a short expiry. Check the grants yourself. Laranja checks the token format and cannot verify its permissions. Never reuse a development or administrator token. Authenticated requests share the owner's quota. Imports still require a public repository.
+
+First deploy a gateway and retain a separate [updater](gateway-updates.md) supporting `GITHUB_IMPORT_TOKEN`. Check the target installation and use the hidden prompt below. [Changing a Worker secret](https://developers.cloudflare.com/workers/configuration/secrets/) deploys a new version immediately. Keep the token out of configuration files, Terraform, client arguments and logs.
+
+```bash
+wrangler secret put GITHUB_IMPORT_TOKEN --config "$site/wrangler.json"
+```
+
+Verify the serving version and try the example. Rotate with the same command before expiry. A bad credential blocks imports without an anonymous retry. To resume anonymous reads, use `wrangler secret delete GITHUB_IMPORT_TOKEN --config "$site/wrangler.json"`, verify again and revoke the unused token on GitHub.
+
 ### Enable dashboard publishing
 
 The Terraform installer enrols a human as preview Viewer, including when that person is a production operator. Publishing grants permission to create previews and record receipts through the API as well as the dashboard. Keep the default for people who only need to review.
