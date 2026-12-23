@@ -1,6 +1,7 @@
-import { Effect, Schema, Stream } from "effect";
+import { Effect, Result, Schema, Stream } from "effect";
 
-import { previewList, type Recent } from "./release.ts";
+import { ImportPreviewInput } from "./github-site.ts";
+import { previewList, type Receipt, type Recent } from "./release.ts";
 import { UpdateId, type RunnerStatus } from "./runner.ts";
 
 const version = "2025-11-25";
@@ -19,14 +20,35 @@ const call = Schema.Struct({
   arguments: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),
   _meta: Schema.optionalKey(Schema.Unknown),
 });
-const runnerCall = Schema.Union([
-  Schema.Struct({ ...call.fields, name: Schema.Literal("runner_status") }),
-  Schema.Struct({
-    ...call.fields,
-    name: Schema.Literal("request_runner_update"),
-    arguments: Schema.Struct({ id: UpdateId }),
-  }),
-]);
+const toolCall = Schema.toCodecJson(
+  Schema.Union([
+    call,
+    Schema.Struct({ ...call.fields, name: Schema.Literal("runner_status") }),
+    Schema.Struct({
+      ...call.fields,
+      name: Schema.Literal("request_runner_update"),
+      arguments: Schema.Struct({ id: UpdateId }),
+    }),
+    Schema.Struct({
+      ...call.fields,
+      name: Schema.Literal("import_preview"),
+      arguments: ImportPreviewInput,
+    }),
+  ]),
+);
+const importTool = {
+  name: "import_preview",
+  description:
+    "Create a private static preview of a folder on a public GitHub repository's default branch.",
+  inputSchema: Schema.toJsonSchemaDocument(ImportPreviewInput, {
+    onExcessProperty: "error",
+  }).schema,
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+};
 const runnerTools = [
   {
     name: "runner_status",
@@ -97,14 +119,90 @@ const readBody = Effect.fn("mcp.body")(function* (
     catch: () => reject(400),
   });
 });
-const availableTools = (enabled: boolean) =>
-  enabled ? [tool, ...runnerTools] : [tool];
+function importFailure(status: number) {
+  switch (status) {
+    case 400:
+      return "Enter a public GitHub repository and a relative folder, or omit the folder for the repository root.";
+    case 422:
+      return "Check that the repository is public and the folder contains a static index.html on the default branch. For GitHub outages or rate limits, try again later.";
+    case 409:
+      return "A preview record conflicts with this import. Check list_previews before you try again.";
+    default:
+      return "The preview could not be saved. Check list_previews before you try again.";
+  }
+}
+
+type Runner = (
+  id?: typeof UpdateId.Type,
+) => Effect.Effect<typeof RunnerStatus.Type, Response>;
+type Publisher = (
+  input: typeof ImportPreviewInput.Type,
+) => Effect.Effect<typeof Receipt.Type, Response>;
+const toolError = (code: number, message: string) => ({
+  error: { code, message },
+});
+const invalidTool = toolError(
+  -32602,
+  "Expected an available tool and valid arguments",
+);
+const structured = (structuredContent: unknown) =>
+  Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
+    structuredContent,
+  ).pipe(
+    Effect.map((text) => ({
+      result: { content: [{ type: "text", text }], structuredContent },
+    })),
+  );
+const dispatch = Effect.fn("mcp.tool")(function* <E>(
+  params: unknown,
+  active: Effect.Effect<typeof Recent.Type, E>,
+  endpoint: URL,
+  runner?: Runner,
+  publish?: Publisher,
+) {
+  const parsed = Schema.decodeUnknownOption(toolCall)(params, {
+    onExcessProperty: "error",
+  });
+  if (parsed._tag === "None") return invalidTool;
+  const op = parsed.value;
+  switch (op.name) {
+    case "import_preview": {
+      if (!publish) return invalidTool;
+      const imported = yield* Effect.result(publish(op.arguments));
+      if (Result.isFailure(imported))
+        return {
+          result: {
+            isError: true,
+            content: [
+              { type: "text", text: importFailure(imported.failure.status) },
+            ],
+          },
+        };
+      return yield* structured(previewList([imported.success], endpoint));
+    }
+    case "runner_status":
+    case "request_runner_update": {
+      if (!runner) return invalidTool;
+      const row = yield* Effect.option(
+        runner(op.name === "runner_status" ? undefined : op.arguments.id),
+      );
+      if (row._tag === "None")
+        return toolError(-32603, "Check runner_status before retrying");
+      return yield* structured({ runner: row.value });
+    }
+    case "list_previews": {
+      const rows = yield* Effect.option(active);
+      if (rows._tag === "None")
+        return toolError(-32603, "Preview records unavailable");
+      return yield* structured(previewList(rows.value, endpoint));
+    }
+  }
+});
 export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
-  runner?: (
-    id?: typeof UpdateId.Type,
-  ) => Effect.Effect<typeof RunnerStatus.Type, Response>,
+  runner?: Runner,
+  publish?: Publisher,
 ) {
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
@@ -130,8 +228,6 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
   const { id, method, params } = parsed.value;
   if (id === undefined) return reject(202);
   const result = (result: unknown) => reply({ jsonrpc: "2.0", id, result });
-  const fail = (code: number, message: string) =>
-    reply({ jsonrpc: "2.0", id, error: { code, message } });
   switch (method) {
     case "initialize":
       return result({
@@ -142,42 +238,24 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E>(
     case "ping":
       return result({});
     case "tools/list":
-      return result({ tools: availableTools(Boolean(runner)) });
-    case "tools/call": {
-      const op = Schema.decodeUnknownOption(runnerCall)(params, {
-        onExcessProperty: "error",
+      return result({
+        tools: [
+          tool,
+          ...(runner ? runnerTools : []),
+          ...(publish ? [importTool] : []),
+        ],
       });
-      if (runner && op._tag === "Some") {
-        const row = yield* Effect.option(
-          runner(
-            op.value.name === "runner_status"
-              ? undefined
-              : op.value.arguments.id,
-          ),
-        );
-        if (row._tag === "None")
-          return fail(-32603, "Check runner_status before retrying");
-        const structuredContent = { runner: row.value };
-        const text = yield* Schema.encodeEffect(
-          Schema.fromJsonString(Schema.Unknown),
-        )(structuredContent);
-        return result({ content: [{ type: "text", text }], structuredContent });
-      }
-      if (
-        Schema.decodeUnknownOption(call)(params, { onExcessProperty: "error" })
-          ._tag === "None"
-      )
-        return fail(-32602, "Expected list_previews with no arguments");
-      const rows = yield* Effect.option(active);
-      if (rows._tag === "None")
-        return fail(-32603, "Preview records unavailable");
-      const structuredContent = previewList(rows.value, endpoint);
-      const text = yield* Schema.encodeEffect(
-        Schema.fromJsonString(Schema.Unknown),
-      )(structuredContent);
-      return result({ content: [{ type: "text", text }], structuredContent });
-    }
+    case "tools/call":
+      return reply({
+        jsonrpc: "2.0",
+        id,
+        ...(yield* dispatch(params, active, endpoint, runner, publish)),
+      });
     default:
-      return fail(-32601, "Method not found");
+      return reply({
+        jsonrpc: "2.0",
+        id,
+        ...toolError(-32601, "Method not found"),
+      });
   }
 });

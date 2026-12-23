@@ -16,6 +16,8 @@ On an [installed gateway](docs/install-previews.md#create-a-preview-in-the-dashb
 
 The gateway takes a snapshot of `index.html` and optional `styles.css` from the default branch. The link lasts up to 24 hours and requires preview access. Choose **Create fresh preview** to check for changes. For automatic updates, [set up a watcher](docs/automatic-previews.md).
 
+You can also [import the same site from the CLI or MCP](docs/automatic-previews.md#import-a-public-site). With preview publishing access, run `laranja import-preview aiconsultancy/laranja --root examples/welcome` or call `import_preview` with the same repository and folder. All three clients share the private link when the files are unchanged.
+
 ## Try a local preview plan
 
 Build a standalone CLI from this checkout with Bun 1.5.0. It uses local Git metadata and works without a cloud account or a hosted Git service.

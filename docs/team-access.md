@@ -33,7 +33,7 @@ For a new site, [create the Access application and the preview service identitie
 | Operation | Preview grant | Production grant |
 | --- | --- | --- |
 | Read preview files, dashboard or MCP | Viewer or higher | — |
-| Publish a preview or record a receipt | Developer or Admin | — |
+| Import a site, publish a preview or record a receipt | Developer or Admin | — |
 | Register evidence | Viewer or higher and explicitly listed in `verifiers` | No Admin grant on any team |
 | Inspect release status | — | Viewer or higher |
 | Promote a preview | Viewer or higher | Admin |

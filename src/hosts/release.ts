@@ -66,12 +66,20 @@ export const Registration = Schema.Struct({
 });
 export const Registered = Schema.Struct({ evidence: EvidenceId });
 export const Recent = Schema.Array(Receipt).check(Schema.isMaxLength(12));
-export function previewList(rows: typeof Recent.Type, endpoint: URL) {
+export const ListedPreview = Schema.Struct({
+  ...Receipt.fields,
+  url: Schema.String,
+  nextAction: Schema.Literal("review-outcome"),
+});
+export function previewList(
+  rows: typeof Recent.Type,
+  endpoint: URL,
+): { previews: readonly (typeof ListedPreview.Type)[] } {
   return {
     previews: rows.map((r) => ({
       ...r,
       url: endpoint.origin + "/p/" + r.key + "/",
-      nextAction: "review-outcome" as const,
+      nextAction: "review-outcome",
     })),
   };
 }
