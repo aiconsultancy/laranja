@@ -102,11 +102,11 @@ const failure = <A>(effect: Effect.Effect<A, SiteError>) =>
   effect.pipe(Effect.flip, Effect.runPromise);
 
 test("repository input brands and round-trips canonical owner and name", () => {
-  expect(parseRepository(" https://GitHub.com/demo-org/Example.site/ ")).toBe(
-    GithubRepository.make("demo-org/Example.site"),
+  expect(parseRepository(" https://GitHub.com/Demo-Org/Example.site/ ")).toBe(
+    GithubRepository.make("demo-org/example.site"),
   );
   expect(parseRepository("demo-org/Example.site")).toBe(
-    GithubRepository.make("demo-org/Example.site"),
+    GithubRepository.make("demo-org/example.site"),
   );
   expect(Schema.encodeSync(GithubRepository)(repo)).toBe("example/fixture");
   for (const input of [
@@ -119,6 +119,7 @@ test("repository input brands and round-trips canonical owner and name", () => {
     "https://github.com/demo/site/tree/main",
     "http://github.com/demo/site",
     "demo/..",
+    "demo/Kelvin",
     "demo/%2E%2E",
     "demo--org/site",
     "demo\\site",

@@ -18,7 +18,9 @@ export function parseRepository(
     .replace(/^https:\/\/github\.com\//i, "")
     .replace(/\/$/, "");
   const repository = decodeRepository(cleaned);
-  return Option.getOrUndefined(repository);
+  return Option.isSome(repository)
+    ? GithubRepository.make(repository.value.toLowerCase())
+    : undefined;
 }
 
 export class SiteError extends Schema.TaggedError<SiteError>()("SiteError", {
@@ -29,6 +31,7 @@ const MAX_ASSETS = 2 * 1024 * 1024;
 const MAX_TREE = 2 * 1024 * 1024;
 const MAX_METADATA = 128 * 1024;
 const MAX_DEPTH = 4;
+export const MAX_ROOT_LENGTH = 512;
 const JSON_MEDIA = "application/vnd.github+json";
 const RAW_MEDIA = "application/vnd.github.raw+json";
 const apiUnavailable = () =>
@@ -308,7 +311,7 @@ export const readGithubSite = Effect.fn("github-site.fetch")(
     root: typeof ServiceRoot.Type,
   ) {
     const parts = root === "." ? [] : root.split("/");
-    if (root.length > 512 || parts.length > MAX_DEPTH)
+    if (root.length > MAX_ROOT_LENGTH || parts.length > MAX_DEPTH)
       return yield* SiteError.make({
         message:
           "Choose a site folder at most four directories deep with a path up to 512 characters.",

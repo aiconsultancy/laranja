@@ -5,6 +5,7 @@ import { Effect, Schema } from "effect";
 import { Proposal, ServiceRoot } from "../preview-plan/index.ts";
 import { importError } from "./dashboard.ts";
 import {
+  MAX_ROOT_LENGTH,
   parseRepository,
   type fetchSite,
   type GithubRepository,
@@ -52,6 +53,7 @@ export const prepareSite = Effect.fn("import.prepare")(function* (
     params.size !== 2 ||
     !params.has("root") ||
     !repository ||
+    root.length > MAX_ROOT_LENGTH ||
     !Schema.is(ServiceRoot)(root) ||
     root.includes("\uFFFD")
   )

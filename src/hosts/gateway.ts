@@ -527,7 +527,10 @@ const dashboardState = Effect.fn("gateway.dashboardState")(function* (
   );
   return { state, offers, canRollback: actor.allowed("rollback") };
 });
-const form = Effect.fn("gateway.form")(function* (request: Request) {
+const form = Effect.fn("gateway.form")(function* (
+  request: Request,
+  limit: number,
+) {
   const size = Number(request.headers.get("content-length"));
   if (
     request.headers.get("Origin") !== new URL(request.url).origin ||
@@ -539,7 +542,7 @@ const form = Effect.fn("gateway.form")(function* (request: Request) {
       "application/x-www-form-urlencoded" ||
     !Number.isSafeInteger(size) ||
     size <= 0 ||
-    size > 1024
+    size > limit
   )
     return yield* Effect.fail(error(400));
   const body = request.body;
@@ -566,7 +569,7 @@ const submit = Effect.fn("gateway.submit")(function* (
   store: Store,
   actor: Actor,
 ) {
-  const params = yield* form(request);
+  const params = yield* form(request, 1024);
   const parsed = Schema.decodeOption(Schema.fromJsonString(Command))(
     params.get("command") ?? "",
     { onExcessProperty: "error" },
@@ -617,7 +620,7 @@ export function gateway(
     if (request.method !== "POST") return error(405);
     if (!actor.allowed("preview")) return error(403);
     const { repository, report, html, css } = yield* prepareSite(
-      yield* form(request),
+      yield* form(request, 5 * 1024),
       source,
     );
     const ticket = yield* stage(store, {

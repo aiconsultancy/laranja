@@ -125,7 +125,8 @@ test("reject unauthorised, cross-origin and invalid requests before contacting G
     form + "&command=x",
     "repository=bad&root=.",
     "repository=example/welcome&root=../site",
-    form + "x".repeat(1024),
+    "repository=example/welcome&root=" + "x".repeat(513),
+    form.padEnd(5 * 1024 + 1, "&"),
   ]) {
     expect((await post(body)).status).toBe(400);
   }
@@ -210,4 +211,28 @@ test("an interrupted source write leaves no dashboard entry and retry completes 
   env.STORE.put = put;
   expect((await post()).ok).toBe(true);
   expect(tickets).toEqual(["previews/" + (await latest()).key]);
+});
+
+test("repository aliases reuse a live ticket for unchanged files and record the new revision", async () => {
+  let head = snapshot.head;
+  const { post, latest } = setup(() => Effect.succeed({ ...snapshot, head }));
+  expect((await post()).ok).toBe(true);
+  const old = await latest();
+  head = Revision.make("b".repeat(40));
+  expect(
+    (await post("repository=https://github.com/Example/WELCOME&root=site")).ok,
+  ).toBe(true);
+  expect(await latest()).toEqual({ ...old, head });
+});
+
+test("a 512-character site folder survives form encoding without changing case", async () => {
+  const root = ServiceRoot.make("Site/" + "森".repeat(507));
+  const body = new URLSearchParams({
+    repository: "example/welcome",
+    root,
+  }).toString();
+  expect(body.length).toBeGreaterThan(1024);
+  const { post, latest } = setup();
+  expect((await post(body)).ok).toBe(true);
+  expect((await latest()).root).toBe(root);
 });
