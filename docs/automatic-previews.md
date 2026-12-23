@@ -42,7 +42,7 @@ Automatic reservations live under `automatic/` in R2. Keep them at least as long
 
 ## Find a preview
 
-[Install a new gateway](install-previews.md) or upgrade the existing Worker before upgrading the watcher. Keep the same Access application on `/p/*` and `/_release`. After checking the served HTML and CSS the watcher records a receipt in R2. On a write conflict, the CLI retries the receipt twice before the watcher retries the whole delivery. Manual previews remain unlisted.
+[Install a new gateway](install-previews.md) or upgrade the existing Worker before upgrading the watcher. Keep the same Access application on `/p/*` and `/_release`. After checking the served HTML and CSS the watcher records a receipt in R2. On a write conflict, the CLI retries the receipt twice before the watcher retries the whole delivery. [Dashboard imports](install-previews.md#create-a-preview-in-the-dashboard) also appear in this list. Manual CLI previews remain unlisted.
 
 - **People** open `/p/` on the gateway, sign in and refresh after a push. Expand Receipt to compare the full Git revision and both digests. Open preview checks your current grant again.
 - **CLI** users can run `laranja previews` from any directory with [Viewer credentials](team-access.md#use-it). Use `laranja previews --json` for the same `previews` array as MCP. The CLI reads `GET /p/receipts` from the configured gateway and builds each link from that trusted origin. Upgrade the gateway first and keep the CLI and gateway on matching versions. The CLI rejects unknown fields. No Git checkout or runner credentials are needed.

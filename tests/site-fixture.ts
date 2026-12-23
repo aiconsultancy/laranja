@@ -56,14 +56,13 @@ const sign = (sub: string, claims: JWTPayload = {}) =>
     .setProtectedHeader({ alg: "RS256", kid: "test" })
     .sign(keys.privateKey);
 const owner = await sign("owner");
-const worker = gateway(
-  verifier({
-    [customFetch]: async (url) => {
-      expect(url).toBe(issuer + "/cdn-cgi/access/certs");
-      return Response.json({ keys: [{ ...jwk, kid: "test" }] });
-    },
-  }),
-);
+export const authorize = verifier({
+  [customFetch]: async (url) => {
+    expect(url).toBe(issuer + "/cdn-cgi/access/certs");
+    return Response.json({ keys: [{ ...jwk, kid: "test" }] });
+  },
+});
+const worker = gateway(authorize);
 function fixture() {
   const values = new Map<string, string>();
   const STORE: Store = {

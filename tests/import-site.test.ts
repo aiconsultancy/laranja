@@ -1,0 +1,213 @@
+import { expect, test } from "bun:test";
+
+import { Effect, Schema } from "effect";
+
+import { gateway } from "../src/hosts/gateway.ts";
+import {
+  GithubRepository,
+  SiteError,
+  type fetchSite,
+} from "../src/hosts/github-site.ts";
+import { Recent } from "../src/hosts/release.ts";
+import { Revision, ServiceRoot } from "../src/preview-plan/index.ts";
+import { authorize, fixture, owner, sign } from "./site-fixture.ts";
+
+const bytes = (text: string) => new TextEncoder().encode(text);
+const snapshot = {
+  head: Revision.make("a".repeat(40)),
+  html: bytes("<script>bad()</script>Hello"),
+  css: bytes("body{color:green}"),
+};
+const form = "repository=example%2Fwelcome&root=site";
+function setup(source: typeof fetchSite = () => Effect.succeed(snapshot)) {
+  const site = fixture();
+  const worker = gateway(authorize, source);
+  const post = (body = form, token = owner, headers = {}) =>
+    worker.fetch(
+      new Request("https://example.com/p/import", {
+        method: "POST",
+        body,
+        headers: {
+          Origin: "https://example.com",
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Length": String(body.length),
+          "Cf-Access-Jwt-Assertion": token,
+          ...headers,
+        },
+      }),
+      site.env,
+    );
+  const latest = async () => {
+    const [receipt] = Schema.decodeUnknownSync(Recent)(
+      await (await site.call("/p/receipts")).json(),
+    );
+    if (!receipt) throw new Error("Missing receipt");
+    return receipt;
+  };
+  return { ...site, post, latest };
+}
+test("a dashboard import creates one private static preview, with no release or verification", async () => {
+  const { post, latest, call, send, values } = setup((repository, root) => {
+    expect(repository).toBe(GithubRepository.make("example/welcome"));
+    expect(root).toBe(ServiceRoot.make("site"));
+    return Effect.succeed(snapshot);
+  });
+  const reader = await sign("reader");
+  const result = await post();
+  expect(result.ok).toBe(true);
+  const receipt = await latest();
+  const path = "/p/" + receipt.key + "/";
+  expect(await result.text()).toContain(path);
+  expect(receipt.head).toBe(snapshot.head);
+  expect((await post()).ok).toBe(true);
+  expect(await latest()).toEqual(receipt);
+  expect(await (await call("/p/receipts")).json()).toEqual([receipt]);
+  for (const file of ["", "styles.css"]) {
+    expect((await call(path + file, undefined, "")).status).toBe(403);
+  }
+  const preview = await call(path, undefined, reader);
+  expect(preview.headers.get("content-security-policy")).toContain(
+    "default-src 'none'",
+  );
+  expect(await preview.text()).toBe("<script>bad()</script>Hello");
+  expect(await (await call(path + "styles.css")).text()).toBe(
+    "body{color:green}",
+  );
+  const dashboard = await (await call("/p/")).text();
+  expect(dashboard).toContain('value="example/welcome"');
+  expect(dashboard).toContain('value="site"');
+  expect(await (await call("/p/", undefined, reader)).text()).not.toContain(
+    'action="/p/import"',
+  );
+  expect(
+    (
+      await send({
+        action: "promote",
+        key: receipt.key,
+        candidateHead: receipt.head,
+        generation: 0,
+        evidence: "0".repeat(64),
+      })
+    ).status,
+  ).toBe(412);
+  expect(
+    [...values.keys()].some(
+      (key) => key.startsWith("verified/") || key === "release",
+    ),
+  ).toBe(false);
+  expect((await call("/")).status).toBe(404);
+});
+test("reject unauthorised, cross-origin and invalid requests before contacting GitHub", async () => {
+  let calls = 0;
+  const { post, values, call, env } = setup(() => {
+    calls++;
+    return Effect.succeed(snapshot);
+  });
+  expect((await call("/p/import")).status).toBe(405);
+  for (const token of [
+    "",
+    await sign("reader"),
+    await sign("check"),
+    await sign("prod"),
+  ]) {
+    expect((await post(form, token)).status).toBe(403);
+  }
+  for (const headers of [
+    { Origin: "https://other.example.com" },
+    { "Sec-Fetch-Site": "same-site" },
+  ]) {
+    expect((await post(form, owner, headers)).status).toBe(403);
+  }
+  for (const body of [
+    form + "&repository=example/welcome",
+    form + "&root=site",
+    form + "&command=x",
+    "repository=bad&root=.",
+    "repository=example/welcome&root=../site",
+    form + "x".repeat(1024),
+  ]) {
+    expect((await post(body)).status).toBe(400);
+  }
+  expect((await post(form, owner, { "Content-Length": "1" })).status).toBe(400);
+  expect(
+    (await post(form, owner, { "Content-Type": "text/plain" })).status,
+  ).toBe(400);
+  env.ACCESS_POLICY = "{}";
+  expect((await post()).status).toBe(403);
+  expect(calls).toBe(0);
+  expect(values.size).toBe(0);
+});
+test("identical files in different repositories or roots never share a ticket, and stale assets fail closed", async () => {
+  const { post, latest, call, values } = setup();
+  await post();
+  const first = await latest();
+  await post("repository=example/other&root=site");
+  const second = await latest();
+  await post("repository=example/welcome&root=");
+  const third = await latest();
+  expect(third.root).toBe(ServiceRoot.make("."));
+  expect(new Set([first.key, second.key, third.key]).size).toBe(3);
+  expect(
+    new Set([first.proposalDigest, second.proposalDigest, third.proposalDigest])
+      .size,
+  ).toBe(3);
+  values.set("previews/" + third.key, JSON.stringify({ ...third, expires: 1 }));
+  expect((await call("/p/" + third.key + "/")).status).toBe(410);
+  values.set("assets/" + first.artifactDigest, "{}");
+  expect((await post()).status).toBe(503);
+});
+test("a source failure returns guidance without writing a ticket", async () => {
+  const { post, values } = setup(() =>
+    Effect.fail(SiteError.make({ message: "Check the repository." })),
+  );
+  const response = await post();
+  expect(response.ok).toBe(false);
+  expect(await response.text()).toContain("Check the repository.");
+  expect(values.size).toBe(0);
+});
+
+test("refresh follows the new revision, retains the old preview and tolerates a damaged import index", async () => {
+  let current = snapshot;
+  const { post, latest, call, values } = setup(() => Effect.succeed(current));
+  expect((await post()).ok).toBe(true);
+  const old = await latest();
+  current = {
+    ...snapshot,
+    head: Revision.make("b".repeat(40)),
+    html: bytes("New site"),
+  };
+  expect((await post()).ok).toBe(true);
+  const fresh = await latest();
+  expect(fresh.key).not.toBe(old.key);
+  expect(fresh.head).toBe(current.head);
+  expect(fresh.proposalDigest).toBe(old.proposalDigest);
+  expect(await (await call("/p/" + fresh.key + "/")).text()).toBe("New site");
+  expect(await (await call("/p/" + old.key + "/")).text()).toContain("Hello");
+  for (const key of values.keys()) {
+    if (key.startsWith("automatic/imports/"))
+      values.set(key, "other/repository");
+  }
+  const page = await (await call("/p/")).text();
+  expect(page).toContain(fresh.key);
+  expect(page).not.toContain('value="other/repository"');
+});
+
+test("an interrupted source write leaves no dashboard entry and retry completes the same reservation", async () => {
+  const { post, latest, env, values, call } = setup();
+  const put = env.STORE.put.bind(env.STORE);
+  env.STORE.put = async (path, body, options) => {
+    if (path.startsWith("automatic/imports/"))
+      throw new Error("storage unavailable");
+    return put(path, body, options);
+  };
+  expect((await post()).status).toBe(503);
+  expect(await (await call("/p/receipts")).json()).toEqual([]);
+  const tickets = [...values.keys()].filter((path) =>
+    path.startsWith("previews/"),
+  );
+  expect(tickets).toHaveLength(1);
+  env.STORE.put = put;
+  expect((await post()).ok).toBe(true);
+  expect(tickets).toEqual(["previews/" + (await latest()).key]);
+});
