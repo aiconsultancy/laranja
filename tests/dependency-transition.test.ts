@@ -26,9 +26,9 @@ import {
 // Test expectations only. The trial stays outside the self-build install stage.
 const trialPins = {
   "package.json":
-    "d34d1901a0df21b2560ef5007b843ca5c69660b40869c20dccd940b60828f305",
+    "97abef6d71fc5c37d8966ef57fc887dc4eb9d391271da35c1ae1ccc619a51c93",
   "bun.lock":
-    "5a2cdbe52076f78ea204c20453bfa352b5554ab7f5718d97ce3120eb8c93b579",
+    "6373ed3540a5aaabef42741287575c74f0de34752baf9f901a0c737edfa26038",
   "patches/domain-beta-88.patch":
     "c1720e922b30a830e84cde154ebb3b1080a9421810bef1cf1812674a9c4e092f",
 };

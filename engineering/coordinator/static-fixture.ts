@@ -14,8 +14,9 @@ import {
   State,
   sameReceipt,
 } from "../../src/release/index.ts";
-import { Environment } from "./environment.ts";
+import { Environment, Scope } from "./environment.ts";
 import { approve, request, type Input } from "./fixture.ts";
+import { snapshot } from "./snapshot.ts";
 
 const verifier = Principal.make(approve.actor);
 export const promoter = {
@@ -215,21 +216,8 @@ export const history = Effect.fnUntraced(function* (
   };
 });
 
-// Preserve the original pointer. Project only evidence-backed recovery targets.
 export function shadow(state: typeof State.Type) {
-  return Schema.decodeEffect(Environment.definition.state)({
-    _tag: "idle",
-    staticScope: request.scope,
-    generation: state.generation,
-    live: state.current,
-    ...(state.currentEvidence ? { liveEvidence: state.currentEvidence } : {}),
-    ...(state.currentEvidence && state.previous && state.previousEvidence
-      ? {
-          previous: {
-            release: state.previous,
-            evidence: state.previousEvidence,
-          },
-        }
-      : {}),
-  });
+  return Schema.decodeEffect(Environment.definition.state)(
+    snapshot(Scope.make(request.scope), state),
+  );
 }

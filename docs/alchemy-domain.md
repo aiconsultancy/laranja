@@ -23,7 +23,7 @@ Run the [coordinator checks](quality.md#quality-checks) and [dependency transiti
 
 The host loads and hashes the original evidence bytes separately from the pointer. The model checks the evidence ID and artefact digest against that record on both promotion and rollback. Promotion also binds the candidate head, preview key, generation and verifier. A request cannot turn an ordinary execution target into a static site. Only a trusted static snapshot identifies the scope eligible for this recovery rule.
 
-The [fixture host](../engineering/coordinator/fixture.ts) scopes receipts by environment. LAR-11 must persist this mapping, use the operation as the admission command ID and retain its receipt across cancellation and restart. A prediction alone cannot enforce single use. Prediction tests supply the starting snapshot and compare transitions. They cannot establish durable ordering or authenticate a provider. The host must derive the target, grants, plan, proof, observation and compatibility facts from trusted sources. Never accept these as client assertions. Keep the existing writers in charge of their respective targets until the [migration checks](architecture.md#migration-and-change-control) pass.
+The [fixture host](../engineering/coordinator/fixture.ts) scopes receipts by environment. The [local Durable Object](../engineering/coordinator/README.md#static-restart-rehearsal) persists accepted static decisions using the operation as the admission key. LAR-11 now covers replay across a local restart after reservation, cancellation, execution, failed observation and rollback. A missing observation leaves execution open. This test restarts between calls and has no external side effects. A prediction alone cannot enforce single use. Prediction tests supply the starting snapshot and compare transitions. They cannot establish durable ordering or authenticate a provider. The host must derive the target, grants, plan, proof, observation and compatibility facts from trusted sources. Never accept these as client assertions. Keep the existing writers in charge of their respective targets until the [migration checks](architecture.md#migration-and-change-control) pass.
 
 ## One decision per environment
 
@@ -46,7 +46,7 @@ A trusted runner creates the plan and releases its stage lock during review. Clo
 
 ## Remaining verification
 
-1. Run the offline histories through the durable host. Compare settled versions, grants, generation and retained evidence before enabling writes.
+1. Extend the static restart cases to cover interrupted external writes and the remaining histories. Compare settled versions, grants, generation and retained evidence before enabling writes.
 2. Enforce the rules in command handlers. Use [verification](https://alchemy.run/domain/verifying-models/) to look for self-approval, two simultaneous promotions and decreasing generations. Record any [unsupported cases](https://alchemy.run/domain/verifiable-code/) separately. A proof about model state cannot verify a live identity provider or cloud call.
 3. Exercise disconnected runners, replayed events, revocation during review and a crash between the pointer write and deployment. Verify recovery against observed versions.
 4. Evaluate the [Durable Objects host](https://alchemy.run/domain/cloudflare/) first. Repeat the histories on [Effect Cluster with PostgreSQL](https://alchemy.run/domain/effect-cluster/) for private hosting. Compare bundle size, dependencies, operational cost and recovery with the plain Effect version.
