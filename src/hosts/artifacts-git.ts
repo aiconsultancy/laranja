@@ -1,5 +1,6 @@
+import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
-import { chmod, link, mkdtemp, rm } from "node:fs/promises";
+import { chmod, link, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -7,6 +8,8 @@ import { Context, Effect, Layer, Redacted, Schema } from "effect";
 
 import { Revision } from "../preview-plan/index.ts";
 import { ArtifactsRemote } from "./artifacts.ts";
+import { GithubConnectedBranch } from "./github-connection.ts";
+import { GithubRepository } from "./github-repository.ts";
 
 export class ArtifactsGitError extends Schema.TaggedError<ArtifactsGitError>()(
   "ArtifactsGitError",
@@ -31,9 +34,7 @@ const fetchOptions = [
   "fetch",
   "--no-tags",
   "--no-recurse-submodules",
-  "--no-write-fetch-head",
   "--no-auto-maintenance",
-  "--",
 ];
 
 type RemoteAccess = {
@@ -41,15 +42,32 @@ type RemoteAccess = {
   readonly token: Redacted.Redacted<string>;
 };
 
+type GithubAccess = {
+  readonly repository: typeof GithubRepository.Type;
+  readonly branch: GithubConnectedBranch;
+  readonly token: Redacted.Redacted<string>;
+};
+
+type HttpAccess = {
+  readonly url: string;
+  readonly authorization: Redacted.Redacted<string>;
+};
+
 type CandidateRevision = {
   readonly base: typeof Revision.Type;
   readonly head: typeof Revision.Type;
 };
 
+type BundleExport = CandidateRevision & {
+  readonly output: string;
+};
+
+const isHeaderToken = (token: string) => /^[\x21-\x7e]+$/.test(token);
+
 function startGit(
   directory: string,
   args: readonly string[],
-  access: RemoteAccess | "local" | undefined,
+  access: HttpAccess | "local" | undefined,
 ) {
   const credentials = access === "local" ? undefined : access;
   // An allowlisted environment excludes caller Git config, tracing, helpers,
@@ -78,8 +96,8 @@ function startGit(
         GIT_ALLOW_PROTOCOL: access === "local" ? "file" : "https",
         ...(credentials && {
           GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: `http.${credentials.remote}.extraHeader`,
-          GIT_CONFIG_VALUE_0: `Authorization: Bearer ${Redacted.value(credentials.token)}`,
+          GIT_CONFIG_KEY_0: `http.${credentials.url}.extraHeader`,
+          GIT_CONFIG_VALUE_0: Redacted.value(credentials.authorization),
         }),
       },
       detached: true,
@@ -111,7 +129,7 @@ const git = Effect.fnUntraced(function* (
   directory: string,
   phase: ArtifactsGitError["phase"],
   args: readonly string[],
-  access?: RemoteAccess | "local",
+  access?: HttpAccess | "local",
 ) {
   const output = yield* Effect.acquireUseRelease(
     Effect.try({
@@ -137,34 +155,89 @@ const git = Effect.fnUntraced(function* (
   return output;
 });
 
-const remoteGit = Effect.fnUntraced(function* (
+const remoteGit = (
+  directory: string,
+  phase: "fetch" | "push",
+  access: HttpAccess,
+  args: readonly string[],
+) =>
+  git(directory, phase, ["-c", "http.followRedirects=false", ...args], access);
+
+const artifactsGit = Effect.fnUntraced(function* (
   directory: string,
   phase: "fetch" | "push",
   access: RemoteAccess,
   args: readonly string[],
 ) {
-  if (
-    !Schema.is(ArtifactsRemote)(access.remote) ||
-    !/^[\x21-\x7e]+$/.test(Redacted.value(access.token))
-  ) {
+  const token = Redacted.value(access.token);
+  if (!Schema.is(ArtifactsRemote)(access.remote) || !isHeaderToken(token)) {
     return yield* ArtifactsGitError.make({ phase });
   }
-  return yield* git(
+  return yield* remoteGit(
     directory,
     phase,
-    ["-c", "http.followRedirects=false", ...args],
-    access,
+    {
+      url: access.remote,
+      authorization: Redacted.make(`Authorization: Bearer ${token}`),
+    },
+    args,
   );
 });
 
 const fetchHead = Effect.fn("artifactsGit.fetchHead")(
   (directory: string, access: RemoteAccess) =>
-    remoteGit(directory, "fetch", access, [
+    artifactsGit(directory, "fetch", access, [
       ...fetchOptions,
+      "--no-write-fetch-head",
+      "--",
       access.remote,
       `HEAD:${bundleRef}`,
     ]),
   Effect.asVoid,
+);
+
+const fetchGithubBranch = Effect.fn("artifactsGit.fetchGithubBranch")(
+  function* (directory: string, access: GithubAccess) {
+    const token = Redacted.value(access.token);
+    if (
+      !Schema.is(GithubRepository)(access.repository) ||
+      !Schema.is(GithubConnectedBranch)(access.branch) ||
+      !isHeaderToken(token)
+    ) {
+      return yield* ArtifactsGitError.make({ phase: "fetch" });
+    }
+
+    const url = `https://github.com/${access.repository}.git`;
+    const credentials = Buffer.from(`x-access-token:${token}`).toString(
+      "base64",
+    );
+    yield* remoteGit(
+      directory,
+      "fetch",
+      {
+        url,
+        authorization: Redacted.make(`Authorization: Basic ${credentials}`),
+      },
+      [...fetchOptions, "--", url, `refs/heads/${access.branch}:${bundleRef}`],
+    );
+    // Git can resolve a fully qualified refspec to a namespaced alias if the
+    // branch is missing. Require the exact branch recorded by the fetch.
+    const fetched = yield* Effect.tryPromise({
+      try: (signal) =>
+        readFile(join(directory, "FETCH_HEAD"), { encoding: "utf8", signal }),
+      catch: () => ArtifactsGitError.make({ phase: "fetch" }),
+    });
+    const fields = fetched.trimEnd().split("\t");
+    const [revision, status, source] = fields;
+    if (
+      fields.length !== 3 ||
+      !Schema.is(Revision)(revision) ||
+      status !== "" ||
+      !source?.startsWith(`branch '${access.branch}' of `)
+    ) {
+      return yield* ArtifactsGitError.make({ phase: "fetch" });
+    }
+  },
 );
 
 const pushHead = Effect.fn("artifactsGit.pushHead")(function* (
@@ -174,7 +247,7 @@ const pushHead = Effect.fn("artifactsGit.pushHead")(function* (
   head: typeof Revision.Type,
 ) {
   const refspec = `${bundleRef}:${bundleRef}`;
-  const report = yield* remoteGit(directory, "push", access, [
+  const report = yield* artifactsGit(directory, "push", access, [
     "push",
     "--no-verify",
     "--porcelain",
@@ -206,6 +279,10 @@ export class ArtifactsGitTransport extends Context.Service<
       directory: string,
       access: RemoteAccess,
     ) => Effect.Effect<void, ArtifactsGitError>;
+    readonly fetchGithubBranch: (
+      directory: string,
+      access: GithubAccess,
+    ) => Effect.Effect<void, ArtifactsGitError>;
     readonly pushHead: (
       directory: string,
       access: RemoteAccess,
@@ -216,6 +293,7 @@ export class ArtifactsGitTransport extends Context.Service<
 >()("laranja/hosts/ArtifactsGitTransport") {
   static readonly layer = Layer.succeed(ArtifactsGitTransport, {
     fetchHead,
+    fetchGithubBranch,
     pushHead,
   });
 }
@@ -269,35 +347,44 @@ const verifyCandidate = Effect.fnUntraced(function* (
   ]);
 });
 
-export const exportArtifactsBundle = Effect.fn("artifactsGit.exportBundle")(
-  function* (
-    input: RemoteAccess &
-      CandidateRevision & {
-        readonly output: string;
-      },
-  ) {
-    const transport = yield* ArtifactsGitTransport;
-    const path = resolve(input.output);
-    // Keep staging on the destination filesystem for atomic, no-overwrite publication.
-    const { directory, repo } = yield* stageRepository(
-      dirname(path),
-      input.head,
-    );
-    yield* transport.fetchHead(repo, input);
-    yield* verifyCandidate(repo, input);
+const exportBundle = Effect.fnUntraced(function* (
+  input: BundleExport,
+  fetchCandidate: (repo: string) => Effect.Effect<void, ArtifactsGitError>,
+) {
+  const path = resolve(input.output);
+  // Keep staging on the destination filesystem for atomic, no-overwrite publication.
+  const { directory, repo } = yield* stageRepository(dirname(path), input.head);
+  yield* fetchCandidate(repo);
+  yield* verifyCandidate(repo, input);
 
-    const bundle = join(directory, "candidate.bundle");
-    yield* git(repo, "bundle", ["bundle", "create", bundle, bundleRef, "HEAD"]);
-    yield* Effect.tryPromise({
-      try: async () => {
-        await chmod(bundle, 0o600);
-        await link(bundle, path);
-      },
-      catch: () => ArtifactsGitError.make({ phase: "publish" }),
-    }).pipe(Effect.uninterruptible);
-    return { base: input.base, head: input.head, path };
+  const bundle = join(directory, "candidate.bundle");
+  yield* git(repo, "bundle", ["bundle", "create", bundle, bundleRef, "HEAD"]);
+  yield* Effect.tryPromise({
+    try: async () => {
+      await chmod(bundle, 0o600);
+      await link(bundle, path);
+    },
+    catch: () => ArtifactsGitError.make({ phase: "publish" }),
+  }).pipe(Effect.uninterruptible);
+  return { base: input.base, head: input.head, path };
+}, Effect.scoped);
+
+export const exportArtifactsBundle = Effect.fn("artifactsGit.exportBundle")(
+  function* (input: RemoteAccess & BundleExport) {
+    const transport = yield* ArtifactsGitTransport;
+    return yield* exportBundle(input, (repo) =>
+      transport.fetchHead(repo, input),
+    );
   },
-  Effect.scoped,
+);
+
+export const exportGithubBundle = Effect.fn("artifactsGit.exportGithubBundle")(
+  function* (input: GithubAccess & BundleExport) {
+    const transport = yield* ArtifactsGitTransport;
+    return yield* exportBundle(input, (repo) =>
+      transport.fetchGithubBranch(repo, input),
+    );
+  },
 );
 
 export const pushArtifactsCandidate = Effect.fn("artifactsGit.pushCandidate")(
@@ -315,7 +402,13 @@ export const pushArtifactsCandidate = Effect.fn("artifactsGit.pushCandidate")(
     yield* git(
       repo,
       "stage",
-      [...fetchOptions, resolve(input.checkout), `${input.head}:${bundleRef}`],
+      [
+        ...fetchOptions,
+        "--no-write-fetch-head",
+        "--",
+        resolve(input.checkout),
+        `${input.head}:${bundleRef}`,
+      ],
       "local",
     );
     yield* verifyCandidate(repo, input);

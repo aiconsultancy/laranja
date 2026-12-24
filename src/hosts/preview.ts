@@ -24,7 +24,7 @@ import { publish } from "./publish.ts";
 import { Key, Receipt, Report, Generation, EvidenceId } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
-export const readAgreement = Effect.fn("preview.readAgreement")(function* (
+export const readBoundedFile = Effect.fn("preview.readBoundedFile")(function* (
   path: string,
   limit = 65536,
 ) {
@@ -52,6 +52,15 @@ export const readAgreement = Effect.fn("preview.readAgreement")(function* (
     (fd) => Effect.sync(() => closeSync(fd)),
   );
   if (!bytes) return yield* invalid();
+  return bytes;
+});
+
+export const readAgreement = Effect.fn("preview.readAgreement")(function* (
+  path: string,
+  limit = 65536,
+) {
+  const invalid = () => failure("proposal");
+  const bytes = yield* readBoundedFile(path, limit);
   const source = yield* Effect.try({
     try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     catch: invalid,

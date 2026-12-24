@@ -189,6 +189,7 @@ test("rejects moved HEADs, unrelated bases and existing export files", () =>
             () =>
               void git(repo, "fetch", "-q", checkout, "HEAD:refs/heads/main"),
           ),
+        fetchGithubBranch: () => Effect.die("Unexpected GitHub fetch"),
         pushHead: () => Effect.die("Unexpected push"),
       });
       const result = (
@@ -284,6 +285,7 @@ test("interruption removes the export staging repository", () =>
       const transport = ArtifactsGitTransport.of({
         fetchHead: (repo) =>
           Deferred.succeed(started, repo).pipe(Effect.andThen(Effect.never)),
+        fetchGithubBranch: () => Effect.die("Unexpected GitHub fetch"),
         pushHead: () => Effect.die("Unexpected push"),
       });
       const fiber = yield* exportArtifactsBundle({

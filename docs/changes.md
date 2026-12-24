@@ -38,9 +38,9 @@ An agent reads one JSON line on stdout and keeps the child process alive. The re
 
 Start another process for another candidate. Compare the same proposal digest and examples, even if a contributor reused the version number. Existing previews remain pinned when HEAD moves. A successful response proves byte delivery at startup only. Reviewers still need to assess the outcome. This local receipt grants no selection, promotion or release authority.
 
-## Compare candidates on Artifacts
+## Compare candidates on Artifacts or GitHub
 
-[Open a native Change](native-changes.md) to compare separate forks of a verified base, record manual evidence and export the selected revision. The operator keeps a private local receipt. A refresh checks the current source before further work.
+[Open a native Change](native-changes.md) to compare separate forks of a verified base, record manual evidence and export the selected revision. For existing GitHub branches, [connect a GitHub App](github-changes.md) to compare the same proposal against those commits. The operator keeps a private local receipt. A refresh checks the current source before further work.
 
 ## Keep the agreement stable
 
