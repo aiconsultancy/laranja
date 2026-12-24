@@ -204,6 +204,9 @@ function makeGithubApp(credentials: GithubAppCredentials) {
     if (key.asymmetricKeyType !== "rsa") return yield* badKey();
     const http = yield* GithubAppHttp;
 
+    // The timeout runs the HTTP request in a child fibre. Its interruptibility
+    // lets the deadline cancel stalled I/O. The parent stays masked during
+    // acquisition and release so CLI signals wait for the bounded result.
     const send = (request: GithubAppRequest) =>
       http.send(request).pipe(
         Effect.interruptible,
@@ -268,7 +271,13 @@ function makeGithubApp(credentials: GithubAppCredentials) {
           permissions: { contents: "read", metadata: "read" },
         },
       }).pipe(Effect.mapError(unconfirmedMint));
-      if (response.status >= 500) return yield* unconfirmedMint();
+      if (
+        response.status >= 500 ||
+        (response.status >= 200 &&
+          response.status < 300 &&
+          response.status !== 201)
+      )
+        return yield* unconfirmedMint();
       if (response.status !== 201) return yield* refusal(response);
       return yield* decodeTokenEnvelope(response.body).pipe(
         Effect.mapError(unconfirmedMint),

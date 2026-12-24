@@ -253,29 +253,53 @@ test("select exports a pinned commit, records one decision and a moved branch ca
               "fetch",
               "--update-head-ok",
               directory,
-              head + ":refs/heads/main",
+              "HEAD:refs/heads/main",
             );
           }),
       });
       const bundle = join(directory, "chosen.bundle");
       yield* Effect.gen(function* () {
         const opened = yield* connectGithub(binding, proposal, planFor(origin));
-        const selected = yield* selectGithub(binding, opened, action(bundle));
-        expect(selected.activeSelection?.pin.revision).toBe(head);
+        const reviewed = opened.change.candidates[1]?.revision;
+        expect(reviewed).toBe(head);
+        const replacement = commit("new guide");
+        f.heads.set(guide, replacement);
+        const updated = yield* receiveGithub(
+          binding,
+          opened,
+          Redacted.make(secret),
+          push(replacement),
+        );
+        const staleDecision = yield* Effect.flip(
+          selectGithub(binding, updated, action(bundle), head),
+        );
+        expect(staleDecision).toMatchObject({ phase: "changed" });
+        expect(f.state).toMatchObject({ reads: 2, grants: 0 });
+        expect(existsSync(bundle)).toBe(false);
+        const selected = yield* selectGithub(
+          binding,
+          updated,
+          action(bundle),
+          replacement,
+        );
+        expect(selected.activeSelection?.pin.revision).toBe(replacement);
         expect(selected.change.evidence).toHaveLength(1);
         expect(selected.change.candidates).toHaveLength(2);
         expect(git(directory, "bundle", "list-heads", bundle, "HEAD")).toBe(
-          head + " HEAD",
+          replacement + " HEAD",
         );
         f.heads.set(guide, null);
         const second = join(directory, "other.bundle");
         const refusal = yield* Effect.flip(
-          selectGithub(binding, selected, action(second)),
+          selectGithub(binding, selected, action(second), replacement),
         );
         expect(refusal).toMatchObject({ phase: "changed" });
         const refreshed = yield* refreshGithub(binding, selected);
         expect(refreshed.activeSelection).toBeNull();
         expect(refreshed.change.selections).toHaveLength(1);
+        f.heads.set(guide, replacement);
+        const restored = yield* refreshGithub(binding, refreshed);
+        expect(restored.activeSelection).toBeNull();
         expect(f.state.grants).toBe(1);
         expect(existsSync(second)).toBe(false);
       }).pipe(Effect.provide(Layer.merge(f.layer, transport)));

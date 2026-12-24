@@ -1,6 +1,10 @@
 import { Config, Console, Effect, Layer, Schema } from "effect";
 
-import { PlanError, ProposalRevision } from "../preview-plan/index.ts";
+import {
+  PlanError,
+  ProposalRevision,
+  Revision,
+} from "../preview-plan/index.ts";
 import { ArtifactsGitTransport } from "./artifacts-git.ts";
 import { SelectAction } from "./change-selection.ts";
 import { githubAppLayer } from "./github-app.ts";
@@ -78,11 +82,16 @@ const execute = Effect.fn("githubChange.execute")(function* (
     return yield* refreshGithub(binding, workspace);
   if (command === "push" && rest.length === 2 && rest[0] && rest[1])
     return yield* receive(binding, workspace, rest[0], rest[1]);
+  const [candidate, reviewed, ...decision] = rest;
+  const revision = yield* Schema.decodeUnknownEffect(Revision)(reviewed).pipe(
+    Effect.mapError(invalid),
+  );
   const action = yield* Schema.decodeUnknownEffect(SelectAction)([
     command,
-    ...rest,
+    candidate,
+    ...decision,
   ]).pipe(Effect.mapError(invalid));
-  return yield* selectGithub(binding, workspace, action);
+  return yield* selectGithub(binding, workspace, action, revision);
 });
 
 export const githubChangeCommand = Effect.fn("cli.githubChange")(function* (

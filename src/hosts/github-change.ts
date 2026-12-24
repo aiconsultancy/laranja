@@ -233,6 +233,7 @@ export const selectGithub = Effect.fn("githubChange.select")(function* (
   binding: Binding,
   workspace: Workspace,
   action: typeof SelectAction.Type,
+  reviewedRevision: typeof Revision.Type,
 ) {
   const plan = yield* checkedPlan(binding, workspace.change);
   const candidate = plan.candidates.find((c) => c.candidateId === action[1]);
@@ -240,6 +241,7 @@ export const selectGithub = Effect.fn("githubChange.select")(function* (
   if (
     !candidate ||
     !pin ||
+    pin.revision !== reviewedRevision ||
     pin.revision === pin.base ||
     !workspace.change.candidates.some(
       (c) => c.candidateId === action[1] && c.available,

@@ -22,9 +22,9 @@ Use this path when contributors already work in GitHub. Compare two branches aga
 }
 ```
 
-The operator owns this configuration and a private receipt directory. Run the [compiled CLI](../README.md#try-a-local-preview-plan) with Git on PATH. The adapter verifies the installation, suspension state and owner before asking GitHub for a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app). It checks the returned permissions and repository list before reading code. New operations get fresh grants and retire them after use. An expired ref read can restart once with a fresh grant. A rate limit or permission refusal stops the operation. The [public site importer](install-previews.md#optional-github-authentication) has separate settings and never receives the App grant.
+The operator owns this configuration and a private receipt directory. Run the [compiled CLI](../README.md#try-a-local-preview-plan) with Git on PATH. The adapter verifies the installation, suspension state and owner before asking GitHub for a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app). It checks the returned permissions and repository list before reading code. New operations get fresh grants and retire them after use. An expired ref read can restart once with a fresh grant. An explicit 401, 403 or 429 stops the operation even at expiry. Keep the operator clock synchronised. The [public site importer](install-previews.md#optional-github-authentication) has separate settings and never receives the App grant.
 
-If a token request times out or returns an unreadable grant, GitHub may have issued a token that the CLI cannot revoke. Stop automatic retries. Check the App installation and allow any outstanding token to expire before resuming. For an urgent incident, the installation owner can suspend access after assessing the impact on other users.
+If a token request times out, returns an unreadable grant or the process is killed mid-request, GitHub may have issued a token that the CLI cannot revoke. Stop automatic retries. Check the App installation and allow any outstanding token to expire before resuming. GitHub installation tokens last one hour. For an urgent incident, the installation owner can suspend access after assessing the impact on other users.
 
 ## Compare existing branches
 
@@ -58,7 +58,7 @@ An existing receiver can pass a saved [GitHub webhook](https://docs.github.com/e
 laranja change github push observed.json headers.json body.bin > next.json
 ```
 
-The signature covers the raw body. Matching pushes trigger a fresh read of the connected branches. The receiver never chooses the commit from the payload. Save the receipt atomically before acknowledging the delivery. Keep the previous receipt on failure. Retry transient errors after backoff. The last 256 accepted delivery IDs and body digests survive a restart.
+The signature covers the raw body. Matching pushes trigger a fresh read of the connected branches. The receiver never chooses the commit from the payload. Save the receipt atomically before acknowledging the delivery. Keep the previous receipt on failure. Check the reported cause before retrying. Back off on transient read errors. If any branch diverges or GitHub redirects a renamed branch, the comparison stops. Restore the branch to a descendant of the base or archive the receipt and reopen the comparison with the remaining branches. The last 256 accepted delivery IDs and body digests survive a restart.
 
 - `updated` means a candidate observation changed. Check the new revision and any stale review.
 - `unchanged` means the current refs were already recorded.
@@ -68,14 +68,14 @@ No webhook dispatches a build or a release. Use `refresh` after a gap, when a re
 
 ## Select and export
 
-After inspecting both implementations, record the reviewer, reason and actual outcome evidence. The example uses the polling receipt. Substitute `next.json` if you processed the push.
+When reviewing, save the full commit SHA from the candidate’s `revision` in the receipt you inspected. Set `REVIEWED_SHA` to that value. Supply it even if a newer receipt arrived. If it differs, inspect the replacement commit before giving it fresh evidence. Record the reviewer, reason and actual outcome evidence.
 
 ```sh
-laranja change github select observed.json guide sam \
+laranja change github select observed.json guide "$REVIEWED_SHA" sam \
   "The guide covers a second device" "The tester found the resume instructions" \
   selected.bundle > selected.json
 git clone --no-checkout selected.bundle recovered
 git -C recovered rev-parse HEAD
 ```
 
-The CLI rechecks the branches before and after the read-only export. It verifies the fetched branch, commit and ancestry. Compare the recovered revision with `activeSelection.pin.revision`. Treat a bundle left behind after a failed command as unconfirmed. Verify any reported revocation failure in GitHub before retrying. Reviewer and contributor labels are operator-supplied attribution. The local receipt relies on operator trust. Team approval requires separate authentication. It carries no deployment permissions.
+The CLI rechecks the branches before and after the read-only export. It verifies the fetched branch, commit and ancestry. Compare the recovered revision with `activeSelection.pin.revision`. Treat a bundle left behind after a failed command as unconfirmed. If revocation fails, follow the same expiry precautions as for an unconfirmed token request. Reviewer and contributor labels are operator-supplied attribution. The local receipt relies on operator trust. Team approval requires separate authentication. It carries no deployment permissions.

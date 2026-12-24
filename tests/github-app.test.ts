@@ -308,7 +308,11 @@ test("rejects unrelated ancestry and a premature 401 without reminting", () =>
 test("reports a possibly issued token if the grant cannot be recovered", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const response of [{ status: 201, body: {} }, { status: 502 }]) {
+      for (const response of [
+        { status: 201, body: {} },
+        { status: 200 },
+        { status: 502 },
+      ]) {
         let flagged = false;
         const provider = fixture(({ path }, normal) =>
           Effect.succeed(path === issuePath ? response : normal),
@@ -331,6 +335,40 @@ test("reports a possibly issued token if the grant cannot be recovered", () =>
         ]);
       }
     }),
+  ));
+
+test("a signal during a stalled token request waits for the deadline and reports uncertainty", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      let flagged = false;
+      const provider = fixture(({ path }, normal) =>
+        path === issuePath
+          ? Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Effect.never),
+            )
+          : Effect.succeed(normal),
+      );
+      const worker = yield* read().pipe(
+        Effect.provide(provider.layer),
+        Effect.provideService(
+          CleanupFailed,
+          Effect.sync(() => {
+            flagged = true;
+          }),
+        ),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      const stop = yield* Fiber.interrupt(worker).pipe(Effect.forkChild);
+      yield* TestClock.adjust("11 seconds");
+      yield* Fiber.join(stop);
+      expect(flagged).toBe(true);
+      expect(provider.requests.map(({ path }) => path)).toEqual([
+        jwtPath,
+        issuePath,
+      ]);
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 function expiringLease(status?: number) {
