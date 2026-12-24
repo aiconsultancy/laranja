@@ -61,24 +61,48 @@ export const rehearse = Effect.fnUntraced(function* (
     const proof = yield* encode(site.proof);
     yield* Effect.promise(() => bucket.put("verified/" + site.evidence, proof));
   }
+  const first = {
+    generation: 16,
+    current: prior.digest,
+    previous: null,
+    currentEvidence: prior.evidence,
+  };
+  const earlier = yield* Schema.decodeEffect(Target)({
+    scope,
+    operation: "earlier",
+    generation: first.generation,
+    plan: {
+      kind: "static",
+      release: prior.digest,
+      id: prior.fact.promotionId,
+      evidence: prior.evidence,
+    },
+  });
+  const switchPilot = Effect.fnUntraced(function* (
+    previous: typeof Target.Type | null,
+    next: typeof Target.Type,
+  ) {
+    expect(yield* advance(bucket, previous, next, false, Effect.void)).toBe(
+      "ready",
+    );
+    const ns = yield* host.provider;
+    const body = yield* encode({ previous, target: next });
+    const boot = yield* Effect.promise(() =>
+      ns
+        .get(ns.idFromName(scope))
+        .fetch("https://provider.test/", { method: "POST", body }),
+    );
+    expect(boot.status).toBe(200);
+  });
   const original = yield* encode(state);
-  const old = yield* Effect.promise(() => bucket.put("release", original));
-  expect(yield* advance(bucket, null, applied, false, Effect.void)).toBe(
-    "ready",
-  );
-  const ns = yield* host.provider;
-  const body = yield* encode({ previous: null, target: applied });
-  const boot = yield* Effect.promise(() =>
-    ns
-      .get(ns.idFromName(scope))
-      .fetch("https://provider.test/", { method: "POST", body }),
-  );
-  expect(boot.status).toBe(200);
+  const bytes = yield* encode(first);
+  const firstWrite = yield* Effect.promise(() => bucket.put("release", bytes));
+  yield* switchPilot(null, earlier);
   const operator = "user:owner";
   const agent = "service:bot.access";
   const runner = "service:runner.access";
   const observer = "service:observer.access";
-  let selected: typeof Target.Type = applied;
+  let selected: typeof Target.Type = earlier;
   const move = Effect.fnUntraced(function* (
     instruction: unknown,
     who: string = operator,
@@ -109,6 +133,22 @@ export const rehearse = Effect.fnUntraced(function* (
   });
   const request = (epoch: string) =>
     post(agent, { action: "Request", target }, scope, epoch);
+  const pause = { _tag: "Pause", scope, epoch: 1 };
+  yield* step(
+    { _tag: "Import", scope, original: first, expected: first },
+    { writer: "pilot", epoch: 1, pointer: first },
+  );
+  // A final in-flight pilot write wins before its former ETag can be fenced.
+  const old = yield* Effect.promise(() =>
+    bucket.put("release", original, {
+      onlyIf: { etagMatches: firstWrite.etag },
+    }),
+  );
+  if (!old) return yield* Effect.die("pilot write lost");
+  expect((yield* move(pause)).status).toBe(409);
+  expect((yield* request("3")).status).toBe(409);
+  yield* switchPilot(earlier, applied);
+  selected = applied;
   const start = { _tag: "Import", scope, original: state, expected: state };
   expect((yield* move(start, agent)).status).toBe(403);
   expect(
@@ -116,7 +156,6 @@ export const rehearse = Effect.fnUntraced(function* (
   ).toBe(409);
   yield* step(start, { writer: "pilot", epoch: 1, pointer: state });
   expect((yield* request("1")).status).toBe(409);
-  const pause = { _tag: "Pause", scope, epoch: 1 };
   yield* step(pause, { writer: "paused", epoch: 2 });
   expect((yield* request("2")).status).toBe(409);
   expect(
@@ -219,8 +258,8 @@ export const rehearse = Effect.fnUntraced(function* (
     provider.get(provider.idFromName(scope)).fetch("https://provider.test/"),
   );
   expect(yield* Effect.promise<unknown>(() => result.json())).toEqual({
-    attempts: 2,
-    switches: 2,
+    attempts: 3,
+    switches: 3,
     target: live,
   });
 });

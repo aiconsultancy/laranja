@@ -33,6 +33,8 @@ const Order = Schema.Struct({
 });
 const conflict = () => deny(409);
 const exact = Schema.toEquivalence(Target);
+const samePointer = Schema.toEquivalence(State);
+export const hasImport = (kv: SyncKvStorage) => kv.get(backup) !== undefined;
 const encodePointer = Schema.encodeEffect(Schema.fromJsonString(State));
 const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), {
   onExcessProperty: "error",
@@ -40,6 +42,8 @@ const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), {
 const key = "release";
 const backup = "migration:source";
 const Source = Schema.Struct({
+  instruction: HandoverInstruction.cases.Import,
+  target: Target,
   etag: Schema.NonEmptyString,
   version: Schema.NonEmptyString,
 });
@@ -69,7 +73,12 @@ export const checkWriter = Effect.fnUntraced(function* (
   request: Request,
   scope: typeof Scope.Type,
 ) {
-  if (bindings.HANDOVER === undefined && currentHandover(kv) === null) return;
+  if (
+    bindings.HANDOVER === undefined &&
+    currentHandover(kv) === null &&
+    !hasImport(kv)
+  )
+    return;
   const epoch = Schema.decodeUnknownOption(Schema.fromJsonString(Epoch))(
     request.headers.get("X-Laranja-Epoch"),
   );
@@ -125,6 +134,9 @@ export const migrate = Effect.fnUntraced(function* (
   if (instruction._tag === "Import") {
     const { original } = instruction;
     if (
+      before !== null ||
+      kv.get("state") !== undefined ||
+      !samePointer(original, instruction.expected) ||
       original.current === null ||
       target.generation !== Generation.make(original.generation) ||
       target.plan.release !== ReleaseId.make(original.current) ||
@@ -136,56 +148,95 @@ export const migrate = Effect.fnUntraced(function* (
       Effect.mapError(conflict),
     );
     yield* recheck;
-    return storage.transactionSync(() => {
-      const response = handover(kv, instruction);
-      if (before === null && response.ok) {
-        kv.put("applied", target);
-        kv.put(
-          backup,
-          Source.make({ etag: pilot.etag, version: pilot.version }),
-        );
-      }
-      return response;
-    });
+    // Import is a comparison, never a grant. A newer pilot snapshot can
+    // replace this staged input until its exact version has been fenced.
+    kv.put(
+      backup,
+      Source.make({
+        instruction,
+        target,
+        etag: pilot.etag,
+        version: pilot.version,
+      }),
+    );
+    return Response.json(
+      { writer: "pilot", epoch: 1, pointer: original },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   }
   const source = readSource(kv);
-  if (
-    !source ||
-    !before ||
-    !Schema.is(Target)(applied) ||
-    !exact(applied, target)
-  )
+  if (!source) return conflict();
+  if (instruction._tag === "Pause" && before === null) {
+    if (
+      instruction.epoch !== 1 ||
+      !exact(target, source.target) ||
+      kv.get("state") !== undefined
+    )
+      return conflict();
+    yield* verifyPilot(bindings.STORE, source.instruction.original).pipe(
+      Effect.mapError(conflict),
+    );
+    // Fence the pilot first. A lost comparison leaves it authoritative and
+    // a lost reply can resume with this exact marker after a restart.
+    if (pilot.text !== marker(source)) {
+      if (pilot.version !== source.version || pilot.etag !== source.etag)
+        return conflict();
+      yield* recheck;
+      const saved = yield* Effect.tryPromise({
+        try: () =>
+          bindings.STORE.put(key, marker(source), {
+            onlyIf: { etagMatches: source.etag },
+          }),
+        catch: conflict,
+      });
+      if (!saved) return conflict();
+    }
+    yield* recheck;
+    return yield* Effect.try({
+      try: () =>
+        storage.transactionSync(() => {
+          if (!handover(kv, source.instruction).ok) throw conflict();
+          kv.put("applied", target);
+          const result = handover(kv, instruction);
+          if (!result.ok) throw conflict();
+          return result;
+        }),
+      catch: conflict,
+    });
+  }
+  if (!before || !Schema.is(Target)(applied) || !exact(applied, target))
     return conflict();
   const candidate = idlePointer(kv, scope);
   if (!candidate) return conflict();
   yield* verifyPilot(bindings.STORE, candidate).pipe(Effect.mapError(conflict));
-  const fence = marker(source);
-  const paused = pilot.text === fence;
-  if (
-    instruction._tag === "Pause" &&
-    !paused &&
-    (pilot.version !== source.version || pilot.etag !== source.etag)
-  )
-    return conflict();
-  if (instruction._tag === "Activate" && !paused) return conflict();
+  const paused = pilot.text === marker(source);
+  if (instruction._tag !== "Restore" && !paused) return conflict();
   if (instruction._tag === "Restore" && !paused && before.writer !== "pilot")
     return conflict();
 
   // Close the SQLite gate first. On interruption the same instruction can
   // finish the conditional write, with both sides refusing new releases.
   yield* recheck;
-  const response = storage.transactionSync(() => handover(kv, instruction));
-  if (!response.ok || instruction._tag === "Activate") return response;
+  const response = storage.transactionSync(() => {
+    const latest = idlePointer(kv, scope);
+    const serving = kv.get("applied");
+    if (
+      !latest ||
+      !samePointer(latest, candidate) ||
+      !Schema.is(Target)(serving) ||
+      !exact(serving, target)
+    )
+      return conflict();
+    return handover(kv, instruction);
+  });
+  if (!response.ok || instruction._tag !== "Restore") return response;
   const after = currentHandover(kv);
   if (!after || after.epoch !== instruction.epoch + 1) return conflict();
   // Import accepts canonical pilot bytes. A trailing newline on restoration
   // also fences delayed ETag writes when no promotion occurred.
-  const desired =
-    instruction._tag === "Pause"
-      ? fence
-      : (yield* encodePointer(after.pointer)) + "\n";
+  const desired = (yield* encodePointer(after.pointer)) + "\n";
   if (pilot.text === desired) return response;
-  if (instruction._tag === "Restore" && !paused) return conflict();
+  if (!paused) return conflict();
   yield* recheck;
   const saved = yield* Effect.tryPromise({
     try: () =>

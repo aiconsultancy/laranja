@@ -227,7 +227,7 @@ ${compileCli}`;
 function dockerfile({ dependencies, profile }: Inputs) {
   const root = `FROM ${image}\nWORKDIR /work\nRUN ${dependencies}${install}\n`;
   return profile === "coordinator"
-    ? `${root}WORKDIR /work/${coordinatorRoot}\nRUN ${install}\nWORKDIR /work\n`
+    ? `${root}WORKDIR /work/${coordinatorRoot}\nRUN cp /work/bunfig.toml . && ${install}\nWORKDIR /work\n`
     : root;
 }
 

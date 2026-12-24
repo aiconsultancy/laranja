@@ -13,7 +13,12 @@ import {
   type Session,
 } from "./authority.ts";
 import { Change, Environment } from "./environment.ts";
-import { checkWriter, migrate, type TrustedBindings } from "./migration.ts";
+import {
+  checkWriter,
+  hasImport,
+  migrate,
+  type TrustedBindings,
+} from "./migration.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
@@ -132,7 +137,11 @@ const run = Effect.fnUntraced(function* (
   const { storage } = ctx;
   const { kv } = storage;
   if (kv.get("state") === undefined) {
-    if (bindings.HANDOVER !== undefined || intent.action !== "Request")
+    if (
+      bindings.HANDOVER !== undefined ||
+      hasImport(kv) ||
+      intent.action !== "Request"
+    )
       return deny(409);
     const fresh = storage.transactionSync(() =>
       seed(kv, scope, initialState, true),
