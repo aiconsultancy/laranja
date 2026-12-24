@@ -1,16 +1,20 @@
 import { DateTime, Effect, Option, Schema } from "effect";
 import { Html, HtmlServer } from "effect/ui/html";
 
+import {
+  changeLookupStyle,
+  comparisonContent,
+  comparisonStyle,
+  type Tags,
+} from "./dashboard-changes.ts";
 import { style } from "./dashboard-style.ts";
 import { GithubRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
+import { Comparison } from "./hosted-change.ts";
 import { Recent, Receipt, Command } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
 
 type Preview = (typeof Handover.Type.previews)[number];
-// Keep the experimental Effect UI 4.2.1 tag vocabulary local to these render helpers.
-// oxlint-disable-next-line effecttsgo/experimental-api-usage
-type Tags = Html.Tags<never>;
 type ReleaseAction = Extract<
   typeof Command.Type,
   { action: "promote" | "rollback" }
@@ -251,11 +255,14 @@ function previewRow(
 const Workspace = Schema.Union([Handover, Recent]);
 export const dashboardEntries = (data: typeof Workspace.Type) =>
   "previews" in data ? data.previews : data;
-const Props = Schema.Struct({
-  data: Workspace,
-  sources: Source.pipe(Schema.NullOr, Schema.Array),
-  canImport: Schema.Boolean,
-});
+const Props = Schema.Union([
+  Schema.Struct({
+    data: Workspace,
+    sources: Source.pipe(Schema.NullOr, Schema.Array),
+    canImport: Schema.Boolean,
+  }),
+  Comparison,
+]);
 // Effect UI 4.2.1 is experimental. Recheck this server-only boundary on upgrade.
 // oxlint-disable-next-line effecttsgo/experimental-api-usage
 const Status = Html.component({
@@ -267,6 +274,7 @@ const Status = Html.component({
   init: () => null,
   update: ($) => $.model,
   view: (h) => {
+    if ("proposal" in h.props) return comparisonContent(h, h.props);
     const { data, sources, canImport } = h.props;
     const entries = dashboardEntries(data);
     return h.div(
@@ -346,9 +354,21 @@ function connectPanel() {
  <div class="example"><p><strong class="example-label">Welcome example</strong><br><code>${welcomeRepository} · ${welcomeRoot}</code></p>
  ${snapshotForm(welcomeRepository, welcomeRoot, "Try the example")}</div></div>`;
 }
-function page(title: string, content: string, status = 200, canPost = false) {
+const changeLookup = `<div class="connect change-lookup" aria-labelledby="change-lookup-title">
+ <h2 id="change-lookup-title">Open a Change</h2>
+ <form method="get" action="/p/changes"><div class="import-fields">
+ <label for="change-id">Change ID<input id="change-id" name="changeId" spellcheck="false" autocapitalize="none" maxlength="64" required></label>
+ <button class="secondary">Open Change</button></div></form></div>`;
+
+function page(
+  title: string,
+  content: string,
+  status = 200,
+  canPost = false,
+  extraStyle = "",
+) {
   return new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · Laranja</title><style>${style}</style></head>
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · Laranja</title><style>${style}${extraStyle}</style></head>
  <body><main><header><strong>Laranja</strong><span>Private workspace</span></header>${content}</main></body></html>`,
     {
       status,
@@ -365,17 +385,27 @@ function page(title: string, content: string, status = 200, canPost = false) {
 }
 type Imports = {
   readonly canImport: boolean;
+  readonly changes?: boolean;
   readonly sources: ReadonlyMap<
     typeof Receipt.Type,
     typeof GithubRepository.Type
   >;
 };
 
+function renderWorkspace(props: typeof Props.Type) {
+  // Serve static markup only. Recheck this experimental renderer on Effect upgrades.
+  // oxlint-disable-next-line effecttsgo/experimental-api-usage
+  return HtmlServer.renderToHtml(Status, props, { budget: 0 });
+}
+
 export const dashboard = Effect.fn("dashboard.render")(function* (
   data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
-  { canImport, sources }: Imports = { canImport: false, sources: new Map() },
+  { canImport, changes, sources }: Imports = {
+    canImport: false,
+    sources: new Map(),
+  },
 ) {
   const entries = dashboardEntries(data);
   const seen = new Set<string>();
@@ -387,13 +417,11 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     seen.add(id);
     return { repository, refresh };
   });
-  // Serve static markup only. Recheck this experimental renderer on Effect upgrades.
-  // oxlint-disable-next-line effecttsgo/experimental-api-usage
-  const { html, failures } = yield* HtmlServer.renderToHtml(
-    Status,
-    { data, sources: origins, canImport },
-    { budget: 0 },
-  );
+  const { html, failures } = yield* renderWorkspace({
+    data,
+    sources: origins,
+    canImport,
+  });
   if (failures.length || !html)
     return page(
       "Release status unavailable",
@@ -406,14 +434,73 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   return page(
     "Change previews",
     `<section><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div><a href="/p/">Refresh ↻</a></section>
+ ${changes ? changeLookup : ""}
  ${canImport ? connect : ""}
  ${html}
  ${runner === undefined ? "" : runnerPanel(runner, time)}
  <footer>Last 12 submissions · Links expire 24 hours after issue</footer>`,
     200,
     true,
+    changes ? changeLookupStyle : "",
   );
 });
+
+export const comparisonPage = Effect.fn("dashboard.comparison")(function* (
+  view: typeof Comparison.Type,
+) {
+  const { html, failures } = yield* renderWorkspace(view);
+  if (failures.length || !html) return comparisonError(503);
+  return page(
+    "Change review",
+    html,
+    200,
+    view.candidates.some(({ nextActions }) => nextActions.length > 0),
+    comparisonStyle,
+  );
+});
+
+export function comparisonError(
+  status: number,
+  changeId?: typeof Comparison.Type.proposal.changeId,
+) {
+  const messages: Readonly<Record<number, readonly [string, string]>> = {
+    400: [
+      "Check the Change request",
+      "Enter a valid Change ID or reopen the Change before submitting a decision.",
+    ],
+    403: [
+      "Access denied",
+      "Check your project permissions before trying again.",
+    ],
+    404: ["Change unavailable", "Check the Change ID and your project access."],
+    409: [
+      "Change review is stale",
+      "Reopen the Change to check the latest revision, approvals and available actions.",
+    ],
+    412: [
+      "Change review is stale",
+      "Reopen the Change to check the latest revision, approvals and available actions.",
+    ],
+    422: [
+      "Check the Change decision",
+      "Reopen the Change and give a reason between 1 and 1,024 characters.",
+    ],
+  };
+  const [title, message] = messages[status] ?? [
+    "Change review unavailable",
+    "Reopen the Change to check its current state before trying again.",
+  ];
+  const reopen =
+    status === 409 && changeId
+      ? `<a class="primary" href="/p/changes?changeId=${encodeURIComponent(changeId)}">Reload Change</a>`
+      : "";
+  return page(
+    title,
+    `<div class="result"><h1>${title}</h1><p>${message}</p><div class="links">${reopen}<a href="/p/">Back to dashboard</a></div></div>`,
+    status,
+  );
+}
+
 export function importError(status: number, message: string) {
   return page(
     "Repository connection failed",

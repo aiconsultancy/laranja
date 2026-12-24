@@ -18,7 +18,9 @@ The [native Change CLI](native-changes.md) keeps a scoped proposal, alternatives
 
 The TypeScript gateway runs on a Cloudflare Worker. It uses Effect UI to render production status and preview rows on the server at `/p/`. The page shell, import form and runner panel retain their script-free HTML templates. With preview read and production status, the dashboard, CLI and MCP share one Effect Schema for the static site [release handover](automatic-previews.md#hand-a-preview-to-another-reviewer). Preview-only readers see no production data. The handover adds no writes. The gateway still checks each release command before changing traffic.
 
-MCP can list and import previews, read the handover and inspect and request runner updates. It cannot yet promote or roll back applications. The local [proposal](changes.md) and hosted receipt capture only part of the end-to-end journey. Hosted candidate selection, independent observation and durable event replay remain open. The public bootstrap is a [launcher](bootstrap.md), with independent installation and recovery still to prove.
+With an explicit project scope, the [hosted Change coordinator](hosted-changes.md) accepts an operator report from either source adapter. Effect UI, CLI and MCP compare the same pins, approve a revision and let a different principal select it. One conditional R2 journal serialises each Change independently of the environment release decision. Reports are snapshots. A moved head becomes stale on the next sync. Source polling, proposal amendments and linking the selected revision to an integration build remain open.
+
+MCP can also list and import previews, read the handover and inspect and request runner updates. It cannot yet promote or roll back applications. The local [proposal](changes.md) and hosted receipt capture only part of the end-to-end journey. Independent observation and durable event replay remain open. The public bootstrap is a [launcher](bootstrap.md), with independent installation and recovery still to prove.
 
 ## Target architecture
 

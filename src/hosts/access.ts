@@ -6,6 +6,7 @@ import {
   type JWTPayload,
 } from "jose";
 
+import { ChangeScope } from "../preview-plan/index.ts";
 import { Principal } from "../release/index.ts";
 import type { WireCommand } from "./release.ts";
 
@@ -27,6 +28,7 @@ export const Policy = Schema.Struct({
   audience: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)).pipe(
     Schema.brand("AccessAudience"),
   ),
+  changeScope: Schema.optionalKey(ChangeScope),
   runner: Schema.optionalKey(Principal),
   verifiers: Principal.pipe(Schema.Array, Schema.optionalKey),
   members: Schema.Array(Schema.Struct({ principal: Principal, team: Team })),
@@ -133,6 +135,13 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const grants = grantsFor(who);
     return {
       principal: who,
+      changeScope: policy.changeScope,
+      issuer,
+      audience,
+      canApproveChange: (id: typeof Principal.Type) =>
+        grantsFor(id).some((g) => g.preview === "Admin"),
+      canSelectChange: (id: typeof Principal.Type) =>
+        grantsFor(id).some((g) => allows(g, "preview")),
       controller:
         policy.runner === who &&
         who.startsWith("service:") &&

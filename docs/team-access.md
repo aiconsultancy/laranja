@@ -43,6 +43,8 @@ An action must be authorised by one team. Grants from different teams cannot be 
 
 Omitting `verifiers` disables registration and promotion. The default Terraform preview install intentionally grants neither. Use [the optional Terraform release identities](install-previews.md#enable-verified-promotion) or manage the verifier and administrator in the Access application and your protected Worker policy yourself. Removing a verifier from `verifiers` blocks new promotions using that identity’s evidence while the grant is absent. Restoring it can reactivate unexpired evidence at the same generation. After compromise, revoke the credential and grant, then provision a different principal. Revoking a login alone does not remove a policy grant.
 
+For [hosted Changes](hosted-changes.md), explicitly bind one project with `changeScope`. All preview readers can compare. Preview Admin can report and approve. A different preview Developer or Admin can select. Keep source authority away from build jobs.
+
 ## Use it
 
 Open a preview link in the browser and sign in through Access. For the compiled CLI set `LARANJA_ORIGIN` to the exact trusted HTTPS origin without a path or trailing slash. Check it before supplying credentials. Never source the origin or secrets from candidate code.

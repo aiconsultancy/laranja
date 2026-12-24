@@ -23,8 +23,11 @@ import {
   sameReceipt,
 } from "../release/index.ts";
 import { verifier } from "./access.ts";
+import { coordinateChange } from "./change-coordinator.ts";
 import {
   dashboard,
+  comparisonPage,
+  comparisonError,
   dashboardEntries,
   releaseError,
   importError,
@@ -46,6 +49,7 @@ import {
   handoverPreview,
   type Handover,
 } from "./handover.ts";
+import { ChangeQuery, ChangeWrite, ChangeDecision } from "./hosted-change.ts";
 import {
   bundleDigest,
   hash,
@@ -579,23 +583,12 @@ const readHandover = Effect.fn("gateway.handover")(function* (
   };
   return result;
 });
-const form = Effect.fn("gateway.form")(function* (
+const boundedBody = Effect.fn("gateway.boundedBody")(function* (
   request: Request,
   limit: number,
 ) {
   const size = Number(request.headers.get("content-length"));
-  if (
-    request.headers.get("Origin") !== new URL(request.url).origin ||
-    request.headers.get("Sec-Fetch-Site") !== "same-origin"
-  )
-    return yield* Effect.fail(error(403));
-  if (
-    request.headers.get("Content-Type") !==
-      "application/x-www-form-urlencoded" ||
-    !Number.isSafeInteger(size) ||
-    size <= 0 ||
-    size > limit
-  )
+  if (!Number.isSafeInteger(size) || size <= 0 || size > limit)
     return yield* Effect.fail(error(400));
   const body = request.body;
   if (!body) return yield* Effect.fail(error(400));
@@ -614,7 +607,89 @@ const form = Effect.fn("gateway.form")(function* (
     },
   );
   if (used !== size) return yield* Effect.fail(error(400));
-  return new URLSearchParams(new TextDecoder().decode(bytes));
+  return new TextDecoder().decode(bytes);
+});
+const form = Effect.fn("gateway.form")(function* (
+  request: Request,
+  limit: number,
+) {
+  if (
+    request.headers.get("Origin") !== new URL(request.url).origin ||
+    request.headers.get("Sec-Fetch-Site") !== "same-origin"
+  )
+    return yield* Effect.fail(error(403));
+  if (
+    request.headers.get("Content-Type") !== "application/x-www-form-urlencoded"
+  )
+    return yield* Effect.fail(error(400));
+  return new URLSearchParams(yield* boundedBody(request, limit));
+});
+const changeRequest = Effect.fn("gateway.change")(function* (
+  request: Request,
+  store: Store,
+  actor: Actor,
+  html: boolean,
+) {
+  const url = new URL(request.url);
+  if (!actor.changeScope) return error(404);
+  if (request.method === "GET") {
+    const query = Schema.decodeUnknownOption(ChangeQuery)({
+      changeId: url.searchParams.get("changeId"),
+    });
+    if (query._tag === "None" || url.searchParams.size !== 1) return error(400);
+    const view = yield* coordinateChange(store, actor, query.value);
+    return html ? yield* comparisonPage(view) : json(view);
+  }
+  if (request.method !== "POST") return error(405);
+  const strict = { onExcessProperty: "error" } as const;
+  if (html) {
+    const params = yield* form(request, 16384);
+    const expected = params.get("expected") ?? "";
+    if (params.size !== 6 || !/^[1-9][0-9]*$/.test(expected)) return error(400);
+    const command = Schema.decodeUnknownOption(ChangeDecision)(
+      { ...Object.fromEntries(params), expected: Number(expected) },
+      strict,
+    );
+    if (command._tag === "None") return error(400);
+    const result = yield* coordinateChange(store, actor, command.value).pipe(
+      Effect.catch((failure) => Effect.succeed(failure)),
+    );
+    if (result instanceof Response)
+      return comparisonError(result.status, command.value.changeId);
+    return new Response(null, {
+      status: 303,
+      headers: {
+        ...headers,
+        Location: "/p/changes?changeId=" + command.value.changeId,
+      },
+    });
+  }
+  return yield* changeCommand(request, store, actor);
+});
+const changeCommand = Effect.fn("gateway.changeCommand")(function* (
+  request: Request,
+  store: Store,
+  actor: Actor,
+) {
+  const strict = { onExcessProperty: "error" } as const;
+  const origin = request.headers.get("Origin");
+  if (
+    request.headers.get("X-Laranja-Command") !== "1" ||
+    (origin !== null && origin !== new URL(request.url).origin)
+  )
+    return error(403);
+  if (
+    request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !==
+    "application/json"
+  )
+    return error(415);
+  const body = yield* boundedBody(request, 128 * 1024);
+  const command = Schema.decodeOption(Schema.fromJsonString(ChangeWrite))(
+    body,
+    strict,
+  );
+  if (command._tag === "None") return error(400);
+  return json(yield* coordinateChange(store, actor, command.value));
 });
 const submit = Effect.fn("gateway.submit")(function* (
   request: Request,
@@ -745,6 +820,9 @@ export function gateway(
       canReadReleaseView(actor)
         ? readHandover(env.STORE, actor, new URL(request.url))
         : undefined,
+      actor.changeScope
+        ? (input) => coordinateChange(env.STORE, actor, input)
+        : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -785,6 +863,20 @@ export function gateway(
     if (!canReadReleaseView(actor)) return error(403);
     if (request.method !== "GET") return getMethodError();
     return json(yield* readHandover(env.STORE, actor, new URL(request.url)));
+  });
+  const changes = Effect.fn("gateway.changes")(function* (
+    request: Request,
+    env: Bindings,
+    html: boolean,
+  ) {
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    if (!actor.allowed("read")) return html ? comparisonError(403) : error(403);
+    const result = yield* changeRequest(request, env.STORE, actor, html).pipe(
+      Effect.catch((failure) => Effect.succeed(failure)),
+    );
+    return html && result.status >= 400 && !result.body
+      ? comparisonError(result.status)
+      : result;
   });
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
@@ -828,6 +920,7 @@ export function gateway(
       : undefined;
     return yield* dashboard(data, runner, yield* DateTime.now, {
       canImport,
+      changes: Boolean(actor.changeScope),
       sources: yield* sources(env.STORE, entries),
     });
   });
@@ -836,6 +929,8 @@ export function gateway(
     env: Bindings,
   ) {
     const path = new URL(request.url).pathname;
+    if (path === "/p/change" || path === "/p/changes")
+      return yield* changes(request, env, path === "/p/changes");
     if (path === "/p/handover") return yield* handoverRequest(request, env);
     if (path === "/p/gateway-version")
       return yield* versionRequest(request, env);

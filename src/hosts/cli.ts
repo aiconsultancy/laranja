@@ -17,10 +17,10 @@ import { changeCommand } from "./change.ts";
 import {
   cloud,
   fetchHandover,
+  gatewayControl,
   importPreview,
   release,
   previews,
-  runnerCall,
   verifySelf,
 } from "./cloud.ts";
 import { Version } from "./gateway-version.ts";
@@ -28,6 +28,7 @@ import { localGit } from "./git.ts";
 import { githubChangeCommand } from "./github-change-cli.ts";
 import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
+import { hostedChangeCommand } from "./hosted-change-cli.ts";
 import { encodeImportProposal } from "./import-site.ts";
 import { comparePreview, preview } from "./preview.ts";
 import {
@@ -37,7 +38,7 @@ import {
   verifyRecovery,
 } from "./recovery-pair.ts";
 import { Command } from "./release.ts";
-import { UpdateId } from "./runner.ts";
+import { RunnerCommand, RunnerStatus, UpdateId } from "./runner.ts";
 import { archiveSelf } from "./self-archive.ts";
 import {
   buildPair,
@@ -52,7 +53,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   "github-connection":
@@ -445,15 +446,37 @@ const isRunner = (command?: string) =>
   ["runner-status", "update-runner"].includes(command ?? "");
 const isGatewayCommand = (command?: string) =>
   gatewayCommands.includes(command ?? "");
+const runnerOutput = Effect.fn("cli.runnerOutput")(function* (
+  id?: typeof UpdateId.Type,
+) {
+  const unavailable = () => PlanError.make({ phase: "release" });
+  const body =
+    id === undefined
+      ? undefined
+      : yield* Schema.encodeEffect(Schema.fromJsonString(RunnerCommand))({
+          action: "request",
+          id,
+        }).pipe(Effect.mapError(unavailable));
+  const row = yield* gatewayControl("/p/runner", RunnerStatus, body).pipe(
+    Effect.mapError((error) =>
+      error.phase === "conflict" ? unavailable() : error,
+    ),
+  );
+  if (id && (row?.id !== id || row.phase !== "requested"))
+    return yield* unavailable();
+  return yield* Schema.encodeEffect(Schema.fromJsonString(RunnerStatus))(
+    row,
+  ).pipe(Effect.mapError(unavailable));
+});
 const runnerCommand = Effect.fn("cli.runner")(function* (
   args: readonly string[],
 ) {
   if (args[0] === "runner-status" && args.length === 1)
-    return yield* Console.log(yield* runnerCall());
+    return yield* Console.log(yield* runnerOutput());
   if (args[0] === "update-runner" && args.length === 2) {
     const id = Schema.decodeUnknownOption(UpdateId)(args[1]);
     if (id._tag === "None") return yield* invalid();
-    return yield* Console.log(yield* runnerCall(id.value));
+    return yield* Console.log(yield* runnerOutput(id.value));
   }
   return yield* invalid();
 });
@@ -487,25 +510,36 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   return yield* planCommand(args);
 });
 
-const connectedChange =
-  process.argv[2] === "change" && process.argv[3] === "github";
-const command = (
-  connectedChange
-    ? githubChangeCommand(process.argv.slice(4))
-    : process.argv[2] === "change"
-      ? changeCommand(process.argv.slice(3))
-      : main(process.argv.slice(2))
-).pipe(
+const isChange = process.argv[2] === "change";
+const hosted = isChange && process.argv[3] === "hosted";
+const hostedInstructions: Partial<typeof instructions> = {
+  conflict:
+    "The hosted decision was refused. Run laranja change hosted compare to check the current review, sequence and blockers.",
+  proposal:
+    "Supply a valid native or GitHub Change workspace with one proposal and between one and eight source candidates.",
+  release:
+    "Cannot confirm the hosted Change. Check LARANJA_ORIGIN, Access and gateway health. Compare the Change before retrying.",
+};
+const selectedCommand = () => {
+  if (!isChange) return main(process.argv.slice(2));
+  if (hosted) return hostedChangeCommand(process.argv.slice(4));
+  if (process.argv[3] === "github")
+    return githubChangeCommand(process.argv.slice(4));
+  return changeCommand(process.argv.slice(3));
+};
+const command = selectedCommand().pipe(
   Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
   Effect.as(0),
   Effect.catchTag("PlanError", (error) =>
-    Console.error(instructions[error.phase]).pipe(Effect.as(1)),
+    Console.error(
+      (hosted ? hostedInstructions[error.phase] : undefined) ??
+        instructions[error.phase],
+    ).pipe(Effect.as(1)),
   ),
 );
 
-process.exitCode =
-  process.argv[2] === "change"
-    ? await withChangeSignals(command, (program, signal) =>
-        Effect.runPromiseExit(program, { signal }),
-      )
-    : await Effect.runPromise(command);
+process.exitCode = isChange
+  ? await withChangeSignals(command, (program, signal) =>
+      Effect.runPromiseExit(program, { signal }),
+    )
+  : await Effect.runPromise(command);
