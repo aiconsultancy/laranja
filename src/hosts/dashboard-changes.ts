@@ -1,3 +1,4 @@
+import { DateTime, Option } from "effect";
 import type { Html } from "effect/ui/html";
 
 import type { Comparison } from "./hosted-change.ts";
@@ -149,6 +150,45 @@ function pinDetails(h: Tags, { pin }: Candidate) {
   );
 }
 
+function previewPanel(h: Tags, { pin, preview }: Candidate) {
+  if (!preview)
+    return h.p.class("change-notice").children("No verified preview yet.");
+  if (preview.status !== "verified")
+    return h.p
+      .class("change-notice")
+      .children(
+        preview.status === "stale"
+          ? "The source changed. Verify a preview of this revision."
+          : "The preview check is unavailable. Ask the verifier to check again.",
+      );
+  const { ticket, verifier } = preview;
+  const expiry = DateTime.make(ticket.expires).pipe(
+    Option.map(DateTime.formatIso),
+    Option.getOrElse(() => ""),
+  );
+  return h.div.class("change-preview").children(
+    h.a
+      .attr("href", "/p/" + ticket.key + "/")
+      .attr("aria-label", "Open private preview for " + pin.candidateId)
+      .children("Open private preview ↗"),
+    h.details(
+      h.summary("Static files verified"),
+      h.dl(
+        h.dt("Verifier"),
+        h.dd(verifier),
+        h.dt("Artefact SHA-256"),
+        h.dd(ticket.artifactDigest),
+        h.dt("Expires"),
+        h.dd(
+          h.time
+            .attr("datetime", expiry)
+            .children(expiry.slice(0, 16).replace("T", " ") + " UTC"),
+        ),
+      ),
+    ),
+  );
+}
+
 function candidateCard(h: Tags, view: View, candidate: Candidate) {
   const { pin, approval, approvalStatus, blockers, nextActions } = candidate;
   return h.article.class("change-candidate").children(
@@ -160,6 +200,7 @@ function candidateCard(h: Tags, view: View, candidate: Candidate) {
       ),
     h.p.class("change-revision").children(h.code(pin.revision.slice(0, 12))),
     h.p.class("change-description").children(pin.specification),
+    previewPanel(h, candidate),
     blockers.length
       ? h.ul
           .class("change-blockers")
@@ -285,6 +326,9 @@ export const comparisonStyle = `
 .change-candidate .change-pill.current,.change-pill.current{background:#e8f4ec;color:#246143}
 .change-candidate h3,.change-handover h3{min-width:0}.change-page dl{border-radius:8px}
 .change-revision{margin:4px 0 9px}.change-description{white-space:pre-wrap;color:#20221f}.change-prose{white-space:pre-wrap;font:inherit}
+.change-preview,.change-notice{margin:14px 0 10px;padding:12px 14px;border-radius:9px;font-size:14px}
+.change-preview{background:#edf6f1}.change-preview a,.change-preview summary{color:#20573e}.change-preview summary{padding-bottom:0}
+.change-notice{background:#f5f5f1;color:#575c56}
 .change-blockers{color:#863405;font-size:14px;margin:10px 0 5px}
 .change-action{margin-top:10px}.change-action summary{margin-top:8px;border:1px solid #f4caa7;border-radius:8px;padding:9px 13px;color:#863405;background:#fff2e6;font-weight:600;list-style:none}
 .change-action summary::-webkit-details-marker{display:none}.change-action summary:hover{background:#ffe5cb}.change-action label,.change-action textarea{display:block;width:100%;margin-bottom:8px}

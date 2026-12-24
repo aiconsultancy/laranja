@@ -28,6 +28,26 @@ The first report expects sequence zero. The CLI sends the Change with one propos
 
 The gateway **does not poll Git**. Treat the displayed revisions as the last report. Before deciding, have the operator refresh and sync again using the latest hosted sequence. Keep the updated workspace for the next refresh. Use `laranja change github refresh` for the GitHub App. A changed revision or availability needs a higher source generation, including a return to a previous commit. Moves between observations can go undetected. A refresh cannot rewrite the proposal, candidate list, contributor, specification, root, source alias or base. Use a separate Change for a different agreement in this pilot.
 
+## Verify a private preview
+
+Run the [automatic watcher](automatic-previews.md) against the candidate branch. In a separate trusted checkout of that exact revision, use the site's designated verifier with its own Access credentials. Check the latest comparison against the trusted source, including project, candidate, generation, full revision and proposal. Take the key from the watcher and the sequence and review digest from the comparison. Use the same proposal file and site root as the watcher.
+
+```sh
+laranja change hosted compare CH-12 --json
+HEAD_SHA=$(git rev-parse HEAD)
+laranja check-preview ../change.json --root site --key "$KEY" \
+  --preview-head "$HEAD_SHA" --candidate-head "$HEAD_SHA" \
+  --verify-candidate direct-link "$SEQUENCE" "$REVIEW" --json
+```
+
+The CLI compares the committed HTML and optional CSS with the private preview. The gateway checks the recorded receipt, reserved ticket and stored artefact, and binds the verifier's report to one exact candidate in the Change journal. Both heads must match, even when two revisions produce identical files. Only a designated verifier can attest to the check. The gateway trusts that verifier to run it and the source operator to report the correct source. The check provides no production permission. Use a separate release check for promotion.
+
+Choose **Open private preview** to try the site and expand **Static files verified** for the verifier, digest and expiry. The CLI and MCP return the same candidate’s `preview`. For `status: "verified"`, open `/p/<ticket.key>/` on the configured origin using your own access. A missing field means no check has been reported. Source movement makes the check stale, even if a later commit restores the original revision. The link disappears if the verifier loses permission or the ticket, recent receipt, reservation or artefact cannot be validated. Check the current source, republish if necessary and verify again. Each successful report replaces that candidate's previous check and advances the comparison sequence.
+
+Review the outcome separately. A file check cannot prove the application meets the acceptance examples. Approval and selection remain independent decisions and work for Changes without a static site.
+
+**Upgrade and recovery.** Upgrade the gateway and clients together before recording checks. Older Change journals load unchanged. Once a verification has been written, earlier gateways reject that journal's added field. Retain the compatible gateway and original receipts. Recover a compatible reader before resuming reviews. Reverting code cannot undo a journal write.
+
 ## Compare and decide
 
 In **Open a Change** on the dashboard enter the Change ID. Review the outcome, acceptance examples and evidence plan. Expand **Revision and source** and check the full commit. Open **Approve candidate**, describe the check and submit. Share the page link or Change ID. The next reviewer opens it independently and uses **Select candidate** with their reason.

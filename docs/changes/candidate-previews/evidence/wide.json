@@ -1,0 +1,5 @@
+{
+  "title": "Open the verified preview from its candidate",
+  "layout": "side-by-side",
+  "panels": [{ "image": "wide-before.png" }, { "image": "wide-after.png" }]
+}

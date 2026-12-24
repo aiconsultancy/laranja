@@ -2,8 +2,15 @@ import { expect, test } from "bun:test";
 
 import { Schema } from "effect";
 
+import { Principal } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
 import { Comparison, ChangeSequence } from "../src/hosts/hosted-change.ts";
+import {
+  Receipt,
+  Report,
+  Ticket,
+  submissionDigest,
+} from "../src/hosts/release.ts";
 import {
   Change,
   Proposal,
@@ -123,6 +130,216 @@ const form = (args: ReturnType<typeof decide>) => {
     body,
   });
 };
+
+const publishCandidatePreview = async (
+  send: ReturnType<typeof fixture>["send"],
+  publisher: string,
+  fields: Partial<typeof Report.Encoded> = {},
+) => {
+  const report = Schema.decodeSync(Report)({
+    changeId,
+    version: proposal.version,
+    proposalDigest: initial.proposals[0].proposalDigest,
+    head: alternative.revision,
+    root: alternative.root,
+    ...fields,
+  });
+  const html = `<p>The welcome page has a link.</p><!-- ${sha(JSON.stringify(report))} -->`;
+  const published = await send(
+    {
+      action: "preview",
+      submission: submissionDigest(report),
+      html: Buffer.from(html).toString("base64"),
+      css: null,
+      artifactDigest: sha("index.html " + sha(html) + "\n"),
+    },
+    publisher,
+  );
+  expect(published.status).toBe(200);
+  const ticket = Schema.decodeUnknownSync(Ticket)(await published.json());
+  return { html, ticket, receipt: Receipt.make({ ...report, ...ticket }) };
+};
+
+const verifyPreview = (
+  { sequence, review }: typeof Comparison.Type,
+  receipt: typeof Receipt.Type,
+) => ({
+  action: "verify",
+  changeId,
+  candidateId: alternative.candidateId,
+  expected: sequence,
+  review,
+  receipt,
+});
+
+test("an independent verifier attaches a recorded preview to just the reviewed candidate", async () => {
+  const { call, env, send, values, verified } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const publisher = await sign("");
+  const checker = await sign("check");
+  const reader = await sign("reader");
+  const live = await verified("Current production site", 0);
+  expect((await send(live.promote)).status).toBe(200);
+
+  const before = await compare(await call(endpoint, sync(0)));
+  const { html, ticket, receipt } = await publishCandidatePreview(
+    send,
+    publisher,
+  );
+  const command = verifyPreview(before, receipt);
+  expect((await call(endpoint, command, checker)).status).toBe(412);
+  expect(await compare(await call(endpoint + query))).toEqual(before);
+  expect((await send({ action: "record", receipt }, publisher)).status).toBe(
+    200,
+  );
+  const priorObjects = [...values].filter(
+    ([key]) => !key.startsWith("changes/"),
+  );
+
+  const attached = await compare(await call(endpoint, command, checker));
+  expect(attached.sequence).toBe(ChangeSequence.make(before.sequence + 1));
+  expect(attached.review).not.toBe(before.review);
+  const [verifiedCandidate, sameRevision] = attached.candidates;
+  expect(verifiedCandidate.preview).toEqual({
+    status: "verified",
+    ticket,
+    verifier: Principal.make("user:check"),
+  });
+  expect(sameRevision?.pin.revision).toBe(verifiedCandidate.pin.revision);
+  expect(sameRevision?.pin.source).not.toEqual(verifiedCandidate.pin.source);
+  expect(sameRevision?.preview).toBeUndefined();
+  expect(attached.candidates.map((row) => row.approvalStatus)).toEqual([
+    "missing",
+    "missing",
+  ]);
+  expect(attached.selection).toBeNull();
+  expect((await call(endpoint, command, checker)).status).toBe(409);
+
+  const link = `/p/${ticket.key}/`;
+  const view = await compare(await call(endpoint + query, undefined, reader));
+  expect(view).toEqual(attached);
+  expect(
+    await compareTool(
+      await call("/p/mcp", rpc("compare_change", { changeId }), reader),
+    ),
+  ).toEqual(view);
+  expect(
+    await (await call(dashboard + query, undefined, reader)).text(),
+  ).toContain(`href="${link}"`);
+  const preview = await call(link, undefined, reader);
+  expect(preview.status).toBe(200);
+  expect(await preview.text()).toContain(html);
+
+  expect([...values].filter(([key]) => !key.startsWith("changes/"))).toEqual(
+    priorObjects,
+  );
+  const handover = await call("/p/handover");
+  expect(handover.status).toBe(200);
+  expect(await handover.json()).toMatchObject({
+    production: { current: live.artifactDigest, generation: 1 },
+  });
+});
+
+test("hosted preview verification requires the independent verifier and an exact candidate receipt", async () => {
+  const { call, env, send, values } = fixture();
+  env.ACCESS_POLICY = JSON.stringify({
+    ...hostedPolicy,
+    verifiers: ["user:check", "user:prod"],
+  });
+  const publisher = await sign("");
+  const checker = await sign("check");
+  const before = await compare(await call(endpoint, sync(0)));
+  const { receipt } = await publishCandidatePreview(send, publisher);
+  expect((await send({ action: "record", receipt }, publisher)).status).toBe(
+    200,
+  );
+  const correct = verifyPreview(before, receipt);
+  for (const token of [
+    owner,
+    publisher,
+    await sign("reader"),
+    await sign("prod"),
+  ]) {
+    expect((await call(endpoint, correct, token)).status).toBe(403);
+  }
+  expect((await call(endpoint, correct, checker, false)).status).toBe(403);
+  expect(
+    (await call(endpoint, { ...correct, verifier: "user:check" }, checker))
+      .status,
+  ).toBe(400);
+  for (const fields of [
+    { changeId: "another-change" },
+    { version: 2 },
+    { proposalDigest: sha("different proposal") },
+    { head: "c".repeat(40) },
+    { root: "another-site" },
+  ]) {
+    const mismatch = await publishCandidatePreview(send, publisher, fields);
+    expect(
+      (await send({ action: "record", receipt: mismatch.receipt }, publisher))
+        .status,
+    ).toBe(200);
+    const rejected = await call(
+      endpoint,
+      verifyPreview(before, mismatch.receipt),
+      checker,
+    );
+    expect(rejected.status).toBe(412);
+  }
+  expect(await compare(await call(endpoint + query))).toEqual(before);
+  expect(
+    [...values.keys()].filter((key) => key.startsWith("verified/")),
+  ).toEqual([]);
+});
+
+test("a verified preview is withheld after revocation and stays stale when a candidate returns to its old SHA", async () => {
+  const { call, env, send } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const checker = await sign("check");
+  const publisher = await sign("");
+  const { ticket, receipt } = await publishCandidatePreview(send, publisher);
+  expect((await send({ action: "record", receipt }, publisher)).status).toBe(
+    200,
+  );
+  const before = await compare(await call(endpoint, sync(0)));
+  const attached = await compare(
+    await call(endpoint, verifyPreview(before, receipt), checker),
+  );
+  const link = `/p/${ticket.key}/`;
+
+  env.ACCESS_POLICY = JSON.stringify({ ...hostedPolicy, verifiers: [] });
+  const revoked = await compare(await call(endpoint + query));
+  expect(revoked.candidates[0].preview).toEqual({ status: "unavailable" });
+  expect(await (await call(dashboard + query)).text()).not.toContain(link);
+
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const moved = await compare(
+    await call(
+      endpoint,
+      sync(attached.sequence, {
+        ...initial,
+        candidates: [
+          { ...alternative, revision: "c".repeat(40), generation: 1 },
+          other,
+        ],
+      }),
+    ),
+  );
+  expect(moved.candidates[0].preview).toEqual({ status: "stale" });
+  const returned = await compare(
+    await call(
+      endpoint,
+      sync(moved.sequence, {
+        ...initial,
+        candidates: [{ ...alternative, generation: 2 }, other],
+      }),
+    ),
+  );
+  expect(returned.candidates[0].pin.revision).toBe(receipt.head);
+  expect(returned.candidates[0].preview).toEqual({ status: "stale" });
+  expect(returned.candidates[1]?.preview).toBeUndefined();
+  expect(await (await call(dashboard + query)).text()).not.toContain(link);
+});
 
 test("a human compares and approves a Change in the dashboard and an agent selects it through MCP", async () => {
   const { call, env, send, values, verified } = fixture();

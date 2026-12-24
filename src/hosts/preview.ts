@@ -4,7 +4,7 @@ import { createServer, get, type Server } from "node:http";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 
-import { Console, Effect, Schema } from "effect";
+import { Console, Effect, Schema, SchemaTransformation } from "effect";
 
 import {
   PlanError,
@@ -18,10 +18,21 @@ import {
   staticInputs,
 } from "../preview-plan/index.ts";
 import { compile, sha as hash, type Asset } from "./build.ts";
-import { checkPreview, release } from "./cloud.ts";
+import { checkPreview, gatewayControl, release } from "./cloud.ts";
 import { readAsset } from "./git.ts";
+import {
+  Comparison as HostedComparison,
+  VerifyCandidate,
+} from "./hosted-change.ts";
 import { publish } from "./publish.ts";
-import { Key, Receipt, Report, Generation, EvidenceId } from "./release.ts";
+import {
+  Key,
+  Receipt,
+  Report,
+  Generation,
+  EvidenceId,
+  Ticket,
+} from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
 export const readBoundedFile = Effect.fn("preview.readBoundedFile")(function* (
@@ -228,6 +239,27 @@ const selection = Schema.Tuple([
   Schema.Literal("--candidate-head"),
   Revision,
 ]);
+const decimal = Schema.String.check(Schema.isPattern(/^(0|[1-9][0-9]*)$/));
+const decimalTo = <
+  S extends typeof VerifyCandidate.fields.expected | typeof Generation,
+>(
+  schema: S,
+) =>
+  decimal.pipe(Schema.decodeTo(schema, SchemaTransformation.numberFromString));
+const verification = Schema.Tuple([
+  Schema.Literal("--verify-candidate"),
+  VerifyCandidate.fields.candidateId,
+  decimalTo(VerifyCandidate.fields.expected),
+  VerifyCandidate.fields.review,
+]);
+const checkMode = Schema.Union([
+  Schema.Tuple([]),
+  Schema.Tuple([
+    Schema.Literal("--register-generation"),
+    decimalTo(Generation),
+  ]),
+  verification,
+]);
 const Comparison = Schema.Struct({
   ...Receipt.fields,
   evidence: Schema.optionalKey(EvidenceId),
@@ -244,24 +276,65 @@ export const comparisonJson = (
     candidateHead,
     nextAction: "review-outcome",
   }).pipe(Effect.mapError(() => failure("output")));
+
+const sameTicket = Schema.toEquivalence(Ticket);
+const sameReport = Schema.toEquivalence(Report);
+const hostedVerification = Effect.fn("cli.verifyHostedPreview")(function* (
+  [, candidateId, expected, review]: typeof verification.Type,
+  receipt: typeof Receipt.Type,
+) {
+  const command = yield* Schema.encodeEffect(
+    Schema.fromJsonString(VerifyCandidate),
+  )({
+    action: "verify",
+    changeId: receipt.changeId,
+    candidateId,
+    expected,
+    review,
+    receipt,
+  }).pipe(Effect.mapError(() => failure("arguments")));
+  const result = yield* gatewayControl("/p/change", HostedComparison, command);
+  const row = result.candidates.find(
+    (entry) => entry.pin.candidateId === candidateId,
+  );
+  if (
+    row?.preview?.status !== "verified" ||
+    !row.available ||
+    result.sequence !== expected + 1 ||
+    result.review === review ||
+    result.proposal.changeId !== receipt.changeId ||
+    result.proposal.version !== receipt.version ||
+    result.proposalDigest !== receipt.proposalDigest
+  )
+    return yield* failure("release");
+  const { changeId, version, proposalDigest, root, revision } = row.pin;
+  if (
+    !sameReport(
+      { changeId, version, proposalDigest, root, head: revision },
+      receipt,
+    ) ||
+    !sameTicket(row.preview.ticket, receipt)
+  )
+    return yield* failure("release");
+  return yield* Schema.encodeEffect(Schema.fromJsonString(HostedComparison))(
+    result,
+  ).pipe(Effect.mapError(() => failure("output")));
+});
+
 export const comparePreview = Effect.fn("cli.comparePreview")(function* (
   args: readonly string[],
 ) {
   const json = args.at(-1) === "--json";
   const input = json ? args.slice(0, -1) : args;
-  const registering = input.at(-2) === "--register-generation";
-  const n = input.at(-1);
-  if (registering && (!n || !/^(0|[1-9][0-9]*)$/.test(n)))
-    return yield* failure("arguments");
-  const generation = registering
-    ? yield* Schema.decodeEffect(Generation)(Number(n)).pipe(
-        Effect.mapError(() => failure("arguments")),
-      )
-    : undefined;
+  const mode = yield* Schema.decodeUnknownEffect(checkMode)(
+    input.slice(selection.elements.length),
+  ).pipe(Effect.mapError(() => failure("arguments")));
   const [, path, , root, , key, , head, , candidateHead] =
     yield* Schema.decodeUnknownEffect(selection)(
-      registering ? input.slice(0, -2) : input,
+      input.slice(0, selection.elements.length),
     ).pipe(Effect.mapError(() => failure("arguments")));
+  if (mode[0] === "--verify-candidate" && head !== candidateHead)
+    return yield* failure("candidate");
   const { proposal, proposalDigest } = yield* agreement(path);
   const site = yield* candidate(root);
   if (site.head !== candidateHead) return yield* failure("candidate");
@@ -296,8 +369,12 @@ export const comparePreview = Effect.fn("cli.comparePreview")(function* (
         site.artifactDigest,
       ),
     },
-    generation === undefined ? undefined : { generation, candidateHead },
+    mode[0] === "--register-generation"
+      ? { generation: mode[1], candidateHead }
+      : undefined,
   );
+  if (mode[0] === "--verify-candidate")
+    return yield* Console.log(yield* hostedVerification(mode, receipt));
   return yield* Console.log(
     json
       ? yield* comparisonJson(receipt, site.head)

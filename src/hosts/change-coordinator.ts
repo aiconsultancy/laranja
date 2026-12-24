@@ -2,12 +2,13 @@ import { Effect, Schema } from "effect";
 
 import {
   CandidateId,
+  CandidatePin,
   Change,
   ChangeScope,
   currentCandidatePin,
   currentProposal,
 } from "../preview-plan/index.ts";
-import { Principal } from "../release/index.ts";
+import { Principal, Receipt, sameReceipt } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import {
   ChangeDecision,
@@ -17,6 +18,7 @@ import {
   Comparison,
   DecisionRecord,
   SyncChange,
+  type VerifyCandidate,
 } from "./hosted-change.ts";
 import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
@@ -24,6 +26,9 @@ import type { Store } from "./store.ts";
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
+type ValidateReceipt = (
+  receipt: typeof Receipt.Type,
+) => Effect.Effect<void, Response>;
 const decision = Schema.Struct({
   ...DecisionRecord.fields,
   reportedBy: Principal,
@@ -31,17 +36,26 @@ const decision = Schema.Struct({
   candidateId: CandidateId,
   sequence: ChangeSequence,
 });
+const verification = Schema.Struct({
+  pin: CandidatePin,
+  receipt: Receipt,
+  verifier: Principal,
+});
 const journal = Schema.Struct({
   snapshot: SyncChange,
   reportedBy: Principal,
   sequence: ChangeSequence,
   decisions: Schema.Array(decision),
+  previews: Schema.optionalKey(
+    Schema.Array(verification).check(Schema.isMaxLength(8)),
+  ),
 });
 type Journal = typeof journal.Type;
 const codec = Schema.fromJsonString(journal);
 const strict = { onExcessProperty: "error" } as const;
 const sameScope = Schema.toEquivalence(ChangeScope);
 const sameChange = Schema.toEquivalence(Change);
+const samePin = Schema.toEquivalence(CandidatePin);
 const reject = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 const unavailable = () => reject(503);
@@ -170,6 +184,9 @@ function record({
   return { by, reason, revision, generation };
 }
 
+const reviewDigest = (actor: Actor, bytes: string) =>
+  hash(actor.issuer + "\0" + actor.audience + "\0" + bytes);
+
 function compare(state: Journal, actor: Actor, bytes: string) {
   const {
     snapshot: { change },
@@ -188,7 +205,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     proposalDigest,
     reportedBy,
     sequence,
-    review: hash(actor.issuer + "\0" + actor.audience + "\0" + bytes),
+    review: reviewDigest(actor, bytes),
     candidates: reviews.map((r) => r?.row),
     selection: selected
       ? {
@@ -199,6 +216,96 @@ function compare(state: Journal, actor: Actor, bytes: string) {
       : null,
   }).pipe(Effect.mapError(unavailable));
 }
+
+function receiptMatchesPin(
+  receipt: typeof Receipt.Type,
+  pin: typeof CandidatePin.Type,
+) {
+  return (
+    receipt.changeId === pin.changeId &&
+    receipt.version === pin.version &&
+    receipt.proposalDigest === pin.proposalDigest &&
+    receipt.head === pin.revision &&
+    receipt.root === pin.root
+  );
+}
+
+const withPreview = Effect.fn("change.preview")(function* (
+  row: Candidate,
+  state: Journal,
+  actor: Actor,
+  validate: ValidateReceipt,
+): Effect.fn.Return<Candidate> {
+  const { pin } = row;
+  const preview = state.previews?.find(
+    (p) => p.pin.candidateId === pin.candidateId,
+  );
+  if (!preview) return row;
+  if (!row.available || pin.revision === pin.base || !samePin(preview.pin, pin))
+    return { ...row, preview: { status: "stale" } };
+  const { receipt, verifier } = preview;
+  if (!actor.canVerify(verifier) || !receiptMatchesPin(receipt, pin))
+    return { ...row, preview: { status: "unavailable" } };
+  const valid = yield* validate(receipt).pipe(Effect.isSuccess);
+  if (!valid) return { ...row, preview: { status: "unavailable" } };
+  const { key, expires, artifactDigest } = receipt;
+  return {
+    ...row,
+    preview: {
+      status: "verified",
+      ticket: { key, expires, artifactDigest },
+      verifier,
+    },
+  };
+});
+
+const compareWithPreviews = Effect.fn("change.compareWithPreviews")(function* (
+  state: Journal,
+  actor: Actor,
+  bytes: string,
+  validate: ValidateReceipt,
+) {
+  const view = yield* compare(state, actor, bytes);
+  if (!state.previews?.length) return view;
+  const candidates = yield* Effect.forEach(
+    view.candidates,
+    (row) => withPreview(row, state, actor, validate),
+    { concurrency: 4 },
+  );
+  return { ...view, candidates };
+});
+
+const verifyPreview = Effect.fn("change.verifyPreview")(function* (
+  input: typeof VerifyCandidate.Type,
+  state: Journal,
+  bytes: string,
+  actor: Actor,
+  validate: ValidateReceipt,
+) {
+  const { change } = state.snapshot;
+  const { candidateId, receipt } = input;
+  if (input.review !== reviewDigest(actor, bytes))
+    return yield* Effect.fail(reject(409));
+  const pin = currentCandidatePin(change, candidateId);
+  const candidate = change.candidates.find(
+    (entry) => entry.candidateId === candidateId,
+  );
+  if (!pin || !candidate) return yield* Effect.fail(reject(404));
+  if (!candidate.available || pin.revision === pin.base)
+    return yield* Effect.fail(reject(409));
+  if (!receiptMatchesPin(receipt, pin)) return yield* Effect.fail(reject(412));
+  yield* validate(receipt);
+  return {
+    ...state,
+    sequence: ChangeSequence.make(state.sequence + 1),
+    previews: [
+      ...(state.previews ?? []).filter(
+        (p) => p.pin.candidateId !== candidateId,
+      ),
+      { pin, receipt, verifier: actor.principal },
+    ],
+  };
+});
 
 const decide = Effect.fn("change.decide")(function* (
   input: typeof ChangeDecision.Type,
@@ -241,9 +348,10 @@ const keyFor = Effect.fn("change.key")(function* (
   const action = "action" in input ? input.action : "read";
   if (
     !actor.allowed("read") ||
-    (action === "select"
-      ? !actor.canSelectChange(actor.principal)
-      : action !== "read" && !actor.canApproveChange(actor.principal))
+    (action === "verify" && !actor.canVerify(actor.principal)) ||
+    (action === "select" && !actor.canSelectChange(actor.principal)) ||
+    ((action === "sync" || action === "approve") &&
+      !actor.canApproveChange(actor.principal))
   )
     return yield* Effect.fail(reject(403));
   if ("change" in input && !sameScope(scope, input.change.scope))
@@ -286,48 +394,61 @@ const load = Effect.fn("change.load")(function* (
   return { state, bytes, etag: obj?.etag };
 });
 
+function matchesExpected(input: Request, state: Journal | null) {
+  return (
+    !("expected" in input) ||
+    (input.expected === (state?.sequence ?? 0) &&
+      input.expected !== Number.MAX_SAFE_INTEGER)
+  );
+}
+
 // This is the single Change writer. One R2 object and one conditional write
-// linearise source refreshes and human/agent decisions. Never touch release state.
+// linearise source refreshes, decisions and verification. Never touch release state.
 export const coordinateChange = Effect.fn("change.coordinate")(function* (
   store: Store,
   actor: Actor,
   input: Request,
+  validate: ValidateReceipt,
 ) {
   const location = yield* keyFor(actor, input);
   const { key } = location;
   const { state, bytes, etag } = yield* load(store, location);
-  if (
-    "expected" in input &&
-    (input.expected !== (state?.sequence ?? 0) ||
-      input.expected === Number.MAX_SAFE_INTEGER)
-  )
-    return yield* Effect.fail(reject(409));
-  let next: Journal;
+  if (!matchesExpected(input, state)) return yield* Effect.fail(reject(409));
+  const commit = (next: Journal, check = validate) =>
+    persist(store, { key, etag }, next, actor, check);
+
   if ("change" in input) {
     if (state && !follows(state.snapshot.change, input.change))
       return yield* Effect.fail(reject(409));
     if (state && sameChange(state.snapshot.change, input.change))
-      return yield* compare(state, actor, bytes);
-    next = {
+      return yield* compareWithPreviews(state, actor, bytes, validate);
+    return yield* commit({
+      ...state,
       snapshot: input,
       reportedBy: actor.principal,
       sequence: ChangeSequence.make(input.expected + 1),
       decisions: state?.decisions ?? [],
-    };
-  } else {
-    if (!state) return yield* Effect.fail(reject(404));
-    if (!("action" in input)) return yield* compare(state, actor, bytes);
-    next = yield* decide(input, state, bytes, actor);
+    });
   }
-  return yield* persist(store, key, etag, next, actor);
+  if (!state) return yield* Effect.fail(reject(404));
+  if (!("action" in input))
+    return yield* compareWithPreviews(state, actor, bytes, validate);
+  if (input.action === "verify") {
+    const next = yield* verifyPreview(input, state, bytes, actor, validate);
+    return yield* commit(next, (receipt) =>
+      sameReceipt(receipt, input.receipt) ? Effect.void : validate(receipt),
+    );
+  }
+  return yield* commit(yield* decide(input, state, bytes, actor));
 });
 const persist = Effect.fn("change.persist")(function* (
   store: Store,
-  key: string,
-  etag: string | undefined,
+  target: { readonly key: string; readonly etag: string | undefined },
   next: Journal,
   actor: Actor,
+  validate: ValidateReceipt,
 ) {
+  const { key, etag } = target;
   const encoded = yield* Schema.encodeEffect(codec)(next).pipe(
     Effect.mapError(unavailable),
   );
@@ -337,7 +458,7 @@ const persist = Effect.fn("change.persist")(function* (
     next.snapshot.expected + 1 === next.sequence ? maximum : maximum - 4096;
   if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
-  const view = yield* compare(next, actor, encoded);
+  const view = yield* compareWithPreviews(next, actor, encoded, validate);
   const saved = yield* Effect.tryPromise({
     try: () =>
       store.put(key, encoded, {
