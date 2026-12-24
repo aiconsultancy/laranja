@@ -16,6 +16,7 @@ import { withChangeSignals } from "./change-signals.ts";
 import { changeCommand } from "./change.ts";
 import {
   cloud,
+  fetchHandover,
   importPreview,
   release,
   previews,
@@ -26,6 +27,7 @@ import { Version } from "./gateway-version.ts";
 import { localGit } from "./git.ts";
 import { githubChangeCommand } from "./github-change-cli.ts";
 import { ImportPreviewInput, parseRepository } from "./github-site.ts";
+import { Handover } from "./handover.ts";
 import { encodeImportProposal } from "./import-site.ts";
 import { comparePreview, preview } from "./preview.ts";
 import {
@@ -50,7 +52,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   "github-connection":
@@ -85,6 +87,8 @@ const instructions = {
     "Preview inputs differ. Check the proposal, site root and committed files. Request a matching preview before release.",
   listing:
     "Cannot list private previews. Check LARANJA_ORIGIN, Access credentials and gateway version.",
+  handover:
+    "Cannot read the release handover. Check LARANJA_ORIGIN, gateway version and health.",
   import:
     "Cannot confirm the imported preview. Check the public GitHub repository, static folder, LARANJA_ORIGIN and Access credentials. Check laranja previews before retrying.",
   "github-rate-limit":
@@ -228,6 +232,16 @@ const manage = Effect.fn("cli.manage")(function* (args: readonly string[]) {
           "Rollback " + (state.previousEvidence ? state.previous : "none"),
         ].join("\n"),
   );
+});
+const releaseHandover = Effect.fn("cli.releaseHandover")(function* (
+  args: readonly string[],
+) {
+  if (args.length !== 2 || args[1] !== "--json") return yield* invalid();
+  const handover = yield* fetchHandover;
+  const output = yield* Schema.encodeEffect(Schema.fromJsonString(Handover))(
+    handover,
+  ).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+  return yield* Console.log(output);
 });
 const parseImport = Effect.fn("cli.parseImport")(function* (
   args: readonly string[],
@@ -405,6 +419,7 @@ const gatewayCommands = [
   "promote-self",
   "rollback-self",
   "verify-self",
+  "handover",
 ];
 const verifySelfCommand = Effect.fn("cli.verifySelf")(function* (
   args: readonly string[],
@@ -422,6 +437,7 @@ const verifySelfCommand = Effect.fn("cli.verifySelf")(function* (
 const gatewayCommand = Effect.fn("cli.gateway")(function* (
   args: readonly string[],
 ) {
+  if (args[0] === "handover") return yield* releaseHandover(args);
   if (args[0] === "verify-self") return yield* verifySelfCommand(args);
   return yield* Console.log(yield* selfUpdate(args));
 });

@@ -33,6 +33,7 @@ import {
   Origin,
   verifyPreview,
   executeRelease,
+  fetchHandover,
   fetchPreviews,
   importPreview,
   provider,
@@ -75,6 +76,97 @@ const files = [{ name: "index.html", bytes: Buffer.from("site") }] as const;
 const servingVersion = Version.make("11111111-1111-1111-1111-111111111111");
 const previousVersion = Version.make("22222222-2222-2222-2222-222222222222");
 const gatewayOrigin = Origin.make("https://gateway.example.org");
+
+test("release handover uses a protected GET and validates the shared reply", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const key = "a".repeat(32);
+      const preview = {
+        changeId: "CH-12",
+        version: 1,
+        proposalDigest: sha("proposal"),
+        head: "b".repeat(40),
+        root: ".",
+        key,
+        artifactDigest: sha("site"),
+        expires: 1797776100000,
+        url: gatewayOrigin + "/p/" + key + "/",
+        evidence: null,
+        outcome: "unknown",
+        blockers: ["evidence-missing"],
+        nextActions: ["review-outcome"],
+      };
+      const handover = {
+        previews: [preview],
+        production: {
+          generation: 0,
+          current: null,
+          previous: null,
+          rollbackEligible: false,
+        },
+        observation: "unknown",
+      };
+      const read = (response: Response) =>
+        fetchHandover.pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                LARANJA_ORIGIN: gatewayOrigin,
+                LARANJA_CLIENT_ID: "fixture.access",
+                LARANJA_CLIENT_SECRET: "fixture",
+              }),
+            ),
+          ),
+          Effect.provideService(
+            FetchHttpClient.Fetch,
+            Object.assign(
+              async (url: unknown, init?: RequestInit) => {
+                expect(String(url)).toBe(gatewayOrigin + "/p/handover");
+                expect(init?.method).toBe("GET");
+                expect(init?.redirect).toBe("error");
+                expect(init?.cache).toBe("no-store");
+                expect(init?.body).toBeUndefined();
+                const headers = new Headers(init?.headers);
+                expect(headers.get("CF-Access-Client-Id")).toBe(
+                  "fixture.access",
+                );
+                expect(headers.get("CF-Access-Client-Secret")).toBe("fixture");
+                expect(headers.get("X-Laranja-Command")).toBeNull();
+                return response;
+              },
+              { preconnect: fetch.preconnect },
+            ),
+          ),
+        );
+
+      expect<unknown>(yield* read(Response.json(handover))).toEqual(handover);
+      for (const status of [401, 403]) {
+        expect(
+          yield* Effect.flip(read(new Response("private detail", { status }))),
+        ).toMatchObject({ phase: "access" });
+      }
+      for (const response of [
+        Response.redirect("https://login.example.org/"),
+        new Response("private detail", { status: 503 }),
+        new Response("{"),
+        Response.json({ ...handover, observation: "healthy" }),
+        Response.json({ ...handover, private: "private detail" }),
+        ...[
+          "https://elsewhere.example.org/p/" + key + "/",
+          gatewayOrigin + "/p/" + "c".repeat(32) + "/",
+          preview.url + "?redirect=elsewhere",
+          preview.url.slice(0, -1),
+        ].map((url) =>
+          Response.json({ ...handover, previews: [{ ...preview, url }] }),
+        ),
+      ]) {
+        expect(yield* Effect.flip(read(response))).toMatchObject({
+          phase: "handover",
+        });
+      }
+    }),
+  ));
+
 const verifyAtGateway = (
   respond: (signal: AbortSignal | undefined) => Response,
 ) =>

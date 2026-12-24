@@ -7,6 +7,7 @@ export {
   initialState,
   Key,
   Principal,
+  Promote,
   Receipt,
   Registration,
   ReleaseCommand,

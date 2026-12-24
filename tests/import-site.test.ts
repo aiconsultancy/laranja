@@ -282,12 +282,14 @@ test("MCP hides and refuses import calls without preview publishing rights", asy
     name: "import_preview",
     arguments: { repository: "example/welcome", root: "site" },
   };
-  for (const token of [
-    await sign("reader"),
-    await sign("check"),
-    await sign("prod"),
-  ]) {
-    expect(await toolNames(token)).toEqual(["list_previews"]);
+  for (const subject of ["reader", "check", "prod"]) {
+    const token = await sign(subject);
+    // Only prod also holds production status. None can publish a preview.
+    expect(await toolNames(token)).toEqual(
+      subject === "prod"
+        ? ["list_previews", "release_handover"]
+        : ["list_previews"],
+    );
     const denied = await (await rpc("tools/call", command, token)).json();
     expect(denied).toMatchObject({ error: { code: -32602 } });
   }

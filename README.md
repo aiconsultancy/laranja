@@ -18,6 +18,8 @@ The gateway takes a snapshot of `index.html` and optional `styles.css` from the 
 
 You can also [import the same site from the CLI or MCP](docs/automatic-previews.md#import-a-public-site). With preview publishing access, run `laranja import-preview aiconsultancy/laranja --root examples/welcome` or call `import_preview` with the same repository and folder. All three clients share the private link when the files are unchanged. A verifier can [reproduce the proposal and check the served files](docs/automatic-previews.md#check-an-imported-preview) without another import.
 
+To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants.
+
 ## Try a local preview plan
 
 Build a standalone CLI from this checkout with Bun 1.5.0. It uses local Git metadata and works without a cloud account or a hosted Git service.

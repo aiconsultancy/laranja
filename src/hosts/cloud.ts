@@ -36,6 +36,7 @@ import {
 } from "./candidate-check.ts";
 import type { Version } from "./gateway-version.ts";
 import type { ImportPreviewInput } from "./github-site.ts";
+import { Handover } from "./handover.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import {
   type Command,
@@ -300,11 +301,8 @@ const gatewayConnection = Effect.fn("release.connection")(function* () {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
-  return {
-    origin,
-    client,
-    protectedClient: HttpClient.mapRequest(client, authenticate),
-  };
+  const protectedClient = HttpClient.mapRequest(client, authenticate);
+  return { origin, client, protectedClient };
 });
 // Only replay reads. Even an error response can follow a committed write.
 const gatewayRead = <E>(
@@ -479,31 +477,30 @@ export const executeRelease = Effect.fn("release.execute")(function* (
   return ticket;
 });
 type PreviewInputs = Omit<typeof Receipt.Type, "expires">;
-const readPreviews = Effect.fn("release.readPreviews")(function* () {
+const readGateway = Effect.fn("release.readGateway")(function* <
+  S extends Schema.Constraint,
+>(phase: "handover" | "listing", schema: S) {
   const { origin, protectedClient } = yield* gatewayConnection();
-  const response = yield* protectedClient
-    .get(origin + "/p/receipts")
-    .pipe(gatewayRead);
-  if (response.status === 401 || response.status === 403)
-    return yield* denied();
-  if (response.status !== 200) return yield* failed("listing");
-  const rows = yield* Schema.decodeUnknownEffect(Recent)(yield* response.json, {
+  const path = phase === "listing" ? "/p/receipts" : "/p/handover";
+  const reply = yield* protectedClient.get(origin + path).pipe(gatewayRead);
+  if (reply.status === 401 || reply.status === 403) return yield* denied();
+  if (reply.status !== 200) return yield* failed(phase);
+  const data = yield* Schema.decodeEffect(schema)(yield* reply.json, {
     onExcessProperty: "error",
   });
-  return { rows, origin, client: protectedClient };
+  return { data, origin, client: protectedClient };
 });
 export const fetchPreviews = Effect.fn("release.previews")(function* () {
-  const { rows, origin } = yield* readPreviews();
-  return previewList(rows, new URL(origin));
+  const { data, origin } = yield* readGateway("listing", Recent);
+  return previewList(data, new URL(origin));
 });
 export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
   expected: PreviewInputs,
   registration?: Pick<typeof Registration.Type, "candidateHead" | "generation">,
 ) {
-  const { rows, origin, client } = yield* readPreviews();
-  const matches = rows.filter(
-    (r) => r.key === expected.key && r.head === expected.head,
-  );
+  const { data, origin, client } = yield* readGateway("listing", Recent);
+  const { key, head } = expected;
+  const matches = data.filter((r) => r.key === key && r.head === head);
   const row = matches[0];
   if (
     !row ||
@@ -539,7 +536,7 @@ export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
 });
 const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
-  phase: "import" | "listing" | "release" | "watch",
+  phase: "handover" | "import" | "listing" | "release" | "watch",
 ) =>
   effect.pipe(
     Effect.provideService(Headers.CurrentRedactedNames, [
@@ -560,6 +557,15 @@ export const release = (command: RequestCommand) =>
     command.action === "watch" ? "watch" : "release",
   );
 export const previews = connected(fetchPreviews(), "listing");
+export const fetchHandover = connected(
+  Effect.gen(function* () {
+    const { data, origin } = yield* readGateway("handover", Handover);
+    for (const { key, url } of data.previews)
+      if (url !== `${origin}/p/${key}/`) return yield* failed("handover");
+    return data;
+  }),
+  "handover",
+);
 export const verifySelf = Effect.fn("release.verifySelf")(
   function* (version: typeof Version.Type) {
     const { origin, protectedClient } = yield* gatewayConnection();
