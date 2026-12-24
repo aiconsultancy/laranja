@@ -252,6 +252,7 @@ const handle = Effect.fnUntraced(function* (
       return Response.json(yield* readHistory(bindings.INDEX, scope));
     case "Rebuild": {
       const rows = records(kv, scope);
+      if (rows === "oversized") return failure(413);
       return rows
         ? Response.json(yield* rebuild(bindings.INDEX, scope, rows))
         : failure(500);

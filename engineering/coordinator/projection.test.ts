@@ -5,7 +5,7 @@ import { Effect, Schema } from "effect";
 import { coordinator } from "./client.ts";
 import { Scope } from "./environment.ts";
 import type { Input } from "./fixture.ts";
-import { HistoryRow } from "./journal.ts";
+import { HistoryRow, projectionLimit } from "./journal.ts";
 import { readHistory, rebuild } from "./projection.ts";
 import { withRuntime } from "./runtime.ts";
 import { history } from "./static-fixture.ts";
@@ -147,4 +147,39 @@ test(
       ),
     ),
   30_000,
+);
+
+test(
+  "oversized rebuilds keep the last complete view without blocking the journal",
+  () =>
+    Effect.runPromise(
+      withRuntime((host) =>
+        Effect.gen(function* () {
+          const { state, reserve } = yield* history();
+          const client = coordinator(host, Scope.make(reserve.scope));
+          yield* client.seed(state);
+          for (let i = 0; i < projectionLimit / 2; i++) {
+            const attempt = { ...reserve, operation: "attempt-" + i };
+            expect(yield* client.decide(attempt)).toMatchObject({
+              result: "reserved",
+            });
+            expect(
+              yield* client.decide({ ...attempt, action: { _tag: "Cancel" } }),
+            ).toMatchObject({ result: "cancelled" });
+          }
+          const before = yield* query(client, "Rebuild");
+          expect(before).toHaveLength(projectionLimit);
+          expect(yield* client.decide(reserve)).toMatchObject({
+            result: "reserved",
+          });
+          expect((yield* client.post({ _tag: "Rebuild" })).status).toBe(413);
+          expect(yield* query(client, "History")).toEqual(before);
+          expect(yield* client.state).toMatchObject({
+            _tag: "reserved",
+            operation: reserve.operation,
+          });
+        }),
+      ),
+    ),
+  30000,
 );

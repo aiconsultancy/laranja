@@ -2,7 +2,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { Effect, Schema } from "effect";
 
 import type { Scope } from "./environment.ts";
-import { HistoryRow } from "./journal.ts";
+import { HistoryRow, projectionLimit } from "./journal.ts";
 
 class ProjectionError extends Schema.TaggedError<ProjectionError>()(
   "ProjectionError",
@@ -17,7 +17,7 @@ const StoredRows = Schema.Array(
     ...HistoryRow.fields,
     plan: Schema.fromJsonString(HistoryRow.fields.plan),
   }),
-);
+).check(Schema.isMaxLength(projectionLimit));
 const decodeRows = Schema.decodeUnknownEffect(StoredRows, {
   onExcessProperty: "error",
 });
@@ -36,7 +36,7 @@ const insert = `INSERT INTO release_history
   (scope, position, operation, generation, result, actor, plan)
   VALUES (?, ?, ?, ?, ?, ?, ?)`;
 const select = `SELECT position, operation, generation, result, actor, plan
-  FROM release_history WHERE scope = ? ORDER BY position`;
+  FROM release_history WHERE scope = ? ORDER BY position LIMIT ${projectionLimit + 1}`;
 
 export const rebuild = Effect.fn("projection.rebuild")(function* (
   db: D1Database,
