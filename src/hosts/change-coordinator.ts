@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Array, Clock, Effect, Schema } from "effect";
 
 import {
   CandidateId,
@@ -8,7 +8,7 @@ import {
   currentCandidatePin,
   currentProposal,
 } from "../preview-plan/index.ts";
-import { Principal, Receipt, sameReceipt } from "../release/index.ts";
+import { Principal, Receipt } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import {
   ChangeDecision,
@@ -259,20 +259,29 @@ const withPreview = Effect.fn("change.preview")(function* (
   };
 });
 
-const compareWithPreviews = Effect.fn("change.compareWithPreviews")(function* (
+const projectPreviews = Effect.fn("change.projectPreviews")(function* (
+  view: typeof Comparison.Type,
   state: Journal,
   actor: Actor,
-  bytes: string,
   validate: ValidateReceipt,
 ) {
-  const view = yield* compare(state, actor, bytes);
   if (!state.previews?.length) return view;
   const candidates = yield* Effect.forEach(
     view.candidates,
     (row) => withPreview(row, state, actor, validate),
     { concurrency: 4 },
   );
-  return { ...view, candidates };
+  // A ticket checked early may expire while another receipt is still loading.
+  const now = yield* Clock.currentTimeMillis;
+  return {
+    ...view,
+    candidates: Array.map(candidates, (row): Candidate => {
+      const { preview } = row;
+      return preview?.status === "verified" && preview.ticket.expires <= now
+        ? { ...row, preview: { status: "unavailable" } }
+        : row;
+    }),
+  };
 });
 
 const verifyPreview = Effect.fn("change.verifyPreview")(function* (
@@ -414,14 +423,18 @@ export const coordinateChange = Effect.fn("change.coordinate")(function* (
   const { key } = location;
   const { state, bytes, etag } = yield* load(store, location);
   if (!matchesExpected(input, state)) return yield* Effect.fail(reject(409));
-  const commit = (next: Journal, check = validate) =>
-    persist(store, { key, etag }, next, actor, check);
+  const commit = (next: Journal) =>
+    persist(store, { key, etag }, next, actor, validate);
+  const read = (current: Journal) =>
+    compare(current, actor, bytes).pipe(
+      Effect.flatMap((view) => projectPreviews(view, current, actor, validate)),
+    );
 
   if ("change" in input) {
     if (state && !follows(state.snapshot.change, input.change))
       return yield* Effect.fail(reject(409));
     if (state && sameChange(state.snapshot.change, input.change))
-      return yield* compareWithPreviews(state, actor, bytes, validate);
+      return yield* read(state);
     return yield* commit({
       ...state,
       snapshot: input,
@@ -431,14 +444,11 @@ export const coordinateChange = Effect.fn("change.coordinate")(function* (
     });
   }
   if (!state) return yield* Effect.fail(reject(404));
-  if (!("action" in input))
-    return yield* compareWithPreviews(state, actor, bytes, validate);
-  if (input.action === "verify") {
-    const next = yield* verifyPreview(input, state, bytes, actor, validate);
-    return yield* commit(next, (receipt) =>
-      sameReceipt(receipt, input.receipt) ? Effect.void : validate(receipt),
+  if (!("action" in input)) return yield* read(state);
+  if (input.action === "verify")
+    return yield* commit(
+      yield* verifyPreview(input, state, bytes, actor, validate),
     );
-  }
   return yield* commit(yield* decide(input, state, bytes, actor));
 });
 const persist = Effect.fn("change.persist")(function* (
@@ -458,7 +468,7 @@ const persist = Effect.fn("change.persist")(function* (
     next.snapshot.expected + 1 === next.sequence ? maximum : maximum - 4096;
   if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
-  const view = yield* compareWithPreviews(next, actor, encoded, validate);
+  const view = yield* compare(next, actor, encoded);
   const saved = yield* Effect.tryPromise({
     try: () =>
       store.put(key, encoded, {
@@ -470,5 +480,5 @@ const persist = Effect.fn("change.persist")(function* (
     catch: unavailable,
   });
   if (!saved) return yield* Effect.fail(reject(409));
-  return view;
+  return yield* projectPreviews(view, next, actor, validate);
 });

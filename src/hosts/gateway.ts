@@ -49,7 +49,12 @@ import {
   handoverPreview,
   type Handover,
 } from "./handover.ts";
-import { ChangeQuery, ChangeWrite, ChangeDecision } from "./hosted-change.ts";
+import {
+  ChangeQuery,
+  ChangeWrite,
+  ChangeDecision,
+  comparisonReply,
+} from "./hosted-change.ts";
 import {
   bundleDigest,
   hash,
@@ -649,7 +654,9 @@ const changeRequest = Effect.fn("gateway.change")(function* (
     });
     if (query._tag === "None" || url.searchParams.size !== 1) return error(400);
     const view = yield* runChange(store, actor, query.value);
-    return html ? yield* comparisonPage(view) : json(view);
+    return html
+      ? yield* comparisonPage(view)
+      : json(comparisonReply(request, view));
   }
   if (request.method !== "POST") return error(405);
   const strict = { onExcessProperty: "error" } as const;
@@ -703,7 +710,9 @@ const changeCommand = Effect.fn("gateway.changeCommand")(function* (
     strict,
   );
   if (command._tag === "None") return error(400);
-  return json(yield* runChange(store, actor, command.value));
+  return json(
+    comparisonReply(request, yield* runChange(store, actor, command.value)),
+  );
 });
 const submit = Effect.fn("gateway.submit")(function* (
   request: Request,

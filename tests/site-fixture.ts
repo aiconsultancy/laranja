@@ -94,13 +94,21 @@ function fixture() {
     },
   };
   const env = { STORE, ACCESS_POLICY: JSON.stringify(policy) };
-  const call = (path: string, body?: unknown, token = owner, marker = true) => {
+  const call = (
+    path: string,
+    body?: unknown,
+    token = owner,
+    marker = true,
+    previews = true,
+  ) => {
     const headers = new Headers({
       "content-type": "application/json",
       authorization: "Bearer " + "a".repeat(64),
       "Cf-Access-Authenticated-User-Email": "owner@example.org",
     });
     if (token) headers.set("Cf-Access-Jwt-Assertion", token);
+    if (previews && path.split("?")[0] === "/p/change")
+      headers.set("X-Laranja-Previews", "1");
     if (marker) headers.set("X-Laranja-Command", "1");
     if (body)
       headers.set("Content-Length", String(JSON.stringify(body).length));

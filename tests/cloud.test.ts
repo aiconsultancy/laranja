@@ -145,6 +145,7 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
         expect(init?.cache).toBe("no-store");
         const post = init?.method === "POST";
         expect(headers.get("X-Laranja-Command")).toBe(post ? "1" : null);
+        expect(headers.get("X-Laranja-Previews")).toBe("1");
         if (post)
           expect(headers.get("content-type")).toContain("application/json");
         requests.push({

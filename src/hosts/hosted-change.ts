@@ -124,6 +124,22 @@ export const Comparison = Schema.Struct({
     }),
   ),
 });
+// Clients that predate verified previews reject additional response fields.
+// Keep their decision replies readable even after a verifier updates the journal.
+export const previewHeader = "X-Laranja-Previews";
+export const comparisonReply = (
+  request: Request,
+  view: typeof Comparison.Type,
+) =>
+  request.headers.get(previewHeader) === "1"
+    ? view
+    : {
+        ...view,
+        candidates: view.candidates.map(
+          ({ preview: _preview, ...candidate }) => candidate,
+        ),
+      };
+
 export type ChangeCall = (
   input: typeof ChangeQuery.Type | typeof ChangeDecision.Type,
 ) => Effect.Effect<typeof Comparison.Type, Response>;

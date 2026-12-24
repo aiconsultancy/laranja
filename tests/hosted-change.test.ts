@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 
 import { Schema } from "effect";
 
@@ -229,6 +229,27 @@ test("an independent verifier attaches a recorded preview to just the reviewed c
   const preview = await call(link, undefined, reader);
   expect(preview.status).toBe(200);
   expect(await preview.text()).toContain(html);
+  // Strict clients deployed before preview evidence must still receive the
+  // original shape, including on the reply to a successful write.
+  const legacyView = await compare(
+    await call(endpoint + query, undefined, reader, true, false),
+  );
+  expect(legacyView.candidates[0]).not.toHaveProperty("preview");
+  expect(legacyView.review).toBe(view.review);
+  const approved = await compare(
+    await call(
+      endpoint,
+      { action: "approve", ...decide(legacyView) },
+      owner,
+      true,
+      false,
+    ),
+  );
+  expect(approved.candidates[0].approvalStatus).toBe("current");
+  expect(approved.candidates[0]).not.toHaveProperty("preview");
+  expect(
+    (await compare(await call(endpoint + query))).candidates[0].preview,
+  ).toEqual(verifiedCandidate.preview);
 
   expect([...values].filter(([key]) => !key.startsWith("changes/"))).toEqual(
     priorObjects,
@@ -832,3 +853,50 @@ test("dedicated verifier and runner identities cannot make Change decisions", as
     (await call("/p/mcp", rpc("compare_change", { changeId }), prod)).status,
   ).toBe(403);
 });
+
+test.serial(
+  "a preview that expires during the conditional write is unavailable in the verification response",
+  async () => {
+    const { call, env, send } = fixture();
+    env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+    const publisher = await sign("");
+    const checker = await sign("check");
+    const { receipt, ticket } = await publishCandidatePreview(send, publisher);
+    expect((await send({ action: "record", receipt }, publisher)).status).toBe(
+      200,
+    );
+    const before = await compare(await call(endpoint, sync(0)));
+    const entered = Promise.withResolvers<string>();
+    const resume = Promise.withResolvers<void>();
+    const put = env.STORE.put.bind(env.STORE);
+    env.STORE.put = async (...args) => {
+      entered.resolve(args[0]);
+      await resume.promise;
+      return put(...args);
+    };
+
+    try {
+      const pending = call(endpoint, verifyPreview(before, receipt), checker);
+      const key = await Promise.race([
+        entered.promise,
+        pending.then(({ status }) => {
+          throw new Error(`Verification returned ${status} before writing`);
+        }),
+      ]);
+      expect(key).toStartWith("changes/");
+      setSystemTime(ticket.expires);
+      resume.resolve();
+
+      const attached = await compare(await pending);
+      expect(attached.sequence).toBe(ChangeSequence.make(before.sequence + 1));
+      expect(attached.candidates[0].preview).toEqual({ status: "unavailable" });
+      const reader = await sign("reader");
+      expect(
+        await compare(await call(endpoint + query, undefined, reader)),
+      ).toEqual(attached);
+    } finally {
+      resume.resolve();
+      setSystemTime();
+    }
+  },
+);

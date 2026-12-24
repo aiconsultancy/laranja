@@ -46,7 +46,7 @@ Choose **Open private preview** to try the site and expand **Static files verifi
 
 Review the outcome separately. A file check cannot prove the application meets the acceptance examples. Approval and selection remain independent decisions and work for Changes without a static site.
 
-**Upgrade and recovery.** Upgrade the gateway and clients together before recording checks. Older Change journals load unchanged. Once a verification has been written, earlier gateways reject that journal's added field. Retain the compatible gateway and original receipts. Recover a compatible reader before resuming reviews. Reverting code cannot undo a journal write.
+**Upgrade and recovery.** Upgrade the gateway and verifier before recording checks. Updated CLIs request evidence with the `X-Laranja-Previews: 1` header on `/p/change`. Older CLIs still receive the original comparison shape, including after writes. Older Change journals load unchanged. Once a verification has been written, earlier gateways reject that journal's added field. Retain the compatible gateway and original receipts. Recover a compatible reader before resuming reviews. Reverting code cannot undo a journal write.
 
 ## Compare and decide
 
