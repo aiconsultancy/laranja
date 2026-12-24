@@ -86,7 +86,9 @@ Send `POST /_recovery` with the signed assertion and a body containing only `act
 | --- | --- | --- |
 | Reconcile | The executing operation, recorded Start, a matching pending dispatch or acknowledgement, exact desired pointer, immutable manifest and live provider target. Supply the active writer epoch during handover. | Record the operator and acknowledge the existing switch in SQLite. Retrying preserves the first acknowledgement time. No provider or R2 writes. The result remains `awaiting-observation`. |
 | History | The current generation and matching Start. Compare every scoped D1 row with the ordered journal. | Return the matching rows. A missing, stale or unreadable projection returns 409. |
-| Rebuild | The same journal checks and at most 64 decisions. | Replace only the named scope in an atomic D1 batch, check the readback and return the rows. Larger histories return 413. |
+| Rebuild | The same journal checks. | Replace only the named scope in an atomic D1 batch, check the readback and return the rows. |
+
+History and Rebuild both return 413 when the scoped journal exceeds 64 decisions. This limit does not stop the coordinator from recording further decisions.
 
 A runner with an expired grant cannot resume delivery. If a switch already happened, an admin can reconcile it without reviving the original permissions. A current runner can still confirm an exact prior switch through Deliver. Every new external write needs fresh execution authority. Never infer a switch from desired state alone.
 
