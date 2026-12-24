@@ -28,9 +28,34 @@ The first report expects sequence zero. The CLI sends the Change with one propos
 
 The gateway **does not poll Git**. Treat the displayed revisions as the last report. Before deciding, have the operator refresh and sync again using the latest hosted sequence. Keep the updated workspace for the next refresh. Use `laranja change github refresh` for the GitHub App. A changed revision or availability needs a higher source generation, including a return to a previous commit. Moves between observations can go undetected. A refresh cannot rewrite the proposal, candidate list, contributor, specification, root, source alias or base. Use a separate Change for a different agreement in this pilot.
 
+## Publish the selected site
+
+Use this route for a static candidate when you have its exact Git export. Refresh and sync the sources, then check the selection in the latest comparison. A selection does not start a build. A publisher with preview Developer or Admin access runs the trusted compiled CLI from a dedicated clone with trusted Git configuration. Keep the executable and approved proposal outside the clone. The site will be visible to every preview reader.
+
+For example, after [exporting a bundle](native-changes.md), run these commands from the directory containing the bundle and proposal.
+
+```sh
+git clone --no-checkout selected.bundle recovered
+cd recovered
+laranja change hosted compare CH-12 --json
+git rev-parse HEAD
+```
+
+Check the project, proposal, selected candidate, source, full revision and site root. Confirm that HEAD matches the selected revision. Set `SEQUENCE` and `REVIEW` from that comparison. For candidate `direct-link`, run
+
+```sh
+laranja change hosted preview ../change.json direct-link "$SEQUENCE" "$REVIEW" --json
+```
+
+The CLI checks the original proposal bytes and current independent approval and selection. It reads committed `index.html` and optional `styles.css` under the selected root, ignoring working tree edits. It executes no project scripts. It checks the hosted decision again before publication and after the gateway records the preview. Only reported source changes are visible. Keep the source refresh separate from this command.
+
+The JSON pairs the candidate `pin`, `sequence` and `review` with the private preview receipt. Check `transfer` for `uploaded` or `reused`. Pass the key to a designated verifier for the [next check](#verify-a-private-preview). The CLI cannot attach verification or approve production by publishing a preview.
+
+A changed decision or a lost response can leave a private ticket without a success result. Compare the Change again and inspect `laranja previews --json`. Retry only if the intended selection still holds. Matching bytes can reuse a ticket. The verifier must check the current pin independently. For a merged commit, [check the integration inputs separately](automatic-previews.md#check-what-merged). The current static release writer checks release evidence and generation independently of the Change journal.
+
 ## Verify a private preview
 
-Run the [automatic watcher](automatic-previews.md) against the candidate branch. In a separate trusted checkout of that exact revision, use the site's designated verifier with its own Access credentials. Check the latest comparison against the trusted source, including project, candidate, generation, full revision and proposal. Take the key from the watcher and the sequence and review digest from the comparison. Use the same proposal file and site root as the watcher.
+Use the selected site receipt above or run the [automatic watcher](automatic-previews.md) against the candidate branch. In a separate trusted checkout of that exact revision, use the site's designated verifier with its own Access credentials. Check the latest comparison against the trusted source, including project, candidate, generation, full revision and proposal. Take the key from the preview receipt and the sequence and review digest from the comparison. Use the same proposal file and site root as the publisher.
 
 ```sh
 laranja change hosted compare CH-12 --json

@@ -14,7 +14,7 @@ import { readAgreement } from "./preview.ts";
 
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
 const invalid = () => failed("arguments");
-const ExpectedSequence = Schema.String.check(
+export const ExpectedSequence = Schema.String.check(
   Schema.isPattern(/^(0|[1-9][0-9]*)$/),
 ).pipe(Schema.decodeTo(ChangeSequence, SchemaTransformation.numberFromString));
 const Workspace = Schema.fromJsonString(
