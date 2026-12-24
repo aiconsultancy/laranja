@@ -113,7 +113,11 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   previous: typeof Target.Type | null,
   target: typeof Target.Type,
   stopAfterManifest: boolean,
-): Effect.fn.Return<"ready" | "conflict" | "interrupted", DesiredUnavailable> {
+  beforeWrite: Effect.Effect<void, Response>,
+): Effect.fn.Return<
+  "ready" | "conflict" | "interrupted",
+  DesiredUnavailable | Response
+> {
   if (
     previous &&
     (previous.scope !== target.scope ||
@@ -134,6 +138,7 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   if (existing === false) return "conflict";
   if (existing === null) {
     if (alreadyReady) return "conflict";
+    yield* beforeWrite;
     const saved = yield* attempt("write-manifest", () =>
       bucket.put(manifest, bytes, { onlyIf: createOnly }),
     );
@@ -143,6 +148,7 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   if (alreadyReady) return "ready";
   if (stopAfterManifest) return "interrupted";
 
+  yield* beforeWrite;
   const written = yield* attempt("write-pointer", () =>
     bucket.put(key, bytes, {
       onlyIf: current ? { etagMatches: current.etag } : createOnly,

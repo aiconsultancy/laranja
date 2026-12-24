@@ -66,6 +66,7 @@ test(
             position: 1,
             actor: reserve.actor,
             plan: reserve.plan,
+            delegator: null,
           });
           const otherRow = yield* decodeRow({
             ...first,
@@ -84,6 +85,14 @@ test(
           expect(yield* staging.decide(cancel)).toEqual(cancellation);
           expect(yield* query(staging, "History")).toEqual([first]);
           const db = yield* host.database;
+          const delegated = yield* decodeRow({
+            ...first,
+            actor: "service:bot.access",
+            delegator: "user:owner",
+          });
+          expect(yield* rebuild(db, scope, [delegated])).toEqual([delegated]);
+          expect(yield* readHistory(db, scope)).toEqual([delegated]);
+          yield* rebuild(db, scope, [first]);
           yield* Effect.promise(() =>
             db
               .prepare(

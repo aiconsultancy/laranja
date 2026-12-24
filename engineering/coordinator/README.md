@@ -46,3 +46,21 @@ The seed fixes the rehearsal mode. Ordinary fixtures exercise only the decision 
 | Missing or incorrect [D1 history](projection.ts) | Rebuild one scope in an atomic batch from the [ordered journal](journal.ts). Replaying a receipt adds no row. A failed batch preserves the existing view. No release decision reads D1. |
 
 The tests call delivery and rebuild explicitly. They serialise short operations per environment. The trial rebuilds up to 64 accepted commands per scope in one batch. Larger rebuilds return 413 before enumerating entries, preserving the previous view and allowing further decisions. Every test starts with an empty D1 store. An oversized injected view fails validation instead of showing a partial history. Before production, remove the harness-only fault controls, page larger histories, establish trusted facts at execution, and test the actual provider’s conditional write and read-back guarantees. Keep the existing writer in control through the [cutover rehearsal](../../docs/architecture.md#migration-and-change-control).
+
+## Signed static promotions
+
+Run `bun test identity.test.ts permissions.test.ts proof.test.ts trusted.test.ts desired.test.ts projection.test.ts`. The [signed host](trusted.ts) starts with an empty environment. The harness binds it **instead of** the fixture host. A caller submits an action and target (scope, operation, base generation and plan). Observation uses the executing generation. The host rejects caller-supplied actors, grant flags, health, seeds and interruption controls.
+
+The [identity adapter](identity.ts) uses the gateway's Access verifier, synthetic signed assertions and a locally pinned public key set. The test operator supplies scoped policy, current import, archived evidence, HTML and independent observation through a separate local R2 binding. Only this fixture operator can change those inputs. The operator asserts the delegation and the report. The human does not create the delegation through this protocol. The observer authenticates to ask the host to accept the report. The host uses its own clock. Each participant needs a current, unrevoked grant with an expiry.
+
+| Action | Required authority |
+| --- | --- |
+| Request | A production admin with preview access in the same grant, or a service nominated by such a human. The service needs preview Developer or Admin on their shared team. The single hop covers only this operation, generation and exact plan until expiry. |
+| Approve | The verifier identified in the evidence, with preview access and no production Admin role. Neither delegation participant may approve. |
+| Cancel | Until execution starts, a production admin with a current grant can cancel a matching reservation even if the requester loses access. |
+| Start and Deliver | A dedicated runner service. The [host](authority.ts) rechecks previous participants, signed expiries, delegation, policy version and [candidate bytes](proof.ts) at Start and before each external write. |
+| Observe | A separate observer service with a report matching the confirmed switch. The report must be no earlier than confirmation, no later than now and at most 30 seconds old. |
+
+Accepted commands record actor, optional delegation, assertion expiry and policy version. Tokens stay out of storage. History distinguishes actor and delegator. A retry needs current authority and the same actor and delegation to read a receipt. It cannot renew approval. Replacing the policy, even with identical contents, invalidates pending writes. A currently authorised runner may still read back a completed switch without writing again.
+
+The [restart cases](trusted.test.ts) exercise two teams, revocation after approval and after Start, changed evidence, a withdrawn grant after the desired pointer and an independent observation. A denied write after Start leaves execution open for reconciliation. This includes a signed approval expiring between the pointer and the switch. The private model returns refusals as a reason in the response body. Check the decision as well as the HTTP status. A check cannot recall an in-flight write or atomically lock policy, R2 and a provider together. Production needs a trusted importer and observer, bounded calls, reconciliation of blocked executions and a fenced handover. This trial has no public route or production authority.

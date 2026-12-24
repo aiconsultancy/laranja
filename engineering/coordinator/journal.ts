@@ -3,6 +3,13 @@ import { Option, Schema, type SchemaAST } from "effect";
 
 import { Principal } from "../../src/release/index.ts";
 import { Change, Generation } from "./environment.ts";
+import { Delegation, Expiry } from "./permissions.ts";
+
+export const Authority = Schema.Struct({
+  policyVersion: Schema.NonEmptyString.pipe(Schema.brand("TrialPolicyVersion")),
+  expires: Expiry,
+  delegation: Schema.optionalKey(Delegation),
+});
 
 export const Position = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
   Schema.brand("TrialJournalPosition"),
@@ -13,6 +20,7 @@ export const HistoryRow = Schema.Struct({
   generation: Generation,
   result: Change.reply.fields.result,
   actor: Principal,
+  delegator: Schema.NullOr(Principal),
   plan: Change.fields.plan,
 });
 
@@ -21,7 +29,11 @@ export const Receipt = Schema.Struct({
   generation: Generation,
   operation: Change.fields.operation,
 });
-export const JournalEntry = Schema.Struct({ input: Change, receipt: Receipt });
+export const JournalEntry = Schema.Struct({
+  input: Change,
+  receipt: Receipt,
+  authority: Schema.optionalKey(Authority),
+});
 const strict = {
   onExcessProperty: "error",
 } satisfies SchemaAST.ParseOptions;
@@ -29,11 +41,15 @@ const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
 const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 export function commandKey(input: Change) {
-  const tag = input.action._tag;
+  return journalKey(input.action._tag, input.operation);
+}
+
+export function journalKey(
+  tag: Change["action"]["_tag"],
+  operation: Change["operation"],
+) {
   return (
-    (tag === "Request" || tag === "Rollback" ? "admit" : tag) +
-    ":" +
-    input.operation
+    (tag === "Request" || tag === "Rollback" ? "admit" : tag) + ":" + operation
   );
 }
 
@@ -42,11 +58,16 @@ export function append(
   kv: SyncKvStorage,
   input: Change,
   receipt: typeof Receipt.Type,
+  authority?: typeof Authority.Type,
 ) {
   const last = kv.get("count");
   if (!Schema.is(counter)(last)) return false;
   const position = Schema.decodeOption(Position)(last + 1);
-  const entry = Schema.encodeOption(JournalEntry)({ input, receipt });
+  const entry = Schema.encodeOption(JournalEntry)({
+    input,
+    receipt,
+    ...(authority ? { authority } : {}),
+  });
   if (Option.isNone(position) || Option.isNone(entry)) return false;
   const key = commandKey(input);
   const slot = "order:" + position.value;
@@ -82,6 +103,7 @@ export function records(kv: SyncKvStorage, scope: Change["scope"]) {
         ...receipt,
         position: Position.make(i),
         actor: input.actor,
+        delegator: record.value.authority?.delegation?.delegator ?? null,
         plan: input.plan,
       }),
     );

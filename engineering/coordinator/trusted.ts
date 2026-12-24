@@ -1,0 +1,182 @@
+import type { DurableObjectState, R2Bucket } from "@cloudflare/workers-types";
+import { Effect, Schema } from "effect";
+
+import { initialState } from "../../src/release/index.ts";
+import {
+  authorize,
+  checkRelease,
+  current,
+  deny,
+  Intent,
+  observation,
+  replay,
+  type Session,
+} from "./authority.ts";
+import { Change, Environment } from "./environment.ts";
+import {
+  type Bindings,
+  confirmed,
+  decide,
+  deliver,
+  execution,
+  seed,
+} from "./worker.ts";
+
+export { TrialProvider } from "./provider.ts";
+
+interface TrustedBindings extends Bindings {
+  CONTROL: R2Bucket;
+  JWKS: string;
+}
+const command = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  session: Session,
+  state: typeof Environment.definition.state.Type,
+) {
+  const { storage } = ctx;
+  const { kv } = storage;
+  const {
+    intent: { action, target },
+    principal,
+    authority,
+  } = session;
+  const control = bindings.CONTROL;
+  if (action === "Deliver") {
+    if (
+      state._tag !== "executing" ||
+      state.executor !== principal ||
+      target.generation + 1 !== state.generation
+    )
+      return deny(409);
+    // Checking a historical switch is read-only. Revalidate every side effect
+    // independently, including a retry after the desired pointer advanced.
+    const recheck = checkRelease(kv, control, session).pipe(Effect.asVoid);
+    yield* current(control, session);
+    return yield* deliver(
+      storage,
+      bindings,
+      state,
+      { _tag: "Deliver", target: { ...target, generation: state.generation } },
+      recheck,
+    );
+  }
+  let now: number;
+  let facts: typeof Change.Encoded.action;
+  if (action === "Observe") {
+    if (
+      state._tag !== "executing" ||
+      !(yield* confirmed(bindings, execution(state)))
+    )
+      return deny(409);
+    const report = yield* observation(kv, control, session);
+    now = report.now;
+    facts = { _tag: "Observe", healthy: report.healthy, fresh: true };
+  } else if (action === "Cancel") {
+    now = yield* current(control, session);
+    facts = { _tag: "Cancel" };
+  } else {
+    const checked = yield* checkRelease(kv, control, session);
+    now = checked.now;
+    switch (action) {
+      case "Request":
+        facts = { _tag: "Request", proof: checked.proof, compatible: true };
+        break;
+      case "Approve":
+        facts = { _tag: "Approve", fresh: true };
+        break;
+      case "Start":
+        facts = {
+          _tag: "Start",
+          fresh: true,
+          compatible: true,
+          requesterGranted: true,
+          approverGranted: true,
+        };
+        break;
+    }
+  }
+  const input = yield* Schema.decodeEffect(Change)({
+    ...target,
+    _tag: "Change",
+    actor: principal,
+    action: facts,
+    allowed: true,
+  });
+  return storage.transactionSync(() => {
+    const reply = decide(kv, state, input, authority, now);
+    return replay(kv, session) ?? reply;
+  });
+});
+
+const run = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const intent = yield* Effect.tryPromise({
+    try: () => request.text(),
+    catch: () => deny(400),
+  }).pipe(
+    Effect.flatMap(
+      Schema.decodeEffect(Schema.fromJsonString(Intent), {
+        onExcessProperty: "error",
+      }),
+    ),
+    Effect.mapError(() => deny(400)),
+  );
+  const { scope } = intent.target;
+  if (scope !== ctx.id.name) return deny();
+  const session = yield* authorize(
+    bindings.CONTROL,
+    request,
+    bindings.JWKS,
+    intent,
+  );
+  const { storage } = ctx;
+  const { kv } = storage;
+  if (kv.get("state") === undefined) {
+    if (intent.action !== "Request") return deny(409);
+    const fresh = storage.transactionSync(() =>
+      seed(kv, scope, initialState, true),
+    );
+    if (!fresh.ok) return fresh;
+  }
+  const state = kv.get("state");
+  if (
+    !Schema.is(Environment.definition.state)(state) ||
+    state.staticScope !== scope
+  )
+    return deny(500);
+  const prior = replay(kv, session);
+  if (prior) {
+    yield* current(bindings.CONTROL, session);
+    return prior;
+  }
+  return yield* command(ctx, bindings, session, state);
+});
+
+// This private rehearsal binds only the authenticated entrypoint. Clients
+// cannot seed authority, set actor/grant/proof fields or inject stop points.
+export class TrustedHost {
+  readonly ctx: DurableObjectState;
+  readonly bindings: TrustedBindings;
+  constructor(ctx: DurableObjectState, bindings: TrustedBindings) {
+    this.ctx = ctx;
+    this.bindings = bindings;
+  }
+  fetch(request: Request) {
+    if (request.method !== "POST") return deny(405);
+    return this.ctx.blockConcurrencyWhile(() =>
+      Effect.runPromise(
+        run(this.ctx, this.bindings, request).pipe(
+          Effect.match({
+            onFailure: (error) =>
+              error instanceof Response ? error : deny(503),
+            onSuccess: (response) => response,
+          }),
+        ),
+      ),
+    );
+  }
+}
