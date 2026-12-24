@@ -72,9 +72,14 @@ function fixture() {
     },
     async get(key) {
       const value = values.get(key);
-      return value === undefined
-        ? null
-        : { etag: sha(value), text: async () => value };
+      if (value === undefined) return null;
+      const { buffer } = new TextEncoder().encode(value);
+      return {
+        etag: sha(value),
+        size: buffer.byteLength,
+        text: async () => value,
+        arrayBuffer: async () => buffer,
+      };
     },
     async put(key, value, { onlyIf }) {
       const old = values.get(key);
@@ -120,7 +125,7 @@ function fixture() {
     });
     return Schema.decodeUnknownSync(Ticket)(await response.json());
   };
-  const verified = async (html: string, generation: number) => {
+  const verified = async (html: string, generation: number, css?: string) => {
     const report = Schema.decodeSync(Report)({
       changeId: "CH-12",
       version: 1,
@@ -133,8 +138,13 @@ function fixture() {
         action: "preview",
         submission: submissionDigest(report),
         html: Buffer.from(html).toString("base64"),
-        css: null,
-        artifactDigest: sha("index.html " + sha(html) + "\n"),
+        css: css === undefined ? null : Buffer.from(css).toString("base64"),
+        artifactDigest: sha(
+          "index.html " +
+            sha(html) +
+            "\n" +
+            (css === undefined ? "" : "styles.css " + sha(css) + "\n"),
+        ),
       },
       await sign(""),
     );

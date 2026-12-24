@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
+import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
 import type { identities } from "./identity-fixture.ts";
@@ -28,6 +29,7 @@ export const rehearse = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
   fixture: Fixture,
+  pauseMode: "new" | "interrupted",
 ) {
   const { target, post, put } = fixture;
   const { scope } = target;
@@ -61,12 +63,12 @@ export const rehearse = Effect.fnUntraced(function* (
     const proof = yield* encode(site.proof);
     yield* Effect.promise(() => bucket.put("verified/" + site.evidence, proof));
   }
-  const first = {
+  const first = yield* Schema.decodeEffect(State)({
     generation: 16,
     current: prior.digest,
     previous: null,
     currentEvidence: prior.evidence,
-  };
+  });
   const earlier = yield* Schema.decodeEffect(Target)({
     scope,
     operation: "earlier",
@@ -134,6 +136,14 @@ export const rehearse = Effect.fnUntraced(function* (
   const request = (epoch: string) =>
     post(agent, { action: "Request", target }, scope, epoch);
   const pause = { _tag: "Pause", scope, epoch: 1 };
+  const activate = { _tag: "Activate", scope, epoch: 2 };
+  const readRelease = Effect.gen(function* () {
+    const store = yield* host.bucket;
+    const entry = yield* Effect.promise(() => store.get("release"));
+    if (!entry) return yield* Effect.die("Missing pilot pointer");
+    const text = yield* Effect.promise(() => entry.text());
+    return { text, version: entry.version };
+  });
   yield* step(
     { _tag: "Import", scope, original: first, expected: first },
     { writer: "pilot", epoch: 1, pointer: first },
@@ -154,20 +164,70 @@ export const rehearse = Effect.fnUntraced(function* (
   expect(
     (yield* move({ ...start, expected: { ...state, generation: 18 } })).status,
   ).toBe(409);
-  yield* step(start, { writer: "pilot", epoch: 1, pointer: state });
+  const imported = { writer: "pilot", epoch: 1, pointer: state };
+  yield* step(start, imported);
   expect((yield* request("1")).status).toBe(409);
-  yield* step(pause, { writer: "paused", epoch: 2 });
+
+  // An identical rewrite preserves the ETag but invalidates the staged version.
+  const { etag, version } = yield* Effect.promise(() =>
+    bucket.put("release", original),
+  );
+  const staleVersion = old.version;
+  expect(etag).toBe(old.etag);
+  expect(version).not.toBe(staleVersion);
+  expect((yield* move(pause)).status).toBe(409);
+  yield* step(start, imported);
+  const marker = yield* encodeFence(version, state);
+  const paused = { writer: "paused", epoch: 2, pointer: state };
+  if (pauseMode === "interrupted") {
+    // Reconstruct the durable checkpoint after the conditional R2 write and
+    // before the SQLite transition. Retrying must recognise those exact bytes.
+    const checkpoint = yield* Effect.promise(() =>
+      bucket.put("release", marker, { onlyIf: { etagMatches: etag } }),
+    );
+    if (!checkpoint) return yield* Effect.die("Pause checkpoint write lost");
+    const checkpointVersion = checkpoint.version;
+    yield* host.restart;
+    expect((yield* move(activate)).status).toBe(409);
+    expect((yield* request("3")).status).toBe(409);
+    yield* step(pause, paused);
+    expect(yield* readRelease).toEqual({
+      text: marker,
+      version: checkpointVersion,
+    });
+  } else {
+    yield* step(pause, paused);
+  }
+  const fenced = yield* readRelease;
+  expect(fenced.text).toBe(marker);
   expect((yield* request("2")).status).toBe(409);
+  const pausedStore = yield* host.bucket;
   expect(
     yield* Effect.promise(() =>
-      bucket.put("release", original, { onlyIf: { etagMatches: old.etag } }),
+      pausedStore.put("release", original, {
+        onlyIf: { etagMatches: etag },
+      }),
     ),
   ).toBeNull();
   yield* host.restart;
-  yield* step(pause, { writer: "paused", epoch: 2 });
-  const activate = { _tag: "Activate", scope, epoch: 2 };
+  yield* step(pause, paused);
+  expect(yield* readRelease).toEqual(fenced);
   yield* step(activate, { writer: "coordinator", epoch: 3 });
   expect((yield* request("2")).status).toBe(409);
+  const activeStore = yield* host.bucket;
+  for (const body of [
+    "Paused for coordinator handover " + version,
+    yield* encodeFence(staleVersion, state),
+    yield* encodeFence(version, first),
+    "\uFEFF" + marker,
+    marker + " ",
+    marker.padEnd(fenceMaxSize + 1, " "),
+  ]) {
+    yield* Effect.promise(() => activeStore.put("release", body));
+    expect((yield* request("3")).status).toBe(409);
+    expect((yield* move(activate)).status).toBe(409);
+  }
+  yield* Effect.promise(() => activeStore.put("release", marker));
   const accept = Effect.fnUntraced(function* (
     who: string,
     action: string,
@@ -197,6 +257,7 @@ export const rehearse = Effect.fnUntraced(function* (
   expect(yield* Effect.promise<unknown>(() => delivered.json())).toEqual(live);
   selected = live;
   expect((yield* move(restore)).status).toBe(409);
+  expect((yield* readRelease).text).toBe(marker);
   yield* host.restart;
   yield* put(scope + "/observation", {
     observer,
@@ -213,6 +274,7 @@ export const rehearse = Effect.fnUntraced(function* (
   expect(yield* Effect.promise<unknown>(() => observed.json())).toMatchObject({
     result: "verified",
   });
+  expect((yield* readRelease).text).toBe(marker);
   const latest = {
     generation: 18,
     current: target.plan.release,
