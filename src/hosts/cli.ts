@@ -12,6 +12,7 @@ import {
   plan,
 } from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
+import { withChangeSignals } from "./change-signals.ts";
 import { changeCommand } from "./change.ts";
 import {
   cloud,
@@ -465,15 +466,21 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   return yield* planCommand(args);
 });
 
-process.exitCode = await Effect.runPromise(
-  (process.argv[2] === "change"
+const command = (
+  process.argv[2] === "change"
     ? changeCommand(process.argv.slice(3))
     : main(process.argv.slice(2))
-  ).pipe(
-    Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
-    Effect.as(0),
-    Effect.catchTag("PlanError", (error) =>
-      Console.error(instructions[error.phase]).pipe(Effect.as(1)),
-    ),
+).pipe(
+  Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
+  Effect.as(0),
+  Effect.catchTag("PlanError", (error) =>
+    Console.error(instructions[error.phase]).pipe(Effect.as(1)),
   ),
 );
+
+process.exitCode =
+  process.argv[2] === "change"
+    ? await withChangeSignals((signal) =>
+        Effect.runPromiseExit(command, { signal }),
+      )
+    : await Effect.runPromise(command);

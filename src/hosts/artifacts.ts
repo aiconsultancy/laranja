@@ -226,7 +226,7 @@ interface ArtifactsOperations {
   ) => Effect.Effect<ArtifactsRepository, ArtifactsError>;
   readonly head: (
     repository: ArtifactsRepository,
-  ) => Effect.Effect<typeof Revision.Type, ArtifactsError>;
+  ) => Effect.Effect<typeof Revision.Type | null, ArtifactsError>;
   readonly fork: (
     base: ArtifactsRepository,
     candidate: ArtifactsRepositoryName,
@@ -359,8 +359,6 @@ const prepare = Effect.fnUntraced(function* (config: ArtifactsConfig) {
         "head",
         "Cloudflare Artifacts HEAD must point to refs/heads/main.",
       );
-    if (!head.hash)
-      return yield* failed("head", "Cloudflare Artifacts HEAD has no commit.");
     return head.hash;
   });
 

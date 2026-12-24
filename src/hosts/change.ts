@@ -166,7 +166,12 @@ const actionable = Effect.fn("change.recheck")(function* (
   );
   const pin = currentCandidatePin(current.change, id);
   const candidate = current.change.candidates.find((c) => c.candidateId === id);
-  if (!pin || !candidate || !repo || current.change !== workspace.change)
+  if (
+    !pin ||
+    !candidate?.available ||
+    !repo ||
+    current.change !== workspace.change
+  )
     return yield* stale();
   return { repo, pin, candidate };
 });

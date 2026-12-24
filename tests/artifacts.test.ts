@@ -88,8 +88,8 @@ const refs = (hash: string | null) =>
   success({ head: { target: "refs/heads/main", hash }, refs: [] });
 
 function forkFixture(
-  forkRevision: typeof Revision.Type,
-  baseRevision: typeof Revision.Type = revision,
+  forkRevision: typeof Revision.Type | null,
+  baseRevision: typeof Revision.Type | null = revision,
 ) {
   return mockProvider((path, init) => {
     switch (path) {
@@ -170,7 +170,9 @@ test("forks the verified base, revokes the initial grant and returns only verifi
 test("rejects a stale base before writes and a fork racing a base push after initial revocation", async () => {
   for (const outcome of [
     { provider: forkFixture(revision, advanced), wrote: false },
+    { provider: forkFixture(revision, null), wrote: false },
     { provider: forkFixture(advanced), wrote: true },
+    { provider: forkFixture(null), wrote: true },
   ]) {
     const { provider, wrote } = outcome;
     const problem = await Effect.gen(function* () {
@@ -341,6 +343,39 @@ test("rejects redirects, mismatched origins and malformed responses without expo
     }).pipe(Effect.provide(provider.layer), Effect.runPromise);
     expect(provider.calls).toHaveLength(1);
     expect(String(problem)).not.toContain(secret);
+  }
+});
+
+test("returns null for the verified main branch when HEAD has no commit", async () => {
+  const provider = mockProvider((path) =>
+    path === "/repos/candidate" ? success(candidateRepo) : refs(null),
+  );
+  const head = await Effect.gen(function* () {
+    const client = yield* ArtifactsClient;
+    return yield* client.head(candidateRepo);
+  }).pipe(Effect.provide(provider.layer), Effect.runPromise);
+  expect(head).toBeNull();
+  expect(provider.calls.map(({ path }) => path)).toEqual([
+    "/repos/candidate",
+    "/repos/candidate/refs?limit=1",
+    "/repos/candidate",
+  ]);
+});
+
+test("refuses a missing or malformed HEAD hash", async () => {
+  for (const result of [
+    { head: { target: "refs/heads/main" } },
+    { head: { target: "refs/heads/main", hash: "invalid-hash" } },
+  ]) {
+    const provider = mockProvider((path) =>
+      path === "/repos/candidate" ? success(candidateRepo) : success(result),
+    );
+    const failure = await Effect.gen(function* () {
+      const client = yield* ArtifactsClient;
+      return yield* Effect.flip(client.head(candidateRepo));
+    }).pipe(Effect.provide(provider.layer), Effect.runPromise);
+    expect(failure.operation).toBe("head");
+    expect(failure.message).toMatch("invalid success response");
   }
 });
 

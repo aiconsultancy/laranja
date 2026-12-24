@@ -56,7 +56,7 @@ Check that the recovered commit matches `activeSelection.pin.revision`. Selectio
 
 ## Recover and retire
 
-- Refresh before acting on an event. Event delivery order carries no authority. The CLI rereads the source and rejects stale input before granting work. A changed selected head clears `activeSelection` on refresh. Earlier selections remain in `change.selections` as history. A move away and back between observations cannot be detected by polling.
+- Refresh before acting on an event. Event delivery order carries no authority. The CLI rereads the source and rejects stale input before granting work. A changed or missing selected head clears `activeSelection` on refresh. The CLI refuses grants for a missing head while other observed forks remain usable. Earlier selections remain in `change.selections` as history. A move away and back between observations cannot be detected by polling.
 - If a push response is lost, refresh the last successful receipt. Check the observed head before retrying. If selection fails after export, treat any bundle as unconfirmed. Keep the previous receipt and use a fresh bundle path.
 - If a fork or token operation is interrupted, inspect the reported names and repository IDs in Artifacts. Revoke any remaining grants. Confirm ownership independently before removing a partial fork. An existing name is never silently adopted. If the base changed, compare against the new base in fresh workspaces.
 - At closure, retain the receipt and verified export privately, revoke remaining grants and remove only the owned forks in Artifacts. Fork retirement is manual. Check the base is intact. The proposal and plan each have a 64 KiB input limit. Keep receipts below 1 MiB.

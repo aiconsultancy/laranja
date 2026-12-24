@@ -31,6 +31,9 @@ import {
 } from "../src/hosts/change.ts";
 import {
   ChangeActorId,
+  currentCandidatePin,
+  currentSelection,
+  selectCandidate,
   ProposalRevision,
   Revision,
 } from "../src/preview-plan/index.ts";
@@ -71,6 +74,7 @@ const grant = {
 
 function fixture() {
   const calls: string[] = [];
+  const missing = new Set<ArtifactsRepositoryId>();
   const heads = new Map<ArtifactsRepositoryId, typeof Revision.Type>();
   const repo = (name: typeof plan.repository) =>
     Schema.decodeSync(ArtifactsRepository)({
@@ -86,7 +90,10 @@ function fixture() {
         expect(revision).toBe(base);
         return repo(name);
       }),
-    head: (repository) => Effect.sync(() => heads.get(repository.id) ?? base),
+    head: (repository) =>
+      Effect.sync(() =>
+        missing.has(repository.id) ? null : (heads.get(repository.id) ?? base),
+      ),
     token: (repository, scope) =>
       Effect.sync(() => {
         calls.push("token " + repository.id + " " + scope);
@@ -98,7 +105,7 @@ function fixture() {
         calls.push("revoke");
       }),
   });
-  return { calls, heads, layer };
+  return { calls, heads, missing, layer };
 }
 
 const select = [
@@ -202,5 +209,58 @@ test("interrupting candidate Git still revokes its read grant", () => {
       );
       expect(f.calls).toEqual(["fork", "fork", `token ${id} read`, "revoke"]);
     }).pipe(Effect.provide(f.layer)),
+  );
+});
+
+test("a missing selected ref clears the decision while the other fork stays usable", () => {
+  const f = fixture();
+  const git = Layer.mock(ArtifactsGitTransport, {
+    fetchHead: () => ArtifactsGitError.make({ phase: "fetch" }),
+  });
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const initial = yield* openNative(proposal, plan);
+      const [first, second] = initial.forks;
+      if (!second) throw new Error("Missing second fork");
+      f.heads.set(first.id, latest);
+      f.heads.set(second.id, latest);
+      const current = yield* refreshNative(initial);
+      const pin = currentCandidatePin(current.change, candidate);
+      if (!pin) throw new Error("Missing candidate");
+      const change = yield* selectCandidate(current.change, {
+        pin,
+        selectedBy: select[2],
+        reason: select[3],
+      });
+      const activeSelection = currentSelection(change);
+      if (!activeSelection) throw new Error("Missing initial selection");
+      f.missing.add(first.id);
+      const refreshed = yield* refreshNative({
+        ...current,
+        change,
+        activeSelection,
+      });
+      expect(refreshed.activeSelection).toBeNull();
+      expect(refreshed.change.selections).toEqual([activeSelection]);
+      const refusal = yield* Effect.flip(applyNative(refreshed, select));
+      expect(refusal).toMatchObject({ _tag: "PlanError", phase: "changed" });
+      expect(f.calls).toEqual(["fork", "fork"]);
+      const secondId = plan.candidates[1]?.candidateId;
+      if (!secondId) throw new Error("Missing second ID");
+      yield* Effect.flip(
+        applyNative(refreshed, [
+          "select",
+          secondId,
+          select[2],
+          select[3],
+          select[4],
+          select[5],
+        ]),
+      );
+      expect(f.calls.slice(2)).toEqual([`token ${second.id} read`, "revoke"]);
+      f.missing.clear();
+      const returned = yield* refreshNative(refreshed);
+      expect(returned.activeSelection).toBeNull();
+    }).pipe(Effect.provide(Layer.merge(f.layer, git))),
   );
 });
