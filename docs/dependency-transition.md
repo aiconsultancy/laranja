@@ -1,21 +1,46 @@
 # Rehearsing the coordinator dependency transition
 
-During [decision replay](alchemy-domain.md), the existing builder continues to build the gateway and CLI from the root lockfile. Install the [coordinator trial](../engineering/coordinator/README.md) separately. Neither its packages nor its patch belong in the builder’s networked install stage.
+The protected watcher still builds the standard gateway and CLI with the three reviewed root pins. Its archive, update path and production bindings stay unchanged. LAR-11 adds a separate Linux build for the [private static promotion rehearsal](../engineering/coordinator/README.md#signed-static-promotions). A coordinator module is a Durable Object test host with a simulated provider. It cannot replace the public gateway.
 
-Use a clean Git checkout and the [pinned Bun version](../.bun-version). Install both sets with the [frozen install commands](quality.md#quality-checks), then run the offline checks from the repository root.
+## Prepare a retained pair and a candidate
 
-```sh
-bun test tests/dependency-transition.test.ts tests/self-build.test.ts tests/self-update.test.ts
+Use a trusted Linux builder with Docker, the [pinned Bun version](../.bun-version) and a clean clone of the reviewed revision. Keep a separately reviewed CLI with these commands on the operator machine. Bootstrap that CLI under the existing root recipe before changing any pins. Never run candidate code as the recovery tool.
+
+~~~bash
+head=$(git rev-parse HEAD)
+archive=$(mktemp -d)
+laranja build-handover "$archive" "$head" > "$archive/receipt"
+jq '.plan' "$archive/receipt"
+~~~
+
+The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The candidate module must export only TrustedHost and TrialProvider. Keep both profiles under the private archive, separate from the watcher's live store.
+
+The [recovery plan](../src/hosts/recovery-pair.ts) binds the revision, build fingerprints, Linux architecture, image, Worker and CLI digests, exact manifest bytes and expected Worker binding contracts. A declared binding contract still needs comparison with the installation. Inspect the files and plan independently. Retain the approved digest outside the archive along with the independent CLI, configuration and access to recovery credentials. A locally computed digest alone cannot authorise a switch.
+
+## Verify recovery offline
+
+Run the retained CLI outside the checkout with the private archive and the separately approved digest. The archive and both profile directories must be owned by the operator with mode 0700. Keep exclusive control of the directory until recovery finishes.
+
+~~~bash
+laranja verify-recovery "$archive" "$approved_digest"
+~~~
+
+This rechecks the plan and all four archived artefacts without Git, Docker, sign-in or a provider call. If the candidate archive has been lost, explicitly use the narrower check.
+
+~~~bash
+laranja verify-recovery "$archive" "$approved_digest" --pilot-only
+~~~
+
+This checks the approved plan and retained pilot only. The output includes `pilotOnly: true`. Both commands return verified paths for an operator. They do not execute files, change traffic or restore a database. Stop on any mismatch. The [existing gateway rollback procedure](gateway-updates.md#recover-independently) remains separate.
+
+## Rehearse handover
+
+Use a clean checkout and [both frozen installs](quality.md#quality-checks). The fast checks use synthetic compiler outputs. The workerd test uses disposable storage and signed local identities.
+
+~~~bash
+bun test tests/dependency-transition.test.ts tests/recovery-pair.test.ts tests/self-build.test.ts tests/self-update.test.ts
 bun test tests/cloud.test.ts -t 'offline rollback'
-```
+(cd engineering/coordinator && bun test handover.test.ts trusted.test.ts)
+~~~
 
-The [rehearsal](../tests/dependency-transition.test.ts) assembles two synthetic revisions from committed Git blobs. Both include the root dependency files and a single CLI source file. The trial adds its manifest, lock and patch. Only the test enforces the additional pins. The checks cover two cases.
-
-- **Existing builder.** The [trusted CLI](../src/hosts/self-build.ts) checks the exact root `package.json`, `bun.lock` and `bunfig.toml`. Replacing the manifest, lock, both together or the Bun configuration fails before compilation.
-- **Side-by-side trial.** The test requires the same root inputs plus the complete coordinator manifest, lock and Domain patch. It checks their exact digests independently. A missing or substituted trial file fails the rehearsal. The existing CLI receives identical dependency and source inputs with or without the trial.
-
-The test supplies synthetic compiler output. It archives both pairs, rejects a mismatched revision and fingerprint, reloads the original Worker and CLI by digest and prepares the original inputs again. The separate [offline rollback test](../tests/cloud.test.ts) runs the recovery command against simulated provider responses, including a lost reply. Neither check switches traffic.
-
-## Before changing the trusted pins
-
-LAR-11 still needs a reviewed runtime dependency set and a compatible builder and independent recovery CLI. The current three-file recipe cannot stage the trial patch. If the patch is still required, include its exact bytes and path in the reviewed install recipe. Bootstrap the compatible tools while the existing pins still work. Prove frozen builds and recovery for both versions, including their bindings, on the intended host. Reject mixed sets and retain the prior pair and recovery records through the rollback window. Keep the existing writer in control until the [cutover checks](architecture.md#migration-and-change-control) pass.
+Run the [writer handover](../engineering/coordinator/README.md#writer-handover) against an existing disposable release. Before moving a live installation, prove the actual binding inventory, independent observation, provider reconciliation and traffic recovery. Keep the existing authority and previous pair through the [cutover checks](architecture.md#migration-and-change-control) and rollback window.

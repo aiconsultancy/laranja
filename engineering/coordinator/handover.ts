@@ -1,0 +1,214 @@
+import { Option, Schema } from "effect";
+
+import { State } from "../../src/release/index.ts";
+import { Target } from "./delivery.ts";
+import { Environment, Scope } from "./environment.ts";
+import { snapshot } from "./snapshot.ts";
+import { seed } from "./worker.ts";
+
+export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+  Schema.brand("TrialWriterEpoch"),
+);
+const Writer = Schema.Literals(["pilot", "coordinator"]);
+export const HandoverPermit = Schema.Struct({
+  scope: Scope,
+  writer: Writer,
+  epoch: Epoch,
+});
+const transition = { scope: Scope, epoch: Epoch };
+export const HandoverInstruction = Schema.TaggedUnion({
+  Import: { scope: Scope, original: State, expected: State },
+  Pause: transition,
+  Activate: transition,
+  Restore: transition,
+});
+
+const Fence = Schema.Struct({
+  scope: Scope,
+  epoch: Epoch,
+  phase: Schema.Literals(["imported", "paused", "active", "restored"]),
+  pointer: State,
+});
+const Receipt = Schema.Struct({
+  instruction: HandoverInstruction,
+  fence: Fence,
+});
+const model = Environment.definition.state;
+const sameSnapshot = Schema.toEquivalence(Schema.toEncoded(model));
+const samePointer = Schema.toEquivalence(State);
+const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+const decodeFence = Schema.decodeUnknownOption(Fence, {
+  onExcessProperty: "error",
+});
+const decodeReceipt = Schema.decodeUnknownOption(Receipt, {
+  onExcessProperty: "error",
+});
+const decodePointer = Schema.decodeUnknownOption(State, {
+  onExcessProperty: "error",
+});
+const fenceKey = "handover:fence";
+type Store = Parameters<typeof seed>[0];
+
+function readFence(kv: Pick<Store, "get">) {
+  const saved = kv.get(fenceKey);
+  return saved === undefined ? null : Option.getOrUndefined(decodeFence(saved));
+}
+
+function view({ scope, epoch, phase, pointer }: typeof Fence.Type) {
+  const writer: typeof Writer.Type | "paused" =
+    phase === "paused"
+      ? "paused"
+      : phase === "active"
+        ? "coordinator"
+        : "pilot";
+  return { scope, epoch, writer, pointer };
+}
+
+export function currentHandover(kv: Pick<Store, "get">) {
+  const fence = readFence(kv);
+  return fence ? view(fence) : fence;
+}
+
+// Every simulated writer checks this inside the same Durable Object gate as its writes.
+export function permits(
+  kv: Pick<Store, "get">,
+  permit: typeof HandoverPermit.Type,
+) {
+  const current = currentHandover(kv);
+  return (
+    current?.scope === permit.scope &&
+    current.writer === permit.writer &&
+    current.epoch === permit.epoch
+  );
+}
+
+function reply(fence: typeof Fence.Type) {
+  const { epoch, writer, pointer } = view(fence);
+  return Response.json(
+    { epoch, writer, pointer },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+const conflict = () =>
+  new Response(null, { status: 409, headers: { "Cache-Control": "no-store" } });
+
+// The signed host independently confirms the desired pointer and serving target
+// while holding the same concurrency gate used by Deliver and Observe.
+export function idlePointer(kv: Pick<Store, "get">, scope: typeof Scope.Type) {
+  const state = kv.get("state");
+  const applied = kv.get("applied");
+  const original = decodePointer(kv.get("original"));
+  if (
+    !Schema.is(model)(state) ||
+    state._tag !== "idle" ||
+    state.staticScope !== scope ||
+    kv.get("pending") !== undefined ||
+    !Schema.is(Target)(applied) ||
+    applied.scope !== scope ||
+    applied.generation !== state.generation ||
+    applied.plan.release !== state.live ||
+    applied.plan.evidence !== state.liveEvidence ||
+    Option.isNone(original)
+  )
+    return undefined;
+
+  // Keep the entire imported snapshot if no release has advanced. The model
+  // may omit a historical previous release that has no retained evidence.
+  if (state.generation <= original.value.generation) {
+    return sameSnapshot(state, snapshot(scope, original.value))
+      ? original.value
+      : undefined;
+  }
+  if (!state.liveEvidence) return undefined;
+  return Option.getOrUndefined(
+    decodePointer({
+      generation: state.generation,
+      current: state.live,
+      currentEvidence: state.liveEvidence,
+      previous: state.previous?.release ?? null,
+      ...(state.previous ? { previousEvidence: state.previous.evidence } : {}),
+    }),
+  );
+}
+
+function changePhase(
+  phase: typeof Fence.Type.phase,
+  action: Exclude<(typeof HandoverInstruction.Type)["_tag"], "Import">,
+) {
+  if (phase === "imported" && action === "Pause") return "paused";
+  if (phase === "paused" && action === "Activate") return "active";
+  if ((phase === "active" || phase === "paused") && action === "Restore")
+    return "restored";
+  return undefined;
+}
+
+// Called only by the owning object, in storage.transactionSync and under its
+// concurrency gate. Accepted receipts have one slot per source epoch and stay
+// available for retries. Replaying a receipt never changes the current fence.
+export function handover(
+  kv: Store,
+  instruction: typeof HandoverInstruction.Type,
+) {
+  const before = readFence(kv);
+  if (before === undefined || (before && before.scope !== instruction.scope))
+    return conflict();
+  const { scope } = instruction;
+  const slot =
+    "handover:receipt:" +
+    (instruction._tag === "Import" ? "import" : instruction.epoch);
+  const saved = kv.get(slot);
+  if (saved !== undefined) {
+    const receipt = decodeReceipt(saved);
+    return before &&
+      Option.isSome(receipt) &&
+      sameInstruction(instruction, receipt.value.instruction)
+      ? reply(receipt.value.fence)
+      : conflict();
+  }
+
+  let fence: typeof Fence.Type;
+  if (instruction._tag === "Import") {
+    const { original, expected } = instruction;
+    if (
+      before !== null ||
+      original.current === null ||
+      !samePointer(original, expected) ||
+      ["original", "state", "count", "applied", "pending"].some(
+        (key) => kv.get(key) !== undefined,
+      )
+    )
+      return conflict();
+    if (!seed(kv, scope, original, true).ok) return conflict();
+    fence = Fence.make({
+      scope,
+      epoch: Epoch.make(1),
+      phase: "imported",
+      pointer: original,
+    });
+  } else {
+    if (
+      before === null ||
+      before.epoch !== instruction.epoch ||
+      before.epoch === Number.MAX_SAFE_INTEGER
+    )
+      return conflict();
+    const phase = changePhase(before.phase, instruction._tag);
+    if (!phase) return conflict();
+    const pointer = idlePointer(kv, scope);
+    if (
+      !pointer ||
+      (before.phase !== "active" && !samePointer(before.pointer, pointer))
+    )
+      return conflict();
+    fence = Fence.make({
+      scope,
+      phase,
+      epoch: Epoch.make(before.epoch + 1),
+      pointer,
+    });
+  }
+  kv.put(fenceKey, fence);
+  kv.put(slot, Receipt.make({ instruction, fence }));
+  return reply(fence);
+}

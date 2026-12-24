@@ -84,6 +84,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   script: string,
   directory: string,
   jwks?: string,
+  handoverScope?: typeof Scope.Type,
 ) {
   const runtime = yield* Effect.acquireRelease(
     Effect.try({
@@ -97,7 +98,13 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
             compatibilityDate: "2026-01-01",
             compatibilityFlags: ["nodejs_compat"],
             r2Buckets: ["STORE", "CONTROL"],
-            bindings: jwks === undefined ? {} : { JWKS: jwks },
+            bindings:
+              jwks === undefined
+                ? {}
+                : {
+                    JWKS: jwks,
+                    ...(handoverScope ? { HANDOVER: handoverScope } : {}),
+                  },
             d1Databases: ["INDEX"],
             durableObjects: {
               PROVIDER: { className: "TrialProvider", useSQLite: true },
@@ -123,6 +130,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
 export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
   jwks?: string,
+  handoverScope?: typeof Scope.Type,
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(
@@ -133,7 +141,9 @@ export function withRuntime<A, E, R>(
         ).pipe(Effect.orDie),
     );
     const script = yield* bundle(jwks !== undefined);
-    const open = boot(script, directory, jwks).pipe(Effect.asSome);
+    const open = boot(script, directory, jwks, handoverScope).pipe(
+      Effect.asSome,
+    );
     const active = yield* ScopedRef.fromAcquire(open);
     const restartLock = yield* Semaphore.make(1);
     const restart = restartLock.withPermit(

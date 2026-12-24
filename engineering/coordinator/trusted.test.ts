@@ -7,6 +7,7 @@ import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
 import { Scope } from "./environment.ts";
 import { identities } from "./identity-fixture.ts";
+import { rehearse } from "./migration-fixture.ts";
 import { Rules } from "./permissions.ts";
 import {
   activeCandidateKey,
@@ -26,9 +27,10 @@ const scope = Scope.make("example/app/production");
 const access = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
+  base: typeof Generation.Type = Generation.make(0),
 ) {
   const expires = (yield* Clock.currentTimeMillis) + 600_000;
-  const candidate = yield* site("signed-candidate", Generation.make(0));
+  const candidate = yield* site("signed-candidate", base);
   const evidence = yield* Schema.decodeEffect(Evidence)({
     ...candidate.proof,
     receipt: { ...candidate.proof.receipt, expires },
@@ -40,7 +42,7 @@ const access = Effect.fnUntraced(function* (
   const target = yield* Schema.decodeEffect(Target)({
     scope,
     operation: "promotion",
-    generation: 0,
+    generation: base,
     plan: {
       kind: "static",
       id: proof.promotionId,
@@ -96,7 +98,7 @@ const access = Effect.fnUntraced(function* (
   const control = yield* host.control;
   const active = {
     scope,
-    generation: 0,
+    generation: base,
     currentHead: evidence.candidateHead,
     evidence: proof.id,
     receipt: evidence.receipt,
@@ -115,6 +117,7 @@ const access = Effect.fnUntraced(function* (
     who: string,
     body: unknown,
     destination: typeof Scope.Type = scope,
+    epoch?: string,
   ) {
     const assertion = yield* keys.token(who);
     const encoded = yield* Schema.encodeEffect(
@@ -125,7 +128,10 @@ const access = Effect.fnUntraced(function* (
       new Request("https://coordinator.test/", {
         method: "POST",
         body: encoded,
-        headers: { "Cf-Access-Jwt-Assertion": assertion },
+        headers: {
+          "Cf-Access-Jwt-Assertion": assertion,
+          ...(epoch ? { "X-Laranja-Epoch": epoch } : {}),
+        },
       }),
     );
   });
@@ -173,6 +179,8 @@ const access = Effect.fnUntraced(function* (
   });
   return {
     put,
+    bytes,
+    html: candidate.html,
     rules,
     active,
     target,
@@ -468,6 +476,26 @@ test(
               ).toEqual({ attempts: 0, switches: 0, target: null });
             }),
           keys.jwks,
+        );
+      }),
+    ),
+  30000,
+);
+
+test(
+  "an existing release moves to one fenced coordinator and back without losing a generation",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime(
+          (host) =>
+            Effect.gen(function* () {
+              const fixture = yield* access(host, keys, Generation.make(17));
+              yield* rehearse(host, keys, fixture);
+            }),
+          keys.jwks,
+          scope,
         );
       }),
     ),

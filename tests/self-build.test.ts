@@ -19,6 +19,7 @@ import {
   dependencyPins,
   SelfManifest,
   buildPair,
+  isLinuxCli,
   loadPair,
   unpack,
   selfInputs,
@@ -45,6 +46,9 @@ test("self builds commit a pair once, verify both on reuse and fail closed on co
       });
       const first = yield* run;
       expect(first.reused).toBe(false);
+      expect(String(first.fingerprint)).toBe(
+        "0a18cf15e3fff5c992d1bfb35acee5b0c8b52979893f0a4cda8a977b01ba3f0a",
+      );
       expect(
         (yield* Effect.flip(
           loadPair(dir, Revision.make("b".repeat(40)), first.fingerprint),
@@ -97,6 +101,8 @@ test("reject malformed frames and binaries for another architecture", () => {
   cli[5] = 1;
   cli[18] = 183;
   const frame = Buffer.concat([Buffer.from("2 64\nok"), cli]);
+  expect(isLinuxCli(cli, "arm64")).toBe(true);
+  expect(isLinuxCli(cli.subarray(0, 4), "arm64")).toBe(false);
   expect(unpack(frame, "arm64")?.worker.toString()).toBe("ok");
   expect(unpack(frame, "x64")).toBeUndefined();
   expect(unpack(frame.subarray(0, -1), "arm64")).toBeUndefined();

@@ -1,9 +1,11 @@
 import { writeSync } from "node:fs";
+import { join } from "node:path";
 
 import { Console, DateTime, Option, Effect, Layer, Schema } from "effect";
 
 import {
   GitRef,
+  Revision,
   Plan,
   PlanError,
   ServiceRoot,
@@ -23,16 +25,29 @@ import { localGit } from "./git.ts";
 import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { encodeImportProposal } from "./import-site.ts";
 import { comparePreview, preview } from "./preview.ts";
+import {
+  checkRecoveryDirectory,
+  planRecovery,
+  RecoveryApproval,
+  verifyRecovery,
+} from "./recovery-pair.ts";
 import { Command } from "./release.ts";
 import { UpdateId } from "./runner.ts";
 import { archiveSelf } from "./self-archive.ts";
-import { selfBuild, selfDocker, SelfReceipt } from "./self-build.ts";
+import {
+  buildPair,
+  selfBuild,
+  selfDocker,
+  selfInputs,
+  SelfManifest,
+  SelfReceipt,
+} from "./self-build.ts";
 import { selfUpdate } from "./self-update.ts";
 import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   remote:
@@ -70,7 +85,7 @@ const instructions = {
   conflict:
     "Stale generation, unchanged target or no previous release. Run laranja status.",
   dependencies:
-    "Dependency files differ from the trusted builder. Review bun.lock, package.json and bunfig.toml before updating its pins.",
+    "Dependency files differ from the trusted builder. Review bun.lock, package.json, bunfig.toml and any coordinator pins before updating the builder.",
   update:
     "Gateway check failed. Verify the target, build, approval, branch and deployment history.",
   unconfirmed:
@@ -314,6 +329,61 @@ const build = Effect.fn("cli.buildSelf")(function* (args: readonly string[]) {
         ].join("\n"),
   );
 });
+// Keep both pairs outside the watcher store. Neither command can publish them.
+const buildHandover = Effect.fn("cli.buildHandover")(function* (
+  dir: string,
+  rawHead: string,
+) {
+  const head = yield* Schema.decodeEffect(Revision)(rawHead).pipe(
+    Effect.mapError(invalid),
+  );
+  const root = yield* checkRecoveryDirectory(dir);
+  const arch = yield* Schema.decodeUnknownEffect(SelfManifest.fields.arch)(
+    process.arch,
+  ).pipe(Effect.mapError(invalid));
+  const trial = yield* selfInputs(head, "coordinator");
+  const original = yield* selfInputs(head);
+  const pilot = yield* buildPair(join(root, "pilot"), head, arch, original);
+  const candidate = yield* buildPair(
+    join(root, "coordinator"),
+    head,
+    arch,
+    trial,
+  );
+  return yield* planRecovery(
+    root,
+    head,
+    pilot.fingerprint,
+    candidate.fingerprint,
+  );
+});
+
+const handoverCommand = Effect.fn("cli.handover")(function* (
+  args: readonly string[],
+) {
+  const [name, dir, value] = args;
+  const pilotOnly =
+    name === "verify-recovery" &&
+    args.length === 4 &&
+    args[3] === "--pilot-only";
+  if ((!pilotOnly && args.length !== 3) || !dir || !value)
+    return yield* invalid();
+  const result =
+    name === "build-handover"
+      ? yield* buildHandover(dir, value).pipe(Effect.provide(selfDocker))
+      : yield* verifyRecovery(
+          dir,
+          yield* Schema.decodeEffect(RecoveryApproval)(value).pipe(
+            Effect.mapError(invalid),
+          ),
+          pilotOnly ? "pilot-only" : undefined,
+        );
+  const line = yield* Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Unknown),
+  )(result).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+  return yield* Console.log(line);
+});
+
 const gatewayCommands = [
   "status-self",
   "stage-self",
@@ -370,8 +440,10 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (isRunner(args[0])) return yield* runnerCommand(args);
   if (isGatewayCommand(args[0])) return yield* gatewayCommand(args);
   if (args[0] === "watch-self") return yield* watchSelf(args);
-  if (["archive-self", "announce-self"].includes(args[0] ?? ""))
+  if (["archive-self", "announce-self"].some((name) => name === args[0]))
     return yield* archive(args);
+  if (["build-handover", "verify-recovery"].some((name) => name === args[0]))
+    return yield* handoverCommand(args);
   if (args[0] === "build-self") return yield* build(args);
   if (args[0] === "check-preview") return yield* comparePreview(args);
   if (["import-preview", "import-proposal"].some((name) => name === args[0]))

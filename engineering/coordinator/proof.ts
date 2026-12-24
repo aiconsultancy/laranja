@@ -7,6 +7,7 @@ import {
   Receipt,
   ReleaseCommand,
   sameReceipt,
+  type State,
 } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { Generation, type Scope } from "./environment.ts";
@@ -222,3 +223,54 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
     return { ...proofFact(proof, plan), expires: current.receipt.expires };
   },
 );
+
+// The disposable pilot stores base64 bundles and original evidence under
+// gateway keys. Only single-file HTML releases participate in this rehearsal.
+const pilotBundle = Schema.fromJsonString(
+  Schema.Struct({
+    html: Schema.NonEmptyString,
+    css: Schema.Null,
+  }),
+);
+const decodeHtml = Schema.decodeEffect(Schema.Uint8ArrayFromBase64);
+const encodeHtml = Schema.encodeEffect(Schema.Uint8ArrayFromBase64);
+export const verifyPilot = Effect.fn("coordinator.verifyPilot")(function* (
+  bucket: CandidateBucket,
+  pointer: typeof State.Type,
+) {
+  for (const [digest, id] of [
+    [pointer.current, pointer.currentEvidence],
+    [pointer.previous, pointer.previousEvidence],
+  ] as const) {
+    if (!digest) {
+      if (id) return yield* invalid();
+      continue;
+    }
+    const asset = yield* readBytes(bucket, "assets/" + digest, 3 * 1024 * 1024);
+    const bundle = yield* utf8(asset).pipe(
+      Effect.flatMap(Schema.decodeEffect(pilotBundle, strict)),
+      Effect.mapError(invalid),
+    );
+    const html = yield* decodeHtml(bundle.html).pipe(Effect.mapError(invalid));
+    if (
+      !html.length ||
+      html.length > maxArtifactBytes ||
+      (yield* encodeHtml(html).pipe(Effect.mapError(invalid))) !== bundle.html
+    )
+      return yield* invalid();
+    const htmlDigest = yield* hash(new Uint8Array(html).buffer);
+    if ((yield* hash(`index.html ${htmlDigest}\n`)) !== digest)
+      return yield* invalid();
+    if (id) {
+      const bytes = yield* readBytes(bucket, "verified/" + id, maxRecordBytes);
+      if ((yield* hash(bytes)) !== id) return yield* invalid();
+      const evidence = yield* staticProof(yield* utf8(bytes));
+      if (
+        evidence.id !== id ||
+        evidence.release !== digest ||
+        evidence.generation >= pointer.generation
+      )
+        return yield* invalid();
+    }
+  }
+});

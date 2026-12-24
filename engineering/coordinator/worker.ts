@@ -64,7 +64,7 @@ const sameCommand = Schema.toEquivalence(Change);
 const failure = (status: number) => new Response(null, { status });
 
 export function seed(
-  kv: SyncKvStorage,
+  kv: { get(key: string): unknown; put(key: string, value: unknown): void },
   scope: typeof Scope.Type,
   pointer: typeof State.Type,
   dispatch: boolean,

@@ -1,4 +1,4 @@
-import type { DurableObjectState, R2Bucket } from "@cloudflare/workers-types";
+import type { DurableObjectState } from "@cloudflare/workers-types";
 import { Effect, Schema } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
@@ -13,25 +13,16 @@ import {
   type Session,
 } from "./authority.ts";
 import { Change, Environment } from "./environment.ts";
-import {
-  type Bindings,
-  confirmed,
-  decide,
-  deliver,
-  execution,
-  seed,
-} from "./worker.ts";
+import { checkWriter, migrate, type TrustedBindings } from "./migration.ts";
+import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
 
-interface TrustedBindings extends Bindings {
-  CONTROL: R2Bucket;
-  JWKS: string;
-}
 const command = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
   session: Session,
+  writer: Effect.Effect<void, Response>,
   state: typeof Environment.definition.state.Type,
 ) {
   const { storage } = ctx;
@@ -51,7 +42,10 @@ const command = Effect.fnUntraced(function* (
       return deny(409);
     // Checking a historical switch is read-only. Revalidate every side effect
     // independently, including a retry after the desired pointer advanced.
-    const recheck = checkRelease(kv, control, session).pipe(Effect.asVoid);
+    const recheck = writer.pipe(
+      Effect.andThen(checkRelease(kv, control, session)),
+      Effect.asVoid,
+    );
     yield* current(control, session);
     return yield* deliver(
       storage,
@@ -114,6 +108,8 @@ const run = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
+  if (new URL(request.url).pathname === "/_handover")
+    return yield* migrate(ctx, bindings, request);
   const intent = yield* Effect.tryPromise({
     try: () => request.text(),
     catch: () => deny(400),
@@ -136,7 +132,8 @@ const run = Effect.fnUntraced(function* (
   const { storage } = ctx;
   const { kv } = storage;
   if (kv.get("state") === undefined) {
-    if (intent.action !== "Request") return deny(409);
+    if (bindings.HANDOVER !== undefined || intent.action !== "Request")
+      return deny(409);
     const fresh = storage.transactionSync(() =>
       seed(kv, scope, initialState, true),
     );
@@ -153,7 +150,9 @@ const run = Effect.fnUntraced(function* (
     yield* current(bindings.CONTROL, session);
     return prior;
   }
-  return yield* command(ctx, bindings, session, state);
+  const writer = checkWriter(kv, bindings, request, scope);
+  yield* writer;
+  return yield* command(ctx, bindings, session, writer, state);
 });
 
 // This private rehearsal binds only the authenticated entrypoint. Clients
