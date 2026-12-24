@@ -22,6 +22,8 @@ To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-previe
 
 With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection. Open **Decision history** to see who chose which revision. Agents can [resume after a disconnect](docs/hosted-changes.md#resume-change-decisions).
 
+Choose **Settings and evidence** to [configure preview reviews](docs/project-config.md) or inspect the [latest external production check](docs/observation.md). From a Change, [wait for an update](docs/watch-events.md) from another person or agent. The same operations are available through the CLI and MCP.
+
 ## Try a local preview plan
 
 Build a standalone CLI from this checkout with Bun 1.5.0. It uses local Git metadata and works without a cloud account or a hosted Git service.

@@ -137,6 +137,7 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const grants = grantsFor(who);
     return {
       principal: who,
+      requestOrigin: new URL(request.url).origin,
       changeScope: policy.changeScope,
       issuer,
       audience,
@@ -150,6 +151,8 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
         grants.length === 0,
       operator:
         policy.runner !== undefined && grants.some((g) => allows(g, "promote")),
+      canObserve: (id: typeof Principal.Type) =>
+        canVerify(id) && grantsFor(id).some((g) => allows(g, "status")),
       canVerify,
       allowed: (action: Action) =>
         action === "register"

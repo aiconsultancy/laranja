@@ -1,0 +1,106 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { ConfigProvider, Effect } from "effect";
+
+import {
+  projectRecovery,
+  prepareProjectCommand,
+  projectCommand,
+} from "../src/hosts/project-cli.ts";
+import { comparison } from "./hosted-client-fixture.ts";
+
+const edit = { expected: 0, guidance: "Check the guide", warningHours: 3 };
+const apply = { ...edit, digest: "c".repeat(64) };
+const report = {
+  target: "a".repeat(64),
+  current: "b".repeat(64),
+  generation: 1,
+  measuredAt: 100,
+  result: { kind: "unreachable" },
+};
+const cursor = {
+  scope: comparison.scope,
+  changeId: comparison.proposal.changeId,
+  proposalDigest: comparison.proposalDigest,
+  sequence: 1,
+  viewDigest: "b".repeat(64),
+};
+const query = {
+  changeId: comparison.proposal.changeId,
+  after: cursor,
+  waitSeconds: 3,
+};
+
+test("CLI selects the shared project operations and preserves exact file inputs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "laranja-cli-"));
+  const file = join(root, "input.json");
+  try {
+    for (const [args, name, input] of [
+      [["config", "get"], "get_project_config", {}],
+      [["config", "plan", file, "--json"], "plan_project_config", edit],
+      [["config", "apply", file], "apply_project_config", apply],
+      [["events", file, "--json"], "watch_change_events", query],
+      [["observation", "get", "--json"], "get_observation", {}],
+      [["observation", "probe"], "get_observation", {}],
+      [["observation", "report", file], "report_observation", report],
+    ] as const) {
+      writeFileSync(file, JSON.stringify(input));
+      const command = await Effect.runPromise(prepareProjectCommand(args));
+      expect(command.operation.name).toBe(name);
+      expect(command.probe).toBe(args[1] === "probe");
+      expect(input).toEqual(command.input);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI refuses malformed arguments, excess properties, symlinks and oversized files before connecting", async () => {
+  const root = mkdtempSync(join(tmpdir(), "laranja-cli-"));
+  const file = join(root, "input.json");
+  const link = join(root, "link");
+  try {
+    symlinkSync(file, link);
+    for (const [args, input] of [
+      [["events"], query],
+      [["config", "plan"], edit],
+      [["config", "get", file], edit],
+      [["observation", "probe", file], report],
+      [["config", "apply", file, "--json", "--json"], apply],
+      [["config", "apply", file], edit],
+      [["config", "plan", file], { ...edit, role: "Admin" }],
+      [["events", file], { ...query, waitSeconds: 16 }],
+      [["events", file], { ...query, after: { ...cursor, token: "other" } }],
+      [["observation", "report", file], { ...report, verifier: "user:spoof" }],
+      [["events", link], query],
+      [["events", file], " ".repeat(65537) + JSON.stringify(query)],
+      [["events", file], "{"],
+    ] as const) {
+      writeFileSync(
+        file,
+        typeof input === "string" ? input : JSON.stringify(input),
+      );
+      const error = await projectCommand(args).pipe(
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+        Effect.flip,
+        Effect.runPromise,
+      );
+      expect(error.phase).toBe("arguments");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recovery points at the matching operation after a stale or lost reply", () => {
+  for (const phase of ["conflict", "release"] as const) {
+    expect(projectRecovery("config", phase)).toContain("config get");
+    expect(projectRecovery("observation", phase)).toContain("observation get");
+    expect(projectRecovery("events", phase)).toContain("cursor");
+    expect(projectRecovery("promote", phase)).toBeUndefined();
+  }
+  expect(projectRecovery("config", "access")).toBeUndefined();
+});

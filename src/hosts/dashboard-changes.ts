@@ -1,7 +1,9 @@
-import { DateTime, Option } from "effect";
+import { DateTime, Option, Schema } from "effect";
 import type { Html } from "effect/ui/html";
 
-import type { Comparison, PreviewFailure } from "./hosted-change.ts";
+import { CandidateId } from "../preview-plan/index.ts";
+import { Comparison, type PreviewFailure } from "./hosted-change.ts";
+import { ProjectConfig } from "./project-config.ts";
 
 // Keep the experimental Effect UI 4.2.1 tag vocabulary local to dashboard views.
 // oxlint-disable-next-line effecttsgo/experimental-api-usage
@@ -323,7 +325,54 @@ function projectAccess(h: Tags, settings: View["settings"]) {
     );
 }
 
-export function comparisonContent(h: Tags, view: View) {
+export const ReviewContext = Schema.Struct({
+  guidance: Schema.NullOr(ProjectConfig.fields.guidance),
+  expiring: Schema.Array(CandidateId),
+  query: Schema.String,
+});
+function reviewTools(h: Tags, context: typeof ReviewContext.Type) {
+  return h.div
+    .class("review-tools")
+    .children(
+      h.div
+        .class("links")
+        .children(
+          h.a.attr("href", "/p/settings").children("Settings and evidence"),
+          h.form
+            .attr("method", "post")
+            .attr("action", "/p/events")
+            .children(
+              h.input
+                .attr("type", "hidden")
+                .attr("name", "query")
+                .attr("value", context.query),
+              h.button.class("secondary").children("Wait for changes · 15s"),
+            ),
+        ),
+      context.guidance === null
+        ? h.p
+            .class("change-notice")
+            .children(
+              "Project guidance unavailable. Reload to check preview warnings.",
+            )
+        : context.guidance
+          ? h.p("Project guidance · ", h.bdi(context.guidance))
+          : null,
+      context.expiring.length
+        ? h.p
+            .class("change-notice")
+            .children(
+              "Preview expiring soon · ",
+              h.bdi(context.expiring.join(", ")),
+            )
+        : null,
+    );
+}
+export function comparisonContent(
+  h: Tags,
+  view: View,
+  context?: typeof ReviewContext.Type,
+) {
   const { candidates, proposal, reportedBy, scope, selection, sequence } = view;
   const heading =
     candidates.length === 1 ? "Review candidate" : "Compare candidates";
@@ -338,6 +387,7 @@ export function comparisonContent(h: Tags, view: View) {
         ),
         h.a.attr("href", "/p/").children("Back to dashboard"),
       ),
+    context ? reviewTools(h, context) : null,
     proposalPanel(h, view),
     h.section
       .class("change-section")
@@ -379,7 +429,7 @@ export function comparisonContent(h: Tags, view: View) {
 export const changeLookupStyle = `.change-lookup .import-fields{display:flex;align-items:end;flex-wrap:wrap;margin:10px 0 0}.change-lookup .import-fields label{flex:1 1 190px;max-width:360px}`;
 
 export const comparisonStyle = `
-.change-page{padding-bottom:32px}.change-intro{margin:34px 0 24px}.change-id{font:600 13px/1.5 monospace;color:#863405;margin:0 0 5px}
+.review-tools{margin:0 0 18px}.review-tools form{margin:0}.review-tools p{margin-top:12px}.change-page{padding-bottom:32px}.change-intro{margin:34px 0 24px}.change-id{font:600 13px/1.5 monospace;color:#863405;margin:0 0 5px}
 .change-proposal,.change-section,.change-handover{display:block;margin:0 0 24px}.change-page h2,.change-page h3{margin:0;line-height:1.25;overflow-wrap:anywhere}
 .change-page h2{font-size:20px;letter-spacing:-.03em}.change-page h3{font-size:16px}
 .change-head{display:flex;align-items:baseline;justify-content:space-between;gap:7px 16px;flex-wrap:wrap}

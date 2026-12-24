@@ -73,7 +73,7 @@ To disable, remove the scope from the policy. Before reverting to older code res
 
 ## Understand a blocked handover
 
-**Your preview permissions** shows the actions your site policy allows for this project. The CLI and MCP expose the same read-only settings under `settings`. Check the candidate’s `blockers` and `nextActions` before acting. A grant to select does not make your own approval eligible. Policy edits still belong to the installation operator.
+**Your preview permissions** shows the actions your site policy allows for this project. The CLI and MCP expose the same read-only settings under `settings`. Check the candidate’s `blockers` and `nextActions` before acting. A grant to select does not make your own approval eligible. Policy edits still belong to the installation operator. Open **Settings and evidence** to [review project guidance and preview expiry warnings](project-config.md). Production readers can also [investigate the latest independent check](observation.md).
 
 An unavailable preview never exposes its ticket. A check failure leaves the recorded choice intact. It says nothing about whether the implementation meets the intended outcome.
 
@@ -92,4 +92,4 @@ Call the read-only MCP tool `read_change_events` with `{"changeId":"CH-12"}`. Ke
 - `decisions` supplies the intervening approvals and selections in order and the latest comparison. Use the snapshot to refresh permissions, evidence and actions. Deduplicate by stream ID and sequence. A replacement Access application starts a different stream, even if the Change ID and proposal match.
 - `current` means the supplied cursor still matches the visible comparison. No events are returned.
 
-Persist the cursor after processing the reply. Refresh with `compare_change` before acting. Stop and discard cached views on loss of access. This tool is pull-based. The journal keeps decisions but replaces source reports and preview checks. It cannot reconstruct superseded checks or push deployment notifications.
+Persist the cursor after processing the reply. Refresh with `compare_change` before acting. Stop and discard cached views on loss of access. This tool is pull-based. To [wait for the next update](watch-events.md), use **Wait for changes**, `laranja events` or `watch_change_events`. The journal keeps decisions but replaces source reports and preview checks. It cannot reconstruct superseded checks or push deployment notifications.

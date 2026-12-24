@@ -1,0 +1,87 @@
+import { Console, Effect, Schema } from "effect";
+
+import { PlanError } from "../preview-plan/index.ts";
+import { gatewayControl } from "./cloud.ts";
+import { measureSite } from "./measure-site.ts";
+import { readAgreement } from "./preview.ts";
+import { operations, ProjectCall } from "./project-operations.ts";
+
+type Operation = (typeof operations)[number];
+export function projectRecovery(
+  name: string | undefined,
+  phase: PlanError["phase"],
+) {
+  if (phase !== "release" && phase !== "conflict") return;
+  switch (name ?? "") {
+    case "config":
+      return "Cannot confirm the settings. Run laranja config get and review a fresh plan before applying.";
+    case "observation":
+      return "Cannot confirm the measurement. Run laranja observation get and check the target before probing again.";
+    case "events":
+      return "Cannot read Change events. Check Access and the Change ID, then resume from the last processed cursor.";
+    default:
+      return;
+  }
+}
+const invalid = () => PlanError.make({ phase: "arguments" });
+const strict = { onExcessProperty: "error" } as const;
+
+export const isProjectCommand = (name: string | undefined) =>
+  operations.some((op) => op.cli.words[0] === name);
+export const prepareProjectCommand = Effect.fn("cli.prepareProject")(function* (
+  args: readonly string[],
+) {
+  const values = args.at(-1) === "--json" ? args.slice(0, -1) : args;
+  const probe =
+    values.length === 2 && values[0] === "observation" && values[1] === "probe";
+  const operation = operations.find(({ name, cli: { words, file } }) =>
+    probe
+      ? name === "get_observation"
+      : values.length === words.length + (file ? 1 : 0) &&
+        words.every((word, index) => word === values[index]),
+  );
+  if (!operation) return yield* invalid();
+  const file = values.at(-1);
+  if (!file || file.startsWith("--")) return yield* invalid();
+  const raw = operation.cli.file
+    ? (yield* readAgreement(file).pipe(Effect.mapError(invalid))).source
+    : "{}";
+  const input = yield* Schema.decodeEffect(
+    Schema.fromJsonString(operation.input),
+  )(raw, strict).pipe(Effect.mapError(invalid));
+  return { operation, input, probe };
+});
+
+const invoke = Effect.fn("cli.projectRequest")(function* <
+  O extends Schema.Decoder<unknown>,
+>(name: Operation["name"], output: O, input: unknown) {
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(ProjectCall))({
+    name,
+    arguments: input,
+  }).pipe(Effect.mapError(invalid));
+  return yield* gatewayControl("/p/project", output, body);
+});
+
+const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
+  const output = yield* Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Unknown),
+  )(result).pipe(Effect.mapError(() => PlanError.make({ phase: "output" })));
+  return yield* Console.log(output);
+});
+
+export const projectCommand = Effect.fn("cli.project")(function* (
+  args: readonly string[],
+) {
+  const { operation, input, probe } = yield* prepareProjectCommand(args);
+  if (probe && operation.name === "get_observation") {
+    const state = yield* invoke(operation.name, operation.output, input);
+    if (!state.canReport || !state.current)
+      return yield* PlanError.make({ phase: "access" });
+    const report = operations.find((op) => op.name === "report_observation");
+    if (!report) return yield* invalid();
+    return yield* write(
+      yield* invoke(report.name, report.output, yield* measureSite(state)),
+    );
+  }
+  return yield* write(yield* invoke(operation.name, operation.output, input));
+});

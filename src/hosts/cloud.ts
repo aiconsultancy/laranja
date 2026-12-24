@@ -39,6 +39,8 @@ import type { ImportPreviewInput } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { historyHeader, previewHeader } from "./hosted-change.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
+import { bundleDigest } from "./import-site.ts";
+import { Origin } from "./release-origin.ts";
 import {
   type Command,
   WireCommand,
@@ -268,11 +270,7 @@ const transport = FetchHttpClient.layer.pipe(
   ),
 );
 export const cloud = provider.pipe(Layer.provide(transport));
-export const Origin = Schema.String.check(
-  Schema.isPattern(
-    /^https:\/\/(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/,
-  ),
-).pipe(Schema.brand("ReleaseOrigin"));
+export { Origin } from "./release-origin.ts";
 const bad = () => failed("release");
 const denied = () => failed("access");
 const credentials = Effect.fn("release.credentials")(function* () {
@@ -297,12 +295,13 @@ const credentials = Effect.fn("release.credentials")(function* () {
   }
   return yield* denied();
 });
-const gatewayConnection = Effect.fn("release.connection")(function* () {
+export const gatewayConnection = Effect.fn("release.connection")(function* () {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
   const protectedClient = HttpClient.mapRequest(client, authenticate);
-  return { origin, client, protectedClient };
+  const publicSite = HttpClient.withScope(client);
+  return { origin, client, protectedClient, publicSite };
 });
 // Only replay reads. Even an error response can follow a committed write.
 const gatewayRead = <E>(
@@ -330,14 +329,11 @@ const checkSite = Effect.fn("release.verify")(function* (
   const style = yield* css.arrayBuffer;
   if (html.status !== 200 || (css.status !== 200 && css.status !== 404))
     return yield* bad();
-  const manifest =
-    "index.html " +
-    sha(new Uint8Array(content)) +
-    "\n" +
-    (css.status === 200
-      ? "styles.css " + sha(new Uint8Array(style)) + "\n"
-      : "");
-  if (sha(manifest) !== expected) return yield* bad();
+  const digest = bundleDigest(
+    new Uint8Array(content),
+    css.status === 200 ? new Uint8Array(style) : null,
+  );
+  if (digest !== expected) return yield* bad();
 });
 const sendCommand = Effect.fn("release.send")(function* (
   protectedClient: HttpClient.HttpClient,
@@ -534,7 +530,7 @@ export const verifyPreview = Effect.fn("release.verifyPreview")(function* (
   });
   return { ...row, ...saved, generation: registration.generation };
 });
-const connected = <A, E>(
+export const connected = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
   phase: "handover" | "import" | "listing" | "release" | "watch",
 ) =>

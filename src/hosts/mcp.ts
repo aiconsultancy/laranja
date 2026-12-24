@@ -16,6 +16,12 @@ import {
   releaseTools,
   type ApplicationRelease,
 } from "./mcp-release.ts";
+import {
+  operations,
+  projectCall,
+  ProjectCall,
+  type ProjectSession,
+} from "./project-operations.ts";
 import { previewList, type Receipt, type Recent } from "./release.ts";
 import { UpdateId, type RunnerStatus } from "./runner.ts";
 
@@ -330,6 +336,53 @@ const dispatchImport = Effect.fn("mcp.importPreview")(function* (
   }
   return yield* structured(previewList([imported.success], endpoint));
 });
+function isProjectCall(params: unknown) {
+  return (
+    Schema.is(ProjectCall)(params) &&
+    operations.some((op) => op.name === params.name)
+  );
+}
+const dispatchProject = Effect.fn("mcp.project")(function* (
+  project: ProjectSession,
+  params: unknown,
+) {
+  const result = yield* Effect.result(projectCall(project, params));
+  if (Result.isSuccess(result)) return yield* structured(result.success);
+  switch (result.failure.status) {
+    case 400:
+      return invalidTool;
+    case 401:
+    case 403:
+      return toolError(-32003, "Access denied");
+    case 404:
+      return toolError(-32004, "Project or Change unavailable");
+    case 409:
+      return toolError(
+        -32009,
+        "Stale input. Read the current project state and review before retrying.",
+      );
+    default:
+      return toolError(
+        -32603,
+        "Project operation unavailable. Recheck state before retrying.",
+      );
+  }
+});
+const dispatchRunner = Effect.fn("mcp.runner")(function* (
+  runner: Runner | undefined,
+  op: Extract<
+    typeof toolCall.Type,
+    { name: "runner_status" | "request_runner_update" }
+  >,
+) {
+  if (!runner) return invalidTool;
+  const row = yield* Effect.option(
+    runner(op.name === "runner_status" ? undefined : op.arguments.id),
+  );
+  if (row._tag === "None")
+    return toolError(-32603, "Check runner_status before retrying");
+  return yield* structured({ runner: row.value });
+});
 const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
   params: unknown,
   endpoint: URL,
@@ -340,15 +393,19 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     handover,
     change,
     release,
+    project,
   }: {
     active: Effect.Effect<typeof Recent.Type, E>;
     runner: Runner | undefined;
     publish: Publisher | undefined;
     handover: Effect.Effect<typeof Handover.Type, F> | undefined;
     change: ChangeCall | undefined;
+    project: ProjectSession | undefined;
     release: ApplicationRelease | undefined;
   },
 ) {
+  if (project && isProjectCall(params))
+    return yield* dispatchProject(project, params);
   const hosted = Schema.decodeUnknownOption(changeToolCall)(params, {
     onExcessProperty: "error",
   });
@@ -371,15 +428,8 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     case "import_preview":
       return yield* dispatchImport(op.arguments, endpoint, publish);
     case "runner_status":
-    case "request_runner_update": {
-      if (!runner) return invalidTool;
-      const row = yield* Effect.option(
-        runner(op.name === "runner_status" ? undefined : op.arguments.id),
-      );
-      if (row._tag === "None")
-        return toolError(-32603, "Check runner_status before retrying");
-      return yield* structured({ runner: row.value });
-    }
+    case "request_runner_update":
+      return yield* dispatchRunner(runner, op);
     case "list_previews": {
       const rows = yield* Effect.option(active);
       if (rows._tag === "None")
@@ -393,10 +443,11 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   active: Effect.Effect<typeof Recent.Type, E>,
   runner?: Runner,
   publish?: Publisher,
-  ...[handover, change, release]: [
+  ...[handover, change, release, project]: [
     handover?: Effect.Effect<typeof Handover.Type, F>,
     change?: ChangeCall,
     release?: ApplicationRelease,
+    project?: ProjectSession,
   ]
 ) {
   const endpoint = new URL(request.url);
@@ -441,6 +492,11 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
           ...(handover ? [handoverTool] : []),
           ...(change ? changeTools : []),
           ...(release ? releaseTools(release) : []),
+          ...(project
+            ? operations
+                .filter((op) => op.allowed(project.actor))
+                .map((op) => op.tool)
+            : []),
         ],
       });
     case "tools/call":
@@ -454,6 +510,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
           handover,
           change,
           release,
+          project,
         })),
       });
     default:

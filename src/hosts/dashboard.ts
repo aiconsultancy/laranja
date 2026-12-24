@@ -1,18 +1,28 @@
-import { DateTime, Effect, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Option, Schema } from "effect";
 import { Html, HtmlServer } from "effect/ui/html";
 
+import { readEvents } from "./change-events.ts";
 import {
   changeLookupStyle,
   comparisonContent,
+  ReviewContext,
   comparisonStyle,
   type Tags,
 } from "./dashboard-changes.ts";
+import {
+  settingsContent,
+  SettingsProps,
+  settingsStyle,
+} from "./dashboard-settings.ts";
 import { style } from "./dashboard-style.ts";
 import { GithubRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { Comparison } from "./hosted-change.ts";
+import { ObservationView } from "./observation.ts";
+import { previewWarnings, type ProjectConfig } from "./project-config.ts";
 import { Recent, Receipt, Command } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
+import { WatchQuery } from "./watch-events.ts";
 
 type Preview = (typeof Handover.Type.previews)[number];
 type ReleaseAction = Extract<
@@ -57,11 +67,33 @@ function confirmAction(
       ),
   );
 }
+function currentCheck(
+  production: typeof Handover.Type.production,
+  check?: typeof ObservationView.Type,
+) {
+  return check?.generation === production.generation &&
+    check.current === production.current
+    ? check
+    : undefined;
+}
+function observationSummary(h: Tags, measured?: typeof ObservationView.Type) {
+  const when = measured?.report && DateTime.make(measured.report.measuredAt);
+  return measured && when && Option.isSome(when)
+    ? h.p(
+        "Independent check · ",
+        DateTime.formatIso(when.value),
+        " · ",
+        measured.reason,
+      )
+    : h.p("No independent health observation is available.");
+}
 function productionPanel(
   h: Tags,
   { production, observation }: typeof Handover.Type,
+  check?: typeof ObservationView.Type,
 ) {
   const { current, previous, generation, rollbackEligible } = production;
+  const measured = currentCheck(production, check);
   return h.div
     .class("production list")
     .children(
@@ -80,7 +112,9 @@ function productionPanel(
                   h.code(previous.slice(0, 16)),
                 )
               : null,
-            h.div.class("health").children("Health " + observation),
+            h.div
+              .class("health")
+              .children("Health " + (measured?.status ?? observation)),
             current ? h.a.attr("href", "/").children("Open live ↗") : null,
           ),
         current
@@ -104,7 +138,7 @@ function productionPanel(
                       ]
                     : null,
                 ),
-                h.p("No independent health observation is available."),
+                observationSummary(h, measured),
               )
           : null,
         rollbackEligible && previous
@@ -260,8 +294,13 @@ const Props = Schema.Union([
     data: Workspace,
     sources: Source.pipe(Schema.NullOr, Schema.Array),
     canImport: Schema.Boolean,
+    check: Schema.optionalKey(ObservationView),
   }),
-  Comparison,
+  SettingsProps,
+  Schema.Struct({
+    view: Comparison,
+    context: Schema.optionalKey(ReviewContext),
+  }),
 ]);
 // Effect UI 4.2.1 is experimental. Recheck this server-only boundary on upgrade.
 // oxlint-disable-next-line effecttsgo/experimental-api-usage
@@ -274,11 +313,13 @@ const Status = Html.component({
   init: () => null,
   update: ($) => $.model,
   view: (h) => {
-    if ("proposal" in h.props) return comparisonContent(h, h.props);
+    if ("config" in h.props) return settingsContent(h, h.props);
+    if ("view" in h.props)
+      return comparisonContent(h, h.props.view, h.props.context);
     const { data, sources, canImport } = h.props;
     const entries = dashboardEntries(data);
     return h.div(
-      "previews" in data ? productionPanel(h, data) : null,
+      "previews" in data ? productionPanel(h, data, h.props.check) : null,
       h.div
         .class("list")
         .children(
@@ -358,7 +399,7 @@ const changeLookup = `<div class="connect change-lookup" aria-labelledby="change
  <h2 id="change-lookup-title">Open a Change</h2>
  <form method="get" action="/p/changes"><div class="import-fields">
  <label for="change-id">Change ID<input id="change-id" name="changeId" spellcheck="false" autocapitalize="none" maxlength="64" required></label>
- <button class="secondary">Open Change</button></div></form></div>`;
+ <button class="secondary">Open Change</button><a href="/p/settings">Settings and evidence</a></div></form></div>`;
 
 function page(
   title: string,
@@ -384,6 +425,7 @@ function page(
   );
 }
 type Imports = {
+  readonly check?: typeof ObservationView.Type | undefined;
   readonly canImport: boolean;
   readonly changes?: boolean;
   readonly sources: ReadonlyMap<
@@ -402,7 +444,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
-  { canImport, changes, sources }: Imports = {
+  { canImport, changes, sources, check }: Imports = {
     canImport: false,
     sources: new Map(),
   },
@@ -420,6 +462,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   const { html, failures } = yield* renderWorkspace({
     data,
     sources: origins,
+    ...(check ? { check } : {}),
     canImport,
   });
   if (failures.length || !html)
@@ -445,16 +488,70 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   );
 });
 
+export function settingsError(status: number) {
+  const message =
+    status === 409
+      ? "The settings changed. Review the latest values before applying again."
+      : status === 403
+        ? "You do not have permission for this action."
+        : status === 400
+          ? "Check the guidance and warning hours."
+          : "Reload to confirm the saved values before trying again.";
+  return page(
+    "Project settings",
+    "<section><div><h1>Check project settings</h1><p>" +
+      message +
+      '</p></div><a href="/p/settings">Reload</a></section>',
+    status,
+  );
+}
+export const settingsPage = Effect.fn("dashboard.settings")(function* (
+  props: typeof SettingsProps.Type,
+) {
+  const { html, failures } = yield* renderWorkspace(props);
+  return failures.length || !html
+    ? settingsError(503)
+    : page("Project settings", html, 200, props.config.canEdit, settingsStyle);
+});
+const reviewContext = Effect.fn("dashboard.reviewContext")(function* (
+  view: typeof Comparison.Type,
+  config: typeof ProjectConfig.Type | null,
+) {
+  const { cursor } = yield* readEvents(view, undefined);
+  const query = yield* Schema.decodeEffect(WatchQuery)({
+    changeId: cursor.changeId,
+    after: cursor,
+    waitSeconds: 15,
+  });
+  return {
+    guidance: config?.guidance ?? null,
+    expiring: config
+      ? previewWarnings(config, view, yield* Clock.currentTimeMillis)
+      : [],
+    query: yield* Schema.encodeEffect(Schema.fromJsonString(WatchQuery))(query),
+  };
+});
 export const comparisonPage = Effect.fn("dashboard.comparison")(function* (
   view: typeof Comparison.Type,
+  config?: typeof ProjectConfig.Type | null,
 ) {
-  const { html, failures } = yield* renderWorkspace(view);
+  const context =
+    config !== undefined
+      ? yield* reviewContext(view, config).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
+      : undefined;
+  const { html, failures } = yield* renderWorkspace({
+    view,
+    ...(context ? { context } : {}),
+  });
   if (failures.length || !html) return comparisonError(503);
   return page(
     "Change review",
     html,
     200,
-    view.candidates.some(({ nextActions }) => nextActions.length > 0),
+    !!context ||
+      view.candidates.some(({ nextActions }) => nextActions.length > 0),
     comparisonStyle,
   );
 });
@@ -491,7 +588,7 @@ export function comparisonError(
     "Reopen the Change to check its current state before trying again.",
   ];
   const reopen =
-    status === 409 && changeId
+    (status === 409 || status === 503) && changeId
       ? `<a class="primary" href="/p/changes?changeId=${encodeURIComponent(changeId)}">Reload Change</a>`
       : "";
   return page(
