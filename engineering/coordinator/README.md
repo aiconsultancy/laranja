@@ -80,15 +80,15 @@ Retry the same instruction after a lost response. Historical receipts cannot rea
 
 Use the private signed host. Run `bun test reconcile.test.ts history.test.ts trusted.test.ts` here. The fault provider in the test entry point commits a switch and withholds its reply. The trusted build excludes that entry point.
 
-Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start. Request, Approve and Deliver use the preceding base generation. All three recovery actions require a current, directly granted human production admin in that scope. They use the existing admin permission check without issuing a cancellation.
+Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start. Observe uses this same executing generation. Request, Approve, Start and Deliver use the preceding base generation. All three recovery actions require a current, directly granted human production admin in that scope. They share the Cancel permission check without issuing a cancellation. Keep recovery restricted to direct human admins if cancellation rights change.
 
 | Action | Evidence required | Result |
 | --- | --- | --- |
-| Reconcile | The executing operation, recorded Start, a matching pending dispatch or acknowledgement, exact desired pointer, immutable manifest and live provider target. Supply the active writer epoch during handover. | Record the operator and acknowledge the existing switch in SQLite. Retrying preserves the first acknowledgement time. No provider or R2 writes. The result remains `awaiting-observation`. |
+| Reconcile | The executing operation, recorded Start, a matching pending dispatch or acknowledgement, exact desired pointer, immutable manifest and live provider target. Supply the active writer epoch during handover. | Record the operator and acknowledge the existing switch in SQLite. Retries preserve the original observation window. The separate operator receipt records when the admin reconciled the switch. No provider or R2 writes. The result remains `awaiting-observation`. |
 | History | The current generation and matching Start. Compare every scoped D1 row with the ordered journal. | Return the matching rows. A missing, stale or unreadable projection returns 409. |
 | Rebuild | The same journal checks. | Replace only the named scope in an atomic D1 batch, check the readback and return the rows. |
 
-History and Rebuild both return 413 when the scoped journal exceeds 64 decisions. This limit does not stop the coordinator from recording further decisions.
+History and Rebuild both return 413 when the scoped journal exceeds 64 decisions. This limit does not stop the coordinator from recording further decisions. Only the coordinator projects this scope. The pilot has no D1 writer. The operator receipt stays in SQLite outside the decision rows and the build archive.
 
 A runner with an expired grant cannot resume delivery. If a switch already happened, an admin can reconcile it without reviving the original permissions. A current runner can still confirm an exact prior switch through Deliver. Every new external write needs fresh execution authority. Never infer a switch from desired state alone.
 
