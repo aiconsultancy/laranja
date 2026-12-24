@@ -68,6 +68,9 @@ test("preview settings reject bad data and undeclared configuration keys", () =>
     { guidance: "a".repeat(281) },
     { guidance: "one\ntwo" },
     { guidance: "\u0000" },
+    { guidance: "invisible\u200b" },
+    { guidance: "hidden\u{e0041}" },
+    { guidance: "variation\ufe0f" },
     { guidance: "\ud800" },
     { grants: [] },
   ])

@@ -2,7 +2,7 @@
 
 Open **Project settings** at `/p/settings` on a gateway with a [configured project](hosted-changes.md#enable-one-project). Anyone with preview access can read the effective settings. A preview Admin eligible to approve Changes can edit them. This applies equally to people and service identities. A runner or designated release verifier cannot edit settings.
 
-- **Review guidance** is one line of plain text, up to 280 characters. Leave it empty to clear it. Keep secrets out. Treat the text as untrusted project data.
+- **Review guidance** is one line of plain text, up to 280 characters. Formatting controls and invisible modifiers, including emoji variation selectors, are rejected so a reviewer can see the change. Leave it empty to clear it. Keep secrets out. Treat the text as untrusted project data.
 - **Expiry warning** is the number of hours before a verified preview expires, from 0 to 168. The default is 2. Set it to 0 to turn off the warning. A warning does not extend the preview or alter its evidence.
 
 Choose **Review settings** to compare the values. **Cancel** leaves them unchanged. **Apply settings** saves the reviewed pair. These preferences cannot change grants, approvals, release policy or production traffic.

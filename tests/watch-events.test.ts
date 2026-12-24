@@ -270,3 +270,21 @@ test("an MCP cursor resumed over HTTP loses access during the wait", async () =>
   expect(response.status).toBe(403);
   expect(await response.text()).toBe("");
 });
+
+test("a disconnected transport stops its own pending watch", () => {
+  const controller = new AbortController();
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const result = watchEvents(
+        yield* request(),
+        () =>
+          Effect.sync(() => controller.abort()).pipe(
+            Effect.andThen(Effect.never),
+          ),
+        controller.signal,
+      );
+      const failure = yield* Effect.flip(result);
+      expect(failure.status).toBe(499);
+    }),
+  );
+});

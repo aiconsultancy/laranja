@@ -24,6 +24,7 @@ const redirect = (Location: string) =>
 export function projectSession(
   store: Store,
   actor: ProjectSession["actor"],
+  signal: AbortSignal,
   state: () => Effect.Effect<typeof State.Type, Response>,
   read: Parameters<typeof watchEvents>[1],
 ): ProjectSession {
@@ -31,7 +32,7 @@ export function projectSession(
     actor,
     config: projectConfig(store, actor),
     evidence: observation(store, actor, state),
-    events: (q) => watchEvents(q, read),
+    events: (q) => watchEvents(q, read, signal),
   };
 }
 

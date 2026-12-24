@@ -18,7 +18,9 @@ const Guidance = Schema.String.check(
   Schema.isMaxLength(280),
   Schema.makeFilter(
     (value) =>
-      !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]/u.test(value),
+      !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(
+        value,
+      ),
   ),
 ).pipe(Schema.brand("ReviewGuidance"));
 const WarningHours = Schema.Int.check(

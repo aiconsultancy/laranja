@@ -771,6 +771,7 @@ export function gateway(
     projectSession(
       env.STORE,
       actor,
+      request.signal,
       () =>
         readState(env.STORE).pipe(
           Effect.map((s) => s.state),
@@ -985,7 +986,6 @@ export function gateway(
             Effect.succeed(e instanceof Response ? e : error(503)),
           ),
         ),
-        { signal: request.signal },
       );
     },
   };

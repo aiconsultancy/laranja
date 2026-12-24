@@ -14,9 +14,27 @@ export const WatchQuery = Schema.Struct({
 const unavailable = () =>
   new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
 
+// Scope cancellation to the watch. Disconnecting never interrupts unrelated writes.
+function disconnected(signal: AbortSignal) {
+  return Effect.callback<never, Response>((resume) => {
+    const stop = () =>
+      resume(
+        Effect.fail(
+          new Response(null, {
+            status: 499,
+            headers: { "Cache-Control": "no-store" },
+          }),
+        ),
+      );
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", stop));
+  });
+}
+
 // A comparison revalidates every preview. Bound both elapsed time and the
 // number of reads. The gateway authorises each read against the request.
-export const watchEvents = Effect.fn("change.watch")(
+const poll = Effect.fn("change.watch")(
   function* (
     input: typeof WatchQuery.Type,
     read: (
@@ -46,3 +64,12 @@ export const watchEvents = Effect.fn("change.watch")(
     orElse: () => Effect.fail(unavailable()),
   }),
 );
+
+export function watchEvents(
+  input: typeof WatchQuery.Type,
+  read: Parameters<typeof poll>[1],
+  signal?: AbortSignal,
+) {
+  const stream = poll(input, read);
+  return signal ? Effect.raceFirst(disconnected(signal), stream) : stream;
+}
