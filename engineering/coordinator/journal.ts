@@ -2,6 +2,7 @@ import type { SyncKvStorage } from "@cloudflare/workers-types";
 import { Option, Schema, type SchemaAST } from "effect";
 
 import { Principal } from "../../src/release/index.ts";
+import { Target } from "./delivery.ts";
 import { Change, Generation } from "./environment.ts";
 import { Delegation, Expiry } from "./permissions.ts";
 
@@ -39,6 +40,7 @@ const strict = {
 } satisfies SchemaAST.ParseOptions;
 const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
 const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const sameTarget = Schema.toEquivalence(Target);
 
 export function commandKey(input: Change) {
   return journalKey(input.action._tag, input.operation);
@@ -50,6 +52,25 @@ export function journalKey(
 ) {
   return (
     (tag === "Request" || tag === "Rollback" ? "admit" : tag) + ":" + operation
+  );
+}
+
+export function started(kv: SyncKvStorage, target: typeof Target.Type) {
+  const record = decodeEntry(kv.get(journalKey("Start", target.operation)));
+  if (Option.isNone(record)) return false;
+  const { input, receipt, authority } = record.value;
+  const { scope, operation, plan } = input;
+  return (
+    authority !== undefined &&
+    input.action._tag === "Start" &&
+    input.allowed &&
+    receipt.result === "executing" &&
+    receipt.operation === operation &&
+    input.generation + 1 === receipt.generation &&
+    sameTarget(
+      { scope, operation, plan, generation: receipt.generation },
+      target,
+    )
   );
 }
 

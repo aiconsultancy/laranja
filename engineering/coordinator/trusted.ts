@@ -12,13 +12,16 @@ import {
   replay,
   type Session,
 } from "./authority.ts";
+import { Target } from "./delivery.ts";
 import { Change, Environment } from "./environment.ts";
+import { history } from "./history.ts";
 import {
   checkWriter,
   hasImport,
   migrate,
   type TrustedBindings,
 } from "./migration.ts";
+import { reconcile } from "./reconcile.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
@@ -108,22 +111,52 @@ const command = Effect.fnUntraced(function* (
   });
 });
 
+const Recovery = Schema.Struct({
+  action: Schema.Literals(["Reconcile", "History", "Rebuild"]),
+  target: Target,
+});
+const strict = { onExcessProperty: "error" } as const;
+const decodeRecovery = Schema.decodeEffect(
+  Schema.fromJsonString(Recovery),
+  strict,
+);
+const decodeIntent = Schema.decodeEffect(Schema.fromJsonString(Intent), strict);
+
+const recover = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  request: Request,
+  body: string,
+) {
+  const { action, target } = yield* decodeRecovery(body).pipe(
+    Effect.mapError(() => deny(400)),
+  );
+  if (target.scope !== ctx.id.name) return deny();
+  // Recovery uses the same direct production admin grant as handover.
+  // Never send this permission check through the cancellation decision path.
+  const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+    action: "Cancel",
+    target,
+  });
+  return action === "Reconcile"
+    ? yield* reconcile(ctx, bindings, request, session)
+    : yield* history(ctx, bindings, session, action);
+});
+
 const run = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
   request: Request,
 ) {
-  if (new URL(request.url).pathname === "/_handover")
-    return yield* migrate(ctx, bindings, request);
-  const intent = yield* Effect.tryPromise({
+  const path = new URL(request.url).pathname;
+  if (path === "/_handover") return yield* migrate(ctx, bindings, request);
+  const body = yield* Effect.tryPromise({
     try: () => request.text(),
     catch: () => deny(400),
-  }).pipe(
-    Effect.flatMap(
-      Schema.decodeEffect(Schema.fromJsonString(Intent), {
-        onExcessProperty: "error",
-      }),
-    ),
+  });
+  if (path === "/_recovery")
+    return yield* recover(ctx, bindings, request, body);
+  const intent = yield* decodeIntent(body).pipe(
     Effect.mapError(() => deny(400)),
   );
   const { scope } = intent.target;

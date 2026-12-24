@@ -6,24 +6,14 @@ import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
 import type { identities } from "./identity-fixture.ts";
-import type { CoordinatorRuntime, CoordinatorRuntimeError } from "./runtime.ts";
+import type { CoordinatorRuntime } from "./runtime.ts";
+import type { access } from "./signed-fixture.ts";
 import { history } from "./static-fixture.ts";
 
-interface Fixture {
-  readonly html: Uint8Array;
-  readonly bytes: string;
-  readonly target: typeof Target.Type;
-  readonly put: (
-    key: string,
-    body: unknown,
-  ) => Effect.Effect<void, Schema.SchemaError | CoordinatorRuntimeError>;
-  readonly post: (
-    who: string,
-    body: unknown,
-    scope: typeof Target.Type.scope,
-    epoch: string,
-  ) => Effect.Effect<Response, Schema.SchemaError | CoordinatorRuntimeError>;
-}
+type Fixture = Pick<
+  Effect.Success<ReturnType<typeof access>>,
+  "html" | "bytes" | "target" | "put" | "post" | "recovery"
+>;
 
 export const rehearse = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
@@ -256,6 +246,10 @@ export const rehearse = Effect.fnUntraced(function* (
   );
   expect(yield* Effect.promise<unknown>(() => delivered.json())).toEqual(live);
   selected = live;
+  const reconcile = (epoch: string) =>
+    fixture.recovery(operator, "Reconcile", live, epoch);
+  expect((yield* reconcile("2")).status).toBe(409);
+  expect((yield* reconcile("3")).status).toBe(200);
   expect((yield* move(restore)).status).toBe(409);
   expect((yield* readRelease).text).toBe(marker);
   yield* host.restart;

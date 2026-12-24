@@ -75,3 +75,21 @@ Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs.
 4. Restore requires a settled, independently observed target, matching provider and desired state, and the pilot-format assets and evidence for the resulting pointer. The test stages these archive bytes separately. Close the coordinator gate before conditionally returning the key to the pilot. Preserve the latest verified generation, original snapshot and prior receipts. Reopening the pilot ends this rehearsal.
 
 Retry the same instruction after a lost response. Historical receipts cannot reactivate a writer. If the pilot wins before fencing, recheck its state and repeat the comparison. Once fenced, keep the installation paused and reconcile any change before proceeding. The rehearsal accepts a canonical initial pointer and HTML-only releases. It writes JSON with a trailing newline on restoration to distinguish an unchanged pointer from its original ETag. Never use this fixture as a live migration script. Keep the fence-aware gateway serving until Restore has put the ordinary pointer back. An older gateway cannot read the fence. A production rollout still needs verified archive transfer, a supported provider adapter and recovery from failed observations.
+
+## Recovery after a provider switch
+
+Use the private signed host. Run `bun test reconcile.test.ts history.test.ts trusted.test.ts` here. The fault provider in the test entry point commits a switch and withholds its reply. The trusted build excludes that entry point.
+
+Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start. Request, Approve and Deliver use the preceding base generation. All three recovery actions require a current, directly granted human production admin in that scope. They use the existing admin permission check without issuing a cancellation.
+
+| Action | Evidence required | Result |
+| --- | --- | --- |
+| Reconcile | The executing operation, recorded Start, a matching pending dispatch or acknowledgement, exact desired pointer, immutable manifest and live provider target. Supply the active writer epoch during handover. | Record the operator and acknowledge the existing switch in SQLite. Retrying preserves the first acknowledgement time. No provider or R2 writes. The result remains `awaiting-observation`. |
+| History | The current generation and matching Start. Compare every scoped D1 row with the ordered journal. | Return the matching rows. A missing, stale or unreadable projection returns 409. |
+| Rebuild | The same journal checks and at most 64 decisions. | Replace only the named scope in an atomic D1 batch, check the readback and return the rows. Larger histories return 413. |
+
+A runner with an expired grant cannot resume delivery. If a switch already happened, an admin can reconcile it without reviving the original permissions. A current runner can still confirm an exact prior switch through Deliver. Every new external write needs fresh execution authority. Never infer a switch from desired state alone.
+
+If the observer disappears, keep the release open and health unknown. During handover the pilot keeps serving the imported snapshot. Assign a separate observer in trusted policy. Check the real version and response before providing a fresh report and signing Observe. The original requester, approver and executor remain ineligible to observe even after a role change. Check settlement, archive the verified evidence, then restore the pilot. A D1 row cannot approve a release or supply a health report.
+
+If the provider disagrees, the switch never happened or an observation reports failure, keep the pilot fenced and reconcile the discrepancy independently. This recovery path cannot force a deployment, withdraw a partially executed plan or perform an automatic rollback.

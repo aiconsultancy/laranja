@@ -56,3 +56,11 @@ Use only a disposable installation with its own storage, provider destination, s
 5. Remove the test endpoint, compute and storage. Confirm the pre-existing deployment is unchanged.
 
 A malformed marker or a missing or corrupt bundle still stops serving. Never fall back to an arbitrary older snapshot. If restoration fails, keep the fence-aware reader installed and reconcile the provider and archived evidence before retrying.
+
+## Restart and projection loss
+
+Use a reviewed builder that includes the history and reconciliation modules in its coordinator source list. An earlier builder can bootstrap its CLI with `build-self` from the reviewed revision. Keep a separate trusted verifier for the resulting handover archive.
+
+In the disposable installation, withhold the provider reply **after** confirming the switch. Restart the environment object and compare its stable identity, new instance identifier and persisted pending operation. Expire the original runner and observer grants. Follow the [signed recovery procedure](../engineering/coordinator/README.md#recovery-after-a-provider-switch) and verify that the provider deployment count does not change.
+
+Rebuild the index while observation is pending. Check the three decisions and the delegated actor. After independent verification, remove only the disposable scope’s projection and confirm that History refuses it. Restart the same object, reconstruct the four ordered rows and compare them with the journal. Verify the served site, release pointer and historical receipt after Restore. Keep fault injection, operator credentials and test infrastructure outside the gateway and coordinator builds.

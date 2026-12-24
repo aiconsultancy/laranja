@@ -56,14 +56,15 @@ function attempt<A>(
   });
 }
 
-const bundle = Effect.fnUntraced(function* (trusted: boolean) {
+const bundle = Effect.fnUntraced(function* (
+  trusted: boolean,
+  fault?: "lose-provider-reply",
+) {
+  const host = trusted ? "./trusted.ts" : "./worker.ts";
+  const entry = fault ? "./lost-reply-fixture.ts" : host;
   const result = yield* attempt("bundle", () =>
     Bun.build({
-      entrypoints: [
-        fileURLToPath(
-          new URL(trusted ? "./trusted.ts" : "./worker.ts", import.meta.url),
-        ),
-      ],
+      entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
       target: "browser",
       external: ["cloudflare:*", "node:*"],
       format: "esm",
@@ -131,6 +132,7 @@ export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
   jwks?: string,
   handoverScope?: typeof Scope.Type,
+  fault?: "lose-provider-reply",
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(
@@ -140,7 +142,7 @@ export function withRuntime<A, E, R>(
           rm(directory, { force: true, recursive: true }),
         ).pipe(Effect.orDie),
     );
-    const script = yield* bundle(jwks !== undefined);
+    const script = yield* bundle(jwks !== undefined, fault);
     const open = boot(script, directory, jwks, handoverScope).pipe(
       Effect.asSome,
     );
