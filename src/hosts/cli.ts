@@ -531,10 +531,16 @@ const hostedInstructions: Partial<typeof instructions> = {
     "Cannot confirm the hosted Change. Check LARANJA_ORIGIN, Access and gateway health. Compare the Change before retrying.",
 };
 const selectedInstructions: Partial<typeof instructions> = {
+  static:
+    "The selected root has no committed static site. Review the candidate and site root with the source operator.",
+  candidate:
+    "Check out the exact selected Git revision before publishing this preview.",
+  mismatch:
+    "Check the reviewed proposal file and its digest against the hosted comparison.",
   proposal:
     "Supply the original proposal JSON file used for the selected Change.",
   changed:
-    "Selection changed or could not be confirmed. Compare the Change again and inspect laranja previews before retrying.",
+    "Selection changed or could not be confirmed. Check the source, approval and independent selection in the latest comparison. Inspect laranja previews before retrying.",
   release:
     "Cannot confirm the selected preview. Check Access and laranja previews before retrying.",
 };

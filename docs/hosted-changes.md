@@ -51,7 +51,7 @@ The CLI checks the original proposal bytes and current independent approval and 
 
 The JSON pairs the candidate `pin`, `sequence` and `review` with the private preview receipt. Check `transfer` for `uploaded` or `reused`. Pass the key to a designated verifier for the [next check](#verify-a-private-preview). The CLI cannot attach verification or approve production by publishing a preview.
 
-A changed decision or a lost response can leave a private ticket without a success result. Compare the Change again and inspect `laranja previews --json`. Retry only if the intended selection still holds. Matching bytes can reuse a ticket. The verifier must check the current pin independently. For a merged commit, [check the integration inputs separately](automatic-previews.md#check-what-merged). The current static release writer checks release evidence and generation independently of the Change journal.
+A changed decision or a lost response can leave a private ticket without a success result. All preview readers can still open that ticket until it expires. A listing alone cannot establish that the candidate is selected. Compare the Change again and inspect `laranja previews --json`. Retry only if the intended selection still holds. Matching bytes can reuse a ticket. The verifier must check the current pin independently. For a merged commit, [check the integration inputs separately](automatic-previews.md#check-what-merged). The current static release writer checks release evidence and generation independently of the Change journal.
 
 ## Verify a private preview
 

@@ -36,7 +36,14 @@ function commitGuide() {
         "user.email=sample@example.org",
         ...args,
       ],
-      { encoding: "utf8" },
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env["PATH"],
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        },
+      },
     ).trim();
   git("init", "-q", "-b", "main");
   git("commit", "--allow-empty", "-qm", "base");

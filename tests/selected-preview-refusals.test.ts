@@ -115,7 +115,25 @@ test("selected preview refuses a stale or inconsistent decision before publishin
         { ...selection, candidateId: "alternative" },
       ])
         yield* refuse({ ...view, selection: invalid });
+      yield* refuse({ ...view, candidates: [row, row] });
+      const source = comparison.candidates[0].pin.source;
       for (const invalid of [
+        { ...row, approval: null },
+        { ...row, approval: { ...row.approval, revision: pin.base } },
+        { ...row, pin: { ...pin, changeId: "other" } },
+        { ...row, pin: { ...pin, version: 2 } },
+        { ...row, pin: { ...pin, proposalDigest: "f".repeat(64) } },
+        {
+          ...row,
+          pin: { ...pin, source: { ...source, provider: "local-git" } },
+        },
+        {
+          ...row,
+          pin: {
+            ...pin,
+            source: { ...source, scope: { ...pin.scope, projectId: "other" } },
+          },
+        },
         { ...row, approvalStatus: "revoked" },
         { ...row, approval: { ...row.approval, generation: 0 } },
         { ...row, available: false },
