@@ -16,7 +16,7 @@ The public pilot builds a Worker and a native Bun CLI, archives immutable bytes 
 
 The [native Change CLI](native-changes.md) keeps a scoped proposal, alternatives and decisions in an operator-held receipt. It forks a verified Artifacts base, submits commits and exports a selected candidate without GitHub. The [GitHub App adapter](github-changes.md) reads an explicitly connected repository into the same Change contract and processes saved signed pushes. Both CLI paths require serialised local receipts. Hosted release authority remains separate.
 
-The pilot uses TypeScript, Effect Schema, HTML templates, a Git watcher, R2 and a Cloudflare Worker. The local [proposal](changes.md) and hosted receipt capture only part of the end-to-end journey. The existing MCP tools list and import previews and inspect and request runner updates. They do not yet promote or roll back applications. The public bootstrap is a [launcher](bootstrap.md), with independent installation and recovery still to prove.
+The pilot uses TypeScript, Effect Schema, HTML templates, a Git watcher, R2 and a Cloudflare Worker. The local [proposal](changes.md) and hosted receipt capture only part of the end-to-end journey. The MCP tools list and import previews, read a [release handover](automatic-previews.md#hand-a-preview-to-another-reviewer) and inspect and request runner updates. The read-only handover shares the dashboard’s release checks and the CLI’s Effect Schema. It covers the installed static site pilot. Hosted candidate selection, independent observation and durable event replay remain open. They do not yet promote or roll back applications. The public bootstrap is a [launcher](bootstrap.md), with independent installation and recovery still to prove.
 
 ## Target architecture
 

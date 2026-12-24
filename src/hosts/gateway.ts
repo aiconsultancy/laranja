@@ -41,6 +41,11 @@ import {
   type ImportPreviewInput,
 } from "./github-site.ts";
 import {
+  blockedPromotion,
+  handoverPreview,
+  type Handover,
+} from "./handover.ts";
+import {
   bundleDigest,
   hash,
   ImportProblem,
@@ -71,6 +76,11 @@ interface Bindings {
 const GatewayVersionMetadata = Schema.Struct({ id: Version });
 const headers = { "Cache-Control": "no-store" };
 const error = (status: number) => new Response(null, { status, headers });
+const getMethodError = () =>
+  new Response(null, {
+    status: 405,
+    headers: { ...headers, Allow: "GET" },
+  });
 const isImportProblem = Schema.is(ImportProblem);
 const importStatus = (cause: unknown) =>
   cause instanceof Response || isImportProblem(cause) ? cause.status : 503;
@@ -323,6 +333,8 @@ const record = Effect.fn("gateway.record")(function* (
 });
 const evidenceCodec = Schema.fromJsonString(Evidence);
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
+const canReadReleaseView = ({ allowed }: Actor) =>
+  allowed("read") && allowed("status");
 const evidencePath = (id: typeof EvidenceId.Type) => "verified/" + id;
 const isReleaseError = Schema.is(ReleaseError);
 const releaseFailure = (cause: unknown) =>
@@ -513,30 +525,73 @@ const dashboardState = Effect.fn("gateway.dashboardState")(function* (
   store: Store,
   actor: Actor,
   entries: typeof Recent.Type,
+  includeEvidence = false,
 ) {
   const { state } = yield* readState(store);
-  const offers = yield* Effect.forEach(
+  const canPromote = actor.allowed("promote");
+  const offer = Effect.fn("gateway.offer")(
+    function* (receipt: typeof Receipt.Type) {
+      if (isCurrentWithEvidence(state, receipt.artifactDigest))
+        return blockedPromotion("already-current");
+      if (!canPromote && !includeEvidence)
+        return blockedPromotion("promotion-not-permitted");
+      const index = yield* get(store, offerPath(receipt, state.generation));
+      if (!index) return blockedPromotion("evidence-missing");
+      const id = yield* Schema.decodeEffect(EvidenceId)(yield* read(index));
+      const proof = yield* readEvidence(store, id);
+      if (
+        proof.generation !== state.generation ||
+        !sameReceipt(proof.receipt, receipt)
+      )
+        return blockedPromotion("evidence-mismatch");
+      const evidence = { id, candidateHead: proof.candidateHead };
+      if (!canPromote)
+        return blockedPromotion("promotion-not-permitted", evidence);
+      const promotion = promotionOffer(state, receipt, id, proof, actor);
+      return promotion
+        ? { evidence, promotion }
+        : blockedPromotion("verifier-not-independent", evidence);
+    },
+    Effect.orElseSucceed(() => blockedPromotion("unavailable")),
+  );
+  const rows = yield* Effect.forEach(
     entries,
-    Effect.fn("gateway.offer")(
-      function* (receipt: typeof Receipt.Type) {
-        if (
-          !actor.allowed("promote") ||
-          isCurrentWithEvidence(state, receipt.artifactDigest)
-        )
-          return;
-        const index = yield* get(store, offerPath(receipt, state.generation));
-        if (!index) return;
-        const evidence = yield* Schema.decodeEffect(EvidenceId)(
-          yield* read(index),
-        );
-        const proof = yield* readEvidence(store, evidence);
-        return promotionOffer(state, receipt, evidence, proof, actor);
-      },
-      Effect.orElseSucceed(() => "unavailable" as const),
-    ),
+    (receipt) =>
+      offer(receipt).pipe(Effect.map((review) => ({ receipt, review }))),
     { concurrency: 4 },
   );
-  return { state, offers, canRollback: actor.allowed("rollback") };
+  const offers = rows.map(({ review }) => {
+    if ("promotion" in review) return review.promotion;
+    return review.blocker === "unavailable"
+      ? ("unavailable" as const)
+      : undefined;
+  });
+  const canRollback =
+    actor.allowed("rollback") &&
+    Boolean(state.previous && state.previousEvidence && state.currentEvidence);
+  return { state, offers, canRollback, rows };
+});
+const readHandover = Effect.fn("gateway.handover")(function* (
+  store: Store,
+  actor: Actor,
+  endpoint: URL,
+) {
+  const entries = yield* active(store);
+  const { state, rows, canRollback } = yield* dashboardState(
+    store,
+    actor,
+    entries,
+    true,
+  );
+  const canRegister = actor.allowed("register");
+  const result: typeof Handover.Type = {
+    previews: rows.map(({ receipt, review }) =>
+      handoverPreview(receipt, endpoint.origin, review, canRegister),
+    ),
+    production: { ...state, rollbackEligible: canRollback },
+    observation: "unknown",
+  };
+  return result;
 });
 const form = Effect.fn("gateway.form")(function* (
   request: Request,
@@ -701,6 +756,9 @@ export function gateway(
               ),
             )
         : undefined,
+      canReadReleaseView(actor)
+        ? readHandover(env.STORE, actor, new URL(request.url))
+        : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -724,18 +782,23 @@ export function gateway(
     request: Request,
     env: Bindings,
   ) {
-    const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
-    if (!allowed("read") || !allowed("status")) return error(403);
-    if (request.method !== "GET")
-      return new Response(null, {
-        status: 405,
-        headers: { ...headers, Allow: "GET" },
-      });
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    if (!canReadReleaseView(actor)) return error(403);
+    if (request.method !== "GET") return getMethodError();
     const { id } = yield* Schema.decodeUnknownEffect(GatewayVersionMetadata)(
       env[gatewayVersionBinding],
     ).pipe(Effect.mapError(() => error(503)));
     const reply: typeof GatewayVersionReply.Type = { version: id };
     return json(reply);
+  });
+  const handoverRequest = Effect.fn("gateway.handoverRequest")(function* (
+    request: Request,
+    env: Bindings,
+  ) {
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    if (!canReadReleaseView(actor)) return error(403);
+    if (request.method !== "GET") return getMethodError();
+    return json(yield* readHandover(env.STORE, actor, new URL(request.url)));
   });
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
@@ -787,6 +850,7 @@ export function gateway(
     env: Bindings,
   ) {
     const path = new URL(request.url).pathname;
+    if (path === "/p/handover") return yield* handoverRequest(request, env);
     if (path === "/p/gateway-version")
       return yield* versionRequest(request, env);
     if (

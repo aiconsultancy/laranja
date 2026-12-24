@@ -56,6 +56,27 @@ function cli(cwd: string, ...args: string[]) {
   );
 }
 
+test("release handover requires --json and Access credentials", () => {
+  const command = (...args: string[]) =>
+    Bun.spawnSync(
+      [process.execPath, "--no-env-file", resolve("src/hosts/cli.ts"), ...args],
+      {
+        env: { ...env, LARANJA_ORIGIN: "https://gateway.example.org" },
+        timeout: 10000,
+      },
+    );
+  for (const args of [["handover"], ["handover", "--json", "--json"]]) {
+    const invalid = command(...args);
+    expect(invalid.exitCode).toBe(1);
+    expect(invalid.stdout.toString()).toBe("");
+    expect(invalid.stderr.toString()).toContain("laranja handover --json");
+  }
+  const denied = command("handover", "--json");
+  expect(denied.exitCode).toBe(1);
+  expect(denied.stdout.toString()).toBe("");
+  expect(denied.stderr.toString()).toContain("Access denied");
+});
+
 test("plan uses committed objects, pins both commits and explains each decision", () => {
   checkout((cwd, commit) => {
     const base = commit();

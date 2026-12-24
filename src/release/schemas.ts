@@ -63,7 +63,7 @@ export const Evidence = Schema.Struct({
   ...Registration.fields,
   verifier: Principal,
 });
-const Promote = Schema.Struct({
+export const Promote = Schema.Struct({
   action: Schema.Literal("promote"),
   key: Key,
   evidence: EvidenceId,
