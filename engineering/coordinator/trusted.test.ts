@@ -482,9 +482,9 @@ test(
   30000,
 );
 
-test(
-  "an existing release moves to one fenced coordinator and back without losing a generation",
-  () =>
+test.each(["new", "interrupted"] as const)(
+  "an existing release moves to one fenced coordinator and back (Pause %s)",
+  (pauseMode) =>
     Effect.runPromise(
       Effect.gen(function* () {
         const keys = yield* identities();
@@ -492,7 +492,7 @@ test(
           (host) =>
             Effect.gen(function* () {
               const fixture = yield* access(host, keys, Generation.make(17));
-              yield* rehearse(host, keys, fixture);
+              yield* rehearse(host, keys, fixture, pauseMode);
             }),
           keys.jwks,
           scope,

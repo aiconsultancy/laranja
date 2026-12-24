@@ -15,6 +15,7 @@ import {
   ReleaseError,
   State,
   Ticket,
+  decodeFence,
   decideRelease,
   isCurrentWithEvidence,
   promotionOffer,
@@ -129,14 +130,46 @@ const readTicket = Effect.fn("gateway.ticket")(function* (
     ? error(410)
     : ticket;
 });
-const readState = Effect.fn("gateway.state")(function* (store: Store) {
+const decodeState = Schema.decodeEffect(Schema.fromJsonString(State), {
+  onExcessProperty: "error",
+});
+const readRelease = Effect.fn("gateway.readRelease")(function* (store: Store) {
   const item = yield* get(store, "release");
-  const state = item
-    ? yield* Schema.decodeEffect(Schema.fromJsonString(State))(
-        yield* read(item),
-      )
-    : initialState;
-  return { state, etag: item?.etag };
+  if (!item) return null;
+  if (item.size > 65536) return yield* Effect.fail(error(503));
+  const bytes = yield* Effect.tryPromise({
+    try: () => item.arrayBuffer(),
+    catch: () => error(503),
+  });
+  const body = yield* Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    catch: () => error(503),
+  });
+  return { body, etag: item.etag };
+});
+const readState = Effect.fn("gateway.state")(function* (store: Store) {
+  const item = yield* readRelease(store);
+  if (!item) return { state: initialState, etag: undefined };
+  const state = yield* decodeState(item.body).pipe(
+    Effect.catchTag("SchemaError", () =>
+      decodeFence(item.body).pipe(Effect.andThen(Effect.fail(error(409)))),
+    ),
+  );
+  return { state, etag: item.etag };
+});
+const servingDigest = Effect.fn("gateway.servingDigest")(function* (
+  store: Store,
+) {
+  const item = yield* readRelease(store);
+  if (!item) return null;
+  const { body } = item;
+  const state = yield* decodeState(body).pipe(
+    Effect.catchTag("SchemaError", () =>
+      Effect.map(decodeFence(body), (fence) => fence.pointer),
+    ),
+  );
+  return state.current;
 });
 const reservationPath = (
   scope: typeof Submission.Type,
@@ -455,9 +488,7 @@ const serve = Effect.fn("gateway.serve")(function* (
   const { preview, css } = target;
   const ticket = preview ? yield* readTicket(store, preview) : null;
   if (ticket instanceof Response) return ticket;
-  const digest = ticket
-    ? ticket.artifactDigest
-    : (yield* readState(store)).state.current;
+  const digest = ticket ? ticket.artifactDigest : yield* servingDigest(store);
   if (!digest) return error(404);
   const bundle = yield* load(store, digest);
   if (!bundle) return error(503);

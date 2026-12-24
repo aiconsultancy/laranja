@@ -44,3 +44,15 @@ bun test tests/cloud.test.ts -t 'offline rollback'
 ~~~
 
 Run the [writer handover](../engineering/coordinator/README.md#writer-handover) against an existing disposable release. Before moving a live installation, prove the actual binding inventory, independent observation, provider reconciliation and traffic recovery. Keep the existing authority and previous pair through the [cutover checks](architecture.md#migration-and-change-control) and rollback window.
+
+## Check serving during recovery
+
+Use only a disposable installation with its own storage, provider destination, signed test principals and private control channel. Keep the operator credentials outside the installation. Retain the deployed gateway version, its exact bytes and binding inventory, and the original release and evidence. Check the recovery copy independently before changing traffic.
+
+1. Install the fence-aware gateway **before** Pause. Read the site through it and compare the HTML with the verified pilot release. Leave the old gateway available for recovery only after Restore.
+2. Race a final pilot write against Pause. Require a conflict, repeat Import with the winner and pause again. Verify that a delayed conditional write fails. Probe the site during Pause, Activate and delivery. It should keep serving the imported HTML even if the coordinator is unavailable.
+3. Switch the isolated provider to the candidate and discard its acknowledgement. Check the actual provider deployment, response bytes and desired manifest independently. Retry delivery and require the same deployment with one effective switch. Require a separate authorised observer to confirm it. A failure on the interrupted command must leave the site readable.
+4. Attempt Restore with evidence missing and verify refusal. Supply the verified archive and restore the latest settled generation. Check the ordinary pointer and site bytes before returning traffic to the retained gateway version. Check its bindings, grants, audit history and receipt replay. A stale writer must remain unable to advance the release.
+5. Remove the test endpoint, compute and storage. Confirm the pre-existing deployment is unchanged.
+
+A malformed marker or a missing or corrupt bundle still stops serving. Never fall back to an arbitrary older snapshot. If restoration fails, keep the fence-aware reader installed and reconcile the provider and archived evidence before retrying.
