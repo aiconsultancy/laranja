@@ -185,7 +185,6 @@ test.serial(
       process.chdir(dir);
       const guide = commitGuide();
       const { env, call, verified, send } = fixture();
-      env.ACCESS_POLICY = hostedPolicy;
       const agent = yield* Effect.promise(() => sign(""));
       const checker = yield* Effect.promise(() => sign("check"));
       const release = (command: unknown) => Effect.promise(() => send(command));
@@ -194,6 +193,7 @@ test.serial(
         verified("Previous guide", 0),
       );
       expect((yield* release(previous.promote)).status).toBe(200);
+      env.ACCESS_POLICY = hostedPolicy;
       const selected = yield* Effect.promise(() => select(call, agent, guide));
       const args = [
         path,

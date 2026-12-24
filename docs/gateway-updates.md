@@ -4,6 +4,12 @@ Use a separate, reviewed Laranja CLI on a trusted operator machine. These comman
 
 Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises commands in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
+## Upgrade a site with hosted Changes
+
+The first gateway that records [selected release evidence](hosted-changes.md#promote-the-selected-site) needs a controlled cutover on scoped sites. Earlier writers can admit stale offers and earlier strict readers cannot decode the new proofs. Exclude the offline coordinator from this store. Do not use the routine rolling update below across this boundary.
+
+Freeze registration and production writes, wait for policy propagation and drain requests. Back up the store and policy. Retire all older writers and rehearse recovery with a compatible gateway before reopening writes. Check that old offers fail, then register fresh evidence for the current selection. The new gateway still accepts a previously admitted legacy proof for rollback. Keep the scope enabled. Removing it reopens the unscoped release path. Once scoped evidence exists, keep a compatible reader for recovery.
+
 ## Stage without switching traffic
 
 Set CLOUDFLARE_ACCOUNT_ID, LARANJA_WORKER_ID (the existing gateway's 32-character Worker ID), LARANJA_BUILD_BUCKET and a securely supplied CLOUDFLARE_API_TOKEN. Staging needs Worker scripts read/write, build object read and bucket domain reads. The operator credential can replace the gateway. Never put it in a proposal, candidate or application binding. Keep a separate recovery credential available without signing into Laranja.

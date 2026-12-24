@@ -193,12 +193,12 @@ const verifyPreview = (
 
 test("an independent verifier attaches a recorded preview to just the reviewed candidate", async () => {
   const { call, env, send, values, verified } = fixture();
-  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
   const publisher = await sign("");
   const checker = await sign("check");
   const reader = await sign("reader");
   const live = await verified("Current production site", 0);
   expect((await send(live.promote)).status).toBe(200);
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
 
   const before = await compare(await call(endpoint, sync(0)));
   const { html, ticket, receipt } = await publishCandidatePreview(

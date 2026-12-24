@@ -253,9 +253,9 @@ test("contention and release changes during a report cannot produce a current he
 
 test("the authorised MCP verifier and production readers share the same measured failure until revocation", async () => {
   const { env, call, send, verified } = fixture();
-  env.ACCESS_POLICY = JSON.stringify(config);
   const { promote } = await verified("welcome", 0);
   expect((await send(promote)).status).toBe(200);
+  env.ACCESS_POLICY = JSON.stringify(config);
   const reader = () => call("/p/project", { name: "get_observation" });
   const decode = Schema.decodeUnknownSync(ObservationView, {
     onExcessProperty: "error",

@@ -111,7 +111,7 @@ The handover requires both preview read and production status. Preview-only read
 | --- | --- |
 | `already-current` | This artefact is already in production with evidence. No promotion is needed. |
 | `evidence-missing` | No evidence is indexed for this preview and generation. Ask an eligible verifier to check the candidate. |
-| `evidence-mismatch` | The proof belongs to a different receipt or generation. The gateway withholds it. Check the intended candidate again before registering evidence. |
+| `evidence-mismatch` | Check the receipt and release generation. On scoped sites, [compare the selection and current grants](hosted-changes.md#promote-the-selected-site) before verifying and registering evidence again. |
 | `verifier-not-independent` | The previous verifier no longer qualifies. Ask a currently eligible independent verifier to repeat the check. |
 | `promotion-not-permitted` | Your account cannot promote. Pass the receipt to an authorised operator. |
 | `unavailable` | Refresh after a possible temporary read failure. If it persists, ask the operator to check storage. The index may point to a missing or unreadable proof. |

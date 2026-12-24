@@ -71,6 +71,8 @@ Use [team access](team-access.md) for private previews and a public live site. O
 
 ### Ship a change
 
+For sites with `changeScope`, first refresh the source report and [verify the selected preview](hosted-changes.md#promote-the-selected-site). Use that receipt for registration. A previously saved offer without the selection binding cannot authorise promotion on a scoped site.
+
 For a Terraform-managed site, [enable the release identities](install-previews.md#enable-verified-promotion) after upgrading the gateway.
 
 Only an [automatic preview](automatic-previews.md) with a matching active receipt can be promoted. Manual `--persistent` links remain available for review. A developer can submit the same kind of automatic receipt through the API. The trusted verifier's Git check is the source of the candidate assertion. Existing key-only clients cannot promote after this upgrade. Back up the private bucket and policy. Remove production Admin grants on the old gateway, wait for propagation and let in-flight requests finish. Confirm the freeze before deploying the new gateway and CLI. Verify the upgraded gateway rejects key-only promotion before restoring production roles and configuring the [trusted verifier](team-access.md#configure-the-site). Never restore a gateway that accepts a bare key while production writes are enabled. The old gateway can ignore the added evidence fields and discard them on its next write.
@@ -94,7 +96,7 @@ laranja status --json
 
 Compare `currentEvidence` and `current` with the registered evidence ID and artefact digest. The CLI also checks the public files. The gateway rechecks the verifier's grant, generation, key, candidate, unique active receipt, reservation, expiry and stored bytes before updating the single release pointer conditionally. A missing, expired or evicted receipt requires a fresh check and possibly a fresh preview. A newer release invalidates outstanding registrations for the old generation.
 
-The gateway checks access and receipt eligibility during the request. A later revocation, expiry or eviction from the recent list cannot cancel a write already admitted. Only the release pointer participates in the conditional write. A concurrent release that wins the race blocks this one. Stop new writes and drain in-flight requests before emergency maintenance.
+The gateway checks access and receipt eligibility during the request. On scoped sites it rereads the selection after checking the bundle and compares it with the registered proof. This last journal read is the admission point. The journal and release pointer are separate R2 objects. A later revocation, expiry or eviction from the recent list cannot cancel a write already admitted. Only the release pointer participates in the conditional write. A concurrent release that wins the race blocks this one. Stop new writes and drain in-flight requests before emergency maintenance.
 
 R2 stores create-only bundles under `assets/<digest>` and immutable verification records under `verified/<id>`. The ID is the digest of the record, which includes the verifier principal and the full receipt. Keep both prefixes private, backed up and outside preview expiry rules. Registration retries with identical inputs and identity return the same ID. No build runs during promotion or rollback.
 
