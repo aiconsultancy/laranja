@@ -1,0 +1,5 @@
+{
+  "title": "Wait for a Change or review its project guidance",
+  "layout": "side-by-side",
+  "panels": [{ "image": "phone-before.png" }, { "image": "phone-after.png" }]
+}

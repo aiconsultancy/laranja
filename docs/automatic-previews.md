@@ -116,7 +116,7 @@ The handover requires both preview read and production status. Preview-only read
 | `promotion-not-permitted` | Your account cannot promote. Pass the receipt to an authorised operator. |
 | `unavailable` | Refresh after a possible temporary read failure. If it persists, ask the operator to check storage. The index may point to a missing or unreadable proof. |
 
-The snapshot covers recent active previews and the current and previous production artefacts. `production.rollbackEligible` describes the available rollback control. Live health and the business outcome remain unknown. The gateway has no independent health check or verified outcome, so `observation` and each preview’s `outcome` stay `unknown`. Keep using the separate operator receipts for native and GitHub branch comparisons.
+The snapshot covers recent active previews and the current and previous production artefacts. `production.rollbackEligible` describes the available rollback control. For older clients this receipt keeps `observation` and each preview’s `outcome` at `unknown`. Read the separate [production check](observation.md) for recent serving evidence. Match its generation and digest to this release. Business outcomes need separate evidence. Keep using the separate operator receipts for native and GitHub branch comparisons.
 
 ## Check an imported preview
 

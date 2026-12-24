@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
 
-import { Schema, Clock, DateTime, Effect, Layer, Stream } from "effect";
+import { Schema, Clock, DateTime, Effect, Layer } from "effect";
 
 import {
   Evidence,
@@ -33,6 +33,7 @@ import {
   importError,
   importSuccess,
 } from "./dashboard.ts";
+import { commandBody, form } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
   GatewayVersionReply,
@@ -65,6 +66,8 @@ import {
   sourcePath,
 } from "./import-site.ts";
 import { mcp } from "./mcp.ts";
+import { projectConfig } from "./project-config.ts";
+import { projectRoute, projectSession } from "./project-route.ts";
 import {
   type Submission,
   submissionDigest,
@@ -589,47 +592,6 @@ const readHandover = Effect.fn("gateway.handover")(function* (
   };
   return result;
 });
-const boundedBody = Effect.fn("gateway.boundedBody")(function* (
-  request: Request,
-  limit: number,
-) {
-  const size = Number(request.headers.get("content-length"));
-  if (!Number.isSafeInteger(size) || size <= 0 || size > limit)
-    return yield* Effect.fail(error(400));
-  const body = request.body;
-  if (!body) return yield* Effect.fail(error(400));
-  const bytes = new Uint8Array(size);
-  let used = 0;
-  yield* Stream.runForEach(
-    Stream.fromReadableStream({
-      evaluate: () => body,
-      onError: () => error(400),
-    }),
-    (chunk) => {
-      if (chunk.length > size - used) return Effect.fail(error(400));
-      bytes.set(chunk, used);
-      used += chunk.length;
-      return Effect.void;
-    },
-  );
-  if (used !== size) return yield* Effect.fail(error(400));
-  return new TextDecoder().decode(bytes);
-});
-const form = Effect.fn("gateway.form")(function* (
-  request: Request,
-  limit: number,
-) {
-  if (
-    request.headers.get("Origin") !== new URL(request.url).origin ||
-    request.headers.get("Sec-Fetch-Site") !== "same-origin"
-  )
-    return yield* Effect.fail(error(403));
-  if (
-    request.headers.get("Content-Type") !== "application/x-www-form-urlencoded"
-  )
-    return yield* Effect.fail(error(400));
-  return new URLSearchParams(yield* boundedBody(request, limit));
-});
 const runChange = (
   store: Store,
   actor: Actor,
@@ -656,7 +618,12 @@ const changeRequest = Effect.fn("gateway.change")(function* (
     if (query._tag === "None" || url.searchParams.size !== 1) return error(400);
     const view = yield* runChange(store, actor, query.value);
     return html
-      ? yield* comparisonPage(view)
+      ? yield* comparisonPage(
+          view,
+          yield* projectConfig(store, actor)
+            .get({})
+            .pipe(Effect.orElseSucceed(() => undefined)),
+        )
       : json(comparisonReply(request, view));
   }
   if (request.method !== "POST") return error(405);
@@ -694,18 +661,7 @@ const changeCommand = Effect.fn("gateway.changeCommand")(function* (
   actor: Actor,
 ) {
   const strict = { onExcessProperty: "error" } as const;
-  const origin = request.headers.get("Origin");
-  if (
-    request.headers.get("X-Laranja-Command") !== "1" ||
-    (origin !== null && origin !== new URL(request.url).origin)
-  )
-    return error(403);
-  if (
-    request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !==
-    "application/json"
-  )
-    return error(415);
-  const body = yield* boundedBody(request, 128 * 1024);
+  const body = yield* commandBody(request, 128 * 1024);
   const command = Schema.decodeOption(Schema.fromJsonString(ChangeWrite))(
     body,
     strict,
@@ -811,6 +767,32 @@ export function gateway(
       ),
     ),
   );
+  const session = (env: Bindings, request: Request, actor: Actor) =>
+    projectSession(
+      env.STORE,
+      actor,
+      () =>
+        readState(env.STORE).pipe(
+          Effect.map((s) => s.state),
+          Effect.mapError((e) => (e instanceof Response ? e : error(503))),
+        ),
+      Effect.fn("project.resume")(function* (query) {
+        const policy = env.ACCESS_POLICY;
+        const fresh = yield* authorize(policy, request);
+        if (!fresh.allowed("read") || fresh.principal !== actor.principal)
+          return yield* Effect.fail(error(403));
+        const view = yield* runChange(env.STORE, fresh, query);
+        // An Access token can expire while reading evidence. Do not deliver a stale grant.
+        const delivery = yield* authorize(env.ACCESS_POLICY, request);
+        if (
+          delivery.principal !== fresh.principal ||
+          !delivery.allowed("read") ||
+          policy !== env.ACCESS_POLICY
+        )
+          return yield* Effect.fail(error(403));
+        return view;
+      }),
+    );
   const mcpRequest = (
     request: Request,
     env: Bindings,
@@ -846,6 +828,7 @@ export function gateway(
         ? (input) => runChange(env.STORE, actor, input)
         : undefined,
       { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
+      actor.changeScope ? session(env, request, actor) : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -901,6 +884,15 @@ export function gateway(
       ? comparisonError(result.status)
       : result;
   });
+  const canPublish = (actor: Actor) =>
+    actor.allowed("preview") && actor.allowed("record");
+  const projectPaths = ["/p/project", "/p/settings", "/p/events"];
+  const displayCheck = (env: Bindings, request: Request, actor: Actor) =>
+    actor.changeScope && canReadReleaseView(actor)
+      ? session(env, request, actor)
+          .evidence.get({})
+          .pipe(Effect.orElseSucceed(() => undefined))
+      : Effect.succeed(undefined);
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
@@ -917,7 +909,9 @@ export function gateway(
     if (path === "/p/runner")
       return yield* runnerRoute(request, env.STORE, actor);
     if (!allowed("read")) return error(403);
-    const canImport = allowed("preview") && allowed("record");
+    if (projectPaths.includes(path))
+      return yield* projectRoute(path, request, session(env, request, actor));
+    const canImport = canPublish(actor);
     if (path === "/p/import")
       return yield* importRequest(request, env, canImport);
     if (path === "/p/mcp")
@@ -944,6 +938,7 @@ export function gateway(
     return yield* dashboard(data, runner, yield* DateTime.now, {
       canImport,
       changes: Boolean(actor.changeScope),
+      check: yield* displayCheck(env, request, actor),
       sources: yield* sources(env.STORE, entries),
     });
   });
@@ -959,6 +954,7 @@ export function gateway(
       return yield* versionRequest(request, env);
     if (
       [
+        ...projectPaths,
         "/p/import",
         "/p/runner",
         "/p/",
@@ -989,6 +985,7 @@ export function gateway(
             Effect.succeed(e instanceof Response ? e : error(503)),
           ),
         ),
+        { signal: request.signal },
       );
     },
   };

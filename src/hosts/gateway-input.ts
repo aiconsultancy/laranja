@@ -1,0 +1,62 @@
+import { Effect, Stream } from "effect";
+const error = (status: number) =>
+  new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+export const boundedBody = Effect.fn("gateway.boundedBody")(function* (
+  request: Request,
+  limit: number,
+) {
+  const size = Number(request.headers.get("content-length"));
+  if (!Number.isSafeInteger(size) || size <= 0 || size > limit)
+    return yield* Effect.fail(error(400));
+  const body = request.body;
+  if (!body) return yield* Effect.fail(error(400));
+  const bytes = new Uint8Array(size);
+  let used = 0;
+  yield* Stream.runForEach(
+    Stream.fromReadableStream({
+      evaluate: () => body,
+      onError: () => error(400),
+    }),
+    (chunk) => {
+      if (chunk.length > size - used) return Effect.fail(error(400));
+      bytes.set(chunk, used);
+      used += chunk.length;
+      return Effect.void;
+    },
+  );
+  if (used !== size) return yield* Effect.fail(error(400));
+  return new TextDecoder().decode(bytes);
+});
+export const form = Effect.fn("gateway.form")(function* (
+  request: Request,
+  limit: number,
+) {
+  if (
+    request.headers.get("Origin") !== new URL(request.url).origin ||
+    request.headers.get("Sec-Fetch-Site") !== "same-origin"
+  )
+    return yield* Effect.fail(error(403));
+  if (
+    request.headers.get("Content-Type") !== "application/x-www-form-urlencoded"
+  )
+    return yield* Effect.fail(error(400));
+  return new URLSearchParams(yield* boundedBody(request, limit));
+});
+
+export const commandBody = Effect.fn("gateway.commandBody")(function* (
+  request: Request,
+  limit: number,
+) {
+  const origin = request.headers.get("Origin");
+  if (
+    request.headers.get("X-Laranja-Command") !== "1" ||
+    (origin !== null && origin !== new URL(request.url).origin)
+  )
+    return yield* Effect.fail(error(403));
+  if (
+    request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !==
+    "application/json"
+  )
+    return yield* Effect.fail(error(415));
+  return yield* boundedBody(request, limit);
+});
