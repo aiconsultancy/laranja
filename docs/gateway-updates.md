@@ -8,7 +8,7 @@ Use one operator, one private directory per change and exclusive control of the 
 
 Keep one release writer. The [selected site rehearsal](../engineering/coordinator/README.md#selected-site-delivery) uses a dedicated test store. It has no production authority. For an existing installation, preserve its receipts and use the [writer handover](dependency-transition.md#rehearse-handover) before transferring control to the environment coordinator.
 
-When activating [selected release evidence](hosted-changes.md#promote-the-selected-site), confirm the recovery build can read the stored proofs and enforce selection. Keep the scope enabled. Removing it reopens the unscoped release path.
+For the first switch to [selected release evidence](hosted-changes.md#promote-the-selected-site) on an existing site, pause registration and production writes. Wait for policy propagation, drain requests and back up the store and policy. Retire any writer that skips selection checks and any reader that rejects the new proofs. Rehearse restoring the installation with a build that enforces selection. Verify saved offers without a selection fail, then register fresh evidence before reopening production writes. Keep the scope enabled.
 
 ## Stage without switching traffic
 
