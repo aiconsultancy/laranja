@@ -89,7 +89,7 @@ An unavailable preview never exposes its ticket. A check failure leaves the reco
 Call the read-only MCP tool `read_change_events` with `{"changeId":"CH-12"}`. Keep the returned `cursor` with that Change, site and identity. On reconnect, send the same Change ID and the whole cursor as `after`. The server reads the current scoped journal under the caller’s current grants on every call. A cursor confers no permissions.
 
 - `snapshot` supplies the latest comparison. Replace local state. Expect this on first read, after a gap such as a new source report or verification, or when the visible state changes without a new journal sequence.
-- `decisions` supplies the intervening approvals and selections in order and the latest comparison. Use the snapshot to refresh permissions, evidence and actions. Deduplicate events within the Change by sequence.
+- `decisions` supplies the intervening approvals and selections in order and the latest comparison. Use the snapshot to refresh permissions, evidence and actions. Deduplicate by stream ID and sequence. A replacement Access application starts a different stream, even if the Change ID and proposal match.
 - `current` means the supplied cursor still matches the visible comparison. No events are returned.
 
 Persist the cursor after processing the reply. Refresh with `compare_change` before acting. Stop and discard cached views on loss of access. This tool is pull-based. The journal keeps decisions but replaces source reports and preview checks. It cannot reconstruct superseded checks or push deployment notifications.

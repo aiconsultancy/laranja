@@ -178,6 +178,20 @@ function record({
   return { by, reason, revision, generation };
 }
 
+function journalKey(
+  actor: Actor,
+  scope: typeof ChangeScope.Type,
+  changeId: typeof ChangeQuery.Type.changeId,
+) {
+  return [
+    "changes",
+    hash(actor.issuer + "\0" + actor.audience),
+    scope.organizationId,
+    scope.projectId,
+    changeId,
+  ].join("/");
+}
+
 const reviewDigest = (actor: Actor, bytes: string) =>
   hash(actor.issuer + "\0" + actor.audience + "\0" + bytes);
 
@@ -200,6 +214,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     reportedBy,
     sequence,
     review: reviewDigest(actor, bytes),
+    streamId: hash(journalKey(actor, change.scope, change.changeId)),
     settings: {
       origin: "site-policy",
       environment: "preview",
@@ -395,13 +410,7 @@ const keyFor = Effect.fn("change.key")(function* (
   if ("change" in input && !sameScope(scope, input.change.scope))
     return yield* Effect.fail(reject(403));
   const changeId = "change" in input ? input.change.changeId : input.changeId;
-  const key = [
-    "changes",
-    hash(actor.issuer + "\0" + actor.audience),
-    scope.organizationId,
-    scope.projectId,
-    changeId,
-  ].join("/");
+  const key = journalKey(actor, scope, changeId);
   return { key, scope, changeId };
 });
 

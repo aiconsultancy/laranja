@@ -11,6 +11,11 @@ export type EventViewContract<
   T extends Brand.Brand<"ChangeViewDigest"> =
     typeof EventCursor.Type.viewDigest,
 > = T;
+export type StreamContract<
+  T extends Brand.Brand<"ChangeStreamId"> = NonNullable<
+    typeof EventCursor.Type.streamId
+  >,
+> = T;
 const { scope, proposal, proposalDigest } = comparison;
 const { changeId } = proposal;
 const change = {
@@ -56,6 +61,7 @@ test("a reconnect delivers only new decisions, reloads across a source gap and d
   for (const invalid of [
     { sequence: -1 },
     { viewDigest: "bad" },
+    { streamId: "bad" },
     { action: "approve" },
   ]) {
     const reply = await call(
@@ -139,4 +145,51 @@ test("a reconnect delivers only new decisions, reloads across a source gap and d
   const denied = await call("/p/mcp", query(gap.cursor), agent, false);
   expect(denied.status).toBe(403);
   expect(await denied.text()).not.toContain(decision.reason);
+});
+
+test("replacing Access starts a different event stream for the same project and proposal", async () => {
+  const { env, call } = fixture();
+  const read = async (token: string, after?: typeof EventCursor.Type) => {
+    const response = await call("/p/mcp", query(after), token, false);
+    return unwrap(await response.json()).result.structuredContent;
+  };
+  const report = async (token: string) => {
+    const response = await call(
+      "/p/change",
+      { action: "sync", expected: 0, change },
+      token,
+    );
+    expect(response.status).toBe(200);
+    return Schema.decodeUnknownSync(Comparison)(await response.json());
+  };
+  env.ACCESS_POLICY = JSON.stringify({ ...policy, changeScope: scope });
+  await report(owner);
+  const previous = await read(owner);
+  const audience = "e".repeat(64);
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    changeScope: scope,
+    audience,
+  });
+  const replacement = await sign("owner", { aud: [audience] });
+  const current = await report(replacement);
+  const approved = await call(
+    "/p/change",
+    {
+      action: "approve",
+      candidateId: candidate.candidateId,
+      changeId,
+      expected: 1,
+      review: current.review,
+      reason: "Checked in new application",
+    },
+    replacement,
+  );
+  expect(approved.status).toBe(200);
+  const resumed = await read(replacement, previous.cursor);
+  expect(resumed.mode).toBe("snapshot");
+  expect(resumed.events).toEqual([]);
+  expect(resumed.snapshot?.history).toHaveLength(1);
+  expect(Schema.is(EventPage)({ ...resumed, mode: "decisions" })).toBe(false);
+  expect(Schema.is(EventPage)({ ...resumed, mode: "current" })).toBe(false);
 });

@@ -132,6 +132,9 @@ const PreviewSettings = Schema.Struct({
   canSelect: Schema.Boolean,
   canVerify: Schema.Boolean,
 });
+export const ChangeStreamId = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("ChangeStreamId"));
 export const Comparison = Schema.Struct({
   scope: ChangeScope,
   proposal: Proposal,
@@ -139,6 +142,7 @@ export const Comparison = Schema.Struct({
   sequence: ChangeSequence,
   review: ReviewDigest,
   reportedBy: Principal,
+  streamId: Schema.optionalKey(ChangeStreamId),
   settings: Schema.optionalKey(PreviewSettings),
   history: DecisionEvent.pipe(Schema.Array, Schema.optionalKey),
   candidates: Schema.NonEmptyArray(CandidateReview).check(
@@ -163,7 +167,13 @@ export function comparisonReply(
 ) {
   const previews = request.headers.get(previewHeader) === "1";
   if (previews && request.headers.get(historyHeader) === "1") return view;
-  const { history: _history, settings: _settings, candidates, ...base } = view;
+  const {
+    streamId: _streamId,
+    history: _history,
+    settings: _settings,
+    candidates,
+    ...base
+  } = view;
   return {
     ...base,
     candidates: candidates.map(({ preview, ...row }) => {

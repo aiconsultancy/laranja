@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import {
   ChangeQuery,
   ChangeSequence,
+  ChangeStreamId,
   Comparison,
   DecisionEvent,
 } from "./hosted-change.ts";
@@ -13,6 +14,7 @@ const ViewDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
 );
 export const EventCursor = Schema.Struct({
   ...ChangeQuery.fields,
+  streamId: Schema.optionalKey(ChangeStreamId),
   scope: Comparison.fields.scope,
   proposalDigest: Comparison.fields.proposalDigest,
   sequence: ChangeSequence,
@@ -27,7 +29,18 @@ export const EventPage = Schema.Struct({
   cursor: EventCursor,
   events: Schema.Array(DecisionEvent),
   snapshot: Schema.optionalKey(Comparison),
-});
+}).check(
+  Schema.makeFilter(({ mode, snapshot, events }) => {
+    switch (mode) {
+      case "current":
+        return !snapshot && events.length === 0;
+      case "snapshot":
+        return !!snapshot && events.length === 0;
+      case "decisions":
+        return !!snapshot && events.length > 0;
+    }
+  }),
+);
 const sameScope = Schema.toEquivalence(Comparison.fields.scope);
 
 // The existing journal retains decisions, but supersedes earlier source reports
@@ -50,6 +63,7 @@ export const readEvents = Effect.fn("change.events")(function* (
     sequence,
     proposalDigest,
     changeId,
+    ...(view.streamId ? { streamId: view.streamId } : {}),
     viewDigest: ViewDigest.make(hash(encoded)),
   };
   const snapshot = {
@@ -60,6 +74,8 @@ export const readEvents = Effect.fn("change.events")(function* (
   } as const;
   if (
     !after ||
+    !view.streamId ||
+    after.streamId !== view.streamId ||
     after.changeId !== changeId ||
     !sameScope(scope, after.scope) ||
     proposalDigest !== after.proposalDigest ||
