@@ -7,7 +7,7 @@ import {
   ChangeScope,
   Proposal,
 } from "../preview-plan/index.ts";
-import { Principal } from "../release/index.ts";
+import { Principal, Receipt, Ticket } from "../release/index.ts";
 
 export const ChangeSequence = Schema.Int.check(
   Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
@@ -23,16 +23,24 @@ const reason = Schema.NonEmptyString.check(
 export const ChangeQuery = Schema.Struct({
   changeId: Proposal.fields.changeId,
 });
-export const DecideCandidate = Schema.Struct({
+const CandidateReviewInput = Schema.Struct({
   ...ChangeQuery.fields,
   expected: ChangeSequence,
   review: ReviewDigest,
   candidateId: CandidateId,
+});
+export const DecideCandidate = Schema.Struct({
+  ...CandidateReviewInput.fields,
   reason,
 });
 export const ChangeDecision = Schema.Struct({
   ...DecideCandidate.fields,
   action: Schema.Literals(["approve", "select"]),
+});
+export const VerifyCandidate = Schema.Struct({
+  ...CandidateReviewInput.fields,
+  action: Schema.Literal("verify"),
+  receipt: Receipt,
 });
 
 // The source operator reports observations only. Never import local attributions
@@ -56,7 +64,11 @@ export const SyncChange = Schema.Struct({
       ),
   ),
 );
-export const ChangeWrite = Schema.Union([SyncChange, ChangeDecision]);
+export const ChangeWrite = Schema.Union([
+  SyncChange,
+  ChangeDecision,
+  VerifyCandidate,
+]);
 const { revision, generation, proposalDigest } = CandidatePin.fields;
 export const DecisionRecord = Schema.Struct({
   by: Principal,
@@ -83,6 +95,16 @@ const CandidateReview = Schema.Struct({
     ]),
   ),
   nextActions: Schema.Array(ChangeDecision.fields.action),
+  preview: Schema.optionalKey(
+    Schema.Union([
+      Schema.Struct({
+        status: Schema.Literal("verified"),
+        ticket: Ticket,
+        verifier: Principal,
+      }),
+      Schema.Struct({ status: Schema.Literals(["stale", "unavailable"]) }),
+    ]),
+  ),
 });
 export const Comparison = Schema.Struct({
   scope: ChangeScope,
@@ -102,6 +124,22 @@ export const Comparison = Schema.Struct({
     }),
   ),
 });
+// Clients that predate verified previews reject additional response fields.
+// Keep their decision replies readable even after a verifier updates the journal.
+export const previewHeader = "X-Laranja-Previews";
+export const comparisonReply = (
+  request: Request,
+  view: typeof Comparison.Type,
+) =>
+  request.headers.get(previewHeader) === "1"
+    ? view
+    : {
+        ...view,
+        candidates: view.candidates.map(
+          ({ preview: _preview, ...candidate }) => candidate,
+        ),
+      };
+
 export type ChangeCall = (
   input: typeof ChangeQuery.Type | typeof ChangeDecision.Type,
 ) => Effect.Effect<typeof Comparison.Type, Response>;

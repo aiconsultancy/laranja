@@ -49,7 +49,12 @@ import {
   handoverPreview,
   type Handover,
 } from "./handover.ts";
-import { ChangeQuery, ChangeWrite, ChangeDecision } from "./hosted-change.ts";
+import {
+  ChangeQuery,
+  ChangeWrite,
+  ChangeDecision,
+  comparisonReply,
+} from "./hosted-change.ts";
 import {
   bundleDigest,
   hash,
@@ -624,6 +629,17 @@ const form = Effect.fn("gateway.form")(function* (
     return yield* Effect.fail(error(400));
   return new URLSearchParams(yield* boundedBody(request, limit));
 });
+const runChange = (
+  store: Store,
+  actor: Actor,
+  input: typeof ChangeQuery.Type | typeof ChangeWrite.Type,
+) =>
+  coordinateChange(store, actor, input, (receipt) =>
+    validateReceipt(store, receipt).pipe(
+      Effect.mapError((cause) => error(releaseStatus[cause.reason])),
+    ),
+  );
+
 const changeRequest = Effect.fn("gateway.change")(function* (
   request: Request,
   store: Store,
@@ -637,8 +653,10 @@ const changeRequest = Effect.fn("gateway.change")(function* (
       changeId: url.searchParams.get("changeId"),
     });
     if (query._tag === "None" || url.searchParams.size !== 1) return error(400);
-    const view = yield* coordinateChange(store, actor, query.value);
-    return html ? yield* comparisonPage(view) : json(view);
+    const view = yield* runChange(store, actor, query.value);
+    return html
+      ? yield* comparisonPage(view)
+      : json(comparisonReply(request, view));
   }
   if (request.method !== "POST") return error(405);
   const strict = { onExcessProperty: "error" } as const;
@@ -653,7 +671,7 @@ const changeRequest = Effect.fn("gateway.change")(function* (
       strict,
     );
     if (command._tag === "None") return error(400);
-    const result = yield* coordinateChange(store, actor, command.value).pipe(
+    const result = yield* runChange(store, actor, command.value).pipe(
       Effect.catch((failure) => Effect.succeed(failure)),
     );
     if (result instanceof Response)
@@ -692,7 +710,9 @@ const changeCommand = Effect.fn("gateway.changeCommand")(function* (
     strict,
   );
   if (command._tag === "None") return error(400);
-  return json(yield* coordinateChange(store, actor, command.value));
+  return json(
+    comparisonReply(request, yield* runChange(store, actor, command.value)),
+  );
 });
 const submit = Effect.fn("gateway.submit")(function* (
   request: Request,
@@ -824,7 +844,7 @@ export function gateway(
         ? readHandover(env.STORE, actor, new URL(request.url))
         : undefined,
       actor.changeScope
-        ? (input) => coordinateChange(env.STORE, actor, input)
+        ? (input) => runChange(env.STORE, actor, input)
         : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (

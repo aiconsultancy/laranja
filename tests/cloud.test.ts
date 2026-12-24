@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  Clock,
   ConfigProvider,
   Console,
   Effect,
@@ -40,10 +41,17 @@ import {
   verifySelf,
 } from "../src/hosts/cloud.ts";
 import { Version } from "../src/hosts/gateway-version.ts";
+import { localGit } from "../src/hosts/git.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
 import { hostedChangeCommand } from "../src/hosts/hosted-change-cli.ts";
+import { Comparison } from "../src/hosts/hosted-change.ts";
 import { sourceId } from "../src/hosts/import-site.ts";
-import { comparisonJson } from "../src/hosts/preview.ts";
+import {
+  agreement,
+  candidate as readPreviewCandidate,
+  comparePreview,
+  comparisonJson,
+} from "../src/hosts/preview.ts";
 import { publish } from "../src/hosts/publish.ts";
 import {
   EvidenceId,
@@ -137,6 +145,7 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
         expect(init?.cache).toBe("no-store");
         const post = init?.method === "POST";
         expect(headers.get("X-Laranja-Command")).toBe(post ? "1" : null);
+        expect(headers.get("X-Laranja-Previews")).toBe("1");
         if (post)
           expect(headers.get("content-type")).toContain("application/json");
         requests.push({
@@ -1279,6 +1288,189 @@ test("checking an exact preview uses only authenticated reads and verifies the s
         "/p/" + row.key + "/styles.css",
       ]);
     }),
+  ));
+
+test("check-preview verifies equal pinned heads before confirming the hosted ticket", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const path = "examples/change.json";
+      const root = ServiceRoot.make("examples/welcome");
+      const { proposal: checkedProposal, proposalDigest } =
+        yield* agreement(path);
+      const { head, artifactDigest, files } = yield* readPreviewCandidate(root);
+      const ticket = Ticket.make({
+        key: Ticket.fields.key.make("a".repeat(32)),
+        artifactDigest: Ticket.fields.artifactDigest.make(artifactDigest),
+        expires: Ticket.fields.expires.make(
+          (yield* Clock.currentTimeMillis) + 60_000,
+        ),
+      });
+      const receipt = {
+        ...ticket,
+        changeId: checkedProposal.changeId,
+        version: checkedProposal.version,
+        proposalDigest,
+        root,
+        head,
+      };
+      const originalCandidate = comparison.candidates[0];
+      const confirmed = yield* Schema.decodeEffect(Comparison)({
+        ...comparison,
+        proposal: checkedProposal,
+        proposalDigest,
+        sequence: 2,
+        review: "e".repeat(64),
+        candidates: [
+          {
+            ...originalCandidate,
+            pin: {
+              ...originalCandidate.pin,
+              changeId: checkedProposal.changeId,
+              version: checkedProposal.version,
+              proposalDigest,
+              root,
+              revision: head,
+            },
+            preview: { status: "verified", ticket, verifier: "user:verifier" },
+          },
+        ],
+      });
+      const origin = "https://site.example.org";
+      const preview = "/p/" + ticket.key + "/";
+      const requests: string[] = [];
+      const output: unknown[] = [];
+      let response: unknown = confirmed;
+      let corrupt = false;
+      const mock = Object.assign(
+        async (url: unknown, init?: RequestInit) => {
+          expect(String(url)).toStartWith(origin + "/");
+          const endpoint = new URL(String(url)).pathname;
+          requests.push(endpoint);
+          const headers = new Headers(init?.headers);
+          expect(headers.get("cookie")).toBe("CF_Authorization=test.app.token");
+          if (endpoint === "/p/change") {
+            expect(init?.method).toBe("POST");
+            expect(headers.get("X-Laranja-Command")).toBe("1");
+            expect(await new Response(init?.body).json()).toEqual({
+              action: "verify",
+              changeId: checkedProposal.changeId,
+              candidateId: originalCandidate.pin.candidateId,
+              expected: comparison.sequence,
+              review: comparison.review,
+              receipt,
+            });
+            return Response.json(response);
+          }
+          expect(init?.method).toBe("GET");
+          if (endpoint === "/p/receipts") return Response.json([receipt]);
+          const asset = files.find(
+            (file) =>
+              endpoint ===
+              preview + (file.name === "index.html" ? "" : file.name),
+          );
+          expect(asset).toBeDefined();
+          return new Response(
+            corrupt ? "corrupted" : asset?.bytes.toString("utf8"),
+          );
+        },
+        { preconnect: fetch.preconnect },
+      );
+      const logger = yield* Console.Console;
+      const run = (args: readonly string[]) =>
+        comparePreview(args).pipe(
+          Effect.provideService(
+            Console.Console,
+            new Proxy(logger, {
+              get(target, property, receiver): unknown {
+                if (property === "log")
+                  return (...args: unknown[]) => output.push(...args);
+                return Reflect.get(target, property, receiver);
+              },
+            }),
+          ),
+          Effect.provideService(FetchHttpClient.Fetch, mock),
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                LARANJA_ORIGIN: origin,
+                LARANJA_ACCESS_JWT: "test.app.token",
+              }),
+            ),
+          ),
+        );
+      const base = [
+        "check-preview",
+        path,
+        "--root",
+        root,
+        "--key",
+        ticket.key,
+        "--preview-head",
+        head,
+        "--candidate-head",
+        head,
+      ];
+      const verify = [
+        "--verify-candidate",
+        originalCandidate.pin.candidateId,
+        String(comparison.sequence),
+        comparison.review,
+      ];
+      expect(
+        (yield* Effect.flip(
+          run([...base, "--register-generation", "0", ...verify]),
+        )).phase,
+      ).toBe("arguments");
+      expect(
+        (yield* Effect.flip(
+          run([...base.slice(0, -1), "f".repeat(40), ...verify]),
+        )).phase,
+      ).toBe("candidate");
+      expect(requests).toEqual([]);
+
+      corrupt = true;
+      expect((yield* Effect.flip(run([...base, ...verify]))).phase).toBe(
+        "verify",
+      );
+      expect(requests).toEqual([
+        "/p/receipts",
+        preview,
+        preview + "styles.css",
+      ]);
+      expect(output).toEqual([]);
+
+      corrupt = false;
+      requests.length = 0;
+      yield* run([...base, ...verify, "--json"]);
+      expect(requests).toEqual([
+        "/p/receipts",
+        preview,
+        preview + "styles.css",
+        "/p/change",
+      ]);
+      const encoded = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Comparison),
+      )(confirmed);
+      expect(output).toEqual([encoded]);
+
+      response = {
+        ...confirmed,
+        candidates: [
+          {
+            ...confirmed.candidates[0],
+            preview: {
+              status: "verified",
+              ticket: { ...ticket, key: "b".repeat(32) },
+              verifier: "user:verifier",
+            },
+          },
+        ],
+      };
+      expect((yield* Effect.flip(run([...base, ...verify]))).phase).toBe(
+        "release",
+      );
+      expect(output).toHaveLength(1);
+    }).pipe(Effect.provide(localGit)),
   ));
 
 test("watch, verify, register and promote the same bytes across separate authenticated clients", () =>

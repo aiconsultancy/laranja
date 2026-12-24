@@ -37,6 +37,7 @@ import {
 import type { Version } from "./gateway-version.ts";
 import type { ImportPreviewInput } from "./github-site.ts";
 import { Handover } from "./handover.ts";
+import { previewHeader } from "./hosted-change.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import {
   type Command,
@@ -995,7 +996,11 @@ export const gatewayControl = Effect.fn("gateway.control")(
             Req.setHeader("X-Laranja-Command", "1"),
             Req.bodyText(body, "application/json"),
           );
-    const response = yield* protectedClient.execute(request);
+    const response = yield* protectedClient.execute(
+      path.split("?")[0] === "/p/change"
+        ? Req.setHeader(request, previewHeader, "1")
+        : request,
+    );
     if (response.status === 401 || response.status === 403)
       return yield* denied();
     if (response.status === 409) return yield* failed("conflict");
