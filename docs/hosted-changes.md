@@ -46,7 +46,7 @@ Choose **Open private preview** to try the site and expand **Static files verifi
 
 Review the outcome separately. A file check cannot prove the application meets the acceptance examples. Approval and selection remain independent decisions and work for Changes without a static site.
 
-**Upgrade and recovery.** Upgrade the gateway and verifier before recording checks. Updated CLIs request evidence with the `X-Laranja-Previews: 1` header on `/p/change`. Older CLIs still receive the original comparison shape, including after writes. Older Change journals load unchanged. Once a verification has been written, earlier gateways reject that journal's added field. Retain the compatible gateway and original receipts. Recover a compatible reader before resuming reviews. Reverting code cannot undo a journal write.
+**Upgrade and recovery.** Upgrade the gateway and verifier before recording checks. Updated CLIs request evidence with the `X-Laranja-Previews: 1` header on `/p/change`. Add `X-Laranja-History: 1` alongside it for decision history, effective permissions and check failure reasons. Older CLIs receive their own comparison shape, including after writes. Older Change journals load unchanged. Once a verification has been written, earlier gateways reject that journal's added field. Retain the compatible gateway and original receipts. Recover a compatible reader before resuming reviews. Reverting code cannot undo a journal write.
 
 ## Compare and decide
 
@@ -65,8 +65,31 @@ At `/p/mcp`, call `compare_change` with `{"changeId":"CH-12"}`. Read `structured
 
 ## Stale decisions and recovery
 
-A new report that moves the approved head preserves the previous reason and revision, shows a stale approval and marks the old choice non-current. Review the new revision, approve again and hand it back for a fresh selection. Changing the other candidate alone leaves an unchanged approval valid. The latest selection replaces the previous choice on screen. Earlier choices remain in the journal. Each approval permits one selection. To return to a previously selected alternative, approve it again. The gateway checks current grants on reads and writes. Removing the approver's Admin grant blocks use of their approval. Restoring that grant can restore eligibility for the same pin. Retire a compromised principal permanently.
+A new report that moves the approved head preserves the previous reason and revision, shows a stale approval and marks the old choice non-current. Review the new revision, approve again and hand it back for a fresh selection. Changing the other candidate alone leaves an unchanged approval valid. The latest selection replaces the previous choice on screen. Earlier choices remain in **Decision history**. Expand an entry to see its reason, full revision, generation and reporting identity. Each approval permits one selection. To return to a previously selected alternative, approve it again. The gateway checks current grants on reads and writes. Removing the approver's Admin grant blocks use of their approval. Restoring that grant can restore eligibility for the same pin. Retire a compromised principal permanently.
 
 After a conflict (HTTP 409 or MCP -32009), lost reply or timeout, reload before acting. Check the exact revision, generation and recorded decision. Never replay a decision against an unseen comparison. One conditional write to the site's private R2 bucket serialises each Change. The key is scoped by issuer, audience, organisation, project and Change ID. Changing those values starts a separate history. Retain the `changes/` prefix outside temporary preview expiry rules. JSON writes are limited to 128 KiB and each journal to 512 KiB. The last 4 KiB are reserved for source refreshes so a moved head can still invalidate an approval. At the decision limit preserve the record and start a new Change.
 
 To disable, remove the scope from the policy. Before reverting to older code restore its compatible policy too. Older gateways reject unknown policy fields. Keep the [independent recovery path](gateway-updates.md) and original workspace receipts. Application and runner state are separate.
+
+## Understand a blocked handover
+
+**Your preview permissions** shows the actions your site policy allows for this project. The CLI and MCP expose the same read-only settings under `settings`. Check the candidate’s `blockers` and `nextActions` before acting. A grant to select does not make your own approval eligible. Policy edits still belong to the installation operator.
+
+An unavailable preview never exposes its ticket. A check failure leaves the recorded choice intact. It says nothing about whether the implementation meets the intended outcome.
+
+| Preview reason | Next step |
+| --- | --- |
+| `preview-missing` or `preview-expired` | Publish this revision again and have it verified. |
+| `verifier-revoked` | Hand the check to a currently authorised verifier. |
+| `receipt-mismatch` | Match the current receipt to the preview and revision before checking again. |
+| `check-unavailable` | Retry the read. An unavailable check alone does not establish failure of the site. |
+
+## Resume Change decisions
+
+Call the read-only MCP tool `read_change_events` with `{"changeId":"CH-12"}`. Keep the returned `cursor` with that Change, site and identity. On reconnect, send the same Change ID and the whole cursor as `after`. The server reads the current scoped journal under the caller’s current grants on every call. A cursor confers no permissions.
+
+- `snapshot` supplies the latest comparison. Replace local state. Expect this on first read, after a gap such as a new source report or verification, or when the visible state changes without a new journal sequence.
+- `decisions` supplies the intervening approvals and selections in order and the latest comparison. Use the snapshot to refresh permissions, evidence and actions. Deduplicate events within the Change by sequence.
+- `current` means the supplied cursor still matches the visible comparison. No events are returned.
+
+Persist the cursor after processing the reply. Refresh with `compare_change` before acting. Stop and discard cached views on loss of access. This tool is pull-based. The journal keeps decisions but replaces source reports and preview checks. It cannot reconstruct superseded checks or push deployment notifications.

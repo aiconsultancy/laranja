@@ -100,6 +100,7 @@ function fixture() {
     token = owner,
     marker = true,
     previews = true,
+    history = true,
   ) => {
     const headers = new Headers({
       "content-type": "application/json",
@@ -109,6 +110,8 @@ function fixture() {
     if (token) headers.set("Cf-Access-Jwt-Assertion", token);
     if (previews && path.split("?")[0] === "/p/change")
       headers.set("X-Laranja-Previews", "1");
+    if (previews && history && path.split("?")[0] === "/p/change")
+      headers.set("X-Laranja-History", "1");
     if (marker) headers.set("X-Laranja-Command", "1");
     if (body)
       headers.set("Content-Length", String(JSON.stringify(body).length));

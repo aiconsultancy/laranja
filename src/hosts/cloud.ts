@@ -37,7 +37,7 @@ import {
 import type { Version } from "./gateway-version.ts";
 import type { ImportPreviewInput } from "./github-site.ts";
 import { Handover } from "./handover.ts";
-import { previewHeader } from "./hosted-change.ts";
+import { historyHeader, previewHeader } from "./hosted-change.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import {
   type Command,
@@ -998,7 +998,10 @@ export const gatewayControl = Effect.fn("gateway.control")(
           );
     const response = yield* protectedClient.execute(
       path.split("?")[0] === "/p/change"
-        ? Req.setHeader(request, previewHeader, "1")
+        ? request.pipe(
+            Req.setHeader(previewHeader, "1"),
+            Req.setHeader(historyHeader, "1"),
+          )
         : request,
     );
     if (response.status === 401 || response.status === 403)

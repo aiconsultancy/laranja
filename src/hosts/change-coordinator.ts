@@ -1,7 +1,6 @@
-import { Array, Clock, Effect, Schema } from "effect";
+import { Array, Clock, Effect, Result, Schema } from "effect";
 
 import {
-  CandidateId,
   CandidatePin,
   Change,
   ChangeScope,
@@ -11,12 +10,14 @@ import {
 import { Principal, Receipt } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import {
-  ChangeDecision,
+  type ChangeDecision,
   type ChangeQuery,
   ChangeSequence,
   type ChangeWrite,
   Comparison,
-  DecisionRecord,
+  DecisionEvent,
+  type DecisionRecord,
+  type PreviewFailure,
   SyncChange,
   type VerifyCandidate,
 } from "./hosted-change.ts";
@@ -29,13 +30,6 @@ type Candidate = (typeof Comparison.Type.candidates)[number];
 type ValidateReceipt = (
   receipt: typeof Receipt.Type,
 ) => Effect.Effect<void, Response>;
-const decision = Schema.Struct({
-  ...DecisionRecord.fields,
-  reportedBy: Principal,
-  action: ChangeDecision.fields.action,
-  candidateId: CandidateId,
-  sequence: ChangeSequence,
-});
 const verification = Schema.Struct({
   pin: CandidatePin,
   receipt: Receipt,
@@ -45,7 +39,7 @@ const journal = Schema.Struct({
   snapshot: SyncChange,
   reportedBy: Principal,
   sequence: ChangeSequence,
-  decisions: Schema.Array(decision),
+  decisions: Schema.Array(DecisionEvent),
   previews: Schema.optionalKey(
     Schema.Array(verification).check(Schema.isMaxLength(8)),
   ),
@@ -113,8 +107,8 @@ function approvalState(
   state: Journal,
   actor: Actor,
   pin: Candidate["pin"],
-  last: typeof decision.Type | undefined,
-  selected: typeof decision.Type | undefined,
+  last: typeof DecisionEvent.Type | undefined,
+  selected: typeof DecisionEvent.Type | undefined,
 ): Candidate["approvalStatus"] {
   if (!last) return "missing";
   if (last.generation !== pin.generation || last.revision !== pin.revision)
@@ -133,9 +127,9 @@ function approvalState(
 }
 
 function isSelected(
-  selected: typeof decision.Type | undefined,
+  selected: typeof DecisionEvent.Type | undefined,
   pin: Candidate["pin"],
-  last: typeof decision.Type | undefined,
+  last: typeof DecisionEvent.Type | undefined,
   actor: Actor,
   status: Candidate["approvalStatus"],
 ) {
@@ -206,6 +200,15 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     reportedBy,
     sequence,
     review: reviewDigest(actor, bytes),
+    settings: {
+      origin: "site-policy",
+      environment: "preview",
+      canReport: allowed(actor, "sync"),
+      canApprove: allowed(actor, "approve"),
+      canSelect: allowed(actor, "select"),
+      canVerify: allowed(actor, "verify"),
+    },
+    history: decisions,
     candidates: reviews.map((r) => r?.row),
     selection: selected
       ? {
@@ -230,6 +233,16 @@ function receiptMatchesPin(
   );
 }
 
+const withheld = (
+  row: Candidate,
+  reason: typeof PreviewFailure.Type,
+): Candidate => ({ ...row, preview: { status: "unavailable", reason } });
+const failures: Partial<Record<number, typeof PreviewFailure.Type>> = {
+  404: "preview-missing",
+  410: "preview-expired",
+  412: "receipt-mismatch",
+};
+
 const withPreview = Effect.fn("change.preview")(function* (
   row: Candidate,
   state: Journal,
@@ -244,10 +257,15 @@ const withPreview = Effect.fn("change.preview")(function* (
   if (!row.available || pin.revision === pin.base || !samePin(preview.pin, pin))
     return { ...row, preview: { status: "stale" } };
   const { receipt, verifier } = preview;
-  if (!actor.canVerify(verifier) || !receiptMatchesPin(receipt, pin))
-    return { ...row, preview: { status: "unavailable" } };
-  const valid = yield* validate(receipt).pipe(Effect.isSuccess);
-  if (!valid) return { ...row, preview: { status: "unavailable" } };
+  if (!actor.canVerify(verifier)) return withheld(row, "verifier-revoked");
+  if (!receiptMatchesPin(receipt, pin))
+    return withheld(row, "receipt-mismatch");
+  const checked = yield* Effect.result(validate(receipt));
+  if (Result.isFailure(checked))
+    return withheld(
+      row,
+      failures[checked.failure.status] ?? "check-unavailable",
+    );
   const { key, expires, artifactDigest } = receipt;
   return {
     ...row,
@@ -278,7 +296,7 @@ const projectPreviews = Effect.fn("change.projectPreviews")(function* (
     candidates: Array.map(candidates, (row): Candidate => {
       const { preview } = row;
       return preview?.status === "verified" && preview.ticket.expires <= now
-        ? { ...row, preview: { status: "unavailable" } }
+        ? withheld(row, "preview-expired")
         : row;
     }),
   };
@@ -348,6 +366,24 @@ const decide = Effect.fn("change.decide")(function* (
   return { ...state, sequence, decisions: [...state.decisions, item] };
 });
 
+function allowed(
+  actor: Actor,
+  action: (typeof ChangeWrite.Type)["action"] | "read",
+): boolean {
+  if (!actor.allowed("read")) return false;
+  switch (action) {
+    case "read":
+      return true;
+    case "verify":
+      return actor.canVerify(actor.principal);
+    case "select":
+      return actor.canSelectChange(actor.principal);
+    case "sync":
+    case "approve":
+      return actor.canApproveChange(actor.principal);
+  }
+}
+
 const keyFor = Effect.fn("change.key")(function* (
   actor: Actor,
   input: Request,
@@ -355,14 +391,7 @@ const keyFor = Effect.fn("change.key")(function* (
   const scope = actor.changeScope;
   if (!scope) return yield* Effect.fail(reject(404));
   const action = "action" in input ? input.action : "read";
-  if (
-    !actor.allowed("read") ||
-    (action === "verify" && !actor.canVerify(actor.principal)) ||
-    (action === "select" && !actor.canSelectChange(actor.principal)) ||
-    ((action === "sync" || action === "approve") &&
-      !actor.canApproveChange(actor.principal))
-  )
-    return yield* Effect.fail(reject(403));
+  if (!allowed(actor, action)) return yield* Effect.fail(reject(403));
   if ("change" in input && !sameScope(scope, input.change.scope))
     return yield* Effect.fail(reject(403));
   const changeId = "change" in input ? input.change.changeId : input.changeId;

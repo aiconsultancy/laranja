@@ -210,3 +210,65 @@ test("read-only handover and denial pages carry no write affordance", async () =
   expect(stale).toContain('href="/p/changes?changeId=welcome-copy"');
   expect(stale).not.toContain(review);
 });
+
+test("the handover explains lost checks and preserves the exact decision trail", async () => {
+  const event = {
+    ...approval,
+    action: "approve",
+    candidateId: "direct-link",
+    sequence: 2,
+    reportedBy: example.reportedBy,
+    reason: "Opened <saved> form",
+  };
+  const page = await render({
+    ...example,
+    history: [event],
+    candidates: [
+      {
+        ...candidate,
+        preview: { status: "unavailable", reason: "preview-missing" },
+      },
+    ],
+  });
+  const html = await page.text();
+  expect(html).toContain("Decision history");
+  expect(html).toContain("Approved direct-link");
+  expect(html).toContain("Opened &lt;saved&gt; form");
+  expect(html).toContain("This preview is missing.");
+  expect(html).not.toContain("Open private preview");
+  for (const [reason, hint] of [
+    ["verifier-revoked", "verifier no longer"],
+    ["preview-expired", "expired"],
+    ["receipt-mismatch", "receipt"],
+    ["check-unavailable", "Try again"],
+  ] as const) {
+    const response = await render({
+      ...example,
+      candidates: [
+        { ...candidate, preview: { status: "unavailable", reason } },
+      ],
+    });
+    expect(await response.text()).toContain(hint);
+  }
+});
+
+test("project permissions show the caller's effective preview actions only", async () => {
+  const view = await render({
+    ...example,
+    settings: {
+      origin: "site-policy",
+      environment: "preview",
+      canReport: false,
+      canApprove: false,
+      canSelect: true,
+      canVerify: false,
+    },
+    candidates: [{ ...candidate, nextActions: [] }],
+  });
+  const html = await view.text();
+  expect(html).toContain("Your preview permissions");
+  expect(html).toContain("Compare revisions · Select");
+  expect(html).not.toContain("Report sources");
+  expect(html).not.toContain("Verify previews");
+  expect(html).not.toContain("Select candidate");
+});

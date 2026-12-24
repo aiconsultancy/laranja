@@ -461,6 +461,7 @@ const releaseChecks = (store: Store) =>
   });
 const run = Effect.fn("gateway.run")(
   function* (store: Store, cmd: typeof WireCommand.Type, actor: Actor) {
+    if (!actor.allowed(cmd.action)) return error(403);
     if (cmd.action === "lookup") return yield* lookup(store, cmd);
     if (cmd.action === "record") return yield* record(store, cmd.receipt);
     if (cmd.action === "preview") {
@@ -483,7 +484,7 @@ const run = Effect.fn("gateway.run")(
       body,
       etag === undefined ? create : { onlyIf: { etagMatches: etag } },
     );
-    return result ? json(next) : error(409);
+    return result ? next : error(409);
   },
   Effect.mapError((cause) =>
     isReleaseError(cause) ? error(releaseStatus[cause.reason]) : cause,
@@ -725,10 +726,8 @@ const submit = Effect.fn("gateway.submit")(function* (
     { onExcessProperty: "error" },
   );
   if (params.size !== 1 || parsed._tag === "None") return error(400);
-  const cmd = parsed.value;
-  if (!actor.allowed(cmd.action)) return error(403);
-  const result = yield* run(store, cmd, actor);
-  if (!result.ok) return result;
+  const result = yield* run(store, parsed.value, actor);
+  if (result instanceof Response) return result;
   return new Response(null, {
     status: 303,
     headers: { ...headers, Location: "/p/" },
@@ -846,6 +845,7 @@ export function gateway(
       actor.changeScope
         ? (input) => runChange(env.STORE, actor, input)
         : undefined,
+      { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -862,8 +862,8 @@ export function gateway(
       { onExcessProperty: "error" },
     );
     if (command._tag === "None") return error(400);
-    if (!actor.allowed(command.value.action)) return error(403);
-    return yield* run(env.STORE, command.value, actor);
+    const result = yield* run(env.STORE, command.value, actor);
+    return result instanceof Response ? result : json(result);
   });
   const versionRequest = Effect.fn("gateway.versionRequest")(function* (
     request: Request,

@@ -18,9 +18,9 @@ The gateway takes a snapshot of `index.html` and optional `styles.css` from the 
 
 You can also [import the same site from the CLI or MCP](docs/automatic-previews.md#import-a-public-site). With preview publishing access, run `laranja import-preview aiconsultancy/laranja --root examples/welcome` or call `import_preview` with the same repository and folder. All three clients share the private link when the files are unchanged. A verifier can [reproduce the proposal and check the served files](docs/automatic-previews.md#check-an-imported-preview) without another import.
 
-To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants.
+To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants. Eligible operators can [promote and roll back from MCP](docs/automatic-previews.md#release-from-mcp).
 
-With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection.
+With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection. Open **Decision history** to see who chose which revision. Agents can [resume after a disconnect](docs/hosted-changes.md#resume-change-decisions).
 
 ## Try a local preview plan
 
