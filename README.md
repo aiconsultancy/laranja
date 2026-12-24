@@ -35,7 +35,7 @@ To [build Laranja’s gateway Worker and Linux CLI](docs/self-release.md#build-a
 
 ## Try a Change preview
 
-To compare two implementations without GitHub, [open one Change on Cloudflare Artifacts](docs/native-changes.md). Each contributor gets an isolated fork. You can export the chosen revision as a Git bundle.
+To compare two implementations without GitHub, [open one Change on Cloudflare Artifacts](docs/native-changes.md). Each contributor gets an isolated fork. You can export the chosen revision as a Git bundle. Teams already on GitHub can [compare branches with a read-only GitHub App](docs/github-changes.md).
 
 From the same checkout, open the sample [proposal](examples/change.json) and preview its committed welcome page.
 

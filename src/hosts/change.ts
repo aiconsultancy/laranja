@@ -3,9 +3,7 @@ import { Config, Console, Effect, Layer, Schema } from "effect";
 import {
   addCandidate,
   CandidateId,
-  CandidateInput,
   CandidateSelection,
-  CandidateEvidence,
   Change,
   ChangeScope,
   startChange,
@@ -14,10 +12,8 @@ import {
   GitRef,
   PlanError,
   ProposalRevision,
-  recordCandidateEvidence,
   refreshCandidate,
   Revision,
-  selectCandidate,
   SourceAlias,
 } from "../preview-plan/index.ts";
 import {
@@ -32,17 +28,11 @@ import {
   ArtifactsRepositoryName,
 } from "./artifacts.ts";
 import { sha } from "./build.ts";
+import { Alternative, SelectAction, recordChoice } from "./change-selection.ts";
 import { CleanupFailed } from "./change-signals.ts";
 import { account } from "./cloud.ts";
 import { agreement, readAgreement } from "./preview.ts";
 
-const { contributor, specification, root } = CandidateInput.fields;
-const Alternative = Schema.Struct({
-  candidateId: CandidateId,
-  contributor,
-  specification,
-  root,
-});
 export const NativePlan = Schema.Struct({
   scope: ChangeScope,
   repository: ArtifactsRepositoryName,
@@ -179,14 +169,7 @@ const actionable = Effect.fn("change.recheck")(function* (
 
 const Action = Schema.Union([
   Schema.Tuple([Schema.Literal("submit"), CandidateId, Revision]),
-  Schema.Tuple([
-    Schema.Literal("select"),
-    CandidateId,
-    CandidateSelection.fields.selectedBy,
-    CandidateSelection.fields.reason,
-    CandidateEvidence.fields.detail,
-    Schema.NonEmptyString,
-  ]),
+  SelectAction,
 ]);
 
 export const applyNative = Effect.fn("change.apply")(function* (
@@ -261,17 +244,7 @@ export const applyNative = Effect.fn("change.apply")(function* (
     return current;
   }
   if (current.change !== workspace.change) return yield* stale();
-  const reviewed = yield* recordCandidateEvidence(current.change, {
-    pin,
-    kind: "outcome",
-    detail: action[4],
-    artifactDigest: null,
-  });
-  const change = yield* selectCandidate(reviewed, {
-    pin,
-    selectedBy: action[2],
-    reason: action[3],
-  });
+  const change = yield* recordChoice(current.change, pin, action);
   return { ...current, change, activeSelection: currentSelection(change) };
 });
 

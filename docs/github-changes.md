@@ -1,0 +1,79 @@
+# Connect a GitHub App to a Change
+
+Use this path when contributors already work in GitHub. Compare two branches against one [outcome](changes.md) and export the selected commit. The App reads a single connected repository. It cannot push branches, merge a pull request or authorise a release. For projects without GitHub use [Cloudflare Artifacts](native-changes.md).
+
+## Connect once
+
+1. Register a GitHub App with read-only **Contents** and **Metadata**. Install it on the chosen repository. Subscribe to **Push** with JSON payloads if you have a webhook receiver. Use a separate webhook secret for this App.
+2. On a trusted operator machine, supply the App's PEM signing key through `LARANJA_GITHUB_APP_PRIVATE_KEY` and the webhook secret through `LARANJA_GITHUB_WEBHOOK_SECRET`. Inject these values from a secret manager. Only the push command needs the webhook secret. Keep both out of repositories, shell history, arguments and receipts.
+3. Set `LARANJA_GITHUB_CONNECTION` to a JSON string like the following. Record the numeric App ID, installation ID, owner account ID and repository ID from the trusted installation. The organisation and project IDs identify the Laranja project. Never derive this binding from a delivery or contributor file.
+
+```json
+{
+  "scope": { "organizationId": "studio", "projectId": "welcome" },
+  "connection": {
+    "appId": 10,
+    "installationId": 20,
+    "accountId": 30,
+    "repositoryId": 40,
+    "repository": "studio/welcome"
+  },
+  "baseBranch": "main"
+}
+```
+
+The operator owns this configuration and a private receipt directory. Run the [compiled CLI](../README.md#try-a-local-preview-plan) with Git on PATH. The adapter verifies the installation, suspension state and owner before asking GitHub for a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app). It checks the returned permissions and repository list before reading code. New operations get fresh grants and retire them after use. An expired ref read can restart once with a fresh grant. A rate limit or permission refusal stops the operation. The [public site importer](install-previews.md#optional-github-authentication) has separate settings and never receives the App grant.
+
+## Compare existing branches
+
+Have contributors push their own branches. Choose a verified full base commit and save the following as `plan.json`, replacing the sample hash and branch names. Use one to eight distinct branches in the connected repository. Each needs its own candidate ID and specification. Fork pull requests are outside this adapter.
+
+```json
+{
+  "base": "0123456789abcdef0123456789abcdef01234567",
+  "candidates": [
+    { "candidateId": "link", "branch": "resume/link", "contributor": "sam", "root": ".", "specification": "Show a direct link." },
+    { "candidateId": "guide", "branch": "resume/guide", "contributor": "agent", "root": ".", "specification": "Explain how to continue on a different device." }
+  ]
+}
+```
+
+Keep a copy of the agreed [proposal](../examples/change.json) in the private directory. Use a new output file for every command and retain the last successful receipt. Serialise updates per Change, including deliveries during manual review.
+
+```sh
+umask 077
+laranja change github open change.json plan.json > opened.json
+laranja change github refresh opened.json > observed.json
+```
+
+Read `change.candidates` to see both revisions and their availability. Each candidate has to descend from the pinned base. If the base advances, review the combined inputs and open a fresh comparison. A new head or a missing candidate branch invalidates its active decision while preserving history. If the installation, repository or project changes, verify the connection independently before starting over.
+
+## Receive signed pushes
+
+An existing receiver can pass a saved [GitHub webhook](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) to the CLI. This command consumes files and does not start a public listener. Save the original request body byte for byte in `body.bin` (up to 25 MiB). Pass the values of `x-github-delivery`, `x-github-event` and `x-hub-signature-256` in a JSON object with those lower-case keys in `headers.json`. Protect both files and remove them after processing.
+
+```sh
+laranja change github push observed.json headers.json body.bin > next.json
+```
+
+The signature covers the raw body. Matching pushes trigger a fresh read of the connected branches. The receiver never chooses the commit from the payload. Save the receipt atomically before acknowledging the delivery. Keep the previous receipt on failure. Retry transient errors after backoff. The last 256 accepted delivery IDs and body digests survive a restart.
+
+- `updated` means a candidate observation changed. Check the new revision and any stale review.
+- `unchanged` means the current refs were already recorded.
+- `duplicate` and `ignored` skip the provider read. They provide no new evidence about branch state.
+
+No webhook dispatches a build or a release. Use `refresh` after a gap, when a receiver restarts, or when polling without webhooks. A move away and back between reads can go unobserved.
+
+## Select and export
+
+After inspecting both implementations, record the reviewer, reason and actual outcome evidence. The example uses the polling receipt. Substitute `next.json` if you processed the push.
+
+```sh
+laranja change github select observed.json guide sam \
+  "The guide covers a second device" "The tester found the resume instructions" \
+  selected.bundle > selected.json
+git clone --no-checkout selected.bundle recovered
+git -C recovered rev-parse HEAD
+```
+
+The CLI rechecks the branches before and after the read-only export. It verifies the fetched branch, commit and ancestry. Compare the recovered revision with `activeSelection.pin.revision`. Treat a bundle left behind after a failed command as unconfirmed. Verify any reported revocation failure in GitHub before retrying. Reviewer and contributor labels are operator-supplied attribution. The local receipt relies on operator trust. Team approval requires separate authentication. It carries no deployment permissions.

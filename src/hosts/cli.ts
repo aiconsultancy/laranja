@@ -24,6 +24,7 @@ import {
 } from "./cloud.ts";
 import { Version } from "./gateway-version.ts";
 import { localGit } from "./git.ts";
+import { githubChangeCommand } from "./github-change-cli.ts";
 import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { encodeImportProposal } from "./import-site.ts";
 import { comparePreview, preview } from "./preview.ts";
@@ -49,9 +50,13 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
+  "github-connection":
+    "Cannot confirm the connected GitHub repository. Check the trusted binding, installation access and base. No public import fallback.",
+  "github-delivery":
+    "GitHub delivery refused. Check the exact signed bytes, headers, webhook secret and installation scope.",
   artifacts:
     "Cannot confirm the Artifacts workspace. Check the trusted plan, credentials, base and fork IDs. Inspect forks and grants before retrying.",
   changed:
@@ -466,10 +471,14 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   return yield* planCommand(args);
 });
 
+const connectedChange =
+  process.argv[2] === "change" && process.argv[3] === "github";
 const command = (
-  process.argv[2] === "change"
-    ? changeCommand(process.argv.slice(3))
-    : main(process.argv.slice(2))
+  connectedChange
+    ? githubChangeCommand(process.argv.slice(4))
+    : process.argv[2] === "change"
+      ? changeCommand(process.argv.slice(3))
+      : main(process.argv.slice(2))
 ).pipe(
   Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
   Effect.as(0),
