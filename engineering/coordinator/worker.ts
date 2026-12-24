@@ -1,29 +1,55 @@
 import type {
+  D1Database,
+  R2Bucket,
+  DurableObjectNamespace,
   DurableObjectState,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
 import { DateTime, Effect, Option, Schema, type SchemaAST } from "effect";
 
 import { State } from "../../src/release/index.ts";
-import { Change, Environment, Generation, Scope } from "./environment.ts";
+import { Target } from "./delivery.ts";
+import { advance, matchesDesired } from "./desired.ts";
+import { Change, Environment, Scope } from "./environment.ts";
+import {
+  append,
+  commandKey,
+  JournalEntry,
+  Receipt,
+  records,
+} from "./journal.ts";
+import { rebuild, readHistory } from "./projection.ts";
+import { applyProvider, readProvider } from "./provider.ts";
 import { snapshot } from "./snapshot.ts";
+
+export { TrialProvider } from "./provider.ts";
 
 // Private workerd rehearsal only. The harness supplies trusted facts from the
 // existing histories. Do not export a public fetch handler or bind this in the gateway.
+interface Bindings {
+  STORE: R2Bucket;
+  INDEX: D1Database;
+  PROVIDER: DurableObjectNamespace;
+}
 const Message = Schema.TaggedUnion({
-  Seed: { scope: Scope, pointer: State },
+  Deliver: {
+    target: Target,
+    stop: Schema.optionalKey(
+      Schema.Literals(["manifest", "pointer", "provider"]),
+    ),
+  },
+  Provider: {},
+  History: {},
+  Rebuild: {},
+  Seed: {
+    scope: Scope,
+    pointer: State,
+    dispatch: Schema.optionalKey(Schema.Literal("promotion")),
+  },
   Decide: { input: Change },
 });
 const model = Environment.definition.state;
-const Receipt = Schema.Struct({
-  result: Change.reply.fields.result,
-  generation: Generation,
-  operation: Change.fields.operation,
-});
-const JournalEntry = Schema.Struct({
-  input: Change,
-  receipt: Receipt,
-});
+const sameTarget = Schema.toEquivalence(Target);
 const strict = { onExcessProperty: "error" } satisfies SchemaAST.ParseOptions;
 const samePointer = Schema.toEquivalence(State);
 const sameCommand = Schema.toEquivalence(Change);
@@ -33,6 +59,7 @@ function seed(
   kv: SyncKvStorage,
   scope: typeof Scope.Type,
   pointer: typeof State.Type,
+  dispatch: boolean,
 ) {
   const saved = kv.get("original");
   if (saved !== undefined) {
@@ -43,12 +70,17 @@ function seed(
       current.staticScope !== scope
     )
       return failure(500);
-    return samePointer(saved, pointer) ? new Response(null) : failure(409);
+    return samePointer(saved, pointer) && kv.get("dispatch") === dispatch
+      ? new Response(null)
+      : failure(409);
   }
   if (kv.get("state") !== undefined) return failure(500);
   const initial = Schema.decodeOption(model)(snapshot(scope, pointer), strict);
   if (Option.isNone(initial)) return failure(400);
   kv.put("original", pointer);
+  kv.put("count", 0);
+  kv.put("dispatch", dispatch);
+  kv.put("applied", null);
   kv.put("state", initial.value);
   return new Response(null, { status: 201 });
 }
@@ -56,9 +88,7 @@ function seed(
 function decide(kv: SyncKvStorage, state: typeof model.Type, input: Change) {
   // Admission and rollback compete for one operation ID. Later phases each
   // have one accepted decision. A refusal never consumes an acceptance slot.
-  const tag = input.action._tag;
-  const phase = tag === "Request" || tag === "Rollback" ? "admit" : tag;
-  const key = phase + ":" + input.operation;
+  const key = commandKey(input);
   const saved = kv.get(key);
   if (saved !== undefined) {
     const record = Schema.decodeUnknownOption(JournalEntry)(saved, strict);
@@ -71,6 +101,11 @@ function decide(kv: SyncKvStorage, state: typeof model.Type, input: Change) {
       ? Response.json(record.value.receipt)
       : failure(409);
   }
+  const dispatch = kv.get("dispatch");
+  if (typeof dispatch !== "boolean") return failure(500);
+  // This rehearsal only dispatches approved promotions. Static rollback is
+  // a decision-only fixture until it has an independent recovery adapter.
+  if (dispatch && input.action._tag === "Rollback") return failure(409);
   const outcome = Environment.predict(state, input, {
     now: DateTime.makeUnsafe(0),
     commandId: key,
@@ -88,55 +123,178 @@ function decide(kv: SyncKvStorage, state: typeof model.Type, input: Change) {
     generation: outcome.state.generation,
     operation: input.operation,
   });
-  const record = Schema.encodeOption(JournalEntry)({ input, receipt });
-  if (Option.isNone(record)) return failure(500);
-  kv.put(key, record.value);
+  if (!append(kv, input, receipt)) return failure(500);
   kv.put("state", outcome.state);
   return Response.json(receipt);
 }
 
-function handle(
-  kv: SyncKvStorage,
-  name: string | undefined,
-  message?: typeof Message.Type,
+function execution(state: Extract<typeof model.Type, { _tag: "executing" }>) {
+  const { scope, operation, generation, plan } = state;
+  return Target.make({ scope, operation, generation, plan });
+}
+
+const confirmed = Effect.fnUntraced(function* (
+  bindings: Bindings,
+  target: typeof Target.Type,
 ) {
-  if (!name) return failure(403);
-  if (message?._tag === "Seed") {
-    if (message.scope !== name) return failure(403);
-    return seed(kv, message.scope, message.pointer);
+  if (!(yield* matchesDesired(bindings.STORE, target))) return false;
+  const current = yield* readProvider(bindings.PROVIDER, target.scope);
+  return current.target !== null && sameTarget(current.target, target);
+});
+
+const deliver = Effect.fnUntraced(function* (
+  storage: DurableObjectState["storage"],
+  bindings: Bindings,
+  state: typeof model.Type,
+  message: typeof Message.cases.Deliver.Type,
+) {
+  const { kv } = storage;
+  if (kv.get("dispatch") !== true || state._tag !== "executing")
+    return failure(409);
+  const target = execution(state);
+  if (!sameTarget(target, message.target)) return failure(409);
+  const previous = kv.get("applied");
+  if (previous !== null && !Schema.is(Target)(previous)) return failure(500);
+  const pending = kv.get("pending");
+  const applied = previous !== null && sameTarget(previous, target);
+  if (pending !== undefined || applied) {
+    // Once a switch may have escaped, reconciliation must never re-create
+    // missing or superseded desired state to make it agree with the journal.
+    if (
+      pending !== undefined &&
+      (!Schema.is(Target)(pending) || !sameTarget(pending, target))
+    )
+      return failure(500);
+    if (applied)
+      return (yield* confirmed(bindings, target))
+        ? Response.json(target)
+        : failure(409);
+    if (!(yield* matchesDesired(bindings.STORE, target))) return failure(409);
+  } else {
+    const desired = yield* advance(
+      bindings.STORE,
+      previous,
+      target,
+      message.stop === "manifest",
+    );
+    if (desired === "conflict") return failure(409);
+    if (desired === "interrupted") return failure(503);
+    if (message.stop === "pointer") return failure(503);
+    kv.put("pending", target);
+  }
+  const provider = yield* applyProvider(
+    bindings.PROVIDER,
+    previous,
+    target,
+    message.stop === "provider",
+  );
+  if (provider === "conflict") return failure(409);
+  if (provider === "interrupted") return failure(503);
+  storage.transactionSync(() => {
+    kv.put("applied", target);
+    kv.delete("pending");
+  });
+  return Response.json(target);
+});
+
+const handle = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: Bindings,
+  message: typeof Message.Type,
+) {
+  const { storage, id } = ctx;
+  const { kv } = storage;
+  if (message._tag === "Seed") {
+    if (message.scope !== id.name) return failure(403);
+    return storage.transactionSync(() =>
+      seed(
+        kv,
+        message.scope,
+        message.pointer,
+        message.dispatch === "promotion",
+      ),
+    );
   }
   const state = kv.get("state");
   if (state === undefined) return failure(409);
-  if (!Schema.is(model)(state) || state.staticScope !== name)
+  if (
+    !Schema.is(model)(state) ||
+    !state.staticScope ||
+    state.staticScope !== id.name
+  )
     return failure(500);
-  if (!message) return Response.json(state);
-  if (message.input.scope !== name) return failure(403);
-  return decide(kv, state, message.input);
-}
+  const scope = state.staticScope;
+  switch (message._tag) {
+    case "Decide":
+      if (message.input.scope !== scope) return failure(403);
+      // Historical replies never trigger external work. A new observation
+      // requires both the durable acknowledgement and current read-back.
+      if (
+        message.input.action._tag === "Observe" &&
+        state._tag === "executing" &&
+        kv.get("dispatch") === true &&
+        kv.get(commandKey(message.input)) === undefined
+      ) {
+        const applied = kv.get("applied");
+        if (
+          !Schema.is(Target)(applied) ||
+          !sameTarget(applied, execution(state)) ||
+          !(yield* confirmed(bindings, applied))
+        )
+          return failure(409);
+      }
+      return storage.transactionSync(() => decide(kv, state, message.input));
+    case "Deliver":
+      return yield* deliver(storage, bindings, state, message);
+    case "Provider":
+      return Response.json(yield* readProvider(bindings.PROVIDER, scope));
+    case "History":
+      return Response.json(yield* readHistory(bindings.INDEX, scope));
+    case "Rebuild": {
+      const rows = records(kv, scope);
+      return rows
+        ? Response.json(yield* rebuild(bindings.INDEX, scope, rows))
+        : failure(500);
+    }
+  }
+});
 
 export class EnvironmentHost {
   readonly ctx: DurableObjectState;
-  constructor(ctx: DurableObjectState) {
+  readonly bindings: Bindings;
+  constructor(ctx: DurableObjectState, bindings: Bindings) {
     this.ctx = ctx;
+    this.bindings = bindings;
   }
   fetch(request: Request) {
     const { storage, id } = this.ctx;
-    if (request.method === "GET") return handle(storage.kv, id.name);
+    if (request.method === "GET") {
+      const state = storage.kv.get("state");
+      if (state === undefined) return failure(409);
+      if (!Schema.is(model)(state) || !id.name || state.staticScope !== id.name)
+        return failure(500);
+      return Response.json(state);
+    }
     if (request.method !== "POST") return failure(405);
-    // Finish asynchronous decoding before the atomic read / decide / commit.
-    return Effect.runPromise(
-      Effect.tryPromise({
-        try: () => request.text(),
-        catch: () => "unreadable",
-      }).pipe(
-        Effect.flatMap(
-          Schema.decodeEffect(Schema.fromJsonString(Message), strict),
+    // The local rehearsal serialises short external steps with commands for
+    // this object only. Never hold a SQLite transaction over external I/O.
+    return this.ctx.blockConcurrencyWhile(() =>
+      Effect.runPromise(
+        Effect.tryPromise({
+          try: () => request.text(),
+          catch: () => "unreadable",
+        }).pipe(
+          Effect.flatMap(
+            Schema.decodeEffect(Schema.fromJsonString(Message), strict),
+          ),
+          Effect.matchEffect({
+            onFailure: () => Effect.succeed(failure(400)),
+            onSuccess: (message) =>
+              handle(this.ctx, this.bindings, message).pipe(
+                Effect.orElseSucceed(() => failure(503)),
+              ),
+          }),
         ),
-        Effect.match({
-          onFailure: () => failure(400),
-          onSuccess: (message) =>
-            storage.transactionSync(() => handle(storage.kv, id.name, message)),
-        }),
       ),
     );
   }

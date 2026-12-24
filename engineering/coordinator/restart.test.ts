@@ -2,58 +2,13 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
-import { Generation, type State } from "../../src/release/index.ts";
-import { Change, Environment, Scope } from "./environment.ts";
+import { Generation } from "../../src/release/index.ts";
+import { coordinator } from "./client.ts";
+import { Change, Scope } from "./environment.ts";
 import { approve, observe, start, type Input } from "./fixture.ts";
 import { accept } from "./prediction.ts";
-import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
+import { withRuntime } from "./runtime.ts";
 import { history, shadow } from "./static-fixture.ts";
-
-function coordinator(runtime: CoordinatorRuntime, scope: typeof Scope.Type) {
-  const url = "https://coordinator.test/";
-  const post = Effect.fnUntraced(function* (
-    body:
-      | {
-          _tag: "Seed";
-          scope: typeof Scope.Type;
-          pointer: typeof State.Encoded;
-        }
-      | { _tag: "Decide"; input: Input },
-  ) {
-    const encoded = yield* Schema.encodeEffect(
-      Schema.fromJsonString(Schema.Unknown),
-    )(body);
-    return yield* runtime.request(
-      scope,
-      new Request(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: encoded,
-      }),
-    );
-  });
-  const send = (input: Input) => post({ _tag: "Decide", input });
-  return {
-    seed: Effect.fnUntraced(function* (pointer: typeof State.Encoded) {
-      expect((yield* post({ _tag: "Seed", scope, pointer })).status).toBe(201);
-    }),
-    send,
-    decide: Effect.fnUntraced(function* (input: Input) {
-      const response = yield* send(input);
-      expect(response.status).toBe(200);
-      return yield* Effect.promise<unknown>(() => response.json());
-    }),
-    state: Effect.gen(function* () {
-      const response = yield* runtime.request(scope, new Request(url));
-      expect(response.status).toBe(200);
-      const body = yield* Effect.promise<unknown>(() => response.json());
-      return yield* Schema.decodeUnknownEffect(Environment.definition.state)(
-        body,
-        { onExcessProperty: "error" },
-      );
-    }),
-  };
-}
 
 function receipt(
   input: Input,

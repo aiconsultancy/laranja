@@ -25,7 +25,7 @@ export const promoter = {
 };
 
 // Hash the same encoded evidence and static bundle format as the gateway.
-const site = Effect.fnUntraced(function* (
+export const site = Effect.fnUntraced(function* (
   name: string,
   generation: typeof Generation.Type,
 ) {

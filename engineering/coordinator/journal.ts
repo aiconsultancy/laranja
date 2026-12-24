@@ -1,0 +1,86 @@
+import type { SyncKvStorage } from "@cloudflare/workers-types";
+import { Option, Schema, type SchemaAST } from "effect";
+
+import { Principal } from "../../src/release/index.ts";
+import { Change, Generation } from "./environment.ts";
+
+export const Position = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+  Schema.brand("TrialJournalPosition"),
+);
+export const HistoryRow = Schema.Struct({
+  position: Position,
+  operation: Change.fields.operation,
+  generation: Generation,
+  result: Change.reply.fields.result,
+  actor: Principal,
+  plan: Change.fields.plan,
+});
+
+export const Receipt = Schema.Struct({
+  result: Change.reply.fields.result,
+  generation: Generation,
+  operation: Change.fields.operation,
+});
+export const JournalEntry = Schema.Struct({ input: Change, receipt: Receipt });
+const strict = {
+  onExcessProperty: "error",
+} satisfies SchemaAST.ParseOptions;
+const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
+const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
+export function commandKey(input: Change) {
+  const tag = input.action._tag;
+  return (
+    (tag === "Request" || tag === "Rollback" ? "admit" : tag) +
+    ":" +
+    input.operation
+  );
+}
+
+// Both indexes and the snapshot commit in the caller's single SQLite transaction.
+export function append(
+  kv: SyncKvStorage,
+  input: Change,
+  receipt: typeof Receipt.Type,
+) {
+  const last = kv.get("count");
+  if (!Schema.is(counter)(last)) return false;
+  const position = Schema.decodeOption(Position)(last + 1);
+  const entry = Schema.encodeOption(JournalEntry)({ input, receipt });
+  if (Option.isNone(position) || Option.isNone(entry)) return false;
+  const key = commandKey(input);
+  const slot = "order:" + position.value;
+  if (kv.get(slot) !== undefined || kv.get(key) !== undefined) return false;
+  kv.put(key, entry.value);
+  kv.put(slot, key);
+  kv.put("count", position.value);
+  return true;
+}
+
+export function records(kv: SyncKvStorage, scope: Change["scope"]) {
+  const count = kv.get("count");
+  if (!Schema.is(counter)(count)) return undefined;
+  const rows: (typeof HistoryRow.Type)[] = [];
+  for (let i = 1; i <= count; i++) {
+    const key = kv.get("order:" + i);
+    if (typeof key !== "string") return undefined;
+    const record = decodeEntry(kv.get(key));
+    if (Option.isNone(record)) return undefined;
+    const { input, receipt } = record.value;
+    if (
+      input.scope !== scope ||
+      input.operation !== receipt.operation ||
+      commandKey(input) !== key
+    )
+      return undefined;
+    rows.push(
+      HistoryRow.make({
+        ...receipt,
+        position: Position.make(i),
+        actor: input.actor,
+        plan: input.plan,
+      }),
+    );
+  }
+  return rows;
+}
