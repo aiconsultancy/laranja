@@ -48,7 +48,7 @@ A trusted runner creates the plan and releases its stage lock during review. Clo
 
 ## Remaining verification
 
-1. Repeat the interruption cases with an existing deployment in a disposable install. Cover the remaining gateway and runner histories. Compare settled versions, grants, generation and retained evidence before enabling writes.
+1. Extend the [local writer handover](../engineering/coordinator/README.md#writer-handover) to a disposable cloud installation with an existing deployment. Cover the remaining gateway and runner histories. Compare settled versions, grants, generation and retained evidence before enabling writes.
 2. Enforce the rules in command handlers. Use [verification](https://alchemy.run/domain/verifying-models/) to look for self-approval, two simultaneous promotions and decreasing generations. Record any [unsupported cases](https://alchemy.run/domain/verifiable-code/) separately. A proof about model state cannot verify a live identity provider or cloud call.
 3. Exercise disconnected runners, replayed events, revocation during review and a crash between the pointer write and deployment. Verify recovery against observed versions.
 4. Evaluate the [Durable Objects host](https://alchemy.run/domain/cloudflare/) first. Repeat the histories on [Effect Cluster with PostgreSQL](https://alchemy.run/domain/effect-cluster/) for private hosting. Compare bundle size, dependencies, operational cost and recovery with the plain Effect version.

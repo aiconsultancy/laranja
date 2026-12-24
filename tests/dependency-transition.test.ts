@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Effect } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
-import { localGit, readAsset } from "../src/hosts/git.ts";
+import { localGit } from "../src/hosts/git.ts";
 import {
   buildPair,
   dependencyPins,
@@ -16,22 +16,13 @@ import {
   selfInputs,
 } from "../src/hosts/self-build.ts";
 import {
-  PlanError,
   RepositoryPath,
   Revision,
   Snapshots,
   type Snapshot,
 } from "../src/preview-plan/index.ts";
 
-// Test expectations only. The trial stays outside the self-build install stage.
-const trialPins = {
-  "package.json":
-    "97abef6d71fc5c37d8966ef57fc887dc4eb9d391271da35c1ae1ccc619a51c93",
-  "bun.lock":
-    "6373ed3540a5aaabef42741287575c74f0de34752baf9f901a0c737edfa26038",
-  "patches/domain-beta-88.patch":
-    "c1720e922b30a830e84cde154ebb3b1080a9421810bef1cf1812674a9c4e092f",
-};
+const trialPins = ["package.json", "bun.lock", "patches/domain-beta-88.patch"];
 const trialPath = (name: string) =>
   RepositoryPath.make("engineering/coordinator/" + name);
 
@@ -50,9 +41,8 @@ const snapshots = Effect.gen(function* () {
     ),
   );
   const overlap = new Map(files);
-  for (const name of Object.keys(trialPins)) {
-    const path = trialPath(name);
-    overlap.set(path, entry(committed.files, path));
+  for (const [path, file] of committed.files) {
+    if (path.startsWith("engineering/coordinator/")) overlap.set(path, file);
   }
   return {
     original: { revision: Revision.make("a".repeat(40)), files },
@@ -60,45 +50,38 @@ const snapshots = Effect.gen(function* () {
   };
 }).pipe(Effect.provide(localGit));
 
-function prepare(snapshot: Snapshot) {
+function prepare(snapshot: Snapshot, profile?: "coordinator") {
   const head = Effect.succeed(snapshot);
-  return selfInputs(snapshot.revision).pipe(
+  return selfInputs(snapshot.revision, profile).pipe(
     Effect.provideService(Snapshots, Snapshots.of({ head, base: () => head })),
   );
 }
-
-// Require the complete second set explicitly. Never fall back to the legacy
-// profile when the requested trial is missing or has drifted.
-const rehearse = Effect.fn("test.dependencyTransition")(function* (
-  snapshot: Snapshot,
-) {
-  const inputs = yield* prepare(snapshot);
-  for (const [name, digest] of Object.entries(trialPins)) {
-    const file = snapshot.files.get(trialPath(name));
-    if (!file?.regular || sha(yield* readAsset(file.entryIdentity)) !== digest)
-      return yield* PlanError.make({ phase: "dependencies" });
-  }
-  return inputs;
-});
 
 test("the trial requires both complete sets and the old builder rejects root substitutions", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const { original, trial } = yield* snapshots;
-      expect((yield* Effect.flip(rehearse(original))).phase).toBe(
+      expect((yield* Effect.flip(prepare(original, "coordinator"))).phase).toBe(
         "dependencies",
       );
-      for (const name of Object.keys(trialPins)) {
+      for (const name of trialPins) {
         const path = trialPath(name);
         const files = new Map(trial.files);
         files.delete(path);
-        expect((yield* Effect.flip(rehearse({ ...trial, files }))).phase).toBe(
-          "dependencies",
-        );
+        expect(
+          (yield* Effect.flip(prepare({ ...trial, files }, "coordinator")))
+            .phase,
+        ).toBe("dependencies");
         files.set(path, entry(original.files, "bun.lock"));
-        expect((yield* Effect.flip(rehearse({ ...trial, files }))).phase).toBe(
-          "dependencies",
-        );
+        expect(
+          (yield* Effect.flip(prepare({ ...trial, files }, "coordinator")))
+            .phase,
+        ).toBe("dependencies");
+        files.set(path, { ...entry(trial.files, path), regular: false });
+        expect(
+          (yield* Effect.flip(prepare({ ...trial, files }, "coordinator")))
+            .phase,
+        ).toBe("dependencies");
       }
 
       for (const names of [
@@ -119,21 +102,43 @@ test("the trial requires both complete sets and the old builder rejects root sub
         expect((yield* Effect.flip(prepare(changed))).phase).toBe(
           "dependencies",
         );
-        expect((yield* Effect.flip(rehearse(changed))).phase).toBe(
-          "dependencies",
-        );
+        expect(
+          (yield* Effect.flip(prepare(changed, "coordinator"))).phase,
+        ).toBe("dependencies");
       }
+      const path = trialPath("trusted.ts");
+      const files = new Map(trial.files);
+      files.set(path, { ...entry(trial.files, path), regular: false });
+      expect(
+        (yield* Effect.flip(prepare({ ...trial, files }, "coordinator"))).phase,
+      ).toBe("self");
     }),
   ));
 
-test("the old builder sees identical inputs during overlap and retains the original pair for recovery", () =>
+test("the builder stages a separate coordinator pair while retaining legacy recovery", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const { original, trial } = yield* snapshots;
       const before = yield* prepare(original);
       expect(before.source).toStartWith("src/hosts/cli.ts ");
-      const during = yield* rehearse(trial);
+      const during = yield* prepare(trial);
+      const coordinator = yield* prepare(trial, "coordinator");
       expect(during).toEqual(before);
+      expect(coordinator.profile).toBe("coordinator");
+      const names = coordinator.source
+        .trimEnd()
+        .split("\n")
+        .map((line) => line.split(" ")[0]);
+      expect(names).toContain(trialPath("trusted.ts"));
+      expect(names).toContain("src/hosts/cli.ts");
+      expect(names).not.toContain(trialPath("trusted.test.ts"));
+      expect(names).not.toContain(trialPath("fixture.ts"));
+      for (const name of trialPins) {
+        expect(coordinator.dependencies).toContain(
+          " > " + trialPath(name) + "\n",
+        );
+        expect(names).not.toContain(trialPath(name));
+      }
 
       const dir = yield* Effect.acquireRelease(
         Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-transition-"))),
@@ -147,9 +152,9 @@ test("the old builder sees identical inputs during overlap and retains the origi
           Effect.provideService(
             SelfBuilder,
             SelfBuilder.of({
-              compile: () =>
+              compile: ({ profile }) =>
                 Effect.succeed({
-                  worker: Buffer.from("worker-" + snapshot.revision),
+                  worker: Buffer.from("worker-" + (profile ?? "pilot")),
                   cli: Buffer.from("cli-" + snapshot.revision),
                 }),
             }),
@@ -157,12 +162,33 @@ test("the old builder sees identical inputs during overlap and retains the origi
         );
       const retained = yield* save(original, before);
       const successor = yield* save(trial, during);
+      const signed = yield* save(trial, coordinator);
       expect(successor.fingerprint).not.toBe(retained.fingerprint);
+      expect(signed.fingerprint).not.toBe(successor.fingerprint);
+      expect(signed.cliDigest).toBe(successor.cliDigest);
       expect(
         (yield* Effect.flip(
           loadPair(dir, original.revision, successor.fingerprint),
         )).phase,
       ).toBe("store");
+      expect(
+        (yield* Effect.flip(loadPair(dir, trial.revision, signed.fingerprint)))
+          .phase,
+      ).toBe("store");
+      expect(
+        (yield* Effect.flip(
+          loadPair(dir, trial.revision, successor.fingerprint, "coordinator"),
+        )).phase,
+      ).toBe("store");
+      const loaded = yield* loadPair(
+        dir,
+        trial.revision,
+        signed.fingerprint,
+        "coordinator",
+      );
+      expect(loaded.manifest.profile).toBe("coordinator");
+      expect(loaded.manifestBytes).toEqual(readFileSync(signed.manifestPath));
+      expect(sha(loaded.worker)).toBe(signed.moduleDigest);
       const restored = yield* loadPair(
         dir,
         original.revision,
@@ -170,6 +196,7 @@ test("the old builder sees identical inputs during overlap and retains the origi
       );
       expect(sha(restored.worker)).toBe(retained.moduleDigest);
       expect(sha(restored.cli)).toBe(retained.cliDigest);
+      expect(restored.manifestBytes.toString()).not.toContain('"profile"');
       expect(yield* prepare(original)).toEqual(before);
     }).pipe(Effect.scoped),
   ));

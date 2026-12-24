@@ -27,7 +27,7 @@ const sameTarget = Schema.toEquivalence(Target);
 const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
 const policyKey = (target: typeof Target.Type) => target.scope + "/rules";
 
-const controlRecord = Effect.fnUntraced(function* (
+export const controlRecord = Effect.fnUntraced(function* (
   bucket: R2Bucket,
   key: string,
 ) {

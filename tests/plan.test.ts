@@ -262,3 +262,30 @@ test("preview rejects invalid agreements, Worker roots and symlink assets before
     }
   });
 });
+
+test("the handover commands require an exact revision or approval and a private archive", () => {
+  checkout((cwd, commit) => {
+    const head = commit();
+    const dir = join(cwd, "recovery");
+    mkdirSync(dir, { mode: 0o700 });
+    const usage = cli(cwd, "--help").stdout.toString();
+    expect(usage).toContain("build-handover");
+    expect(usage).toContain("verify-recovery");
+    for (const args of [
+      ["build-handover", dir, head.slice(0, 7)],
+      ["build-handover", dir, head, "extra"],
+      ["verify-recovery", dir, head],
+      ["verify-recovery", dir, "a".repeat(64), "extra"],
+    ]) {
+      const result = cli(cwd, ...args);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toContain("Usage:");
+    }
+    const incomplete = cli(cwd, "build-handover", dir, head);
+    expect(incomplete.exitCode).toBe(1);
+    expect(incomplete.stderr.toString()).toContain("Dependency files");
+    const missing = cli(cwd, "verify-recovery", dir, "0".repeat(64));
+    expect(missing.exitCode).toBe(1);
+    expect(missing.stdout.toString()).toBe("");
+  });
+});
