@@ -89,19 +89,19 @@ test(
           ).toBe(409);
           const expected = yield* Schema.decodeEffect(Target)(target);
           const manifest = manifestKey(expected);
+          const bytes = yield* Schema.encodeEffect(
+            Schema.fromJsonString(Target),
+          )(expected);
           const pointer = pointerKey(scope);
           const stored = Effect.fnUntraced(function* (key: string) {
             const bucket = yield* runtime.bucket;
             const object = yield* Effect.promise(() => bucket.get(key));
             if (!object) return null;
-            const bytes = yield* Effect.promise(() => object.text());
-            return yield* Schema.decodeEffect(Schema.fromJsonString(Target))(
-              bytes,
-            );
+            return yield* Effect.promise(() => object.text());
           });
           expect(yield* deliver("manifest")).toBe(503);
           yield* runtime.restart;
-          expect(yield* stored(manifest)).toEqual(expected);
+          expect(yield* stored(manifest)).toEqual(bytes);
           expect(yield* stored(pointer)).toBeNull();
           expect(yield* deliver("pointer")).toBe(503);
           expect(yield* provider).toEqual({
@@ -110,10 +110,12 @@ test(
             switches: 0,
           });
           yield* runtime.restart;
-          expect(yield* stored(manifest)).toEqual(expected);
-          expect(yield* stored(pointer)).toEqual(expected);
+          expect(yield* stored(manifest)).toEqual(bytes);
+          expect(yield* stored(pointer)).toEqual(bytes);
           expect(yield* deliver("provider")).toBe(503);
           yield* runtime.restart;
+          expect(yield* stored(manifest)).toEqual(bytes);
+          expect(yield* stored(pointer)).toEqual(bytes);
           expect(yield* provider).toEqual({ target, attempts: 1, switches: 1 });
           expect(yield* client.state).toMatchObject({
             _tag: "executing",
@@ -169,6 +171,12 @@ test(
           yield* runtime.restart;
           expect(yield* deliver()).toBe(409);
           expect((yield* client.send(observation)).status).toBe(409);
+          expect(
+            (yield* client.send({
+              ...observation,
+              action: { ...observation.action, healthy: false },
+            })).status,
+          ).toBe(409);
           expect(yield* client.state).toMatchObject({ _tag: "executing" });
           expect(yield* provider).toEqual({ target, attempts: 1, switches: 1 });
           const recovered = yield* runtime.bucket;

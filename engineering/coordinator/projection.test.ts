@@ -173,11 +173,21 @@ test(
             result: "reserved",
           });
           expect((yield* client.post({ _tag: "Rebuild" })).status).toBe(413);
+          // The adapter enforces the same bound on encoding, even for direct callers.
+          const db = yield* host.database;
+          expect(
+            yield* Effect.flip(
+              rebuild(db, Scope.make(reserve.scope), [...before, ...before]),
+            ),
+          ).toMatchObject({ _tag: "SchemaError" });
           expect(yield* query(client, "History")).toEqual(before);
           expect(yield* client.state).toMatchObject({
             _tag: "reserved",
             operation: reserve.operation,
           });
+          expect(
+            yield* client.decide({ ...reserve, action: { _tag: "Cancel" } }),
+          ).toMatchObject({ result: "cancelled" });
         }),
       ),
     ),
