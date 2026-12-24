@@ -25,8 +25,24 @@ Run `bun test binding.test.ts restart.test.ts` here after both frozen installs. 
 
 The [object](worker.ts) uses the aggregate’s synchronous prediction and reply to commit one accepted command, receipt and resulting snapshot in a SQLite transaction. Request and rollback claim the same admission key. Each later phase has its own slot. A repeat with identical decoded facts returns the historical reply, even after settlement. Conflicting reuse returns 409. A refusal leaves the slot free for a corrected command. No receipt expires in this trial.
 
-The snapshot and seed contain only plain data. Introduce explicit storage codecs before adding transformed fields. Time is fixed to match the prediction fixtures. Use a trusted clock before making time-based decisions. An ordered history for rebuilding projections is still to come.
+The snapshot and seed contain only plain data. Introduce explicit storage codecs before adding transformed fields. Time is fixed to match the prediction fixtures. Use a trusted clock before making time-based decisions. SQLite records the accepted commands in order for projection rebuilds.
 
 This adapter lets us seed the pilot’s static snapshot directly. The pinned Domain Cloudflare host imports events, and the aggregate has no legacy seed event. Reassess the adapter when testing that host with the required providers and receipt retention. Keep the restart cases for either implementation.
 
-The harness supplies the seed and already resolved facts, including grants, proof and observations. It has no public handler, credentials or provider dispatch. Keep these test messages private. Before serving clients, authenticate each caller and resolve current authority and evidence independently, including permission to retrieve prior receipts.
+The harness supplies the seed and already resolved facts, including grants, proof and observations. It has no public handler, live credentials or connection to a deployment account. Keep these test messages private. Before serving clients, authenticate each caller and resolve current authority and evidence independently, including permission to retrieve prior receipts.
+
+## Interrupted delivery and history
+
+Run `bun test interruption.test.ts desired.test.ts provider.test.ts projection.test.ts` from this directory. Miniflare supplies local R2, D1 and two separate SQLite objects. The provider is synthetic. The test stops at explicit boundaries and reopens the store in a new workerd process. It simulates a lost reply after a committed switch. It does not kill a live cloud request.
+
+The seed fixes the rehearsal mode. Ordinary fixtures exercise only the decision model, including its single-step static rollback. A seed with `dispatch: "promotion"` exercises the following path for an approved static promotion. It refuses rollback because a model-only rollback cannot reverse a provider switch. A missing pointer or conflicting provider leaves execution open even on an unhealthy callback. Stop dispatch and reconcile the independent records before resuming. The synthetic provider and desired pointer start empty, even when a legacy snapshot supplies the release generation. Importing an existing external deployment is a separate migration test.
+
+| Last durable effect | What a retry does |
+| --- | --- |
+| [Start receipt](journal.ts) | Resume the executing operation. Compare scope, operation, generation and the entire plan, including the artefact digest and proof reference. |
+| [R2 manifest or pointer](desired.ts) | Require identical immutable bytes. Create a missing first pointer conditionally or replace the exact prior target by ETag. Read the winner if the write loses. |
+| [Provider switch](provider.ts) with a lost reply | Check the pointer and manifest, then read the separate provider. A matching target needs no write. Only the exact predecessor permits a conditional switch. A conflict stops delivery. |
+| Confirmed switch | Leave health unknown until an independent observation. Check both R2 and provider state again before accepting the observation. |
+| Missing or incorrect [D1 history](projection.ts) | Rebuild one scope in an atomic batch from the [ordered journal](journal.ts). Replaying a receipt adds no row. A failed batch preserves the existing view. No release decision reads D1. |
+
+The tests call delivery and rebuild explicitly. They serialise short operations per environment. The trial rebuilds up to 64 accepted commands per scope in one batch. Larger rebuilds return 413 before enumerating entries, preserving the previous view and allowing further decisions. Every test starts with an empty D1 store. An oversized injected view fails validation instead of showing a partial history. Before production, remove the harness-only fault controls, page larger histories, establish trusted facts at execution, and test the actual provider’s conditional write and read-back guarantees. Keep the existing writer in control through the [cutover rehearsal](../../docs/architecture.md#migration-and-change-control).

@@ -23,6 +23,18 @@ export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRunti
 ) {}
 
 export interface CoordinatorRuntime {
+  readonly provider: Effect.Effect<
+    Awaited<ReturnType<Miniflare["getDurableObjectNamespace"]>>,
+    CoordinatorRuntimeError
+  >;
+  readonly database: Effect.Effect<
+    Awaited<ReturnType<Miniflare["getD1Database"]>>,
+    CoordinatorRuntimeError
+  >;
+  readonly bucket: Effect.Effect<
+    Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
+    CoordinatorRuntimeError
+  >;
   readonly request: (
     scope: typeof Scope.Type,
     request: Request,
@@ -75,7 +87,10 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
             cf: false,
             compatibilityDate: "2026-01-01",
             compatibilityFlags: ["nodejs_compat"],
+            r2Buckets: ["STORE"],
+            d1Databases: ["INDEX"],
             durableObjects: {
+              PROVIDER: { className: "TrialProvider", useSQLite: true },
               [binding]: { className: "EnvironmentHost", useSQLite: true },
             },
           }),
@@ -85,9 +100,10 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     }),
     (runtime) => attempt("dispose", () => runtime.dispose()).pipe(Effect.orDie),
   );
-  return yield* attempt("boot", () =>
+  const namespace = yield* attempt("boot", () =>
     runtime.getDurableObjectNamespace(binding),
   );
+  return { runtime, namespace };
 });
 
 export function withRuntime<A, E, R>(
@@ -112,17 +128,20 @@ export function withRuntime<A, E, R>(
         yield* ScopedRef.set(active, open);
       }).pipe(Effect.uninterruptible),
     );
-    const request = Effect.fn("coordinatorRuntime.request")(function* (
-      scope: typeof Scope.Type,
-      request: Request,
-    ) {
+    const resources = Effect.gen(function* () {
       const current = yield* ScopedRef.get(active);
       if (Option.isNone(current))
         return yield* CoordinatorRuntimeError.make({
           phase: "request",
           cause: "Workerd is restarting",
         });
-      const namespace = current.value;
+      return current.value;
+    });
+    const request = Effect.fn("coordinatorRuntime.request")(function* (
+      scope: typeof Scope.Type,
+      request: Request,
+    ) {
+      const { namespace } = yield* resources;
       const body = request.body
         ? yield* attempt("request", () => request.arrayBuffer())
         : null;
@@ -143,6 +162,26 @@ export function withRuntime<A, E, R>(
         headers: Array.from(response.headers.entries()),
       });
     });
-    return yield* use({ request, restart });
+    return yield* use({
+      request,
+      restart,
+      provider: resources.pipe(
+        Effect.flatMap(({ runtime }) =>
+          attempt("request", () =>
+            runtime.getDurableObjectNamespace("PROVIDER"),
+          ),
+        ),
+      ),
+      database: resources.pipe(
+        Effect.flatMap(({ runtime }) =>
+          attempt("request", () => runtime.getD1Database("INDEX")),
+        ),
+      ),
+      bucket: resources.pipe(
+        Effect.flatMap(({ runtime }) =>
+          attempt("request", () => runtime.getR2Bucket("STORE")),
+        ),
+      ),
+    });
   }).pipe(Effect.scoped);
 }
