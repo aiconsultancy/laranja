@@ -209,10 +209,17 @@ test("an eligible replacement verifier sees how to repair a revoked proof", asyn
     await call(path, undefined, await sign("")),
   );
   expect(viewer.previews[0]?.nextActions).toEqual(["review-outcome"]);
+  expect(viewer.previews[0]?.blockers).toEqual(["verifier-not-independent"]);
+  expect(viewer.previews[0]?.promotion).toBeUndefined();
   const replaced = await send(candidate.register, verifier);
   expect(replaced.status).toBe(200);
   const proof = Schema.decodeUnknownSync(Registered)(await replaced.json());
   expect(proof).not.toEqual({ evidence: candidate.promote.evidence });
+  const recovered = await readHandover(await call(path, undefined, verifier));
+  expect(recovered.previews[0]).toMatchObject({
+    blockers: ["promotion-not-permitted"],
+    nextActions: ["review-outcome"],
+  });
   const operator = await readHandover(await call(path));
   expect(operator.previews[0]?.promotion).toMatchObject(proof);
   expect(operator.previews[0]?.nextActions).toEqual([
