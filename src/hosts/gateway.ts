@@ -4,7 +4,6 @@ import { randomBytes } from "node:crypto";
 import { Schema, Clock, DateTime, Effect, Layer } from "effect";
 
 import {
-  Evidence,
   EvidenceId,
   initialState,
   Key,
@@ -17,13 +16,11 @@ import {
   Ticket,
   decodeFence,
   decideRelease,
-  isCurrentWithEvidence,
-  promotionOffer,
   requireCurrentGeneration,
   sameReceipt,
 } from "../release/index.ts";
 import { verifier } from "./access.ts";
-import { coordinateChange } from "./change-coordinator.ts";
+import { coordinateChange, releaseSelection } from "./change-coordinator.ts";
 import {
   dashboard,
   comparisonPage,
@@ -45,11 +42,7 @@ import {
   type fetchSite,
   type ImportPreviewInput,
 } from "./github-site.ts";
-import {
-  blockedPromotion,
-  handoverPreview,
-  type Handover,
-} from "./handover.ts";
+import { handoverPreview, type Handover } from "./handover.ts";
 import {
   ChangeQuery,
   ChangeWrite,
@@ -68,6 +61,16 @@ import {
 import { mcp } from "./mcp.ts";
 import { projectConfig } from "./project-config.ts";
 import { projectRoute, projectSession } from "./project-route.ts";
+import {
+  evidenceCodec,
+  offerPath,
+  reviewOffer,
+  evidencePath,
+  isReleaseError,
+  readEvidence,
+  releaseFailure,
+  sameSelection,
+} from "./release-evidence.ts";
 import {
   type Submission,
   submissionDigest,
@@ -344,14 +347,9 @@ const record = Effect.fn("gateway.record")(function* (
   );
   return saved ? json(ticket) : error(409);
 });
-const evidenceCodec = Schema.fromJsonString(Evidence);
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 const canReadReleaseView = ({ allowed }: Actor) =>
   allowed("read") && allowed("status");
-const evidencePath = (id: typeof EvidenceId.Type) => "verified/" + id;
-const isReleaseError = Schema.is(ReleaseError);
-const releaseFailure = (cause: unknown) =>
-  isReleaseError(cause) ? cause : ReleaseError.make({ reason: "unavailable" });
 const releaseStatus = {
   "stale-generation": 409,
   "verifier-not-independent": 403,
@@ -364,19 +362,6 @@ const releaseStatus = {
   "no-rollback-target": 409,
   unavailable: 503,
 } satisfies Record<ReleaseError["reason"], number>;
-const readEvidence = Effect.fn("gateway.readEvidence")(function* (
-  store: Store,
-  id: typeof EvidenceId.Type,
-) {
-  const item = yield* get(store, evidencePath(id));
-  if (!item) return yield* ReleaseError.make({ reason: "evidence-missing" });
-  const body = yield* read(item);
-  if (hash(body) !== id)
-    return yield* ReleaseError.make({ reason: "unavailable" });
-  return yield* Schema.decodeEffect(evidenceCodec)(body, {
-    onExcessProperty: "error",
-  });
-}, Effect.mapError(releaseFailure));
 const validateReceipt = Effect.fn("gateway.validateReceipt")(function* (
   store: Store,
   r: typeof Receipt.Type,
@@ -416,21 +401,16 @@ const validateReceipt = Effect.fn("gateway.validateReceipt")(function* (
   if (r.expires <= (yield* Clock.currentTimeMillis))
     return yield* ReleaseError.make({ reason: "preview-expired" });
 }, Effect.mapError(releaseFailure));
-// This expiring index only discovers evidence. Promotion still validates the
-// immutable proof and active receipt against the current actor and generation.
-const offerPath = (
-  receipt: typeof Receipt.Type,
-  generation: typeof State.Type.generation,
-) =>
-  "automatic/offers/" + hash([receipt.key, receipt.head, generation].join("/"));
 const register = Effect.fn("gateway.register")(function* (
   store: Store,
   cmd: typeof Registration.Type,
   actor: Actor,
 ) {
   yield* validateReceipt(store, cmd.receipt);
+  const selection = yield* releaseSelection(store, actor, cmd.receipt);
   const body = yield* Schema.encodeEffect(evidenceCodec)({
     ...cmd,
+    ...(selection ? { selection } : {}),
     verifier: actor.principal,
   });
   const evidence = EvidenceId.make(hash(body));
@@ -452,9 +432,20 @@ const register = Effect.fn("gateway.register")(function* (
   }
   return json({ evidence });
 });
-const releaseChecks = (store: Store) =>
+const releaseChecks = (
+  store: Store,
+  pending:
+    | {
+        readonly id: typeof EvidenceId.Type;
+        readonly proof: Effect.Success<ReturnType<typeof readEvidence>>;
+      }
+    | undefined,
+) =>
   Layer.succeed(ReleaseChecks, {
-    evidence: (id) => readEvidence(store, id),
+    evidence: (id) =>
+      pending?.id === id
+        ? Effect.succeed(pending.proof)
+        : readEvidence(store, id),
     validateReceipt: (receipt) => validateReceipt(store, receipt),
     verifyArtifact: (digest) =>
       load(store, digest).pipe(
@@ -473,14 +464,28 @@ const run = Effect.fn("gateway.run")(
     }
     const { state, etag } = yield* readState(store);
     if (cmd.action === "status") return json(state);
+    yield* requireCurrentGeneration(state, cmd.generation);
     if (cmd.action === "register") {
-      yield* requireCurrentGeneration(state, cmd.generation);
       return yield* register(store, cmd, actor);
     }
+    const pending =
+      cmd.action === "promote"
+        ? { id: cmd.evidence, proof: yield* readEvidence(store, cmd.evidence) }
+        : undefined;
     const next = yield* decideRelease(state, cmd, actor).pipe(
-      Effect.provide(releaseChecks(store)),
+      Effect.provide(releaseChecks(store, pending)),
     );
     const body = yield* Schema.encodeEffect(Schema.fromJsonString(State))(next);
+    // The final journal read admits forward traffic only after receipt and
+    // bundle validation. Rollback restores a previously authorised release.
+    if (pending) {
+      const current = yield* releaseSelection(
+        store,
+        actor,
+        pending.proof.receipt,
+      );
+      if (!sameSelection(current, pending.proof.selection)) return error(412);
+    }
     const result = yield* put(
       store,
       "release",
@@ -542,42 +547,18 @@ const readHandover = Effect.fn("gateway.handover")(function* (
 ) {
   const entries = yield* active(store);
   const { state } = yield* readState(store);
-  const canPromote = actor.allowed("promote");
-  const offer = Effect.fn("gateway.offer")(
-    function* (receipt: typeof Receipt.Type) {
-      if (isCurrentWithEvidence(state, receipt.artifactDigest))
-        return blockedPromotion("already-current");
-      const index = yield* get(store, offerPath(receipt, state.generation));
-      if (!index) return blockedPromotion("evidence-missing");
-      const id = yield* Schema.decodeEffect(EvidenceId)(yield* read(index));
-      const proof = yield* readEvidence(store, id);
-      if (
-        proof.generation !== state.generation ||
-        !sameReceipt(proof.receipt, receipt)
-      )
-        return blockedPromotion("evidence-mismatch");
-      const evidence = { id, candidateHead: proof.candidateHead };
-      if (!canPromote)
-        return blockedPromotion(
-          actor.canVerify(proof.verifier)
-            ? "promotion-not-permitted"
-            : "verifier-not-independent",
-          evidence,
-        );
-      const promotion = promotionOffer(state, receipt, id, proof, actor);
-      return promotion
-        ? { evidence, promotion }
-        : blockedPromotion("verifier-not-independent", evidence);
-    },
-    Effect.orElseSucceed(() => blockedPromotion("unavailable")),
-  );
   const canRegister = actor.allowed("register");
   const previews = yield* Effect.forEach(
     entries,
     (receipt) =>
-      offer(receipt).pipe(
+      reviewOffer(store, actor, state, receipt).pipe(
         Effect.map((review) =>
-          handoverPreview(receipt, endpoint.origin, review, canRegister),
+          handoverPreview(
+            receipt,
+            endpoint.origin,
+            review,
+            canRegister && !("withheld" in review),
+          ),
         ),
       ),
     { concurrency: 4 },

@@ -51,7 +51,7 @@ The CLI checks the original proposal bytes and current independent approval and 
 
 The JSON pairs the candidate `pin`, `sequence` and `review` with the private preview receipt. Check `transfer` for `uploaded` or `reused`. Pass the key to a designated verifier for the [next check](#verify-a-private-preview). The CLI cannot attach verification or approve production by publishing a preview.
 
-A changed decision or a lost response can leave a private ticket without a success result. All preview readers can still open that ticket until it expires. A listing alone cannot establish that the candidate is selected. Compare the Change again and inspect `laranja previews --json`. Retry only if the intended selection still holds. Matching bytes can reuse a ticket. The verifier must check the current pin independently. For a merged commit, [check the integration inputs separately](automatic-previews.md#check-what-merged). The current static release writer checks release evidence and generation independently of the Change journal.
+A changed decision or a lost response can leave a private ticket without a success result. All preview readers can still open that ticket until it expires. A listing alone cannot establish that the candidate is selected. Compare the Change again and inspect `laranja previews --json`. Retry only if the intended selection still holds. Matching bytes can reuse a ticket. The verifier must check the current pin independently. For a merged commit, [check the integration inputs separately](automatic-previews.md#check-what-merged).
 
 ## Verify a private preview
 
@@ -108,6 +108,18 @@ An unavailable preview never exposes its ticket. A check failure leaves the reco
 | `verifier-revoked` | Hand the check to a currently authorised verifier. |
 | `receipt-mismatch` | Match the current receipt to the preview and revision before checking again. |
 | `check-unavailable` | Retry the read. An unavailable check alone does not establish failure of the site. |
+
+## Promote the selected site
+
+Setting `changeScope` makes the selected Change a prerequisite for **every** forward static promotion on that site, including imported previews. Sites without a scope retain the existing receipt and verifier checks. Plan the [gateway cutover](gateway-updates.md#upgrade-a-site-with-hosted-changes) before enabling this policy.
+
+1. Refresh the source report from the trusted adapter. Compare the Change, check the selection and [verify its private preview](#verify-a-private-preview). The gateway sees the last reported source state. It cannot detect an unreported force push.
+2. Follow [Ship a change](cloud-preview.md#ship-a-change) to check the integration commit against the selected preview and register evidence for the current production generation. The gateway records the project stream, candidate ID and generation, digest of the complete pin, selection sequence and identities of the approver, selector and preview verifier. It takes these from the journal. A client cannot supply its own selection.
+3. A separate production operator can promote the exact receipt and evidence. Dashboard, CLI and MCP share this check. Selection alone grants no production authority.
+
+If promotion is withheld, compare the Change again. Check the latest reported revision, the approver and selector's current permissions, the verifier grants and the active receipt. A moved pin or a different selection invalidates saved evidence, even if the bytes match or the original candidate wins again. Updating an unrelated alternative leaves the selection valid. Resolve the cause and repeat the affected steps before registering fresh evidence. A missing or unreadable journal blocks promotion. Restore it from a trusted source under a write freeze.
+
+Rollback uses the previous admitted proof and stored artefact, even if the selection has since changed or the journal is unavailable. It cannot promote an arbitrary earlier preview.
 
 ## Resume Change decisions
 

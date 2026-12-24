@@ -7,12 +7,18 @@ import {
   currentCandidatePin,
   currentProposal,
 } from "../preview-plan/index.ts";
-import { Principal, Receipt } from "../release/index.ts";
+import {
+  Principal,
+  Receipt,
+  ReleaseError,
+  sameReceipt,
+} from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
   ChangeSequence,
+  ChangeStreamId,
   type ChangeWrite,
   Comparison,
   DecisionEvent,
@@ -439,6 +445,92 @@ const load = Effect.fn("change.load")(function* (
   )
     return yield* Effect.fail(unavailable());
   return { state, bytes, etag: obj?.etag };
+});
+
+// Keep only the selected decision and its dependencies. Reporting an unrelated
+// alternative must not invalidate an otherwise identical release.
+const pinCodec = Schema.fromJsonString(CandidatePin);
+const PinDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
+  Schema.brand("SelectedPinDigest"),
+);
+export const ReleaseSelection = Schema.Struct({
+  streamId: ChangeStreamId,
+  candidateId: CandidatePin.fields.candidateId,
+  generation: CandidatePin.fields.generation,
+  pinDigest: PinDigest,
+  sequence: ChangeSequence,
+  selectedBy: Principal,
+  approvedBy: Principal,
+  verifiedBy: Principal,
+});
+const mismatch = () => ReleaseError.make({ reason: "evidence-mismatch" });
+
+function selectedCheck(
+  state: Journal,
+  actor: Actor,
+  receipt: typeof Receipt.Type,
+) {
+  const decision = state.decisions.findLast(
+    (event) => event.action === "select",
+  );
+  if (!decision) return;
+  const entry = state.snapshot.change.candidates.find(
+    (row) => row.candidateId === decision.candidateId,
+  );
+  if (!entry) return;
+  const review = reviewCandidate(state, entry, actor, decision);
+  if (!review?.current || !review.row.approval) return;
+  const { pin, approval } = review.row;
+  const preview = state.previews?.find(
+    (item) => item.pin.candidateId === pin.candidateId,
+  );
+  if (
+    !preview ||
+    !samePin(preview.pin, pin) ||
+    !actor.canVerify(preview.verifier) ||
+    !receiptMatchesPin(receipt, pin) ||
+    !sameReceipt(preview.receipt, receipt)
+  )
+    return;
+  return {
+    pin,
+    decision,
+    approvedBy: approval.by,
+    verifiedBy: preview.verifier,
+  };
+}
+
+export const releaseSelection = Effect.fn("change.releaseSelection")(function* (
+  store: Store,
+  actor: Actor,
+  receipt: typeof Receipt.Type,
+) {
+  const scope = actor.changeScope;
+  if (!scope) return undefined;
+  const { changeId } = receipt;
+  const key = journalKey(actor, scope, changeId);
+  const { state } = yield* load(store, { key, scope, changeId }).pipe(
+    Effect.mapError(() => ReleaseError.make({ reason: "unavailable" })),
+  );
+  const check = state && selectedCheck(state, actor, receipt);
+  if (!check) return yield* mismatch();
+  if (receipt.expires <= (yield* Clock.currentTimeMillis))
+    return yield* ReleaseError.make({ reason: "preview-expired" });
+  // Bind the entire pin without copying source aliases or free text into
+  // permanent release records. The sequence identifies this selection event.
+  const encoded = yield* Schema.encodeEffect(pinCodec)(check.pin).pipe(
+    Effect.mapError(() => ReleaseError.make({ reason: "unavailable" })),
+  );
+  return {
+    streamId: ChangeStreamId.make(hash(key)),
+    candidateId: check.pin.candidateId,
+    generation: check.pin.generation,
+    pinDigest: PinDigest.make(hash(encoded)),
+    sequence: check.decision.sequence,
+    selectedBy: check.decision.by,
+    approvedBy: check.approvedBy,
+    verifiedBy: check.verifiedBy,
+  };
 });
 
 function matchesExpected(input: Request, state: Journal | null) {

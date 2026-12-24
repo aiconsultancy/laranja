@@ -160,7 +160,7 @@ const explanation = {
   "evidence-missing":
     "An independent verifier needs to check the candidate for this generation.",
   "evidence-mismatch":
-    "Check the receipt and generation before requesting fresh evidence.",
+    "Check the receipt and release generation. For a hosted Change, confirm the selection, approval and verified preview before registering again.",
   "verifier-not-independent":
     "Ask a different eligible verifier to repeat the check.",
   "promotion-not-permitted": "A production operator can review this evidence.",

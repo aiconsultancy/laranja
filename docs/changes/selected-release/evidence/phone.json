@@ -1,0 +1,5 @@
+{
+  "title": "Withhold promotion when the selected revision changes",
+  "layout": "side-by-side",
+  "panels": [{ "image": "phone-before.png" }, { "image": "phone-after.png" }]
+}
