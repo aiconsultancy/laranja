@@ -38,6 +38,10 @@ An agent reads one JSON line on stdout and keeps the child process alive. The re
 
 Start another process for another candidate. Compare the same proposal digest and examples, even if a contributor reused the version number. Existing previews remain pinned when HEAD moves. A successful response proves byte delivery at startup only. Reviewers still need to assess the outcome. This local receipt grants no selection, promotion or release authority.
 
+## Compare candidates on Artifacts
+
+[Open a native Change](native-changes.md) to compare separate forks of a verified base, record manual evidence and export the selected revision. The operator keeps a private local receipt. A refresh checks the current source before further work.
+
 ## Keep the agreement stable
 
 Bind each candidate and its evidence to a version of the agreed proposal. Authors can suggest amendments. Only an authorised decision can revise the agreement. Preserve the earlier version and reassess affected checks and approvals. A candidate cannot relax its own acceptance criteria or silently change the target after seeing results.

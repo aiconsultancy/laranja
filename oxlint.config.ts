@@ -351,9 +351,13 @@ export default {
         "effect-af/no-test-only-flag": "error",
       },
     },
-    // Effect 4.2.1 marks its HTTP client unstable. Confine it to this adapter and its contract test.
+    // Effect 4.2.1 marks its HTTP client unstable. Confine it to the Cloudflare adapters and their HTTP contract test.
     {
-      files: ["src/hosts/cloud.ts", "tests/cloud.test.ts"],
+      files: [
+        "src/hosts/cloud.ts",
+        "src/hosts/artifacts.ts",
+        "tests/cloud.test.ts",
+      ],
       rules: { "effecttsgo/unstable-api-usage": "off" },
     },
     // Generated directly from tests/architecture-policy.json (layers, neighbours, public entrypoints, hostBridges)

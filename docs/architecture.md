@@ -14,6 +14,8 @@ The public pilot builds a Worker and a native Bun CLI, archives immutable bytes 
 | [Gateway](gateway-updates.md) | A protected branch watcher on a Linux host builds in isolation. Terraform provisions a private candidate. An independent operator CLI rechecks the approved plan, archived pair, live deployment and recovery bytes before switching traffic. | An application generation does not describe the serving gateway version. Record the deployment receipt and observed version against the same Change. |
 | [Runner](runner-updates.md) | The host stages a matching CLI. An operator requests it via dashboard, CLI or MCP. A separate supervisor verifies readiness and restores the previous binary on failure. | Link the running binary, offer and recovery report to the platform release while retaining the host’s independent rollback capability. |
 
+The [native Change CLI](native-changes.md) keeps a scoped proposal, alternatives and decisions in an operator-held receipt. It forks a verified Artifacts base, submits commits and exports a selected candidate without GitHub. Hosted release authority remains separate.
+
 The pilot uses TypeScript, Effect Schema, HTML templates, a Git watcher, R2 and a Cloudflare Worker. The local [proposal](changes.md) and hosted receipt capture only part of the end-to-end journey. The existing MCP tools list and import previews and inspect and request runner updates. They do not yet promote or roll back applications. The public bootstrap is a [launcher](bootstrap.md), with independent installation and recovery still to prove.
 
 ## Target architecture
