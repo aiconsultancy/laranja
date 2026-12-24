@@ -109,9 +109,6 @@ interface Lease {
 export class GithubApp extends Context.Service<
   GithubApp,
   {
-    readonly verifyConnection: (
-      connection: GithubConnection,
-    ) => Effect.Effect<void, GithubAppError>;
     readonly readCandidates: (
       input: GithubCandidateRequest,
     ) => Effect.Effect<GithubCandidateHeads, GithubAppError>;
@@ -124,6 +121,17 @@ export class GithubApp extends Context.Service<
 
 const invalidResponse = () =>
   githubAppFailure("invalid-response", "GitHub returned an invalid response.");
+const unconfirmedMint = () =>
+  githubAppFailure(
+    "unconfirmed-mint",
+    "GitHub may have issued a token that Laranja cannot revoke. Check the installation before retrying.",
+  );
+// Report at the grant boundary, while interruption is masked.
+const reportUnconfirmed = (error: GithubAppError) =>
+  CleanupFailed.pipe(
+    Effect.flatten,
+    Effect.andThen(Console.error(error.message)),
+  );
 const badKey = () =>
   githubAppFailure("configuration", "The GitHub App signing key is invalid.");
 const expired = () =>
@@ -259,9 +267,12 @@ function makeGithubApp(credentials: GithubAppCredentials) {
           repository_ids: [connection.repositoryId],
           permissions: { contents: "read", metadata: "read" },
         },
-      });
+      }).pipe(Effect.mapError(unconfirmedMint));
+      if (response.status >= 500) return yield* unconfirmedMint();
       if (response.status !== 201) return yield* refusal(response);
-      return yield* decodeTokenEnvelope(response.body);
+      return yield* decodeTokenEnvelope(response.body).pipe(
+        Effect.mapError(unconfirmedMint),
+      );
     });
 
     const revoke = (credential: Redacted.Redacted<string>) =>
@@ -284,12 +295,7 @@ function makeGithubApp(credentials: GithubAppCredentials) {
             error.status,
           ),
         ),
-        Effect.tapError((error) =>
-          CleanupFailed.pipe(
-            Effect.flatten,
-            Effect.andThen(Console.error(error.message)),
-          ),
-        ),
+        Effect.tapError(reportUnconfirmed),
       );
 
     const get = Effect.fnUntraced(function* (lease: Lease, path: string) {
@@ -299,7 +305,8 @@ function makeGithubApp(credentials: GithubAppCredentials) {
         path,
         credential: lease.token,
       });
-      yield* checkFresh(lease);
+      // Preserve explicit refusals even if the request crossed the expiry time.
+      if (response.status === 200) yield* checkFresh(lease);
       return response;
     });
 
@@ -330,7 +337,13 @@ function makeGithubApp(credentials: GithubAppCredentials) {
     ) {
       const credential = yield* verifyInstallation(connection);
       return yield* Effect.acquireUseRelease(
-        mint(connection, credential),
+        mint(connection, credential).pipe(
+          Effect.tapError((error) =>
+            error.reason === "unconfirmed-mint"
+              ? reportUnconfirmed(error)
+              : Effect.void,
+          ),
+        ),
         Effect.fnUntraced(function* (grant) {
           const { expires_at, permissions } = yield* decodeTokenGrant(grant);
           const expiresAt = DateTime.toEpochMillis(expires_at);
@@ -478,8 +491,6 @@ function makeGithubApp(credentials: GithubAppCredentials) {
     });
 
     return GithubApp.of({
-      verifyConnection: (connection) =>
-        withLease(connection, () => Effect.void),
       readCandidates,
       withToken: (connection, use) =>
         withLease(

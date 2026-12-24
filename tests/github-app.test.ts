@@ -305,28 +305,82 @@ test("rejects unrelated ancestry and a premature 401 without reminting", () =>
     }),
   ));
 
+test("reports a possibly issued token if the grant cannot be recovered", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const response of [{ status: 201, body: {} }, { status: 502 }]) {
+        let flagged = false;
+        const provider = fixture(({ path }, normal) =>
+          Effect.succeed(path === issuePath ? response : normal),
+        );
+        const failure = yield* read().pipe(
+          Effect.provide(provider.layer),
+          Effect.provideService(
+            CleanupFailed,
+            Effect.sync(() => {
+              flagged = true;
+            }),
+          ),
+          Effect.flip,
+        );
+        expect(failure.reason).toBe("unconfirmed-mint");
+        expect(flagged).toBe(true);
+        expect(provider.requests.map(({ path }) => path)).toEqual([
+          jwtPath,
+          issuePath,
+        ]);
+      }
+    }),
+  ));
+
+function expiringLease(status?: number) {
+  let first = true;
+  return fixture(({ path }, normal) =>
+    Effect.gen(function* () {
+      if (path === basePath && first) {
+        first = false;
+        yield* TestClock.adjust("2 seconds");
+        if (status !== undefined) return { status };
+      }
+      if (path !== issuePath || !first) return normal;
+      const now = yield* Clock.currentTimeMillis;
+      return {
+        status: 201,
+        body: {
+          token: "ghs_synthetic_1",
+          expires_at: DateTime.formatIso(DateTime.makeUnsafe(now + 1_000)),
+          permissions: { contents: "read", metadata: "read" },
+        },
+      };
+    }),
+  );
+}
+
+test("a refusal as the grant expires never triggers another mint", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const status of [429, 403, 401]) {
+        const provider = expiringLease(status);
+        const error = yield* read().pipe(
+          Effect.provide(provider.layer),
+          Effect.flip,
+        );
+        expect(error.reason).toBe(status === 429 ? "rate-limit" : "refused");
+        expect(provider.requests.map(({ path }) => path)).toEqual([
+          jwtPath,
+          issuePath,
+          scopePath,
+          basePath,
+          revokePath,
+        ]);
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
 test("renews an expired grant once and re-reads the base and candidate", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      let first = true;
-      const provider = fixture(({ path }, normal) =>
-        Effect.gen(function* () {
-          if (path === basePath && first) {
-            first = false;
-            yield* TestClock.adjust("2 seconds");
-          }
-          if (path !== issuePath || !first) return normal;
-          const now = yield* Clock.currentTimeMillis;
-          return {
-            status: 201,
-            body: {
-              token: "ghs_synthetic_1",
-              expires_at: DateTime.formatIso(DateTime.makeUnsafe(now + 1_000)),
-              permissions: { contents: "read", metadata: "read" },
-            },
-          };
-        }),
-      );
+      const provider = expiringLease();
       const result = yield* read().pipe(Effect.provide(provider.layer));
       expect(result.candidates.get(candidateBranch)).toBe(candidate);
       expect(provider.requests.map(({ path }) => path)).toEqual([

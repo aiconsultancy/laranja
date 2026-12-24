@@ -104,9 +104,11 @@ export const githubChangeCommand = Effect.fn("cli.githubChange")(function* (
     ),
     Effect.catchTags({
       GithubAppError: (error) =>
-        Console.error(error.reason + " · " + error.message).pipe(
-          Effect.andThen(configuration()),
-        ),
+        error.reason === "unconfirmed-mint" || error.reason === "revocation"
+          ? configuration()
+          : Console.error(error.reason + " · " + error.message).pipe(
+              Effect.andThen(configuration()),
+            ),
       GithubPushError: delivery,
       ChangeError: () => failed("changed"),
       ArtifactsGitError: () => failed("bundle"),

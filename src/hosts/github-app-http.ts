@@ -10,6 +10,7 @@ const Reason = Schema.Literals([
   "invalid-response",
   "expired",
   "ancestry",
+  "unconfirmed-mint",
   "revocation",
 ]);
 

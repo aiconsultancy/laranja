@@ -24,6 +24,8 @@ Use this path when contributors already work in GitHub. Compare two branches aga
 
 The operator owns this configuration and a private receipt directory. Run the [compiled CLI](../README.md#try-a-local-preview-plan) with Git on PATH. The adapter verifies the installation, suspension state and owner before asking GitHub for a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app). It checks the returned permissions and repository list before reading code. New operations get fresh grants and retire them after use. An expired ref read can restart once with a fresh grant. A rate limit or permission refusal stops the operation. The [public site importer](install-previews.md#optional-github-authentication) has separate settings and never receives the App grant.
 
+If a token request times out or returns an unreadable grant, GitHub may have issued a token that the CLI cannot revoke. Stop automatic retries. Check the App installation and allow any outstanding token to expire before resuming. For an urgent incident, the installation owner can suspend access after assessing the impact on other users.
+
 ## Compare existing branches
 
 Have contributors push their own branches. Choose a verified full base commit and save the following as `plan.json`, replacing the sample hash and branch names. Use one to eight distinct branches in the connected repository. Each needs its own candidate ID and specification. Fork pull requests are outside this adapter.
