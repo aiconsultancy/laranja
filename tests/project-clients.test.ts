@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Schema } from "effect";
 
+import { candidate, comparison } from "./hosted-client-fixture.ts";
 import { fixture, owner, policy, sign, worker } from "./site-fixture.ts";
 
 const site = () => {
@@ -160,4 +161,61 @@ test("a broken release read keeps settings available and explains the missing ch
   expect(
     await (await call("/p/settings", undefined, await sign("reader"))).text(),
   ).not.toContain("Production check");
+});
+
+test("an unreadable preference object leaves the independently authorised watch usable", async () => {
+  const { call, values, env } = site();
+
+  const { scope, proposal, proposalDigest } = comparison;
+  env.ACCESS_POLICY = JSON.stringify({ ...policy, changeScope: scope });
+  const created = await call("/p/change", {
+    action: "sync",
+    expected: 0,
+    change: {
+      scope,
+      changeId: proposal.changeId,
+      proposals: [{ proposal, proposalDigest }],
+      legacyImports: [],
+      candidates: [candidate],
+      evidence: [],
+      selections: [],
+    },
+  });
+  expect(created.status).toBe(200);
+  const planned = await call(
+    "/p/project",
+    command("plan_project_config", edit),
+  );
+  const { apply } = Schema.decodeUnknownSync(
+    Schema.Struct({ apply: Schema.Unknown }),
+  )(await planned.json());
+  expect(
+    (await call("/p/project", command("apply_project_config", apply))).status,
+  ).toBe(200);
+  for (const key of values.keys())
+    if (key.startsWith("preview-config/")) values.set(key, "damaged");
+  const page = await (
+    await call("/p/changes?changeId=" + proposal.changeId)
+  ).text();
+  expect(page).toContain("Project guidance unavailable");
+  expect(page).toContain("Wait for changes");
+  expect(page).toContain("Settings and evidence");
+});
+
+test("failed browser watches return a useful retry page without cached evidence", async () => {
+  const { env } = site();
+  env.STORE.get = async () => {
+    throw new Error("unavailable");
+  };
+  const request = browser({ query: JSON.stringify({ changeId: "CH-12" }) });
+  const response = await worker.fetch(
+    new Request("https://example.com/p/events", {
+      method: "POST",
+      headers: request.headers,
+      body: await request.text(),
+    }),
+    env,
+  );
+  expect(response.status).toBe(503);
+  expect(await response.text()).toContain('href="/p/changes?changeId=CH-12"');
 });

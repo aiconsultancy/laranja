@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ConfigProvider, Effect } from "effect";
 
 import {
+  projectRecovery,
   prepareProjectCommand,
   projectCommand,
 } from "../src/hosts/project-cli.ts";
@@ -92,4 +93,14 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("recovery points at the matching operation after a stale or lost reply", () => {
+  for (const phase of ["conflict", "release"] as const) {
+    expect(projectRecovery("config", phase)).toContain("config get");
+    expect(projectRecovery("observation", phase)).toContain("observation get");
+    expect(projectRecovery("events", phase)).toContain("cursor");
+    expect(projectRecovery("promote", phase)).toBeUndefined();
+  }
+  expect(projectRecovery("config", "access")).toBeUndefined();
 });

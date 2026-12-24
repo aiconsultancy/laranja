@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 
 import type { State } from "../release/index.ts";
-import { settingsPage, settingsError } from "./dashboard.ts";
+import { comparisonError, settingsPage, settingsError } from "./dashboard.ts";
 import { commandBody, form } from "./gateway-input.ts";
 import { observation } from "./observation.ts";
 import {
@@ -100,7 +100,11 @@ export const projectRoute = Effect.fn("project.route")(function* (
       strict,
     );
     if (fields.size !== 1 || input._tag === "None") return error(400);
-    const page = yield* session.events(input.value);
+    const page = yield* session
+      .events(input.value)
+      .pipe(Effect.catch((failure) => Effect.succeed(failure)));
+    if (page instanceof Response)
+      return comparisonError(page.status, input.value.changeId);
     return redirect(
       "/p/changes?changeId=" + encodeURIComponent(page.cursor.changeId),
     );

@@ -40,6 +40,7 @@ import { Handover } from "./handover.ts";
 import { historyHeader, previewHeader } from "./hosted-change.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import { bundleDigest } from "./import-site.ts";
+import { Origin } from "./release-origin.ts";
 import {
   type Command,
   WireCommand,
@@ -269,11 +270,7 @@ const transport = FetchHttpClient.layer.pipe(
   ),
 );
 export const cloud = provider.pipe(Layer.provide(transport));
-export const Origin = Schema.String.check(
-  Schema.isPattern(
-    /^https:\/\/(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/,
-  ),
-).pipe(Schema.brand("ReleaseOrigin"));
+export { Origin } from "./release-origin.ts";
 const bad = () => failed("release");
 const denied = () => failed("access");
 const credentials = Effect.fn("release.credentials")(function* () {

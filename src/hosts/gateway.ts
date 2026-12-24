@@ -622,7 +622,7 @@ const changeRequest = Effect.fn("gateway.change")(function* (
           view,
           yield* projectConfig(store, actor)
             .get({})
-            .pipe(Effect.orElseSucceed(() => undefined)),
+            .pipe(Effect.orElseSucceed(() => null)),
         )
       : json(comparisonReply(request, view));
   }

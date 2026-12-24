@@ -515,7 +515,7 @@ export const settingsPage = Effect.fn("dashboard.settings")(function* (
 });
 const reviewContext = Effect.fn("dashboard.reviewContext")(function* (
   view: typeof Comparison.Type,
-  config: typeof ProjectConfig.Type,
+  config: typeof ProjectConfig.Type | null,
 ) {
   const { cursor } = yield* readEvents(view, undefined);
   const query = yield* Schema.decodeEffect(WatchQuery)({
@@ -524,20 +524,23 @@ const reviewContext = Effect.fn("dashboard.reviewContext")(function* (
     waitSeconds: 15,
   });
   return {
-    guidance: config.guidance,
-    expiring: previewWarnings(config, view, yield* Clock.currentTimeMillis),
+    guidance: config?.guidance ?? null,
+    expiring: config
+      ? previewWarnings(config, view, yield* Clock.currentTimeMillis)
+      : [],
     query: yield* Schema.encodeEffect(Schema.fromJsonString(WatchQuery))(query),
   };
 });
 export const comparisonPage = Effect.fn("dashboard.comparison")(function* (
   view: typeof Comparison.Type,
-  config?: typeof ProjectConfig.Type,
+  config?: typeof ProjectConfig.Type | null,
 ) {
-  const context = config
-    ? yield* reviewContext(view, config).pipe(
-        Effect.orElseSucceed(() => undefined),
-      )
-    : undefined;
+  const context =
+    config !== undefined
+      ? yield* reviewContext(view, config).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
+      : undefined;
   const { html, failures } = yield* renderWorkspace({
     view,
     ...(context ? { context } : {}),
@@ -585,7 +588,7 @@ export function comparisonError(
     "Reopen the Change to check its current state before trying again.",
   ];
   const reopen =
-    status === 409 && changeId
+    (status === 409 || status === 503) && changeId
       ? `<a class="primary" href="/p/changes?changeId=${encodeURIComponent(changeId)}">Reload Change</a>`
       : "";
   return page(

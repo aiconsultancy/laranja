@@ -33,12 +33,16 @@ const config = {
   changeScope: scope,
   members: [...policy.members, { principal: "user:check", team: "build" }],
 };
-const actor = (who = "check", options: typeof policy = config) =>
+const actor = (
+  who = "check",
+  options: typeof policy = config,
+  url = "https://example.com/p/",
+) =>
   Effect.promise(() => sign(who)).pipe(
     Effect.flatMap((token) =>
       authorize(
         JSON.stringify(options),
-        new Request("https://example.com/p/", {
+        new Request(url, {
           headers: { "Cf-Access-Jwt-Assertion": token },
         }),
       ),
@@ -78,6 +82,13 @@ test("an observation describes a verified artefact for a bounded time without ch
       const input = probe(yield* site.get({}));
       const view = yield* site.report(input);
       expect(view.status).toBe("healthy");
+      const alias = observation(
+        env.STORE,
+        yield* actor("check", config, "https://other.example.com/p/"),
+        read,
+      );
+      expect((yield* alias.get({})).reason).toBe("missing");
+      expect(yield* denied(alias.report(input))).toBe(409);
       expect(
         (yield* Schema.encodeEffect(ObservationView)(view)).report,
       ).toEqual({

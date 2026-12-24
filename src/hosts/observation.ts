@@ -3,6 +3,7 @@ import { DateTime, Effect, Schema } from "effect";
 import { Generation, Principal, State, Ticket } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import { hash } from "./import-site.ts";
+import { Origin } from "./release-origin.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
@@ -84,6 +85,7 @@ function sameTarget(
 }
 
 export const ObservationView = Schema.Struct({
+  origin: Origin,
   target,
   generation: Generation,
   current: State.fields.current,
@@ -213,6 +215,9 @@ export function observation(
     const permitted = actor.canObserve(actor.principal);
     if (input && !permitted) return yield* Effect.fail(reject(403));
     const { current, generation } = yield* readState();
+    const origin = yield* Schema.decodeEffect(Origin)(actor.requestOrigin).pipe(
+      Effect.mapError(unavailable),
+    );
     const id = target.make(
       hash(
         [
@@ -221,6 +226,7 @@ export function observation(
           scope.organizationId,
           scope.projectId,
           "production",
+          origin,
           generation,
           current,
         ].join("\0"),
@@ -228,6 +234,7 @@ export function observation(
     );
     const snapshot = {
       target: id,
+      origin,
       generation,
       current,
       canReport: permitted && current !== null,

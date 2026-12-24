@@ -12,6 +12,7 @@ const origin = Origin.make("https://site.example.org");
 const html = new TextEncoder().encode("first");
 const css = new TextEncoder().encode("body {}");
 const view = Schema.decodeSync(ObservationView)({
+  origin,
   current: bundleDigest(html, css),
   generation: 1,
   target: hash("scope"),

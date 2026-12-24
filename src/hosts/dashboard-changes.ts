@@ -326,7 +326,7 @@ function projectAccess(h: Tags, settings: View["settings"]) {
 }
 
 export const ReviewContext = Schema.Struct({
-  guidance: ProjectConfig.fields.guidance,
+  guidance: Schema.NullOr(ProjectConfig.fields.guidance),
   expiring: Schema.Array(CandidateId),
   query: Schema.String,
 });
@@ -349,9 +349,15 @@ function reviewTools(h: Tags, context: typeof ReviewContext.Type) {
               h.button.class("secondary").children("Wait for changes · 15s"),
             ),
         ),
-      context.guidance
-        ? h.p("Project guidance · ", h.bdi(context.guidance))
-        : null,
+      context.guidance === null
+        ? h.p
+            .class("change-notice")
+            .children(
+              "Project guidance unavailable. Reload to check preview warnings.",
+            )
+        : context.guidance
+          ? h.p("Project guidance · ", h.bdi(context.guidance))
+          : null,
       context.expiring.length
         ? h.p
             .class("change-notice")

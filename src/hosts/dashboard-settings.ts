@@ -166,6 +166,8 @@ function evidence(h: Tags, observation: Observation) {
         ? h.details(
             h.summary("Release evidence"),
             h.dl(
+              h.dt("Production origin"),
+              h.dd(observation.origin),
               h.dt("Expected artefact SHA-256"),
               h.dd(current),
               report?.result.kind === "served"

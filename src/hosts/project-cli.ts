@@ -7,6 +7,22 @@ import { readAgreement } from "./preview.ts";
 import { operations, ProjectCall } from "./project-operations.ts";
 
 type Operation = (typeof operations)[number];
+export function projectRecovery(
+  name: string | undefined,
+  phase: PlanError["phase"],
+) {
+  if (phase !== "release" && phase !== "conflict") return;
+  switch (name ?? "") {
+    case "config":
+      return "Cannot confirm the settings. Run laranja config get and review a fresh plan before applying.";
+    case "observation":
+      return "Cannot confirm the measurement. Run laranja observation get and check the target before probing again.";
+    case "events":
+      return "Cannot read Change events. Check Access and the Change ID, then resume from the last processed cursor.";
+    default:
+      return;
+  }
+}
 const invalid = () => PlanError.make({ phase: "arguments" });
 const strict = { onExcessProperty: "error" } as const;
 

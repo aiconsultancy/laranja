@@ -1,9 +1,9 @@
 import { Clock, Effect, Schema, type Scope, Stream } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
-import type { Origin } from "./cloud.ts";
 import { bundleDigest } from "./import-site.ts";
 import { ObservationInput, type ObservationView } from "./observation.ts";
+import type { Origin } from "./release-origin.ts";
 
 type Client<E, F> = {
   readonly get: (url: string) => Effect.Effect<
@@ -68,7 +68,8 @@ export const probeSite = Effect.fn("probe.site")(function* <E, F>(
   view: typeof ObservationView.Type,
 ) {
   const { generation, current, target, canReport } = view;
-  if (!canReport || !current) return yield* unavailable();
+  if (origin !== view.origin || !canReport || !current)
+    return yield* unavailable();
   const measuredAt = yield* Clock.currentTimeMillis;
   const result = yield* inspect(client, origin).pipe(
     Effect.timeout("10 seconds"),

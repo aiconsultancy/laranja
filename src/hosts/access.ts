@@ -137,6 +137,7 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const grants = grantsFor(who);
     return {
       principal: who,
+      requestOrigin: new URL(request.url).origin,
       changeScope: policy.changeScope,
       issuer,
       audience,

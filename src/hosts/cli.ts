@@ -31,7 +31,11 @@ import { Handover } from "./handover.ts";
 import { hostedChangeCommand } from "./hosted-change-cli.ts";
 import { encodeImportProposal } from "./import-site.ts";
 import { comparePreview, preview } from "./preview.ts";
-import { isProjectCommand, projectCommand } from "./project-cli.ts";
+import {
+  isProjectCommand,
+  projectCommand,
+  projectRecovery,
+} from "./project-cli.ts";
 import {
   checkRecoveryDirectory,
   planRecovery,
@@ -546,7 +550,8 @@ const command = selectedCommand().pipe(
   Effect.as(0),
   Effect.catchTag("PlanError", (error) =>
     Console.error(
-      (hosted ? hostedInstructions[error.phase] : undefined) ??
+      projectRecovery(process.argv[2], error.phase) ??
+        (hosted ? hostedInstructions[error.phase] : undefined) ??
         (verifiesCandidate
           ? verificationInstructions[error.phase]
           : undefined) ??

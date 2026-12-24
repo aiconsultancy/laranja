@@ -300,6 +300,7 @@ test("settings show a failed production check with its time, verifier and next s
       canEdit: false,
     },
     observation: {
+      origin: "https://site.example.org",
       ...snapshot,
       canReport: false,
       status: "failed",
