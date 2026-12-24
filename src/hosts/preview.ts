@@ -24,8 +24,9 @@ import { publish } from "./publish.ts";
 import { Key, Receipt, Report, Generation, EvidenceId } from "./release.ts";
 
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
-export const agreement = Effect.fn("preview.agreement")(function* (
+export const readAgreement = Effect.fn("preview.readAgreement")(function* (
   path: string,
+  limit = 65536,
 ) {
   const invalid = () => failure("proposal");
   const bytes = yield* Effect.acquireUseRelease(
@@ -41,7 +42,7 @@ export const agreement = Effect.fn("preview.agreement")(function* (
       Effect.try({
         try: () => {
           const stat = fstatSync(fd);
-          if (!stat.isFile() || stat.size > 65536) return;
+          if (!stat.isFile() || stat.size > limit) return;
           const buffer = Buffer.alloc(stat.size + 1);
           if (readSync(fd, buffer) !== stat.size) return;
           return buffer.subarray(0, stat.size);
@@ -55,11 +56,19 @@ export const agreement = Effect.fn("preview.agreement")(function* (
     try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     catch: invalid,
   });
+  return { source, proposalDigest: hash(bytes) };
+});
+
+export const agreement = Effect.fn("preview.agreement")(function* (
+  path: string,
+) {
+  const { source, proposalDigest } = yield* readAgreement(path);
+  const invalid = () => failure("proposal");
   const proposal = yield* Schema.decodeEffect(Schema.fromJsonString(Proposal))(
     source,
     { onExcessProperty: "error" },
   ).pipe(Effect.mapError(invalid));
-  return { proposal, proposalDigest: hash(bytes) };
+  return { proposal, proposalDigest };
 });
 
 function listen(files: readonly Asset[]) {

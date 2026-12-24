@@ -38,7 +38,7 @@ Keep shared application logic in `src/`. Expose dependencies through services an
 - Keep provider-specific Promise bridges in `src/adapters/`. Run Effects only at the actual entry points in `src/hosts/` or tests. Keep each supported host in its own type environment.
 - Keep lint exceptions narrow and documented with a regression case. Static checks do not prove that an alias, indirect dependency or untested provider path is safe. Review those explicitly.
 
-The pinned Effect HTTP client is marked unstable. Only `src/hosts/cloud.ts` and `tests/cloud.test.ts` opt out of `effecttsgo/unstable-api-usage`. These files contain the Cloudflare adapter and its isolated HTTP contract tests. Reassess the exception on each Effect upgrade. Keep the warning enforced elsewhere.
+The pinned Effect HTTP client is marked unstable. Only `src/hosts/cloud.ts`, `src/hosts/artifacts.ts` and `tests/cloud.test.ts` opt out of `effecttsgo/unstable-api-usage`. These files contain the Cloudflare adapters and isolated HTTP contract tests. Reassess the exception on each Effect upgrade. Keep the warning enforced elsewhere.
 
 ## Test the merge candidate once
 

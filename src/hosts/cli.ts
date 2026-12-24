@@ -12,6 +12,7 @@ import {
   plan,
 } from "../preview-plan/index.ts";
 import { isolated } from "./build.ts";
+import { changeCommand } from "./change.ts";
 import {
   cloud,
   importPreview,
@@ -47,9 +48,17 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
+  artifacts:
+    "Cannot confirm the Artifacts workspace. Check the trusted plan, credentials, base and fork IDs. Inspect forks and grants before retrying.",
+  changed:
+    "Workspace changed. Refresh and review the current candidate before retrying.",
+  grant:
+    "Token revocation unconfirmed. Verify repository tokens in Artifacts before continuing.",
+  bundle:
+    "Git operation failed. Confirm the full local commit, ancestry, remote HEAD and an unused bundle path.",
   remote:
     "Cannot pin the remote branch. Check origin, the exact branch name and read credentials, then retry.",
   lookup:
@@ -457,7 +466,10 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
 });
 
 process.exitCode = await Effect.runPromise(
-  main(process.argv.slice(2)).pipe(
+  (process.argv[2] === "change"
+    ? changeCommand(process.argv.slice(3))
+    : main(process.argv.slice(2))
+  ).pipe(
     Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
     Effect.as(0),
     Effect.catchTag("PlanError", (error) =>
