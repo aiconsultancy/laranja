@@ -162,7 +162,7 @@ async function waitForFile(
     const detail =
       child.exitCode === null
         ? "command is still running"
-        : await child.stderr.text();
+        : await new Response(child.stderr).text();
     throw new Error("Signal fixture did not reach " + path + ". " + detail);
   }
 }
@@ -193,7 +193,7 @@ test.each([
         if (revocation === "succeeds") {
           await waitForFile(revoked, child);
           expect(await child.exited).toBe(code);
-          expect(await child.stderr.text()).toMatch(
+          expect(await new Response(child.stderr).text()).toMatch(
             /^Opening first in laranja-[a-f0-9]+\nCreated laranja-[a-f0-9]+ \(laranja-[a-f0-9]+\)\n$/u,
           );
           expect(readFileSync(revoked, "utf8")).toBe(grantId);
@@ -209,7 +209,7 @@ test.each([
           }
           const outcome = {
             code: await child.exited,
-            stderr: await child.stderr.text(),
+            stderr: await new Response(child.stderr).text(),
           };
           expect(outcome.stderr).toContain(grantId);
           expect(outcome.code).toBe(code);

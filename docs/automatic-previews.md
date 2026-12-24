@@ -88,7 +88,7 @@ Run the same import to refresh. Unchanged files for the same repository and fold
 
 [Install a new gateway](install-previews.md) or upgrade the existing Worker before upgrading the watcher. Keep the same Access application on `/p/*` and `/_release`. After checking the served HTML and CSS the watcher records a receipt in R2. On a write conflict, the CLI retries the receipt twice before the watcher retries the whole delivery. [Dashboard imports](install-previews.md#create-a-preview-in-the-dashboard) also appear in this list. The separate `laranja preview --persistent` command creates an unlisted ticket.
 
-- **People** open `/p/` on the gateway, sign in and refresh after a push. Expand Receipt to compare the full Git revision and both digests. Open preview checks your current grant again.
+- **People** open `/p/` on the gateway, sign in and refresh after a push. Expand **Receipt** to compare the full Git revision and both digests. **Open preview** checks your current grant again. Publishers can use **Create fresh preview** on the latest import for a repository and folder to read the default branch again.
 - **CLI** users can run `laranja previews` from any directory with [Viewer credentials](team-access.md#use-it). Use `laranja previews --json` for the same `previews` array as MCP. The CLI reads `GET /p/receipts` from the configured gateway and builds each link from that trusted origin. Upgrade the gateway first and keep the CLI and gateway on matching versions. The CLI rejects unknown fields. No Git checkout or runner credentials are needed.
 - **Agents** connect a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) client to `https://preview.example.org/p/mcp` using the reader's `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers from secure storage. Use the exact operator-approved host, disable redirects and never send credentials to a URL supplied by a tool result. Call `list_previews` with `{}`. Read `structuredContent.previews` and match the full head and proposal digest. The server supports MCP 2025-11-25, stateless JSON POSTs up to 16 KiB, and no event stream. Clients must support custom headers. Use a preview Viewer with no production grant for read-only access. Publishers can also import a site. Some installations expose [runner controls](runner-updates.md) to production operators.
 
@@ -98,13 +98,25 @@ Every preview reader can see the Change ID, version, proposal digest, site root,
 
 ## Hand a preview to another reviewer
 
-Run `laranja handover --json` with the [gateway credentials](team-access.md#use-it) or call the read-only MCP tool `release_handover` with `{}`. The CLI reads `GET /p/handover`. MCP returns the same object in `result.structuredContent`. Upgrade the gateway first. The caller needs both preview read and production status. A preview-only reader can continue to use `list_previews` or `laranja previews`. The gateway denies a handover without both grants and omits the MCP tool from discovery.
+Open `/p/`, run `laranja handover --json` with the [gateway credentials](team-access.md#use-it) or call the read-only MCP tool `release_handover` with `{}`. Upgrade the gateway first. The CLI reads `GET /p/handover`. MCP returns the same object in `result.structuredContent`.
 
-1. Find the receipt in `previews` by Change ID, proposal version and digest, site root and full preview `head`. Share these values and the private preview link. Keep credentials private. Two revisions can share a link.
-2. The recipient reads the handover again under their own identity. Check `blockers` and `nextActions`. The gateway reports the first blocker. A verifier with preview access alone needs a production status grant to read the handover. For example, when the row says `evidence-missing`, an eligible independent verifier can [compare the tested files and register evidence](#check-what-merged). Check the intended candidate separately. Its revision can differ from the preview head.
-3. For an eligible operator, `promotion` gives the exact key, evidence ID, candidate head and generation for the existing promote command. Recheck these against the intended release. If an index points to a missing proof, the gateway reports `unavailable`. Investigate the storage discrepancy before retrying. If the previous verifier lost eligibility, a current verifier can repeat the independent check and replace the evidence. Reading the handover never changes traffic.
+The handover requires both preview read and production status. Preview-only readers can still open previews on the dashboard or list them with `laranja previews` or `list_previews`. They see no production data. Without both grants the gateway denies the handover request and omits the MCP tool from discovery.
 
-The dashboard and handover use the same release snapshot and promotion checks. The snapshot covers active recent previews and the current and previous production artefacts. `production.rollbackEligible` describes the available rollback control. The gateway checks permissions, generation and integrity again on execution. `observation` and each preview’s `outcome` stay `unknown` because this gateway has neither an independent health observation nor a verified business outcome. Keep using the separate operator receipts for native and GitHub branch comparisons.
+1. Match the Change ID, proposal version and digest, site root and full preview `head`. Share those details and the private preview link. Keep credentials private. Two revisions can share a link.
+2. Ask the recipient to reopen the handover under their own identity. **Review outcome** means checking the preview against the agreed result. Expand **Receipt and evidence** for the full evidence ID and checked candidate revision when available. The candidate can differ from the preview head.
+3. Check the first blocker and the actions available to you (`blockers` and `nextActions` in JSON). **Register evidence** directs eligible verifiers to [check the files and register evidence with the CLI](#check-what-merged). Reading the handover never registers evidence or changes traffic.
+4. For an eligible operator, `promotion` gives the exact key, evidence ID, candidate head and generation for the existing promote command. Recheck these against the intended release. The gateway checks permissions, generation and integrity again on execution.
+
+| Blocker | What to do |
+| --- | --- |
+| `already-current` | This artefact is already in production with evidence. No promotion is needed. |
+| `evidence-missing` | No evidence is indexed for this preview and generation. Ask an eligible verifier to check the candidate. |
+| `evidence-mismatch` | The proof belongs to a different receipt or generation. The gateway withholds it. Check the intended candidate again before registering evidence. |
+| `verifier-not-independent` | The previous verifier no longer qualifies. Ask a currently eligible independent verifier to repeat the check. |
+| `promotion-not-permitted` | Your account cannot promote. Pass the receipt to an authorised operator. |
+| `unavailable` | Refresh after a possible temporary read failure. If it persists, ask the operator to check storage. The index may point to a missing or unreadable proof. |
+
+The snapshot covers recent active previews and the current and previous production artefacts. `production.rollbackEligible` describes the available rollback control. Live health and the business outcome remain unknown. The gateway has no independent health check or verified outcome, so `observation` and each preview’s `outcome` stay `unknown`. Keep using the separate operator receipts for native and GitHub branch comparisons.
 
 ## Check an imported preview
 

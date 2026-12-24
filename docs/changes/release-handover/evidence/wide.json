@@ -1,0 +1,5 @@
+{
+  "title": "Release handover on desktop",
+  "layout": "side-by-side",
+  "panels": [{ "image": "wide-before.png" }, { "image": "wide-after.png" }]
+}

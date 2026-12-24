@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import {
-  dashboard,
+  dashboard as renderDashboard,
   importError,
   importSuccess,
 } from "../src/hosts/dashboard.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
 import { Receipt } from "../src/hosts/release.ts";
+
+const dashboard = (...args: Parameters<typeof renderDashboard>) =>
+  Effect.runPromise(renderDashboard(...args));
 
 const receipt = Schema.decodeSync(Receipt)({
   key: "a".repeat(32),
@@ -22,11 +25,11 @@ const receipt = Schema.decodeSync(Receipt)({
 });
 
 test("only authorised dashboard viewers can start an import", async () => {
-  const denied = await dashboard([]).text();
+  const denied = await (await dashboard([])).text();
   expect(denied).toContain("No active previews");
   expect(denied).not.toContain('action="/p/import"');
 
-  const response = dashboard([], undefined, undefined, undefined, {
+  const response = await dashboard([], undefined, undefined, {
     canImport: true,
     sources: new Map(),
   });
@@ -67,10 +70,12 @@ test("only the latest receipt for each imported folder offers a fresh snapshot",
     [secondFolder, repository],
   ]);
   const entries = [latest, receipt, secondFolder];
-  const allowed = await dashboard(entries, undefined, undefined, undefined, {
-    canImport: true,
-    sources,
-  }).text();
+  const allowed = await (
+    await dashboard(entries, undefined, undefined, {
+      canImport: true,
+      sources,
+    })
+  ).text();
   const refreshForms = [
     ...allowed.matchAll(
       /<form method="post" action="\/p\/import">.*?<\/form>/gs,
@@ -81,12 +86,32 @@ test("only the latest receipt for each imported folder offers a fresh snapshot",
   expect(refreshForms).toHaveLength(2);
   expect(refreshForms[0]).toContain('value="examples/welcome"');
   expect(refreshForms[1]).toContain('value="other/site"');
-  const denied = await dashboard(entries, undefined, undefined, undefined, {
-    canImport: false,
-    sources,
-  }).text();
+  const denied = await (
+    await dashboard(entries, undefined, undefined, {
+      canImport: false,
+      sources,
+    })
+  ).text();
   expect(denied).toContain("aiconsultancy/laranja");
   expect(denied).not.toContain('action="/p/import"');
+});
+
+test("the dashboard escapes folder names in text and refresh fields", async () => {
+  const entry = Receipt.make({
+    ...receipt,
+    root: Receipt.fields.root.make('research/"R&D"<draft>'),
+  });
+  const repository = GithubRepository.make("example/guide");
+  const response = await dashboard([entry], undefined, undefined, {
+    canImport: true,
+    sources: new Map([[entry, repository]]),
+  });
+  const html = await response.text();
+  expect(html).toContain('<bdi>research/"R&amp;D"&lt;draft&gt;</bdi>');
+  expect(html).toContain(
+    'name="root" value="research/&quot;R&amp;D&quot;&lt;draft&gt;"',
+  );
+  expect(html).not.toContain("<draft>");
 });
 
 test("an import result links to the private preview and shows its source and expiry", async () => {
