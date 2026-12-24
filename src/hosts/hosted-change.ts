@@ -76,6 +76,20 @@ export const DecisionRecord = Schema.Struct({
   revision,
   generation,
 });
+export const DecisionEvent = Schema.Struct({
+  ...DecisionRecord.fields,
+  reportedBy: Principal,
+  action: ChangeDecision.fields.action,
+  candidateId: CandidateId,
+  sequence: ChangeSequence,
+});
+export const PreviewFailure = Schema.Literals([
+  "verifier-revoked",
+  "preview-expired",
+  "preview-missing",
+  "receipt-mismatch",
+  "check-unavailable",
+]);
 const CandidateReview = Schema.Struct({
   pin: CandidatePin,
   available: Schema.Boolean,
@@ -102,10 +116,25 @@ const CandidateReview = Schema.Struct({
         ticket: Ticket,
         verifier: Principal,
       }),
-      Schema.Struct({ status: Schema.Literals(["stale", "unavailable"]) }),
+      Schema.Struct({ status: Schema.Literal("stale") }),
+      Schema.Struct({
+        status: Schema.Literal("unavailable"),
+        reason: Schema.optionalKey(PreviewFailure),
+      }),
     ]),
   ),
 });
+const PreviewSettings = Schema.Struct({
+  origin: Schema.Literal("site-policy"),
+  environment: Schema.Literal("preview"),
+  canReport: Schema.Boolean,
+  canApprove: Schema.Boolean,
+  canSelect: Schema.Boolean,
+  canVerify: Schema.Boolean,
+});
+export const ChangeStreamId = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("ChangeStreamId"));
 export const Comparison = Schema.Struct({
   scope: ChangeScope,
   proposal: Proposal,
@@ -113,6 +142,9 @@ export const Comparison = Schema.Struct({
   sequence: ChangeSequence,
   review: ReviewDigest,
   reportedBy: Principal,
+  streamId: Schema.optionalKey(ChangeStreamId),
+  settings: Schema.optionalKey(PreviewSettings),
+  history: DecisionEvent.pipe(Schema.Array, Schema.optionalKey),
   candidates: Schema.NonEmptyArray(CandidateReview).check(
     Schema.isMaxLength(8),
   ),
@@ -124,21 +156,34 @@ export const Comparison = Schema.Struct({
     }),
   ),
 });
-// Clients that predate verified previews reject additional response fields.
-// Keep their decision replies readable even after a verifier updates the journal.
+// Older clients reject extra fields, including on successful write replies.
+// Keep both opt-ins so a new client requesting history still sees previews on
+// gateways that only recognise the original preview header.
 export const previewHeader = "X-Laranja-Previews";
-export const comparisonReply = (
+export const historyHeader = "X-Laranja-History";
+export function comparisonReply(
   request: Request,
   view: typeof Comparison.Type,
-) =>
-  request.headers.get(previewHeader) === "1"
-    ? view
-    : {
-        ...view,
-        candidates: view.candidates.map(
-          ({ preview: _preview, ...candidate }) => candidate,
-        ),
-      };
+) {
+  const previews = request.headers.get(previewHeader) === "1";
+  if (previews && request.headers.get(historyHeader) === "1") return view;
+  const {
+    streamId: _streamId,
+    history: _history,
+    settings: _settings,
+    candidates,
+    ...base
+  } = view;
+  return {
+    ...base,
+    candidates: candidates.map(({ preview, ...row }) => {
+      if (!previews || !preview) return row;
+      if (preview.status === "unavailable")
+        return { ...row, preview: { status: preview.status } };
+      return { ...row, preview };
+    }),
+  };
+}
 
 export type ChangeCall = (
   input: typeof ChangeQuery.Type | typeof ChangeDecision.Type,

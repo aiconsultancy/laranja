@@ -48,6 +48,7 @@ test("MCP discovers the hosted comparison and decision schemas when enabled", as
           },
         },
         { name: "select_candidate", annotations: { readOnlyHint: false } },
+        { name: "read_change_events", annotations: { readOnlyHint: true } },
       ],
     },
   });

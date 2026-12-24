@@ -1,7 +1,7 @@
 import { DateTime, Option } from "effect";
 import type { Html } from "effect/ui/html";
 
-import type { Comparison } from "./hosted-change.ts";
+import type { Comparison, PreviewFailure } from "./hosted-change.ts";
 
 // Keep the experimental Effect UI 4.2.1 tag vocabulary local to dashboard views.
 // oxlint-disable-next-line effecttsgo/experimental-api-usage
@@ -150,16 +150,28 @@ function pinDetails(h: Tags, { pin }: Candidate) {
   );
 }
 
+const checkHelp = {
+  "verifier-revoked":
+    "The original verifier no longer has access. Ask a current verifier to check this revision.",
+  "preview-expired":
+    "This preview expired. Publish a new one and verify it against this revision.",
+  "preview-missing":
+    "This preview is missing. Republish this revision and ask the verifier to check it.",
+  "receipt-mismatch":
+    "The current receipt does not match this check. Confirm the preview and revision with the verifier.",
+  "check-unavailable":
+    "Laranja could not confirm the preview. Try again before requesting a new check.",
+} satisfies Record<typeof PreviewFailure.Type, string>;
+
 function previewPanel(h: Tags, { pin, preview }: Candidate) {
-  if (!preview)
-    return h.p.class("change-notice").children("No verified preview yet.");
+  if (!preview) return null;
   if (preview.status !== "verified")
     return h.p
       .class("change-notice")
       .children(
         preview.status === "stale"
           ? "The source changed. Verify a preview of this revision."
-          : "The preview check is unavailable. Ask the verifier to check again.",
+          : checkHelp[preview.reason ?? "check-unavailable"],
       );
   const { ticket, verifier } = preview;
   const expiry = DateTime.make(ticket.expires).pipe(
@@ -256,6 +268,61 @@ function selectionRecord(h: Tags, selection: View["selection"]) {
   );
 }
 
+function decisionTrail(h: Tags, history: View["history"]) {
+  if (!history?.length) return null;
+  return h.div
+    .class("change-trail")
+    .children(
+      h.h3("Decision history"),
+      h.ol(
+        history.map((event) =>
+          h.li(
+            h.details(
+              h.summary(
+                h.bdi(
+                  (event.action === "approve" ? "Approved " : "Selected ") +
+                    event.candidateId,
+                ),
+                h.code(event.revision.slice(0, 12)),
+              ),
+              h.dl(
+                h.dt("Reason"),
+                h.dd.class("change-prose").children(event.reason),
+                h.dt("Revision"),
+                h.dd(event.revision),
+                h.dt("Generation"),
+                h.dd(String(event.generation)),
+                h.dt("Source reported by"),
+                h.dd(event.reportedBy),
+              ),
+            ),
+            h.p("Record " + event.sequence + " · ", h.bdi(event.by)),
+          ),
+        ),
+      ),
+    );
+}
+
+function projectAccess(h: Tags, settings: View["settings"]) {
+  if (!settings) return null;
+  const capabilities = [
+    "Compare revisions",
+    ...(settings.canReport ? ["Report sources"] : []),
+    ...(settings.canApprove ? ["Approve"] : []),
+    ...(settings.canSelect ? ["Select"] : []),
+    ...(settings.canVerify ? ["Verify previews"] : []),
+  ];
+  return h.details
+    .class("change-access")
+    .children(
+      h.summary("Your preview permissions"),
+      h.p(capabilities.join(" · ")),
+      h.p(
+        "The site policy sets these permissions. Each revision shows which actions are available now.",
+      ),
+    );
+}
+
 export function comparisonContent(h: Tags, view: View) {
   const { candidates, proposal, reportedBy, scope, selection, sequence } = view;
   const heading =
@@ -289,6 +356,8 @@ export function comparisonContent(h: Tags, view: View) {
       .children(
         h.h2.attr("id", "handover").children("Change handover"),
         selectionRecord(h, selection),
+        decisionTrail(h, view.history),
+        projectAccess(h, view.settings),
         h.p(
           "Share this page or give your agent the Change ID. Each reviewer signs in with their own permissions.",
         ),
@@ -328,7 +397,16 @@ export const comparisonStyle = `
 .change-revision{margin:4px 0 9px}.change-description{white-space:pre-wrap;color:#20221f}.change-prose{white-space:pre-wrap;font:inherit}
 .change-preview,.change-notice{margin:14px 0 10px;padding:12px 14px;border-radius:9px;font-size:14px}
 .change-preview{background:#edf6f1}.change-preview a,.change-preview summary{color:#20573e}.change-preview summary{padding-bottom:0}
-.change-notice{background:#f5f5f1;color:#575c56}
+.change-notice{background:#fff2e6;color:#78340e;border-left:3px solid #d65b14}
+.change-access{margin:12px 0}.change-access summary{font-weight:600;font-size:14px;color:#245b4e}.change-access p{font-size:14px}
+.change-trail{margin:18px 0;border-block:1px solid #dedfd9;padding:16px 0}
+.change-trail ol{padding:0 0 0 8px;list-style:none;margin:12px 0 0}
+.change-trail li{position:relative;padding:0 0 10px 18px;border-left:1px solid #c8d7ce}
+.change-trail li:last-child{padding-bottom:0;border-color:transparent}
+.change-trail li:before{content:"";position:absolute;top:7px;left:-5px;width:9px;height:9px;border-radius:50%;background:#246143}
+.change-trail summary{font-size:15px;font-weight:600;overflow-wrap:anywhere;padding:0}
+.change-trail code{font-size:13px;font-weight:400;margin-left:10px;color:#626761}
+.change-trail p{font-size:13px;margin:2px 0 0}
 .change-blockers{color:#863405;font-size:14px;margin:10px 0 5px}
 .change-action{margin-top:10px}.change-action summary{margin-top:8px;border:1px solid #f4caa7;border-radius:8px;padding:9px 13px;color:#863405;background:#fff2e6;font-weight:600;list-style:none}
 .change-action summary::-webkit-details-marker{display:none}.change-action summary:hover{background:#ffe5cb}.change-action label,.change-action textarea{display:block;width:100%;margin-bottom:8px}

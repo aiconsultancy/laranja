@@ -113,3 +113,81 @@ test("release_handover keeps unauthorised and unavailable snapshots private", as
     error: { code: -32603, message: "Release handover unavailable" },
   });
 });
+
+test("release tools require exact arguments and a current grant before dispatch", async () => {
+  const submitted: unknown[] = [];
+  let allowed = true;
+  const dispatch = (incoming: Request) =>
+    Effect.runPromise(
+      mcp(
+        incoming,
+        Effect.succeed([]),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          allowed: (action) => allowed && action === "promote",
+          run: (command) =>
+            Effect.sync(() => {
+              submitted.push(command);
+              return new Response(null, { status: 409 });
+            }),
+        },
+      ),
+    );
+  const discover = await dispatch(request("tools/list"));
+  expect(await discover.json()).toMatchObject({
+    result: {
+      tools: [
+        { name: "list_previews" },
+        {
+          name: "promote_preview",
+          annotations: { readOnlyHint: false, destructiveHint: true },
+          inputSchema: {
+            required: ["key", "evidence", "candidateHead", "generation"],
+            additionalProperties: false,
+          },
+          outputSchema: { type: "object" },
+        },
+      ],
+    },
+  });
+  const invoke = (args: unknown) =>
+    dispatch(
+      request("tools/call", { name: "promote_preview", arguments: args }),
+    );
+  const valid = { key, evidence, candidateHead, generation: 0 };
+  for (const args of [
+    undefined,
+    { key, evidence, candidateHead },
+    { ...valid, action: "rollback" },
+    { ...valid, actor: "user:owner" },
+    { ...valid, generation: "0" },
+    { ...valid, generation: -1 },
+    { ...valid, generation: 0.1 },
+    { ...valid, key: "invalid" },
+    { ...valid, candidateHead: "invalid" },
+    { ...valid, evidence: "invalid" },
+  ]) {
+    expect(await (await invoke(args)).json()).toMatchObject({
+      error: { code: -32602 },
+    });
+  }
+  for (const args of [{}, { generation: "0" }, valid]) {
+    const invalid = await dispatch(
+      request("tools/call", { name: "rollback_release", arguments: args }),
+    );
+    expect(await invalid.json()).toMatchObject({ error: { code: -32602 } });
+  }
+  allowed = false;
+  expect(await (await invoke(valid)).json()).toMatchObject({
+    error: { code: -32003 },
+  });
+  expect(submitted).toEqual([]);
+  allowed = true;
+  expect(await (await invoke(valid)).json()).toMatchObject({
+    error: { code: -32009 },
+  });
+  expect(submitted).toEqual([{ action: "promote", ...valid }]);
+});

@@ -1,0 +1,5 @@
+{
+  "title": "Review approvals and selections in order",
+  "layout": "side-by-side",
+  "panels": [{ "image": "wide-before.png" }, { "image": "wide-after.png" }]
+}

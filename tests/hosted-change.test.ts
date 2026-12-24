@@ -84,6 +84,7 @@ const rpc = (name: string, args: unknown) => ({
   method: "tools/call",
   params: { name, arguments: args },
 });
+const compareRpc = rpc("compare_change", { changeId });
 const decide = (
   { sequence, review }: typeof Comparison.Type,
   candidateId = alternative.candidateId,
@@ -160,6 +161,24 @@ const publishCandidatePreview = async (
   return { html, ticket, receipt: Receipt.make({ ...report, ...ticket }) };
 };
 
+const recorded = async (send: ReturnType<typeof fixture>["send"]) => {
+  const publisher = await sign("");
+  const { receipt, ticket } = await publishCandidatePreview(send, publisher);
+  expect((await send({ action: "record", receipt }, publisher)).status).toBe(
+    200,
+  );
+  return { receipt, ticket, checker: await sign("check") };
+};
+
+const viewer = {
+  origin: "site-policy",
+  environment: "preview",
+  canReport: false,
+  canApprove: false,
+  canSelect: false,
+  canVerify: false,
+} as const;
+
 const verifyPreview = (
   { sequence, review }: typeof Comparison.Type,
   receipt: typeof Receipt.Type,
@@ -217,12 +236,11 @@ test("an independent verifier attaches a recorded preview to just the reviewed c
 
   const link = `/p/${ticket.key}/`;
   const view = await compare(await call(endpoint + query, undefined, reader));
-  expect(view).toEqual(attached);
-  expect(
-    await compareTool(
-      await call("/p/mcp", rpc("compare_change", { changeId }), reader),
-    ),
-  ).toEqual(view);
+  expect(attached.settings).toEqual({ ...viewer, canVerify: true });
+  expect(view).toEqual({ ...attached, settings: viewer });
+  expect(await compareTool(await call("/p/mcp", compareRpc, reader))).toEqual(
+    view,
+  );
   expect(
     await (await call(dashboard + query, undefined, reader)).text(),
   ).toContain(`href="${link}"`);
@@ -235,18 +253,17 @@ test("an independent verifier attaches a recorded preview to just the reviewed c
     await call(endpoint + query, undefined, reader, true, false),
   );
   expect(legacyView.candidates[0]).not.toHaveProperty("preview");
+  expect(legacyView).not.toHaveProperty("history");
+  expect(legacyView).not.toHaveProperty("settings");
   expect(legacyView.review).toBe(view.review);
+  const approval = { action: "approve", ...decide(legacyView) };
   const approved = await compare(
-    await call(
-      endpoint,
-      { action: "approve", ...decide(legacyView) },
-      owner,
-      true,
-      false,
-    ),
+    await call(endpoint, approval, owner, true, false),
   );
   expect(approved.candidates[0].approvalStatus).toBe("current");
   expect(approved.candidates[0]).not.toHaveProperty("preview");
+  expect(approved).not.toHaveProperty("history");
+  expect(approved).not.toHaveProperty("settings");
   expect(
     (await compare(await call(endpoint + query))).candidates[0].preview,
   ).toEqual(verifiedCandidate.preview);
@@ -275,6 +292,15 @@ test("hosted preview verification requires the independent verifier and an exact
     200,
   );
   const correct = verifyPreview(before, receipt);
+  expect(
+    (
+      await call(
+        endpoint,
+        { ...correct, review: sha("different review") },
+        checker,
+      )
+    ).status,
+  ).toBe(409);
   for (const token of [
     owner,
     publisher,
@@ -313,15 +339,73 @@ test("hosted preview verification requires the independent verifier and an exact
   ).toEqual([]);
 });
 
+test("a verifier cannot attach a preview to unavailable or unchanged source", async () => {
+  const { call, env, send } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const { receipt, checker } = await recorded(send);
+  for (const [expected, candidate] of [
+    { ...alternative, available: false },
+    { ...alternative, revision: alternative.base, generation: 1 },
+  ].entries()) {
+    const report = sync(expected, { ...initial, candidates: [candidate] });
+    const view = await compare(await call(endpoint, report));
+    const verify = verifyPreview(view, receipt);
+    expect((await call(endpoint, verify, checker)).status).toBe(409);
+    expect(await compare(await call(endpoint + query))).toEqual(view);
+  }
+});
+
+test("preview failure reasons agree across clients without exposing a ticket or changing decisions", async () => {
+  const { call, env, send, values } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const { ticket, receipt, checker } = await recorded(send);
+  const start = await compare(await call(endpoint, sync(0)));
+  const command = verifyPreview(start, receipt);
+  const verified = await compare(
+    await call(endpoint, command, checker, true, true, false),
+  );
+  expect(verified).not.toHaveProperty("history");
+  expect(verified).not.toHaveProperty("settings");
+  expect(verified.candidates[0].preview).toMatchObject({
+    status: "verified",
+    ticket,
+  });
+  const approved = await compare(
+    await call(endpoint, { action: "approve", ...decide(verified) }),
+  );
+  expect(approved.history).toMatchObject([{ action: "approve", sequence: 3 }]);
+  for (const [key, reason] of [
+    ["previews/" + ticket.key, "preview-missing"],
+    ["receipts", "receipt-mismatch"],
+    ["assets/" + receipt.artifactDigest, "check-unavailable"],
+  ] as const) {
+    const saved = values.get(key);
+    if (!saved) throw new Error("Missing test fixture " + key);
+    values.delete(key);
+    const failed = await compare(await call(endpoint + query));
+    expect(failed.candidates[0].preview).toEqual({
+      status: "unavailable",
+      reason,
+    });
+    expect(failed.history).toEqual(approved.history);
+    expect(failed.review).toBe(approved.review);
+    expect(failed.candidates[0].approvalStatus).toEqual("current");
+    expect(await compareTool(await call("/p/mcp", compareRpc))).toEqual(failed);
+    const prior = await compare(
+      await call(endpoint + query, undefined, owner, true, true, false),
+    );
+    expect(prior).not.toHaveProperty("history");
+    expect(prior).not.toHaveProperty("settings");
+    expect(prior.candidates[0].preview).toEqual({ status: "unavailable" });
+    values.set(key, saved);
+  }
+  expect(await compare(await call(endpoint + query))).toEqual(approved);
+});
+
 test("a verified preview is withheld after revocation and stays stale when a candidate returns to its old SHA", async () => {
   const { call, env, send } = fixture();
   env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
-  const checker = await sign("check");
-  const publisher = await sign("");
-  const { ticket, receipt } = await publishCandidatePreview(send, publisher);
-  expect((await send({ action: "record", receipt }, publisher)).status).toBe(
-    200,
-  );
+  const { ticket, receipt, checker } = await recorded(send);
   const before = await compare(await call(endpoint, sync(0)));
   const attached = await compare(
     await call(endpoint, verifyPreview(before, receipt), checker),
@@ -330,7 +414,10 @@ test("a verified preview is withheld after revocation and stays stale when a can
 
   env.ACCESS_POLICY = JSON.stringify({ ...hostedPolicy, verifiers: [] });
   const revoked = await compare(await call(endpoint + query));
-  expect(revoked.candidates[0].preview).toEqual({ status: "unavailable" });
+  expect(revoked.candidates[0].preview).toEqual({
+    status: "unavailable",
+    reason: "verifier-revoked",
+  });
   expect(await (await call(dashboard + query)).text()).not.toContain(link);
 
   env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
@@ -378,6 +465,7 @@ test("a human compares and approves a Change in the dashboard and an agent selec
     proposal,
     proposalDigest: initial.proposals[0].proposalDigest,
     sequence: 1,
+    history: [],
     reportedBy: "user:owner",
     candidates: [
       {
@@ -434,9 +522,7 @@ test("a human compares and approves a Change in the dashboard and an agent selec
       { pin: pinFor("footer"), approvalStatus: "missing", nextActions: [] },
     ],
   });
-  const handed = await compareTool(
-    await call("/p/mcp", rpc("compare_change", { changeId }), agent),
-  );
+  const handed = await compareTool(await call("/p/mcp", compareRpc, agent));
   expect(handed).toEqual(agentView);
   const ownerView = await compare(await call(endpoint + query));
   const self = await call(endpoint, { action: "select", ...decide(ownerView) });
@@ -453,6 +539,28 @@ test("a human compares and approves a Change in the dashboard and an agent selec
   );
   const after = await compare(await call(endpoint + query, undefined, agent));
   expect(await compareTool(selected)).toEqual(after);
+  const reviewedPin = {
+    candidateId: alternative.candidateId,
+    reportedBy: "user:owner",
+    revision: alternative.revision,
+    generation: 0,
+  };
+  expect(Schema.encodeSync(Comparison)(after).history).toEqual([
+    {
+      ...reviewedPin,
+      sequence: 2,
+      by: "user:owner",
+      action: "approve",
+      reason: approval.reason,
+    },
+    {
+      ...reviewedPin,
+      sequence: 3,
+      by: "service:bot.access",
+      action: "select",
+      reason: selection.reason,
+    },
+  ]);
   expect(after).toMatchObject({
     sequence: 3,
     selection: {
@@ -553,6 +661,11 @@ test("source movement and live permission changes fence older approval and selec
   );
   expect(reapproved).toMatchObject({
     sequence: 7,
+    history: [
+      { sequence: 2, action: "approve", generation: 0 },
+      { sequence: 3, action: "select", generation: 0 },
+      { sequence: 7, action: "approve", generation: 3 },
+    ],
     selection: { candidateId: "inline", generation: 0, current: false },
     candidates: [
       { approvalStatus: "current", nextActions: ["select"] },
@@ -823,11 +936,27 @@ test("dedicated verifier and runner identities cannot make Change decisions", as
     await call(endpoint, { action: "approve", ...decide(start) }),
   );
   const agent = await sign("");
+  expect(start.settings).toEqual({
+    ...viewer,
+    canApprove: true,
+    canReport: true,
+    canSelect: true,
+  });
+  const inspect = async () =>
+    compare(await call(endpoint + query, undefined, agent));
+  expect((await inspect()).settings).toEqual({ ...viewer, canSelect: true });
   for (const restricted of [
     { runner: "service:bot.access" },
     { verifiers: ["service:bot.access"] },
   ]) {
     env.ACCESS_POLICY = JSON.stringify({ ...hostedPolicy, ...restricted });
+    const restrictedView = await inspect();
+    expect(restrictedView.review).toBe(approved.review);
+    expect(restrictedView.sequence).toBe(approved.sequence);
+    expect(restrictedView.settings).toEqual({
+      ...viewer,
+      canVerify: "verifiers" in restricted,
+    });
     expect(
       (await call(endpoint, { action: "select", ...decide(approved) }, agent))
         .status,
@@ -837,7 +966,7 @@ test("dedicated verifier and runner identities cannot make Change decisions", as
     ...hostedPolicy,
     verifiers: ["user:owner"],
   });
-  const now = await compare(await call(endpoint + query, undefined, agent));
+  const now = await inspect();
   expect(now.candidates[0].approvalStatus).toEqual("revoked");
   expect((await call(endpoint, sync(2))).status).toBe(403);
   env.ACCESS_POLICY = JSON.stringify({
@@ -849,9 +978,7 @@ test("dedicated verifier and runner identities cannot make Change decisions", as
   const prod = await sign("prod");
   for (const path of [endpoint + query, dashboard + query, "/p/"])
     expect((await call(path, undefined, prod)).status).toBe(403);
-  expect(
-    (await call("/p/mcp", rpc("compare_change", { changeId }), prod)).status,
-  ).toBe(403);
+  expect((await call("/p/mcp", compareRpc, prod)).status).toBe(403);
 });
 
 test.serial(
@@ -859,12 +986,7 @@ test.serial(
   async () => {
     const { call, env, send } = fixture();
     env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
-    const publisher = await sign("");
-    const checker = await sign("check");
-    const { receipt, ticket } = await publishCandidatePreview(send, publisher);
-    expect((await send({ action: "record", receipt }, publisher)).status).toBe(
-      200,
-    );
+    const { ticket, receipt, checker } = await recorded(send);
     const before = await compare(await call(endpoint, sync(0)));
     const entered = Promise.withResolvers<string>();
     const resume = Promise.withResolvers<void>();
@@ -889,11 +1011,14 @@ test.serial(
 
       const attached = await compare(await pending);
       expect(attached.sequence).toBe(ChangeSequence.make(before.sequence + 1));
-      expect(attached.candidates[0].preview).toEqual({ status: "unavailable" });
+      expect(attached.candidates[0].preview).toEqual({
+        status: "unavailable",
+        reason: "preview-expired",
+      });
       const reader = await sign("reader");
       expect(
         await compare(await call(endpoint + query, undefined, reader)),
-      ).toEqual(attached);
+      ).toEqual({ ...attached, settings: viewer });
     } finally {
       resume.resolve();
       setSystemTime();

@@ -1,0 +1,5 @@
+{
+  "title": "Explain why a preview link disappeared",
+  "layout": "side-by-side",
+  "panels": [{ "image": "phone-before.png" }, { "image": "phone-after.png" }]
+}
