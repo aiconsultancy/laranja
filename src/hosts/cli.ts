@@ -44,6 +44,7 @@ import {
 } from "./recovery-pair.ts";
 import { Command } from "./release.ts";
 import { RunnerCommand, RunnerStatus, UpdateId } from "./runner.ts";
+import { selectedPreview } from "./selected-preview.ts";
 import { archiveSelf } from "./self-archive.ts";
 import {
   buildPair,
@@ -58,7 +59,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja config get | plan <file.json> | apply <file.json> [--json]\n       laranja events <query.json> [--json]\n       laranja observation get | probe | report <report.json> [--json]\n       laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n> | --verify-candidate <candidate-id> <expected-sequence> <review>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja config get | plan <file.json> | apply <file.json> [--json]\n       laranja events <query.json> [--json]\n       laranja observation get | probe | report <report.json> [--json]\n       laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted preview <proposal.json> <candidate-id> <expected-sequence> <review> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n> | --verify-candidate <candidate-id> <expected-sequence> <review>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   "github-connection":
@@ -517,6 +518,7 @@ const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
 
 const isChange = process.argv[2] === "change";
 const hosted = isChange && process.argv[3] === "hosted";
+const previewsSelection = hosted && process.argv[4] === "preview";
 const verifiesCandidate =
   process.argv[2] === "check-preview" &&
   process.argv.includes("--verify-candidate", 3);
@@ -527,6 +529,20 @@ const hostedInstructions: Partial<typeof instructions> = {
     "Supply a valid native or GitHub Change workspace with one proposal and between one and eight source candidates.",
   release:
     "Cannot confirm the hosted Change. Check LARANJA_ORIGIN, Access and gateway health. Compare the Change before retrying.",
+};
+const selectedInstructions: Partial<typeof instructions> = {
+  static:
+    "The selected root has no committed static site. Review the candidate and site root with the source operator.",
+  candidate:
+    "Check out the exact selected Git revision before publishing this preview.",
+  mismatch:
+    "Check the reviewed proposal file and its digest against the hosted comparison.",
+  proposal:
+    "Supply the original proposal JSON file used for the selected Change.",
+  changed:
+    "Selection changed or could not be confirmed. Check the source, approval and independent selection in the latest comparison. Inspect laranja previews before retrying.",
+  release:
+    "Cannot confirm the selected preview. Check Access and laranja previews before retrying.",
 };
 const verificationInstructions: Partial<typeof instructions> = {
   candidate:
@@ -540,6 +556,7 @@ const selectedCommand = () => {
   if (isProjectCommand(process.argv[2]))
     return projectCommand(process.argv.slice(2));
   if (!isChange) return main(process.argv.slice(2));
+  if (previewsSelection) return selectedPreview(process.argv.slice(5));
   if (hosted) return hostedChangeCommand(process.argv.slice(4));
   if (process.argv[3] === "github")
     return githubChangeCommand(process.argv.slice(4));
@@ -551,6 +568,7 @@ const command = selectedCommand().pipe(
   Effect.catchTag("PlanError", (error) =>
     Console.error(
       projectRecovery(process.argv[2], error.phase) ??
+        (previewsSelection ? selectedInstructions[error.phase] : undefined) ??
         (hosted ? hostedInstructions[error.phase] : undefined) ??
         (verifiesCandidate
           ? verificationInstructions[error.phase]

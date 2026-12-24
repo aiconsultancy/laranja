@@ -358,6 +358,8 @@ export default {
         "src/hosts/artifacts.ts",
         "src/hosts/github-app-http.ts",
         "tests/cloud.test.ts",
+        "tests/selected-preview.test.ts",
+        "tests/selected-preview-refusals.test.ts",
         "tests/github-change-cli.test.ts",
         "tests/github-app.test.ts",
       ],

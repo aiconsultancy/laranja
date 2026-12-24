@@ -395,11 +395,10 @@ export const comparePreview = Effect.fn("cli.comparePreview")(function* (
   );
 });
 
-export const persistent = Effect.fn("preview.persistent")(function* (
+export const publishSite = Effect.fn("preview.publishSite")(function* (
   change: Effect.Success<ReturnType<typeof agreement>>,
   site: Effect.Success<ReturnType<typeof candidate>>,
   automatic: boolean,
-  format: boolean,
 ) {
   const { head, root, files, artifactDigest } = site;
   const report = automatic
@@ -427,6 +426,17 @@ export const persistent = Effect.fn("preview.persistent")(function* (
     css: css ? Buffer.from(css.bytes).toString("base64") : null,
   });
   if (!("key" in ticket)) return yield* failure("release");
+  return { report, ticket };
+});
+
+export const persistent = Effect.fn("preview.persistent")(function* (
+  change: Effect.Success<ReturnType<typeof agreement>>,
+  site: Effect.Success<ReturnType<typeof candidate>>,
+  automatic: boolean,
+  format: boolean,
+) {
+  const { report, ticket } = yield* publishSite(change, site, automatic);
+  const { head, root } = site;
   return yield* Console.log(
     format
       ? yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({

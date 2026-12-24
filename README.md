@@ -20,7 +20,7 @@ You can also [import the same site from the CLI or MCP](docs/automatic-previews.
 
 To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants. Eligible operators can [promote and roll back from MCP](docs/automatic-previews.md#release-from-mcp).
 
-With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection. Open **Decision history** to see who chose which revision. Agents can [resume after a disconnect](docs/hosted-changes.md#resume-change-decisions).
+With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection. Open **Decision history** to see who chose which revision. From a trusted clone, [publish the selected static site](docs/hosted-changes.md#publish-the-selected-site) and pass its private preview to a verifier. Agents can [resume after a disconnect](docs/hosted-changes.md#resume-change-decisions).
 
 Choose **Settings and evidence** to [configure preview reviews](docs/project-config.md) or inspect the [latest external production check](docs/observation.md). From a Change, [wait for an update](docs/watch-events.md) from another person or agent. The same operations are available through the CLI and MCP.
 
