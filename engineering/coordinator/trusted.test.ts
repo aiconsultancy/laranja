@@ -132,13 +132,27 @@ const access = Effect.fnUntraced(function* (
   const run = (who: string, action: string) => post(who, { action, target });
   const status = (who: string, action: string) =>
     run(who, action).pipe(Effect.map((response) => response.status));
-  const approve = Effect.gen(function* () {
-    const reserved = yield* run(agent, "Request");
-    expect(reserved.status).toBe(200);
-    expect(yield* Effect.promise<unknown>(() => reserved.json())).toMatchObject(
-      { actor: agent, delegator: human, result: "reserved" },
+  const accepted = Effect.fnUntraced(function* (
+    who: string,
+    action: "Request" | "Approve" | "Start" | "Cancel",
+    result: "reserved" | "approved" | "executing" | "cancelled",
+  ) {
+    const response = yield* run(who, action);
+    expect(response.status).toBe(200);
+    expect(yield* Effect.promise<unknown>(() => response.json())).toMatchObject(
+      {
+        actor: who,
+        delegator: who === agent ? human : null,
+        operation: target.operation,
+        generation:
+          action === "Start" ? target.generation + 1 : target.generation,
+        result,
+      },
     );
-    expect(yield* status(reviewer, "Approve")).toBe(200);
+  });
+  const approve = Effect.gen(function* () {
+    yield* accepted(agent, "Request", "reserved");
+    yield* accepted(reviewer, "Approve", "approved");
   });
   const untouched = Effect.gen(function* () {
     const bucket = yield* host.bucket;
@@ -167,6 +181,7 @@ const access = Effect.fnUntraced(function* (
     run,
     status,
     approve,
+    accepted,
     untouched,
   };
 });
@@ -183,6 +198,7 @@ test(
               const {
                 post,
                 approve,
+                accepted,
                 untouched,
                 rules,
                 configure,
@@ -216,12 +232,24 @@ test(
               yield* approve;
               expect(yield* status(agent, "Start")).toBe(403);
               expect(yield* status(human, "Request")).toBe(403);
+              const control = yield* host.control;
+              yield* Effect.promise(() => control.delete(scope + "/rules"));
+              expect(yield* status(agent, "Request")).toBe(403);
+              expect(yield* status(runner, "Start")).toBe(403);
+              yield* configure({
+                ...rules,
+                delegations: rules.delegations.map((row) => ({
+                  ...row,
+                  id: "replacement",
+                })),
+              });
+              expect(yield* status(agent, "Request")).toBe(403);
               yield* configure({ ...rules, delegations: [] });
               yield* host.restart;
               expect(yield* status(agent, "Request")).toBe(403);
               expect(yield* status(runner, "Start")).toBe(403);
               yield* untouched;
-              expect(yield* status(human, "Cancel")).toBe(200);
+              yield* accepted(human, "Cancel", "cancelled");
             }),
           keys.jwks,
         );
@@ -244,6 +272,7 @@ test(
                 put,
                 target,
                 approve,
+                accepted,
                 status,
                 untouched,
                 active,
@@ -275,7 +304,7 @@ test(
               expect(yield* status(runner, "Start")).toBe(409);
               yield* untouched;
               yield* put(activeCandidateKey(scope), active);
-              expect(yield* status(runner, "Start")).toBe(200);
+              yield* accepted(runner, "Start", "executing");
               expect(yield* status(agent, "Deliver")).toBe(403);
               yield* put(activeCandidateKey(scope), {
                 ...active,
@@ -305,6 +334,11 @@ test(
                 observedAt: 1,
                 healthy: true,
               };
+              yield* put(scope + "/observation", {
+                ...report,
+                observedAt: (yield* Clock.currentTimeMillis) + 60_000,
+              });
+              expect((yield* post(observer, observe)).status).toBe(409);
               yield* put(scope + "/observation", report);
               expect((yield* post(observer, observe)).status).toBe(409);
               yield* put(scope + "/observation", {
@@ -358,11 +392,17 @@ test(
           yield* withRuntime(
             (host) =>
               Effect.gen(function* () {
-                const { approve, rules, configure, status, untouched } =
-                  yield* access(host, keys);
+                const {
+                  approve,
+                  accepted,
+                  rules,
+                  configure,
+                  status,
+                  untouched,
+                } = yield* access(host, keys);
                 yield* approve;
                 if (phase === "Deliver")
-                  expect(yield* status(runner, "Start")).toBe(200);
+                  yield* accepted(runner, "Start", "executing");
                 const expired = rules.expiries.map((row) =>
                   row.principal === reviewer ? { ...row, expires: 1 } : row,
                 );
@@ -396,13 +436,11 @@ test(
         yield* withRuntime(
           (host) =>
             Effect.gen(function* () {
-              const { rules, configure, status, target } = yield* access(
-                host,
-                keys,
-              );
-              expect(yield* status(human, "Request")).toBe(200);
-              expect(yield* status(reviewer, "Approve")).toBe(200);
-              expect(yield* status(runner, "Start")).toBe(200);
+              const { rules, configure, status, target, accepted } =
+                yield* access(host, keys);
+              yield* accepted(human, "Request", "reserved");
+              yield* accepted(reviewer, "Approve", "approved");
+              yield* accepted(runner, "Start", "executing");
               const live = yield* Schema.decodeEffect(Target)({
                 ...target,
                 generation: 1,
