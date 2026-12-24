@@ -1,0 +1,5 @@
+{
+  "title": "An agent can select the approved revision",
+  "layout": "side-by-side",
+  "panels": [{ "image": "wide-source.png" }]
+}

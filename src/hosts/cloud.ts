@@ -52,7 +52,6 @@ import {
   Recent,
   previewList,
 } from "./release.ts";
-import { RunnerCommand, RunnerStatus, type UpdateId } from "./runner.ts";
 import { SelfManifest, type loadPair } from "./self-build.ts";
 import { observeVersion, readGatewayVersion } from "./verify-self.ts";
 
@@ -981,36 +980,29 @@ export const updateCloud = Effect.fn("update.cloud")(function* () {
 });
 export const updateTransport = transport;
 
-export const runnerCall = (id?: typeof UpdateId.Type) =>
-  connected(
-    Effect.gen(function* () {
-      const { origin, protectedClient } = yield* gatewayConnection();
-      const url = origin + "/p/runner";
-      const request = id
-        ? Req.post(url).pipe(
+export const gatewayControl = Effect.fn("gateway.control")(
+  function* <S extends Schema.Decoder<unknown>>(
+    path: string,
+    schema: S,
+    body?: string,
+  ) {
+    const { origin, protectedClient } = yield* gatewayConnection();
+    const url = origin + path;
+    const request =
+      body === undefined
+        ? Req.get(url)
+        : Req.post(url).pipe(
             Req.setHeader("X-Laranja-Command", "1"),
-            Req.bodyText(
-              yield* Schema.encodeEffect(Schema.fromJsonString(RunnerCommand))({
-                action: "request",
-                id,
-              }),
-              "application/json",
-            ),
-          )
-        : Req.get(url);
-      const response = yield* protectedClient.execute(request);
-      if (response.status === 401 || response.status === 403)
-        return yield* denied();
-      if (response.status !== 200) return yield* bad();
-      const row = yield* Schema.decodeUnknownEffect(RunnerStatus)(
-        yield* response.json,
-        { onExcessProperty: "error" },
-      );
-      if (id && (row?.id !== id || row.phase !== "requested"))
-        return yield* bad();
-      return yield* Schema.encodeEffect(Schema.fromJsonString(RunnerStatus))(
-        row,
-      );
-    }),
-    "release",
-  );
+            Req.bodyText(body, "application/json"),
+          );
+    const response = yield* protectedClient.execute(request);
+    if (response.status === 401 || response.status === 403)
+      return yield* denied();
+    if (response.status === 409) return yield* failed("conflict");
+    if (response.status !== 200) return yield* bad();
+    return yield* Schema.decodeEffect(schema)(yield* response.json, {
+      onExcessProperty: "error",
+    });
+  },
+  (effect) => connected(effect, "release"),
+);

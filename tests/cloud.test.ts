@@ -41,6 +41,7 @@ import {
 } from "../src/hosts/cloud.ts";
 import { Version } from "../src/hosts/gateway-version.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
+import { hostedChangeCommand } from "../src/hosts/hosted-change-cli.ts";
 import { sourceId } from "../src/hosts/import-site.ts";
 import { comparisonJson } from "../src/hosts/preview.ts";
 import { publish } from "../src/hosts/publish.ts";
@@ -60,6 +61,7 @@ import {
   ServiceRoot,
   WorkerName,
 } from "../src/preview-plan/index.ts";
+import { candidate, comparison, decision } from "./hosted-client-fixture.ts";
 import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
 
 const bytes = Buffer.from("bundled");
@@ -76,6 +78,220 @@ const files = [{ name: "index.html", bytes: Buffer.from("site") }] as const;
 const servingVersion = Version.make("11111111-1111-1111-1111-111111111111");
 const previousVersion = Version.make("22222222-2222-2222-2222-222222222222");
 const gatewayOrigin = Origin.make("https://gateway.example.org");
+
+test("hosted Change CLI validates comparison replies and sends the exact protected commands", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "laranja-hosted-change-"));
+  try {
+    const workspace = join(directory, "workspace.json");
+    const pin = comparison.candidates[0].pin;
+    const cleanChange = {
+      scope: comparison.scope,
+      changeId: proposal.changeId,
+      proposals: [{ proposal, proposalDigest: comparison.proposalDigest }],
+      candidates: [candidate],
+      legacyImports: [],
+      evidence: [],
+      selections: [],
+    };
+    writeFileSync(
+      workspace,
+      JSON.stringify({
+        connection: "local fixture only",
+        change: {
+          ...cleanChange,
+          legacyImports: [
+            {
+              scope: comparison.scope,
+              sourceId: "github-" + "f".repeat(24),
+              root: ".",
+            },
+          ],
+          evidence: [
+            {
+              pin,
+              kind: "outcome",
+              detail: "Local note",
+              artifactDigest: null,
+            },
+          ],
+          selections: [
+            { pin, selectedBy: "local-reviewer", reason: "Local decision" },
+          ],
+        },
+      }),
+    );
+    const requests: {
+      method: string | undefined;
+      url: string;
+      body: unknown;
+    }[] = [];
+    const output: unknown[] = [];
+    const logger = await Effect.runPromise(Console.Console);
+    let response: () => Response = () => Response.json(comparison);
+    const mock = Object.assign(
+      async (url: unknown, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("CF-Access-Client-Id")).toBe("fixture.access");
+        expect(headers.get("CF-Access-Client-Secret")).toBe("fixture");
+        expect(init?.redirect).toBe("error");
+        expect(init?.cache).toBe("no-store");
+        const post = init?.method === "POST";
+        expect(headers.get("X-Laranja-Command")).toBe(post ? "1" : null);
+        if (post)
+          expect(headers.get("content-type")).toContain("application/json");
+        requests.push({
+          method: init?.method,
+          url: String(url),
+          body: post ? await new Response(init.body).json() : undefined,
+        });
+        return response();
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const run = (args: readonly string[]) =>
+      hostedChangeCommand(args).pipe(
+        Effect.provideService(
+          Console.Console,
+          new Proxy(logger, {
+            get(target, property, receiver): unknown {
+              if (property === "log")
+                return (...args: unknown[]) => output.push(...args);
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+        ),
+        Effect.provideService(FetchHttpClient.Fetch, mock),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              LARANJA_ORIGIN: gatewayOrigin,
+              LARANJA_CLIENT_ID: "fixture.access",
+              LARANJA_CLIENT_SECRET: "fixture",
+            }),
+          ),
+        ),
+      );
+    const decide = [
+      decision.changeId,
+      decision.candidateId,
+      String(decision.expected),
+      decision.review,
+      decision.reason,
+    ];
+    const approval = {
+      by: "user:admin",
+      reason: decision.reason,
+      revision: pin.revision,
+      generation: pin.generation,
+    };
+    const approved = {
+      ...comparison,
+      sequence: 2,
+      review: "b".repeat(64),
+      candidates: [
+        {
+          ...comparison.candidates[0],
+          approval,
+          approvalStatus: "current",
+          blockers: [],
+          nextActions: ["select"],
+        },
+      ],
+    };
+    const selected = {
+      ...approved,
+      selection: {
+        ...approval,
+        by: "service:bot.access",
+        candidateId: pin.candidateId,
+        current: true,
+      },
+    };
+    const results = [comparison, approved, selected, comparison];
+    const pending = results.slice();
+    response = () => Response.json(pending.shift());
+    for (const command of [
+      ["compare", decision.changeId, "--json"],
+      ["approve", ...decide],
+      ["select", ...decide, "--json"],
+      ["sync", workspace, "0"],
+    ])
+      await Effect.runPromise(run(command));
+    expect(
+      output.map((value) =>
+        Schema.decodeSync(Schema.fromJsonString(Schema.Unknown))(String(value)),
+      ),
+    ).toEqual(results);
+    const endpoint = gatewayOrigin + "/p/change";
+    expect(requests).toEqual([
+      {
+        method: "GET",
+        url: endpoint + "?changeId=" + decision.changeId,
+        body: undefined,
+      },
+      {
+        method: "POST",
+        url: endpoint,
+        body: { ...decision, action: "approve" },
+      },
+      {
+        method: "POST",
+        url: endpoint,
+        body: { ...decision, action: "select" },
+      },
+      {
+        method: "POST",
+        url: endpoint,
+        body: { action: "sync", expected: 0, change: cleanChange },
+      },
+    ]);
+
+    const invalid = await run(["approve", ...decide.slice(0, -2)]).pipe(
+      Effect.flip,
+      Effect.runPromise,
+    );
+    expect(invalid.phase).toBe("arguments");
+    expect(requests).toHaveLength(4);
+    response = () => new Response("private failure detail", { status: 409 });
+    const conflict = await run(["select", ...decide]).pipe(
+      Effect.flip,
+      Effect.runPromise,
+    );
+    expect(conflict.phase).toBe("conflict");
+    expect(requests).toHaveLength(5);
+    response = () =>
+      Response.json({
+        ...comparison,
+        proposal: { ...proposal, changeId: "C-25" },
+      });
+    const mismatch = await run(["compare", decision.changeId]).pipe(
+      Effect.flip,
+      Effect.runPromise,
+    );
+    expect(mismatch.phase).toBe("release");
+    response = () => Response.json({ ...comparison, extra: "unexpected" });
+    const malformed = await run(["compare", decision.changeId]).pipe(
+      Effect.flip,
+      Effect.runPromise,
+    );
+    expect(malformed.phase).toBe("release");
+    for (const result of [
+      comparison,
+      approved,
+      { ...selected, selection: { ...selected.selection, current: false } },
+    ]) {
+      response = () => Response.json(result);
+      const unconfirmed = await run(["select", ...decide]).pipe(
+        Effect.flip,
+        Effect.runPromise,
+      );
+      expect(unconfirmed.phase).toBe("release");
+    }
+    expect(output).toHaveLength(4);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
 
 test("release handover uses a protected GET and validates the shared reply", () =>
   Effect.runPromise(

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { type Brand, Schema } from "effect";
 
+import { ChangeDecision } from "../src/hosts/hosted-change.ts";
 import { Plan, type Snapshot, type plan } from "../src/preview-plan/index.ts";
 
 type Has<T extends string, Value extends Brand.Brand<T>> = Value;
@@ -43,3 +44,28 @@ test("planner values round-trip without brand metadata and reject invalid paths 
     }),
   ).toThrow();
 });
+
+test("hosted Change writes bind distinct sequence and review values", () => {
+  const input: typeof ChangeDecision.Encoded = {
+    changeId: "CH-12",
+    candidateId: "link",
+    action: "approve",
+    reason: "Checked in the browser",
+    expected: 2,
+    review: "b".repeat(64),
+  };
+  const decode = Schema.decodeUnknownSync(ChangeDecision);
+  expect(Schema.encodeSync(ChangeDecision)(decode(input))).toEqual(input);
+  for (const invalid of [
+    { expected: -1 },
+    { expected: 0.1 },
+    { expected: Number.MAX_SAFE_INTEGER + 1 },
+    { review: "bad" },
+    { reason: " " },
+  ])
+    expect(() => decode({ ...input, ...invalid })).toThrow();
+});
+export type ChangeReviewContract = [
+  Has<"ChangeSequence", typeof ChangeDecision.Type.expected>,
+  Has<"ReviewDigest", typeof ChangeDecision.Type.review>,
+];

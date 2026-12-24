@@ -20,6 +20,8 @@ You can also [import the same site from the CLI or MCP](docs/automatic-previews.
 
 To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants.
 
+With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection.
+
 ## Try a local preview plan
 
 Build a standalone CLI from this checkout with Bun 1.5.0. It uses local Git metadata and works without a cloud account or a hosted Git service.
