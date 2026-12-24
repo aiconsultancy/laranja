@@ -25,6 +25,7 @@ import {
 import { verifier } from "./access.ts";
 import {
   dashboard,
+  dashboardEntries,
   releaseError,
   importError,
   importSuccess,
@@ -521,20 +522,18 @@ const serve = Effect.fn("gateway.serve")(function* (
     },
   });
 });
-const dashboardState = Effect.fn("gateway.dashboardState")(function* (
+const readHandover = Effect.fn("gateway.handover")(function* (
   store: Store,
   actor: Actor,
-  entries: typeof Recent.Type,
-  includeEvidence = false,
+  endpoint: URL,
 ) {
+  const entries = yield* active(store);
   const { state } = yield* readState(store);
   const canPromote = actor.allowed("promote");
   const offer = Effect.fn("gateway.offer")(
     function* (receipt: typeof Receipt.Type) {
       if (isCurrentWithEvidence(state, receipt.artifactDigest))
         return blockedPromotion("already-current");
-      if (!canPromote && !includeEvidence)
-        return blockedPromotion("promotion-not-permitted");
       const index = yield* get(store, offerPath(receipt, state.generation));
       if (!index) return blockedPromotion("evidence-missing");
       const id = yield* Schema.decodeEffect(EvidenceId)(yield* read(index));
@@ -559,41 +558,23 @@ const dashboardState = Effect.fn("gateway.dashboardState")(function* (
     },
     Effect.orElseSucceed(() => blockedPromotion("unavailable")),
   );
-  const rows = yield* Effect.forEach(
+  const canRegister = actor.allowed("register");
+  const previews = yield* Effect.forEach(
     entries,
     (receipt) =>
-      offer(receipt).pipe(Effect.map((review) => ({ receipt, review }))),
+      offer(receipt).pipe(
+        Effect.map((review) =>
+          handoverPreview(receipt, endpoint.origin, review, canRegister),
+        ),
+      ),
     { concurrency: 4 },
   );
-  const offers = rows.map(({ review }) => {
-    if ("promotion" in review) return review.promotion;
-    return review.blocker === "unavailable"
-      ? ("unavailable" as const)
-      : undefined;
-  });
-  const canRollback =
+  const rollbackEligible =
     actor.allowed("rollback") &&
     Boolean(state.previous && state.previousEvidence && state.currentEvidence);
-  return { state, offers, canRollback, rows };
-});
-const readHandover = Effect.fn("gateway.handover")(function* (
-  store: Store,
-  actor: Actor,
-  endpoint: URL,
-) {
-  const entries = yield* active(store);
-  const { state, rows, canRollback } = yield* dashboardState(
-    store,
-    actor,
-    entries,
-    true,
-  );
-  const canRegister = actor.allowed("register");
   const result: typeof Handover.Type = {
-    previews: rows.map(({ receipt, review }) =>
-      handoverPreview(receipt, endpoint.origin, review, canRegister),
-    ),
-    production: { ...state, rollbackEligible: canRollback },
+    previews,
+    production: { ...state, rollbackEligible },
     observation: "unknown",
   };
   return result;
@@ -835,17 +816,17 @@ export function gateway(
       return result.status === 303 ? result : releaseError(result.status);
     }
     if (request.method !== "GET") return error(405);
-    const entries = yield* active(env.STORE);
-    if (path === "/p/receipts") return json(entries);
-    const production = allowed("status")
-      ? yield* dashboardState(env.STORE, actor, entries)
-      : undefined;
+    if (path === "/p/receipts") return json(yield* active(env.STORE));
+    const data = canReadReleaseView(actor)
+      ? yield* readHandover(env.STORE, actor, new URL(request.url))
+      : yield* active(env.STORE);
+    const entries = dashboardEntries(data);
     const runner = actor.operator
       ? yield* runnerControl(env.STORE, actor).pipe(
           Effect.orElseSucceed(() => undefined),
         )
       : undefined;
-    return dashboard(entries, production, runner, yield* DateTime.now, {
+    return yield* dashboard(data, runner, yield* DateTime.now, {
       canImport,
       sources: yield* sources(env.STORE, entries),
     });

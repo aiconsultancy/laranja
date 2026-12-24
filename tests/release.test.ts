@@ -511,7 +511,7 @@ test("lookup reuses only live automatic tickets in the same scope and never writ
     artifactDigest: sha("index.html " + sha("a") + "\n"),
     submission: "a".repeat(64),
   };
-  const lookup = async (args = query) => {
+  const lookup = async (args = query): Promise<unknown> => {
     const r = await send(args, bot);
     expect(r.status).toBe(200);
     return r.json();

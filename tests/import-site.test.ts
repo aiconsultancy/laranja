@@ -256,7 +256,7 @@ test("MCP creates the same receipt and private preview reused by the dashboard",
   expect(dashboard.status).toBe(200);
   expect(await dashboard.text()).toContain(path);
   expect(await (await call("/p/receipts")).json()).toEqual([receipt]);
-  const listed = await (
+  const listed: unknown = await (
     await rpc("tools/call", { name: "list_previews" })
   ).json();
   expect(listed).toMatchObject({ result: { structuredContent } });
@@ -290,7 +290,9 @@ test("MCP hides and refuses import calls without preview publishing rights", asy
         ? ["list_previews", "release_handover"]
         : ["list_previews"],
     );
-    const denied = await (await rpc("tools/call", command, token)).json();
+    const denied: unknown = await (
+      await rpc("tools/call", command, token)
+    ).json();
     expect(denied).toMatchObject({ error: { code: -32602 } });
   }
   expect((await rpc("tools/call", command, "")).status).toBe(403);

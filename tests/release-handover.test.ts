@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Schema } from "effect";
 
 import { Handover } from "../src/hosts/handover.ts";
-import { Registered } from "../src/hosts/release.ts";
+import { Command, Registered } from "../src/hosts/release.ts";
 import { fixture, owner, policy, sign, worker } from "./site-fixture.ts";
 
 const path = "/p/handover";
@@ -139,6 +139,23 @@ test("handover reports scope, exact evidence, and unknown observations without a
     blockers: ["promotion-not-permitted"],
     nextActions: ["review-outcome"],
   });
+  const dashboard = await (await call("/p/")).text();
+  const commands = [
+    ...dashboard.matchAll(/name="command" value="([^"]+)"/g),
+  ].map(([, value]) =>
+    Schema.decodeSync(Schema.fromJsonString(Command))(
+      (value ?? "").replaceAll("&quot;", '"'),
+    ),
+  );
+  expect(commands.map((cmd) => Schema.encodeSync(Command)(cmd))).toEqual([
+    { action: "rollback", generation: result.production.generation },
+    ...result.previews.flatMap((entry) =>
+      entry.promotion ? [entry.promotion] : [],
+    ),
+  ]);
+  expect(dashboard).toContain("Awaiting evidence");
+  expect(dashboard).toContain("In production");
+  expect(dashboard).toContain(candidate.register.receipt.head);
   const mcp = await call("/p/mcp", callTool);
   expect(await mcp.json()).toEqual({
     jsonrpc: "2.0",
@@ -158,6 +175,55 @@ test("handover reports scope, exact evidence, and unknown observations without a
       previews: result.previews.map((row) => ({ ...row, outcome: "achieved" })),
     }),
   ).toThrow();
+});
+
+test("the dashboard shows checked evidence without release controls to a production viewer", async () => {
+  const { call, send, verified } = fixture();
+  const live = await verified("live", 0);
+  expect((await send(live.promote)).status).toBe(200);
+  const candidate = await verified("candidate", 1);
+  const viewer = await sign("");
+  const page = await call("/p/", undefined, viewer);
+  expect(page.status).toBe(200);
+  expect(page.headers.get("Cache-Control")).toBe("no-store");
+  const html = await page.text();
+  expect(html).not.toMatch(/<script\b/i);
+  expect(html).not.toContain('id="state"');
+  expect(html).toContain(candidate.register.receipt.head);
+  expect(html).toContain(candidate.promote.evidence);
+  expect(html).toContain(candidate.promote.candidateHead);
+  expect(html).toContain("Promotion not permitted");
+  expect(html).toContain("Review outcome");
+  expect(html).not.toContain("Register evidence");
+  expect(html).not.toContain('name="command"');
+  expect(html).not.toContain("Confirm promotion");
+  const text = html.replaceAll(/<[^>]+>/g, " ").replaceAll(/\s+/g, " ");
+  expect(text).toContain("Health unknown");
+  expect(text).toContain("Outcome unknown");
+});
+
+test("preview-only readers can open a preview without seeing its production handover", async () => {
+  const { call, send, values, verified } = fixture();
+  const live = await verified("live", 0);
+  expect((await send(live.promote)).status).toBe(200);
+  values.delete("previews/" + live.key);
+  const candidate = await verified("candidate", 1);
+  const reader = await sign("reader");
+  const page = await call("/p/", undefined, reader);
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  expect(html).not.toContain("Generation 1");
+  expect(html).not.toContain(live.artifactDigest.slice(0, 16));
+  expect(html).not.toContain(live.promote.evidence);
+  expect(html).not.toContain(candidate.promote.evidence);
+  expect(html).not.toContain(candidate.promote.candidateHead);
+  expect(html).not.toContain("Review outcome");
+  expect(html).not.toContain('name="command"');
+  const preview = "/p/" + candidate.key + "/";
+  expect(html).toContain(`href="${preview}"`);
+  const opened = await call(preview, undefined, reader);
+  expect(opened.status).toBe(200);
+  expect(await opened.text()).toBe("candidate");
 });
 
 test("handover suppresses promotion for unavailable and no longer independent evidence", async () => {
@@ -205,12 +271,17 @@ test("an eligible replacement verifier sees how to repair a revoked proof", asyn
     nextActions: ["review-outcome", "register-evidence"],
   });
   expect(repair.previews[0]?.promotion).toBeUndefined();
-  const viewer = await readHandover(
-    await call(path, undefined, await sign("")),
-  );
+  const reader = await sign("");
+  const viewer = await readHandover(await call(path, undefined, reader));
   expect(viewer.previews[0]?.nextActions).toEqual(["review-outcome"]);
   expect(viewer.previews[0]?.blockers).toEqual(["verifier-not-independent"]);
   expect(viewer.previews[0]?.promotion).toBeUndefined();
+  const dashboard = await (await call("/p/", undefined, verifier)).text();
+  expect(dashboard).toContain("Register evidence");
+  expect(dashboard).not.toContain('name="command"');
+  const readOnly = await (await call("/p/", undefined, reader)).text();
+  expect(readOnly).toContain("Review outcome");
+  expect(readOnly).not.toContain("Register evidence");
   const replaced = await send(candidate.register, verifier);
   expect(replaced.status).toBe(200);
   const proof = Schema.decodeUnknownSync(Registered)(await replaced.json());

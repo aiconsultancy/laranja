@@ -23,7 +23,7 @@ function setup(versionMetadata: unknown, accessPolicy: typeof policy = policy) {
     const response = await worker.fetch(
       new Request("https://example.com/p/gateway-version", {
         method,
-        headers: token ? { "Cf-Access-Jwt-Assertion": token } : undefined,
+        headers: token ? { "Cf-Access-Jwt-Assertion": token } : {},
       }),
       {
         STORE,

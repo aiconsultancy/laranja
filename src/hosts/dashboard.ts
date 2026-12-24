@@ -1,46 +1,294 @@
-import { DateTime, Option, Schema } from "effect";
+import { DateTime, Effect, Option, Schema } from "effect";
+import { Html, HtmlServer } from "effect/ui/html";
 
+import { style } from "./dashboard-style.ts";
 import { GithubRepository } from "./github-site.ts";
-import { type Recent, Receipt, Command, type State } from "./release.ts";
+import { Handover } from "./handover.ts";
+import { Recent, Receipt, Command } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
 
-type Promote = Extract<typeof Command.Type, { action: "promote" }>;
-type Production = {
-  readonly state: typeof State.Type;
-  readonly offers: readonly (Promote | "unavailable" | undefined)[];
-  readonly canRollback: boolean;
-};
+type Preview = (typeof Handover.Type.previews)[number];
+// Keep the experimental Effect UI 4.2.1 tag vocabulary local to these render helpers.
+// oxlint-disable-next-line effecttsgo/experimental-api-usage
+type Tags = Html.Tags<never>;
+type ReleaseAction = Extract<
+  typeof Command.Type,
+  { action: "promote" | "rollback" }
+>;
 function confirmAction(
-  cmd: Promote | Extract<typeof Command.Type, { action: "rollback" }>,
+  h: Tags,
+  cmd: ReleaseAction,
   digest: typeof Receipt.Type.artifactDigest,
 ) {
   const promote = cmd.action === "promote";
-  const action = promote ? "Promote" : "Roll back";
-  const target = promote
-    ? "Replace production with this verified build?"
-    : "Restore the previous release? This consumes the rollback target.";
   const encoded = Schema.encodeOption(Schema.fromJsonString(Command))(cmd);
-  if (Option.isNone(encoded)) return "<p>Release command unavailable.</p>";
-  const command = encoded.value
-    .replaceAll("&", "&amp;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("<", "&lt;");
-  return `<details class="action"><summary>${action}</summary><form method="post" action="/p/">
- <b>${target}</b><dl><dt>Target artefact · SHA-256</dt><dd>${digest}</dd>
- ${promote ? `<dt>Verified candidate</dt><dd>${cmd.candidateHead}</dd><dt>Evidence</dt><dd>${cmd.evidence}</dd>` : ""}</dl>
- <button name="command" value="${command}">Confirm ${promote ? "promotion" : "rollback"}</button></form></details>`;
+  if (Option.isNone(encoded)) return h.p("Release command unavailable.");
+  return h.details.class("action").children(
+    h.summary(promote ? "Promote" : "Roll back"),
+    h.form
+      .attr("method", "post")
+      .attr("action", "/p/")
+      .children(
+        h.b(
+          promote
+            ? "Replace production with this verified build?"
+            : "Restore the previous release? This consumes the rollback target.",
+        ),
+        h.dl(
+          h.dt("Target artefact · SHA-256"),
+          h.dd(digest),
+          promote
+            ? [
+                h.dt("Verified candidate"),
+                h.dd(cmd.candidateHead),
+                h.dt("Evidence"),
+                h.dd(cmd.evidence),
+              ]
+            : null,
+        ),
+        h.button
+          .attr("name", "command")
+          .attr("value", encoded.value)
+          .children(promote ? "Confirm promotion" : "Confirm rollback"),
+      ),
+  );
 }
-function productionPanel({ state, canRollback }: Production) {
-  const { current, previous, generation } = state;
-  const undo =
-    canRollback && previous && state.previousEvidence && state.currentEvidence
-      ? confirmAction({ action: "rollback", generation }, previous)
-      : "";
-  return `<div class="list production"><aside>Production<span>Generation ${generation}</span></aside>
- <article><div class="live"><div><span>${current ? "Live artefact" : "No live release"}</span><code>${current?.slice(0, 16) ?? "Awaiting first promotion"}</code></div>
- ${previous ? `<div><span>Previous artefact</span><code>${previous.slice(0, 16)}</code></div>` : ""}
- ${current ? '<a href="/">Open live ↗</a>' : ""}</div>${undo}</article></div>`;
+function productionPanel(
+  h: Tags,
+  { production, observation }: typeof Handover.Type,
+) {
+  const { current, previous, generation, rollbackEligible } = production;
+  return h.div
+    .class("production list")
+    .children(
+      h.aside(h.h2("Production"), h.span("Generation " + generation)),
+      h.article(
+        h.div
+          .class("live")
+          .children(
+            h.div(
+              h.span(current ? "Live artefact" : "No live release"),
+              h.code(current?.slice(0, 16) ?? "Awaiting first promotion"),
+            ),
+            previous
+              ? h.div(
+                  h.span("Previous artefact"),
+                  h.code(previous.slice(0, 16)),
+                )
+              : null,
+            h.div.class("health").children("Health " + observation),
+            current ? h.a.attr("href", "/").children("Open live ↗") : null,
+          ),
+        current
+          ? h.details
+              .class("lineage")
+              .children(
+                h.summary("Release details"),
+                h.dl(
+                  h.dt("Live artefact · SHA-256"),
+                  h.dd(current),
+                  production.currentEvidence
+                    ? [h.dt("Live evidence"), h.dd(production.currentEvidence)]
+                    : null,
+                  previous
+                    ? [h.dt("Previous artefact · SHA-256"), h.dd(previous)]
+                    : null,
+                  production.previousEvidence
+                    ? [
+                        h.dt("Previous evidence"),
+                        h.dd(production.previousEvidence),
+                      ]
+                    : null,
+                ),
+                h.p("No independent health observation is available."),
+              )
+          : null,
+        rollbackEligible && previous
+          ? confirmAction(h, { action: "rollback", generation }, previous)
+          : null,
+      ),
+    );
 }
+const guidance = {
+  "already-current": "In production",
+  "evidence-missing": "Awaiting evidence",
+  "evidence-mismatch": "Evidence mismatch",
+  "verifier-not-independent": "New verifier needed",
+  "promotion-not-permitted": "Promotion not permitted",
+  unavailable: "Verification unavailable",
+} satisfies Record<Preview["blockers"][number], string>;
+const explanation = {
+  "already-current": "This artefact is already live.",
+  "evidence-missing":
+    "An independent verifier needs to check the candidate for this generation.",
+  "evidence-mismatch":
+    "Check the receipt and generation before requesting fresh evidence.",
+  "verifier-not-independent":
+    "Ask a different eligible verifier to repeat the check.",
+  "promotion-not-permitted": "A production operator can review this evidence.",
+  unavailable:
+    "Refresh to check again. If the problem persists, check the evidence store.",
+} satisfies typeof guidance;
+function receiptPanel(h: Tags, r: typeof Receipt.Type, review?: Preview) {
+  const proof = review?.evidence;
+  const blocker = review?.blockers[0];
+  return h.details
+    .class("receipt")
+    .children(
+      h.summary(review ? "Receipt and evidence" : "Receipt"),
+      blocker ? h.p(explanation[blocker]) : null,
+      h.dl(
+        h.dt("Change"),
+        h.dd(r.changeId + " · v" + r.version),
+        h.dt("Preview key"),
+        h.dd(r.key),
+        h.dt("Git revision"),
+        h.dd(r.head),
+        h.dt("Proposal SHA-256"),
+        h.dd(r.proposalDigest),
+        h.dt("Artefact SHA-256"),
+        h.dd(r.artifactDigest),
+        proof
+          ? [
+              h.dt("Candidate revision"),
+              h.dd(proof.candidateHead),
+              h.dt("Evidence"),
+              h.dd(proof.id),
+            ]
+          : null,
+      ),
+    );
+}
+const Source = Schema.Struct({
+  repository: GithubRepository,
+  refresh: Schema.Boolean,
+});
+function reviewStatus(h: Tags, review: Preview) {
+  const blocker = review.blockers[0];
+  return h.div(
+    h.div
+      .class("review")
+      .children(
+        h.span
+          .class(
+            review.promotion || blocker === "already-current"
+              ? "verified"
+              : "pending",
+          )
+          .children(blocker ? guidance[blocker] : "Verified"),
+        h.span("Outcome " + review.outcome),
+      ),
+    review.nextActions.includes("register-evidence")
+      ? h.p
+          .class("repair")
+          .children(
+            "Register evidence with ",
+            h.code("laranja check-preview"),
+            " and ",
+            h.code("--register-generation"),
+            " using the production generation shown above.",
+          )
+      : null,
+  );
+}
+function previewRow(
+  h: Tags,
+  r: typeof Receipt.Type | Preview,
+  source?: typeof Source.Type | null,
+) {
+  const review = "nextActions" in r ? r : undefined;
+  const offer = review?.promotion;
+  const title = source?.repository ?? r.changeId;
+  const label = review?.nextActions.includes("review-outcome")
+    ? "Review outcome"
+    : "Open preview";
+  const expiry = expiryIso(r);
+  return h.article(
+    h.div.class("row").children(
+      h.div(
+        h.b(h.bdi(title)),
+        source ? null : h.small("v" + r.version),
+        h.p(h.bdi(r.root)),
+      ),
+      h.div(h.span("Preview revision"), h.code(r.head.slice(0, 10))),
+      h.div(
+        h.span("Expires · UTC"),
+        h.time
+          .attr("datetime", expiry)
+          .children(expiry.slice(5, 16).replace("T", " ")),
+      ),
+      h.a
+        .attr("href", "/p/" + r.key + "/")
+        .attr(
+          "aria-label",
+          label + " for " + title + " at " + r.head.slice(0, 10),
+        )
+        .children(label + " ↗"),
+    ),
+    review ? reviewStatus(h, review) : null,
+    receiptPanel(h, r, review),
+    offer ? confirmAction(h, offer, r.artifactDigest) : null,
+    source?.refresh
+      ? h.form
+          .attr("method", "post")
+          .attr("action", "/p/import")
+          .children(
+            h.input
+              .attr("type", "hidden")
+              .attr("name", "repository")
+              .attr("value", source.repository),
+            h.input
+              .attr("type", "hidden")
+              .attr("name", "root")
+              .attr("value", r.root),
+            h.button.class("secondary").children("Create fresh preview"),
+          )
+      : null,
+  );
+}
+const Workspace = Schema.Union([Handover, Recent]);
+export const dashboardEntries = (data: typeof Workspace.Type) =>
+  "previews" in data ? data.previews : data;
+const Props = Schema.Struct({
+  data: Workspace,
+  sources: Source.pipe(Schema.NullOr, Schema.Array),
+  canImport: Schema.Boolean,
+});
+// Effect UI 4.2.1 is experimental. Recheck this server-only boundary on upgrade.
+// oxlint-disable-next-line effecttsgo/experimental-api-usage
+const Status = Html.component({
+  name: "ReleaseStatus",
+  props: Props,
+  model: Schema.Null,
+  message: Schema.Never,
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) => {
+    const { data, sources, canImport } = h.props;
+    const entries = dashboardEntries(data);
+    return h.div(
+      "previews" in data ? productionPanel(h, data) : null,
+      h.div
+        .class("list")
+        .children(
+          h.aside(
+            h.h2("Recent submissions"),
+            h.span(entries.length + " active"),
+          ),
+          entries.length
+            ? entries.map((r, i) => previewRow(h, r, sources[i]))
+            : h.p
+                .class("empty")
+                .children(
+                  canImport
+                    ? "Your first preview will appear here."
+                    : "No active previews. Push to a watched branch, then refresh this page.",
+                ),
+        ),
+    );
+  },
+});
 function escapeHtml(text: string) {
   return text
     .replaceAll("&", "&amp;")
@@ -65,61 +313,6 @@ function expiryIso(r: typeof Receipt.Type) {
     Option.getOrElse(() => ""),
   );
 }
-function row(
-  r: typeof Receipt.Type,
-  production: Production | undefined,
-  index: number,
-  source: typeof GithubRepository.Type | undefined,
-  canRefresh: boolean,
-) {
-  const entry = production?.offers[index];
-  const offer = entry === "unavailable" ? undefined : entry;
-  const live =
-    production?.state.current === r.artifactDigest &&
-    production.state.currentEvidence;
-  const badge = live ? "In production" : offer ? "Verified" : "";
-
-  const root = escapeHtml(r.root);
-  const expiry = expiryIso(r);
-  const title = source ? escapeHtml(source) : r.changeId;
-  return `<article><div class="row"><div><b><bdi>${title}</bdi></b>${source ? "" : `<small>v${r.version}</small>`}${badge ? `<small class="badge">${badge}</small>` : ""}<p><bdi>${root}</bdi></p></div>
- <div><span>Revision</span><code>${r.head.slice(0, 10)}</code></div>
- <div><span>Expires · UTC</span><time datetime="${expiry}">${expiry.slice(5, 16).replace("T", " ")}</time></div>
- <a href="/p/${r.key}/" aria-label="Open preview for ${title} at ${r.head.slice(0, 10)}">Open preview ↗</a></div>
- <details><summary>Receipt</summary><dl><dt>Git revision</dt><dd>${r.head}</dd><dt>Proposal SHA-256</dt><dd>${r.proposalDigest}</dd><dt>Artefact SHA-256</dt><dd>${r.artifactDigest}</dd></dl></details>${entry === "unavailable" ? "<p>Verification unavailable. Refresh to check again.</p>" : ""}${offer ? confirmAction(offer, r.artifactDigest) : ""}${source && canRefresh ? snapshotForm(source, r.root, "Create fresh preview") : ""}</article>`;
-}
-const style = `
-*{box-sizing:border-box}body{margin:0;background:#f8f8f5;color:#20221f;font:15px/1.5 system-ui,sans-serif}
-main{width:min(980px,92%);margin:auto}header,section,aside{display:flex;align-items:center;justify-content:space-between;gap:12px}
-header{height:80px;border-bottom:1px solid #dedfd9;color:#63685f;font-size:13px}
-strong{font-size:21px;letter-spacing:-.7px;color:#1b201c}strong:before{content:"";display:inline-block;width:19px;height:19px;background:#ff721e;border-radius:50% 45% 50% 50%;margin-right:8px;box-shadow:4px -9px 0 -6px #357355}
-section{margin:44px 0 28px}h1{font-size:clamp(26px,4vw,36px);letter-spacing:-.05em;line-height:1.15;margin:0 0 7px}
-p,footer,article span,summary{color:#626761}p{margin:3px 0;overflow-wrap:anywhere}
-a{display:inline-block;font-weight:600;text-align:center;text-decoration:none;color:#222;border:1px solid #d5d6d1;padding:10px 15px;border-radius:9px;font-size:14px;background:white;white-space:nowrap}
-a:hover{border-color:#e56616}.list{background:white;border:1px solid #dedfd9;border-radius:16px;overflow:hidden}
-aside{background:#f1f2ed;font-weight:600;padding:14px 24px;font-size:14px}aside span{color:#246143}
-article,.empty{border-top:1px solid #e4e6df;padding:22px 24px}
-.row{display:grid;grid-template-columns:2fr 1.2fr 1.25fr auto;align-items:center;gap:16px}
-.row a{background:#242824;color:white}.row a:hover{background:#444940}
-b{font-size:17px;overflow-wrap:anywhere}small{margin-left:9px;color:#9e4007;background:#fff0df;padding:2px 6px;border-radius:5px}
-article span{display:block;font-size:13px;margin-bottom:4px}time{font-variant-numeric:tabular-nums}summary{cursor:pointer;font-size:13px;width:fit-content;padding:6px 0}summary:hover{color:#9e4007}
-dl{background:#f7f8f5;padding:12px;margin:0}dt{font-weight:600;font-size:13px}dd,code{font:14px/1.6 monospace;overflow-wrap:anywhere}dd{margin:0 0 9px}footer{margin:22px 0;font-size:13px}
-.production{margin-bottom:20px}.live{display:flex;align-items:center;gap:12px 32px;flex-wrap:wrap}.live a{margin-left:auto}
-.badge{color:#21593c;background:#e6f4eb}.action{margin-top:8px}.action summary,button{font:600 14px system-ui;cursor:pointer;border-radius:8px;padding:11px 16px}
-.action summary{color:#863405;background:#fff2e6;list-style:none;border:1px solid #f4caa7}.action summary:hover{background:#ffe5cb}
-.action[open] summary:after{content:" · Cancel"}
-form{margin-top:12px}form dl{margin:10px 0}button{border:none;background:#a53c06;color:white}button:hover{background:#7a2c04}
-.connect,.result{margin:0 0 24px;padding:24px;border:1px solid #dedfd9;border-radius:16px;background:#fff}
-.connect h2{margin:0 0 5px;font-size:22px;letter-spacing:-.03em;line-height:1.2}.connect p{max-width:62ch}.connect p+p{margin-top:7px}
-.import-fields{display:grid;grid-template-columns:2fr 1fr auto;align-items:end;gap:12px;margin:19px 0}
-.import-fields label{min-width:0;font-size:14px;font-weight:600}.import-fields input{display:block;width:100%;margin-top:5px;border:1px solid #adafa7;border-radius:8px;padding:10px 12px;color:#20221f;font:inherit;font-weight:400;background:#fff}
-.import-fields button{min-height:43px}.secondary{display:inline-block;background:#fff;color:#252924;border:1px solid #d5d6d1}.secondary:hover{background:#f8f8f5;border-color:#e56616}
-.example{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid #e4e6df}.example form{margin:0}.example p{font-size:14px}.example-label{font-size:14px;letter-spacing:0}.example-label:before{content:none}
-.result{margin-top:28px}.result p{margin-bottom:16px}.result dl{margin:18px 0}.result dd:last-child{margin-bottom:0}.links{display:flex;gap:10px;flex-wrap:wrap}.primary{background:#a53c06;color:white;border-color:#a53c06}.primary:hover{background:#7a2c04}
-:where(a,button,input,summary):focus-visible{outline:2px solid #a53c06;outline-offset:3px}
-@media(max-width:680px){.connect,.result{padding:16px}.import-fields{grid-template-columns:1fr;gap:11px}.example{flex-wrap:wrap}.example form,.example button{width:100%}.result{margin-top:20px}}
-@media(max-width:680px){.live a{margin-left:0}section{align-items:flex-start;margin:30px 0 20px}section p{font-size:14px}.row{grid-template-columns:1fr 1fr}.row div:first-child,.row a{grid-column:1/-1}article,aside{padding:16px}header{height:64px}a{padding:10px}summary{padding-top:12px}}
-`;
 function runnerPanel(r: typeof RunnerStatus.Type, time?: DateTime.Utc) {
   if (!r)
     return '<article class="production"><strong>Build runner</strong><p>No update staged.</p></article>';
@@ -176,38 +369,49 @@ type Imports = {
   >;
 };
 
-export function dashboard(
-  entries: typeof Recent.Type,
-  production?: Production,
+export const dashboard = Effect.fn("dashboard.render")(function* (
+  data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
   { canImport, sources }: Imports = { canImport: false, sources: new Map() },
 ) {
-  const shownSources = new Set<string>();
-  const rows = entries.map((r, i) => {
-    const source = sources.get(r);
-    const sourceId = source && `${source.toLowerCase()}/${r.root}`;
-    const canRefresh =
-      canImport && sourceId !== undefined && !shownSources.has(sourceId);
-    if (canRefresh) shownSources.add(sourceId);
-    return row(r, production, i, source, canRefresh);
+  const entries = dashboardEntries(data);
+  const seen = new Set<string>();
+  const origins = entries.map((r) => {
+    const repository = sources.get(r);
+    if (!repository) return null;
+    const id = repository.toLowerCase() + "/" + r.root;
+    const refresh = canImport && !seen.has(id);
+    seen.add(id);
+    return { repository, refresh };
   });
-  const content = entries.length
-    ? rows.join("")
-    : `<p class="empty">${canImport ? "Your first preview will appear here." : "No active previews. Push to a watched branch, then refresh this page."}</p>`;
+  // Serve static markup only. Recheck this experimental renderer on Effect upgrades.
+  // oxlint-disable-next-line effecttsgo/experimental-api-usage
+  const { html, failures } = yield* HtmlServer.renderToHtml(
+    Status,
+    { data, sources: origins, canImport },
+    { budget: 0 },
+  );
+  if (failures.length || !html)
+    return page(
+      "Release status unavailable",
+      '<h1>Release status unavailable</h1><a href="/p/">Refresh</a>',
+      503,
+    );
+  const connect = entries.length
+    ? `<details class="add"><summary>Connect repository</summary>${connectPanel()}</details>`
+    : connectPanel();
   return page(
     "Change previews",
-    `<section><div><h1>Change previews</h1><p>${canImport ? "Open private previews and review the exact revision." : "Review the exact revision before you promote."}</p></div><a href="/p/">Refresh ↻</a></section>
- ${canImport ? connectPanel() : ""}
- ${production ? productionPanel(production) : ""}
+    `<section><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div><a href="/p/">Refresh ↻</a></section>
+ ${canImport ? connect : ""}
+ ${html}
  ${runner === undefined ? "" : runnerPanel(runner, time)}
- <div class="list"><aside>Recent submissions<span>${entries.length} active</span></aside>${content}</div>
  <footer>Last 12 submissions · Links expire 24 hours after issue</footer>`,
     200,
     true,
   );
-}
-
+});
 export function importError(status: number, message: string) {
   return page(
     "Repository connection failed",
