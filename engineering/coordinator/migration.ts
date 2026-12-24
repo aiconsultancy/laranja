@@ -101,8 +101,16 @@ export const checkWriter = Effect.fnUntraced(function* (
     bindings.HANDOVER === undefined &&
     currentHandover(kv) === null &&
     !hasImport(kv)
-  )
+  ) {
+    // A fresh environment requires exclusive ownership. A pilot pointer, even
+    // an empty one, requires the existing handover protocol instead.
+    const pilot = yield* Effect.tryPromise({
+      try: () => bindings.STORE.head(key),
+      catch: conflict,
+    });
+    if (pilot) return yield* Effect.fail(conflict());
     return;
+  }
   const epoch = Schema.decodeUnknownOption(Schema.fromJsonString(Epoch))(
     request.headers.get("X-Laranja-Epoch"),
   );

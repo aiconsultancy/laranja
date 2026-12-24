@@ -6,9 +6,9 @@ Use one operator, one private directory per change and exclusive control of the 
 
 ## Upgrade a site with hosted Changes
 
-The first gateway that records [selected release evidence](hosted-changes.md#promote-the-selected-site) needs a controlled cutover on scoped sites. Earlier writers can admit stale offers and earlier strict readers cannot decode the new proofs. Exclude the offline coordinator from this store. Do not use the routine rolling update below across this boundary.
+Keep one release writer. The [selected site rehearsal](../engineering/coordinator/README.md#selected-site-delivery) uses a dedicated test store. It has no production authority. For an existing installation, preserve its receipts and use the [writer handover](dependency-transition.md#rehearse-handover) before transferring control to the environment coordinator.
 
-Freeze registration and production writes, wait for policy propagation and drain requests. Back up the store and policy. Retire all older writers and rehearse recovery with a compatible gateway before reopening writes. Check that old offers fail, then register fresh evidence for the current selection. The new gateway still accepts a previously admitted legacy proof for rollback. Keep the scope enabled. Removing it reopens the unscoped release path. Once scoped evidence exists, keep a compatible reader for recovery.
+When activating [selected release evidence](hosted-changes.md#promote-the-selected-site), confirm the recovery build can read the stored proofs and enforce selection. Keep the scope enabled. Removing it reopens the unscoped release path.
 
 ## Stage without switching traffic
 

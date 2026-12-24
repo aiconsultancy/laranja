@@ -1,11 +1,12 @@
 import type { R2Bucket, SyncKvStorage } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
+import { changeAuthority } from "../../src/hosts/access.ts";
 import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { authenticate } from "./identity.ts";
 import { Authority, JournalEntry, journalKey } from "./journal.ts";
-import { Delegation, Rules, grant } from "./permissions.ts";
+import { Delegation, Rules, active, grant } from "./permissions.ts";
 import { verifyCandidate } from "./proof.ts";
 
 export const Intent = Schema.Struct({
@@ -181,6 +182,7 @@ function validParticipant(
 export const checkRelease = Effect.fnUntraced(function* (
   kv: SyncKvStorage,
   bucket: R2Bucket,
+  store: R2Bucket,
   session: Session,
 ) {
   const {
@@ -188,12 +190,22 @@ export const checkRelease = Effect.fnUntraced(function* (
     principal,
     rules,
   } = session;
-  const { expires, ...proof } = yield* verifyCandidate(
+  const { expires, selection, ...proof } = yield* verifyCandidate(
     bucket,
     target,
     yield* Clock.currentTimeMillis,
+    rules.policy.changeScope
+      ? { store, actor: changeAuthority(rules.policy, principal) }
+      : undefined,
   ).pipe(Effect.mapError(() => deny(409)));
   const now = yield* current(bucket, session);
+  if (
+    selection &&
+    ![selection.approvedBy, selection.selectedBy, selection.verifiedBy].every(
+      (id) => active(rules, id, now),
+    )
+  )
+    return yield* Effect.fail(deny());
   if (expires <= now || !grant(rules, proof.verifier, "Approve", target, now))
     return yield* Effect.fail(deny());
   const requester =

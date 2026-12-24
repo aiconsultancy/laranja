@@ -51,7 +51,7 @@ const command = Effect.fnUntraced(function* (
     // Checking a historical switch is read-only. Revalidate every side effect
     // independently, including a retry after the desired pointer advanced.
     const recheck = writer.pipe(
-      Effect.andThen(checkRelease(kv, control, session)),
+      Effect.andThen(checkRelease(kv, control, bindings.STORE, session)),
       Effect.asVoid,
     );
     yield* current(control, session);
@@ -78,7 +78,7 @@ const command = Effect.fnUntraced(function* (
     now = yield* current(control, session);
     facts = { _tag: "Cancel" };
   } else {
-    const checked = yield* checkRelease(kv, control, session);
+    const checked = yield* checkRelease(kv, control, bindings.STORE, session);
     now = checked.now;
     switch (action) {
       case "Request":

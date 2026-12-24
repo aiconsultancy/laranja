@@ -13,7 +13,7 @@ import {
   ReleaseError,
   sameReceipt,
 } from "../release/index.ts";
-import type { verifier } from "./access.ts";
+import type { changeAuthority, verifier } from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
@@ -31,6 +31,7 @@ import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
+type ChangeAuthority = ReturnType<typeof changeAuthority>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
 type ValidateReceipt = (
@@ -80,7 +81,7 @@ function follows(previous: typeof Change.Type, incoming: typeof Change.Type) {
 function reviewCandidate(
   state: Journal,
   entry: (typeof Change.Type.candidates)[number],
-  actor: Actor,
+  actor: ChangeAuthority,
   selected: Journal["decisions"][number] | undefined,
 ) {
   const pin = currentCandidatePin(state.snapshot.change, entry.candidateId);
@@ -111,7 +112,7 @@ function reviewCandidate(
 // alternative requires a fresh review, even when both heads are unchanged.
 function approvalState(
   state: Journal,
-  actor: Actor,
+  actor: ChangeAuthority,
   pin: Candidate["pin"],
   last: typeof DecisionEvent.Type | undefined,
   selected: typeof DecisionEvent.Type | undefined,
@@ -136,7 +137,7 @@ function isSelected(
   selected: typeof DecisionEvent.Type | undefined,
   pin: Candidate["pin"],
   last: typeof DecisionEvent.Type | undefined,
-  actor: Actor,
+  actor: ChangeAuthority,
   status: Candidate["approvalStatus"],
 ) {
   return (
@@ -152,7 +153,7 @@ function isSelected(
 }
 
 function actions(
-  actor: Actor,
+  actor: ChangeAuthority,
   entry: (typeof Change.Type.candidates)[number],
   current: boolean,
   approvalStatus: Candidate["approvalStatus"],
@@ -185,7 +186,7 @@ function record({
 }
 
 function journalKey(
-  actor: Actor,
+  actor: Pick<ChangeAuthority, "issuer" | "audience">,
   scope: typeof ChangeScope.Type,
   changeId: typeof ChangeQuery.Type.changeId,
 ) {
@@ -467,7 +468,7 @@ const mismatch = () => ReleaseError.make({ reason: "evidence-mismatch" });
 
 function selectedCheck(
   state: Journal,
-  actor: Actor,
+  actor: ChangeAuthority,
   receipt: typeof Receipt.Type,
 ) {
   const decision = state.decisions.findLast(
@@ -502,7 +503,7 @@ function selectedCheck(
 
 export const releaseSelection = Effect.fn("change.releaseSelection")(function* (
   store: Store,
-  actor: Actor,
+  actor: ChangeAuthority,
   receipt: typeof Receipt.Type,
 ) {
   const scope = actor.changeScope;
