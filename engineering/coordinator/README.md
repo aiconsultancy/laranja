@@ -65,6 +65,14 @@ Accepted commands record actor, optional delegation, assertion expiry and policy
 
 The [restart cases](trusted.test.ts) exercise two teams, revocation after approval and after Start, changed evidence, a withdrawn grant after the desired pointer and an independent observation. A denied write after Start leaves execution open for reconciliation. This includes a signed approval expiring between the pointer and the switch. The private model returns refusals as a reason in the response body. Check the decision as well as the HTTP status. A check cannot recall an in-flight write or atomically lock policy, R2 and a provider together. Production needs a trusted importer and observer, bounded calls, reconciliation of blocked executions and a fenced handover. This trial has no public route or production authority.
 
+## Selected site delivery
+
+Run `bun test selected.test.ts` here. The test uses an isolated R2 store with the gateway as preview publisher and the signed Durable Object as the only release writer. A human approves a candidate, an agent selects it and the verifier registers the preview against a distinct integration revision. The test supplies the integration assertion and observation. It runs the actual gateway handlers and a local provider that records the switched target.
+
+For a policy with `changeScope`, the target must match that organisation and project in production. CONTROL holds the trusted nomination, compatibility decision and time-limited permissions. STORE holds the original evidence, Change journal, active receipt, ticket, reservation and HTML/CSS bundle. The host checks these at reservation, approval, start and before each external write. A saved decision cannot override a changed selection or withdrawn grant. The test checks the desired pointer, one provider switch, the observation and the same plan on every rebuilt D1 row. Recovery verifies retained bytes and proof after a source move. This test does not dispatch a rollback.
+
+Use a fresh store with one release writer. The gateway still records previews and Change decisions. A release pointer appearing there blocks new delivery. The check cannot lock out another process. The handover below covers the unscoped fixture. The unscoped HTML fixture remains for isolated decision tests.
+
 ## Writer handover
 
 Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.

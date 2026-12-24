@@ -1,6 +1,15 @@
 import type { R2Bucket, R2ObjectBody } from "@cloudflare/workers-types";
 import { Effect, Schema, type SchemaAST } from "effect";
 
+import type { changeAuthority } from "../../src/hosts/access.ts";
+import { releaseSelection } from "../../src/hosts/change-coordinator.ts";
+import { validateReceipt, verified } from "../../src/hosts/preview-receipt.ts";
+import {
+  evidenceCodec,
+  evidencePath,
+  sameSelection,
+} from "../../src/hosts/release-evidence.ts";
+import { Bundle } from "../../src/hosts/release.ts";
 import {
   Evidence,
   EvidenceId,
@@ -59,10 +68,7 @@ const decodeActive = Schema.decodeEffect(
   Schema.fromJsonString(ActiveCandidate),
   strict,
 );
-const decodeEvidence = Schema.decodeEffect(
-  Schema.fromJsonString(Evidence),
-  strict,
-);
+const decodeEvidence = Schema.decodeEffect(evidenceCodec, strict);
 const encodeCommand = Schema.encodeEffect(
   Schema.fromJsonString(ReleaseCommand),
   strict,
@@ -163,10 +169,19 @@ export const staticProof = Effect.fnUntraced(function* (body: string) {
 const maxRecordBytes = 64 * 1024;
 const maxArtifactBytes = 2 * 1024 * 1024;
 
-// This rehearsal reads a single HTML artefact. Use the gateway's digest for
-// the same bundle with a null stylesheet.
+// Scoped sites read the gateway's original bytes and live journal in STORE.
+// CONTROL supplies only the trusted integration nomination, never a selection.
+interface HostedSite {
+  readonly store: R2Bucket;
+  readonly actor: ReturnType<typeof changeAuthority>;
+}
 export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
-  function* (bucket: CandidateBucket, target: typeof Target.Type, now: number) {
+  function* (
+    bucket: CandidateBucket,
+    target: typeof Target.Type,
+    now: number,
+    hosted?: HostedSite,
+  ) {
     const { scope } = target;
     const currentBytes = yield* readBytes(
       bucket,
@@ -185,8 +200,10 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
     if (!current.compatible) return yield* failure("incompatible");
 
     const archived = yield* readBytes(
-      bucket,
-      verifiedEvidenceKey(scope, current.evidence),
+      hosted?.store ?? bucket,
+      hosted
+        ? evidencePath(current.evidence)
+        : verifiedEvidenceKey(scope, current.evidence),
       maxRecordBytes,
     );
     if ((yield* hash(archived)) !== current.evidence) return yield* invalid();
@@ -203,15 +220,30 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
 
     const plan = yield* proofPlan(proof, current.evidence);
     if (!samePlan(plan, target.plan)) return yield* invalid();
-    const artifact = yield* readBytes(
-      bucket,
-      staticArtifactKey(scope, current.receipt.artifactDigest),
-      maxArtifactBytes,
-    );
-    const htmlDigest = yield* hash(artifact);
-    const bundleDigest = yield* hash(`index.html ${htmlDigest}\n`);
-    if (bundleDigest !== current.receipt.artifactDigest)
-      return yield* invalid();
+    if (hosted) {
+      const project = hosted.actor.changeScope;
+      if (
+        !project ||
+        scope !==
+          [project.organizationId, project.projectId, "production"].join("/") ||
+        !proof.selection
+      )
+        return yield* invalid();
+      yield* validateReceipt(hosted.store, current.receipt).pipe(
+        Effect.mapError(invalid),
+      );
+    } else {
+      if (proof.selection) return yield* invalid();
+      const artifact = yield* readBytes(
+        bucket,
+        staticArtifactKey(scope, current.receipt.artifactDigest),
+        maxArtifactBytes,
+      );
+      const htmlDigest = yield* hash(artifact);
+      const bundleDigest = yield* hash(`index.html ${htmlDigest}\n`);
+      if (bundleDigest !== current.receipt.artifactDigest)
+        return yield* invalid();
+    }
     // The mutable import may have moved during the two archive reads.
     const latest = yield* readBytes(
       bucket,
@@ -220,20 +252,26 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
     );
     if ((yield* utf8(latest)) !== (yield* utf8(currentBytes)))
       return yield* failure("stale");
-    return { ...proofFact(proof, plan), expires: current.receipt.expires };
+    if (hosted) {
+      const selected = yield* releaseSelection(
+        hosted.store,
+        hosted.actor,
+        current.receipt,
+      ).pipe(Effect.mapError(invalid));
+      if (!selected || !sameSelection(selected, proof.selection))
+        return yield* failure("stale");
+    }
+    return {
+      ...proofFact(proof, plan),
+      expires: current.receipt.expires,
+      ...(proof.selection ? { selection: proof.selection } : {}),
+    };
   },
 );
 
-// The disposable pilot stores base64 bundles and original evidence under
-// gateway keys. Only single-file HTML releases participate in this rehearsal.
-const pilotBundle = Schema.fromJsonString(
-  Schema.Struct({
-    html: Schema.NonEmptyString,
-    css: Schema.Null,
-  }),
-);
-const decodeHtml = Schema.decodeEffect(Schema.Uint8ArrayFromBase64);
-const encodeHtml = Schema.encodeEffect(Schema.Uint8ArrayFromBase64);
+// Recovery checks the previously admitted bytes and immutable proof. It
+// does not require the old preview or its selection to remain active.
+const pilotBundle = Schema.fromJsonString(Bundle);
 export const verifyPilot = Effect.fn("coordinator.verifyPilot")(function* (
   bucket: CandidateBucket,
   pointer: typeof State.Type,
@@ -251,18 +289,9 @@ export const verifyPilot = Effect.fn("coordinator.verifyPilot")(function* (
       Effect.flatMap(Schema.decodeEffect(pilotBundle, strict)),
       Effect.mapError(invalid),
     );
-    const html = yield* decodeHtml(bundle.html).pipe(Effect.mapError(invalid));
-    if (
-      !html.length ||
-      html.length > maxArtifactBytes ||
-      (yield* encodeHtml(html).pipe(Effect.mapError(invalid))) !== bundle.html
-    )
-      return yield* invalid();
-    const htmlDigest = yield* hash(new Uint8Array(html).buffer);
-    if ((yield* hash(`index.html ${htmlDigest}\n`)) !== digest)
-      return yield* invalid();
+    if (!verified(bundle, digest)) return yield* invalid();
     if (id) {
-      const bytes = yield* readBytes(bucket, "verified/" + id, maxRecordBytes);
+      const bytes = yield* readBytes(bucket, evidencePath(id), maxRecordBytes);
       if ((yield* hash(bytes)) !== id) return yield* invalid();
       const evidence = yield* staticProof(yield* utf8(bytes));
       if (

@@ -51,7 +51,7 @@ type TeamGrant = (typeof Policy.Type.grants)[number];
 const validTime = Schema.is(milliseconds);
 const samePlan = Schema.toEquivalence(targetFields.plan);
 
-function active(
+export function active(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,
   now: number,

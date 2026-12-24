@@ -75,6 +75,39 @@ function identity(p: JWTPayload) {
   return;
 }
 
+function grantsFor(policy: typeof Policy.Type, id: typeof Principal.Type) {
+  return policy.grants.filter((g) =>
+    policy.members.some((m) => m.principal === id && m.team === g.team),
+  );
+}
+
+// The caller authenticates the principal. These checks only evaluate policy.
+export function changeAuthority(
+  policy: typeof Policy.Type,
+  principal: typeof Principal.Type,
+) {
+  const reviewer = (id: typeof Principal.Type) =>
+    policy.runner !== id && !policy.verifiers?.includes(id);
+  return {
+    principal,
+    changeScope: policy.changeScope,
+    issuer: policy.issuer,
+    audience: policy.audience,
+    canApproveChange: (id: typeof Principal.Type) =>
+      reviewer(id) && grantsFor(policy, id).some((g) => g.preview === "Admin"),
+    canSelectChange: (id: typeof Principal.Type) =>
+      reviewer(id) && grantsFor(policy, id).some((g) => allows(g, "preview")),
+    canVerify: (id: typeof Principal.Type) => {
+      if (!policy.verifiers?.includes(id)) return false;
+      const grants = grantsFor(policy, id);
+      return (
+        grants.some((g) => allows(g, "register")) &&
+        !grants.some((g) => g.production === "Admin")
+      );
+    },
+  };
+}
+
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
 export const verifier = (options: RemoteJWKSetOptions = {}) => {
@@ -120,31 +153,11 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     const who = yield* Schema.decodeUnknownEffect(Principal)(
       identity(payload),
     ).pipe(Effect.mapError(denied));
-    const grantsFor = (id: typeof Principal.Type) =>
-      policy.grants.filter((g) =>
-        policy.members.some((m) => m.principal === id && m.team === g.team),
-      );
-    const canVerify = (id: typeof Principal.Type) => {
-      if (!policy.verifiers?.includes(id)) return false;
-      const grants = grantsFor(id);
-      return (
-        grants.some((g) => allows(g, "register")) &&
-        !grants.some((g) => g.production === "Admin")
-      );
-    };
-    const reviewer = (id: typeof Principal.Type) =>
-      policy.runner !== id && !policy.verifiers?.includes(id);
-    const grants = grantsFor(who);
+    const authority = changeAuthority(policy, who);
+    const grants = grantsFor(policy, who);
     return {
-      principal: who,
+      ...authority,
       requestOrigin: new URL(request.url).origin,
-      changeScope: policy.changeScope,
-      issuer,
-      audience,
-      canApproveChange: (id: typeof Principal.Type) =>
-        reviewer(id) && grantsFor(id).some((g) => g.preview === "Admin"),
-      canSelectChange: (id: typeof Principal.Type) =>
-        reviewer(id) && grantsFor(id).some((g) => allows(g, "preview")),
       controller:
         policy.runner === who &&
         who.startsWith("service:") &&
@@ -152,11 +165,11 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
       operator:
         policy.runner !== undefined && grants.some((g) => allows(g, "promote")),
       canObserve: (id: typeof Principal.Type) =>
-        canVerify(id) && grantsFor(id).some((g) => allows(g, "status")),
-      canVerify,
+        authority.canVerify(id) &&
+        grantsFor(policy, id).some((g) => allows(g, "status")),
       allowed: (action: Action) =>
         action === "register"
-          ? canVerify(who)
+          ? authority.canVerify(who)
           : grants.some((g) => allows(g, action)),
     };
   });
