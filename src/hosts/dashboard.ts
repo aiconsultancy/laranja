@@ -114,7 +114,7 @@ const guidance = {
   "evidence-missing": "Awaiting evidence",
   "evidence-mismatch": "Evidence mismatch",
   "verifier-not-independent": "New verifier needed",
-  "promotion-not-permitted": "Promotion not permitted",
+  "promotion-not-permitted": "Verified · operator required",
   unavailable: "Verification unavailable",
 } satisfies Record<Preview["blockers"][number], string>;
 const explanation = {
@@ -171,7 +171,9 @@ function reviewStatus(h: Tags, review: Preview) {
       .children(
         h.span
           .class(
-            review.promotion || blocker === "already-current"
+            review.promotion ||
+              blocker === "already-current" ||
+              blocker === "promotion-not-permitted"
               ? "verified"
               : "pending",
           )

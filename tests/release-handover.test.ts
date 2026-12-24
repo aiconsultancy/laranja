@@ -192,7 +192,7 @@ test("the dashboard shows checked evidence without release controls to a product
   expect(html).toContain(candidate.register.receipt.head);
   expect(html).toContain(candidate.promote.evidence);
   expect(html).toContain(candidate.promote.candidateHead);
-  expect(html).toContain("Promotion not permitted");
+  expect(html).toContain('class="verified">Verified · operator required');
   expect(html).toContain("Review outcome");
   expect(html).not.toContain("Register evidence");
   expect(html).not.toContain('name="command"');
@@ -213,6 +213,8 @@ test("preview-only readers can open a preview without seeing its production hand
   expect(page.status).toBe(200);
   const html = await page.text();
   expect(html).not.toContain("Generation 1");
+  expect(html).not.toContain("Health unknown");
+  expect(html).not.toContain('class="production list"');
   expect(html).not.toContain(live.artifactDigest.slice(0, 16));
   expect(html).not.toContain(live.promote.evidence);
   expect(html).not.toContain(candidate.promote.evidence);

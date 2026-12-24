@@ -96,6 +96,24 @@ test("only the latest receipt for each imported folder offers a fresh snapshot",
   expect(denied).not.toContain('action="/p/import"');
 });
 
+test("the dashboard escapes folder names in text and refresh fields", async () => {
+  const entry = Receipt.make({
+    ...receipt,
+    root: Receipt.fields.root.make('research/"R&D"<draft>'),
+  });
+  const repository = GithubRepository.make("example/guide");
+  const response = await dashboard([entry], undefined, undefined, {
+    canImport: true,
+    sources: new Map([[entry, repository]]),
+  });
+  const html = await response.text();
+  expect(html).toContain('<bdi>research/"R&amp;D"&lt;draft&gt;</bdi>');
+  expect(html).toContain(
+    'name="root" value="research/&quot;R&amp;D&quot;&lt;draft&gt;"',
+  );
+  expect(html).not.toContain("<draft>");
+});
+
 test("an import result links to the private preview and shows its source and expiry", async () => {
   const root = Receipt.fields.root.make('examples/welcome"><img src="x">');
   const response = importSuccess(

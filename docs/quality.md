@@ -42,6 +42,8 @@ The pinned Effect HTTP client is marked unstable. Only `src/hosts/cloud.ts`, `sr
 
 Effect 4.2.1 marks its UI APIs experimental. [The dashboard](../src/hosts/dashboard.ts) has three line-specific exceptions to `effecttsgo/experimental-api-usage` for `Html.Tags`, `Html.component` and `HtmlServer.renderToHtml`. These helpers render the script-free release handover on the server. Reassess all three exceptions on each Effect upgrade and remove them when the APIs stabilise. Run `bun test tests/release-handover.test.ts tests/release.test.ts tests/dashboard-import.test.ts tests/runner.test.ts` locally to check visibility, release controls, imports and runner updates.
 
+The gateway fixtures import the Effect UI server renderer, whose public types reference DOM elements. The test TypeScript project includes DOM declarations for this shared import graph. Run browser-dependent checks in a browser. Bun tests and the Worker still run without a browser DOM.
+
 ## Test the merge candidate once
 
 Both required checks remain on protected main. GitHub tests the proposed merge of the PR with its base on open, new commits and reopen. The job verifies both parents and records the tree in the run summary. Strict status checks require an up-to-date branch. Refresh a stale branch before merging. Changes confined to README.md or Markdown under docs/ get the whitespace check only. Unknown paths run the suite. A separate declaration workflow handles edits without restarting tests. There is no push-to-main suite. Keep the required PR rule and strict checks enabled. Manual reruns and reopening a PR can still request another run.
