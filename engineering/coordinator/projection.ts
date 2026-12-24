@@ -28,14 +28,15 @@ const create = `CREATE TABLE IF NOT EXISTS release_history (
   generation INTEGER NOT NULL,
   result TEXT NOT NULL,
   actor TEXT NOT NULL,
+  delegator TEXT,
   plan TEXT NOT NULL,
   PRIMARY KEY (scope, position)
 ) STRICT`;
 const remove = "DELETE FROM release_history WHERE scope = ?";
 const insert = `INSERT INTO release_history
-  (scope, position, operation, generation, result, actor, plan)
-  VALUES (?, ?, ?, ?, ?, ?, ?)`;
-const select = `SELECT position, operation, generation, result, actor, plan
+  (scope, position, operation, generation, result, actor, delegator, plan)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+const select = `SELECT position, operation, generation, result, actor, delegator, plan
   FROM release_history WHERE scope = ? ORDER BY position LIMIT ${projectionLimit + 1}`;
 
 export const rebuild = Effect.fn("projection.rebuild")(function* (
@@ -59,6 +60,7 @@ export const rebuild = Effect.fn("projection.rebuild")(function* (
             row.generation,
             row.result,
             row.actor,
+            row.delegator,
             row.plan,
           ),
         ),

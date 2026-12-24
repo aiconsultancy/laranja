@@ -151,9 +151,10 @@ export const applyProvider = Effect.fn("trialProvider.apply")(function* (
   previous: typeof Target.Type | null,
   target: typeof Target.Type,
   loseReply: boolean,
+  beforeWrite: Effect.Effect<void, Response>,
 ): Effect.fn.Return<
   "applied" | "conflict" | "interrupted",
-  ProviderUnavailable
+  ProviderUnavailable | Response
 > {
   if (
     previous !== null &&
@@ -172,6 +173,7 @@ export const applyProvider = Effect.fn("trialProvider.apply")(function* (
   }).pipe(
     Effect.mapError((cause) => ProviderUnavailable.make({ phase, cause })),
   );
+  yield* beforeWrite;
   const response = yield* providerRequest(namespace, target.scope, phase, {
     method: "POST",
     headers: { "content-type": "application/json" },

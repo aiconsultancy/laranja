@@ -56,13 +56,16 @@ test(
           const sameWinner = yield* encode(second);
           const foreignWinner = yield* encode(foreign);
           const key = pointerKey(first.scope);
-          expect(yield* advance(bucket, null, first, false)).toBe("ready");
+          expect(yield* advance(bucket, null, first, false, Effect.void)).toBe(
+            "ready",
+          );
           expect(
             yield* advance(
               overtake(bucket, key, sameWinner),
               first,
               second,
               false,
+              Effect.void,
             ),
           ).toBe("ready");
           expect(yield* matchesDesired(bucket, second)).toBe(true);
@@ -72,6 +75,7 @@ test(
               second,
               third,
               false,
+              Effect.void,
             ),
           ).toBe("conflict");
           const pointer = yield* Effect.promise(() => bucket.get(key));
@@ -96,7 +100,9 @@ test(
           const bucket = yield* host.bucket;
           const first = yield* target("staging", 1, "plan-a");
           const second = yield* target("staging", 2, "plan-b");
-          expect(yield* advance(bucket, first, second, false)).toBe("conflict");
+          expect(
+            yield* advance(bucket, first, second, false, Effect.void),
+          ).toBe("conflict");
           expect(
             yield* Effect.promise(() => bucket.get(manifestKey(second))),
           ).toBeNull();
@@ -111,6 +117,7 @@ test(
               null,
               first,
               false,
+              Effect.void,
             ),
           ).toBe("conflict");
           const manifest = yield* Effect.promise(() => bucket.get(key));
@@ -121,6 +128,36 @@ test(
           ).toBe(collision);
           expect(
             yield* Effect.promise(() => bucket.get(pointerKey(first.scope))),
+          ).toBeNull();
+        }),
+      ),
+    ),
+  30000,
+);
+
+test(
+  "withdrawn authority after a manifest prevents the pointer write",
+  () =>
+    Effect.runPromise(
+      withRuntime((host) =>
+        Effect.gen(function* () {
+          const bucket = yield* host.bucket;
+          const next = yield* target("staging", 1, "plan-a");
+          const revoked = new Response(null, { status: 403 });
+          const guard = Effect.gen(function* () {
+            const exists = yield* Effect.promise(() =>
+              bucket.get(manifestKey(next)),
+            );
+            if (exists) return yield* Effect.fail(revoked);
+          });
+          expect(
+            yield* Effect.flip(advance(bucket, null, next, false, guard)),
+          ).toBe(revoked);
+          expect(
+            yield* Effect.promise(() => bucket.get(manifestKey(next))),
+          ).not.toBeNull();
+          expect(
+            yield* Effect.promise(() => bucket.get(pointerKey(next.scope))),
           ).toBeNull();
         }),
       ),

@@ -4,7 +4,6 @@ import { bundleDigest, hash } from "../../src/hosts/import-site.ts";
 import {
   decideRelease,
   Evidence,
-  EvidenceId,
   Generation,
   Principal,
   type ReleaseActor,
@@ -16,7 +15,10 @@ import {
 } from "../../src/release/index.ts";
 import { Environment, Scope } from "./environment.ts";
 import { approve, request, type Input } from "./fixture.ts";
+import { staticPlan, staticProof } from "./proof.ts";
 import { snapshot } from "./snapshot.ts";
+
+export { staticPlan, staticProof } from "./proof.ts";
 
 const verifier = Principal.make(approve.actor);
 export const promoter = {
@@ -57,48 +59,6 @@ export const site = Effect.fnUntraced(function* (
 export type Site = Effect.Success<ReturnType<typeof site>>;
 
 type Promote = Extract<typeof ReleaseCommand.Type, { action: "promote" }>;
-export const staticPlan = Effect.fnUntraced(function* (
-  command: Promote,
-  release: typeof Evidence.Type.receipt.artifactDigest,
-) {
-  const encoded = yield* Schema.encodeEffect(
-    Schema.fromJsonString(ReleaseCommand),
-  )(command);
-  return {
-    kind: "static",
-    id: hash(encoded),
-    release,
-    evidence: command.evidence,
-  } satisfies Input["plan"];
-});
-
-// Derive the authorised command independently from the archived bytes.
-export const staticProof = Effect.fnUntraced(function* (bytes: string) {
-  const proof = yield* Schema.decodeEffect(Schema.fromJsonString(Evidence))(
-    bytes,
-    { onExcessProperty: "error" },
-  );
-  const id = EvidenceId.make(hash(bytes));
-  const release = proof.receipt.artifactDigest;
-  const promotion = yield* staticPlan(
-    {
-      action: "promote",
-      key: proof.receipt.key,
-      candidateHead: proof.candidateHead,
-      generation: proof.generation,
-      evidence: id,
-    },
-    release,
-  );
-  return {
-    id,
-    generation: proof.generation,
-    release,
-    verifier: proof.verifier,
-    promotionId: promotion.id,
-  };
-});
-
 export const history = Effect.fnUntraced(function* (
   base:
     | "empty"

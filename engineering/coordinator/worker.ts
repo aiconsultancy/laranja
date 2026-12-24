@@ -5,7 +5,14 @@ import type {
   DurableObjectState,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
-import { DateTime, Effect, Option, Schema, type SchemaAST } from "effect";
+import {
+  Clock,
+  DateTime,
+  Effect,
+  Option,
+  Schema,
+  type SchemaAST,
+} from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
@@ -13,6 +20,7 @@ import { advance, matchesDesired } from "./desired.ts";
 import { Change, Environment, Scope } from "./environment.ts";
 import {
   append,
+  type Authority,
   commandKey,
   JournalEntry,
   Receipt,
@@ -26,7 +34,7 @@ export { TrialProvider } from "./provider.ts";
 
 // Private workerd rehearsal only. The harness supplies trusted facts from the
 // existing histories. Do not export a public fetch handler or bind this in the gateway.
-interface Bindings {
+export interface Bindings {
   STORE: R2Bucket;
   INDEX: D1Database;
   PROVIDER: DurableObjectNamespace;
@@ -55,7 +63,7 @@ const samePointer = Schema.toEquivalence(State);
 const sameCommand = Schema.toEquivalence(Change);
 const failure = (status: number) => new Response(null, { status });
 
-function seed(
+export function seed(
   kv: SyncKvStorage,
   scope: typeof Scope.Type,
   pointer: typeof State.Type,
@@ -85,7 +93,13 @@ function seed(
   return new Response(null, { status: 201 });
 }
 
-function decide(kv: SyncKvStorage, state: typeof model.Type, input: Change) {
+export function decide(
+  kv: SyncKvStorage,
+  state: typeof model.Type,
+  input: Change,
+  authority?: typeof Authority.Type,
+  now = 0,
+) {
   // Admission and rollback compete for one operation ID. Later phases each
   // have one accepted decision. A refusal never consumes an acceptance slot.
   const key = commandKey(input);
@@ -107,7 +121,7 @@ function decide(kv: SyncKvStorage, state: typeof model.Type, input: Change) {
   // a decision-only fixture until it has an independent recovery adapter.
   if (dispatch && input.action._tag === "Rollback") return failure(409);
   const outcome = Environment.predict(state, input, {
-    now: DateTime.makeUnsafe(0),
+    now: DateTime.makeUnsafe(now),
     commandId: key,
   });
   if (outcome._tag === "Rejected")
@@ -123,17 +137,19 @@ function decide(kv: SyncKvStorage, state: typeof model.Type, input: Change) {
     generation: outcome.state.generation,
     operation: input.operation,
   });
-  if (!append(kv, input, receipt)) return failure(500);
+  if (!append(kv, input, receipt, authority)) return failure(500);
   kv.put("state", outcome.state);
   return Response.json(receipt);
 }
 
-function execution(state: Extract<typeof model.Type, { _tag: "executing" }>) {
+export function execution(
+  state: Extract<typeof model.Type, { _tag: "executing" }>,
+) {
   const { scope, operation, generation, plan } = state;
   return Target.make({ scope, operation, generation, plan });
 }
 
-const confirmed = Effect.fnUntraced(function* (
+export const confirmed = Effect.fnUntraced(function* (
   bindings: Bindings,
   target: typeof Target.Type,
 ) {
@@ -142,11 +158,12 @@ const confirmed = Effect.fnUntraced(function* (
   return current.target !== null && sameTarget(current.target, target);
 });
 
-const deliver = Effect.fnUntraced(function* (
+export const deliver = Effect.fnUntraced(function* (
   storage: DurableObjectState["storage"],
   bindings: Bindings,
   state: typeof model.Type,
   message: typeof Message.cases.Deliver.Type,
+  beforeWrite: Effect.Effect<void, Response>,
 ) {
   const { kv } = storage;
   if (kv.get("dispatch") !== true || state._tag !== "executing")
@@ -176,6 +193,7 @@ const deliver = Effect.fnUntraced(function* (
       previous,
       target,
       message.stop === "manifest",
+      beforeWrite,
     );
     if (desired === "conflict") return failure(409);
     if (desired === "interrupted") return failure(503);
@@ -187,10 +205,13 @@ const deliver = Effect.fnUntraced(function* (
     previous,
     target,
     message.stop === "provider",
+    beforeWrite,
   );
   if (provider === "conflict") return failure(409);
   if (provider === "interrupted") return failure(503);
+  const appliedAt = yield* Clock.currentTimeMillis;
   storage.transactionSync(() => {
+    kv.put("appliedAt", appliedAt);
     kv.put("applied", target);
     kv.delete("pending");
   });
@@ -245,7 +266,7 @@ const handle = Effect.fnUntraced(function* (
       }
       return storage.transactionSync(() => decide(kv, state, message.input));
     case "Deliver":
-      return yield* deliver(storage, bindings, state, message);
+      return yield* deliver(storage, bindings, state, message, Effect.void);
     case "Provider":
       return Response.json(yield* readProvider(bindings.PROVIDER, scope));
     case "History":

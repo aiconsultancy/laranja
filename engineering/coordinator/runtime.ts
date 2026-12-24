@@ -23,6 +23,10 @@ export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRunti
 ) {}
 
 export interface CoordinatorRuntime {
+  readonly control: Effect.Effect<
+    Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
+    CoordinatorRuntimeError
+  >;
   readonly provider: Effect.Effect<
     Awaited<ReturnType<Miniflare["getDurableObjectNamespace"]>>,
     CoordinatorRuntimeError
@@ -52,10 +56,14 @@ function attempt<A>(
   });
 }
 
-const bundle = Effect.gen(function* () {
+const bundle = Effect.fnUntraced(function* (trusted: boolean) {
   const result = yield* attempt("bundle", () =>
     Bun.build({
-      entrypoints: [fileURLToPath(new URL("./worker.ts", import.meta.url))],
+      entrypoints: [
+        fileURLToPath(
+          new URL(trusted ? "./trusted.ts" : "./worker.ts", import.meta.url),
+        ),
+      ],
       target: "browser",
       external: ["cloudflare:*", "node:*"],
       format: "esm",
@@ -75,6 +83,7 @@ const binding = "ENVIRONMENT";
 const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   script: string,
   directory: string,
+  jwks?: string,
 ) {
   const runtime = yield* Effect.acquireRelease(
     Effect.try({
@@ -87,11 +96,16 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
             cf: false,
             compatibilityDate: "2026-01-01",
             compatibilityFlags: ["nodejs_compat"],
-            r2Buckets: ["STORE"],
+            r2Buckets: ["STORE", "CONTROL"],
+            bindings: jwks === undefined ? {} : { JWKS: jwks },
             d1Databases: ["INDEX"],
             durableObjects: {
               PROVIDER: { className: "TrialProvider", useSQLite: true },
-              [binding]: { className: "EnvironmentHost", useSQLite: true },
+              [binding]: {
+                className:
+                  jwks === undefined ? "EnvironmentHost" : "TrustedHost",
+                useSQLite: true,
+              },
             },
           }),
           resourcePersistencePath: directory,
@@ -108,6 +122,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
 
 export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
+  jwks?: string,
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(
@@ -117,8 +132,8 @@ export function withRuntime<A, E, R>(
           rm(directory, { force: true, recursive: true }),
         ).pipe(Effect.orDie),
     );
-    const script = yield* bundle;
-    const open = boot(script, directory).pipe(Effect.asSome);
+    const script = yield* bundle(jwks !== undefined);
+    const open = boot(script, directory, jwks).pipe(Effect.asSome);
     const active = yield* ScopedRef.fromAcquire(open);
     const restartLock = yield* Semaphore.make(1);
     const restart = restartLock.withPermit(
@@ -175,6 +190,11 @@ export function withRuntime<A, E, R>(
       database: resources.pipe(
         Effect.flatMap(({ runtime }) =>
           attempt("request", () => runtime.getD1Database("INDEX")),
+        ),
+      ),
+      control: resources.pipe(
+        Effect.flatMap(({ runtime }) =>
+          attempt("request", () => runtime.getR2Bucket("CONTROL")),
         ),
       ),
       bucket: resources.pipe(
