@@ -71,7 +71,7 @@ Run `bun test selected.test.ts` here. The test uses an isolated R2 store with th
 
 For a policy with `changeScope`, the target must match that organisation and project in production. CONTROL holds the trusted nomination, compatibility decision and time-limited permissions. STORE holds the original evidence, Change journal, active receipt, ticket, reservation and HTML/CSS bundle. The host checks these at reservation, approval, start and before each external write. A saved decision cannot override a changed selection or withdrawn grant. The test checks the desired pointer, one provider switch, the observation and the same plan on every rebuilt D1 row. Recovery verifies retained bytes and proof after a source move. This test does not dispatch a rollback.
 
-Use a fresh store with exclusive write access. A release pointer appearing there blocks new delivery. The check cannot lock out another process. Use the handover below for an existing installation. The unscoped HTML fixture remains for isolated decision tests.
+Use a fresh store with one release writer. The gateway still records previews and Change decisions. A release pointer appearing there blocks new delivery. The check cannot lock out another process. The handover below covers the unscoped fixture. The unscoped HTML fixture remains for isolated decision tests.
 
 ## Writer handover
 
