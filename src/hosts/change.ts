@@ -32,6 +32,7 @@ import {
   ArtifactsRepositoryName,
 } from "./artifacts.ts";
 import { sha } from "./build.ts";
+import { CleanupFailed } from "./change-signals.ts";
 import { account } from "./cloud.ts";
 import { agreement, readAgreement } from "./preview.ts";
 
@@ -230,9 +231,26 @@ export const applyNative = Effect.fn("change.apply")(function* (
           }),
         ),
       );
-      yield* client
-        .revoke(grant.id)
-        .pipe(Effect.mapError(() => failed("grant")));
+      // Signal interruption can skip the outer CLI error handler. Emit the
+      // recovery reference inside the mask, before the pending interrupt.
+      yield* client.revoke(grant.id).pipe(
+        Effect.tapError(() =>
+          Effect.gen(function* () {
+            const markFailed = yield* CleanupFailed;
+            yield* markFailed;
+            yield* Console.error(
+              "Token revocation unconfirmed. Verify grant " +
+                grant.id +
+                " on " +
+                repo.name +
+                " (" +
+                repo.id +
+                ") in Artifacts before retrying.",
+            );
+          }),
+        ),
+        Effect.mapError(() => failed("grant")),
+      );
       yield* result;
     }),
   );

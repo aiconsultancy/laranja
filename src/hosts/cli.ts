@@ -480,7 +480,7 @@ const command = (
 
 process.exitCode =
   process.argv[2] === "change"
-    ? await withChangeSignals((signal) =>
-        Effect.runPromiseExit(command, { signal }),
+    ? await withChangeSignals(command, (program, signal) =>
+        Effect.runPromiseExit(program, { signal }),
       )
     : await Effect.runPromise(command);

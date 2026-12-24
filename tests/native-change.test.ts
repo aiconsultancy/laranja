@@ -245,6 +245,11 @@ test("a missing selected ref clears the decision while the other fork stays usab
       const refusal = yield* Effect.flip(applyNative(refreshed, select));
       expect(refusal).toMatchObject({ _tag: "PlanError", phase: "changed" });
       expect(f.calls).toEqual(["fork", "fork"]);
+      const write = yield* Effect.flip(
+        applyNative(refreshed, ["submit", candidate, latest]),
+      );
+      expect(write).toMatchObject({ _tag: "PlanError", phase: "changed" });
+      expect(f.calls).toEqual(["fork", "fork"]);
       const secondId = plan.candidates[1]?.candidateId;
       if (!secondId) throw new Error("Missing second ID");
       yield* Effect.flip(

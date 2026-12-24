@@ -60,7 +60,11 @@ if (args.includes("push")) {
   return { checkout, bin, base, head, started };
 }
 
-function startCommand(root: string, fixture: ReturnType<typeof prepare>) {
+function startCommand(
+  root: string,
+  fixture: ReturnType<typeof prepare>,
+  revocation: "succeeds" | "fails",
+) {
   const revoking = join(root, "revoking");
   const revoked = join(root, "revoked");
   const path = [
@@ -74,13 +78,13 @@ function startCommand(root: string, fixture: ReturnType<typeof prepare>) {
       "--no-env-file",
       "-e",
       `import { readFileSync, writeFileSync } from "node:fs";
-import { Effect, Layer, Redacted, Schema } from ${JSON.stringify(import.meta.resolve("effect"))};
+import { Console, Effect, Layer, Redacted, Schema } from ${JSON.stringify(import.meta.resolve("effect"))};
 import { ArtifactsGitTransport } from ${JSON.stringify(import.meta.resolve("../src/hosts/artifacts-git.ts"))};
-import { ArtifactsClient, ArtifactsRepository } from ${JSON.stringify(import.meta.resolve("../src/hosts/artifacts.ts"))};
+import { ArtifactsClient, ArtifactsError, ArtifactsRepository } from ${JSON.stringify(import.meta.resolve("../src/hosts/artifacts.ts"))};
 import { withChangeSignals } from ${JSON.stringify(import.meta.resolve("../src/hosts/change-signals.ts"))};
 import { applyNative, NativePlan, openNative } from ${JSON.stringify(import.meta.resolve("../src/hosts/change.ts"))};
 import { ProposalRevision } from ${JSON.stringify(import.meta.resolve("../src/preview-plan/index.ts"))};
-const [base, head, started, revoking, revoked] = process.argv.slice(1);
+const [base, head, started, revoking, revoked, revocation] = process.argv.slice(1);
 const proposal = Schema.decodeSync(ProposalRevision)({
   proposal: {
     changeId: "test-signals", version: 1, owner: "owner", intent: "Test push interruption",
@@ -110,6 +114,9 @@ const client = Layer.succeed(ArtifactsClient, {
     if (active) return yield* Effect.die("Git was still running when revocation started");
     writeFileSync(revoking, "pending");
     yield* Effect.sleep("250 millis");
+    if (revocation === "fails") return yield* ArtifactsError.make({
+      operation: "revoke", message: "synthetic private provider detail", status: 503,
+    });
     writeFileSync(revoked, id);
   }),
 });
@@ -117,13 +124,17 @@ const command = openNative(proposal, plan).pipe(
   Effect.flatMap((workspace) => applyNative(workspace, ["submit", "first", head])),
   Effect.provide(Layer.merge(client, ArtifactsGitTransport.layer)),
   Effect.as(0),
+  Effect.catchTag("PlanError", (error) => Console.error(
+    error.phase === "grant" ? "Token revocation unconfirmed. Verify repository tokens in Artifacts before continuing." : error.phase,
+  ).pipe(Effect.as(1))),
 );
-process.exitCode = await withChangeSignals((signal) => Effect.runPromiseExit(command, { signal }));`,
+process.exitCode = await withChangeSignals(command, (program, signal) => Effect.runPromiseExit(program, { signal }));`,
       fixture.base,
       fixture.head,
       fixture.started,
       revoking,
       revoked,
+      revocation,
     ],
     {
       cwd: fixture.checkout,
@@ -157,28 +168,60 @@ async function waitForFile(
 }
 
 test.each([
-  ["SIGINT", "SIGTERM", 130],
-  ["SIGTERM", "SIGINT", 143],
+  ["SIGINT", 130, "succeeds"],
+  ["SIGTERM", 143, "succeeds"],
+  ["SIGINT", 1, "fails"],
+  ["SIGTERM", 1, "fails"],
 ] as const)(
-  "%s stops detached Git and waits for grant revocation",
-  async (signal, second, code) => {
+  "%s stops detached Git and exits %i when grant revocation %s",
+  async (signal, code, revocation) => {
     const root = mkdtempSync(join(tmpdir(), "laranja-change-signal-"));
     try {
       const fixture = prepare(root);
-      const { child, revoking, revoked } = startCommand(root, fixture);
+      const { child, revoking, revoked } = startCommand(
+        root,
+        fixture,
+        revocation,
+      );
       let groupStopped = false;
       try {
         await waitForFile(fixture.started, child);
         child.kill(signal);
         await waitForFile(revoking, child);
         groupStopped = true;
-        child.kill(second);
-        await waitForFile(revoked, child);
-        expect(await child.exited).toBe(code);
-        expect(await child.stderr.text()).toMatch(
-          /^Opening first in laranja-[a-f0-9]+\nCreated laranja-[a-f0-9]+ \(laranja-[a-f0-9]+\)\n$/u,
-        );
-        expect(readFileSync(revoked, "utf8")).toBe(grantId);
+        child.kill(signal === "SIGINT" ? "SIGTERM" : "SIGINT");
+        if (revocation === "succeeds") {
+          await waitForFile(revoked, child);
+          expect(await child.exited).toBe(code);
+          expect(await child.stderr.text()).toMatch(
+            /^Opening first in laranja-[a-f0-9]+\nCreated laranja-[a-f0-9]+ \(laranja-[a-f0-9]+\)\n$/u,
+          );
+          expect(readFileSync(revoked, "utf8")).toBe(grantId);
+        } else {
+          const deadline = Date.now() + 4000;
+          while (child.exitCode === null && Date.now() < deadline) {
+            await Bun.sleep(10);
+          }
+          if (child.exitCode === null) {
+            throw new Error(
+              "Signal fixture did not exit after failed revocation.",
+            );
+          }
+          const outcome = {
+            code: await child.exited,
+            stderr: await child.stderr.text(),
+          };
+          expect(outcome.stderr).toContain(grantId);
+          expect(outcome.code).toBe(code);
+          expect(outcome.stderr).toMatch(/revocation unconfirmed/iu);
+          expect(outcome.stderr).not.toContain("PlanError");
+          expect(outcome.stderr).not.toMatch(/^\s+at /mu);
+          expect(outcome.stderr).not.toContain(
+            "synthetic private provider detail",
+          );
+          expect(outcome.stderr).not.toContain("synthetic-push-token");
+          expect(existsSync(revoked)).toBe(false);
+        }
       } finally {
         if (child.exitCode === null) child.kill("SIGKILL");
         await child.exited;
