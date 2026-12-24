@@ -91,7 +91,8 @@ export function handoverPreview(
   else if (
     canRegister &&
     (review.blocker === "evidence-missing" ||
-      review.blocker === "evidence-mismatch")
+      review.blocker === "evidence-mismatch" ||
+      review.blocker === "verifier-not-independent")
   )
     nextActions.push("register-evidence");
   return {

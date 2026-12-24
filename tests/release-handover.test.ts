@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { Schema } from "effect";
 
 import { Handover } from "../src/hosts/handover.ts";
+import { Registered } from "../src/hosts/release.ts";
 import { fixture, owner, policy, sign, worker } from "./site-fixture.ts";
 
 const path = "/p/handover";
@@ -184,6 +185,40 @@ test("handover suppresses promotion for unavailable and no longer independent ev
   expect(result.previews.every((row) => row.promotion === undefined)).toBe(
     true,
   );
+});
+
+test("an eligible replacement verifier sees how to repair a revoked proof", async () => {
+  const { call, env, send, verified } = fixture();
+  const candidate = await verified("replace proof", 0);
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    verifiers: ["user:replacement"],
+    members: [
+      ...policy.members,
+      { principal: "user:replacement", team: "build" },
+    ],
+  });
+  const verifier = await sign("replacement");
+  const repair = await readHandover(await call(path, undefined, verifier));
+  expect(repair.previews[0]).toMatchObject({
+    blockers: ["verifier-not-independent"],
+    nextActions: ["review-outcome", "register-evidence"],
+  });
+  expect(repair.previews[0]?.promotion).toBeUndefined();
+  const viewer = await readHandover(
+    await call(path, undefined, await sign("")),
+  );
+  expect(viewer.previews[0]?.nextActions).toEqual(["review-outcome"]);
+  const replaced = await send(candidate.register, verifier);
+  expect(replaced.status).toBe(200);
+  const proof = Schema.decodeUnknownSync(Registered)(await replaced.json());
+  expect(proof).not.toEqual({ evidence: candidate.promote.evidence });
+  const operator = await readHandover(await call(path));
+  expect(operator.previews[0]?.promotion).toMatchObject(proof);
+  expect(operator.previews[0]?.nextActions).toEqual([
+    "review-outcome",
+    "promote",
+  ]);
 });
 
 test("handover keeps substituted proof out of a receipt and offers registration only to a verifier", async () => {

@@ -546,7 +546,12 @@ const dashboardState = Effect.fn("gateway.dashboardState")(function* (
         return blockedPromotion("evidence-mismatch");
       const evidence = { id, candidateHead: proof.candidateHead };
       if (!canPromote)
-        return blockedPromotion("promotion-not-permitted", evidence);
+        return blockedPromotion(
+          actor.canVerify(proof.verifier)
+            ? "promotion-not-permitted"
+            : "verifier-not-independent",
+          evidence,
+        );
       const promotion = promotionOffer(state, receipt, id, proof, actor);
       return promotion
         ? { evidence, promotion }
