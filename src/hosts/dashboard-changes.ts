@@ -77,7 +77,7 @@ function proposalPanel(h: Tags, view: View) {
               h.ul(proposal.evidence.map((item) => h.li(item))),
             ),
           ),
-        h.dl(h.dt("Proposal SHA-256"), h.dd(proposalDigest)),
+        h.dl(h.dt("Reported proposal SHA-256"), h.dd(proposalDigest)),
       ),
     );
 }
@@ -257,7 +257,7 @@ export function comparisonContent(h: Tags, view: View) {
         h.p
           .class("change-owner")
           .children(
-            "Reported by ",
+            "Latest report by ",
             h.bdi(reportedBy),
             " · Record ",
             String(sequence),

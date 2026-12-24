@@ -646,8 +646,10 @@ const changeRequest = Effect.fn("gateway.change")(function* (
     const params = yield* form(request, 16384);
     const expected = params.get("expected") ?? "";
     if (params.size !== 6 || !/^[1-9][0-9]*$/.test(expected)) return error(400);
+    const reason = params.get("reason")?.replaceAll("\r\n", "\n");
+    if (!Schema.is(ChangeDecision.fields.reason)(reason)) return error(422);
     const command = Schema.decodeUnknownOption(ChangeDecision)(
-      { ...Object.fromEntries(params), expected: Number(expected) },
+      { ...Object.fromEntries(params), reason, expected: Number(expected) },
       strict,
     );
     if (command._tag === "None") return error(400);
@@ -660,7 +662,8 @@ const changeRequest = Effect.fn("gateway.change")(function* (
       status: 303,
       headers: {
         ...headers,
-        Location: "/p/changes?changeId=" + command.value.changeId,
+        Location:
+          "/p/changes?changeId=" + encodeURIComponent(command.value.changeId),
       },
     });
   }

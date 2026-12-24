@@ -26,6 +26,7 @@ type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
 const decision = Schema.Struct({
   ...DecisionRecord.fields,
+  reportedBy: Principal,
   action: ChangeDecision.fields.action,
   candidateId: CandidateId,
   sequence: ChangeSequence,
@@ -74,13 +75,7 @@ function reviewCandidate(
     (d) => d.action === "approve" && d.candidateId === pin.candidateId,
   );
   const approval = last ? record(last) : null;
-  const approvalStatus = !last
-    ? "missing"
-    : last.generation !== pin.generation || last.revision !== pin.revision
-      ? "stale"
-      : !actor.canApproveChange(last.by)
-        ? "revoked"
-        : "current";
+  const approvalStatus = approvalState(state, actor, pin, last, selected);
   const current =
     entry.available &&
     pin.revision !== pin.base &&
@@ -96,6 +91,31 @@ function reviewCandidate(
       ...permissions,
     } satisfies Candidate,
   };
+}
+
+// A decision consumes the approval. Switching back to a previously selected
+// alternative requires a fresh review, even when both heads are unchanged.
+function approvalState(
+  state: Journal,
+  actor: Actor,
+  pin: Candidate["pin"],
+  last: typeof decision.Type | undefined,
+  selected: typeof decision.Type | undefined,
+): Candidate["approvalStatus"] {
+  if (!last) return "missing";
+  if (last.generation !== pin.generation || last.revision !== pin.revision)
+    return "stale";
+  if (!actor.canApproveChange(last.by)) return "revoked";
+  const used = state.decisions.findLast(
+    (d) => d.action === "select" && d.candidateId === pin.candidateId,
+  );
+  if (
+    used &&
+    used.sequence > last.sequence &&
+    (selected !== used || !actor.canSelectChange(used.by))
+  )
+    return "stale";
+  return "current";
 }
 
 function isSelected(
@@ -202,6 +222,7 @@ const decide = Effect.fn("change.decide")(function* (
   const item = {
     sequence,
     action: input.action,
+    reportedBy: state.reportedBy,
     candidateId,
     generation,
     revision,
@@ -310,7 +331,11 @@ const persist = Effect.fn("change.persist")(function* (
   const encoded = yield* Schema.encodeEffect(codec)(next).pipe(
     Effect.mapError(unavailable),
   );
-  if (new TextEncoder().encode(encoded).length > maximum)
+  // Reserve space to invalidate old pins at the decision limit. The only
+  // variable-length refresh data is eight revisions, counters and reporter.
+  const limit =
+    next.snapshot.expected + 1 === next.sequence ? maximum : maximum - 4096;
+  if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
   const view = yield* compare(next, actor, encoded);
   const saved = yield* Effect.tryPromise({

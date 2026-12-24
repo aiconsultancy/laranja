@@ -132,6 +132,8 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
         !grants.some((g) => g.production === "Admin")
       );
     };
+    const reviewer = (id: typeof Principal.Type) =>
+      policy.runner !== id && !policy.verifiers?.includes(id);
     const grants = grantsFor(who);
     return {
       principal: who,
@@ -139,9 +141,9 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
       issuer,
       audience,
       canApproveChange: (id: typeof Principal.Type) =>
-        grantsFor(id).some((g) => g.preview === "Admin"),
+        reviewer(id) && grantsFor(id).some((g) => g.preview === "Admin"),
       canSelectChange: (id: typeof Principal.Type) =>
-        grantsFor(id).some((g) => allows(g, "preview")),
+        reviewer(id) && grantsFor(id).some((g) => allows(g, "preview")),
       controller:
         policy.runner === who &&
         who.startsWith("service:") &&

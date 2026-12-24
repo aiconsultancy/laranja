@@ -178,6 +178,38 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
       decision.review,
       decision.reason,
     ];
+    const approval = {
+      by: "user:admin",
+      reason: decision.reason,
+      revision: pin.revision,
+      generation: pin.generation,
+    };
+    const approved = {
+      ...comparison,
+      sequence: 2,
+      review: "b".repeat(64),
+      candidates: [
+        {
+          ...comparison.candidates[0],
+          approval,
+          approvalStatus: "current",
+          blockers: [],
+          nextActions: ["select"],
+        },
+      ],
+    };
+    const selected = {
+      ...approved,
+      selection: {
+        ...approval,
+        by: "service:bot.access",
+        candidateId: pin.candidateId,
+        current: true,
+      },
+    };
+    const results = [comparison, approved, selected, comparison];
+    const pending = results.slice();
+    response = () => Response.json(pending.shift());
     for (const command of [
       ["compare", decision.changeId, "--json"],
       ["approve", ...decide],
@@ -185,9 +217,11 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
       ["sync", workspace, "0"],
     ])
       await Effect.runPromise(run(command));
-    expect(output).toEqual(
-      Array.from({ length: 4 }, () => JSON.stringify(comparison)),
-    );
+    expect(
+      output.map((value) =>
+        Schema.decodeSync(Schema.fromJsonString(Schema.Unknown))(String(value)),
+      ),
+    ).toEqual(results);
     const endpoint = gatewayOrigin + "/p/change";
     expect(requests).toEqual([
       {
@@ -241,6 +275,18 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
       Effect.runPromise,
     );
     expect(malformed.phase).toBe("release");
+    for (const result of [
+      comparison,
+      approved,
+      { ...selected, selection: { ...selected.selection, current: false } },
+    ]) {
+      response = () => Response.json(result);
+      const unconfirmed = await run(["select", ...decide]).pipe(
+        Effect.flip,
+        Effect.runPromise,
+      );
+      expect(unconfirmed.phase).toBe("release");
+    }
     expect(output).toHaveLength(4);
   } finally {
     rmSync(directory, { recursive: true });

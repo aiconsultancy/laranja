@@ -477,9 +477,9 @@ export function comparisonError(
       "Change review is stale",
       "Reopen the Change to check the latest revision, approvals and available actions.",
     ],
-    412: [
-      "Change review is stale",
-      "Reopen the Change to check the latest revision, approvals and available actions.",
+    413: [
+      "Change record full",
+      "Ask the operator to preserve this record and open a new Change.",
     ],
     422: [
       "Check the Change decision",

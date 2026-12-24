@@ -50,7 +50,10 @@ export const SyncChange = Schema.Struct({
       change.selections.length === 0 &&
       change.candidates.length > 0 &&
       change.candidates.length <= 8 &&
-      change.candidates.every((c) => c.source !== null),
+      change.candidates.every(
+        ({ source }) =>
+          source?.provider === "artifacts" || source?.provider === "github",
+      ),
   ),
 );
 export const ChangeWrite = Schema.Union([SyncChange, ChangeDecision]);

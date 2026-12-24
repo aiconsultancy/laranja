@@ -475,3 +475,143 @@ test("one candidate needs no alternative and a lost response is safe to reconcil
   ).toBe(409);
   expect(values.size).toBe(1);
 });
+
+test("hosted review supports connected adapters only and each approval authorises one choice", async () => {
+  const { env, call } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const local = {
+    ...alternative,
+    source: { ...alternative.source, provider: "local-git" as const },
+  };
+  expect(
+    (await call(endpoint, sync(0, { ...initial, candidates: [local] }))).status,
+  ).toBe(400);
+  const agent = await sign("");
+  const inspect = async (token = agent) =>
+    compare(await call(endpoint + query, undefined, token));
+  const write = async (action: string, candidateId: string, token: string) =>
+    call(
+      endpoint,
+      { action, ...decide(await inspect(token), candidateId) },
+      token,
+    );
+  await compare(await call(endpoint, sync(0)));
+  for (const id of ["inline", "footer"])
+    await compare(await write("approve", id, owner));
+  for (const id of ["inline", "footer"])
+    await compare(await write("select", id, agent));
+  expect((await write("select", "inline", agent)).status).toBe(409);
+  const pending = await inspect(owner);
+  expect(pending.candidates[0].approvalStatus).toEqual("stale");
+  expect(pending.candidates[0].nextActions).toEqual(["approve"]);
+  await compare(await write("approve", "inline", owner));
+  const current = await compare(await write("select", "inline", agent));
+  expect(current.selection).toMatchObject({
+    candidateId: "inline",
+    current: true,
+  });
+});
+
+test("the decision limit reserves room to invalidate the last approved revision", async () => {
+  const { env, call, values } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const start = await compare(await call(endpoint, sync(0)));
+  await compare(await call(endpoint, { action: "approve", ...decide(start) }));
+  const stored = Array.from(values.entries())[0];
+  if (!stored) throw new Error("Missing Change");
+  const [key, body] = stored;
+  const journal = Schema.decodeSync(
+    Schema.fromJsonString(
+      Schema.Struct({
+        snapshot: Schema.Unknown,
+        reportedBy: Schema.String,
+        sequence: Schema.Number,
+        decisions: Schema.NonEmptyArray(
+          Schema.Record(Schema.String, Schema.Unknown),
+        ),
+      }),
+    ),
+  )(body);
+  const approval = journal.decisions[0];
+  const items = [];
+  let size = body.length;
+  for (let sequence = 1; size < 508 * 1024 - 800; sequence++) {
+    const item = { ...approval, sequence, reason: "a".repeat(900) };
+    size += JSON.stringify(item).length + 1;
+    items.push(item);
+  }
+  const sequence = items.length + 1;
+  values.set(
+    key,
+    JSON.stringify({
+      ...journal,
+      sequence,
+      decisions: [...items, { ...approval, sequence }],
+    }),
+  );
+  const agent = await sign("");
+  const approved = await compare(
+    await call(endpoint + query, undefined, agent),
+  );
+  expect(
+    (
+      await call(
+        endpoint,
+        { action: "select", ...decide(approved), reason: "x".repeat(1024) },
+        agent,
+      )
+    ).status,
+  ).toBe(413);
+  const moved = await compare(
+    await call(
+      endpoint,
+      sync(sequence, {
+        ...initial,
+        candidates: [
+          { ...alternative, revision: "c".repeat(64), generation: 1 },
+          other,
+        ],
+      }),
+    ),
+  );
+  expect(moved.candidates[0].approvalStatus).toEqual("stale");
+});
+
+test("dedicated verifier and runner identities cannot make Change decisions", async () => {
+  const { env, call } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  const start = await compare(await call(endpoint, sync(0)));
+  const approved = await compare(
+    await call(endpoint, { action: "approve", ...decide(start) }),
+  );
+  const agent = await sign("");
+  for (const restricted of [
+    { runner: "service:bot.access" },
+    { verifiers: ["service:bot.access"] },
+  ]) {
+    env.ACCESS_POLICY = JSON.stringify({ ...hostedPolicy, ...restricted });
+    expect(
+      (await call(endpoint, { action: "select", ...decide(approved) }, agent))
+        .status,
+    ).toBe(403);
+  }
+  env.ACCESS_POLICY = JSON.stringify({
+    ...hostedPolicy,
+    verifiers: ["user:owner"],
+  });
+  const now = await compare(await call(endpoint + query, undefined, agent));
+  expect(now.candidates[0].approvalStatus).toEqual("revoked");
+  expect((await call(endpoint, sync(2))).status).toBe(403);
+  env.ACCESS_POLICY = JSON.stringify({
+    ...hostedPolicy,
+    members: policy.members.filter(
+      (m) => m.principal !== "user:prod" || m.team === "prod",
+    ),
+  });
+  const prod = await sign("prod");
+  for (const path of [endpoint + query, dashboard + query, "/p/"])
+    expect((await call(path, undefined, prod)).status).toBe(403);
+  expect(
+    (await call("/p/mcp", rpc("compare_change", { changeId }), prod)).status,
+  ).toBe(403);
+});

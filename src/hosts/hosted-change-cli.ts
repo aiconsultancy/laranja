@@ -61,6 +61,35 @@ const prepareWrite = Effect.fn("cli.hostedChangeWrite")(function* (
   }).pipe(Effect.mapError(invalid));
 });
 
+function confirms(
+  input: typeof ChangeDecision.Type,
+  result: typeof Comparison.Type,
+) {
+  const row = result.candidates.find(
+    (c) => c.pin.candidateId === input.candidateId,
+  );
+  if (
+    !row ||
+    result.sequence !== input.expected + 1 ||
+    result.review === input.review ||
+    row.approvalStatus !== "current"
+  )
+    return false;
+  const record = input.action === "approve" ? row.approval : result.selection;
+  if (
+    !record ||
+    record.reason !== input.reason ||
+    record.generation !== row.pin.generation ||
+    record.revision !== row.pin.revision
+  )
+    return false;
+  return (
+    input.action === "approve" ||
+    (result.selection?.current &&
+      result.selection.candidateId === input.candidateId)
+  );
+}
+
 export const hostedChangeCommand = Effect.fn("cli.hostedChange")(function* (
   args: readonly string[],
 ) {
@@ -87,6 +116,8 @@ export const hostedChangeCommand = Effect.fn("cli.hostedChange")(function* (
           Comparison,
         );
   if (result.proposal.changeId !== changeId) return yield* failed("release");
+  if (Schema.is(ChangeDecision)(input) && !confirms(input, result))
+    return yield* failed("release");
   const output = yield* Schema.encodeEffect(Schema.fromJsonString(Comparison))(
     result,
   ).pipe(Effect.mapError(() => failed("output")));
