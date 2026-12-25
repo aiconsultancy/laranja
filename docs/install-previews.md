@@ -159,7 +159,7 @@ On a site with verified promotion enabled, set `enable_coordinator_observer = tr
 
 Deliver the sensitive `observer_credentials` output directly to the independent observer's secret store. Keep it separate from the runner, verifier and operator. Never print it in CI. The observer can authenticate to Access and has no team grants. In the coordinator's CONTROL rules, set `observer` to `service:<client_id>` and give that principal exactly one future expiry in Unix milliseconds bounded by the token lifetime. Exclude it from delegations, runner and verifier assignments. Check that release status is denied. [Verify observation separately](../engineering/coordinator/README.md#independent-production-observation) before relying on health. Provisioning a token alone does not establish health or transfer release ownership.
 
-Before disabling verified promotion, revoke the observer in CONTROL. Set `enable_coordinator_observer = false` and `retain_observer_token = true` together and apply the reviewed detachment. Verify Access denies the old identity and the reader still works. Then clear `retain_observer_token` and apply the deletion. Avoid re-enabling with a retained token, which would restore the same identity.
+When retiring the observer, follow both steps even if verified promotion stays enabled. Revoke the observer in CONTROL first. Set `enable_coordinator_observer = false` and `retain_observer_token = true` together and apply the reviewed detachment. Verify Access denies the old identity and the reader still works. Then clear `retain_observer_token` and apply the deletion. Avoid re-enabling with a retained token, which would restore the same identity.
 
 ## Disable verified promotion
 
