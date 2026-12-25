@@ -366,6 +366,8 @@ const validRecovery = (
   digest: typeof Lease.Type.digest,
   plan: Update,
 ) => !rollback || digest === plan.recoveryDigest;
+const samePreflight = Schema.toEquivalence(GatewayPreflight);
+
 // A coordinated promotion needs a direct human Access session. The Access
 // client sends only its cookie. The provider client keeps its bearer token.
 export const gatewayPreflight = Effect.fn("update.preflight")(function* (
@@ -373,12 +375,23 @@ export const gatewayPreflight = Effect.fn("update.preflight")(function* (
   digest: typeof approval.Type,
 ) {
   if (!installed.bindings.some(isCoordinator)) return;
+  const binding = installed.bindings.find((entry) => entry.name === scope);
+  if (!binding) return yield* fail();
   yield* Config.Redacted("LARANJA_ACCESS_JWT");
+  const expected = GatewayPreflight.make({
+    kind: "gateway",
+    approval: digest,
+    origin: yield* Config.schema(
+      GatewayPreflight.fields.origin,
+      "LARANJA_ORIGIN",
+    ),
+    scope: binding.text,
+  });
   const body = yield* Schema.encodeEffect(
     Schema.fromJsonString(GatewayPreflight),
-  )({ kind: "gateway", approval: digest });
+  )(expected);
   const reply = yield* gatewayControl("/p/platform", GatewayPreflight, body);
-  if (reply.approval !== digest) return yield* fail();
+  if (!samePreflight(expected, reply)) return yield* fail();
 }, Effect.mapError(fail));
 
 const change = Effect.fn("update.change")(function* (

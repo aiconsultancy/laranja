@@ -75,6 +75,8 @@ const observed = {
 export const GatewayPreflight = Schema.Struct({
   kind: Schema.Literal("gateway"),
   approval,
+  origin: Origin,
+  scope: ProductionEnvironment,
 });
 export const PlatformApproval = Schema.Struct({
   target: PlatformTarget,

@@ -5,6 +5,7 @@ import type {
 import { Clock, DateTime, Effect, Schema } from "effect";
 
 import { changeAuthority } from "../../src/hosts/access.ts";
+import { releaseSelection } from "../../src/hosts/change-coordinator.ts";
 import {
   GatewayPreflight,
   PlatformActivation,
@@ -15,7 +16,11 @@ import {
   verifyPlatformActivation,
   verifyPlatformEvidence,
 } from "../../src/hosts/platform-evidence.ts";
-import { evidencePath } from "../../src/hosts/release-evidence.ts";
+import {
+  evidenceCodec,
+  evidencePath,
+  sameSelection,
+} from "../../src/hosts/release-evidence.ts";
 import {
   readRunnerStatus,
   RunnerStatus,
@@ -46,7 +51,11 @@ const samePlatform = Schema.toEquivalence(PlatformTarget);
 const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
 const Preflight = Schema.Union([
   GatewayPreflight,
-  Schema.Struct({ kind: Schema.Literal("runner"), id: UpdateId }),
+  Schema.Struct({
+    kind: Schema.Literal("runner"),
+    id: UpdateId,
+    origin: GatewayPreflight.fields.origin,
+  }),
 ]);
 
 function settled(ctx: DurableObjectState) {
@@ -145,47 +154,63 @@ const selectedRelease = Effect.fnUntraced(function* (
     version,
     yield* Clock.currentTimeMillis,
   );
+  const actor = changeAuthority(rules.policy, requester);
   const proof = yield* verifyCandidate(
     bindings.CONTROL,
     base,
     yield* Clock.currentTimeMillis,
     {
       store: bindings.STORE,
-      actor: changeAuthority(rules.policy, requester),
+      actor,
     },
   );
-  const report = yield* Schema.decodeEffect(Schema.fromJsonString(Report))(
-    (yield* control("observation")).text,
+  const { receipt } = yield* Schema.decodeEffect(evidenceCodec)(
+    original.text,
     strict,
   );
-  if (
-    (yield* control("platform/approval")).version !== approvalRecord.version ||
-    (yield* control("rules")).version !== policy.version
-  )
-    return yield* Effect.fail(conflict());
-  const now = yield* Clock.currentTimeMillis;
-  const authority = signedObservation(kv, rules, applied, report, now);
-  const selection = proof.selection;
-  if (
-    !selection ||
-    proof.expires <= now ||
-    ![selection.approvedBy, selection.selectedBy, selection.verifiedBy].every(
-      (id) => active(rules, id, now),
-    ) ||
-    !report.healthy ||
-    !authority ||
-    authority.policyVersion !== version ||
-    authority.expires <= now
-  )
-    return yield* Effect.fail(conflict());
-  const check = (action: Parameters<typeof participant>[1]) =>
-    participant(kv, action, base, rules, version, now);
-  if ((yield* check("Request")) !== requester)
-    return yield* Effect.fail(conflict());
-  yield* check("Start");
-  if ((yield* check("Approve")) !== proof.verifier)
-    return yield* Effect.fail(conflict());
-  return { expected, approved };
+  const recheck = Effect.gen(function* () {
+    const report = yield* Schema.decodeEffect(Schema.fromJsonString(Report))(
+      (yield* control("observation")).text,
+      strict,
+    );
+    if (
+      (yield* control("platform/approval")).version !==
+        approvalRecord.version ||
+      (yield* control("rules")).version !== policy.version
+    )
+      return yield* Effect.fail(conflict());
+    // Check the mutable Change journal last, after all status and authority
+    // reads. Reuse the verified receipt without downloading its bundle again.
+    const selected = yield* releaseSelection(bindings.STORE, actor, receipt);
+    const live = settled(ctx);
+    const now = yield* Clock.currentTimeMillis;
+    const authority = signedObservation(kv, rules, applied, report, now);
+    const selection = proof.selection;
+    if (
+      !live ||
+      !sameTarget(live, applied) ||
+      !selection ||
+      !sameSelection(selection, selected) ||
+      proof.expires <= now ||
+      ![selection.approvedBy, selection.selectedBy, selection.verifiedBy].every(
+        (id) => active(rules, id, now),
+      ) ||
+      !report.healthy ||
+      !authority ||
+      authority.policyVersion !== version ||
+      authority.expires <= now
+    )
+      return yield* Effect.fail(conflict());
+    const check = (action: Parameters<typeof participant>[1]) =>
+      participant(kv, action, base, rules, version, now);
+    if ((yield* check("Request")) !== requester)
+      return yield* Effect.fail(conflict());
+    yield* check("Start");
+    if ((yield* check("Approve")) !== proof.verifier)
+      return yield* Effect.fail(conflict());
+    return { now, version };
+  }).pipe(Effect.mapError(conflict));
+  return { expected, approved, recheck };
 }, Effect.mapError(conflict));
 
 export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
@@ -221,14 +246,16 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
     if (activation.kind !== input.kind) return deny(409);
 
     yield* checkWriter(ctx.storage.kv, bindings, request, applied.scope);
-    const { expected, approved } = yield* selectedRelease(
+    const { expected, approved, recheck } = yield* selectedRelease(
       ctx,
       bindings,
       applied,
     );
     if (
-      (input.kind === "gateway" && approved.approval !== input.approval) ||
-      (yield* controlRecord(bindings.CONTROL, key)).version !== record.version
+      input.origin !== approved.installation.origin ||
+      (input.kind === "gateway" &&
+        (approved.approval !== input.approval ||
+          input.scope !== expected.scope))
     )
       return deny(409);
     const report =
@@ -238,7 +265,24 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
       report.requestedBy !== session.principal
     )
       return deny();
-    const now = yield* current(bindings.CONTROL, session);
+    if (
+      (yield* controlRecord(bindings.CONTROL, key)).version !== record.version
+    )
+      return deny(409);
+    yield* current(bindings.CONTROL, session);
+    const { now, version } = yield* recheck;
+    if (
+      session.authority.policyVersion !== version ||
+      session.authority.expires <= now ||
+      !grant(
+        session.rules,
+        session.principal,
+        session.intent.action,
+        applied,
+        now,
+      )
+    )
+      return deny();
     yield* verifyPlatformActivation(
       activation,
       expected,
@@ -261,7 +305,7 @@ export const platformProjection = Effect.fn("coordinator.platformProjection")(
     const data = yield* Schema.decodeEffect(
       Schema.fromJsonString(PlatformEvidence),
     )(record.text, strict);
-    const { expected, approved } = yield* selectedRelease(
+    const { expected, approved, recheck } = yield* selectedRelease(
       ctx,
       bindings,
       applied,
@@ -272,11 +316,12 @@ export const platformProjection = Effect.fn("coordinator.platformProjection")(
       !sameStatus(data.report, yield* readRunnerStatus(bindings.STORE))
     )
       return;
+    const { now } = yield* recheck;
     const view = yield* verifyPlatformEvidence(
       data,
       expected,
       approved.installation,
-      yield* DateTime.now,
+      DateTime.makeUnsafe(now),
     );
     return view.approval === approved.approval ? view : undefined;
   },

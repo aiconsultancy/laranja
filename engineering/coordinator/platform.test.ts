@@ -474,7 +474,13 @@ const platform = Effect.fnUntraced(function* (
     approval: digest,
     installation: { account: plan.account, worker: plan.worker, origin },
   };
-  const gateway = { kind: "gateway", approval: digest };
+  const gateway = {
+    kind: "gateway",
+    approval: digest,
+    origin,
+    scope: production,
+  };
+  const wrongOrigin = "https://other.test";
   const activation = {
     kind: "gateway",
     ...pair,
@@ -506,6 +512,11 @@ const platform = Effect.fnUntraced(function* (
   expect(
     (yield* call(human, { ...gateway, approval: sha("other plan") })).status,
   ).toBe(409);
+  for (const mismatch of [{ origin: wrongOrigin }, { scope }]) {
+    const crossed = { ...gateway, ...mismatch };
+    expect((yield* call(human, crossed)).status).toBe(409);
+    expect((yield* throughGateway("/p/platform", crossed)).status).toBe(409);
+  }
   expect(yield* success(yield* call(human, gateway))).toEqual(gateway);
   expect(yield* success(yield* throughGateway("/p/platform", gateway))).toEqual(
     gateway,
@@ -624,7 +635,7 @@ const platform = Effect.fnUntraced(function* (
     observedAt: yield* Clock.currentTimeMillis,
   };
   const report = { ...offer, phase: "staged" };
-  const requestRunner = { kind: "runner", id: offer.id };
+  const requestRunner = { kind: "runner", id: offer.id, origin };
   yield* put(key + "activation", { kind: "runner", ...paired });
   expect((yield* call(human, requestRunner)).status).toBe(409);
   expect((yield* call(human, { ...requestRunner, report })).status).toBe(400);
@@ -641,6 +652,9 @@ const platform = Effect.fnUntraced(function* (
       ...requestRunner,
       id: sha("another offer").slice(0, 32),
     })).status,
+  ).toBe(409);
+  expect(
+    (yield* call(human, { ...requestRunner, origin: wrongOrigin })).status,
   ).toBe(409);
   expect(yield* success(yield* call(human, requestRunner))).toEqual(
     requestRunner,
@@ -694,6 +708,8 @@ const platform = Effect.fnUntraced(function* (
   expect((yield* call(human, requestRunner)).status).toBe(409);
   expect(yield* read).toBeUndefined();
   expect((yield* throughGateway("/p/runner", runnerRequest)).status).toBe(409);
+  yield* put(key + "activation", activation);
+  expect((yield* call(human, gateway)).status).toBe(409);
   expect((yield* throughGateway("/p/platform", gateway)).status).toBe(409);
   yield* host.restart;
   expect(yield* view).toMatchObject({

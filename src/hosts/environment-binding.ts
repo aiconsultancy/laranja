@@ -9,6 +9,7 @@ import {
 } from "./environment-contract.ts";
 import { GatewayPreflight } from "./platform-evidence.ts";
 import { error } from "./preview-receipt.ts";
+import { Origin } from "./release-origin.ts";
 import { UpdateId } from "./runner.ts";
 
 export interface EnvironmentBindings {
@@ -102,7 +103,9 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
         ),
       ),
     );
+  const origin = new URL(req.url).origin;
   const runnerSchema = Schema.Struct({
+    origin: Origin,
     kind: Schema.Literal("runner"),
     id: UpdateId,
   });
@@ -111,13 +114,20 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
   ) {
     const body = yield* Schema.encodeEffect(
       Schema.fromJsonString(runnerSchema),
-    )({ kind: "runner", id }).pipe(Effect.mapError(unavailable));
+    )({
+      kind: "runner",
+      id,
+      origin: yield* Schema.decodeEffect(Origin)(origin).pipe(
+        Effect.mapError(unavailable),
+      ),
+    }).pipe(Effect.mapError(unavailable));
     const reply = yield* Schema.decodeEffect(
       Schema.fromJsonString(runnerSchema),
     )(yield* send("/_platform", body), strict).pipe(
       Effect.mapError(unavailable),
     );
-    if (reply.id !== id) return yield* Effect.fail(error(409));
+    if (reply.id !== id || reply.origin !== origin)
+      return yield* Effect.fail(error(409));
   });
   const gateway = Effect.fn("environment.gatewayPreflight")(function* (
     body: string,
@@ -126,10 +136,12 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     const input = yield* decode(body, strict).pipe(
       Effect.mapError(() => error(400)),
     );
+    if (input.scope !== scope || input.origin !== origin)
+      return yield* Effect.fail(error(409));
     const reply = yield* decode(yield* send("/_platform", body), strict).pipe(
       Effect.mapError(unavailable),
     );
-    if (reply.approval !== input.approval)
+    if (!Schema.toEquivalence(GatewayPreflight)(reply, input))
       return yield* Effect.fail(error(409));
     return reply;
   });

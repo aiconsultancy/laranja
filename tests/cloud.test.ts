@@ -2315,11 +2315,16 @@ const coordinatedBindings = [
   { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "3" },
 ];
 
-test("coordinated gateway preflight requires the exact approval and isolates human and provider credentials", () =>
+test("coordinated gateway preflight binds approval, origin and scope and isolates human and provider credentials", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const digest = approval.make(sha("operator-approved plan"));
-      const command = { kind: "gateway", approval: digest };
+      const command = {
+        kind: "gateway",
+        approval: digest,
+        origin: gatewayOrigin,
+        scope: "studio/welcome/production",
+      };
       const worker = "b".repeat(32);
       const config = {
         CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
@@ -2414,19 +2419,29 @@ test("coordinated gateway preflight requires the exact approval and isolates hum
       expect(providerRequests).toHaveLength(2);
       const verify = check.pipe(Effect.provide(human));
       yield* verify;
-      for (const bad of [
+      const rejected = [
         () => new Response(null, { status: 403 }),
         () => new Response(null, { status: 409 }),
         () => Response.json({ ...command, approval: sha("other plan") }),
+        () =>
+          Response.json({
+            ...command,
+            origin: "https://different.example.org",
+          }),
+        () => Response.json({ ...command, scope: "studio/other/production" }),
+        () => Response.json({ kind: "gateway", approval: digest }),
         () => Response.json({ ...command, unexpected: true }),
-      ]) {
+      ];
+      for (const bad of rejected) {
         reply = bad;
         expect((yield* Effect.flip(verify)).phase).toBe("update");
       }
       const encoded = yield* Schema.encodeEffect(
         Schema.fromJsonString(Schema.Unknown),
       )(command);
-      expect(accessRequests).toEqual(Array<string>(5).fill(encoded));
+      expect(accessRequests).toEqual(
+        Array<string>(rejected.length + 1).fill(encoded),
+      );
     }),
   ));
 
