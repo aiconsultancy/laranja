@@ -300,6 +300,11 @@ const clients = Effect.fnUntraced(function* (
     ["approved", Principal.make(reviewer)],
     ["reserved", Principal.make(human)],
   ]);
+  // A later unsigned timestamp cannot refresh the observation accepted by the journal.
+  const newer = yield* Clock.currentTimeMillis;
+  expect(newer).toBeGreaterThan(report.observedAt);
+  yield* put(observation, { ...report, observedAt: newer });
+  expect((yield* cli).health).toBe("unknown");
   yield* put(observation, {
     ...report,
     observedAt: report.observedAt - 31_000,

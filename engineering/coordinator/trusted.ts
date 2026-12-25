@@ -114,7 +114,12 @@ const command = Effect.fnUntraced(function* (
       return deny(409);
     const report = yield* observation(kv, control, session);
     now = report.now;
-    facts = { _tag: "Observe", healthy: report.healthy, fresh: true };
+    facts = {
+      _tag: "Observe",
+      healthy: report.healthy,
+      observedAt: report.observedAt,
+      fresh: true,
+    };
   } else if (action === "Cancel") {
     now = yield* current(control, session);
     facts = { _tag: "Cancel" };

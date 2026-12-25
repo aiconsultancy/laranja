@@ -305,6 +305,7 @@ const health = Effect.fnUntraced(function* (
   );
   const since = host.ctx.storage.kv.get("appliedAt");
   if (
+    input.action.observedAt !== report.observedAt ||
     input.action.healthy !== report.healthy ||
     !sameTarget(target, report.target) ||
     !Schema.is(Schema.Natural)(since) ||
