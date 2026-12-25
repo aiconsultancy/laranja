@@ -431,3 +431,58 @@ test(
     ),
   30_000,
 );
+
+test(
+  "signed delivery switches an isolated R2 origin and confirms it after restart",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime(
+          (host) =>
+            Effect.gen(function* () {
+              const { run, target, put } = yield* selected(
+                host,
+                keys,
+                production,
+                [],
+              );
+              const live = yield* Schema.decodeEffect(Target)({
+                ...target,
+                generation: 1,
+              });
+              const key = "origin/" + production + "/current.json";
+              const bucket = yield* host.origin;
+              yield* success(yield* run(human, "Request"));
+              yield* success(yield* run(reviewer, "Approve"));
+              yield* success(yield* run(runner, "Start"));
+              expect(yield* Effect.promise(() => bucket.head(key))).toBeNull();
+              expect((yield* run(runner, "Deliver")).status).toBe(200);
+              const store = yield* host.bucket;
+              expect(yield* Effect.promise(() => store.head(key))).toBeNull();
+              expect(yield* matchesDesired(store, live)).toBe(true);
+              yield* put(production + "/observation", {
+                target: live,
+                observer,
+                observedAt: yield* Clock.currentTimeMillis,
+                healthy: true,
+              });
+              yield* host.restart;
+              const reopened = yield* host.origin;
+              expect(
+                yield* Effect.promise(() =>
+                  reopened.get(key).then((entry) => entry?.json()),
+                ),
+              ).toEqual(live);
+              expect(
+                yield* success(yield* run(observer, "Observe", live)),
+              ).toMatchObject({ result: "verified" });
+            }),
+          keys.jwks,
+          undefined,
+          "origin",
+        );
+      }),
+    ),
+  30000,
+);

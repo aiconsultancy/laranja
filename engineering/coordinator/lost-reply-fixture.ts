@@ -1,6 +1,6 @@
-import { TrialProvider as Provider } from "./provider.ts";
+import { TrialProvider as Provider } from "./trial-provider.ts";
 
-export { TrustedHost } from "./trusted.ts";
+export { TrustedHost } from "./trusted-fixture.ts";
 
 // Test entry point only. Commit the real switch, then withhold the reply.
 export class TrialProvider extends Provider {

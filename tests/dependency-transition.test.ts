@@ -106,6 +106,13 @@ test("the trial requires both complete sets and the old builder rejects root sub
           (yield* Effect.flip(prepare(changed, "coordinator"))).phase,
         ).toBe("dependencies");
       }
+      const incomplete = new Map(trial.files);
+      incomplete.delete(trialPath("static-origin.ts"));
+      expect(
+        (yield* Effect.flip(
+          prepare({ ...trial, files: incomplete }, "coordinator"),
+        )).phase,
+      ).toBe("self");
       const path = trialPath("trusted.ts");
       const files = new Map(trial.files);
       files.set(path, { ...entry(trial.files, path), regular: false });
@@ -130,6 +137,11 @@ test("the builder stages a separate coordinator pair while retaining legacy reco
         .split("\n")
         .map((line) => line.split(" ")[0]);
       expect(names).toContain(trialPath("trusted.ts"));
+      expect(names).toContain(trialPath("host.ts"));
+      expect(names).toContain(trialPath("static-origin.ts"));
+      expect(names).not.toContain(trialPath("trial-provider.ts"));
+      expect(names).not.toContain(trialPath("trusted-fixture.ts"));
+      expect(names).not.toContain(trialPath("unsigned-fixture.ts"));
       expect(names).toContain(trialPath("reconcile.ts"));
       expect(names).toContain(trialPath("rollback-recovery.ts"));
       expect(names).toContain(trialPath("history.ts"));

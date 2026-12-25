@@ -62,6 +62,7 @@ const coordinatorSources = [
   "environment.ts",
   "handover.ts",
   "history.ts",
+  "host.ts",
   "identity.ts",
   "journal.ts",
   "migration.ts",
@@ -72,6 +73,7 @@ const coordinatorSources = [
   "reconcile.ts",
   "rollback-recovery.ts",
   "snapshot.ts",
+  "static-origin.ts",
   "platform.ts",
   "trusted.ts",
   "view.ts",
@@ -156,9 +158,8 @@ export const selfInputs = Effect.fn("self.inputs")(function* (
     return yield* PlanError.make({ phase: "candidate" });
   const coordinator = profile === "coordinator";
   const dependencies = yield* pinnedDependencies(snapshot.files, coordinator);
-  if (coordinator && !snapshot.files.has(RepositoryPath.make(coordinatorEntry)))
-    return yield* failed();
   const allowed = coordinator ? coordinatorSources : [];
+  if (allowed.some((path) => !snapshot.files.has(path))) return yield* failed();
   let source = "";
   for (const [path, file] of snapshot.files) {
     const trialSource = allowed.includes(path);
@@ -209,7 +210,7 @@ const { outputs } = await Bun.file("worker.json").json();
 const [worker, extra] = Object.values(outputs);
 const cloudflare = ["cloudflare:workers", "cloudflare:sockets", "cloudflare:email", "cloudflare:workflows"];
 if (!worker || extra || worker.entryPoint !== "${coordinatorEntry}" ||
-    worker.exports.sort().join(",") !== "TrialProvider,TrustedHost" ||
+    worker.exports.length !== 1 || worker.exports[0] !== "TrustedHost" ||
     worker.imports.some(({ external, path }) => !external ||
       !(path.startsWith("node:") && isBuiltin(path)) && !cloudflare.includes(path))) {
   console.error("Unexpected coordinator Worker module structure");

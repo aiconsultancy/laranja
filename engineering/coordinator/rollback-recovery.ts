@@ -13,7 +13,6 @@ import {
 } from "./journal.ts";
 import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { grant } from "./permissions.ts";
-import { readProvider } from "./provider.ts";
 import { confirmed, deliver, execution } from "./worker.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
@@ -106,7 +105,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
       return reply(saved);
     }
-    const provider = yield* readProvider(bindings.PROVIDER, scope);
+    const provider = yield* bindings.PROVIDER.read(scope);
     if (
       applied.scope !== scope ||
       applied.generation !== generation ||

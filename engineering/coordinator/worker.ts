@@ -1,7 +1,6 @@
 import type {
   D1Database,
   R2Bucket,
-  DurableObjectNamespace,
   DurableObjectState,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
@@ -33,17 +32,15 @@ import {
   records,
 } from "./journal.ts";
 import { rebuild, readHistory } from "./projection.ts";
-import { applyProvider, readProvider } from "./provider.ts";
+import type { Provider } from "./provider.ts";
 import { snapshot } from "./snapshot.ts";
-
-export { TrialProvider } from "./provider.ts";
 
 // Private workerd rehearsal only. The harness supplies trusted facts from the
 // existing histories. Do not export a public fetch handler or bind this in the gateway.
 export interface Bindings {
   STORE: R2Bucket;
   INDEX: D1Database;
-  PROVIDER: DurableObjectNamespace;
+  PROVIDER: Provider;
 }
 const Message = Schema.TaggedUnion({
   Deliver: {
@@ -158,7 +155,7 @@ export const confirmed = Effect.fnUntraced(function* (
   target: typeof Target.Type,
 ) {
   if (!(yield* matchesDesired(bindings.STORE, target))) return false;
-  const current = yield* readProvider(bindings.PROVIDER, target.scope);
+  const current = yield* bindings.PROVIDER.read(target.scope);
   return current.target !== null && sameTarget(current.target, target);
 });
 
@@ -217,11 +214,9 @@ export const deliver = Effect.fnUntraced(function* (
     if (desired === "interrupted") return failure(503);
     if (message.stop === "pointer") return failure(503);
   }
-  const provider = yield* applyProvider(
-    bindings.PROVIDER,
+  const provider = yield* bindings.PROVIDER.apply(
     previous,
     target,
-    message.stop === "provider",
     Effect.gen(function* () {
       if (
         !(yield* matchesDesired(bindings.STORE, target).pipe(
@@ -236,7 +231,7 @@ export const deliver = Effect.fnUntraced(function* (
     }),
   );
   if (provider === "conflict") return failure(409);
-  if (provider === "interrupted") return failure(503);
+  if (message.stop === "provider") return failure(503);
   if (checks.beforeAcknowledge) yield* checks.beforeAcknowledge;
   const appliedAt = yield* Clock.currentTimeMillis;
   storage.transactionSync(() => {
@@ -299,7 +294,7 @@ const handle = Effect.fnUntraced(function* (
         beforeWrite: Effect.void,
       });
     case "Provider":
-      return Response.json(yield* readProvider(bindings.PROVIDER, scope));
+      return Response.json(yield* bindings.PROVIDER.read(scope));
     case "History":
       return Response.json(yield* readHistory(bindings.INDEX, scope));
     case "Rebuild": {

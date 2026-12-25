@@ -27,6 +27,10 @@ export interface CoordinatorRuntime {
     Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
     CoordinatorRuntimeError
   >;
+  readonly origin: Effect.Effect<
+    Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
+    CoordinatorRuntimeError
+  >;
   readonly provider: Effect.Effect<
     Awaited<ReturnType<Miniflare["getDurableObjectNamespace"]>>,
     CoordinatorRuntimeError
@@ -58,13 +62,18 @@ function attempt<A>(
 
 const bundle = Effect.fnUntraced(function* (
   trusted: boolean,
-  fault?: "lose-provider-reply" | "serving",
+  profile?: "lose-provider-reply" | "serving" | "origin",
 ) {
-  const host = trusted ? "./trusted.ts" : "./worker.ts";
+  const host =
+    profile === "origin"
+      ? "./trusted.ts"
+      : trusted
+        ? "./trusted-fixture.ts"
+        : "./unsigned-fixture.ts";
   const entry =
-    fault === "serving"
+    profile === "serving"
       ? "./serving-fixture.ts"
-      : fault === "lose-provider-reply"
+      : profile === "lose-provider-reply"
         ? "./lost-reply-fixture.ts"
         : host;
   const result = yield* attempt("bundle", () =>
@@ -91,6 +100,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   directory: string,
   jwks?: string,
   handoverScope?: typeof Scope.Type,
+  origin = false,
 ) {
   const runtime = yield* Effect.acquireRelease(
     Effect.try({
@@ -103,7 +113,9 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
             cf: false,
             compatibilityDate: "2026-01-01",
             compatibilityFlags: ["nodejs_compat"],
-            r2Buckets: ["STORE", "CONTROL"],
+            r2Buckets: origin
+              ? ["STORE", "CONTROL", "PROVIDER"]
+              : ["STORE", "CONTROL"],
             bindings:
               jwks === undefined
                 ? {}
@@ -113,7 +125,11 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
                   },
             d1Databases: ["INDEX"],
             durableObjects: {
-              PROVIDER: { className: "TrialProvider", useSQLite: true },
+              ...(origin
+                ? {}
+                : {
+                    PROVIDER: { className: "TrialProvider", useSQLite: true },
+                  }),
               [binding]: {
                 className:
                   jwks === undefined ? "EnvironmentHost" : "TrustedHost",
@@ -137,7 +153,7 @@ export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
   jwks?: string,
   handoverScope?: typeof Scope.Type,
-  fault?: "lose-provider-reply" | "serving",
+  profile?: "lose-provider-reply" | "serving" | "origin",
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(
@@ -147,10 +163,14 @@ export function withRuntime<A, E, R>(
           rm(directory, { force: true, recursive: true }),
         ).pipe(Effect.orDie),
     );
-    const script = yield* bundle(jwks !== undefined, fault);
-    const open = boot(script, directory, jwks, handoverScope).pipe(
-      Effect.asSome,
-    );
+    const script = yield* bundle(jwks !== undefined, profile);
+    const open = boot(
+      script,
+      directory,
+      jwks,
+      handoverScope,
+      profile === "origin",
+    ).pipe(Effect.asSome);
     const active = yield* ScopedRef.fromAcquire(open);
     const restartLock = yield* Semaphore.make(1);
     const restart = restartLock.withPermit(
@@ -197,6 +217,11 @@ export function withRuntime<A, E, R>(
     return yield* use({
       request,
       restart,
+      origin: resources.pipe(
+        Effect.flatMap(({ runtime }) =>
+          attempt("request", () => runtime.getR2Bucket("PROVIDER")),
+        ),
+      ),
       provider: resources.pipe(
         Effect.flatMap(({ runtime }) =>
           attempt("request", () =>
