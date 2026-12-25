@@ -40,7 +40,6 @@ import {
   staticPlan,
   verifyRetained,
 } from "./proof.ts";
-import { readProvider } from "./provider.ts";
 import { snapshot } from "./snapshot.ts";
 import { execution } from "./worker.ts";
 
@@ -84,7 +83,7 @@ const observedTarget = Effect.fnUntraced(function* (
   applied: Delivery | null,
   pending: Delivery | undefined,
 ) {
-  const { target } = yield* readProvider(bindings.PROVIDER, scope).pipe(
+  const { target } = yield* bindings.PROVIDER.read(scope).pipe(
     Effect.mapError(unavailable),
   );
   if (target === null && applied === null) return null;

@@ -128,7 +128,8 @@ test("records both exact archived pairs and independently verifies the approved 
       });
       expect(plan.coordinator.worker.requiredBindings).toMatchObject({
         ENVIRONMENT: { className: "TrustedHost", sqlite: true },
-        PROVIDER: { className: "TrialProvider", sqlite: true },
+        PROVIDER: "r2_bucket",
+        STORE: "r2_bucket",
         CONTROL: "r2_bucket",
         INDEX: "d1",
         JWKS: "plain_text",
@@ -168,29 +169,44 @@ test("rejects the wrong approval, an incompatible binding contract and later arc
         (yield* Effect.flip(verifyRecovery(root, wrongApproval))).phase,
       ).toBe("update");
 
-      const differentBindings = yield* Schema.encodeEffect(
-        Schema.fromJsonString(Schema.Unknown),
-      )({
-        ...plan,
-        coordinator: {
-          ...plan.coordinator,
-          worker: {
-            ...plan.coordinator.worker,
-            requiredBindings: {
-              ...plan.coordinator.worker.requiredBindings,
-              ENVIRONMENT: {
-                ...plan.coordinator.worker.requiredBindings.ENVIRONMENT,
-                className: "EnvironmentHost",
-              },
-            },
+      const worker = plan.coordinator.worker;
+      for (const mismatch of [
+        {
+          ENVIRONMENT: {
+            ...worker.requiredBindings.ENVIRONMENT,
+            className: "EnvironmentHost",
           },
         },
-      });
-      const differentApproval = RecoveryApproval.make(sha(differentBindings));
-      writeFileSync(join(root, differentApproval + ".json"), differentBindings);
-      expect(
-        (yield* Effect.flip(verifyRecovery(root, differentApproval))).phase,
-      ).toBe("update");
+        {
+          PROVIDER: {
+            type: "durable_object_namespace",
+            className: "TrialProvider",
+            sqlite: true,
+          },
+        },
+      ]) {
+        const differentBindings = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )({
+          ...plan,
+          coordinator: {
+            ...plan.coordinator,
+            worker: {
+              ...worker,
+              requiredBindings: { ...worker.requiredBindings, ...mismatch },
+            },
+          },
+        });
+        const differentApproval = RecoveryApproval.make(sha(differentBindings));
+        expect(differentApproval).not.toBe(approval);
+        writeFileSync(
+          join(root, differentApproval + ".json"),
+          differentBindings,
+        );
+        expect(
+          (yield* Effect.flip(verifyRecovery(root, differentApproval))).phase,
+        ).toBe("update");
+      }
 
       // The decoded manifest is identical, but the approved file bytes differ.
       writeFileSync(

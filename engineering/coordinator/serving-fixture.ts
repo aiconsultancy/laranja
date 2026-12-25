@@ -2,8 +2,8 @@ import { Option, Schema } from "effect";
 
 import { Target } from "./delivery.ts";
 import { Generation } from "./environment.ts";
-import { TrialProvider as Provider } from "./provider.ts";
-import { TrustedHost as Host } from "./trusted.ts";
+import { TrialProvider as Provider } from "./trial-provider.ts";
+import { TrustedHost as Host } from "./trusted-fixture.ts";
 
 export const Fault = Schema.Literals([
   "/available",

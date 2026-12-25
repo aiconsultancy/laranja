@@ -1,6 +1,6 @@
 # Rehearsing the coordinator dependency transition
 
-The protected watcher still builds the standard gateway and CLI with the three reviewed root pins. Its archive, update path and production bindings stay unchanged. LAR-11 adds a separate Linux build for the [private static promotion rehearsal](../engineering/coordinator/README.md#signed-static-promotions). A coordinator module is a Durable Object test host with a simulated provider. It cannot replace the public gateway.
+The protected watcher still builds the standard gateway and CLI with the three reviewed root pins. Its archive, update path and production bindings stay unchanged. LAR-11 adds a separate Linux build for the [private static promotion rehearsal](../engineering/coordinator/README.md#signed-static-promotions). The private coordinator module exports one Durable Object, `TrustedHost`. The public gateway keeps its own Worker and connects to the host through the external `ENVIRONMENTS` binding.
 
 ## Prepare a retained pair and a candidate
 
@@ -13,9 +13,11 @@ laranja build-handover "$archive" "$head" > "$archive/receipt"
 jq '.plan' "$archive/receipt"
 ~~~
 
-The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The candidate module must export only TrustedHost and TrialProvider. Keep both profiles under the private archive, separate from the watcher's live store.
+The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The builder rejects missing coordinator sources and any export other than `TrustedHost`. Keep both profiles under the private archive, separate from the watcher's live store.
 
 The [recovery plan](../src/hosts/recovery-pair.ts) binds the revision, build fingerprints, Linux architecture, image, Worker and CLI digests, exact manifest bytes and expected Worker binding contracts. Both profiles build the same revision. This pilot is a compatibility build. Compare its digest and binding contract with the installed version and retain the actual deployed backup separately. Inspect the files and plan independently. Retain the approved digest outside the archive along with the independent CLI, configuration and access to recovery credentials. A locally computed digest alone cannot authorise a switch.
+
+Bind `PROVIDER` to a dedicated private R2 bucket for the static origin. For a fresh installation only the coordinator writes `origin/<scope>/current.json`. To import an existing pilot, the trusted migration operator first verifies the live pilot receipt and bytes, then uses a temporary grant limited to this isolated destination to create the matching origin record only if absent. Read it back and revoke that grant before Import. An existing mismatch stops handover. Keep the pilot as the only release writer until fenced. After staging only the coordinator writes the origin. Keep it separate from `STORE` (artefacts and desired state) and `CONTROL` (trusted policy). Verify all three bucket identities and the gateway’s namespace, scope and epoch against the installation plan before switching. The offline binding check confirms resource types only. Keep the independent verifier with its matching archive. A plan for a simulated provider cannot authorise this handover.
 
 ## Verify recovery offline
 
@@ -51,7 +53,7 @@ Use only a disposable installation with its own storage, provider destination, s
 
 1. Install the fence-aware gateway **before** Pause. Read the site through it and compare the HTML with the verified pilot release. Leave the old gateway available for recovery only after Restore.
 2. Race a final pilot write against Pause. Require a conflict, repeat Import with the winner and pause again. Verify that a delayed conditional write fails. Probe the site during Pause, Activate and delivery. It should keep serving the imported HTML even if the coordinator is unavailable.
-3. Switch the isolated provider to the candidate and discard its acknowledgement. Check the actual provider deployment, response bytes and desired manifest independently. Retry delivery and require the same deployment with one effective switch. Require a separate authorised observer to confirm it. A failure on the interrupted command must leave the site readable.
+3. Switch the isolated provider to the candidate and discard its acknowledgement. Read the origin object directly. Record its R2 version and compare the target with the desired manifest and actual response bytes independently. Retry delivery and require the same deployment with one effective switch. Require a separate authorised observer to confirm it. A failure on the interrupted command must leave the site readable.
 4. Attempt Restore with evidence missing and verify refusal. Supply the verified archive and restore the latest settled generation. Check the ordinary pointer and site bytes before returning traffic to the retained gateway version. Check its bindings, grants, audit history and receipt replay. A stale writer must remain unable to advance the release.
 5. Remove the test endpoint, compute and storage. Confirm the pre-existing deployment is unchanged.
 
@@ -59,8 +61,8 @@ A malformed marker or a missing or corrupt bundle still stops serving. Never fal
 
 ## Restart and projection loss
 
-Use a reviewed builder that includes the history and reconciliation modules in its coordinator source list. An earlier builder can bootstrap its CLI with `build-self` from the reviewed revision. Keep a separate trusted verifier for the resulting handover archive.
+Use a reviewed builder that includes the signed host, static origin, history and reconciliation modules in its coordinator source list. An earlier builder can bootstrap its CLI with `build-self` from the reviewed revision. Keep a separate trusted verifier for the resulting handover archive.
 
-In the disposable installation, withhold the provider reply **after** confirming the switch. Restart the environment object and compare its stable identity, new instance identifier and persisted pending operation. Expire the original runner and observer grants. Follow the [signed recovery procedure](../engineering/coordinator/README.md#recovery-after-a-provider-switch) and verify that the provider deployment count does not change.
+In the disposable installation, withhold the provider reply **after** confirming the switch. Restart the environment object and compare its stable identity, new instance identifier and persisted pending operation. Expire the original runner and observer grants. Follow the [signed recovery procedure](../engineering/coordinator/README.md#recovery-after-a-provider-switch) and verify that the provider object version stays unchanged.
 
 Rebuild the index while observation is pending. Check the three decisions and the delegated actor. After independent verification, remove only the disposable scope’s projection and confirm that History refuses it. Restart the same object, reconstruct the four ordered rows and compare them with the journal. Verify the served site, release pointer and historical receipt after Restore. Keep fault injection, operator credentials and test infrastructure outside the gateway and coordinator builds.

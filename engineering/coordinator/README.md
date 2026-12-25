@@ -31,6 +31,14 @@ This adapter lets us seed the pilot’s static snapshot directly. The pinned Dom
 
 The harness supplies the seed and already resolved facts, including grants, proof and observations. It has no public handler, live credentials or connection to a deployment account. Keep these test messages private. Before serving clients, authenticate each caller and resolve current authority and evidence independently, including permission to retrieve prior receipts.
 
+## Static origin
+
+The [trusted entry point](trusted.ts) binds the [signed host](host.ts) to a private R2 bucket named `PROVIDER`. Keep that bucket separate from `STORE` and `CONTROL`. The [origin adapter](static-origin.ts) conditionally creates or replaces `origin/<scope>/current.json` after the coordinator has checked the desired manifest, authority and predecessor. It confirms the exact target by reading it back. The gateway still serves the verified bundle from `STORE` using the coordinator’s acknowledgement. The origin record alone cannot prove health.
+
+Run `bun test static-origin.test.ts selected.test.ts` here for competing writes, interrupted confirmation and signed delivery across restart. The other rehearsals use an instrumented [SQLite fixture](trial-provider.ts) excluded from the trusted build.
+
+Before Import, independently verify the pilot’s current bytes and receipt, then stage matching desired and origin records in isolation while the pilot owns writes. Stop on any mismatch. Follow the [writer handover](#writer-handover) and retain independent recovery. Building the module does not provision these resources or transfer authority.
+
 ## Interrupted delivery and history
 
 Run `bun test interruption.test.ts desired.test.ts provider.test.ts projection.test.ts` from this directory. Miniflare supplies local R2, D1 and two separate SQLite objects. The provider is synthetic. The test stops at explicit boundaries and reopens the store in a new workerd process. It simulates a lost reply after a committed switch. It does not kill a live cloud request.
@@ -41,7 +49,7 @@ The seed fixes the rehearsal mode. Ordinary fixtures exercise only the decision 
 | --- | --- |
 | [Start receipt](journal.ts) | Resume the executing operation. Compare scope, operation, generation and the entire plan, including the artefact digest and proof reference. |
 | [R2 manifest or pointer](desired.ts) | Require identical immutable bytes. Create a missing first pointer conditionally or replace the exact prior target by ETag. Read the winner if the write loses. |
-| [Provider switch](provider.ts) with a lost reply | Check the pointer and manifest, then read the separate provider. A matching target needs no write. Only the exact predecessor permits a conditional switch. A conflict stops delivery. |
+| [Provider switch](trial-provider.ts) with a lost reply | Check the pointer and manifest, then read the separate provider. A matching target needs no write. Only the exact predecessor permits a conditional switch. A conflict stops delivery. |
 | Confirmed switch | Leave health unknown until an independent observation. Check both R2 and provider state again before accepting the observation. |
 | Missing or incorrect [D1 history](projection.ts) | Rebuild one scope in an atomic batch from the [ordered journal](journal.ts). Replaying a receipt adds no row. A failed batch preserves the existing view. No release decision reads D1. |
 
@@ -49,7 +57,7 @@ The tests call delivery and rebuild explicitly. They serialise short operations 
 
 ## Signed static promotions
 
-Run `bun test identity.test.ts permissions.test.ts proof.test.ts trusted.test.ts desired.test.ts projection.test.ts`. The [signed host](trusted.ts) starts with an empty environment. The harness binds it **instead of** the fixture host. A caller submits an action and target (scope, operation, base generation and plan). Observation uses the executing generation. The host rejects caller-supplied actors, grant flags, health, seeds and interruption controls.
+Run `bun test identity.test.ts permissions.test.ts proof.test.ts trusted.test.ts desired.test.ts projection.test.ts`. The [signed host](host.ts) starts with an empty environment. The harness binds it **instead of** the fixture host. A caller submits an action and target (scope, operation, base generation and plan). Observation uses the executing generation. The host rejects caller-supplied actors, grant flags, health, seeds and interruption controls.
 
 The [identity adapter](identity.ts) uses the gateway's Access verifier, synthetic signed assertions and a locally pinned public key set. The test operator supplies scoped policy, current import, archived evidence, HTML and independent observation through a separate local R2 binding. Only this fixture operator can change those inputs. The operator asserts the delegation and the report. The human does not create the delegation through this protocol. The observer authenticates to ask the host to accept the report. The host uses its own clock. Each participant needs a current, unrevoked grant with an expiry.
 
@@ -87,7 +95,7 @@ Retry the same instruction after a lost response. Historical receipts cannot rea
 
 ## Independent static rollback
 
-Run `bun test rollback.test.ts` here. This local rehearsal calls the private [signed host](trusted.ts) directly. It needs a valid Access assertion, the coordinator, the archive, the provider and an independent observer. It works without the dashboard, the active preview, the Change journal or the original publisher.
+Run `bun test rollback.test.ts` here. This local rehearsal calls the private [signed host](host.ts) directly. It needs a valid Access assertion, the coordinator, the archive, the provider and an independent observer. It works without the dashboard, the active preview, the Change journal or the original publisher.
 
 1. Choose a new operation ID and the current base generation. After a successful release, use its retained predecessor. After a failed observation, use the last independently verified release. With no verified target, stop. The static plan has `kind: "static"`, the retained bundle digest as `release` and the retained evidence ID as **both** `evidence` and `id`.
 2. Send `POST /` with `action` set to `Rollback` and the exact `target` containing scope, operation, base generation and plan. Include the active writer epoch during handover. The coordinator compares the applied target, desired pointer, manifest and provider. It checks the original evidence and bundle in STORE. The receipt says `executing` at the next generation. The operation remains in `recovering` until observed.
