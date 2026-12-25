@@ -179,22 +179,6 @@ run "reject_colliding_release_identities" {
   expect_failures = [cloudflare_zero_trust_access_application.site]
 }
 
-run "reject_colliding_observer" {
-  variables {
-    enable_verified_promotion   = true
-    enable_coordinator_observer = true
-    enable_runner_updates       = true
-  }
-  override_resource {
-    target = cloudflare_zero_trust_access_service_token.client["controller"]
-    values = { client_id = "shared.access" }
-  }
-  override_resource {
-    target = cloudflare_zero_trust_access_service_token.client["observer"]
-    values = { client_id = "shared.access" }
-  }
-  expect_failures = [cloudflare_zero_trust_access_application.site]
-}
 run "private_candidate" {
   command = apply
   variables { private_candidate = true }
@@ -215,6 +199,26 @@ run "reject_candidate_production" {
     enable_verified_promotion = true
   }
   expect_failures = [var.private_candidate]
+}
+run "reject_colliding_observer" {
+  variables {
+    enable_verified_promotion   = true
+    enable_coordinator_observer = true
+    enable_runner_updates       = true
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["controller"]
+    values = { client_id = "shared.access" }
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["observer"]
+    values = { client_id = "shared.access" }
+  }
+  expect_failures = [cloudflare_zero_trust_access_application.site]
+}
+# Failed applies can leave mock identities in state. Remove them before the next collision.
+run "clear_observer_collision" {
+  command = apply
 }
 run "reject_colliding_observer_token" {
   variables {
