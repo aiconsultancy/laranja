@@ -30,6 +30,12 @@ export const EnvironmentInput = Schema.Struct({
   operation,
   generation: Generation,
   planId,
+  recovery: Schema.optionalKey(
+    Schema.Struct({
+      artifact: Receipt.fields.artifactDigest,
+      evidence: EvidenceId,
+    }),
+  ),
 });
 const history = Schema.Struct({
   operation,

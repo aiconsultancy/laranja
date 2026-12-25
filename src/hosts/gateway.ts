@@ -439,7 +439,7 @@ const serve = Effect.fn("gateway.serve")(function* (
   const ticket = preview ? yield* readTicket(store, preview) : null;
   if (ticket instanceof Response) return ticket;
   const serving = environment
-    ? environment.state.pipe(Effect.map((s) => s.current))
+    ? environment.serving.pipe(Effect.map((s) => s.current))
     : servingDigest(store);
   const digest = ticket ? ticket.artifactDigest : yield* serving;
   if (!digest) return error(404);

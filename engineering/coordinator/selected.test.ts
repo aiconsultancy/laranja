@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, ConfigProvider, Console, Effect, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
 
 import {
   EnvironmentInput,
   EnvironmentView,
 } from "../../src/hosts/environment-contract.ts";
+import { projectCommand } from "../../src/hosts/project-cli.ts";
 import { Principal, State, initialState } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { matchesDesired, manifestKey, pointerKey } from "./desired.ts";
@@ -283,6 +285,7 @@ const clients = Effect.fnUntraced(function* (
     healthy: true,
   };
   yield* put(observation, report);
+  expect((yield* cli).health).toBe("unknown");
   expect((yield* run(observer, "Observe", live)).status).toBe(200);
   const final = yield* cli;
   expect(final).toMatchObject({
@@ -297,6 +300,11 @@ const clients = Effect.fnUntraced(function* (
     ["approved", Principal.make(reviewer)],
     ["reserved", Principal.make(human)],
   ]);
+  // A later unsigned timestamp cannot refresh the observation accepted by the journal.
+  const newer = yield* Clock.currentTimeMillis;
+  expect(newer).toBeGreaterThan(report.observedAt);
+  yield* put(observation, { ...report, observedAt: newer });
+  expect((yield* cli).health).toBe("unknown");
   yield* put(observation, {
     ...report,
     observedAt: report.observedAt - 31_000,
@@ -314,6 +322,9 @@ const clients = Effect.fnUntraced(function* (
     (yield* post(human, "/p/project", { name: "get_environment" })).status,
   ).toBe(403);
 
+  expect((yield* post(human, "/_release", { action: "status" })).status).toBe(
+    403,
+  );
   // Out-of-band provider changes cannot make the last confirmed bytes look current.
   const provider = yield* host.provider;
   const drift = yield* json({
@@ -340,4 +351,86 @@ test(
       }),
     ),
   30000,
+);
+
+const cliRoundTrip = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Keys,
+) {
+  const { worker, env, promote, target } = yield* selected(
+    host,
+    keys,
+    production,
+    [],
+  );
+  const bindings = {
+    ...env,
+    ENVIRONMENT_SCOPE: production,
+    ENVIRONMENTS: namespace(host),
+  };
+  const origin = "https://example.test";
+  const token = yield* keys.token(human);
+  const lines: unknown[] = [];
+  const output = new Proxy(yield* Console.Console, {
+    get(target, key, receiver): unknown {
+      return key === "log"
+        ? (...values: unknown[]) => lines.push(...values)
+        : Reflect.get(target, key, receiver);
+    },
+  });
+  const endpoint = Object.assign(
+    (url: unknown, init?: RequestInit) => {
+      const request = new Request(String(url), init);
+      expect(request.url).toBe(origin + "/p/project");
+      expect(request.method).toBe("POST");
+      expect(request.headers.get("X-Laranja-Command")).toBe("1");
+      expect(
+        request.headers.get("Cookie") === "CF_Authorization=" + token,
+      ).toBe(true);
+      request.headers.set("Cf-Access-Jwt-Assertion", token);
+      return request
+        .clone()
+        .arrayBuffer()
+        .then((body) => {
+          request.headers.set("Content-Length", String(body.byteLength));
+          return worker.fetch(request, bindings);
+        });
+    },
+    { preconnect: fetch.preconnect },
+  );
+  yield* projectCommand(["environment", "get", "--json"]).pipe(
+    Effect.provideService(Console.Console, output),
+    // Effect 4.2.1 marks the HTTP transport stub unstable. Recheck on upgrade.
+    // oxlint-disable-next-line effecttsgo/unstable-api-usage
+    Effect.provideService(FetchHttpClient.Fetch, endpoint),
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromUnknown({
+        LARANJA_ACCESS_JWT: token,
+        LARANJA_ORIGIN: origin,
+      }),
+    ),
+  );
+  expect(lines).toHaveLength(1);
+  const view = yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(EnvironmentView),
+  )(lines[0], { onExcessProperty: "error" });
+  expect(view).toMatchObject({
+    scope: production,
+    evidence: promote.evidence,
+    candidate: "guide",
+    actions: [{ action: "Request", generation: 0, planId: target.plan.id }],
+  });
+});
+
+test(
+  "environment get CLI returns the signed coordinator's exact release offer",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime((host) => cliRoundTrip(host, keys), keys.jwks);
+      }),
+    ),
+  30_000,
 );

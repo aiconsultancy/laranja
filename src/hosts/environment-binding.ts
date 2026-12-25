@@ -92,13 +92,19 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     get: () => invoke(),
     act: (input) => invoke(input),
   };
-  const state = send("/_serving", "{}").pipe(
-    Effect.flatMap((body) =>
-      Schema.decodeEffect(Schema.fromJsonString(State))(body, strict),
-    ),
-    Effect.mapError(unavailable),
-  );
-  return { session, state };
+  const readState = (path: "/_serving" | "/_status") =>
+    send(path, "{}").pipe(
+      Effect.flatMap((body) =>
+        Schema.decodeEffect(Schema.fromJsonString(State))(body, strict).pipe(
+          Effect.mapError(unavailable),
+        ),
+      ),
+    );
+  return {
+    session,
+    state: readState("/_status"),
+    serving: readState("/_serving"),
+  };
 });
 export type ConnectedEnvironment = Effect.Success<
   ReturnType<typeof environmentBinding>

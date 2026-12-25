@@ -25,7 +25,7 @@ import {
 import {platformPreflight} from "./platform.ts";
 import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
-import { environmentRequest, servingRequest } from "./view.ts";
+import { environmentRequest, servingRequest, statusRequest } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
@@ -115,7 +115,12 @@ const command = Effect.fnUntraced(function* (
       return deny(409);
     const report = yield* observation(kv, control, session);
     now = report.now;
-    facts = { _tag: "Observe", healthy: report.healthy, fresh: true };
+    facts = {
+      _tag: "Observe",
+      healthy: report.healthy,
+      observedAt: report.observedAt,
+      fresh: true,
+    };
   } else if (action === "Cancel") {
     now = yield* current(control, session);
     facts = { _tag: "Cancel" };
@@ -200,6 +205,7 @@ const run = Effect.fnUntraced(function* (
     return yield* recover(ctx, bindings, request, body);
   if(path==="/_platform")return yield* platformPreflight(ctx,bindings,request,body);
   const host = { ctx, bindings, request };
+  if (path === "/_status") return yield* statusRequest(host);
   if (path === "/_serving") return yield* servingRequest(host);
   if (path === "/_environment")
     return yield* environmentRequest(host, body, (intent) =>

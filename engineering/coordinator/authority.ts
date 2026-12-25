@@ -268,5 +268,5 @@ export const observation = Effect.fnUntraced(function* (
     now - report.observedAt > 30_000
   )
     return yield* Effect.fail(deny(409));
-  return { healthy: report.healthy, now };
+  return { healthy: report.healthy, observedAt: report.observedAt, now };
 });

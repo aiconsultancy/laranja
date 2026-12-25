@@ -26,7 +26,7 @@ import {
   Scope,
 } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
-import { records } from "./journal.ts";
+import { records, journalKey, JournalEntry } from "./journal.ts";
 import { type TrustedBindings } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
 import {
@@ -277,6 +277,25 @@ const health = Effect.fnUntraced(function* (
   target: typeof Target.Type | null,
 ) {
   if (!target) return;
+  const accepted = yield* Schema.decodeUnknownEffect(JournalEntry)(
+    host.ctx.storage.kv.get(journalKey("Observe", target.operation)),
+    strict,
+  );
+  const { input } = accepted;
+  if (
+    input.action._tag !== "Observe" ||
+    input.actor !== who.rules.observer ||
+    !sameTarget(
+      {
+        operation: input.operation,
+        scope: input.scope,
+        generation: input.generation,
+        plan: input.plan,
+      },
+      target,
+    )
+  )
+    return;
   const record = yield* controlRecord(
     host.bindings.CONTROL,
     target.scope + "/observation",
@@ -287,6 +306,8 @@ const health = Effect.fnUntraced(function* (
   );
   const since = host.ctx.storage.kv.get("appliedAt");
   if (
+    input.action.observedAt !== report.observedAt ||
+    input.action.healthy !== report.healthy ||
     !sameTarget(target, report.target) ||
     !Schema.is(Schema.Natural)(since) ||
     report.observer !== who.rules.observer ||
@@ -347,11 +368,21 @@ const project = Effect.fnUntraced(function* (host: Host) {
       operation: t.operation,
       generation: t.generation,
       planId: t.plan.id,
+      ...(action === "Rollback" ||
+      (state._tag === "recovering" && action === "Deliver")
+        ? { recovery: { artifact: t.plan.release, evidence: t.plan.id } }
+        : {}),
     })),
     history,
   }).pipe(Effect.mapError(unavailable));
   yield* who.recheck;
   return { view, offers };
+});
+export const statusRequest = Effect.fnUntraced(function* (host: Host) {
+  const { scope, serving } = yield* readState(host);
+  const actor = yield* reader(host, scope);
+  yield* actor.recheck;
+  return json(serving);
 });
 export const servingRequest = Effect.fnUntraced(function* (host: Host) {
   return json((yield* readState(host)).serving);
