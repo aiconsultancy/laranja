@@ -6,6 +6,8 @@ import {
   approval,
   environmentSite,
   environmentView,
+  platformEnvironmentView,
+  platformRelease,
 } from "./environment-client-fixture.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
 import { fixture, owner, policy, sign, worker } from "./site-fixture.ts";
@@ -290,6 +292,7 @@ test("dashboard confirms one exact environment action and reloads the view witho
   const page = await call(path);
   expect(page.headers.get("Cache-Control")).toBe("no-store");
   const content = await page.text();
+  expect(content).not.toContain("Platform release");
   expect(content).toContain("Approve release");
   expect(content).toContain("user:alex");
   expect(content).toContain(approval.planId);
@@ -319,4 +322,64 @@ test("dashboard confirms one exact environment action and reloads the view witho
   const replay = await submit(value);
   expect(replay.status).toBe(409);
   expect(await replay.text()).toContain("Review the current generation");
+});
+
+test("the dashboard shows the paired Worker and runner evidence without offering a platform action", async () => {
+  const { call } = environmentSite(platformEnvironmentView);
+  const page = await call("/p/environment");
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  const { gateway, runner, fingerprint, approval } = platformRelease;
+  if (!runner.digest) throw new Error("Missing activated runner digest");
+  expect(html).toContain("Platform release");
+  expect(html).toContain("Worker · observed");
+  expect(html).toContain("Runner · activated");
+  expect(html).toContain("2026-12-18T14:21:05.000Z");
+  for (const value of [
+    gateway.version,
+    gateway.digest,
+    runner.digest,
+    fingerprint,
+    approval,
+  ])
+    expect(html).toContain(value);
+  expect(html).not.toContain("<form");
+  expect(
+    await (await call("/p/project", command("get_environment"))).json(),
+  ).toEqual(platformEnvironmentView);
+  const get = await call("/p/mcp", rpc("get_environment"));
+  expect(bodyOf(await get.json()).result.structuredContent).toEqual(
+    platformEnvironmentView,
+  );
+});
+
+test("unknown platform observations do not imply a running binary", async () => {
+  const { call } = environmentSite({
+    ...platformEnvironmentView,
+    platform: {
+      ...platformRelease,
+      gateway: { ...platformRelease.gateway, phase: "unknown" },
+      runner: { id: platformRelease.runner.id, phase: "unknown", digest: null },
+    },
+  });
+  const html = await (await call("/p/environment")).text();
+  expect(html).toContain("Worker · unknown");
+  expect(html).toContain("Runner · unknown");
+  expect(html).not.toContain("Runner · activated");
+  expect(html).not.toContain("Runner SHA-256");
+});
+
+test("a private plan in the platform projection is rejected without echoing its contents", async () => {
+  const privatePlan = "private-plan-fixture";
+  const platform = { ...platformRelease, plan: privatePlan };
+  const { call } = environmentSite({ ...platformEnvironmentView, platform });
+  const page = await call("/p/environment");
+  expect(page.status).toBe(503);
+  expect(await page.text()).not.toContain(privatePlan);
+  const cli = await call("/p/project", command("get_environment"));
+  expect(cli.status).toBe(503);
+  expect(await cli.text()).not.toContain(privatePlan);
+  const error = await (await call("/p/mcp", rpc("get_environment"))).text();
+  expect(error).toContain("-32603");
+  expect(error).not.toContain(privatePlan);
 });

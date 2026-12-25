@@ -6,6 +6,7 @@ import { Clock, DateTime, Effect, Schema } from "effect";
 
 import { changeAuthority } from "../../src/hosts/access.ts";
 import {
+  GatewayPreflight,
   PlatformActivation,
   PlatformApproval,
   PlatformEvidence,
@@ -14,7 +15,6 @@ import {
   verifyPlatformActivation,
   verifyPlatformEvidence,
 } from "../../src/hosts/platform-evidence.ts";
-import { approval } from "../../src/hosts/platform-receipts.ts";
 import { evidencePath } from "../../src/hosts/release-evidence.ts";
 import {
   readRunnerStatus,
@@ -27,6 +27,7 @@ import {
   current,
   deny,
   Report,
+  signedObservation,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Generation, isRollback } from "./environment.ts";
@@ -44,7 +45,7 @@ const sameTarget = Schema.toEquivalence(Target);
 const samePlatform = Schema.toEquivalence(PlatformTarget);
 const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
 const Preflight = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("gateway"), approval }),
+  GatewayPreflight,
   Schema.Struct({ kind: Schema.Literal("runner"), id: UpdateId }),
 ]);
 
@@ -67,7 +68,7 @@ function settled(ctx: DurableObjectState) {
 
 const participant = Effect.fnUntraced(function* (
   kv: SyncKvStorage,
-  action: "Request" | "Approve" | "Start" | "Observe",
+  action: "Request" | "Approve" | "Start",
   target: typeof Target.Type,
   rules: typeof Rules.Type,
   version: typeof Authority.Type.policyVersion,
@@ -89,11 +90,7 @@ const participant = Effect.fnUntraced(function* (
     !input.allowed ||
     input.action._tag !== action ||
     !sameTarget({ scope, operation, generation, plan }, target) ||
-    receipt.operation !== operation ||
-    (input.action._tag === "Observe" &&
-      (!input.action.healthy ||
-        receipt.result !== "verified" ||
-        receipt.generation !== generation))
+    receipt.operation !== operation
   )
     return yield* Effect.fail(conflict());
   return actor;
@@ -166,8 +163,8 @@ const selectedRelease = Effect.fnUntraced(function* (
     (yield* control("rules")).version !== policy.version
   )
     return yield* Effect.fail(conflict());
-  const since = kv.get("appliedAt");
   const now = yield* Clock.currentTimeMillis;
+  const authority = signedObservation(kv, rules, applied, report, now);
   const selection = proof.selection;
   if (
     !selection ||
@@ -175,30 +172,18 @@ const selectedRelease = Effect.fnUntraced(function* (
     ![selection.approvedBy, selection.selectedBy, selection.verifiedBy].every(
       (id) => active(rules, id, now),
     ) ||
-    !Schema.is(Schema.Natural)(since) ||
     !report.healthy ||
-    !sameTarget(applied, report.target) ||
-    report.observedAt < since ||
-    report.observedAt > now ||
-    now - report.observedAt > 30_000
+    !authority ||
+    authority.policyVersion !== version ||
+    authority.expires <= now
   )
     return yield* Effect.fail(conflict());
   const check = (action: Parameters<typeof participant>[1]) =>
-    participant(
-      kv,
-      action,
-      action === "Observe" ? applied : base,
-      rules,
-      version,
-      now,
-    );
+    participant(kv, action, base, rules, version, now);
   if ((yield* check("Request")) !== requester)
     return yield* Effect.fail(conflict());
   yield* check("Start");
-  if (
-    (yield* check("Approve")) !== proof.verifier ||
-    (yield* check("Observe")) !== report.observer
-  )
+  if ((yield* check("Approve")) !== proof.verifier)
     return yield* Effect.fail(conflict());
   return { expected, approved };
 }, Effect.mapError(conflict));

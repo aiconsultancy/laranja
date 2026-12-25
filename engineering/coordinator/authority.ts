@@ -4,6 +4,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 import { changeAuthority } from "../../src/hosts/access.ts";
 import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
+import { Change } from "./environment.ts";
 import { authenticate } from "./identity.ts";
 import { Authority, JournalEntry, journalKey } from "./journal.ts";
 import { Delegation, Rules, active, grant } from "./permissions.ts";
@@ -233,9 +234,97 @@ export const checkRelease = Effect.fnUntraced(function* (
 export const Report = Schema.Struct({
   target: Target,
   observer: Principal,
-  observedAt: Schema.Natural,
+  observedAt: Change.fields.action.cases.Observe.fields.observedAt.schema,
   healthy: Schema.Boolean,
 });
+
+const SignedReport = Schema.Struct({ ...Report.fields, authority: Authority });
+const refreshKey = (target: typeof Target.Type) =>
+  "refresh:" + target.operation;
+
+// Preserve the original Observe receipt. One replaceable timestamp per
+// operation can renew its freshness, never its target, actor or outcome.
+function acceptedReport(kv: SyncKvStorage, target: typeof Target.Type) {
+  const prior = savedEntry(kv, "Observe", target);
+  if (!prior) return;
+  const { input, authority, receipt } = prior;
+  const { action, actor } = input;
+  if (
+    !input.allowed ||
+    action._tag !== "Observe" ||
+    !action.fresh ||
+    action.observedAt === undefined ||
+    authority.delegation ||
+    receipt.operation !== target.operation ||
+    receipt.generation !== target.generation ||
+    receipt.result !== (action.healthy ? "verified" : "failed")
+  )
+    return;
+  const latest = kv.get(refreshKey(target));
+  if (latest === undefined)
+    return {
+      target,
+      observer: actor,
+      healthy: action.healthy,
+      observedAt: action.observedAt,
+      authority,
+    };
+  if (
+    !Schema.is(SignedReport)(latest) ||
+    !sameTarget(latest.target, target) ||
+    latest.observer !== actor ||
+    latest.healthy !== action.healthy ||
+    latest.authority.delegation ||
+    latest.observedAt <= action.observedAt
+  )
+    return;
+  return latest;
+}
+
+export function refreshObservation(
+  kv: SyncKvStorage,
+  session: Session,
+  report: typeof Report.Type,
+) {
+  const { target } = session.intent;
+  const prior = acceptedReport(kv, target);
+  if (
+    !prior ||
+    prior.observer !== session.principal ||
+    report.healthy !== prior.healthy ||
+    report.observedAt < prior.observedAt
+  )
+    return false;
+  const key = refreshKey(target);
+  if (report.observedAt === prior.observedAt) return kv.get(key) !== undefined;
+  kv.put(key, SignedReport.make({ ...report, authority: session.authority }));
+  return true;
+}
+
+export function signedObservation(
+  kv: SyncKvStorage,
+  rules: typeof Rules.Type,
+  target: typeof Target.Type,
+  report: typeof Report.Type,
+  now: number,
+) {
+  const accepted = acceptedReport(kv, target);
+  const since = kv.get("appliedAt");
+  if (
+    !accepted ||
+    accepted.observer !== report.observer ||
+    accepted.observedAt !== report.observedAt ||
+    accepted.healthy !== report.healthy ||
+    !sameTarget(target, report.target) ||
+    !Schema.is(Schema.Natural)(since) ||
+    report.observedAt < since ||
+    report.observedAt > now ||
+    now - report.observedAt > 30_000 ||
+    !grant(rules, report.observer, "Observe", target, now)
+  )
+    return;
+  return accepted.authority;
+}
 
 export const observation = Effect.fnUntraced(function* (
   kv: SyncKvStorage,
@@ -268,5 +357,5 @@ export const observation = Effect.fnUntraced(function* (
     now - report.observedAt > 30_000
   )
     return yield* Effect.fail(deny(409));
-  return { healthy: report.healthy, observedAt: report.observedAt, now };
+  return { ...report, now };
 });

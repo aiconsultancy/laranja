@@ -4,6 +4,7 @@ import { Clock, Effect, Schema, Stream } from "effect";
 import { TestClock } from "effect/testing";
 
 import { image, sha } from "../../src/hosts/build.ts";
+import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import {
   PlatformRelease,
   platformTarget,
@@ -31,7 +32,7 @@ import { approve, observe, request, start } from "./fixture.ts";
 import { identities } from "./identity-fixture.ts";
 import { accept, refuse } from "./prediction.ts";
 import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
-import { json as encode, selected } from "./selected-fixture.ts";
+import { json as encode, namespace, selected } from "./selected-fixture.ts";
 import {
   human,
   observer,
@@ -412,18 +413,37 @@ const platform = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
 ) {
-  const { request, promote, run, target, put, move } = yield* selected(
-    host,
-    keys,
-    production,
-    [],
-  );
+  const {
+    request,
+    promote,
+    run,
+    target,
+    put,
+    move,
+    rules,
+    worker: gatewayHost,
+    env,
+  } = yield* selected(host, keys, production, []);
   const call = Effect.fnUntraced(function* (
     who: string,
     input: unknown,
     path: string = "/_platform",
   ) {
     return yield* host.request(production, yield* request(who, path, input));
+  });
+  const throughGateway = Effect.fnUntraced(function* (
+    path: string,
+    input: unknown,
+    who: string = human,
+  ) {
+    const req = yield* request(who, path, input);
+    return yield* Effect.promise(() =>
+      gatewayHost.fetch(req, {
+        ...env,
+        ENVIRONMENT_SCOPE: production,
+        ENVIRONMENTS: namespace(host),
+      }),
+    );
   });
   const site = yield* host.bucket;
   const proof = yield* Effect.promise(() =>
@@ -478,7 +498,7 @@ const platform = Effect.fnUntraced(function* (
     healthy: true,
   };
   yield* put(production + "/observation", observed);
-  expect((yield* run(observer, "Observe", live)).status).toBe(200);
+  const receipt = yield* success(yield* run(observer, "Observe", live));
 
   expect((yield* call(reviewer, gateway)).status).toBe(403);
   expect((yield* call(runner, gateway)).status).toBe(403);
@@ -487,7 +507,17 @@ const platform = Effect.fnUntraced(function* (
     (yield* call(human, { ...gateway, approval: sha("other plan") })).status,
   ).toBe(409);
   expect(yield* success(yield* call(human, gateway))).toEqual(gateway);
+  expect(yield* success(yield* throughGateway("/p/platform", gateway))).toEqual(
+    gateway,
+  );
+  expect((yield* throughGateway("/p/platform", gateway, reviewer)).status).toBe(
+    403,
+  );
+  expect(
+    (yield* throughGateway("/p/platform", { ...gateway, ...pair })).status,
+  ).toBe(400);
   for (const patch of [
+    { observedAt: observed.observedAt + 1 },
     { healthy: false },
     { observer: runner },
     { observedAt: now - 31_000 },
@@ -495,7 +525,63 @@ const platform = Effect.fnUntraced(function* (
     yield* put(production + "/observation", { ...observed, ...patch });
     expect((yield* call(human, gateway)).status).toBe(409);
   }
+  // An Observe replay returns the original decision. Only the authenticated
+  // observer can accept a newer measurement for the same target and outcome.
+  const view = call(human, {}, "/_environment").pipe(
+    Effect.flatMap(success),
+    Effect.flatMap(Schema.decodeUnknownEffect(EnvironmentView)),
+  );
+  const refresh = { target: live, observedAt: yield* Clock.currentTimeMillis };
+  const measure = (who: string, input: unknown = refresh) =>
+    call(who, input, "/_observation");
+  expect(refresh.observedAt).toBeGreaterThan(observed.observedAt);
+  yield* put(production + "/observation", {
+    ...observed,
+    ...refresh,
+    healthy: false,
+  });
+  expect((yield* measure(observer)).status).toBe(409);
+  yield* put(production + "/observation", { ...observed, ...refresh });
+  expect((yield* measure(human)).status).toBe(403);
+  expect((yield* measure(observer, { ...refresh, healthy: true })).status).toBe(
+    400,
+  );
+  expect(
+    (yield* measure(observer, { ...refresh, observedAt: observed.observedAt }))
+      .status,
+  ).toBe(409);
+  expect((yield* measure(observer, { ...refresh, target })).status).toBe(409);
+  expect(yield* success(yield* run(observer, "Observe", live))).toEqual(
+    receipt,
+  );
+  expect((yield* call(human, gateway)).status).toBe(409);
+  const unsigned = yield* view;
+  expect(unsigned.health).toBe("unknown");
+  yield* Effect.promise(() => site.put("release", "{}"));
+  expect((yield* measure(observer)).status).toBe(409);
+  yield* Effect.promise(() => site.delete("release"));
+  expect(yield* success(yield* measure(observer))).toEqual(refresh);
+  expect(yield* success(yield* measure(observer))).toEqual(refresh);
+  expect(yield* view).toMatchObject({
+    health: "healthy",
+    observedAt: refresh.observedAt,
+    generation: 1,
+    history: unsigned.history,
+  });
+  expect(yield* success(yield* call(human, gateway))).toEqual(gateway);
   yield* put(production + "/observation", observed);
+  expect(
+    (yield* measure(observer, {
+      target: live,
+      observedAt: observed.observedAt,
+    })).status,
+  ).toBe(409);
+  expect((yield* view).health).toBe("unknown");
+  expect((yield* call(human, gateway)).status).toBe(409);
+  yield* put(production + "/observation", { ...observed, ...refresh });
+  expect(yield* success(yield* run(observer, "Observe", live))).toEqual(
+    receipt,
+  );
   yield* put(key + "approval", {
     ...pin,
     installation: { ...pin.installation, worker: sha("other").slice(0, 32) },
@@ -560,6 +646,9 @@ const platform = Effect.fnUntraced(function* (
     requestRunner,
   );
 
+  const runnerRequest = { action: "request", id: offer.id };
+  expect((yield* throughGateway("/p/runner", runnerRequest)).status).toBe(200);
+  yield* Effect.promise(() => site.put("runner/update-v1", stored));
   const data = { ...paired, target: expected, report };
   yield* put(key + "evidence", data);
   const read = Effect.gen(function* () {
@@ -604,6 +693,46 @@ const platform = Effect.fnUntraced(function* (
   expect((yield* move).selection?.current).toBe(false);
   expect((yield* call(human, requestRunner)).status).toBe(409);
   expect(yield* read).toBeUndefined();
+  expect((yield* throughGateway("/p/runner", runnerRequest)).status).toBe(409);
+  expect((yield* throughGateway("/p/platform", gateway)).status).toBe(409);
+  yield* host.restart;
+  expect(yield* view).toMatchObject({
+    health: "healthy",
+    observedAt: refresh.observedAt,
+    generation: 1,
+    history: unsigned.history,
+  });
+  expect(yield* success(yield* run(observer, "Observe", live))).toEqual(
+    receipt,
+  );
+
+  const control = yield* host.control;
+  const replacement = "service:peer-observer.access";
+  const updated = yield* encode({
+    ...rules,
+    observer: replacement,
+    expiries: [
+      ...rules.expiries,
+      { principal: replacement, expires: now + 600_000 },
+    ],
+  });
+  const observedAt = yield* Clock.currentTimeMillis;
+  const reportBytes = yield* encode({
+    ...observed,
+    observer: replacement,
+    observedAt,
+  });
+  yield* Effect.promise(() => control.put(production + "/rules", updated));
+  yield* Effect.promise(() =>
+    control.put(production + "/observation", reportBytes),
+  );
+  expect((yield* measure(observer, { target: live, observedAt })).status).toBe(
+    403,
+  );
+  expect(
+    (yield* measure(replacement, { target: live, observedAt })).status,
+  ).toBe(409);
+  expect((yield* view).health).toBe("unknown");
 });
 
 test(

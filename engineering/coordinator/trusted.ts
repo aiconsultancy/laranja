@@ -9,6 +9,8 @@ import {
   deny,
   Intent,
   observation,
+  refreshObservation,
+  Report,
   replay,
   type Session,
 } from "./authority.ts";
@@ -22,7 +24,7 @@ import {
   migrate,
   type TrustedBindings,
 } from "./migration.ts";
-import {platformPreflight} from "./platform.ts";
+import { platformPreflight } from "./platform.ts";
 import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
 import { environmentRequest, servingRequest, statusRequest } from "./view.ts";
@@ -169,6 +171,47 @@ const decodeRecovery = Schema.decodeEffect(
 );
 const decodeIntent = Schema.decodeEffect(Schema.fromJsonString(Intent), strict);
 
+const decodeRefresh = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      target: Target,
+      observedAt: Report.fields.observedAt,
+    }),
+  ),
+  strict,
+);
+const refresh = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  request: Request,
+  body: string,
+) {
+  const input = yield* decodeRefresh(body).pipe(
+    Effect.mapError(() => deny(400)),
+  );
+  const { target } = input;
+  if (target.scope !== ctx.id.name) return deny();
+  const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+    action: "Observe",
+    target,
+  });
+  const { kv } = ctx.storage;
+  if (
+    kv.get("pending") !== undefined ||
+    !started(kv, target) ||
+    !(yield* confirmed(bindings, target))
+  )
+    return deny(409);
+  yield* checkWriter(kv, bindings, request, target.scope);
+  const report = yield* observation(kv, bindings.CONTROL, session);
+  if (
+    report.observedAt !== input.observedAt ||
+    !refreshObservation(kv, session, report)
+  )
+    return deny(409);
+  return Response.json(input, { headers: { "Cache-Control": "no-store" } });
+});
+
 const recover = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
@@ -203,7 +246,10 @@ const run = Effect.fnUntraced(function* (
   });
   if (path === "/_recovery")
     return yield* recover(ctx, bindings, request, body);
-  if(path==="/_platform")return yield* platformPreflight(ctx,bindings,request,body);
+  if (path === "/_observation")
+    return yield* refresh(ctx, bindings, request, body);
+  if (path === "/_platform")
+    return yield* platformPreflight(ctx, bindings, request, body);
   const host = { ctx, bindings, request };
   if (path === "/_status") return yield* statusRequest(host);
   if (path === "/_serving") return yield* servingRequest(host);

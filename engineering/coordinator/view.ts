@@ -15,6 +15,7 @@ import {
   deny,
   Intent,
   Report,
+  signedObservation,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { matchesDesired } from "./desired.ts";
@@ -26,16 +27,16 @@ import {
   Scope,
 } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
-import { records, journalKey, JournalEntry } from "./journal.ts";
+import { records } from "./journal.ts";
 import { type TrustedBindings } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
+import { platformProjection } from "./platform.ts";
 import {
   ActiveCandidate,
   activeCandidateKey,
   staticPlan,
   verifyRetained,
 } from "./proof.ts";
-import { platformProjection } from "./platform.ts";
 import { readProvider } from "./provider.ts";
 import { snapshot } from "./snapshot.ts";
 
@@ -277,25 +278,6 @@ const health = Effect.fnUntraced(function* (
   target: typeof Target.Type | null,
 ) {
   if (!target) return;
-  const accepted = yield* Schema.decodeUnknownEffect(JournalEntry)(
-    host.ctx.storage.kv.get(journalKey("Observe", target.operation)),
-    strict,
-  );
-  const { input } = accepted;
-  if (
-    input.action._tag !== "Observe" ||
-    input.actor !== who.rules.observer ||
-    !sameTarget(
-      {
-        operation: input.operation,
-        scope: input.scope,
-        generation: input.generation,
-        plan: input.plan,
-      },
-      target,
-    )
-  )
-    return;
   const record = yield* controlRecord(
     host.bindings.CONTROL,
     target.scope + "/observation",
@@ -304,20 +286,17 @@ const health = Effect.fnUntraced(function* (
     record.text,
     strict,
   );
-  const since = host.ctx.storage.kv.get("appliedAt");
   if (
-    input.action.observedAt !== report.observedAt ||
-    input.action.healthy !== report.healthy ||
-    !sameTarget(target, report.target) ||
-    !Schema.is(Schema.Natural)(since) ||
-    report.observer !== who.rules.observer ||
-    !grant(who.rules, report.observer, "Observe", target, who.now) ||
-    report.observedAt < since ||
-    report.observedAt > who.now ||
-    who.now - report.observedAt > 30000
+    signedObservation(
+      host.ctx.storage.kv,
+      who.rules,
+      target,
+      report,
+      yield* Clock.currentTimeMillis,
+    )
   )
-    return;
-  return report;
+    return report;
+  return undefined;
 });
 const project = Effect.fnUntraced(function* (host: Host) {
   const { state, scope, serving, target } = yield* readState(host);
@@ -343,9 +322,9 @@ const project = Effect.fnUntraced(function* (host: Host) {
   const observed = yield* health(host, who, target).pipe(
     Effect.orElseSucceed(() => undefined),
   );
-  const platform=yield* platformProjection(host.ctx,host.bindings);
+  const platform = yield* platformProjection(host.ctx, host.bindings);
   const view = yield* Schema.decodeEffect(EnvironmentView)({
-    ...(platform?{platform}:{}),
+    ...(platform ? { platform } : {}),
     scope,
     generation: state.generation,
     current: serving.current,

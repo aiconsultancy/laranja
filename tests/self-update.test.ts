@@ -11,6 +11,7 @@ import {
   checkSwitch,
   gatewayUploadBindings,
   observedSwitch,
+  preservesGatewayBindings,
   preservesImportBinding,
   selfUpdate,
   Version,
@@ -212,3 +213,68 @@ test("bad arguments are distinct from rejected plans and unknown traffic state",
       );
     }),
   ));
+
+test("the updater inherits and compares the complete external coordinator binding set", () => {
+  const namespace = {
+    name: "ENVIRONMENTS",
+    type: "durable_object_namespace",
+    class_name: "TrustedHost",
+    script_name: "coordinator",
+    namespace_id: "d".repeat(32),
+  };
+  const scope = {
+    name: "ENVIRONMENT_SCOPE",
+    type: "plain_text",
+    text: "studio/welcome/production",
+  };
+  const epoch = { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "3" };
+  const decode = (extra: readonly unknown[]) =>
+    Schema.decodeUnknownSync(GatewayBundle)({
+      ...legacyBundle,
+      bindings: [...legacyBundle.bindings, ...extra],
+    });
+  const coordinated = decode([namespace, scope, epoch]);
+  expect(gatewayUploadBindings(coordinated)).toEqual<readonly unknown[]>([
+    ...[
+      "STORE",
+      "ACCESS_POLICY",
+      "ENVIRONMENTS",
+      "ENVIRONMENT_SCOPE",
+      "ENVIRONMENT_EPOCH",
+    ].map((name) => ({ name, type: "inherit", version_id: before })),
+    versionBinding,
+  ]);
+  expect(
+    preservesGatewayBindings(coordinated, decode([epoch, scope, namespace])),
+  ).toBe(true);
+  for (const changed of [
+    [],
+    [namespace, scope],
+    [namespace, scope, { ...epoch, text: "4" }],
+    [namespace, { ...scope, text: "studio/other/production" }, epoch],
+    [{ ...namespace, script_name: "other" }, scope, epoch],
+    [{ ...namespace, namespace_id: "e".repeat(32) }, scope, epoch],
+    [{ ...namespace, environment: "other" }, scope, epoch],
+  ]) {
+    expect(preservesGatewayBindings(coordinated, decode(changed))).toBe(false);
+  }
+  for (const bad of [
+    [namespace],
+    [scope],
+    [epoch],
+    [namespace, epoch],
+    [scope, epoch],
+    [namespace, scope, scope],
+    [namespace, scope, { ...epoch, text: "0" }],
+    [namespace, { ...scope, text: "studio/welcome/staging" }],
+    [{ ...namespace, class_name: "WrongClass" }, scope],
+    [{ ...namespace, type: "plain_text" }, scope],
+  ]) {
+    expect(
+      Schema.is(GatewayBundle)({
+        ...legacyBundle,
+        bindings: [...legacyBundle.bindings, ...bad],
+      }),
+    ).toBe(false);
+  }
+});

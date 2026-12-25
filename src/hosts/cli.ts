@@ -30,6 +30,7 @@ import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { hostedChangeCommand } from "./hosted-change-cli.ts";
 import { encodeImportProposal } from "./import-site.ts";
+import { platformEvidenceCommand } from "./platform-cli.ts";
 import { comparePreview, preview } from "./preview.ts";
 import {
   isProjectCommand,
@@ -54,7 +55,6 @@ import {
   SelfManifest,
   SelfReceipt,
 } from "./self-build.ts";
-import { platformEvidenceCommand } from "./platform-cli.ts";
 import { selfUpdate } from "./self-update.ts";
 import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
@@ -422,6 +422,7 @@ const handoverCommand = Effect.fn("cli.handover")(function* (
 });
 
 const gatewayCommands = [
+  "platform-evidence",
   "status-self",
   "stage-self",
   "promote-self",
@@ -445,6 +446,8 @@ const verifySelfCommand = Effect.fn("cli.verifySelf")(function* (
 const gatewayCommand = Effect.fn("cli.gateway")(function* (
   args: readonly string[],
 ) {
+  if (args[0] === "platform-evidence")
+    return yield* Console.log(yield* platformEvidenceCommand(args));
   if (args[0] === "handover") return yield* releaseHandover(args);
   if (args[0] === "verify-self") return yield* verifySelfCommand(args);
   return yield* Console.log(yield* selfUpdate(args));
@@ -498,7 +501,6 @@ const planCommand = Effect.fn("cli.plan")(function* (args: readonly string[]) {
 });
 const main = Effect.fn("cli.main")(function* (args: readonly string[]) {
   if (args.join(" ") === "--help") return yield* Console.log(usage);
-  if(args[0]==="platform-evidence")return yield* Console.log(yield* platformEvidenceCommand(args));
   if (isRunner(args[0])) return yield* runnerCommand(args);
   if (isGatewayCommand(args[0])) return yield* gatewayCommand(args);
   if (args[0] === "watch-self") return yield* watchSelf(args);

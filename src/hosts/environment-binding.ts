@@ -7,7 +7,9 @@ import {
   type EnvironmentSession,
   EnvironmentView,
 } from "./environment-contract.ts";
+import { GatewayPreflight } from "./platform-evidence.ts";
 import { error } from "./preview-receipt.ts";
+import { UpdateId } from "./runner.ts";
 
 export interface EnvironmentBindings {
   readonly ENVIRONMENT_EPOCH?: string;
@@ -100,7 +102,40 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
         ),
       ),
     );
+  const runnerSchema = Schema.Struct({
+    kind: Schema.Literal("runner"),
+    id: UpdateId,
+  });
+  const runner = Effect.fn("environment.runnerPreflight")(function* (
+    id: typeof UpdateId.Type,
+  ) {
+    const body = yield* Schema.encodeEffect(
+      Schema.fromJsonString(runnerSchema),
+    )({ kind: "runner", id }).pipe(Effect.mapError(unavailable));
+    const reply = yield* Schema.decodeEffect(
+      Schema.fromJsonString(runnerSchema),
+    )(yield* send("/_platform", body), strict).pipe(
+      Effect.mapError(unavailable),
+    );
+    if (reply.id !== id) return yield* Effect.fail(error(409));
+  });
+  const gateway = Effect.fn("environment.gatewayPreflight")(function* (
+    body: string,
+  ) {
+    const decode = Schema.decodeEffect(Schema.fromJsonString(GatewayPreflight));
+    const input = yield* decode(body, strict).pipe(
+      Effect.mapError(() => error(400)),
+    );
+    const reply = yield* decode(yield* send("/_platform", body), strict).pipe(
+      Effect.mapError(unavailable),
+    );
+    if (reply.approval !== input.approval)
+      return yield* Effect.fail(error(409));
+    return reply;
+  });
   return {
+    runner,
+    gateway,
     session,
     state: readState("/_status"),
     serving: readState("/_serving"),

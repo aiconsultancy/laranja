@@ -5,6 +5,7 @@ import {
   EnvironmentInput,
   EnvironmentView,
 } from "../src/hosts/environment-contract.ts";
+import { PlatformRelease } from "../src/hosts/platform-evidence.ts";
 import { fixture, owner, policy } from "./site-fixture.ts";
 
 export const approval = Schema.decodeSync(EnvironmentInput)({
@@ -41,10 +42,52 @@ export const environmentView = Schema.decodeSync(EnvironmentView)({
   ],
 });
 
-export function environmentSite() {
+export const platformRelease = Schema.decodeUnknownSync(PlatformRelease)({
+  target: {
+    scope: environmentView.scope,
+    evidence: environmentView.evidence,
+    changeId: environmentView.changeId,
+    candidateHead: sha("integrated guide"),
+    generation: 3,
+  },
+  releaseId: sha("platform release"),
+  approval: sha("gateway approval"),
+  fingerprint: sha("build inputs"),
+  gateway: {
+    phase: "observed",
+    version: "735fb9da-1193-468e-9353-ba326564916b",
+    deployment: "691de03c-b793-485b-97fd-64178d84da0b",
+    digest: sha("gateway"),
+  },
+  runner: {
+    id: sha("runner update").slice(0, 32),
+    phase: "activated",
+    digest: sha("runner"),
+  },
+  observedAt: 1_797_603_665_000,
+});
+
+export const platformEnvironmentView = Schema.decodeSync(EnvironmentView)({
+  ...environmentView,
+  current: sha("guide"),
+  phase: "idle",
+  observedAt: platformRelease.observedAt - 5000,
+  actions: [],
+  history: [
+    {
+      operation: "release-guide",
+      result: "verified",
+      generation: 4,
+      actor: "service:observer.access",
+    },
+  ],
+  platform: platformRelease,
+});
+
+export function environmentSite(initial = environmentView) {
   const { call, env } = fixture();
   const inputs: unknown[] = [];
-  let view = environmentView;
+  let view = initial;
   const bindings = Object.assign(env, {
     ACCESS_POLICY: JSON.stringify({
       ...policy,

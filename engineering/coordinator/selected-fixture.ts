@@ -19,7 +19,7 @@ import { candidate, comparison } from "../../tests/hosted-client-fixture.ts";
 import { policy } from "../../tests/site-fixture.ts";
 import type { Intent } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import type { Scope } from "./environment.ts";
+import { Scope } from "./environment.ts";
 import type { identities } from "./identity-fixture.ts";
 import { Rules } from "./permissions.ts";
 import { activeCandidateKey, staticPlan } from "./proof.ts";
@@ -230,4 +230,12 @@ export const selected = Effect.fnUntraced(function* (
     );
   });
   return { ...proof, run, put, target, rules, evidence: promote.evidence };
+});
+
+// The gateway's namespace adapter forwards to the signed workerd host.
+export const namespace = (host: CoordinatorRuntime) => ({
+  getByName: (name: string) => ({
+    fetch: (request: Request) =>
+      Effect.runPromise(host.request(Scope.make(name), request)),
+  }),
 });

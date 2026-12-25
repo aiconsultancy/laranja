@@ -52,6 +52,7 @@ import {
   comparePreview,
   comparisonJson,
 } from "../src/hosts/preview.ts";
+import { projectCommand } from "../src/hosts/project-cli.ts";
 import { publish } from "../src/hosts/publish.ts";
 import {
   EvidenceId,
@@ -62,15 +63,25 @@ import {
   previewList,
 } from "../src/hosts/release.ts";
 import { SelfManifest } from "../src/hosts/self-build.ts";
-import { selfUpdate } from "../src/hosts/self-update.ts";
+import {
+  approval,
+  gatewayPreflight,
+  GatewayBundle,
+  selfUpdate,
+} from "../src/hosts/self-update.ts";
 import {
   BuildReceipt,
   Hosted,
   ServiceRoot,
   WorkerName,
 } from "../src/preview-plan/index.ts";
+import {
+  approval as environmentApproval,
+  environmentSite,
+  environmentView,
+} from "./environment-client-fixture.ts";
 import { candidate, comparison, decision } from "./hosted-client-fixture.ts";
-import { fixture, sign, worker as siteGateway } from "./site-fixture.ts";
+import { fixture, owner, sign, worker as siteGateway } from "./site-fixture.ts";
 
 const bytes = Buffer.from("bundled");
 const receipt = Schema.decodeUnknownSync(BuildReceipt)({
@@ -86,6 +97,16 @@ const files = [{ name: "index.html", bytes: Buffer.from("site") }] as const;
 const servingVersion = Version.make("11111111-1111-1111-1111-111111111111");
 const previousVersion = Version.make("22222222-2222-2222-2222-222222222222");
 const gatewayOrigin = Origin.make("https://gateway.example.org");
+
+function captureLog(logger: Console.Console, output: unknown[]) {
+  return new Proxy(logger, {
+    get(target, property, receiver): unknown {
+      if (property === "log")
+        return (...args: unknown[]) => output.push(...args);
+      return Reflect.get(target, property, receiver);
+    },
+  });
+}
 
 test("hosted Change CLI validates comparison replies and sends the exact protected commands", async () => {
   const directory = mkdtempSync(join(tmpdir(), "laranja-hosted-change-"));
@@ -160,16 +181,7 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
     );
     const run = (args: readonly string[]) =>
       hostedChangeCommand(args).pipe(
-        Effect.provideService(
-          Console.Console,
-          new Proxy(logger, {
-            get(target, property, receiver): unknown {
-              if (property === "log")
-                return (...args: unknown[]) => output.push(...args);
-              return Reflect.get(target, property, receiver);
-            },
-          }),
-        ),
+        Effect.provideService(Console.Console, captureLog(logger, output)),
         Effect.provideService(FetchHttpClient.Fetch, mock),
         Effect.provide(
           ConfigProvider.layer(
@@ -300,6 +312,62 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
     expect(output).toHaveLength(4);
   } finally {
     rmSync(directory, { recursive: true });
+  }
+});
+
+test("environment CLI reads the gateway and submits the reviewed action once", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "laranja-environment-"));
+  try {
+    const file = join(directory, "action.json");
+    writeFileSync(file, JSON.stringify(environmentApproval));
+    const { bindings, inputs } = environmentSite();
+    const { STORE, ACCESS_POLICY } = bindings;
+    let target: ReturnType<typeof fixture>["env"] = bindings;
+    const lines: unknown[] = [];
+    const logger = await Effect.runPromise(Console.Console);
+    const endpoint = Object.assign(
+      async (url: unknown, init?: RequestInit) => {
+        const request = new Request(String(url), init);
+        expect(request.url).toBe(gatewayOrigin + "/p/project");
+        expect(request.headers.get("Cookie")).toBe("CF_Authorization=" + owner);
+        request.headers.set("Cf-Access-Jwt-Assertion", owner);
+        request.headers.set(
+          "Content-Length",
+          String((await request.clone().arrayBuffer()).byteLength),
+        );
+        return siteGateway.fetch(request, target);
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const run = (...args: string[]) =>
+      projectCommand(["environment", ...args, "--json"]).pipe(
+        Effect.provideService(Console.Console, captureLog(logger, lines)),
+        Effect.provideService(FetchHttpClient.Fetch, endpoint),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              LARANJA_ACCESS_JWT: owner,
+              LARANJA_ORIGIN: gatewayOrigin,
+            }),
+          ),
+        ),
+      );
+    await Effect.runPromise(run("get"));
+    await Effect.runPromise(run("act", file));
+    const replay = await run("act", file).pipe(Effect.flip, Effect.runPromise);
+    expect(replay.phase).toBe("conflict");
+    target = { STORE, ACCESS_POLICY };
+    const disabled = await run("get").pipe(Effect.flip, Effect.runPromise);
+    expect(disabled.phase).toBe("access");
+    expect(inputs).toEqual([{}, environmentApproval, environmentApproval]);
+    expect(lines).toHaveLength(2);
+    const decode = Schema.decodeUnknownSync(
+      Schema.fromJsonString(Schema.Unknown),
+    );
+    expect(decode(lines[0])).toEqual(environmentView);
+    expect(decode(lines[1])).toMatchObject({ phase: "approved", actions: [] });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -2232,6 +2300,136 @@ test("a clean inventory and confirmed Worker and bucket absence clear a partial 
     }),
   ));
 
+const coordinatedBindings = [
+  {
+    name: "ENVIRONMENTS",
+    type: "durable_object_namespace",
+    class_name: "TrustedHost",
+    script_name: "coordinator",
+  },
+  {
+    name: "ENVIRONMENT_SCOPE",
+    type: "plain_text",
+    text: "studio/welcome/production",
+  },
+  { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "3" },
+];
+
+test("coordinated gateway preflight requires the exact approval and isolates human and provider credentials", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const digest = approval.make(sha("operator-approved plan"));
+      const command = { kind: "gateway", approval: digest };
+      const worker = "b".repeat(32);
+      const config = {
+        CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+        CLOUDFLARE_API_TOKEN: "fixture",
+        LARANJA_WORKER_ID: worker,
+        LARANJA_ORIGIN: gatewayOrigin,
+      };
+      const raw = {
+        id: previousVersion,
+        usage_model: "standard",
+        main_module: "gateway.mjs",
+        compatibility_date: "2026-01-01",
+        compatibility_flags: ["nodejs_compat"],
+        modules: [],
+        bindings: [
+          { name: "ACCESS_POLICY", type: "secret_text" },
+          { name: "STORE", type: "r2_bucket", bucket_name: "private-store" },
+        ],
+      };
+      const installed = yield* Schema.decodeUnknownEffect(GatewayBundle)({
+        ...raw,
+        bindings: [...raw.bindings, ...coordinatedBindings],
+      });
+      const legacy = yield* Schema.decodeUnknownEffect(GatewayBundle)(raw);
+      const accessRequests: string[] = [];
+      const providerRequests: string[] = [];
+      let reply: () => Response = () => Response.json(command);
+      const mock = Object.assign(
+        async (input: unknown, init?: RequestInit) => {
+          const url = new URL(String(input));
+          const headers = new Headers(init?.headers);
+          if (url.host === "api.cloudflare.com") {
+            expect(headers.get("authorization")).toBe("Bearer fixture");
+            expect(headers.has("cookie")).toBe(false);
+            expect(init?.method).toBe("GET");
+            providerRequests.push(url.pathname);
+            const result = url.pathname.endsWith("/deployments")
+              ? {
+                  deployments: [
+                    {
+                      id: servingVersion,
+                      versions: [
+                        { version_id: previousVersion, percentage: 100 },
+                      ],
+                    },
+                  ],
+                }
+              : {
+                  id: worker,
+                  name: "laranja-test",
+                  subdomain: { enabled: false, previews_enabled: false },
+                };
+            return Response.json({ success: true, result });
+          }
+          expect(url.href).toBe(gatewayOrigin + "/p/platform");
+          expect(init?.method).toBe("POST");
+          expect(init?.redirect).toBe("error");
+          expect(headers.get("cookie")).toBe("CF_Authorization=" + owner);
+          expect(headers.has("authorization")).toBe(false);
+          expect(headers.get("X-Laranja-Command")).toBe("1");
+          accessRequests.push(await new Response(init?.body).text());
+          return reply();
+        },
+        { preconnect: fetch.preconnect },
+      );
+      const session = (extra: Record<string, string>) =>
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ ...config, ...extra }),
+        );
+      const check = gatewayPreflight(installed, digest).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, mock),
+      );
+      yield* gatewayPreflight(legacy, digest).pipe(Effect.provide(session({})));
+      for (const creds of [
+        {},
+        {
+          LARANJA_CLIENT_ID: "machine.access",
+          LARANJA_CLIENT_SECRET: "fixture",
+        },
+      ]) {
+        expect(
+          (yield* Effect.flip(check.pipe(Effect.provide(session(creds)))))
+            .phase,
+        ).toBe("update");
+      }
+      expect(accessRequests).toHaveLength(0);
+      const human = session({ LARANJA_ACCESS_JWT: owner });
+      yield* selfUpdate(["status-self"]).pipe(
+        Effect.provide(human),
+        Effect.provideService(FetchHttpClient.Fetch, mock),
+      );
+      expect(providerRequests).toHaveLength(2);
+      const verify = check.pipe(Effect.provide(human));
+      yield* verify;
+      for (const bad of [
+        () => new Response(null, { status: 403 }),
+        () => new Response(null, { status: 409 }),
+        () => Response.json({ ...command, approval: sha("other plan") }),
+        () => Response.json({ ...command, unexpected: true }),
+      ]) {
+        reply = bad;
+        expect((yield* Effect.flip(verify)).phase).toBe("update");
+      }
+      const encoded = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(command);
+      expect(accessRequests).toEqual(Array<string>(5).fill(encoded));
+    }),
+  ));
+
 test("offline rollback resolves a lost deployment response once and rejects replay", () => {
   const root = mkdtempSync(join(tmpdir(), "laranja-recovery-"));
   const accountId = "a".repeat(32),
@@ -2303,6 +2501,7 @@ test("offline rollback resolves a lost deployment response once and rejects repl
       },
     ],
     bindings: [
+      ...coordinatedBindings,
       { name: "ACCESS_POLICY", type: "secret_text" },
       { name: "STORE", type: "r2_bucket", bucket_name: bucket },
     ],

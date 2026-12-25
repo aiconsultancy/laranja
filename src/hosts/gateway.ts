@@ -719,6 +719,7 @@ export function gateway(
               env.STORE,
               actor,
               id ? { action: "request", id } : undefined,
+              environment?.runner,
             )
         : undefined,
       canImport
@@ -762,8 +763,6 @@ export function gateway(
     const cmd = command.value;
     if (environment) {
       if (!actor.allowed(cmd.action)) return error(403);
-      if (cmd.action === "promote" || cmd.action === "rollback")
-        return error(409);
       if (cmd.action === "status") return json(yield* environment.state);
       if (cmd.action === "register") {
         yield* Effect.mapError(
@@ -776,6 +775,9 @@ export function gateway(
           ),
         );
       }
+      // Only preview work may reach the local handler in coordinated mode.
+      if (!["preview", "record", "lookup"].includes(cmd.action))
+        return error(409);
     }
     const result = yield* run(env.STORE, command.value, actor);
     return result instanceof Response ? result : json(result);
@@ -866,6 +868,20 @@ export function gateway(
       sources: yield* sources(env.STORE, entries),
     });
   });
+  const submitSite = Effect.fn("gateway.submitSite")(function* (
+    request: Request,
+    env: Bindings,
+    actor: Actor,
+    environment: ConnectedEnvironment,
+  ) {
+    if (environment) return error(409);
+    const result = yield* submit(request, env.STORE, actor).pipe(
+      Effect.catch((e) =>
+        Effect.succeed(e instanceof Response ? e : error(503)),
+      ),
+    );
+    return result.status === 303 ? result : releaseError(result.status);
+  });
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
@@ -880,7 +896,12 @@ export function gateway(
         publish: allowed("preview"),
       });
     if (path === "/p/runner")
-      return yield* runnerRoute(request, env.STORE, actor);
+      return yield* runnerRoute(
+        request,
+        env.STORE,
+        actor,
+        (yield* environmentBinding(env, request))?.runner,
+      );
     if (!allowed("read")) return error(403);
     const environment = yield* environmentBinding(env, request);
     if (path === "/p/environment")
@@ -896,18 +917,25 @@ export function gateway(
       return yield* importRequest(request, env, canImport);
     if (path === "/p/mcp")
       return yield* mcpRequest(request, env, actor, canImport, environment);
-    if (path === "/p/" && request.method === "POST") {
-      if (environment) return error(409);
-      const result = yield* submit(request, env.STORE, actor).pipe(
-        Effect.catch((e) =>
-          Effect.succeed(e instanceof Response ? e : error(503)),
-        ),
-      );
-      return result.status === 303 ? result : releaseError(result.status);
-    }
+    if (path === "/p/" && request.method === "POST")
+      return yield* submitSite(request, env, actor, environment);
     if (request.method !== "GET") return error(405);
     if (path === "/p/receipts") return json(yield* active(env.STORE));
     return yield* overview(request, env, actor, environment);
+  });
+  const platform = Effect.fn("gateway.platform")(function* (
+    request: Request,
+    env: Bindings,
+  ) {
+    if (request.method !== "POST") return error(405);
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    if (!actor.operator || !actor.principal.startsWith("user:"))
+      return error(403);
+    const configuredSite = yield* environmentBinding(env, request);
+    if (!configuredSite) return error(404);
+    return json(
+      yield* configuredSite.gateway(yield* commandBody(request, 1024)),
+    );
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
@@ -916,6 +944,7 @@ export function gateway(
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");
+    if (path === "/p/platform") return yield* platform(request, env);
     if (path === "/p/handover") return yield* handoverRequest(request, env);
     if (path === "/p/gateway-version")
       return yield* versionRequest(request, env);

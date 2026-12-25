@@ -1,0 +1,5 @@
+{
+  "title": "Check the Worker and runner for one release",
+  "layout": "stacked",
+  "panels": [{ "image": "wide-before.png" }, { "image": "wide-after.png" }]
+}

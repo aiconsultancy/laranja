@@ -40,6 +40,7 @@ import { Handover } from "./handover.ts";
 import { historyHeader, previewHeader } from "./hosted-change.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import { bundleDigest } from "./import-site.ts";
+import { account, Bucket, Resources } from "./platform-receipts.ts";
 import { Origin } from "./release-origin.ts";
 import {
   type Command,
@@ -58,11 +59,10 @@ import {
 import { SelfManifest, type loadPair } from "./self-build.ts";
 import { observeVersion, readGatewayVersion } from "./verify-self.ts";
 
+export { account, Bucket, Resources } from "./platform-receipts.ts";
+
 type Target = typeof Hosted.Type;
 const failed = (phase: PlanError["phase"]) => PlanError.make({ phase });
-export const account = Schema.String.check(
-  Schema.isPattern(/^[a-f0-9]{32}$/),
-).pipe(Schema.brand("CloudflareAccountId"));
 const Domain = Schema.Struct({
   result: Schema.Struct({
     subdomain: Schema.String.check(Schema.isPattern(/^[a-z0-9-]+$/)),
@@ -604,9 +604,6 @@ export const checkPreview = (
   registration?: Pick<typeof Registration.Type, "candidateHead" | "generation">,
 ) => connected(verifyPreview(expected, registration), "listing");
 
-export const Bucket = Schema.String.check(
-  Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
-).pipe(Schema.brand("ArchiveBucket"));
 const privateEndpoint = Schema.Struct({
   success: Schema.Literal(true),
   result: Schema.Struct({ enabled: Schema.Literal(false) }),
@@ -720,14 +717,6 @@ export const archivePair = Effect.fn("self.archive")(
 export const storeArchive = (pair: Pair) =>
   archivePair(pair).pipe(Effect.provide(transport));
 
-const resourceId = Schema.String.check(
-  Schema.isPattern(/^[a-zA-Z0-9-]{1,128}$/),
-);
-export const Resources = Schema.Struct({
-  domain: resourceId,
-  application: resourceId,
-  token: resourceId,
-});
 export const Probe = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]+\.access$/)),
   secret: Schema.RedactedFromValue(Schema.NonEmptyString),
