@@ -24,12 +24,16 @@ const redirect = (Location: string) =>
 export function projectSession(
   store: Store,
   actor: ProjectSession["actor"],
-  signal: AbortSignal,
+  {
+    signal,
+    environment,
+  }: { signal: AbortSignal; environment: ProjectSession["environment"] },
   state: () => Effect.Effect<typeof State.Type, Response>,
   read: Parameters<typeof watchEvents>[1],
 ): ProjectSession {
   return {
     actor,
+    ...(environment ? { environment } : {}),
     config: projectConfig(store, actor),
     evidence: observation(store, actor, state),
     events: (q) => watchEvents(q, read, signal),

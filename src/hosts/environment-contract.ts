@@ -1,0 +1,78 @@
+import { type Effect, Schema } from "effect";
+
+import { CandidateId } from "../preview-plan/index.ts";
+import {
+  EvidenceId,
+  Generation,
+  Principal,
+  Receipt,
+} from "../release/index.ts";
+import { ProductionEnvironment as scope } from "./environment-scope.ts";
+const slug = "[a-z][a-z0-9-]{0,62}";
+const operation = Schema.String.check(
+  Schema.isPattern(new RegExp(`^${slug}$`)),
+).pipe(Schema.brand("EnvironmentOperation"));
+const planId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
+  Schema.brand("EnvironmentPlanId"),
+);
+export const EnvironmentQuery = Schema.Record(Schema.String, Schema.Never);
+export const EnvironmentInput = Schema.Struct({
+  action: Schema.Literals([
+    "Request",
+    "Approve",
+    "Start",
+    "Deliver",
+    "Cancel",
+    "Observe",
+    "Rollback",
+  ]),
+  operation,
+  generation: Generation,
+  planId,
+});
+const history = Schema.Struct({
+  operation,
+  result: Schema.Literals([
+    "reserved",
+    "approved",
+    "executing",
+    "verified",
+    "failed",
+    "cancelled",
+  ]),
+  actor: Principal,
+  delegator: Schema.optionalKey(Principal),
+  generation: Generation,
+});
+const digest = Schema.NullOr(Receipt.fields.artifactDigest);
+export const EnvironmentView = Schema.Struct({
+  scope,
+  generation: Generation,
+  current: digest,
+  previous: digest,
+  changeId: Schema.NullOr(Receipt.fields.changeId),
+  candidate: Schema.NullOr(CandidateId),
+  evidence: Schema.NullOr(EvidenceId),
+  phase: Schema.Literals([
+    "idle",
+    "reserved",
+    "approved",
+    "executing",
+    "recovering",
+  ]),
+  observedAt: Schema.optionalKey(
+    Schema.Natural.pipe(Schema.brand("EnvironmentObservationTime")),
+  ),
+  health: Schema.Literals(["healthy", "unhealthy", "unknown"]),
+  blockers: Schema.Array(Schema.String),
+  actions: Schema.Array(EnvironmentInput),
+  history: Schema.Array(history),
+});
+export interface EnvironmentSession {
+  readonly get: (
+    query: typeof EnvironmentQuery.Type,
+  ) => Effect.Effect<typeof EnvironmentView.Type, Response>;
+  readonly act: (
+    input: typeof EnvironmentInput.Type,
+  ) => Effect.Effect<typeof EnvironmentView.Type, Response>;
+}

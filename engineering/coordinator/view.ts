@@ -1,0 +1,383 @@
+import type { DurableObjectState } from "@cloudflare/workers-types";
+import { Clock, Effect, Option, Schema } from "effect";
+
+import {
+  EnvironmentInput,
+  EnvironmentQuery,
+  EnvironmentView,
+} from "../../src/hosts/environment-contract.ts";
+import { readEvidence } from "../../src/hosts/release-evidence.ts";
+import { Generation, State, initialState } from "../../src/release/index.ts";
+import {
+  authorize,
+  checkRelease,
+  controlRecord,
+  deny,
+  Intent,
+  Report,
+} from "./authority.ts";
+import { Target } from "./delivery.ts";
+import { matchesDesired } from "./desired.ts";
+import {
+  Environment,
+  Generation as Base,
+  inFlight,
+  rollbackPlan,
+  Scope,
+} from "./environment.ts";
+import { authenticatedActor } from "./identity.ts";
+import { records } from "./journal.ts";
+import { type TrustedBindings } from "./migration.ts";
+import { Rules, active, grant } from "./permissions.ts";
+import {
+  ActiveCandidate,
+  activeCandidateKey,
+  staticPlan,
+  verifyRetained,
+} from "./proof.ts";
+import { readProvider } from "./provider.ts";
+import { snapshot } from "./snapshot.ts";
+
+type Model = typeof Environment.definition.state.Type;
+type Host = {
+  ctx: DurableObjectState;
+  bindings: TrustedBindings;
+  request: Request;
+};
+const strict = { onExcessProperty: "error" } as const;
+const unavailable = () => deny(503);
+const refused = () => deny();
+const conflict = () => deny(409);
+const sameTarget = Schema.toEquivalence(Target);
+const sameInput = Schema.toEquivalence(EnvironmentInput);
+const json = (value: unknown) =>
+  Response.json(value, { headers: { "Cache-Control": "no-store" } });
+// A provider may have switched just before the acknowledgement was lost.
+// Serve those bytes only when the pending journal and R2 both confirm them.
+const acknowledged = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  target: typeof Target.Type,
+  scope: typeof Scope.Type,
+) {
+  const { kv } = ctx.storage;
+  if (target.scope !== scope) return false;
+  const applied = kv.get("applied");
+  if (Schema.is(Target)(applied) && sameTarget(applied, target)) return true;
+  const pending = kv.get("pending");
+  return (
+    Schema.is(Target)(pending) &&
+    sameTarget(pending, target) &&
+    (yield* matchesDesired(bindings.STORE, target).pipe(
+      Effect.mapError(unavailable),
+    ))
+  );
+});
+const readState = Effect.fnUntraced(function* ({ ctx, bindings }: Host) {
+  const scope = yield* Schema.decodeUnknownEffect(Scope)(ctx.id.name).pipe(
+    Effect.mapError(refused),
+  );
+  const { kv } = ctx.storage;
+  const raw = kv.get("state");
+  const state = yield* Schema.decodeUnknownEffect(Environment.definition.state)(
+    raw === undefined ? snapshot(scope, initialState) : raw,
+    strict,
+  ).pipe(Effect.mapError(unavailable));
+  if (state.staticScope !== scope) return yield* Effect.fail(unavailable());
+  const provider = yield* readProvider(bindings.PROVIDER, scope).pipe(
+    Effect.mapError(unavailable),
+  );
+  const applied = kv.get("applied");
+  const target = provider.target;
+  if (target === null) {
+    if (
+      applied != null ||
+      state.live ||
+      (raw !== undefined && applied === undefined)
+    )
+      return yield* Effect.fail(unavailable());
+    return { state, scope, serving: initialState, target };
+  }
+  if (!(yield* acknowledged(ctx, bindings, target, scope)))
+    return yield* Effect.fail(unavailable());
+  const retained =
+    target.plan.release === state.live
+      ? state.previous
+      : { release: state.live, evidence: state.liveEvidence };
+  const serving = yield* Schema.decodeUnknownEffect(State)({
+    generation: target.generation,
+    current: target.plan.release,
+    currentEvidence: target.plan.evidence,
+    previous: retained?.release ?? null,
+    ...(retained?.evidence ? { previousEvidence: retained.evidence } : {}),
+  }).pipe(Effect.mapError(unavailable));
+  return { state, scope, serving, target };
+});
+
+const reader = Effect.fnUntraced(function* (
+  { bindings, request }: Host,
+  scope: typeof Scope.Type,
+) {
+  const key = scope + "/rules";
+  const record = yield* controlRecord(bindings.CONTROL, key);
+  const rules = yield* Schema.decodeEffect(Schema.fromJsonString(Rules))(
+    record.text,
+    strict,
+  ).pipe(Effect.mapError(refused));
+  const project = rules.policy.changeScope;
+  if (
+    rules.scope !== scope ||
+    !project ||
+    scope !==
+      [project.organizationId, project.projectId, "production"].join("/")
+  )
+    return yield* Effect.fail(deny());
+  const { principal, expires, allowed } = yield* authenticatedActor(
+    rules.policy,
+    request,
+    bindings.JWKS,
+  );
+  const now = yield* Clock.currentTimeMillis;
+  if (!allowed("read") || !allowed("status") || !active(rules, principal, now))
+    return yield* Effect.fail(deny());
+  const recheck = Effect.gen(function* () {
+    const latest = yield* controlRecord(bindings.CONTROL, key);
+    const at = yield* Clock.currentTimeMillis;
+    if (
+      latest.version !== record.version ||
+      expires <= at ||
+      !active(rules, principal, at)
+    )
+      return yield* Effect.fail(deny());
+  });
+  return { rules, principal, now, recheck };
+});
+type Reader = Effect.Success<ReturnType<typeof reader>>;
+const nomination = Effect.fnUntraced(function* (
+  bindings: TrustedBindings,
+  scope: typeof Scope.Type,
+  state: Model,
+) {
+  const record = yield* controlRecord(
+    bindings.CONTROL,
+    activeCandidateKey(scope),
+  );
+  const current = yield* Schema.decodeEffect(
+    Schema.fromJsonString(ActiveCandidate),
+  )(record.text, strict);
+  if (
+    current.scope !== scope ||
+    current.generation !== state.generation ||
+    current.receipt.artifactDigest === String(state.live)
+  )
+    return yield* Effect.fail(conflict());
+  return yield* staticPlan(
+    {
+      action: "promote",
+      key: current.receipt.key,
+      candidateHead: current.currentHead,
+      generation: Generation.make(current.generation),
+      evidence: current.evidence,
+    },
+    current.receipt.artifactDigest,
+  );
+});
+function pending(state: Exclude<Model, { _tag: "idle" }>) {
+  const { scope, operation, plan, generation } = state;
+  return Target.make({
+    scope,
+    operation,
+    plan,
+    generation: inFlight(state) ? Base.make(generation - 1) : generation,
+  });
+}
+const options = Effect.fnUntraced(function* (
+  host: Host,
+  who: Reader,
+  state: Model,
+) {
+  const { bindings, ctx, request } = host;
+  const { rules, principal, now } = who;
+  const scope = rules.scope;
+  const offers: (typeof Intent.Type)[] = [];
+  const offer = (
+    action: typeof Intent.Type.action,
+    target: typeof Target.Type,
+  ) => {
+    if (grant(rules, principal, action, target, now))
+      offers.push({ action, target });
+  };
+  const propose = Effect.fnUntraced(function* (
+    action: "Request" | "Approve",
+    target: typeof Target.Type,
+  ) {
+    const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+      action,
+      target,
+    });
+    yield* checkRelease(
+      ctx.storage.kv,
+      bindings.CONTROL,
+      bindings.STORE,
+      session,
+    );
+    offer(action, target);
+  });
+  if (state._tag === "idle") {
+    const count = ctx.storage.kv.get("count") ?? 0;
+    if (!Schema.is(Schema.Natural)(count))
+      return yield* Effect.fail(unavailable());
+    const next = (plan: typeof Target.Type.plan) =>
+      Target.make({
+        scope,
+        generation: state.generation,
+        plan,
+        operation: Target.fields.operation.make(
+          "release-" + count + "-" + plan.id.slice(0, 32),
+        ),
+      });
+    const plan = yield* nomination(bindings, scope, state).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (plan) yield* propose("Request", next(plan)).pipe(Effect.ignore);
+    const recovery = rollbackPlan(state);
+    if (
+      recovery &&
+      (yield* Effect.isSuccess(
+        verifyRetained(
+          bindings.STORE,
+          recovery.release,
+          recovery.evidence,
+          state.generation,
+        ),
+      ))
+    )
+      offer("Rollback", next(recovery));
+    return { offers, evidence: plan?.evidence ?? state.liveEvidence };
+  }
+  const target = pending(state);
+  if (inFlight(state)) {
+    if (state.executor === principal && !sameApplied(host, state))
+      offer("Deliver", target);
+  } else {
+    if (state._tag === "reserved" && state.requester !== principal)
+      yield* propose("Approve", target).pipe(Effect.ignore);
+    offer("Cancel", target);
+  }
+  return { offers, evidence: target.plan.evidence };
+});
+function sameApplied(host: Host, state: Model) {
+  const target = host.ctx.storage.kv.get("applied");
+  return Schema.is(Target)(target) && target.generation === state.generation;
+}
+const health = Effect.fnUntraced(function* (
+  host: Host,
+  who: Reader,
+  target: typeof Target.Type | null,
+) {
+  if (!target) return;
+  const record = yield* controlRecord(
+    host.bindings.CONTROL,
+    target.scope + "/observation",
+  );
+  const report = yield* Schema.decodeEffect(Schema.fromJsonString(Report))(
+    record.text,
+    strict,
+  );
+  const since = host.ctx.storage.kv.get("appliedAt");
+  if (
+    !sameTarget(target, report.target) ||
+    !Schema.is(Schema.Natural)(since) ||
+    report.observer !== who.rules.observer ||
+    !grant(who.rules, report.observer, "Observe", target, who.now) ||
+    report.observedAt < since ||
+    report.observedAt > who.now ||
+    who.now - report.observedAt > 30000
+  )
+    return;
+  return report;
+});
+const project = Effect.fnUntraced(function* (host: Host) {
+  const { state, scope, serving, target } = yield* readState(host);
+  const who = yield* reader(host, scope);
+  const { offers, evidence } = yield* options(host, who, state);
+  const proof = evidence
+    ? yield* readEvidence(host.bindings.STORE, evidence).pipe(
+        Effect.orElseSucceed(() => undefined),
+      )
+    : undefined;
+  const { kv } = host.ctx.storage;
+  const rows = kv.get("state") === undefined ? [] : records(kv, scope, true);
+  if (!Array.isArray(rows)) return yield* Effect.fail(unavailable());
+  const history = rows
+    .reverse()
+    .map(({ operation, result, actor, delegator, generation }) => ({
+      operation,
+      result,
+      actor,
+      ...(delegator ? { delegator } : {}),
+      generation,
+    }));
+  const observed = yield* health(host, who, target).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  const view = yield* Schema.decodeEffect(EnvironmentView)({
+    scope,
+    generation: state.generation,
+    current: serving.current,
+    previous: serving.previous,
+    changeId: proof?.receipt.changeId ?? null,
+    candidate: proof?.selection?.candidateId ?? null,
+    evidence: evidence ?? null,
+    phase: state._tag,
+    ...(observed ? { observedAt: observed.observedAt } : {}),
+    health: observed ? (observed.healthy ? "healthy" : "unhealthy") : "unknown",
+    blockers: offers.length
+      ? []
+      : [
+          state._tag === "idle"
+            ? "No eligible release action. Check the selection, evidence and your permissions."
+            : "Waiting for the next authorised participant.",
+        ],
+    actions: offers.map(({ action, target: t }) => ({
+      action,
+      operation: t.operation,
+      generation: t.generation,
+      planId: t.plan.id,
+    })),
+    history,
+  }).pipe(Effect.mapError(unavailable));
+  yield* who.recheck;
+  return { view, offers };
+});
+export const servingRequest = Effect.fnUntraced(function* (host: Host) {
+  return json((yield* readState(host)).serving);
+});
+export const environmentRequest = Effect.fnUntraced(function* (
+  host: Host,
+  body: string,
+  execute: (intent: typeof Intent.Type) => Effect.Effect<Response, Response>,
+) {
+  const value = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.Union([EnvironmentInput, EnvironmentQuery])),
+  )(body, strict).pipe(Effect.mapError(() => deny(400)));
+  const { view, offers } = yield* project(host);
+  if (!Schema.is(EnvironmentInput)(value)) return json(view);
+  const selected = offers[view.actions.findIndex((a) => sameInput(a, value))];
+  if (!selected) return deny(409);
+  const result = yield* execute(selected);
+  if (!result.ok) return result;
+  const text = yield* Effect.tryPromise({
+    try: () => result.text(),
+    catch: unavailable,
+  });
+  if (
+    Option.isSome(
+      Schema.decodeOption(
+        Schema.fromJsonString(Schema.Struct({ reason: Schema.String })),
+      )(text),
+    )
+  )
+    return deny(409);
+  return json((yield* project(host)).view);
+});

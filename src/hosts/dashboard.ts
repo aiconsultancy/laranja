@@ -15,6 +15,15 @@ import {
   settingsStyle,
 } from "./dashboard-settings.ts";
 import { style } from "./dashboard-style.ts";
+import {
+  EnvironmentView,
+  type EnvironmentSession,
+} from "./environment-contract.ts";
+import {
+  environmentContent,
+  environmentStyle,
+  visitEnvironment,
+} from "./environment-page.ts";
 import { GithubRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { Comparison } from "./hosted-change.ts";
@@ -297,6 +306,7 @@ const Props = Schema.Union([
     check: Schema.optionalKey(ObservationView),
   }),
   SettingsProps,
+  Schema.Struct({ environment: EnvironmentView }),
   Schema.Struct({
     view: Comparison,
     context: Schema.optionalKey(ReviewContext),
@@ -313,6 +323,8 @@ const Status = Html.component({
   init: () => null,
   update: ($) => $.model,
   view: (h) => {
+    if ("environment" in h.props)
+      return environmentContent(h, h.props.environment);
     if ("config" in h.props) return settingsContent(h, h.props);
     if ("view" in h.props)
       return comparisonContent(h, h.props.view, h.props.context);
@@ -428,6 +440,7 @@ type Imports = {
   readonly check?: typeof ObservationView.Type | undefined;
   readonly canImport: boolean;
   readonly changes?: boolean;
+  readonly showEnvironment?: boolean;
   readonly sources: ReadonlyMap<
     typeof Receipt.Type,
     typeof GithubRepository.Type
@@ -444,7 +457,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
-  { canImport, changes, sources, check }: Imports = {
+  { canImport, changes, sources, check, showEnvironment }: Imports = {
     canImport: false,
     sources: new Map(),
   },
@@ -474,9 +487,13 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   const connect = entries.length
     ? `<details class="add"><summary>Connect repository</summary>${connectPanel()}</details>`
     : connectPanel();
+  const refresh = '<a href="/p/">Refresh ↻</a>';
+  const links = showEnvironment
+    ? `<div class="links"><a href="/p/environment">Production release</a>${refresh}</div>`
+    : refresh;
   return page(
     "Change previews",
-    `<section><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div><a href="/p/">Refresh ↻</a></section>
+    `<section><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div>${links}</section>
  ${changes ? changeLookup : ""}
  ${canImport ? connect : ""}
  ${html}
@@ -486,6 +503,44 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     true,
     changes ? changeLookupStyle : "",
   );
+});
+
+function environmentError(status: number) {
+  const message =
+    status === 403
+      ? "You do not have permission for this action."
+      : status === 409
+        ? "The release action was refused. Review the current generation and plan."
+        : "Refresh and check the release history before taking further action.";
+  return page(
+    "Production release",
+    '<div class="result"><h1>Check production release</h1><p>' +
+      message +
+      '</p><a href="/p/environment">Refresh</a></div>',
+    status,
+  );
+}
+export const environmentPage = Effect.fn("dashboard.environment")(function* (
+  request: Request,
+  session: EnvironmentSession,
+) {
+  const environment = yield* visitEnvironment(request, session).pipe(
+    Effect.catch((response) => Effect.succeed(response)),
+  );
+  if (environment instanceof Response)
+    return environment.status >= 400
+      ? environmentError(environment.status)
+      : environment;
+  const { html, failures } = yield* renderWorkspace({ environment });
+  return failures.length || !html
+    ? environmentError(503)
+    : page(
+        "Production release",
+        html,
+        200,
+        environment.actions.length > 0,
+        environmentStyle,
+      );
 });
 
 export function settingsError(status: number) {

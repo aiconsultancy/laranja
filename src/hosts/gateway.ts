@@ -23,6 +23,7 @@ import { verifier } from "./access.ts";
 import { coordinateChange, releaseSelection } from "./change-coordinator.ts";
 import {
   dashboard,
+  environmentPage,
   comparisonPage,
   comparisonError,
   dashboardEntries,
@@ -30,6 +31,12 @@ import {
   importError,
   importSuccess,
 } from "./dashboard.ts";
+import {
+  environmentBinding,
+  configured,
+  type ConnectedEnvironment,
+  type EnvironmentBindings,
+} from "./environment-binding.ts";
 import { commandBody, form } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
@@ -97,7 +104,7 @@ import {
 import { runnerControl, runnerRoute } from "./runner.ts";
 import type { Store } from "./store.ts";
 export type { Store } from "./store.ts";
-interface Bindings {
+interface Bindings extends EnvironmentBindings {
   STORE: Store;
   ACCESS_POLICY: string;
   [gatewayVersionBinding]?: unknown;
@@ -426,11 +433,15 @@ function route(path: string) {
 const serve = Effect.fn("gateway.serve")(function* (
   store: Store,
   target: NonNullable<ReturnType<typeof route>>,
+  environment: ConnectedEnvironment,
 ) {
   const { preview, css } = target;
   const ticket = preview ? yield* readTicket(store, preview) : null;
   if (ticket instanceof Response) return ticket;
-  const digest = ticket ? ticket.artifactDigest : yield* servingDigest(store);
+  const serving = environment
+    ? environment.state.pipe(Effect.map((s) => s.current))
+    : servingDigest(store);
+  const digest = ticket ? ticket.artifactDigest : yield* serving;
   if (!digest) return error(404);
   const bundle = yield* load(store, digest);
   if (!bundle) return error(503);
@@ -659,12 +670,18 @@ export function gateway(
       ),
     ),
   );
-  const session = (env: Bindings, request: Request, actor: Actor) =>
+  const session = (
+    env: Bindings,
+    request: Request,
+    actor: Actor,
+    environment: ConnectedEnvironment,
+  ) =>
     projectSession(
       env.STORE,
       actor,
-      request.signal,
+      { signal: request.signal, environment: environment?.session },
       () =>
+        environment?.state ??
         readState(env.STORE).pipe(
           Effect.map((s) => s.state),
           Effect.mapError((e) => (e instanceof Response ? e : error(503))),
@@ -691,6 +708,7 @@ export function gateway(
     env: Bindings,
     actor: Actor,
     canImport: boolean,
+    environment: ConnectedEnvironment,
   ) =>
     mcp(
       request,
@@ -714,14 +732,16 @@ export function gateway(
               ),
             )
         : undefined,
-      canReadReleaseView(actor)
+      !environment && canReadReleaseView(actor)
         ? readHandover(env.STORE, actor, new URL(request.url))
         : undefined,
       actor.changeScope
         ? (input) => runChange(env.STORE, actor, input)
         : undefined,
-      { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
-      actor.changeScope ? session(env, request, actor) : undefined,
+      environment
+        ? undefined
+        : { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
+      actor.changeScope ? session(env, request, actor, environment) : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -738,6 +758,25 @@ export function gateway(
       { onExcessProperty: "error" },
     );
     if (command._tag === "None") return error(400);
+    const environment = yield* environmentBinding(env, request);
+    const cmd = command.value;
+    if (environment) {
+      if (!actor.allowed(cmd.action)) return error(403);
+      if (cmd.action === "promote" || cmd.action === "rollback")
+        return error(409);
+      if (cmd.action === "status") return json(yield* environment.state);
+      if (cmd.action === "register") {
+        yield* Effect.mapError(
+          requireCurrentGeneration(yield* environment.state, cmd.generation),
+          () => error(409),
+        );
+        return yield* register(env.STORE, cmd, actor).pipe(
+          Effect.mapError((cause) =>
+            isReleaseError(cause) ? error(releaseStatus[cause.reason]) : cause,
+          ),
+        );
+      }
+    }
     const result = yield* run(env.STORE, command.value, actor);
     return result instanceof Response ? result : json(result);
   });
@@ -761,6 +800,7 @@ export function gateway(
     const actor = yield* authorize(env.ACCESS_POLICY, request);
     if (!canReadReleaseView(actor)) return error(403);
     if (request.method !== "GET") return getMethodError();
+    if (configured(env)) return error(409);
     return json(yield* readHandover(env.STORE, actor, new URL(request.url)));
   });
   const changes = Effect.fn("gateway.changes")(function* (
@@ -780,12 +820,52 @@ export function gateway(
   const canPublish = (actor: Actor) =>
     actor.allowed("preview") && actor.allowed("record");
   const projectPaths = ["/p/project", "/p/settings", "/p/events"];
-  const displayCheck = (env: Bindings, request: Request, actor: Actor) =>
+  const displayCheck = (
+    env: Bindings,
+    request: Request,
+    actor: Actor,
+    environment: ConnectedEnvironment,
+  ) =>
     actor.changeScope && canReadReleaseView(actor)
-      ? session(env, request, actor)
+      ? session(env, request, actor, environment)
           .evidence.get({})
           .pipe(Effect.orElseSucceed(() => undefined))
       : Effect.succeed(undefined);
+  const environmentDashboard = (
+    request: Request,
+    actor: Actor,
+    environment: ConnectedEnvironment,
+  ) =>
+    !environment
+      ? Effect.succeed(error(404))
+      : canReadReleaseView(actor)
+        ? environmentPage(request, environment.session)
+        : Effect.succeed(error(403));
+  const overview = Effect.fn("gateway.overview")(function* (
+    request: Request,
+    env: Bindings,
+    actor: Actor,
+    environment: ConnectedEnvironment,
+  ) {
+    const canImport = canPublish(actor);
+    const data =
+      !environment && canReadReleaseView(actor)
+        ? yield* readHandover(env.STORE, actor, new URL(request.url))
+        : yield* active(env.STORE);
+    const entries = dashboardEntries(data);
+    const runner = actor.operator
+      ? yield* runnerControl(env.STORE, actor).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
+      : undefined;
+    return yield* dashboard(data, runner, yield* DateTime.now, {
+      canImport,
+      changes: Boolean(actor.changeScope),
+      showEnvironment: Boolean(environment) && canReadReleaseView(actor),
+      check: yield* displayCheck(env, request, actor, environment),
+      sources: yield* sources(env.STORE, entries),
+    });
+  });
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
@@ -802,14 +882,22 @@ export function gateway(
     if (path === "/p/runner")
       return yield* runnerRoute(request, env.STORE, actor);
     if (!allowed("read")) return error(403);
+    const environment = yield* environmentBinding(env, request);
+    if (path === "/p/environment")
+      return yield* environmentDashboard(request, actor, environment);
     if (projectPaths.includes(path))
-      return yield* projectRoute(path, request, session(env, request, actor));
+      return yield* projectRoute(
+        path,
+        request,
+        session(env, request, actor, environment),
+      );
     const canImport = canPublish(actor);
     if (path === "/p/import")
       return yield* importRequest(request, env, canImport);
     if (path === "/p/mcp")
-      return yield* mcpRequest(request, env, actor, canImport);
+      return yield* mcpRequest(request, env, actor, canImport, environment);
     if (path === "/p/" && request.method === "POST") {
+      if (environment) return error(409);
       const result = yield* submit(request, env.STORE, actor).pipe(
         Effect.catch((e) =>
           Effect.succeed(e instanceof Response ? e : error(503)),
@@ -819,21 +907,7 @@ export function gateway(
     }
     if (request.method !== "GET") return error(405);
     if (path === "/p/receipts") return json(yield* active(env.STORE));
-    const data = canReadReleaseView(actor)
-      ? yield* readHandover(env.STORE, actor, new URL(request.url))
-      : yield* active(env.STORE);
-    const entries = dashboardEntries(data);
-    const runner = actor.operator
-      ? yield* runnerControl(env.STORE, actor).pipe(
-          Effect.orElseSucceed(() => undefined),
-        )
-      : undefined;
-    return yield* dashboard(data, runner, yield* DateTime.now, {
-      canImport,
-      changes: Boolean(actor.changeScope),
-      check: yield* displayCheck(env, request, actor),
-      sources: yield* sources(env.STORE, entries),
-    });
+    return yield* overview(request, env, actor, environment);
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
@@ -848,6 +922,7 @@ export function gateway(
     if (
       [
         ...projectPaths,
+        "/p/environment",
         "/p/import",
         "/p/runner",
         "/p/",
@@ -864,7 +939,11 @@ export function gateway(
         const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
         if (!allowed("read")) return error(403);
       }
-      return yield* serve(env.STORE, target);
+      return yield* serve(
+        env.STORE,
+        target,
+        yield* environmentBinding(env, request),
+      );
     }
     return path === "/_release"
       ? yield* commandRequest(request, env)

@@ -24,6 +24,7 @@ import {
 } from "./migration.ts";
 import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
+import { environmentRequest, servingRequest } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
@@ -196,9 +197,25 @@ const run = Effect.fnUntraced(function* (
   });
   if (path === "/_recovery")
     return yield* recover(ctx, bindings, request, body);
+  const host = { ctx, bindings, request };
+  if (path === "/_serving") return yield* servingRequest(host);
+  if (path === "/_environment")
+    return yield* environmentRequest(host, body, (intent) =>
+      execute(ctx, bindings, request, intent).pipe(
+        Effect.mapError((e) => (e instanceof Response ? e : deny(503))),
+      ),
+    );
   const intent = yield* decodeIntent(body).pipe(
     Effect.mapError(() => deny(400)),
   );
+  return yield* execute(ctx, bindings, request, intent);
+});
+const execute = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  request: Request,
+  intent: typeof Intent.Type,
+) {
   const { scope } = intent.target;
   if (scope !== ctx.id.name) return deny();
   const session = yield* authorize(

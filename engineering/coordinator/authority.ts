@@ -230,7 +230,7 @@ export const checkRelease = Effect.fnUntraced(function* (
   return { proof, now };
 });
 
-const Report = Schema.Struct({
+export const Report = Schema.Struct({
   target: Target,
   observer: Principal,
   observedAt: Schema.Natural,
