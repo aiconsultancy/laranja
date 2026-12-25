@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from "effect";
+import { DateTime, Effect, Option, Schema } from "effect";
 
 import type { Tags } from "./dashboard-changes.ts";
 import {
@@ -65,7 +65,9 @@ function actionForm(h: Tags, input: typeof EnvironmentInput.Type) {
           h.dd(input.operation),
           h.dt("Expected generation"),
           h.dd(String(input.generation)),
-          h.dt("Plan ID"),
+          input.recovery ? h.dt("Restore artefact") : null,
+          input.recovery ? h.dd(input.recovery.artifact) : null,
+          h.dt(input.recovery ? "Recovery evidence and plan ID" : "Plan ID"),
           h.dd(input.planId),
         ),
         h.button.attr("type", "submit").children(label),
@@ -111,7 +113,13 @@ export function environmentContent(h: Tags, view: View) {
               : null,
           ),
         view.observedAt
-          ? h.p("Observed · ", new Date(view.observedAt).toISOString())
+          ? h.p(
+              "Observed · ",
+              DateTime.make(view.observedAt).pipe(
+                Option.map(DateTime.formatIso),
+                Option.getOrElse(() => "unknown"),
+              ),
+            )
           : null,
         candidate ? h.p("Candidate · ", h.bdi(candidate)) : null,
         h.p(

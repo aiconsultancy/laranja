@@ -24,7 +24,7 @@ import {
 } from "./migration.ts";
 import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
-import { environmentRequest, servingRequest } from "./view.ts";
+import { environmentRequest, servingRequest, statusRequest } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
@@ -198,6 +198,7 @@ const run = Effect.fnUntraced(function* (
   if (path === "/_recovery")
     return yield* recover(ctx, bindings, request, body);
   const host = { ctx, bindings, request };
+  if (path === "/_status") return yield* statusRequest(host);
   if (path === "/_serving") return yield* servingRequest(host);
   if (path === "/_environment")
     return yield* environmentRequest(host, body, (intent) =>
