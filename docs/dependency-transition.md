@@ -19,6 +19,8 @@ The [recovery plan](../src/hosts/recovery-pair.ts) binds the revision, build fin
 
 Bind `PROVIDER` to a dedicated private R2 bucket for the static origin. For a fresh installation only the coordinator writes `origin/<scope>/current.json`. To import an existing pilot, the trusted migration operator first verifies the live pilot receipt and bytes, then uses a temporary grant limited to this isolated destination to create the matching origin record only if absent. Read it back and revoke that grant before Import. An existing mismatch stops handover. Keep the pilot as the only release writer until fenced. After staging only the coordinator writes the origin. Keep it separate from `STORE` (artefacts and desired state) and `CONTROL` (trusted policy). Verify all three bucket identities and the gateway’s namespace, scope and epoch against the installation plan before switching. The offline binding check confirms resource types only. Keep the independent verifier with its matching archive. A plan for a simulated provider cannot authorise this handover.
 
+The signed coordinator requires outbound HTTPS to the trusted Access issuer’s certificate endpoint. Validate the installed audience, issuer and current grants with a real service identity before fencing the pilot. Verify refusal for an unauthorised principal. The recovery plan no longer includes a static JWKS binding. Keep a matching verifier for each archived plan.
+
 ## Verify recovery offline
 
 Run the retained CLI outside the checkout with the private archive and the separately approved digest. The archive and both profile directories must be owned by the operator with mode 0700. Keep exclusive control of the directory until recovery finishes.

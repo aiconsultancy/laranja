@@ -27,7 +27,6 @@ import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
   CONTROL: R2Bucket;
-  JWKS: string;
   HANDOVER?: string;
 }
 
@@ -148,7 +147,7 @@ export const migrate = Effect.fnUntraced(function* (
   )
     return deny();
   // Require the nominated human and the existing direct production admin grant.
-  const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+  const session = yield* authorize(bindings.CONTROL, request, {
     action: "Cancel",
     target,
   });

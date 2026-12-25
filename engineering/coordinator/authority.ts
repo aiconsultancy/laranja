@@ -5,7 +5,7 @@ import { changeAuthority } from "../../src/hosts/access.ts";
 import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { Change } from "./environment.ts";
-import { authenticate } from "./identity.ts";
+import { authenticatedActor } from "./identity.ts";
 import {
   Authority,
   JournalEntry,
@@ -54,7 +54,6 @@ export const controlRecord = Effect.fnUntraced(function* (
 export const authorize = Effect.fnUntraced(function* (
   bucket: R2Bucket,
   request: Request,
-  jwks: string,
   intent: Intent,
 ) {
   const { action, target } = intent;
@@ -63,7 +62,7 @@ export const authorize = Effect.fnUntraced(function* (
     policy.text,
     { onExcessProperty: "error" },
   ).pipe(Effect.mapError(refused));
-  const caller = yield* authenticate(rules.policy, request, jwks);
+  const caller = yield* authenticatedActor(rules.policy, request);
   const allowed = grant(
     rules,
     caller.principal,

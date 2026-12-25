@@ -47,7 +47,6 @@ const CoordinatorWorker = Schema.Struct({
     STORE: Schema.Literal("r2_bucket"),
     CONTROL: Schema.Literal("r2_bucket"),
     INDEX: Schema.Literal("d1"),
-    JWKS: Schema.Literal("plain_text"),
     HANDOVER: Schema.Literal("plain_text"),
   }),
 });
@@ -78,7 +77,6 @@ const coordinatorWorker = CoordinatorWorker.make({
     STORE: "r2_bucket",
     CONTROL: "r2_bucket",
     INDEX: "d1",
-    JWKS: "plain_text",
     HANDOVER: "plain_text",
   },
 });

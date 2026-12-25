@@ -93,3 +93,50 @@ test("the gateway binds the operator to its own origin, scope and trusted writer
   expect((await submit(check)).status).toBe(409);
   expect(calls).toEqual([check.scope, check.scope]);
 });
+
+test("production files and an absent stylesheet identify their exact serving snapshot, previews never do", async () => {
+  const { env: site, verified } = fixture();
+  const first = await verified("welcome", 0, "body {}");
+  const second = await verified("intro", 0);
+  let generation = 11;
+  const bindings = {
+    ...env(),
+    STORE: site.STORE,
+    ENVIRONMENTS: {
+      getByName: () => ({
+        fetch(request: Request) {
+          expect(new URL(request.url).pathname).toBe("/_serving");
+          const current =
+            generation < 13 ? first.artifactDigest : second.artifactDigest;
+          return Promise.resolve(
+            Response.json({
+              generation: generation++,
+              current,
+              previous: null,
+            }),
+          );
+        },
+      }),
+    },
+  };
+  const get = (path: string) =>
+    worker.fetch(
+      new Request("https://example.com" + path, {
+        headers: { "Cf-Access-Jwt-Assertion": owner },
+      }),
+      bindings,
+    );
+  for (const [path, status, expected] of [
+    ["/", 200, "11"],
+    ["/styles.css", 200, "12"],
+    ["/styles.css", 404, "13"],
+    ["/p/" + first.key + "/", 200, null],
+    ["/p/" + first.key + "/styles.css", 200, null],
+    ["/p/" + second.key + "/styles.css", 404, null],
+  ] as const) {
+    const res = await get(path);
+    expect(res.status).toBe(status);
+    expect(res.headers.get("X-Laranja-Generation")).toBe(expected);
+  }
+  expect(generation).toBe(14);
+});

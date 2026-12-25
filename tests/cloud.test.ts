@@ -45,7 +45,8 @@ import { localGit } from "../src/hosts/git.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
 import { hostedChangeCommand } from "../src/hosts/hosted-change-cli.ts";
 import { Comparison } from "../src/hosts/hosted-change.ts";
-import { sourceId } from "../src/hosts/import-site.ts";
+import { sourceId, bundleDigest } from "../src/hosts/import-site.ts";
+import { inspectProduction } from "../src/hosts/measure-site.ts";
 import {
   agreement,
   candidate as readPreviewCandidate,
@@ -75,6 +76,7 @@ import {
   ServiceRoot,
   WorkerName,
 } from "../src/preview-plan/index.ts";
+import { Generation } from "../src/release/index.ts";
 import {
   approval as environmentApproval,
   environmentSite,
@@ -2596,3 +2598,51 @@ test("offline rollback resolves a lost deployment response once and rejects repl
     ),
   );
 });
+
+test("production measurement binds both files to the same generation even when a rollback reuses bytes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const origin = Origin.make("https://site.example.org");
+      const html = new TextEncoder().encode("first");
+      const css = new TextEncoder().encode("body {}");
+      const measure = (page: string, style: string, status = 200, body = css) =>
+        inspectProduction(origin, Generation.make(1)).pipe(
+          Effect.provideService(
+            FetchHttpClient.Fetch,
+            Object.assign(
+              (url: unknown, init?: RequestInit) => {
+                expect(init?.redirect).toBe("error");
+                expect(init?.credentials).toBe("omit");
+                expect(new Headers(init?.headers).get("cookie")).toBeNull();
+                const isPage = String(url) === origin + "/";
+                const generation = isPage ? page : style;
+                return Promise.resolve(
+                  new Response(isPage ? html : body, {
+                    status: isPage ? 200 : status,
+                    headers: generation
+                      ? { "X-Laranja-Generation": generation }
+                      : {},
+                  }),
+                );
+              },
+              { preconnect: fetch.preconnect },
+            ),
+          ),
+        );
+      expect((yield* measure("1", "1")).digest).toBe(bundleDigest(html, css));
+      expect((yield* measure("1", "1", 404)).digest).toBe(
+        bundleDigest(html, null),
+      );
+      for (const inconclusive of [
+        measure("2", "1"),
+        measure("1", "2"),
+        measure("", "1"),
+        measure("1", ""),
+        measure("1", "2", 404),
+        measure("1", "1", 302),
+        measure("1", "1", 503),
+        measure("1", "1", 200, new Uint8Array(2 * 1024 * 1024)),
+      ])
+        expect((yield* Effect.flip(inconclusive)).phase).toBe("release");
+    }),
+  ));

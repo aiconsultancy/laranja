@@ -295,12 +295,15 @@ const credentials = Effect.fn("release.credentials")(function* () {
   }
   return yield* denied();
 });
+export const publicSiteClient = Effect.map(HttpClient.HttpClient, (client) =>
+  HttpClient.withScope(client),
+);
 export const gatewayConnection = Effect.fn("release.connection")(function* () {
   const origin = yield* Config.schema(Origin, "LARANJA_ORIGIN");
   const authenticate = yield* credentials();
   const client = yield* HttpClient.HttpClient;
   const protectedClient = HttpClient.mapRequest(client, authenticate);
-  const publicSite = HttpClient.withScope(client);
+  const publicSite = yield* publicSiteClient;
   return { origin, client, protectedClient, publicSite };
 });
 // Only replay reads. Even an error response can follow a committed write.

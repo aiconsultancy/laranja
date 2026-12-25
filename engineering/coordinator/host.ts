@@ -181,7 +181,7 @@ const refresh = Effect.fnUntraced(function* (
   );
   const { target } = input;
   if (target.scope !== ctx.id.name) return deny();
-  const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+  const session = yield* authorize(bindings.CONTROL, request, {
     action: "Observe",
     target,
   });
@@ -213,7 +213,7 @@ const recover = Effect.fnUntraced(function* (
   );
   if (target.scope !== ctx.id.name) return deny();
   // Reuse existing permission checks without applying a domain decision.
-  const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+  const session = yield* authorize(bindings.CONTROL, request, {
     action: action === "ResumeRollback" ? "Rollback" : "Cancel",
     target,
   });
@@ -267,12 +267,7 @@ const execute = Effect.fnUntraced(function* (
 ) {
   const { scope } = intent.target;
   if (scope !== ctx.id.name) return deny();
-  const session = yield* authorize(
-    bindings.CONTROL,
-    request,
-    bindings.JWKS,
-    intent,
-  );
+  const session = yield* authorize(bindings.CONTROL, request, intent);
   const { storage } = ctx;
   const { kv } = storage;
   if (kv.get("state") === undefined) {

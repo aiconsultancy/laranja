@@ -1,13 +1,30 @@
 import { Effect } from "effect";
 
-import { gatewayConnection, connected } from "./cloud.ts";
+import type { Generation } from "../release/index.ts";
+import {
+  gatewayConnection,
+  connected,
+  publicSiteClient,
+  type Origin,
+} from "./cloud.ts";
 import type { ObservationView } from "./observation.ts";
-import { probeSite } from "./site-probe.ts";
+import { probeSite, inspectGeneration } from "./site-probe.ts";
 
 export const measureSite = Effect.fn("observation.measure")(
   function* (view: typeof ObservationView.Type) {
     const { origin, publicSite } = yield* gatewayConnection();
     return yield* probeSite(publicSite, origin, view);
+  },
+  (effect) => connected(effect, "release"),
+);
+
+export const inspectProduction = Effect.fn("observation.production")(
+  function* (origin: typeof Origin.Type, generation: typeof Generation.Type) {
+    return yield* inspectGeneration(
+      yield* publicSiteClient,
+      origin,
+      generation,
+    );
   },
   (effect) => connected(effect, "release"),
 );

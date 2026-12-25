@@ -4,9 +4,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Effect, Option, Schema, ScopedRef, Semaphore } from "effect";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import {
+  Miniflare,
+  convertV4MiniflareOptions,
+  Response as MiniflareResponse,
+} from "miniflare";
 
 import type { Scope } from "./environment.ts";
+import { fixtureIssuer } from "./identity-fixture.ts";
 
 export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRuntimeError>()(
   "CoordinatorRuntimeError",
@@ -116,13 +121,13 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
             r2Buckets: origin
               ? ["STORE", "CONTROL", "PROVIDER"]
               : ["STORE", "CONTROL"],
-            bindings:
-              jwks === undefined
-                ? {}
-                : {
-                    JWKS: jwks,
-                    ...(handoverScope ? { HANDOVER: handoverScope } : {}),
-                  },
+            bindings: handoverScope ? { HANDOVER: handoverScope } : {},
+            outboundService: (request) =>
+              jwks !== undefined &&
+              request.method === "GET" &&
+              request.url === fixtureIssuer + "/cdn-cgi/access/certs"
+                ? new MiniflareResponse(jwks)
+                : new MiniflareResponse(null, { status: 403 }),
             d1Databases: ["INDEX"],
             durableObjects: {
               ...(origin

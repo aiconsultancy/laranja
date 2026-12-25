@@ -1,5 +1,5 @@
 import { Clock, Effect, Schema } from "effect";
-import { customFetch, decodeJwt } from "jose";
+import { decodeJwt } from "jose";
 
 import { Policy, verifier } from "../../src/hosts/access.ts";
 
@@ -14,6 +14,8 @@ const Claims = Schema.Struct({
   common_name: Schema.optionalKey(Schema.NonEmptyString),
 });
 
+// Reuse the gateway’s issuer-scoped remote key cache across commands.
+const liveAccess = verifier();
 const assertion = "Cf-Access-Jwt-Assertion";
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
@@ -21,7 +23,7 @@ const denied = () =>
 export const authenticatedActor = Effect.fnUntraced(function* (
   policy: typeof Policy.Type,
   request: Request,
-  jwks: string,
+  verify: typeof liveAccess = liveAccess,
 ) {
   const token = request.headers.get(assertion);
   if (!token || token.includes(",")) return yield* Effect.fail(denied());
@@ -29,16 +31,6 @@ export const authenticatedActor = Effect.fnUntraced(function* (
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     policy,
   ).pipe(Effect.mapError(denied));
-  const certs = new URL("/cdn-cgi/access/certs", policy.issuer).href;
-  // The local workerd harness pins this key set in the worker binding.
-  const verify = verifier({
-    [customFetch]: (url) =>
-      Promise.resolve(
-        url === certs
-          ? new Response(jwks)
-          : new Response(null, { status: 404 }),
-      ),
-  });
   const { principal, allowed } = yield* verify(
     raw,
     new Request(request.url, { headers: { [assertion]: token } }),
@@ -57,17 +49,4 @@ export const authenticatedActor = Effect.fnUntraced(function* (
   if (expires <= (yield* Clock.currentTimeMillis))
     return yield* Effect.fail(denied());
   return { principal, expires, allowed };
-});
-
-export const authenticate = Effect.fnUntraced(function* (
-  policy: typeof Policy.Type,
-  request: Request,
-  jwks: string,
-) {
-  const { principal, expires } = yield* authenticatedActor(
-    policy,
-    request,
-    jwks,
-  );
-  return { principal, expires };
 });

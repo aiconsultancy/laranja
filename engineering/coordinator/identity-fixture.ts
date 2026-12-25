@@ -3,14 +3,17 @@ import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 
 import { Principal } from "../../src/hosts/access.ts";
 
-export const identities = Effect.fnUntraced(function* () {
+export const fixtureIssuer = "https://coordinator-trial.cloudflareaccess.com";
+
+export const identities = Effect.fnUntraced(function* (
+  kid: string = "coordinator-trial",
+) {
   const { privateKey, publicKey } = yield* Effect.promise(() =>
     generateKeyPair("RS256"),
   );
   const key = yield* Effect.promise(() => exportJWK(publicKey));
-  const issuer = "https://coordinator-trial.cloudflareaccess.com";
+  const issuer = fixtureIssuer;
   const audience = "a".repeat(64);
-  const kid = "coordinator-trial";
   const jwks = yield* Schema.encodeEffect(
     Schema.fromJsonString(Schema.Unknown),
   )({
