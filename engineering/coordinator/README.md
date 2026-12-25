@@ -59,7 +59,7 @@ The tests call delivery and rebuild explicitly. They serialise short operations 
 
 Run `bun test identity.test.ts permissions.test.ts proof.test.ts trusted.test.ts desired.test.ts projection.test.ts`. The [signed host](host.ts) starts with an empty environment. The harness binds it **instead of** the fixture host. A caller submits an action and target (scope, operation, base generation and plan). Observation uses the executing generation. The host rejects caller-supplied actors, grant flags, health, seeds and interruption controls.
 
-The [identity adapter](identity.ts) uses the gateway's Access verifier, synthetic signed assertions and a locally pinned public key set. The test operator supplies scoped policy, current import, archived evidence, HTML and independent observation through a separate local R2 binding. Only this fixture operator can change those inputs. The operator asserts the delegation and the report. The human does not create the delegation through this protocol. The observer authenticates to ask the host to accept the report. The host uses its own clock. Each participant needs a current, unrevoked grant with an expiry.
+The [identity adapter](identity.ts) uses the gateway’s Access verifier and issuer-scoped remote key cache. The issuer and audience come from trusted rules. Cloudflare signing key rotation uses the issuer’s certificate endpoint. Missing keys or a failed verification deny the command. Only the local harness intercepts the synthetic issuer’s certificate request. The test operator supplies scoped policy, current import, archived evidence, HTML and independent observation through a separate local R2 binding. Only this fixture operator can change those inputs. The operator asserts the delegation and the report. The human does not create the delegation through this protocol. The observer authenticates to ask the host to accept the report. The host uses its own clock. Each participant needs a current, unrevoked grant with an expiry.
 
 | Action | Required authority |
 | --- | --- |
@@ -134,6 +134,16 @@ A runner with an expired grant cannot resume delivery. If a switch already happe
 If the observer disappears, keep the release open and health unknown. During handover the pilot keeps serving the imported snapshot. Assign a separate observer in trusted policy. Check the real version and response before providing a fresh report and signing Observe. The original requester, approver and executor remain ineligible to observe even after a role change. Check settlement, archive the verified evidence, then restore the pilot. A D1 row cannot approve a release or supply a health report.
 
 If the provider disagrees or the switch never happened, keep the pilot fenced and reconcile the discrepancy independently. After a failed observation, check whether a [verified recovery target](#independent-static-rollback) is available. This recovery path cannot force a deployment, withdraw a partially executed plan or perform an automatic rollback.
+
+## Independent production observation
+
+Run the [observer](observe.ts) on a separate host with a trusted installation configuration. Pin the public HTTPS origin, production scope and designated service identity outside the candidate. Supply the exact applied execution Target from the trusted origin, including its operation, generation, static plan and evidence. Use the reviewed checkout with both frozen installs. The probe needs no cloud credentials.
+
+```bash
+bun engineering/coordinator/observe.ts "$target_file" "$origin" "$scope" "$observer" > "$report"
+```
+
+Check the exit status. Missing generation, inconsistent routes, timeouts, redirects or an unreadable site produce no report. A measured digest mismatch produces a negative report. The output contains no authority. The trusted control publisher checks the target and designated observer before staging the exact report at `<scope>/observation` in CONTROL. Never give the observer general write access to that bucket. Authenticate the designated observer separately for the existing private Observe or [refresh](../../docs/platform-evidence.md) command within 30 seconds. The host checks the same execution, current policy, observation time and writer epoch. An imported pilot snapshot has no signed observation receipt. Settle a fresh coordinated release before using platform evidence.
 
 ## Production clients
 

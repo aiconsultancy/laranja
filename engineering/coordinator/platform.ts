@@ -226,7 +226,7 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
     ).pipe(Effect.mapError(() => deny(400)));
     const applied = settled(ctx);
     if (!applied) return deny(409);
-    const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+    const session = yield* authorize(bindings.CONTROL, request, {
       action: "Cancel",
       target: applied,
     });

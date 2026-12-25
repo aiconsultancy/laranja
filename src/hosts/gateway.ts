@@ -158,7 +158,7 @@ const readState = Effect.fn("gateway.state")(function* (store: Store) {
   );
   return { state, etag: item.etag };
 });
-const servingDigest = Effect.fn("gateway.servingDigest")(function* (
+const servingState = Effect.fn("gateway.servingState")(function* (
   store: Store,
 ) {
   const item = yield* readRelease(store);
@@ -169,7 +169,7 @@ const servingDigest = Effect.fn("gateway.servingDigest")(function* (
       Effect.map(decodeFence(body), (fence) => fence.pointer),
     ),
   );
-  return state.current;
+  return state;
 });
 // Reserve the random URL before publishing. A retry can finish an interrupted write.
 const reserve = Effect.fn("gateway.reserve")(function* (
@@ -438,18 +438,22 @@ const serve = Effect.fn("gateway.serve")(function* (
   const { preview, css } = target;
   const ticket = preview ? yield* readTicket(store, preview) : null;
   if (ticket instanceof Response) return ticket;
-  const serving = environment
-    ? environment.serving.pipe(Effect.map((s) => s.current))
-    : servingDigest(store);
-  const digest = ticket ? ticket.artifactDigest : yield* serving;
+  const serving = ticket
+    ? null
+    : yield* environment?.serving ?? servingState(store);
+  const digest = ticket ? ticket.artifactDigest : serving?.current;
   if (!digest) return error(404);
   const bundle = yield* load(store, digest);
   if (!bundle) return error(503);
   const bytes = css ? bundle.css : bundle.html;
-  if (!bytes) return error(404);
+  const releaseHeaders = serving
+    ? { ...headers, "X-Laranja-Generation": String(serving.generation) }
+    : headers;
+  if (!bytes)
+    return new Response(null, { status: 404, headers: releaseHeaders });
   return new Response(new Uint8Array(bytes), {
     headers: {
-      ...headers,
+      ...releaseHeaders,
       "Content-Type": css
         ? "text/css; charset=utf-8"
         : "text/html; charset=utf-8",

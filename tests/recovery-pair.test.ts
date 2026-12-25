@@ -132,9 +132,11 @@ test("records both exact archived pairs and independently verifies the approved 
         STORE: "r2_bucket",
         CONTROL: "r2_bucket",
         INDEX: "d1",
-        JWKS: "plain_text",
         HANDOVER: "plain_text",
       });
+      expect(plan.coordinator.worker.requiredBindings).not.toHaveProperty(
+        "JWKS",
+      );
       const restored = yield* verifyRecovery(root, approval);
       expect(restored.approval).toBe(approval);
       expect(restored.pilot).toEqual({
@@ -171,6 +173,7 @@ test("rejects the wrong approval, an incompatible binding contract and later arc
 
       const worker = plan.coordinator.worker;
       for (const mismatch of [
+        { JWKS: "plain_text" },
         {
           ENVIRONMENT: {
             ...worker.requiredBindings.ENVIRONMENT,

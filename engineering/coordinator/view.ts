@@ -189,7 +189,6 @@ const reader = Effect.fnUntraced(function* (
   const { principal, expires, allowed } = yield* authenticatedActor(
     rules.policy,
     request,
-    bindings.JWKS,
   );
   const now = yield* Clock.currentTimeMillis;
   if (!allowed("read") || !allowed("status") || !active(rules, principal, now))
@@ -265,7 +264,7 @@ const options = Effect.fnUntraced(function* (
     action: "Request" | "Approve",
     target: typeof Target.Type,
   ) {
-    const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
+    const session = yield* authorize(bindings.CONTROL, request, {
       action,
       target,
     });
