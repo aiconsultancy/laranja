@@ -58,10 +58,15 @@ function attempt<A>(
 
 const bundle = Effect.fnUntraced(function* (
   trusted: boolean,
-  fault?: "lose-provider-reply",
+  fault?: "lose-provider-reply" | "serving",
 ) {
   const host = trusted ? "./trusted.ts" : "./worker.ts";
-  const entry = fault ? "./lost-reply-fixture.ts" : host;
+  const entry =
+    fault === "serving"
+      ? "./serving-fixture.ts"
+      : fault === "lose-provider-reply"
+        ? "./lost-reply-fixture.ts"
+        : host;
   const result = yield* attempt("bundle", () =>
     Bun.build({
       entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
@@ -132,7 +137,7 @@ export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
   jwks?: string,
   handoverScope?: typeof Scope.Type,
-  fault?: "lose-provider-reply",
+  fault?: "lose-provider-reply" | "serving",
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(

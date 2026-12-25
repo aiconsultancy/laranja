@@ -59,7 +59,7 @@ The [identity adapter](identity.ts) uses the gateway's Access verifier, syntheti
 | Approve | The verifier identified in the evidence, with preview access and no production Admin role. Neither delegation participant may approve. |
 | Cancel | Until execution starts, a production admin with a current grant can cancel a matching reservation even if the requester loses access. |
 | Start and Deliver for a promotion | A dedicated runner service. The [host](authority.ts) rechecks previous participants, signed expiries, delegation, policy version and [candidate bytes](proof.ts) at Start and before each external write. |
-| Rollback and Deliver for a rollback | A human with a direct production Admin grant. The same operator starts and delivers the recovery. |
+| Rollback and Deliver for a rollback | A human with a direct production Admin grant. Ordinary Deliver stays with the initiating operator. The private procedure below covers a lost grant. |
 | Observe | A separate observer service with a report matching the confirmed switch. The report must be no earlier than confirmation, no later than now and at most 30 seconds old. |
 
 Accepted commands record actor, optional delegation, assertion expiry and policy version. Tokens stay out of storage. History distinguishes actor and delegator. A retry needs current authority and the same actor and delegation to read a receipt. It cannot renew approval. Replacing the policy, even with identical contents, invalidates pending promotion approvals. A currently authorised runner may still read back a completed switch without writing again.
@@ -94,11 +94,24 @@ Run `bun test rollback.test.ts` here. This local rehearsal calls the private [si
 3. As the same operator, send `Deliver` with the original target and base generation. Each external write requires current authority and verified retained bytes. After a lost reply, retry the same operation. The provider accepts only the expected predecessor or the exact prior switch.
 4. An independent observer checks the served version and health, supplies a fresh report and sends `Observe` with the **new** generation. Successful rollback consumes the one-step recovery target. Keep the failed release and the recovery in the journal. Rebuild D1 from that journal if needed.
 
+### If the rollback operator loses access
+
+Use the private signed host. Keep the original account revoked. Read the executing target from the accepted rollback. It must include the same scope, operation, **new** generation and complete retained plan. An expired login alone does not qualify while the original operator still has a rollback grant.
+
+1. Check the provider and desired state. If a switch may already have reached the provider, use Reconcile below. If its outcome is uncertain, keep the writer fenced until the provider confirms the target.
+2. In the trusted `<scope>/rules` record set `rollbackRecovery` to `{ target, successor, expires }`. Use the executing target, the chosen direct human production Admin principal and a short expiry in Unix milliseconds. Preserve the rest of the rules. Only the trusted policy operator can issue this nomination.
+3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, their own Access assertion and the current writer epoch for an imported site. The coordinator checks the journal, retained proof, serving predecessor and current permissions. It records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
+4. After a lost reply check for a completed switch first. Reconcile a pending switch against the live target. If no dispatch was attempted, retry the same nomination and target. A recorded successor cannot be replaced by editing the nomination. After acknowledgement, an independent observer verifies the served files and signs Observe. Remove the temporary nomination once settled.
+
+A refusal can arrive after dispatch if authority expires before acknowledgement. Check the actual target even after a 403. Save the private response with the incident record. It identifies the original operator, successor and claim time. History preserves the original decision and observer.
+
+If a provider rejected the write and still serves the predecessor, Reconcile cannot acknowledge the switch. Keep writes fenced, preserve both targets and the provider record, and escalate to the independent operator. The same restriction applies if the recorded successor also loses authority before dispatch. Do not clear the pending marker or edit the receipt to retry. This rehearsal has no automated recovery for those cases.
+
 ## Recovery after a provider switch
 
 Use the private signed host. Run `bun test reconcile.test.ts history.test.ts trusted.test.ts` here. The fault provider in the test entry point commits a switch and withholds its reply. The trusted build excludes that entry point.
 
-Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start or Rollback. Observe uses this same executing generation. Request, Approve, Start, Rollback and Deliver use the preceding base generation. All three recovery actions require a current, directly granted human production admin in that scope. They share the Cancel permission check without issuing a cancellation. Keep recovery restricted to direct human admins if cancellation rights change.
+Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start or Rollback. Observe uses this same executing generation. Request, Approve, Start, Rollback and Deliver use the preceding base generation. These three actions require a current, directly granted human production admin in that scope. They share the Cancel permission check without issuing a cancellation. ResumeRollback uses the rollback permission and the nomination above. Keep recovery restricted to direct human admins if cancellation rights change.
 
 | Action | Evidence required | Result |
 | --- | --- | --- |
@@ -130,4 +143,6 @@ Follow the [private platform evidence procedure](../../docs/platform-evidence.md
 
 Dashboard, CLI and MCP show the redacted platform result inside the environment view only while its evidence matches the release and live runner state. Use the independent operator path to reconcile missing evidence. These checks do not install the coordinator, manage CONTROL credentials or activate a site.
 
-Use CONTROL to revoke release authority. The Access policy on the gateway grants access to the project interface. Update both policies together when removing access. The signed coordinator checks CONTROL independently before every release action. The local serving exercise reads the private provider for each request. Before activation prove a bounded serving path independent of provider API availability, restrict forwarded routes and check that transient proof errors are visible to operators.
+Use CONTROL to revoke release authority. The Access policy on the gateway grants access to the project interface. Update both policies together when removing access. The signed coordinator checks CONTROL independently before every release action. When no switch is pending, the static route reads the acknowledged target from the sole writer’s SQLite state. The gateway still verifies the R2 bundle on each request. A pending switch requires live provider confirmation. A newly switched target also needs its desired pointer and manifest. An unresolved switch or inconsistent acknowledgement fails closed. Status and control reads still consult the provider, so successful static reads cannot establish health.
+
+Run `bun test serving.test.ts rollback.test.ts` here. This protects settled serving from provider read failures. It still requires a responsive coordinator and R2. Keep out-of-band writers disabled and check status for drift before taking any recovery action.

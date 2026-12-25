@@ -5,6 +5,7 @@ import { initialState } from "../../src/release/index.ts";
 import {
   authorize,
   checkRelease,
+  checkRollback,
   current,
   deny,
   Intent,
@@ -17,7 +18,7 @@ import {
 import { Target } from "./delivery.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { history } from "./history.ts";
-import { started } from "./journal.ts";
+import { rollbackRecovery, started } from "./journal.ts";
 import {
   checkWriter,
   hasImport,
@@ -25,29 +26,14 @@ import {
   type TrustedBindings,
 } from "./migration.ts";
 import { platformPreflight } from "./platform.ts";
-import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
+import { resumeRollback } from "./rollback-recovery.ts";
 import { environmentRequest, servingRequest, statusRequest } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
 
 const samePlan = Schema.toEquivalence(Target.fields.plan);
-const checkRollback = Effect.fnUntraced(function* (
-  bindings: TrustedBindings,
-  session: Session,
-) {
-  const { plan, generation } = session.intent.target;
-  const proof = yield* verifyRetained(
-    bindings.STORE,
-    plan.release,
-    plan.evidence,
-    generation,
-  ).pipe(Effect.mapError(() => deny(409)));
-  const now = yield* current(bindings.CONTROL, session);
-  return { proof, now };
-});
-
 const command = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
@@ -67,6 +53,7 @@ const command = Effect.fnUntraced(function* (
     if (
       !inFlight(state) ||
       state.executor !== principal ||
+      rollbackRecovery(kv, execution(state)) !== undefined ||
       !started(kv, execution(state)) ||
       target.generation + 1 !== state.generation
     )
@@ -76,7 +63,7 @@ const command = Effect.fnUntraced(function* (
     const recheck = writer.pipe(
       Effect.andThen(
         state._tag === "recovering"
-          ? checkRollback(bindings, session)
+          ? checkRollback(control, bindings.STORE, session)
           : checkRelease(kv, control, bindings.STORE, session),
       ),
       Effect.asVoid,
@@ -87,7 +74,7 @@ const command = Effect.fnUntraced(function* (
       bindings,
       state,
       { _tag: "Deliver", target: { ...target, generation: state.generation } },
-      recheck,
+      { beforeWrite: recheck },
     );
   }
   let now: number;
@@ -109,7 +96,7 @@ const command = Effect.fnUntraced(function* (
       !(yield* confirmed(bindings, applied))
     )
       return deny(409);
-    const checked = yield* checkRollback(bindings, session);
+    const checked = yield* checkRollback(control, bindings.STORE, session);
     now = checked.now;
     facts = { _tag: "Rollback", proof: checked.proof, artifactVerified: true };
   } else if (action === "Observe") {
@@ -161,7 +148,12 @@ const command = Effect.fnUntraced(function* (
 });
 
 const Recovery = Schema.Struct({
-  action: Schema.Literals(["Reconcile", "History", "Rebuild"]),
+  action: Schema.Literals([
+    "Reconcile",
+    "ResumeRollback",
+    "History",
+    "Rebuild",
+  ]),
   target: Target,
 });
 const strict = { onExcessProperty: "error" } as const;
@@ -222,15 +214,20 @@ const recover = Effect.fnUntraced(function* (
     Effect.mapError(() => deny(400)),
   );
   if (target.scope !== ctx.id.name) return deny();
-  // Recovery uses the same direct production admin grant as handover.
-  // Never send this permission check through the cancellation decision path.
+  // Reuse existing permission checks without applying a domain decision.
   const session = yield* authorize(bindings.CONTROL, request, bindings.JWKS, {
-    action: "Cancel",
+    action: action === "ResumeRollback" ? "Rollback" : "Cancel",
     target,
   });
-  return action === "Reconcile"
-    ? yield* reconcile(ctx, bindings, request, session)
-    : yield* history(ctx, bindings, session, action);
+  switch (action) {
+    case "ResumeRollback":
+      return yield* resumeRollback(ctx, bindings, request, session);
+    case "Reconcile":
+      return yield* reconcile(ctx, bindings, request, session);
+    case "History":
+    case "Rebuild":
+      return yield* history(ctx, bindings, session, action);
+  }
 });
 
 const run = Effect.fnUntraced(function* (

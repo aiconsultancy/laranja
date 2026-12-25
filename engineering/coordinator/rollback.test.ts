@@ -33,13 +33,20 @@ const scenarios = [
   "lost reply",
   "lost pointer reply",
   "provider drift",
+  "replacement operator",
+  "replacement operator loses reply",
 ] as const;
 const rehearse = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
   scenario: (typeof scenarios)[number],
 ) {
-  const lost = scenario === "lost reply";
+  const replacement =
+    scenario === "replacement operator" ||
+    scenario === "replacement operator loses reply";
+  const lost =
+    scenario === "lost reply" ||
+    scenario === "replacement operator loses reply";
   const observe = Effect.fnUntraced(function* (
     client: Effect.Success<ReturnType<typeof access>>,
     target: typeof Target.Type,
@@ -167,6 +174,136 @@ const rehearse = Effect.fnUntraced(function* (
   });
   expect((yield* run(observer, "Observe", restored)).status).toBe(409);
   expect((yield* run(runner, "Deliver")).status).toBe(403);
+  if (replacement) {
+    const successor = "user:recovery";
+    const other = "user:other-admin";
+    const expires = (yield* Clock.currentTimeMillis) + 600_000;
+    const admins = {
+      ...rules,
+      policy: {
+        ...rules.policy,
+        members: [
+          ...rules.policy.members,
+          ...[successor, other, agent].map((principal) => ({
+            principal,
+            team: "ops",
+          })),
+        ],
+      },
+      expiries: [
+        ...rules.expiries,
+        ...[successor, other].map((principal) => ({ principal, expires })),
+      ],
+    };
+    const revoked = { ...admins, revoked: [human] };
+    const nominated = {
+      ...revoked,
+      rollbackRecovery: { target: restored, successor, expires },
+    };
+    const recover = client.recovery(successor, "ResumeRollback", restored);
+    yield* configure({ ...nominated, revoked: [] });
+    expect((yield* recover).status).toBe(403);
+    yield* configure(revoked);
+    expect((yield* deliver).status).toBe(403);
+    expect((yield* run(successor, "Deliver")).status).toBe(409);
+    expect((yield* recover).status).toBe(403);
+    yield* configure(nominated);
+    expect(
+      (yield* client.recovery(other, "ResumeRollback", restored)).status,
+    ).toBe(403);
+    expect(
+      (yield* client.recovery(agent, "ResumeRollback", restored)).status,
+    ).toBe(403);
+    expect(
+      (yield* client.recovery(successor, "ResumeRollback", rollback)).status,
+    ).toBe(403);
+    for (const nomination of [
+      { ...nominated.rollbackRecovery, expires: 1 },
+      {
+        ...nominated.rollbackRecovery,
+        target: { ...restored, plan: live.plan },
+      },
+      {
+        ...nominated.rollbackRecovery,
+        target: { ...restored, operation: "other" },
+      },
+    ]) {
+      yield* configure({ ...nominated, rollbackRecovery: nomination });
+      expect((yield* recover).status).toBe(403);
+    }
+    yield* configure({
+      ...nominated,
+      rollbackRecovery: { target: rollback, successor, expires },
+    });
+    expect(
+      (yield* client.recovery(successor, "ResumeRollback", rollback)).status,
+    ).toBe(409);
+    yield* configure(nominated);
+    yield* put(evidence, client.bytes);
+    expect((yield* recover).status).toBe(409);
+    expect(yield* matchesDesired(store, live)).toBe(true);
+    expect(
+      yield* Effect.promise(() => store.head(manifestKey(restored))),
+    ).toBeNull();
+    yield* archive;
+    if (!lost) {
+      // The former executor lost its reply after advancing desired, before
+      // recording dispatch intent. A successor can continue the same target.
+      expect(yield* advance(store, live, restored, false, Effect.void)).toBe(
+        "ready",
+      );
+    }
+    yield* host.restart;
+    const reply = yield* recover;
+    const attribution = { original: human, operator: successor };
+    if (lost) {
+      expect(reply.status).toBe(503);
+      yield* host.restart;
+      expect((yield* recover).status).toBe(409);
+      expect((yield* run(observer, "Observe", restored)).status).toBe(409);
+      expect(
+        yield* result(yield* client.recovery(successor, "Reconcile", restored)),
+      ).toMatchObject({
+        result: "awaiting-observation",
+        target: restored,
+        recovery: attribution,
+      });
+    } else {
+      const completed = yield* result(reply);
+      expect(completed).toMatchObject({
+        result: "awaiting-observation",
+        target: restored,
+        recovery: attribution,
+      });
+      yield* host.restart;
+      expect(yield* result(yield* recover)).toEqual(completed);
+    }
+    expect((yield* run(successor, "Observe", restored)).status).toBe(403);
+    yield* configure({
+      ...nominated,
+      rollbackRecovery: { target: restored, successor: other, expires },
+    });
+    expect(
+      (yield* client.recovery(other, "ResumeRollback", restored)).status,
+    ).toBe(409);
+    yield* configure(admins);
+    expect((yield* deliver).status).toBe(409);
+    yield* observe(client, restored, true);
+    expect(yield* result(yield* start)).toEqual(receipt);
+    const rows = yield* Schema.decodeUnknownEffect(Schema.Array(HistoryRow))(
+      yield* result(yield* client.recovery(successor, "Rebuild", restored)),
+    );
+    expect(rows.slice(-2)).toMatchObject([
+      { result: "executing", actor: human },
+      { result: "verified", actor: observer },
+    ]);
+    expect(yield* status).toEqual({
+      attempts: 3,
+      switches: 3,
+      target: restored,
+    });
+    return;
+  }
   if (scenario === "provider drift") {
     const provider = yield* host.provider;
     const replacement = { ...restored, operation: "other" };
@@ -221,6 +358,30 @@ const rehearse = Effect.fnUntraced(function* (
     expect((yield* deliver).status).toBe(503);
     yield* host.restart;
     expect((yield* run(observer, "Observe", restored)).status).toBe(409);
+    const successor = "user:recovery";
+    const expires = (yield* Clock.currentTimeMillis) + 600_000;
+    yield* configure({
+      ...rules,
+      policy: {
+        ...rules.policy,
+        members: [
+          ...rules.policy.members,
+          { principal: successor, team: "ops" },
+        ],
+      },
+      expiries: [...rules.expiries, { principal: successor, expires }],
+      revoked: [human],
+      rollbackRecovery: { target: restored, successor, expires },
+    });
+    expect(
+      (yield* client.recovery(successor, "ResumeRollback", restored)).status,
+    ).toBe(409);
+    expect(yield* status).toEqual({
+      attempts: 3,
+      switches: 3,
+      target: restored,
+    });
+    yield* configure(rules);
   }
   expect(yield* result(yield* deliver)).toEqual(restored);
   expect(yield* result(yield* deliver)).toEqual(restored);
@@ -272,7 +433,10 @@ test.each(scenarios)(
           (host) => rehearse(host, keys, scenario),
           keys.jwks,
           undefined,
-          scenario === "lost reply" ? "lose-provider-reply" : undefined,
+          scenario === "lost reply" ||
+            scenario === "replacement operator loses reply"
+            ? "lose-provider-reply"
+            : undefined,
         );
       }),
     ),

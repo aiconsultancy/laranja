@@ -1,4 +1,7 @@
-import type { DurableObjectState } from "@cloudflare/workers-types";
+import type {
+  DurableObjectState,
+  SyncKvStorage,
+} from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import {
@@ -27,7 +30,7 @@ import {
   Scope,
 } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
-import { records } from "./journal.ts";
+import { records, rollbackRecovery, started } from "./journal.ts";
 import { type TrustedBindings } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
 import { platformProjection } from "./platform.ts";
@@ -39,8 +42,10 @@ import {
 } from "./proof.ts";
 import { readProvider } from "./provider.ts";
 import { snapshot } from "./snapshot.ts";
+import { execution } from "./worker.ts";
 
 type Model = typeof Environment.definition.state.Type;
+type Delivery = typeof Target.Type;
 type Host = {
   ctx: DurableObjectState;
   bindings: TrustedBindings;
@@ -52,56 +57,104 @@ const refused = () => deny();
 const conflict = () => deny(409);
 const sameTarget = Schema.toEquivalence(Target);
 const sameInput = Schema.toEquivalence(EnvironmentInput);
+const decodeApplied = Schema.decodeUnknownEffect(Schema.NullOr(Target), strict);
+const decodePending = Schema.decodeUnknownEffect(Target, strict);
 const json = (value: unknown) =>
   Response.json(value, { headers: { "Cache-Control": "no-store" } });
-// A provider may have switched just before the acknowledgement was lost.
-// Serve those bytes only when the pending journal and R2 both confirm them.
-const acknowledged = Effect.fnUntraced(function* (
-  ctx: DurableObjectState,
-  bindings: TrustedBindings,
-  target: typeof Target.Type,
-  scope: typeof Scope.Type,
+function validApplied(
+  kv: SyncKvStorage,
+  state: Model,
+  applied: Delivery | null,
 ) {
-  const { kv } = ctx.storage;
-  if (target.scope !== scope) return false;
-  const applied = kv.get("applied");
-  if (Schema.is(Target)(applied) && sameTarget(applied, target)) return true;
-  const pending = kv.get("pending");
-  return (
-    Schema.is(Target)(pending) &&
+  const active = inFlight(state) ? execution(state) : null;
+  if (applied && active && sameTarget(applied, active)) return true;
+  const generation = state.generation - (active ? 1 : 0);
+  if (!applied) return generation === 0 && state.live === null && !state.failed;
+  if (applied.generation !== generation) return false;
+  // A failed observation leaves the last verified release in state.live.
+  return state.failed
+    ? started(kv, applied)
+    : applied.plan.release === state.live &&
+        applied.plan.evidence === state.liveEvidence;
+}
+
+const observedTarget = Effect.fnUntraced(function* (
+  bindings: TrustedBindings,
+  scope: typeof Scope.Type,
+  applied: Delivery | null,
+  pending: Delivery | undefined,
+) {
+  const { target } = yield* readProvider(bindings.PROVIDER, scope).pipe(
+    Effect.mapError(unavailable),
+  );
+  if (target === null && applied === null) return null;
+  if (target && applied && sameTarget(applied, target)) return target;
+  // A lost reply can leave the pending target live. Confirm its desired
+  // pointer and manifest before using it, without acknowledging the switch.
+  if (
+    target &&
+    pending &&
     sameTarget(pending, target) &&
     (yield* matchesDesired(bindings.STORE, target).pipe(
       Effect.mapError(unavailable),
     ))
-  );
+  )
+    return target;
+  return yield* Effect.fail(unavailable());
 });
-const readState = Effect.fnUntraced(function* ({ ctx, bindings }: Host) {
+
+const readState = Effect.fnUntraced(function* (
+  { ctx, bindings }: Host,
+  source: "provider" | "serving",
+) {
   const scope = yield* Schema.decodeUnknownEffect(Scope)(ctx.id.name).pipe(
     Effect.mapError(refused),
   );
   const { kv } = ctx.storage;
   const raw = kv.get("state");
+  const rawApplied = kv.get("applied");
+  const rawPending = kv.get("pending");
+  if (
+    raw === undefined &&
+    (rawApplied !== undefined || rawPending !== undefined)
+  )
+    return yield* Effect.fail(unavailable());
   const state = yield* Schema.decodeUnknownEffect(Environment.definition.state)(
     raw === undefined ? snapshot(scope, initialState) : raw,
     strict,
   ).pipe(Effect.mapError(unavailable));
-  if (state.staticScope !== scope) return yield* Effect.fail(unavailable());
-  const provider = yield* readProvider(bindings.PROVIDER, scope).pipe(
-    Effect.mapError(unavailable),
-  );
-  const applied = kv.get("applied");
-  const target = provider.target;
-  if (target === null) {
-    if (
-      applied != null ||
-      state.live ||
-      (raw !== undefined && applied === undefined)
-    )
-      return yield* Effect.fail(unavailable());
-    return { state, scope, serving: initialState, target };
-  }
-  if (!(yield* acknowledged(ctx, bindings, target, scope)))
+  if (
+    state.staticScope !== scope ||
+    (state._tag !== "idle" && state.scope !== scope)
+  )
     return yield* Effect.fail(unavailable());
+  const applied =
+    raw === undefined
+      ? null
+      : yield* decodeApplied(rawApplied).pipe(Effect.mapError(unavailable));
+  if ((applied && applied.scope !== scope) || !validApplied(kv, state, applied))
+    return yield* Effect.fail(unavailable());
+  const pending =
+    rawPending === undefined
+      ? undefined
+      : yield* decodePending(rawPending).pipe(Effect.mapError(unavailable));
+  if (
+    pending &&
+    (!inFlight(state) ||
+      pending.scope !== scope ||
+      !sameTarget(pending, execution(state)) ||
+      (applied && applied.generation >= pending.generation))
+  ) {
+    return yield* Effect.fail(unavailable());
+  }
+  // Deliver journals pending before it can switch the provider, then clears
+  // it atomically with applied. With no pending switch, static serving needs
+  // only the durable acknowledgement from the sole writer.
+  const target =
+    source === "provider" || pending
+      ? yield* observedTarget(bindings, scope, applied, pending)
+      : applied;
+  if (target === null) return { state, scope, serving: initialState, target };
   const retained =
     target.plan.release === state.live
       ? state.previous
@@ -259,7 +312,11 @@ const options = Effect.fnUntraced(function* (
   }
   const target = pending(state);
   if (inFlight(state)) {
-    if (state.executor === principal && !sameApplied(host, state))
+    if (
+      state.executor === principal &&
+      !sameApplied(host, state) &&
+      rollbackRecovery(ctx.storage.kv, execution(state)) === undefined
+    )
       offer("Deliver", target);
   } else {
     if (state._tag === "reserved" && state.requester !== principal)
@@ -299,7 +356,7 @@ const health = Effect.fnUntraced(function* (
   return undefined;
 });
 const project = Effect.fnUntraced(function* (host: Host) {
-  const { state, scope, serving, target } = yield* readState(host);
+  const { state, scope, serving, target } = yield* readState(host, "provider");
   const who = yield* reader(host, scope);
   const { offers, evidence } = yield* options(host, who, state);
   const proof = evidence
@@ -358,13 +415,13 @@ const project = Effect.fnUntraced(function* (host: Host) {
   return { view, offers };
 });
 export const statusRequest = Effect.fnUntraced(function* (host: Host) {
-  const { scope, serving } = yield* readState(host);
+  const { scope, serving } = yield* readState(host, "provider");
   const actor = yield* reader(host, scope);
   yield* actor.recheck;
   return json(serving);
 });
 export const servingRequest = Effect.fnUntraced(function* (host: Host) {
-  return json((yield* readState(host)).serving);
+  return json((yield* readState(host, "serving")).serving);
 });
 export const environmentRequest = Effect.fnUntraced(function* (
   host: Host,

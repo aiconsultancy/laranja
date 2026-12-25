@@ -42,6 +42,46 @@ const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
 const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const sameTarget = Schema.toEquivalence(Target);
 
+export const RollbackRecoveryReceipt = Schema.Struct({
+  target: Target,
+  original: Principal,
+  operator: Principal,
+  recordedAt: Schema.Natural,
+  authority: Authority,
+});
+const decodeRollbackRecovery = Schema.decodeUnknownOption(
+  RollbackRecoveryReceipt,
+  strict,
+);
+export const rollbackRecoveryKey = (target: typeof Target.Type) =>
+  "recovery:resume-rollback:" + target.operation;
+
+export function rollbackRecovery(
+  kv: SyncKvStorage,
+  target: typeof Target.Type,
+) {
+  const saved = kv.get(rollbackRecoveryKey(target));
+  if (saved === undefined) return undefined;
+  const receipt = decodeRollbackRecovery(saved);
+  if (
+    Option.isNone(receipt) ||
+    !sameTarget(receipt.value.target, target) ||
+    receipt.value.authority.delegation ||
+    !receipt.value.original.startsWith("user:") ||
+    !receipt.value.operator.startsWith("user:") ||
+    receipt.value.original === receipt.value.operator
+  )
+    return null;
+  return receipt.value;
+}
+
+export function recoveryAttribution(
+  receipt: typeof RollbackRecoveryReceipt.Type,
+) {
+  const { original, operator, recordedAt } = receipt;
+  return { original, operator, recordedAt };
+}
+
 export function commandKey(input: Change) {
   return journalKey(input.action._tag, input.operation);
 }
@@ -55,13 +95,13 @@ export function journalKey(
   );
 }
 
-export function started(kv: SyncKvStorage, target: typeof Target.Type) {
+export function executionEntry(kv: SyncKvStorage, target: typeof Target.Type) {
   const action = isRollback(target.plan) ? "Rollback" : "Start";
   const record = decodeEntry(kv.get(journalKey(action, target.operation)));
-  if (Option.isNone(record)) return false;
+  if (Option.isNone(record)) return undefined;
   const { input, receipt, authority } = record.value;
   const { scope, operation, plan } = input;
-  return (
+  if (
     authority !== undefined &&
     input.action._tag === action &&
     input.allowed &&
@@ -72,7 +112,13 @@ export function started(kv: SyncKvStorage, target: typeof Target.Type) {
       { scope, operation, plan, generation: receipt.generation },
       target,
     )
-  );
+  )
+    return { input, receipt, authority };
+  return undefined;
+}
+
+export function started(kv: SyncKvStorage, target: typeof Target.Type) {
+  return executionEntry(kv, target) !== undefined;
 }
 
 // Both indexes and the snapshot commit in the caller's single SQLite transaction.
