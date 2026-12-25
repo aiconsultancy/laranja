@@ -23,7 +23,7 @@ import {
   withBuildLock,
 } from "./build.ts";
 import { readAsset } from "./git.ts";
-import { CliDigest } from "./runner.ts";
+import { SelfManifest, manifestFields } from "./platform-receipts.ts";
 
 export const dependencyPins = [
   [
@@ -71,6 +71,7 @@ const coordinatorSources = [
   "provider.ts",
   "reconcile.ts",
   "snapshot.ts",
+  "platform.ts",
   "trusted.ts",
   "view.ts",
   "tsconfig.json",
@@ -78,23 +79,11 @@ const coordinatorSources = [
 ].map((name) => RepositoryPath.make(coordinatorRoot + "/" + name));
 const cliLimit = 128 * 1024 * 1024;
 const workerLimit = 4 * 1024 * 1024;
-const Arch = Schema.Literals(["arm64", "x64"]);
+const Arch = manifestFields.arch;
 type Arch = typeof Arch.Type;
 const failed = () => PlanError.make({ phase: "self" });
 const corrupt = () => PlanError.make({ phase: "store" });
-const manifestFields = {
-  head: Revision,
-  fingerprint: Build.fields.fingerprint,
-  moduleDigest: Build.fields.moduleDigest,
-  cliDigest: CliDigest,
-  arch: Arch,
-  os: Schema.Literal("linux"),
-  image: Schema.Literal(image),
-};
-export const SelfManifest = Schema.Struct({
-  ...manifestFields,
-  profile: Schema.optionalKey(Schema.Never),
-});
+export { SelfManifest } from "./platform-receipts.ts";
 export const CoordinatorManifest = Schema.Struct({
   ...manifestFields,
   profile: Schema.Literal("coordinator"),

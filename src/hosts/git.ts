@@ -11,6 +11,7 @@ import {
   PlanError,
   type Snapshot,
 } from "../preview-plan/index.ts";
+import type { Branch } from "./platform-receipts.ts";
 
 const isPath = Schema.is(RepositoryPath);
 const isEntry = Schema.is(EntryIdentity);
@@ -107,23 +108,7 @@ export const localGit = Layer.succeed(
   }),
 );
 
-export const Branch = Schema.String.check(
-  Schema.isPattern(/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/),
-  Schema.makeFilter(
-    (value) =>
-      !value.includes("..") &&
-      value
-        .split("/")
-        .every(
-          (part) =>
-            part.length > 0 &&
-            !part.startsWith(".") &&
-            !part.endsWith(".lock") &&
-            !part.endsWith("."),
-        ),
-  ),
-).pipe(Schema.brand("WatchedBranch"));
-
+export { Branch } from "./platform-receipts.ts";
 const remoteError = () => PlanError.make({ phase: "remote" });
 export const remoteTip = Effect.fn("git.remoteTip")(function* (
   branch: typeof Branch.Type,

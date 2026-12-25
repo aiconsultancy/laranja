@@ -5,47 +5,36 @@ import { Clock, Config, Effect, Schema, Schedule } from "effect";
 import { PlanError } from "../preview-plan/index.ts";
 import { publish, read, sha } from "./build.ts";
 import {
-  account,
   archivePair,
   Bucket,
+  gatewayControl,
   updateCloud,
   updateTransport,
 } from "./cloud.ts";
-import { gatewayVersionBinding, uuid, Version } from "./gateway-version.ts";
+import { ProductionEnvironment } from "./environment-scope.ts";
+import { gatewayVersionBinding, Version } from "./gateway-version.ts";
 import { remoteHead } from "./git.ts";
-import { SelfManifest, loadPair } from "./self-build.ts";
+import { GatewayPreflight } from "./platform-evidence.ts";
+import {
+  approval,
+  Deployment,
+  Update,
+  current,
+  matches,
+  observedSwitch,
+} from "./platform-receipts.ts";
+import { loadPair } from "./self-build.ts";
 import { Lease, singleRunner } from "./successor.ts";
 
 export { Version } from "./gateway-version.ts";
-const generation = uuid.pipe(Schema.brand("GatewayDeployment"));
-const worker = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
-  Schema.brand("GatewayId"),
-);
-const name = Schema.String.check(
-  Schema.isPattern(/^laranja-[a-z0-9-]{1,54}$/),
-).pipe(Schema.brand("GatewayName"));
-export const approval = Schema.String.check(
-  Schema.isPattern(/^[a-f0-9]{64}$/),
-).pipe(Schema.brand("GatewayApproval"));
-export const Deployment = Schema.Struct({
-  id: generation,
-  versions: Schema.Tuple([
-    Schema.Struct({ version_id: Version, percentage: Schema.Literal(100) }),
-  ]),
-});
-type Deployment = typeof Deployment.Type;
-export const Update = Schema.Struct({
-  account,
-  worker,
-  name,
-  bucket: Bucket,
-  previous: Deployment,
-  recoveryDigest: Lease.fields.digest,
-  next: Version,
-  manifest: SelfManifest,
-  lease: Lease,
-});
-type Update = typeof Update.Type;
+export {
+  approval,
+  Deployment,
+  Update,
+  observedSwitch,
+} from "./platform-receipts.ts";
+const { worker, name } = Update.fields;
+const generation = Deployment.fields.id;
 const module = Schema.Struct({
   name: Schema.String,
   content_base64: Schema.NonEmptyString,
@@ -56,6 +45,35 @@ const VersionMetadataBinding = Schema.Struct({
   type: Schema.Literal("version_metadata"),
 });
 const githubImportBinding = "GITHUB_IMPORT_TOKEN";
+const namespace = "ENVIRONMENTS";
+const scope = "ENVIRONMENT_SCOPE";
+const epoch = "ENVIRONMENT_EPOCH";
+const coordinatorNames = [namespace, scope, epoch];
+const coordinatorBinding = Schema.Union([
+  Schema.Struct({
+    name: Schema.Literal(namespace),
+    type: Schema.Literal("durable_object_namespace"),
+    class_name: Schema.Literal("TrustedHost"),
+    script_name: Schema.NonEmptyString,
+    namespace_id: Schema.optionalKey(Schema.NonEmptyString),
+    dispatch_namespace: Schema.optionalKey(Schema.NonEmptyString),
+    environment: Schema.optionalKey(Schema.NonEmptyString),
+  }),
+  Schema.Struct({
+    name: Schema.Literal(scope),
+    type: Schema.Literal("plain_text"),
+    text: ProductionEnvironment,
+  }),
+  Schema.Struct({
+    name: Schema.Literal(epoch),
+    type: Schema.Literal("plain_text"),
+    text: Schema.String.check(
+      Schema.isPattern(/^[1-9][0-9]{0,15}$/),
+      Schema.makeFilter((value) => Number.isSafeInteger(Number(value))),
+    ),
+  }),
+]);
+const isCoordinator = Schema.is(coordinatorBinding);
 const bindings = Schema.Array(
   Schema.Union([
     Schema.Struct({
@@ -68,14 +86,19 @@ const bindings = Schema.Array(
       bucket_name: Bucket,
     }),
     VersionMetadataBinding,
+    coordinatorBinding,
   ]),
 ).check(
-  Schema.makeFilter(
-    (entries) =>
-      new Set(entries.map((entry) => entry.name)).size === entries.length &&
-      entries.some((entry) => entry.name === "STORE") &&
-      entries.some((entry) => entry.name === "ACCESS_POLICY"),
-  ),
+  Schema.makeFilter((entries) => {
+    const names = new Set(entries.map((entry) => entry.name));
+    return (
+      names.size === entries.length &&
+      names.has("STORE") &&
+      names.has("ACCESS_POLICY") &&
+      names.has(namespace) === names.has(scope) &&
+      (!names.has(epoch) || names.has(scope))
+    );
+  }),
 );
 export const GatewayBundle = Schema.Struct({
   id: Version,
@@ -101,9 +124,27 @@ export const preservesImportBinding = (
   previous: GatewayBundle,
   candidate: GatewayBundle,
 ) => hasImportBinding(previous) === hasImportBinding(candidate);
+const coordinatorBindings = (bundle: GatewayBundle) =>
+  bundle.bindings
+    .filter(isCoordinator)
+    .sort((a, b) => a.name.localeCompare(b.name));
+const sameCoordinator = Schema.toEquivalence(Schema.Array(coordinatorBinding));
+export const preservesGatewayBindings = (
+  previous: GatewayBundle,
+  candidate: GatewayBundle,
+) =>
+  preservesImportBinding(previous, candidate) &&
+  sameCoordinator(
+    coordinatorBindings(previous),
+    coordinatorBindings(candidate),
+  );
+
 export function gatewayUploadBindings(previous: GatewayBundle) {
   const inherited = ["STORE", "ACCESS_POLICY"];
   if (hasImportBinding(previous)) inherited.push(githubImportBinding);
+  for (const name of coordinatorNames)
+    if (previous.bindings.some((entry) => entry.name === name))
+      inherited.push(name);
   return [
     ...inherited.map((name) => ({
       name,
@@ -125,7 +166,6 @@ const preflight = (error: unknown) =>
     : fail();
 const local = <A>(op: () => A) => Effect.try({ try: op, catch: fail });
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const current = (d: Deployment) => d.versions[0].version_id;
 export function checkSwitch(
   live: Deployment,
   previous: Deployment,
@@ -199,7 +239,7 @@ const installation = Effect.fn("update.installation")(function* () {
   return { api, target, path, info, deployments, historyOf, version };
 });
 
-const fresh = Effect.fn("update.fresh")(function* (lease: typeof Lease.Type) {
+const fresh = Effect.fn("update.fresh")(function* (lease: Lease) {
   if (
     lease.phase !== "ready" ||
     !lease.resources ||
@@ -250,7 +290,7 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
   const candidate = yield* version(next, StagedGatewayBundle);
   if (
     candidate.bucket !== old.bucket ||
-    !preservesImportBinding(old.bundle, candidate.bundle) ||
+    !preservesGatewayBindings(old.bundle, candidate.bundle) ||
     candidate.bundle.modules.length !== 1 ||
     candidate.digest !== lease.digest ||
     !checkSwitch((yield* historyOf()).active, previous, next, undefined)
@@ -272,37 +312,6 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
   yield* local(() => publish(join(root, digest + ".json"), bytes));
   return { approval: digest, plan };
 });
-const matches = (
-  plan: Update,
-  digest: typeof Lease.Type.digest,
-  site: typeof account.Type,
-) => {
-  const { lease, manifest } = plan;
-  return (
-    digest === manifest.moduleDigest &&
-    lease.digest === digest &&
-    lease.head === manifest.head &&
-    lease.fingerprint === manifest.fingerprint &&
-    lease.account === site
-  );
-};
-type History = Effect.Success<
-  ReturnType<Effect.Success<ReturnType<typeof installation>>["historyOf"]>
->;
-export function observedSwitch(
-  history: History,
-  source: Deployment,
-  dest: typeof Version.Type,
-  message: string,
-) {
-  return (
-    history.active.id !== source.id &&
-    history.message === message &&
-    history.parent?.id === source.id &&
-    current(history.parent) === current(source) &&
-    current(history.active) === dest
-  );
-}
 const switchTraffic = Effect.fn("update.switch")(function* (
   site: Effect.Success<ReturnType<typeof installation>>,
   plan: Update,
@@ -357,6 +366,34 @@ const validRecovery = (
   digest: typeof Lease.Type.digest,
   plan: Update,
 ) => !rollback || digest === plan.recoveryDigest;
+const samePreflight = Schema.toEquivalence(GatewayPreflight);
+
+// A coordinated promotion needs a direct human Access session. The Access
+// client sends only its cookie. The provider client keeps its bearer token.
+export const gatewayPreflight = Effect.fn("update.preflight")(function* (
+  installed: GatewayBundle,
+  digest: typeof approval.Type,
+) {
+  if (!installed.bindings.some(isCoordinator)) return;
+  const binding = installed.bindings.find((entry) => entry.name === scope);
+  if (!binding) return yield* fail();
+  yield* Config.Redacted("LARANJA_ACCESS_JWT");
+  const expected = GatewayPreflight.make({
+    kind: "gateway",
+    approval: digest,
+    origin: yield* Config.schema(
+      GatewayPreflight.fields.origin,
+      "LARANJA_ORIGIN",
+    ),
+    scope: binding.text,
+  });
+  const body = yield* Schema.encodeEffect(
+    Schema.fromJsonString(GatewayPreflight),
+  )(expected);
+  const reply = yield* gatewayControl("/p/platform", GatewayPreflight, body);
+  if (!samePreflight(expected, reply)) return yield* fail();
+}, Effect.mapError(fail));
+
 const change = Effect.fn("update.change")(function* (
   root: string,
   digest: typeof approval.Type,
@@ -379,11 +416,12 @@ const change = Effect.fn("update.change")(function* (
   if (!rollback) {
     if (!matches(plan, selected.digest, api.id)) return yield* fail();
     const old = yield* version(current(previous));
-    if (!preservesImportBinding(old.bundle, selected.bundle))
+    if (!preservesGatewayBindings(old.bundle, selected.bundle))
       return yield* fail();
     if ((yield* api.preview("laranja-s-" + lease.nonce)) !== selected.digest)
       return yield* fail();
     yield* fresh(lease);
+    yield* gatewayPreflight(old.bundle, digest);
   }
   return yield* switchTraffic(site, plan, digest, rollback);
 });

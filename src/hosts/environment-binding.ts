@@ -7,7 +7,10 @@ import {
   type EnvironmentSession,
   EnvironmentView,
 } from "./environment-contract.ts";
+import { GatewayPreflight } from "./platform-evidence.ts";
 import { error } from "./preview-receipt.ts";
+import { Origin } from "./release-origin.ts";
+import { UpdateId } from "./runner.ts";
 
 export interface EnvironmentBindings {
   readonly ENVIRONMENT_EPOCH?: string;
@@ -100,7 +103,51 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
         ),
       ),
     );
+  const origin = new URL(req.url).origin;
+  const runnerSchema = Schema.Struct({
+    origin: Origin,
+    kind: Schema.Literal("runner"),
+    id: UpdateId,
+  });
+  const runner = Effect.fn("environment.runnerPreflight")(function* (
+    id: typeof UpdateId.Type,
+  ) {
+    const body = yield* Schema.encodeEffect(
+      Schema.fromJsonString(runnerSchema),
+    )({
+      kind: "runner",
+      id,
+      origin: yield* Schema.decodeEffect(Origin)(origin).pipe(
+        Effect.mapError(unavailable),
+      ),
+    }).pipe(Effect.mapError(unavailable));
+    const reply = yield* Schema.decodeEffect(
+      Schema.fromJsonString(runnerSchema),
+    )(yield* send("/_platform", body), strict).pipe(
+      Effect.mapError(unavailable),
+    );
+    if (reply.id !== id || reply.origin !== origin)
+      return yield* Effect.fail(error(409));
+  });
+  const gateway = Effect.fn("environment.gatewayPreflight")(function* (
+    body: string,
+  ) {
+    const decode = Schema.decodeEffect(Schema.fromJsonString(GatewayPreflight));
+    const input = yield* decode(body, strict).pipe(
+      Effect.mapError(() => error(400)),
+    );
+    if (input.scope !== scope || input.origin !== origin)
+      return yield* Effect.fail(error(409));
+    const reply = yield* decode(yield* send("/_platform", body), strict).pipe(
+      Effect.mapError(unavailable),
+    );
+    if (!Schema.toEquivalence(GatewayPreflight)(reply, input))
+      return yield* Effect.fail(error(409));
+    return reply;
+  });
   return {
+    runner,
+    gateway,
     session,
     state: readState("/_status"),
     serving: readState("/_serving"),

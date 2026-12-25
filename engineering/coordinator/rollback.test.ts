@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
+import gateway from "../../src/hosts/gateway.ts";
 import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance, manifestKey, matchesDesired, pointerKey } from "./desired.ts";
@@ -9,6 +10,7 @@ import { identities } from "./identity-fixture.ts";
 import { HistoryRow } from "./journal.ts";
 import { activeCandidateKey } from "./proof.ts";
 import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
+import { namespace } from "./selected-fixture.ts";
 import {
   access,
   agent,
@@ -227,6 +229,21 @@ const rehearse = Effect.fnUntraced(function* (
   expect((yield* client.recovery(human, "Reconcile", restored)).status).toBe(
     200,
   );
+  const bindings = {
+    STORE: yield* host.bucket,
+    ACCESS_POLICY: yield* json({
+      ...rules.policy,
+      changeScope: { organizationId: "example", projectId: "app" },
+    }),
+    ENVIRONMENT_SCOPE: scope,
+    ENVIRONMENTS: namespace(host),
+  };
+  const page = yield* Effect.promise(() =>
+    gateway.fetch(new Request("https://example.test/"), bindings),
+  );
+  expect(page.status).toBe(200);
+  const bytes = yield* Effect.promise(() => page.arrayBuffer());
+  expect(new Uint8Array(bytes)).toEqual(first.client.html);
   yield* observe(client, restored, true);
   expect(yield* result(yield* start)).toEqual(receipt);
   expect((yield* deliver).status).toBe(409);

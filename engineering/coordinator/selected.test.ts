@@ -19,6 +19,7 @@ import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
 import {
   approver,
   json,
+  namespace,
   selected,
   success,
   type Keys,
@@ -149,13 +150,6 @@ test.each(cases)(
   30_000,
 );
 
-// The gateway's namespace adapter forwards to the signed workerd host.
-const namespace = (host: CoordinatorRuntime) => ({
-  getByName: (name: string) => ({
-    fetch: (request: Request) =>
-      Effect.runPromise(host.request(Scope.make(name), request)),
-  }),
-});
 const clients = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Keys,

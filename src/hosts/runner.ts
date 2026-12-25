@@ -77,17 +77,7 @@ const expire = Effect.fn("runner.expire")(function* (
   }
   return yield* Effect.fail(reject(409));
 });
-export const runnerControl = Effect.fn("runner.control")(function* (
-  store: Store,
-  actor: {
-    readonly principal: typeof Principal.Type;
-    readonly controller: boolean;
-    readonly operator: boolean;
-  },
-  command?: typeof RunnerCommand.Type,
-) {
-  if (!permitted(command, actor.controller, actor.operator))
-    return yield* Effect.fail(reject(403));
+const readRunnerRecord = Effect.fn("runner.record")(function* (store: Store) {
   const item = yield* Effect.tryPromise({
     try: () => store.get(key),
     catch: unavailable,
@@ -101,6 +91,41 @@ export const runnerControl = Effect.fn("runner.control")(function* (
         { onExcessProperty: "error" },
       ).pipe(Effect.mapError(unavailable))
     : null;
+  const onlyIf = item
+    ? { etagMatches: item.etag }
+    : ({ etagDoesNotMatch: "*" } as const);
+  return { onlyIf, prior };
+});
+
+// The environment coordinator authenticates the reader before this lookup.
+export const readRunnerStatus = (store: Store) =>
+  readRunnerRecord(store).pipe(Effect.map(({ prior }) => prior));
+type RunnerPreflight = (
+  id: typeof UpdateId.Type,
+) => Effect.Effect<void, Response>;
+
+const checkRequest = Effect.fnUntraced(function* (
+  next: typeof status.Type,
+  preflight: RunnerPreflight,
+) {
+  yield* preflight(next.id);
+  if (next.expires <= (yield* Clock.currentTimeMillis))
+    return yield* Effect.fail(reject(409));
+});
+
+export const runnerControl = Effect.fn("runner.control")(function* (
+  store: Store,
+  actor: {
+    readonly principal: typeof Principal.Type;
+    readonly controller: boolean;
+    readonly operator: boolean;
+  },
+  command?: typeof RunnerCommand.Type,
+  preflight?: RunnerPreflight,
+) {
+  if (!permitted(command, actor.controller, actor.operator))
+    return yield* Effect.fail(reject(403));
+  const { onlyIf, prior } = yield* readRunnerRecord(store);
   if (!command) return prior;
   const now = yield* Clock.currentTimeMillis;
   const stale = () => Effect.fail(reject(409));
@@ -126,11 +151,10 @@ export const runnerControl = Effect.fn("runner.control")(function* (
   const value = yield* Schema.encodeEffect(Schema.fromJsonString(status))(
     next,
   ).pipe(Effect.mapError(unavailable));
+  if (preflight && command.action === "request")
+    yield* checkRequest(next, preflight);
   const saved = yield* Effect.tryPromise({
-    try: () =>
-      store.put(key, value, {
-        onlyIf: item ? { etagMatches: item.etag } : { etagDoesNotMatch: "*" },
-      }),
+    try: () => store.put(key, value, { onlyIf }),
     catch: unavailable,
   });
   if (!saved) return yield* stale();
@@ -140,6 +164,7 @@ export const runnerRoute = Effect.fn("runner.route")(function* (
   request: Request,
   store: Store,
   actor: Parameters<typeof runnerControl>[1],
+  preflight?: RunnerPreflight,
 ) {
   const json = (value: unknown) =>
     Response.json(value, {
@@ -175,12 +200,17 @@ export const runnerRoute = Effect.fn("runner.route")(function* (
     const params = new URLSearchParams(body);
     const id = Schema.decodeUnknownOption(UpdateId)(params.get("id"));
     if (id._tag === "None" || params.size !== 1) return reject(400);
-    yield* runnerControl(store, actor, { action: "request", id: id.value });
+    yield* runnerControl(
+      store,
+      actor,
+      { action: "request", id: id.value },
+      preflight,
+    );
     return new Response(null, {
       status: 303,
       headers: { Location: "/p/", "Cache-Control": "no-store" },
     });
   }
   if (parsed._tag === "None") return reject(400);
-  return json(yield* runnerControl(store, actor, parsed.value));
+  return json(yield* runnerControl(store, actor, parsed.value, preflight));
 });

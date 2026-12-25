@@ -2,6 +2,8 @@
 
 Use a separate, reviewed Laranja CLI on a trusted operator machine. These commands switch the gateway Worker. They leave the runner CLI, application releases, Access applications, DNS, bucket contents and database schemas alone. Only use this path for reviewed, backwards-compatible updates to the standard gateway with one STORE bucket, one ACCESS_POLICY secret, an optional [GITHUB_IMPORT_TOKEN secret](install-previews.md#optional-github-authentication), an optional [Cloudflare version metadata binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/) called CF_VERSION_METADATA, standard usage and no custom limits, placement or static asset configuration. Verify storage compatibility, checks, review evidence, private preview access and the exact source before approval. A Worker rollback cannot reverse writes to storage.
 
+A gateway that already uses the [environment coordinator](platform-evidence.md) must also have an external `ENVIRONMENTS` Durable Object namespace for `TrustedHost` and a plain-text `ENVIRONMENT_SCOPE`. A fenced handover can add a plain-text positive integer `ENVIRONMENT_EPOCH`. Staging inherits these bindings from the exact previous version. The updater checks the namespace, scope and epoch again at promotion. Missing members, changed targets and partial configurations block the update. This path cannot add or remove a coordinator.
+
 Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises commands in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
 ## Upgrade a site with hosted Changes
@@ -30,6 +32,10 @@ The updater checks the remote head, local pair, existing private R2 objects and 
 ## Approve and promote
 
 An independent authorised maintainer must approve the exact plan including its SHA-256, source, artefacts, target, binding compatibility and recovery version. Record the decision separately. The digest identifies the plan. Authentication and separation of duties depend on who controls the operator credential. Never let a proposal supply its own approval. The CLI does not consult the review system or infer approval from CI.
+
+For a **coordinated gateway only**, [prepare the private evidence](platform-evidence.md#prepare-a-gateway-check) and obtain the independent decision first. Check that `LARANJA_ORIGIN` is the approved production gateway. For this single `promote-self` process supply both its Cloudflare API token and a direct human administrator’s `LARANJA_ACCESS_JWT`. Leave `LARANJA_CLIENT_ID` and `LARANJA_CLIENT_SECRET` unset. Use a trusted operator environment that can hold both credentials. If that is unavailable, stop before promotion.
+
+The updater sends only the Access cookie and the gateway plan reference to `POST /p/platform`. Only the Cloudflare client receives the API bearer token. A refusal, missing response or different approval stops the switch. The updater then checks the live deployment and lease again. An installation without coordinator bindings still uses the original Cloudflare-only procedure. Keep the observer in its own Access shell and keep recovery independent.
 
 ~~~bash
 laranja promote-self "$directory" "$approved_digest"

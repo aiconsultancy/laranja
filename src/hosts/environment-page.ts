@@ -75,6 +75,54 @@ function actionForm(h: Tags, input: typeof EnvironmentInput.Type) {
   );
 }
 
+function platformPanel(h: Tags, release: NonNullable<View["platform"]>) {
+  const { gateway, runner } = release;
+  const time = DateTime.make(release.observedAt).pipe(
+    Option.map(DateTime.formatIso),
+  );
+  return h.div
+    .class("connect platform")
+    .children(
+      h.h2("Platform release"),
+      h.p(
+        "Worker · ",
+        gateway.phase,
+        gateway.phase === "observed"
+          ? " · " + gateway.version.slice(0, 8)
+          : null,
+      ),
+      h.p(
+        "Runner · ",
+        runner.phase,
+        runner.digest ? " · " + runner.digest.slice(0, 12) : null,
+      ),
+      Option.isSome(time)
+        ? h.p(
+            "Checked · ",
+            h.time
+              .attr("datetime", time.value)
+              .children(time.value.slice(0, 19).replace("T", " ") + " UTC"),
+          )
+        : null,
+      h.details(
+        h.summary("Paired artefacts"),
+        h.dl(
+          h.dt("Change"),
+          h.dd(release.target.changeId),
+          h.dt("Worker version"),
+          h.dd(gateway.version),
+          h.dt("Worker SHA-256"),
+          h.dd(gateway.digest),
+          runner.digest ? [h.dt("Runner SHA-256"), h.dd(runner.digest)] : null,
+          h.dt("Build fingerprint"),
+          h.dd(release.fingerprint),
+          h.dt("Approval"),
+          h.dd(release.approval),
+        ),
+      ),
+    );
+}
+
 export function environmentContent(h: Tags, view: View) {
   const { current, previous, changeId, candidate, evidence, history } = view;
   return h.div.class("environment").children(
@@ -140,6 +188,7 @@ export function environmentContent(h: Tags, view: View) {
         ),
       ),
     ),
+    view.platform ? platformPanel(h, view.platform) : null,
     h.div.class("connect").children(
       h.h2("Next steps"),
       view.blockers.map((reason) => h.p(h.bdi(reason))),
@@ -177,5 +226,6 @@ export const environmentStyle = `
 .environment{padding-bottom:32px}.environment section{flex-wrap:wrap}.environment section>div{min-width:0}
 .environment .production .live{margin-bottom:8px}.environment .live span{margin:0 0 0 auto}
 .environment .healthy:before{background:#75d7a2}.environment .unhealthy:before{background:#ff986a}
+@media(min-width:850px){.platform dl{display:grid;grid-template-columns:150px 1fr;gap:6px}.platform dd{margin:0}}
 .environment .connect dl{border-radius:8px}.environment .action[open] summary:after{content:""}
 `;
