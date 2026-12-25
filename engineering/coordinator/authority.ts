@@ -12,6 +12,7 @@ import { verifyCandidate } from "./proof.ts";
 export const Intent = Schema.Struct({
   action: Schema.Literals([
     "Request",
+    "Rollback",
     "Approve",
     "Start",
     "Cancel",

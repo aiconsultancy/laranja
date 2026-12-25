@@ -17,7 +17,13 @@ import {
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance, matchesDesired } from "./desired.ts";
-import { Change, Environment, Scope } from "./environment.ts";
+import {
+  Change,
+  Environment,
+  inFlight,
+  type InFlight,
+  Scope,
+} from "./environment.ts";
 import {
   append,
   type Authority,
@@ -117,9 +123,9 @@ export function decide(
   }
   const dispatch = kv.get("dispatch");
   if (typeof dispatch !== "boolean") return failure(500);
-  // This rehearsal only dispatches approved promotions. Static rollback is
-  // a decision-only fixture until it has an independent recovery adapter.
-  if (dispatch && input.action._tag === "Rollback") return failure(409);
+  // Never dispatch an operator recovery from the unsigned rehearsal host.
+  if (dispatch && input.action._tag === "Rollback" && !authority)
+    return failure(409);
   const outcome = Environment.predict(state, input, {
     now: DateTime.makeUnsafe(now),
     commandId: key,
@@ -142,9 +148,7 @@ export function decide(
   return Response.json(receipt);
 }
 
-export function execution(
-  state: Extract<typeof model.Type, { _tag: "executing" }>,
-) {
+export function execution(state: InFlight) {
   const { scope, operation, generation, plan } = state;
   return Target.make({ scope, operation, generation, plan });
 }
@@ -166,8 +170,7 @@ export const deliver = Effect.fnUntraced(function* (
   beforeWrite: Effect.Effect<void, Response>,
 ) {
   const { kv } = storage;
-  if (kv.get("dispatch") !== true || state._tag !== "executing")
-    return failure(409);
+  if (kv.get("dispatch") !== true || !inFlight(state)) return failure(409);
   const target = execution(state);
   if (!sameTarget(target, message.target)) return failure(409);
   const previous = kv.get("applied");
@@ -188,12 +191,24 @@ export const deliver = Effect.fnUntraced(function* (
         : failure(409);
     if (!(yield* matchesDesired(bindings.STORE, target))) return failure(409);
   } else {
+    const beforeAdvance = Effect.gen(function* () {
+      if (
+        state._tag === "recovering" &&
+        (!previous ||
+          !(yield* confirmed(bindings, previous).pipe(
+            Effect.mapError(() => failure(503)),
+          )))
+      ) {
+        return yield* Effect.fail(failure(409));
+      }
+      yield* beforeWrite;
+    });
     const desired = yield* advance(
       bindings.STORE,
       previous,
       target,
       message.stop === "manifest",
-      beforeWrite,
+      beforeAdvance,
     );
     if (desired === "conflict") return failure(409);
     if (desired === "interrupted") return failure(503);
@@ -205,7 +220,15 @@ export const deliver = Effect.fnUntraced(function* (
     previous,
     target,
     message.stop === "provider",
-    beforeWrite,
+    Effect.gen(function* () {
+      if (
+        !(yield* matchesDesired(bindings.STORE, target).pipe(
+          Effect.mapError(() => failure(503)),
+        ))
+      )
+        return yield* Effect.fail(failure(409));
+      yield* beforeWrite;
+    }),
   );
   if (provider === "conflict") return failure(409);
   if (provider === "interrupted") return failure(503);
@@ -252,7 +275,7 @@ const handle = Effect.fnUntraced(function* (
       // requires both the durable acknowledgement and current read-back.
       if (
         message.input.action._tag === "Observe" &&
-        state._tag === "executing" &&
+        inFlight(state) &&
         kv.get("dispatch") === true &&
         kv.get(commandKey(message.input)) === undefined
       ) {

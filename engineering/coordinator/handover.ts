@@ -102,6 +102,7 @@ export function idlePointer(kv: Pick<Store, "get">, scope: typeof Scope.Type) {
   if (
     !Schema.is(model)(state) ||
     state._tag !== "idle" ||
+    state.failed ||
     state.staticScope !== scope ||
     kv.get("pending") !== undefined ||
     !Schema.is(Target)(applied) ||

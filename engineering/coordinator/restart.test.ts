@@ -203,13 +203,29 @@ test(
             receipt(observation, "failed"),
           );
           const undo = { ...rollbackRequest, scope: recoveryScope };
-          const rollbackReceipt = receipt(undo, "verified", generation);
+          const rollbackReceipt = receipt(undo, "executing", generation);
           expect(yield* recovered.decide(undo)).toEqual(rollbackReceipt);
 
           yield* runtime.restart;
 
           const failedPointer = { ...state, generation };
-          const failedState = yield* shadow(failedPointer);
+          const failedState = {
+            ...(yield* shadow(failedPointer)),
+            failed: true as const,
+          };
+          expect(yield* recovered.state).toMatchObject({
+            _tag: "recovering",
+            generation,
+          });
+          const verified = {
+            ...undo,
+            actor: observe.actor,
+            generation,
+            action: observe.action,
+          };
+          expect(yield* recovered.decide(verified)).toEqual(
+            receipt(verified, "verified", generation),
+          );
           const restoredState = yield* shadow(yield* decide(state, rollback));
           expect(yield* failed.state).toEqual(failedState);
           expect(yield* recovered.state).toEqual({
