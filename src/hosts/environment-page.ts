@@ -1,0 +1,181 @@
+import { DateTime, Effect, Option, Schema } from "effect";
+
+import type { Tags } from "./dashboard-changes.ts";
+import {
+  EnvironmentInput,
+  type EnvironmentSession,
+  type EnvironmentView,
+} from "./environment-contract.ts";
+import { form } from "./gateway-input.ts";
+
+type View = typeof EnvironmentView.Type;
+const path = "/p/environment";
+const command = Schema.fromJsonString(EnvironmentInput);
+const actions = {
+  Request: "Request release",
+  Approve: "Approve release",
+  Start: "Start release",
+  Deliver: "Deliver release",
+  Cancel: "Cancel release",
+  Observe: "Check production",
+  Rollback: "Roll back production",
+} satisfies Record<typeof EnvironmentInput.Type.action, string>;
+const phases = {
+  idle: "No release in progress",
+  reserved: "Awaiting approval",
+  approved: "Release approved",
+  executing: "Release in progress",
+  recovering: "Recovery in progress",
+} satisfies Record<View["phase"], string>;
+
+export const visitEnvironment = Effect.fn("dashboard.visitEnvironment")(
+  function* (request: Request, environment: EnvironmentSession) {
+    if (request.method === "GET") return yield* environment.get({});
+    if (request.method !== "POST") return new Response(null, { status: 405 });
+    const fields = yield* form(request, 4096);
+    const input = Schema.decodeUnknownOption(command)(fields.get("command"), {
+      onExcessProperty: "error",
+    });
+    if (fields.size !== 1 || Option.isNone(input))
+      return new Response(null, { status: 400 });
+    yield* environment.act(input.value);
+    return new Response(null, {
+      status: 303,
+      headers: { Location: path, "Cache-Control": "no-store" },
+    });
+  },
+);
+
+function actionForm(h: Tags, input: typeof EnvironmentInput.Type) {
+  const encoded = Schema.encodeOption(command)(input);
+  if (Option.isNone(encoded)) return h.p("Release action unavailable.");
+  const label = actions[input.action];
+  return h.details.class("action").children(
+    h.summary(label + "…"),
+    h.form
+      .attr("method", "post")
+      .attr("action", path)
+      .children(
+        h.input
+          .attr("type", "hidden")
+          .attr("name", "command")
+          .attr("value", encoded.value),
+        h.dl(
+          h.dt("Operation"),
+          h.dd(input.operation),
+          h.dt("Expected generation"),
+          h.dd(String(input.generation)),
+          input.recovery ? h.dt("Restore artefact") : null,
+          input.recovery ? h.dd(input.recovery.artifact) : null,
+          h.dt(input.recovery ? "Recovery evidence and plan ID" : "Plan ID"),
+          h.dd(input.planId),
+        ),
+        h.button.attr("type", "submit").children(label),
+      ),
+  );
+}
+
+export function environmentContent(h: Tags, view: View) {
+  const { current, previous, changeId, candidate, evidence, history } = view;
+  return h.div.class("environment").children(
+    h.section(
+      h.div(h.h1("Production release"), h.p(h.bdi(view.scope))),
+      h.div
+        .class("links")
+        .children(
+          h.a.attr("href", "/p/").children("Back to dashboard"),
+          h.a.attr("href", path).children("Refresh"),
+        ),
+    ),
+    h.div.class("production list").children(
+      h.aside(
+        h.h2("Generation " + view.generation),
+        h.span.class("health " + view.health).children(
+          {
+            healthy: "Healthy",
+            unhealthy: "Unhealthy",
+            unknown: "Health unknown",
+          }[view.health],
+        ),
+      ),
+      h.article(
+        h.div
+          .class("live")
+          .children(
+            h.b(phases[view.phase]),
+            changeId
+              ? h.a
+                  .attr(
+                    "href",
+                    "/p/changes?changeId=" + encodeURIComponent(changeId),
+                  )
+                  .children("Change " + changeId)
+              : null,
+          ),
+        view.observedAt
+          ? h.p(
+              "Observed · ",
+              DateTime.make(view.observedAt).pipe(
+                Option.map(DateTime.formatIso),
+                Option.getOrElse(() => "unknown"),
+              ),
+            )
+          : null,
+        candidate ? h.p("Candidate · ", h.bdi(candidate)) : null,
+        h.p(
+          current
+            ? "Current artefact · " + current.slice(0, 12)
+            : "No production artefact",
+        ),
+        h.details(
+          h.summary("Release evidence"),
+          h.dl(
+            h.dt("Current artefact SHA-256"),
+            h.dd(current ?? "None"),
+            h.dt("Previous artefact SHA-256"),
+            h.dd(previous ?? "None"),
+            h.dt("Evidence ID"),
+            h.dd(evidence ?? "None"),
+          ),
+        ),
+      ),
+    ),
+    h.div.class("connect").children(
+      h.h2("Next steps"),
+      view.blockers.map((reason) => h.p(h.bdi(reason))),
+      view.actions.length
+        ? view.actions.map((input) => actionForm(h, input))
+        : h.p("No actions available to you for this release."),
+    ),
+    h.div
+      .class("list")
+      .children(
+        h.aside(h.h2("Release history")),
+        history.length
+          ? history.map((entry) =>
+              h.article(
+                h.div
+                  .class("live")
+                  .children(
+                    h.b(entry.operation),
+                    h.span("Generation " + entry.generation),
+                  ),
+                h.p(
+                  entry.result,
+                  " · ",
+                  h.bdi(entry.actor),
+                  entry.delegator ? " for " + entry.delegator : null,
+                ),
+              ),
+            )
+          : h.p.class("empty").children("No release history yet."),
+      ),
+  );
+}
+
+export const environmentStyle = `
+.environment{padding-bottom:32px}.environment section{flex-wrap:wrap}.environment section>div{min-width:0}
+.environment .production .live{margin-bottom:8px}.environment .live span{margin:0 0 0 auto}
+.environment .healthy:before{background:#75d7a2}.environment .unhealthy:before{background:#ff986a}
+.environment .connect dl{border-radius:8px}.environment .action[open] summary:after{content:""}
+`;

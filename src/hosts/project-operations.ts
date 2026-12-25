@@ -3,6 +3,12 @@ import { Effect, Schema } from "effect";
 import type { verifier } from "./access.ts";
 import { EventPage } from "./change-events.ts";
 import {
+  EnvironmentInput,
+  EnvironmentQuery,
+  EnvironmentView,
+  type EnvironmentSession,
+} from "./environment-contract.ts";
+import {
   ObservationQuery,
   ObservationInput,
   ObservationView,
@@ -21,16 +27,20 @@ import { WatchQuery, type watchEvents } from "./watch-events.ts";
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 export interface ProjectSession {
   readonly actor: Actor;
+  readonly environment?: EnvironmentSession;
   readonly config: ReturnType<typeof projectConfig>;
   readonly evidence: ReturnType<typeof observation>;
   readonly events: (
     input: typeof WatchQuery.Type,
   ) => ReturnType<typeof watchEvents>;
 }
-const read = (actor: Actor) => actor.allowed("read");
-const edit = (actor: Actor) => actor.canApproveChange(actor.principal);
-const status = (actor: Actor) => actor.allowed("status");
-const verify = (actor: Actor) => actor.canObserve(actor.principal);
+const read = ({ actor }: ProjectSession) => actor.allowed("read");
+const edit = ({ actor }: ProjectSession) =>
+  actor.canApproveChange(actor.principal);
+const status = ({ actor }: ProjectSession) => actor.allowed("status");
+const verify = ({ actor }: ProjectSession) => actor.canObserve(actor.principal);
+const environmentAccess = (session: ProjectSession) =>
+  session.environment !== undefined && read(session) && status(session);
 
 function document(schema: Schema.Constraint) {
   const result = Schema.toJsonSchemaDocument(schema, {
@@ -50,11 +60,13 @@ function operation<const N extends string, I, E, O, F>(
     description,
     allowed,
     readOnlyHint,
+    openWorldHint = false,
   }: {
     name: N;
     cli: { words: readonly string[]; file?: boolean };
     description: string;
-    allowed: (actor: Actor) => boolean;
+    allowed: (session: ProjectSession) => boolean;
+    openWorldHint?: boolean;
     readOnlyHint: boolean;
   },
   input: Schema.Codec<I, E>,
@@ -67,7 +79,7 @@ function operation<const N extends string, I, E, O, F>(
     session: ProjectSession,
     args: unknown,
   ) {
-    if (!allowed(session.actor)) return yield* Effect.fail(reject(403));
+    if (!allowed(session)) return yield* Effect.fail(reject(403));
     const parsed = yield* decode(args).pipe(Effect.mapError(() => reject(400)));
     const result = yield* execute(session, parsed);
     return yield* Schema.encodeEffect(output)(result).pipe(
@@ -89,7 +101,7 @@ function operation<const N extends string, I, E, O, F>(
       annotations: {
         readOnlyHint,
         destructiveHint: !readOnlyHint,
-        openWorldHint: false,
+        openWorldHint,
       },
     },
   };
@@ -146,6 +158,33 @@ export const operations = [
     WatchQuery,
     EventPage,
     (s, q) => s.events(q),
+  ),
+  operation(
+    {
+      name: "get_environment",
+      cli: { words: ["environment", "get"] },
+      description:
+        "Read the production release, observed health, blockers and exact actions available to you.",
+      allowed: environmentAccess,
+      readOnlyHint: true,
+    },
+    EnvironmentQuery,
+    EnvironmentView,
+    (s, q) => s.environment?.get(q) ?? Effect.fail(reject(404)),
+  ),
+  operation(
+    {
+      name: "act_environment",
+      cli: { words: ["environment", "act"], file: true },
+      description:
+        "Submit one reviewed action from get_environment unchanged. This may switch production traffic. Check get_environment before retrying.",
+      allowed: environmentAccess,
+      readOnlyHint: false,
+      openWorldHint: true,
+    },
+    EnvironmentInput,
+    EnvironmentView,
+    (s, q) => s.environment?.act(q) ?? Effect.fail(reject(404)),
   ),
   operation(
     {

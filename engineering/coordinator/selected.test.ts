@@ -1,242 +1,35 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
-import { customFetch } from "jose";
+import { Clock, ConfigProvider, Console, Effect, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
 
-import { Policy, verifier } from "../../src/hosts/access.ts";
-import { gateway } from "../../src/hosts/gateway.ts";
-import { Comparison } from "../../src/hosts/hosted-change.ts";
-import { bundleDigest } from "../../src/hosts/import-site.ts";
 import {
-  Receipt,
-  Registered,
-  Report,
-  Ticket,
-  submissionDigest,
-} from "../../src/hosts/release.ts";
-import { Promote, State, initialState } from "../../src/release/index.ts";
-import { candidate, comparison } from "../../tests/hosted-client-fixture.ts";
-import { policy } from "../../tests/site-fixture.ts";
-import type { Intent } from "./authority.ts";
+  EnvironmentInput,
+  EnvironmentView,
+} from "../../src/hosts/environment-contract.ts";
+import { projectCommand } from "../../src/hosts/project-cli.ts";
+import { Principal, State, initialState } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { matchesDesired, manifestKey, pointerKey } from "./desired.ts";
 import { Scope } from "./environment.ts";
 import { identities } from "./identity-fixture.ts";
 import { HistoryRow } from "./journal.ts";
-import { Rules } from "./permissions.ts";
-import { activeCandidateKey, staticPlan, verifyPilot } from "./proof.ts";
+import { verifyPilot } from "./proof.ts";
 import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
 import {
-  agent,
+  approver,
+  json,
+  selected,
+  success,
+  type Keys,
+} from "./selected-fixture.ts";
+import {
   human,
   observer,
   reviewer,
   runner,
   scope as production,
 } from "./signed-fixture.ts";
-
-const approver = "user:approver";
-const changeScope = { organizationId: "example", projectId: "app" };
-const json = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const success = Effect.fnUntraced(function* (response: Response) {
-  expect(response.status).toBe(200);
-  return yield* Effect.promise<unknown>(() => response.json());
-});
-
-type Keys = Effect.Success<ReturnType<typeof identities>>;
-
-const issueProof = Effect.fnUntraced(function* (
-  host: CoordinatorRuntime,
-  keys: Keys,
-) {
-  const access = yield* Schema.decodeEffect(Policy)({
-    ...policy,
-    issuer: keys.issuer,
-    audience: keys.audience,
-    runner,
-    changeScope,
-    members: [...policy.members, { principal: approver, team: "ops" }],
-  });
-  const worker = gateway(
-    verifier({ [customFetch]: () => Promise.resolve(new Response(keys.jwks)) }),
-  );
-  const env = { STORE: yield* host.bucket, ACCESS_POLICY: yield* json(access) };
-  const request = Effect.fnUntraced(function* (
-    who: string,
-    path: string,
-    input: unknown,
-  ) {
-    const body = yield* json(input);
-    return new Request("https://example.test" + path, {
-      method: "POST",
-      body,
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": String(Buffer.byteLength(body)),
-        "X-Laranja-Command": "1",
-        "X-Laranja-Previews": "1",
-        "Cf-Access-Jwt-Assertion": yield* keys.token(who),
-      },
-    });
-  });
-  const call = Effect.fnUntraced(function* (
-    who: string,
-    path: string,
-    input: unknown,
-  ) {
-    const req = yield* request(who, path, input);
-    return yield* success(yield* Effect.promise(() => worker.fetch(req, env)));
-  });
-  const change = (who: string, input: unknown) =>
-    call(who, "/p/change", input).pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(Comparison)),
-    );
-  const { proposal, proposalDigest } = comparison;
-  const { changeId } = proposal;
-  const sync = (expected: number, revision: string, generation: number) =>
-    change(human, {
-      action: "sync",
-      expected,
-      change: {
-        scope: changeScope,
-        changeId,
-        proposals: [{ proposal, proposalDigest }],
-        candidates: [
-          {
-            ...candidate,
-            source: { ...candidate.source, scope: changeScope },
-            revision,
-            generation,
-          },
-        ],
-        evidence: [],
-        legacyImports: [],
-        selections: [],
-      },
-    });
-  const decide = (view: typeof Comparison.Type) => ({
-    changeId,
-    candidateId: candidate.candidateId,
-    expected: view.sequence,
-    review: view.review,
-  });
-  const reported = yield* sync(0, candidate.revision, 1);
-  const approved = yield* change(approver, {
-    ...decide(reported),
-    action: "approve",
-    reason: "Reviewed guide",
-  });
-  const chosen = yield* change(agent, {
-    ...decide(approved),
-    action: "select",
-    reason: "Choose guide",
-  });
-  const report = yield* Schema.decodeEffect(Report)({
-    changeId,
-    version: proposal.version,
-    proposalDigest,
-    root: candidate.root,
-    head: candidate.revision,
-  });
-  const html = Buffer.from("<h1>Selected guide</h1>");
-  const css = Buffer.from("h1 {color: orange}");
-  const ticket = yield* Schema.decodeUnknownEffect(Ticket)(
-    yield* call(agent, "/_release", {
-      action: "preview",
-      submission: submissionDigest(report),
-      html: html.toString("base64"),
-      css: css.toString("base64"),
-      artifactDigest: bundleDigest(html, css),
-    }),
-  );
-  const receipt = Receipt.make({ ...report, ...ticket });
-  yield* call(agent, "/_release", { action: "record", receipt });
-  const verified = yield* change(reviewer, {
-    ...decide(chosen),
-    action: "verify",
-    receipt,
-  });
-  const candidateHead = "c".repeat(40);
-  const { evidence } = yield* Schema.decodeUnknownEffect(Registered)(
-    yield* call(reviewer, "/_release", {
-      action: "register",
-      receipt,
-      candidateHead,
-      generation: 0,
-    }),
-  );
-  const promote = yield* Schema.decodeEffect(Promote)({
-    action: "promote",
-    key: receipt.key,
-    candidateHead,
-    evidence,
-    generation: 0,
-  });
-  return {
-    access,
-    request,
-    promote,
-    receipt,
-    move: sync(verified.sequence, "d".repeat(40), 2),
-  };
-});
-
-const selected = Effect.fnUntraced(function* (
-  host: CoordinatorRuntime,
-  keys: Keys,
-  scope: typeof Scope.Type,
-  revoked: readonly string[],
-) {
-  const { access, request, promote, receipt, move } = yield* issueProof(
-    host,
-    keys,
-  );
-  const target = yield* Schema.decodeEffect(Target)({
-    scope,
-    operation: "promotion",
-    generation: 0,
-    plan: yield* staticPlan(promote, receipt.artifactDigest),
-  });
-  const control = yield* host.control;
-  const put = Effect.fnUntraced(function* (key: string, input: unknown) {
-    const value = yield* json(input);
-    yield* Effect.promise(() => control.put(key, value));
-  });
-  yield* put(activeCandidateKey(scope), {
-    scope,
-    generation: 0,
-    currentHead: promote.candidateHead,
-    evidence: promote.evidence,
-    receipt,
-    compatible: true,
-  });
-  const expires = (yield* Clock.currentTimeMillis) + 600_000;
-  const rules = yield* Schema.decodeEffect(Rules)({
-    scope,
-    policy: access,
-    observer,
-    revoked,
-    delegations: [],
-    expiries: [human, approver, agent, reviewer, runner, observer].map(
-      (principal) => ({ principal, expires }),
-    ),
-  });
-  yield* put(scope + "/rules", rules);
-  const run = Effect.fnUntraced(function* (
-    who: string,
-    action: typeof Intent.Type.action | "Rebuild",
-    selectedTarget: typeof Target.Type = target,
-  ) {
-    return yield* host.request(
-      scope,
-      yield* request(who, action === "Rebuild" ? "/_recovery" : "/", {
-        action,
-        target: selectedTarget,
-      }),
-    );
-  });
-  return { run, put, target, move, evidence: promote.evidence };
-});
 
 const cases = [
   "fresh",
@@ -351,6 +144,292 @@ test.each(cases)(
       Effect.gen(function* () {
         const keys = yield* identities();
         yield* withRuntime((host) => release(host, keys, scenario), keys.jwks);
+      }),
+    ),
+  30_000,
+);
+
+// The gateway's namespace adapter forwards to the signed workerd host.
+const namespace = (host: CoordinatorRuntime) => ({
+  getByName: (name: string) => ({
+    fetch: (request: Request) =>
+      Effect.runPromise(host.request(Scope.make(name), request)),
+  }),
+});
+const clients = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Keys,
+) {
+  const { run, put, target, rules, worker, env, request, promote } =
+    yield* selected(host, keys, production, []);
+  const bindings = {
+    ...env,
+    ENVIRONMENT_SCOPE: production,
+    ENVIRONMENTS: namespace(host),
+  };
+  const send = (req: Request) =>
+    Effect.promise(() => worker.fetch(req, bindings));
+  const post = (who: string, path: string, input: unknown) =>
+    request(who, path, input).pipe(Effect.flatMap(send));
+  const cli = Effect.gen(function* () {
+    const response = yield* post(human, "/p/project", {
+      name: "get_environment",
+    });
+    return yield* Schema.decodeUnknownEffect(EnvironmentView)(
+      yield* success(response),
+    );
+  });
+  const mcp = Effect.fnUntraced(function* (name: string, args: unknown = {}) {
+    const response = yield* post(reviewer, "/p/mcp", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const reply = yield* Schema.decodeUnknownEffect(
+      Schema.Struct({
+        result: Schema.Struct({ structuredContent: EnvironmentView }),
+      }),
+    )(yield* success(response));
+    return reply.result.structuredContent;
+  });
+
+  expect((yield* post(human, "/_release", promote)).status).toBe(409);
+  const initial = yield* cli;
+  expect(initial).toMatchObject({
+    scope: production,
+    phase: "idle",
+    evidence: promote.evidence,
+    candidate: "guide",
+    generation: 0,
+    current: null,
+  });
+  const offer = initial.actions.find((input) => input.action === "Request");
+  if (!offer) return yield* Effect.die("Missing release request");
+  expect(offer.planId).toBe(
+    EnvironmentInput.fields.planId.make(target.plan.id),
+  );
+  const url = "https://example.test/p/environment";
+  const token = yield* keys.token(human);
+  const page = yield* send(
+    new Request(url, { headers: { "Cf-Access-Jwt-Assertion": token } }),
+  );
+  expect(page.status).toBe(200);
+  const html = yield* Effect.promise(() => page.text());
+  const command = html
+    .match(/name="command" value="([^"]+)"/)?.[1]
+    ?.replaceAll("&quot;", '"');
+  const input = yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(EnvironmentInput),
+  )(command);
+  expect(input).toEqual(offer);
+  const body = new URLSearchParams({ command: yield* json(input) }).toString();
+  const reserved = yield* send(
+    new Request(url, {
+      method: "POST",
+      body,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Content-Length": String(Buffer.byteLength(body)),
+        "Cf-Access-Jwt-Assertion": token,
+        Origin: "https://example.test",
+        "Sec-Fetch-Site": "same-origin",
+      },
+    }),
+  );
+  expect(reserved.status).toBe(303);
+  const pending = yield* cli;
+  expect(pending.actions.map((input) => input.action)).not.toContain("Approve");
+  const cancel = pending.actions.find((input) => input.action === "Cancel");
+  if (!cancel) return yield* Effect.die("Missing cancellation");
+  const review = yield* mcp("get_environment");
+  expect(review.phase).toBe("reserved");
+  const approve = review.actions.find((input) => input.action === "Approve");
+  if (!approve) return yield* Effect.die("Missing independent approval");
+  expect(approve).toEqual({ ...offer, action: "Approve" });
+  const selfApproval = yield* post(human, "/p/project", {
+    name: "act_environment",
+    arguments: approve,
+  });
+  expect(selfApproval.status).toBe(409);
+  expect((yield* mcp("act_environment", approve)).phase).toBe("approved");
+
+  const selectedTarget = yield* Schema.decodeEffect(Target)({
+    ...target,
+    operation: offer.operation,
+  });
+  expect((yield* run(runner, "Start", selectedTarget)).status).toBe(200);
+  expect((yield* run(runner, "Deliver", selectedTarget)).status).toBe(200);
+  const serving = Effect.fnUntraced(function* (path: string) {
+    const response = yield* send(new Request("https://example.test" + path));
+    expect(response.status).toBe(200);
+    return yield* Effect.promise(() => response.text());
+  });
+  expect(yield* serving("/")).toBe("<h1>Selected guide</h1>");
+  expect(yield* serving("/styles.css")).toBe("h1 {color: orange}");
+  expect((yield* cli).health).toBe("unknown");
+  const stale = yield* post(human, "/p/project", {
+    name: "act_environment",
+    arguments: cancel,
+  });
+  expect(stale.status).toBe(409);
+  const live = yield* Schema.decodeEffect(Target)({
+    ...selectedTarget,
+    generation: 1,
+  });
+  const observation = production + "/observation";
+  const report = {
+    target: live,
+    observer,
+    observedAt: yield* Clock.currentTimeMillis,
+    healthy: true,
+  };
+  yield* put(observation, report);
+  expect((yield* cli).health).toBe("unknown");
+  expect((yield* run(observer, "Observe", live)).status).toBe(200);
+  const final = yield* cli;
+  expect(final).toMatchObject({
+    generation: 1,
+    current: target.plan.release,
+    health: "healthy",
+    phase: "idle",
+  });
+  expect(final.history.map(({ result, actor }) => [result, actor])).toEqual([
+    ["verified", Principal.make(observer)],
+    ["executing", Principal.make(runner)],
+    ["approved", Principal.make(reviewer)],
+    ["reserved", Principal.make(human)],
+  ]);
+  // A later unsigned timestamp cannot refresh the observation accepted by the journal.
+  const newer = yield* Clock.currentTimeMillis;
+  expect(newer).toBeGreaterThan(report.observedAt);
+  yield* put(observation, { ...report, observedAt: newer });
+  expect((yield* cli).health).toBe("unknown");
+  yield* put(observation, {
+    ...report,
+    observedAt: report.observedAt - 31_000,
+  });
+  expect((yield* cli).health).toBe("unknown");
+  const control = yield* host.control;
+  yield* Effect.promise(() => control.delete(observation));
+  const missing = yield* cli;
+  expect(missing.health).toBe("unknown");
+  expect(missing.history).toEqual(final.history);
+
+  // The gateway still recognises this admin. The coordinator must recheck its own grants.
+  yield* put(production + "/rules", { ...rules, revoked: [human] });
+  expect(
+    (yield* post(human, "/p/project", { name: "get_environment" })).status,
+  ).toBe(403);
+
+  expect((yield* post(human, "/_release", { action: "status" })).status).toBe(
+    403,
+  );
+  // Out-of-band provider changes cannot make the last confirmed bytes look current.
+  const provider = yield* host.provider;
+  const drift = yield* json({
+    previous: live,
+    target: { ...live, operation: "external", generation: 2 },
+  });
+  const switched = yield* Effect.promise(() =>
+    provider
+      .get(provider.idFromName(production))
+      .fetch("https://provider.test/", { method: "POST", body: drift }),
+  );
+  expect(switched.status).toBe(200);
+  expect((yield* send(new Request("https://example.test/"))).status).toBe(503);
+  expect(yield* Effect.promise(() => env.STORE.head("release"))).toBeNull();
+});
+
+test(
+  "signed clients approve one release and the gateway serves the delivered site",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime((host) => clients(host, keys), keys.jwks);
+      }),
+    ),
+  30000,
+);
+
+const cliRoundTrip = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Keys,
+) {
+  const { worker, env, promote, target } = yield* selected(
+    host,
+    keys,
+    production,
+    [],
+  );
+  const bindings = {
+    ...env,
+    ENVIRONMENT_SCOPE: production,
+    ENVIRONMENTS: namespace(host),
+  };
+  const origin = "https://example.test";
+  const token = yield* keys.token(human);
+  const lines: unknown[] = [];
+  const output = new Proxy(yield* Console.Console, {
+    get(target, key, receiver): unknown {
+      return key === "log"
+        ? (...values: unknown[]) => lines.push(...values)
+        : Reflect.get(target, key, receiver);
+    },
+  });
+  const endpoint = Object.assign(
+    (url: unknown, init?: RequestInit) => {
+      const request = new Request(String(url), init);
+      expect(request.url).toBe(origin + "/p/project");
+      expect(request.method).toBe("POST");
+      expect(request.headers.get("X-Laranja-Command")).toBe("1");
+      expect(
+        request.headers.get("Cookie") === "CF_Authorization=" + token,
+      ).toBe(true);
+      request.headers.set("Cf-Access-Jwt-Assertion", token);
+      return request
+        .clone()
+        .arrayBuffer()
+        .then((body) => {
+          request.headers.set("Content-Length", String(body.byteLength));
+          return worker.fetch(request, bindings);
+        });
+    },
+    { preconnect: fetch.preconnect },
+  );
+  yield* projectCommand(["environment", "get", "--json"]).pipe(
+    Effect.provideService(Console.Console, output),
+    // Effect 4.2.1 marks the HTTP transport stub unstable. Recheck on upgrade.
+    // oxlint-disable-next-line effecttsgo/unstable-api-usage
+    Effect.provideService(FetchHttpClient.Fetch, endpoint),
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromUnknown({
+        LARANJA_ACCESS_JWT: token,
+        LARANJA_ORIGIN: origin,
+      }),
+    ),
+  );
+  expect(lines).toHaveLength(1);
+  const view = yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(EnvironmentView),
+  )(lines[0], { onExcessProperty: "error" });
+  expect(view).toMatchObject({
+    scope: production,
+    evidence: promote.evidence,
+    candidate: "guide",
+    actions: [{ action: "Request", generation: 0, planId: target.plan.id }],
+  });
+});
+
+test(
+  "environment get CLI returns the signed coordinator's exact release offer",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime((host) => cliRoundTrip(host, keys), keys.jwks);
       }),
     ),
   30_000,

@@ -96,7 +96,13 @@ const Action = Schema.TaggedUnion({
     requesterGranted: Schema.Boolean,
     approverGranted: Schema.Boolean,
   },
-  Observe: { fresh: Schema.Boolean, healthy: Schema.Boolean },
+  Observe: {
+    fresh: Schema.Boolean,
+    healthy: Schema.Boolean,
+    observedAt: Schema.optionalKey(
+      Schema.Natural.pipe(Schema.brand("AcceptedObservationTime")),
+    ),
+  },
 });
 
 class Reserved extends Event("Reserved", reservation) {}

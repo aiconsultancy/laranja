@@ -10,6 +10,7 @@ import {
   prepareProjectCommand,
   projectCommand,
 } from "../src/hosts/project-cli.ts";
+import { approval } from "./environment-client-fixture.ts";
 import { comparison } from "./hosted-client-fixture.ts";
 
 const edit = { expected: 0, guidance: "Check the guide", warningHours: 3 };
@@ -42,6 +43,8 @@ test("CLI selects the shared project operations and preserves exact file inputs"
       [["config", "get"], "get_project_config", {}],
       [["config", "plan", file, "--json"], "plan_project_config", edit],
       [["config", "apply", file], "apply_project_config", apply],
+      [["environment", "get", "--json"], "get_environment", {}],
+      [["environment", "act", file], "act_environment", approval],
       [["events", file, "--json"], "watch_change_events", query],
       [["observation", "get", "--json"], "get_observation", {}],
       [["observation", "probe"], "get_observation", {}],
@@ -65,6 +68,9 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
   try {
     symlinkSync(file, link);
     for (const [args, input] of [
+      [["environment", "act", file], { ...approval, actor: "user:spoof" }],
+      [["environment", "act", file], { ...approval, generation: -1 }],
+      [["environment", "get", file], {}],
       [["events"], query],
       [["config", "plan"], edit],
       [["config", "get", file], edit],
@@ -99,6 +105,7 @@ test("recovery points at the matching operation after a stale or lost reply", ()
   for (const phase of ["conflict", "release"] as const) {
     expect(projectRecovery("config", phase)).toContain("config get");
     expect(projectRecovery("observation", phase)).toContain("observation get");
+    expect(projectRecovery("environment", phase)).toContain("environment get");
     expect(projectRecovery("events", phase)).toContain("cursor");
     expect(projectRecovery("promote", phase)).toBeUndefined();
   }

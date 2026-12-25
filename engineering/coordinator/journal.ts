@@ -103,12 +103,16 @@ export function append(
 // Limit the local single-batch rebuild, never the authoritative journal.
 export const projectionLimit = 64;
 
-export function records(kv: SyncKvStorage, scope: Change["scope"]) {
+export function records(
+  kv: SyncKvStorage,
+  scope: Change["scope"],
+  recent = false,
+) {
   const count = kv.get("count");
   if (!Schema.is(counter)(count)) return undefined;
-  if (count > projectionLimit) return "oversized";
+  if (!recent && count > projectionLimit) return "oversized";
   const rows: (typeof HistoryRow.Type)[] = [];
-  for (let i = 1; i <= count; i++) {
+  for (let i = Math.max(1, count - projectionLimit + 1); i <= count; i++) {
     const key = kv.get("order:" + i);
     if (typeof key !== "string") return undefined;
     const record = decodeEntry(kv.get(key));

@@ -1,0 +1,111 @@
+import { Effect, Schema } from "effect";
+
+import { State } from "../release/index.ts";
+import { Policy } from "./access.ts";
+import {
+  EnvironmentInput,
+  type EnvironmentSession,
+  EnvironmentView,
+} from "./environment-contract.ts";
+import { error } from "./preview-receipt.ts";
+
+export interface EnvironmentBindings {
+  readonly ENVIRONMENT_EPOCH?: string;
+  readonly ENVIRONMENT_SCOPE?: string;
+  readonly ENVIRONMENTS?: {
+    getByName(name: string): { fetch(request: Request): Promise<Response> };
+  };
+  readonly ACCESS_POLICY: string;
+}
+
+export const configured = (env: EnvironmentBindings) =>
+  env.ENVIRONMENT_EPOCH !== undefined ||
+  env.ENVIRONMENT_SCOPE !== undefined ||
+  env.ENVIRONMENTS !== undefined;
+
+const strict = { onExcessProperty: "error" } as const;
+const unavailable = () => error(503);
+const decodePolicy = Schema.decodeEffect(Schema.fromJsonString(Policy));
+export const environmentBinding = Effect.fn("environment.binding")(function* (
+  env: EnvironmentBindings,
+  req: Request,
+) {
+  if (!configured(env)) return;
+  const namespace = env.ENVIRONMENTS;
+  const project = (yield* decodePolicy(env.ACCESS_POLICY, strict).pipe(
+    Effect.mapError(unavailable),
+  )).changeScope;
+  if (!namespace || !project) return yield* Effect.fail(unavailable());
+  const scope = [project.organizationId, project.projectId, "production"].join(
+    "/",
+  );
+  if (scope !== env.ENVIRONMENT_SCOPE) return yield* Effect.fail(unavailable());
+
+  const send = Effect.fn("environment.call")(function* (
+    path: string,
+    body: string,
+  ) {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (path !== "/_serving") {
+      const token = req.headers.get("Cf-Access-Jwt-Assertion");
+      if (!token) return yield* Effect.fail(error(403));
+      headers.set("Cf-Access-Jwt-Assertion", token);
+      if (env.ENVIRONMENT_EPOCH !== undefined)
+        headers.set("X-Laranja-Epoch", env.ENVIRONMENT_EPOCH);
+    }
+    const result = yield* Effect.tryPromise({
+      try: (signal) =>
+        namespace.getByName(scope).fetch(
+          new Request("https://coordinator.invalid" + path, {
+            method: "POST",
+            body,
+            headers,
+            signal,
+          }),
+        ),
+      catch: unavailable,
+    });
+    if (!result.ok) return yield* Effect.fail(error(result.status));
+    return yield* Effect.tryPromise({
+      try: () => result.text(),
+      catch: unavailable,
+    });
+  });
+  const invoke = Effect.fn("environment.view")(function* (
+    action?: typeof EnvironmentInput.Type,
+  ) {
+    const value = yield* send(
+      "/_environment",
+      action
+        ? yield* Schema.encodeEffect(Schema.fromJsonString(EnvironmentInput))(
+            action,
+          ).pipe(Effect.mapError(unavailable))
+        : "{}",
+    );
+    const view = yield* Schema.decodeEffect(
+      Schema.fromJsonString(EnvironmentView),
+    )(value, strict).pipe(Effect.mapError(unavailable));
+    if (view.scope !== scope) return yield* Effect.fail(unavailable());
+    return view;
+  });
+  const session: EnvironmentSession = {
+    get: () => invoke(),
+    act: (input) => invoke(input),
+  };
+  const readState = (path: "/_serving" | "/_status") =>
+    send(path, "{}").pipe(
+      Effect.flatMap((body) =>
+        Schema.decodeEffect(Schema.fromJsonString(State))(body, strict).pipe(
+          Effect.mapError(unavailable),
+        ),
+      ),
+    );
+  return {
+    session,
+    state: readState("/_status"),
+    serving: readState("/_serving"),
+  };
+});
+export type ConnectedEnvironment = Effect.Success<
+  ReturnType<typeof environmentBinding>
+>;

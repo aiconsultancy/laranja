@@ -18,7 +18,7 @@ const assertion = "Cf-Access-Jwt-Assertion";
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
 
-export const authenticate = Effect.fnUntraced(function* (
+export const authenticatedActor = Effect.fnUntraced(function* (
   policy: typeof Policy.Type,
   request: Request,
   jwks: string,
@@ -39,7 +39,7 @@ export const authenticate = Effect.fnUntraced(function* (
           : new Response(null, { status: 404 }),
       ),
   });
-  const { principal } = yield* verify(
+  const { principal, allowed } = yield* verify(
     raw,
     new Request(request.url, { headers: { [assertion]: token } }),
   );
@@ -56,5 +56,18 @@ export const authenticate = Effect.fnUntraced(function* (
   ).pipe(Effect.mapError(denied));
   if (expires <= (yield* Clock.currentTimeMillis))
     return yield* Effect.fail(denied());
+  return { principal, expires, allowed };
+});
+
+export const authenticate = Effect.fnUntraced(function* (
+  policy: typeof Policy.Type,
+  request: Request,
+  jwks: string,
+) {
+  const { principal, expires } = yield* authenticatedActor(
+    policy,
+    request,
+    jwks,
+  );
   return { principal, expires };
 });

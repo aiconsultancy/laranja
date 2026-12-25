@@ -2,6 +2,11 @@ import { expect, test } from "bun:test";
 
 import { Schema } from "effect";
 
+import {
+  approval,
+  environmentSite,
+  environmentView,
+} from "./environment-client-fixture.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
 import { fixture, owner, policy, sign, worker } from "./site-fixture.ts";
 
@@ -13,6 +18,25 @@ const site = () => {
   });
   return site;
 };
+async function toolNames(
+  call: ReturnType<typeof fixture>["call"],
+  token: string,
+) {
+  const response = await call(
+    "/p/mcp",
+    { id: 1, jsonrpc: "2.0", method: "tools/list" },
+    token,
+  );
+  const page = Schema.decodeUnknownSync(
+    Schema.Struct({
+      result: Schema.Struct({
+        tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+      }),
+    }),
+  )(await response.json());
+  return page.result.tools.map((tool) => tool.name);
+}
+
 const rpc = (name: string, args: unknown = {}) => ({
   jsonrpc: "2.0",
   id: 1,
@@ -33,9 +57,13 @@ const edit = {
   guidance: "Check <guide> & links",
   warningHours: 3,
 };
-const browser = (fields: Record<string, string>, token = owner) => {
+const browser = (
+  fields: Record<string, string>,
+  token = owner,
+  path = "/p/settings",
+) => {
   const body = new URLSearchParams(fields).toString();
-  return new Request("https://example.com/p/settings", {
+  return new Request("https://example.com" + path, {
     method: "POST",
     body,
     headers: {
@@ -121,26 +149,20 @@ test("public evidence is denied and production observation respects status acces
 
 test("MCP advertises only the caller's project operations and rejects unexpected inputs", async () => {
   const { call } = site();
-  const list = async (token: string) => {
-    const response = await call(
-      "/p/mcp",
-      { id: 1, jsonrpc: "2.0", method: "tools/list" },
-      token,
-    );
-    const page = Schema.decodeUnknownSync(
-      Schema.Struct({
-        result: Schema.Struct({
-          tools: Schema.Array(Schema.Struct({ name: Schema.String })),
-        }),
-      }),
-    )(await response.json());
-    return page.result.tools.map((tool) => tool.name);
-  };
-  const admin = await list(owner);
+  const admin = await toolNames(call, owner);
+  expect(admin).not.toContain("get_environment");
+  expect(admin).not.toContain("act_environment");
+  expect((await call("/p/environment")).status).toBe(404);
+  expect(await (await call("/p/")).text()).not.toContain(
+    'href="/p/environment"',
+  );
+  expect(
+    (await call("/p/project", command("act_environment", approval))).status,
+  ).toBe(403);
   expect(admin).toContain("apply_project_config");
   expect(admin).toContain("get_observation");
   expect(admin).not.toContain("report_observation");
-  const reader = await list(await sign("reader"));
+  const reader = await toolNames(call, await sign("reader"));
   expect(reader).toContain("get_project_config");
   expect(reader).toContain("watch_change_events");
   expect(reader).not.toContain("apply_project_config");
@@ -218,4 +240,83 @@ test("failed browser watches return a useful retry page without cached evidence"
   );
   expect(response.status).toBe(503);
   expect(await response.text()).toContain('href="/p/changes?changeId=CH-12"');
+});
+
+test("MCP advertises only coordinated release tools, validates inputs and returns the shared view", async () => {
+  const { call, inputs } = environmentSite();
+  const admin = await toolNames(call, owner);
+  expect(admin).toContain("get_environment");
+  expect(admin).toContain("act_environment");
+  expect(admin).not.toContain("promote_preview");
+  expect(admin).not.toContain("rollback_release");
+  const reader = await sign("reader");
+  const tools = await toolNames(call, reader);
+  expect(tools).not.toContain("get_environment");
+  expect(tools).not.toContain("act_environment");
+  expect((await call("/p/environment", undefined, reader)).status).toBe(403);
+  expect(
+    await (
+      await call("/p/mcp", rpc("act_environment", approval), reader)
+    ).json(),
+  ).toMatchObject({ error: { code: -32003 } });
+  expect(
+    await (
+      await call(
+        "/p/mcp",
+        rpc("act_environment", { ...approval, principal: "user:spoof" }),
+      )
+    ).json(),
+  ).toMatchObject({ error: { code: -32602 } });
+  expect(inputs).toEqual([]);
+  const get = await call("/p/mcp", rpc("get_environment"));
+  expect(bodyOf(await get.json()).result.structuredContent).toEqual(
+    environmentView,
+  );
+  const post = await call("/p/mcp", rpc("act_environment", approval));
+  expect(bodyOf(await post.json()).result.structuredContent).toMatchObject({
+    phase: "approved",
+    actions: [],
+  });
+  expect(
+    await (await call("/p/mcp", rpc("act_environment", approval))).json(),
+  ).toMatchObject({ error: { code: -32009 } });
+  expect(inputs).toEqual([{}, approval, approval]);
+});
+
+test("dashboard confirms one exact environment action and reloads the view without replay", async () => {
+  const { call, bindings, inputs } = environmentSite();
+  const path = "/p/environment";
+  expect(await (await call("/p/")).text()).toContain('href="/p/environment"');
+  const page = await call(path);
+  expect(page.headers.get("Cache-Control")).toBe("no-store");
+  const content = await page.text();
+  expect(content).toContain("Approve release");
+  expect(content).toContain("user:alex");
+  expect(content).toContain(approval.planId);
+  const value = content
+    .match(/name="command" value="([^"]+)"/)?.[1]
+    ?.replaceAll("&quot;", '"');
+  if (!value) throw new Error("Missing environment command");
+  const submit = (command: string) =>
+    worker.fetch(browser({ command }, owner, path), bindings);
+  const crossSite = browser({ command: value }, owner, path);
+  crossSite.headers.set("Origin", "https://other.example.com");
+  expect((await worker.fetch(crossSite, bindings)).status).toBe(403);
+  expect(
+    (await submit(JSON.stringify({ ...approval, actor: "user:spoof" }))).status,
+  ).toBe(400);
+  const response = await submit(value);
+  expect(response.status).toBe(303);
+  expect(response.headers.get("Location")).toBe(path);
+  expect(inputs).toEqual([{}, approval]);
+  const after = await call(path);
+  expect(after.headers.get("Content-Security-Policy")).toContain(
+    "form-action 'none'",
+  );
+  const updated = await after.text();
+  expect(updated).toContain("Wait for &lt;runner&gt;");
+  expect(updated).not.toContain("<form");
+  const replay = await submit(value);
+  expect(replay.status).toBe(409);
+  expect(await replay.text()).toContain("Review the current generation");
 });

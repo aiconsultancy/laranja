@@ -72,6 +72,7 @@ const coordinatorSources = [
   "reconcile.ts",
   "snapshot.ts",
   "trusted.ts",
+  "view.ts",
   "tsconfig.json",
   "worker.ts",
 ].map((name) => RepositoryPath.make(coordinatorRoot + "/" + name));

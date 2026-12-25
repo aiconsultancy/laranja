@@ -494,7 +494,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
           ...(release ? releaseTools(release) : []),
           ...(project
             ? operations
-                .filter((op) => op.allowed(project.actor))
+                .filter((op) => op.allowed(project))
                 .map((op) => op.tool)
             : []),
         ],

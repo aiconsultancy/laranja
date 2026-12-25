@@ -17,6 +17,8 @@ export function projectRecovery(
       return "Cannot confirm the settings. Run laranja config get and review a fresh plan before applying.";
     case "observation":
       return "Cannot confirm the measurement. Run laranja observation get and check the target before probing again.";
+    case "environment":
+      return "Release state unconfirmed. Run laranja environment get and check the operation history before retrying.";
     case "events":
       return "Cannot read Change events. Check Access and the Change ID, then resume from the last processed cursor.";
     default:
