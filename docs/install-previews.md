@@ -153,6 +153,14 @@ terraform -chdir="$site" output -json operator_credentials | import_operator_sec
 
 4. Verify each identity through `/p/identity`. Both should report preview read access and no publishing access. The verifier can read release status and register evidence from a trusted checkout. Only the operator can promote and roll back. The identity endpoint cannot establish those release permissions. On a disposable site with synthetic content, follow [the release procedure](cloud-preview.md#ship-a-change). Check that the operator is denied registration and the verifier is denied promotion with otherwise valid arguments. Confirm the generation stays unchanged on denial before promoting as the operator. Rotate each service token before its 90-day expiry.
 
+## Give the coordinator an independent observer
+
+On a site with verified promotion enabled, set `enable_coordinator_observer = true` in the protected installer directory. Review the Terraform plan before applying. Expect one new service token and an in-place addition to the site's Access service policy. Stop if the application audience, existing identities, gateway policy or bucket would change. Leave the option off for preview-only installations.
+
+Deliver the sensitive `observer_credentials` output directly to the independent observer's secret store. Keep it separate from the runner, verifier and operator. Never print it in CI. The observer can authenticate to Access and has no team grants. In the coordinator's CONTROL rules, set `observer` to `service:<client_id>` and give that principal exactly one future expiry in Unix milliseconds bounded by the token lifetime. Exclude it from delegations, runner and verifier assignments. Check that release status is denied. [Verify observation separately](../engineering/coordinator/README.md#independent-production-observation) before relying on health. Provisioning a token alone does not establish health or transfer release ownership.
+
+Before disabling verified promotion, revoke the observer in CONTROL. Set `enable_coordinator_observer = false` and `retain_observer_token = true` together and apply the reviewed detachment. Verify Access denies the old identity and the reader still works. Then clear `retain_observer_token` and apply the deletion. Avoid re-enabling with a retained token, which would restore the same identity.
+
 ## Disable verified promotion
 
 Stop release clients. While Terraform still has both release identities, refresh the live policy without them. Keep the existing protected shell settings, including `set -euo pipefail`.

@@ -74,6 +74,26 @@ variable "enable_runner_updates" {
     error_message = "Runner requests require a release operator."
   }
 }
+variable "enable_coordinator_observer" {
+  description = "Create a dedicated service identity for independent observation. Assign it separately in coordinator rules."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.enable_coordinator_observer || var.enable_verified_promotion
+    error_message = "The coordinator observer requires verified promotion."
+  }
+}
+variable "retain_observer_token" {
+  description = "Keep the detached observer token during shutdown until Access removal is verified."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.retain_observer_token || (!var.enable_coordinator_observer && !var.private_candidate)
+    error_message = "Retain the observer token only after disabling observation on a production installation."
+  }
+}
 variable "retain_release_tokens" {
   description = "Temporarily keep detached tokens during promotion shutdown. Set only on an enabled installation when disabling promotion."
   type        = bool
@@ -93,9 +113,13 @@ locals {
     verifier = { preview = "Viewer", production = "Viewer" }
     operator = { preview = "Viewer", production = "Admin" }
   }
-  roles           = merge(local.preview_roles, var.enable_verified_promotion ? local.release_roles : {})
-  clients_enabled = merge(local.roles, var.enable_runner_updates ? { controller = { preview = null, production = null } } : {})
-  name            = "laranja-${substr(sha256(var.host), 0, 16)}"
+  roles = merge(local.preview_roles, var.enable_verified_promotion ? local.release_roles : {})
+  clients_enabled = merge(
+    local.roles,
+    var.enable_runner_updates ? { controller = { preview = null, production = null } } : {},
+    var.enable_coordinator_observer ? { observer = { preview = null, production = null } } : {}
+  )
+  name = "laranja-${substr(sha256(var.host), 0, 16)}"
 }
 resource "cloudflare_r2_bucket" "site" {
   account_id    = var.account_id
@@ -104,7 +128,10 @@ resource "cloudflare_r2_bucket" "site" {
   lifecycle { prevent_destroy = true }
 }
 resource "cloudflare_zero_trust_access_service_token" "client" {
-  for_each   = var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.clients_enabled
+  for_each = merge(
+    var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.clients_enabled,
+    var.retain_observer_token ? { observer = { preview = null, production = null } } : {}
+  )
   account_id = var.account_id
   name       = "${local.name}-${each.key}"
   duration   = "2160h"
@@ -115,6 +142,15 @@ resource "cloudflare_zero_trust_access_application" "site" {
   name         = local.name
   domain       = var.private_candidate ? var.host : "${var.host}/p/*"
   destinations = [for uri in(var.private_candidate ? [var.host] : ["${var.host}/p/*", "${var.host}/_release"]) : { type = "public", uri = uri }]
+  lifecycle {
+    precondition {
+      condition = (
+        length(distinct([for client in local.clients : client.client_id])) == length(local.clients) &&
+        length(distinct([for client in local.clients : client.id])) == length(local.clients)
+      )
+      error_message = "Every service role requires a distinct Access token and client ID."
+    }
+  }
   policies = [
     { name = "Preview services", precedence = 1, decision = "non_identity", include = [for token in local.clients : { service_token = { token_id = token.id } }] },
     { name = "Reviewer", precedence = 2, decision = "allow", include = [{ email = { email = var.reviewer_email } }] }
@@ -134,13 +170,9 @@ output "policy" {
   value = merge({
     issuer   = "https://${var.team}.cloudflareaccess.com"
     audience = cloudflare_zero_trust_access_application.site.aud
-    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role } if role != "controller"], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = local.reviewer_team }])
+    members  = concat([for role, token in local.clients : { principal = "service:${token.client_id}", team = role } if contains(keys(local.roles), role)], var.reviewer_subject == null ? [] : [{ principal = "user:${var.reviewer_subject}", team = local.reviewer_team }])
     grants   = [for team, grant in local.roles : merge({ team = team }, grant)]
   }, var.enable_runner_updates ? { runner = "service:${local.clients["controller"].client_id}" } : {}, var.enable_verified_promotion ? { verifiers = ["service:${local.clients["verifier"].client_id}"] } : {})
-  precondition {
-    condition     = length(distinct([for client in local.clients : client.client_id])) == length(local.clients)
-    error_message = "Every service role requires a distinct Access client ID."
-  }
 }
 output "credentials" {
   sensitive = true
@@ -153,6 +185,10 @@ output "verifier_credentials" {
 output "controller_credentials" {
   sensitive = true
   value     = var.enable_runner_updates ? local.credentials["controller"] : null
+}
+output "observer_credentials" {
+  sensitive = true
+  value     = var.enable_coordinator_observer ? local.credentials["observer"] : null
 }
 output "operator_credentials" {
   sensitive = true
