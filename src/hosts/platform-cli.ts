@@ -155,8 +155,6 @@ const readApprovedPair = Effect.fn("platform.readPair")(function* (
   )
     return yield* refused();
   yield* archivePair(pair, "verify").pipe(Effect.provide(updateTransport));
-  if ((yield* remoteHead(update.lease.branch)) !== target.candidateHead)
-    return yield* refused();
   return {
     root,
     target,
@@ -166,6 +164,16 @@ const readApprovedPair = Effect.fn("platform.readPair")(function* (
     manifest: pair.manifestBytes.toString("utf8"),
   };
 });
+
+const requireCurrentTip = Effect.fnUntraced(function* (update: Update) {
+  if ((yield* remoteHead(update.lease.branch)) !== update.manifest.head)
+    return yield* refused();
+});
+
+const settled = (report: typeof RunnerStatus.Type) =>
+  report?.phase === "activated" ||
+  report?.phase === "restored" ||
+  report?.phase === "failed";
 
 const live = Schema.Struct({
   worker,
@@ -180,6 +188,7 @@ const prepare = Effect.fn("platform.prepare")(function* (
   )(args).pipe(Effect.mapError(invalid));
   const { root, target, installation, plan, update, manifest } =
     yield* readApprovedPair(dir, digest, scope, proofPath);
+  yield* requireCurrentTip(update);
   const observedAt = yield* Clock.currentTimeMillis;
   const { worker, name, active } = yield* Schema.decodeEffect(
     Schema.fromJsonString(live),
@@ -256,6 +265,9 @@ export const platformEvidenceCommand = Effect.fn("cli.platformEvidence")(
     )
       return yield* refused();
     const { origin, observedAt, report, observation } = snapshot;
+    // Pending offers may still lead to activation. Check the tip before
+    // reading deployment history and checking observation freshness.
+    if (!settled(report)) yield* requireCurrentTip(update);
     const history = yield* Schema.decodeEffect(Schema.fromJsonString(status))(
       yield* selfUpdate(["status-self"]),
       strict,
