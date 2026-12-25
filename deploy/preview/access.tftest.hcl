@@ -176,7 +176,7 @@ run "reject_colliding_release_identities" {
     target = cloudflare_zero_trust_access_service_token.client["operator"]
     values = { client_id = "shared.access" }
   }
-  expect_failures = [output.policy]
+  expect_failures = [cloudflare_zero_trust_access_application.site]
 }
 
 run "private_candidate" {
@@ -200,6 +200,41 @@ run "reject_candidate_production" {
   }
   expect_failures = [var.private_candidate]
 }
+run "reject_colliding_observer" {
+  variables {
+    enable_verified_promotion   = true
+    enable_coordinator_observer = true
+    enable_runner_updates       = true
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["controller"]
+    values = { client_id = "shared.access" }
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["observer"]
+    values = { client_id = "shared.access" }
+  }
+  expect_failures = [cloudflare_zero_trust_access_application.site]
+}
+# Failed applies can leave mock identities in state. Remove them before the next collision.
+run "clear_observer_collision" {
+  command = apply
+}
+run "reject_colliding_observer_token" {
+  variables {
+    enable_verified_promotion   = true
+    enable_coordinator_observer = true
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["verifier"]
+    values = { id = "shared-token" }
+  }
+  override_resource {
+    target = cloudflare_zero_trust_access_service_token.client["observer"]
+    values = { id = "shared-token" }
+  }
+  expect_failures = [cloudflare_zero_trust_access_application.site]
+}
 run "separate_controller" {
   variables {
     enable_runner_updates     = true
@@ -209,4 +244,74 @@ run "separate_controller" {
     condition     = output.policy.runner == "service:${output.controller_credentials.LARANJA_CLIENT_ID}" && alltrue([for m in output.policy.members : m.principal != output.policy.runner])
     error_message = "The controller must have no workspace or release grant."
   }
+}
+run "separate_observer" {
+  variables {
+    enable_runner_updates       = true
+    enable_verified_promotion   = true
+    enable_coordinator_observer = true
+  }
+  assert {
+    condition = (
+      output.policy == run.separate_controller.policy &&
+      output.credentials == run.separate_controller.credentials &&
+      output.controller_credentials == run.separate_controller.controller_credentials &&
+      output.verifier_credentials == run.separate_controller.verifier_credentials &&
+      output.operator_credentials == run.separate_controller.operator_credentials &&
+      output.observer_credentials.LARANJA_CLIENT_ID == cloudflare_zero_trust_access_service_token.client["observer"].client_id &&
+      output.observer_credentials.LARANJA_CLIENT_SECRET == cloudflare_zero_trust_access_service_token.client["observer"].client_secret &&
+      output.observer_credentials.LARANJA_ORIGIN == "https://${var.host}" &&
+      output.token_expiry.observer == cloudflare_zero_trust_access_service_token.client["observer"].expires_at &&
+      toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for client in cloudflare_zero_trust_access_service_token.client : client.id])
+    )
+    error_message = "The dedicated observer must authenticate to the same application without changing grants or sharing credentials."
+  }
+}
+run "detach_observer" {
+  variables {
+    enable_runner_updates     = true
+    enable_verified_promotion = true
+    retain_observer_token     = true
+  }
+  assert {
+    condition = (
+      cloudflare_zero_trust_access_service_token.client["observer"].client_id == run.separate_observer.observer_credentials.LARANJA_CLIENT_ID &&
+      output.observer_credentials == null &&
+      output.policy == run.separate_controller.policy &&
+      toset(flatten([for policy in cloudflare_zero_trust_access_application.site.policies : [for rule in policy.include : rule.service_token.token_id] if policy.decision == "non_identity"])) == toset([for role, client in cloudflare_zero_trust_access_service_token.client : client.id if role != "observer"])
+    )
+    error_message = "Detach the observer from Access and hide its credentials before deleting the token."
+  }
+}
+run "remove_observer" {
+  variables {
+    enable_runner_updates     = true
+    enable_verified_promotion = true
+  }
+  assert {
+    condition     = output.observer_credentials == null && output.token_expiry == run.separate_controller.token_expiry
+    error_message = "Delete only the observer token after detachment."
+  }
+}
+run "reject_observer_without_promotion" {
+  command = plan
+  variables { enable_coordinator_observer = true }
+  expect_failures = [var.enable_coordinator_observer]
+}
+run "reject_ambiguous_observer_shutdown" {
+  command = plan
+  variables {
+    enable_verified_promotion   = true
+    enable_coordinator_observer = true
+    retain_observer_token       = true
+  }
+  expect_failures = [var.retain_observer_token]
+}
+run "reject_candidate_retained_observer" {
+  command = plan
+  variables {
+    private_candidate     = true
+    retain_observer_token = true
+  }
+  expect_failures = [var.retain_observer_token]
 }
