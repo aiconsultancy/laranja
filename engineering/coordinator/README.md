@@ -103,6 +103,10 @@ Use the private signed host. Keep the original account revoked. Read the executi
 3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, their own Access assertion and the current writer epoch for an imported site. The coordinator checks the journal, retained proof, serving predecessor and current permissions. It records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
 4. After a lost reply check for a completed switch first. Reconcile a pending switch against the live target. If no dispatch was attempted, retry the same nomination and target. A recorded successor cannot be replaced by editing the nomination. After acknowledgement, an independent observer verifies the served files and signs Observe. Remove the temporary nomination once settled.
 
+A refusal can arrive after dispatch if authority expires before acknowledgement. Check the actual target even after a 403. Save the private response with the incident record. It identifies the original operator, successor and claim time. History preserves the original decision and observer.
+
+If a provider rejected the write and still serves the predecessor, Reconcile cannot acknowledge the switch. Keep writes fenced, preserve both targets and the provider record, and escalate to the independent operator. The same restriction applies if the recorded successor also loses authority before dispatch. Do not clear the pending marker or edit the receipt to retry. This rehearsal has no automated recovery for those cases.
+
 ## Recovery after a provider switch
 
 Use the private signed host. Run `bun test reconcile.test.ts history.test.ts trusted.test.ts` here. The fault provider in the test entry point commits a switch and withholds its reply. The trusted build excludes that entry point.
