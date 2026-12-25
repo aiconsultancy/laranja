@@ -8,7 +8,12 @@ import { Principal } from "../../src/release/index.ts";
 import { current, deny, type Session } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
-import { Authority, started } from "./journal.ts";
+import {
+  Authority,
+  recoveryAttribution,
+  rollbackRecovery,
+  started,
+} from "./journal.ts";
 import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { confirmed, execution } from "./worker.ts";
 
@@ -82,7 +87,8 @@ export const reconcile = Effect.fnUntraced(function* (
     return deny(409);
 
   const ack = acknowledgement(kv, target);
-  if (!ack) return deny(409);
+  const recovery = rollbackRecovery(kv, target);
+  if (!ack || recovery === null) return deny(409);
   const key = "recovery:reconcile:" + target.operation;
   const saved = kv.get(key);
   if (saved !== undefined) {
@@ -119,7 +125,11 @@ export const reconcile = Effect.fnUntraced(function* (
     });
   }
   return Response.json(
-    { result: "awaiting-observation", target },
+    {
+      result: "awaiting-observation",
+      target,
+      ...(recovery ? { recovery: recoveryAttribution(recovery) } : {}),
+    },
     { headers: { "Cache-Control": "no-store" } },
   );
 });

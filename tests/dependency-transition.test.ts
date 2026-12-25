@@ -131,8 +131,10 @@ test("the builder stages a separate coordinator pair while retaining legacy reco
         .map((line) => line.split(" ")[0]);
       expect(names).toContain(trialPath("trusted.ts"));
       expect(names).toContain(trialPath("reconcile.ts"));
+      expect(names).toContain(trialPath("rollback-recovery.ts"));
       expect(names).toContain(trialPath("history.ts"));
       expect(names).not.toContain(trialPath("lost-reply-fixture.ts"));
+      expect(names).not.toContain(trialPath("serving-fixture.ts"));
       expect(names).not.toContain(trialPath("signed-fixture.ts"));
       expect(names).toContain("src/hosts/cli.ts");
       expect(names).not.toContain(trialPath("trusted.test.ts"));

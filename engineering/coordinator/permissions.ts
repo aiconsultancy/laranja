@@ -34,6 +34,9 @@ export const Rules = Schema.Struct({
   ),
   revoked: Schema.Array(Principal),
   delegations: Schema.Array(Delegation),
+  rollbackRecovery: Schema.optionalKey(
+    Schema.Struct({ target: Target, successor: Principal, expires: Expiry }),
+  ),
 });
 
 type Action =

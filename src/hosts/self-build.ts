@@ -70,6 +70,7 @@ const coordinatorSources = [
   "proof.ts",
   "provider.ts",
   "reconcile.ts",
+  "rollback-recovery.ts",
   "snapshot.ts",
   "platform.ts",
   "trusted.ts",

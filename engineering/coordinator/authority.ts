@@ -6,9 +6,14 @@ import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { Change } from "./environment.ts";
 import { authenticate } from "./identity.ts";
-import { Authority, JournalEntry, journalKey } from "./journal.ts";
+import {
+  Authority,
+  JournalEntry,
+  journalKey,
+  rollbackRecovery,
+} from "./journal.ts";
 import { Delegation, Rules, active, grant } from "./permissions.ts";
-import { verifyCandidate } from "./proof.ts";
+import { verifyCandidate, verifyRetained } from "./proof.ts";
 
 export const Intent = Schema.Struct({
   action: Schema.Literals([
@@ -231,6 +236,23 @@ export const checkRelease = Effect.fnUntraced(function* (
   return { proof, now };
 });
 
+export const checkRollback = Effect.fnUntraced(function* (
+  bucket: R2Bucket,
+  store: R2Bucket,
+  session: Session,
+  generation: typeof Target.Type.generation = session.intent.target.generation,
+) {
+  const { plan } = session.intent.target;
+  const proof = yield* verifyRetained(
+    store,
+    plan.release,
+    plan.evidence,
+    generation,
+  ).pipe(Effect.mapError(() => deny(409)));
+  const now = yield* current(bucket, session);
+  return { proof, now };
+});
+
 export const Report = Schema.Struct({
   target: Target,
   observer: Principal,
@@ -309,9 +331,12 @@ export function signedObservation(
   now: number,
 ) {
   const accepted = acceptedReport(kv, target);
+  const recovery = rollbackRecovery(kv, target);
   const since = kv.get("appliedAt");
   if (
     !accepted ||
+    recovery === null ||
+    recovery?.operator === report.observer ||
     accepted.observer !== report.observer ||
     accepted.observedAt !== report.observedAt ||
     accepted.healthy !== report.healthy ||
@@ -337,10 +362,13 @@ export const observation = Effect.fnUntraced(function* (
   } = session;
   const since = kv.get("appliedAt");
   const applied = kv.get("applied");
+  const recovery = rollbackRecovery(kv, target);
   if (
     !Schema.is(Target)(applied) ||
     !Schema.is(Schema.Natural)(since) ||
-    !sameTarget(applied, target)
+    !sameTarget(applied, target) ||
+    recovery === null ||
+    recovery?.operator === principal
   )
     return yield* Effect.fail(deny(409));
   const { text } = yield* controlRecord(bucket, target.scope + "/observation");

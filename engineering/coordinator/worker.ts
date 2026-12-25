@@ -167,7 +167,10 @@ export const deliver = Effect.fnUntraced(function* (
   bindings: Bindings,
   state: typeof model.Type,
   message: typeof Message.cases.Deliver.Type,
-  beforeWrite: Effect.Effect<void, Response>,
+  checks: {
+    readonly beforeWrite: Effect.Effect<void, Response>;
+    readonly beforeAcknowledge?: Effect.Effect<void, Response>;
+  },
 ) {
   const { kv } = storage;
   if (kv.get("dispatch") !== true || !inFlight(state)) return failure(409);
@@ -201,7 +204,7 @@ export const deliver = Effect.fnUntraced(function* (
       ) {
         return yield* Effect.fail(failure(409));
       }
-      yield* beforeWrite;
+      yield* checks.beforeWrite;
     });
     const desired = yield* advance(
       bindings.STORE,
@@ -213,7 +216,6 @@ export const deliver = Effect.fnUntraced(function* (
     if (desired === "conflict") return failure(409);
     if (desired === "interrupted") return failure(503);
     if (message.stop === "pointer") return failure(503);
-    kv.put("pending", target);
   }
   const provider = yield* applyProvider(
     bindings.PROVIDER,
@@ -227,11 +229,15 @@ export const deliver = Effect.fnUntraced(function* (
         ))
       )
         return yield* Effect.fail(failure(409));
-      yield* beforeWrite;
+      yield* checks.beforeWrite;
+      // Only mark a dispatch uncertain once the provider write is next.
+      // A failure checking grants after advancing desired can be resumed.
+      if (pending === undefined) kv.put("pending", target);
     }),
   );
   if (provider === "conflict") return failure(409);
   if (provider === "interrupted") return failure(503);
+  if (checks.beforeAcknowledge) yield* checks.beforeAcknowledge;
   const appliedAt = yield* Clock.currentTimeMillis;
   storage.transactionSync(() => {
     kv.put("appliedAt", appliedAt);
@@ -289,7 +295,9 @@ const handle = Effect.fnUntraced(function* (
       }
       return storage.transactionSync(() => decide(kv, state, message.input));
     case "Deliver":
-      return yield* deliver(storage, bindings, state, message, Effect.void);
+      return yield* deliver(storage, bindings, state, message, {
+        beforeWrite: Effect.void,
+      });
     case "Provider":
       return Response.json(yield* readProvider(bindings.PROVIDER, scope));
     case "History":

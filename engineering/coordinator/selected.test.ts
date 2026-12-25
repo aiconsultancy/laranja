@@ -319,7 +319,9 @@ const clients = Effect.fnUntraced(function* (
   expect((yield* post(human, "/_release", { action: "status" })).status).toBe(
     403,
   );
-  // Out-of-band provider changes cannot make the last confirmed bytes look current.
+  // Live control reads detect drift. The static route uses the durable switch acknowledgement.
+  const providerStatus = post(reviewer, "/_release", { action: "status" });
+  expect((yield* providerStatus).status).toBe(200);
   const provider = yield* host.provider;
   const drift = yield* json({
     previous: live,
@@ -331,7 +333,8 @@ const clients = Effect.fnUntraced(function* (
       .fetch("https://provider.test/", { method: "POST", body: drift }),
   );
   expect(switched.status).toBe(200);
-  expect((yield* send(new Request("https://example.test/"))).status).toBe(503);
+  expect((yield* providerStatus).status).toBe(503);
+  expect(yield* serving("/")).toBe("<h1>Selected guide</h1>");
   expect(yield* Effect.promise(() => env.STORE.head("release"))).toBeNull();
 });
 
