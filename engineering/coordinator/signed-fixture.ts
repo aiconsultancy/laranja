@@ -26,9 +26,12 @@ export const access = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
   base: typeof Generation.Type = Generation.make(0),
+  operation: typeof Target.Type.operation = Target.fields.operation.make(
+    "promotion",
+  ),
 ) {
   const expires = (yield* Clock.currentTimeMillis) + 600_000;
-  const candidate = yield* site("signed-candidate", base);
+  const candidate = yield* site("signed-candidate-" + base, base);
   const evidence = yield* Schema.decodeEffect(Evidence)({
     ...candidate.proof,
     receipt: { ...candidate.proof.receipt, expires },
@@ -39,7 +42,7 @@ export const access = Effect.fnUntraced(function* (
   const proof = yield* staticProof(bytes);
   const target = yield* Schema.decodeEffect(Target)({
     scope,
-    operation: "promotion",
+    operation,
     generation: base,
     plan: {
       kind: "static",

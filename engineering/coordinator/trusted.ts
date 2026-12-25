@@ -13,18 +13,36 @@ import {
   type Session,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Change, Environment } from "./environment.ts";
+import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { history } from "./history.ts";
+import { started } from "./journal.ts";
 import {
   checkWriter,
   hasImport,
   migrate,
   type TrustedBindings,
 } from "./migration.ts";
+import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
 export { TrialProvider } from "./provider.ts";
+
+const samePlan = Schema.toEquivalence(Target.fields.plan);
+const checkRollback = Effect.fnUntraced(function* (
+  bindings: TrustedBindings,
+  session: Session,
+) {
+  const { plan, generation } = session.intent.target;
+  const proof = yield* verifyRetained(
+    bindings.STORE,
+    plan.release,
+    plan.evidence,
+    generation,
+  ).pipe(Effect.mapError(() => deny(409)));
+  const now = yield* current(bindings.CONTROL, session);
+  return { proof, now };
+});
 
 const command = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
@@ -43,15 +61,20 @@ const command = Effect.fnUntraced(function* (
   const control = bindings.CONTROL;
   if (action === "Deliver") {
     if (
-      state._tag !== "executing" ||
+      !inFlight(state) ||
       state.executor !== principal ||
+      !started(kv, execution(state)) ||
       target.generation + 1 !== state.generation
     )
       return deny(409);
     // Checking a historical switch is read-only. Revalidate every side effect
     // independently, including a retry after the desired pointer advanced.
     const recheck = writer.pipe(
-      Effect.andThen(checkRelease(kv, control, bindings.STORE, session)),
+      Effect.andThen(
+        state._tag === "recovering"
+          ? checkRollback(bindings, session)
+          : checkRelease(kv, control, bindings.STORE, session),
+      ),
       Effect.asVoid,
     );
     yield* current(control, session);
@@ -65,11 +88,28 @@ const command = Effect.fnUntraced(function* (
   }
   let now: number;
   let facts: typeof Change.Encoded.action;
-  if (action === "Observe") {
+  if (action === "Rollback") {
+    const plan = rollbackPlan(state);
+    const applied = kv.get("applied");
     if (
-      state._tag !== "executing" ||
-      !(yield* confirmed(bindings, execution(state)))
+      !plan ||
+      !samePlan(plan, target.plan) ||
+      target.generation !== state.generation ||
+      kv.get("pending") !== undefined ||
+      !Schema.is(Target)(applied) ||
+      applied.scope !== target.scope ||
+      applied.generation !== state.generation ||
+      (!state.failed &&
+        (applied.plan.release !== state.live ||
+          applied.plan.evidence !== state.liveEvidence)) ||
+      !(yield* confirmed(bindings, applied))
     )
+      return deny(409);
+    const checked = yield* checkRollback(bindings, session);
+    now = checked.now;
+    facts = { _tag: "Rollback", proof: checked.proof, artifactVerified: true };
+  } else if (action === "Observe") {
+    if (!inFlight(state) || !(yield* confirmed(bindings, execution(state))))
       return deny(409);
     const report = yield* observation(kv, control, session);
     now = report.now;

@@ -57,6 +57,33 @@ const finishPromotion = Effect.fnUntraced(function* (
   });
 });
 
+const finishRollback = Effect.fnUntraced(function* (
+  state: Model,
+  command: Input,
+) {
+  const started = yield* accept(state, command);
+  expect(started).toMatchObject({
+    _tag: "recovering",
+    executor: command.actor,
+    generation: command.generation + 1,
+    live: state.live,
+    plan: command.plan,
+  });
+  const observation = {
+    ...observe,
+    operation: command.operation,
+    generation: command.generation + 1,
+    plan: command.plan,
+  };
+  yield* refuse(started, { ...observation, actor: command.actor }, "self");
+  yield* refuse(
+    started,
+    { ...observation, action: { _tag: "Cancel" } },
+    "phase",
+  );
+  return yield* accept(started, observation);
+});
+
 const compare = Effect.fnUntraced(function* (
   pointer: typeof State.Type,
   model: Model,
@@ -283,7 +310,10 @@ test("promotion wins, the competing rollback loses and fresh recovery restores e
 
       const fresh = { ...rollback, generation: next.generation };
       const restored = yield* decide(next, fresh);
-      const recovered = yield* accept(observed, recovery(fresh, serving));
+      const recovered = yield* finishRollback(
+        observed,
+        recovery(fresh, serving),
+      );
       yield* compare(restored, recovered, Generation.make(19), serving);
       const retry = { ...rollback, generation: restored.generation };
       expect(yield* Effect.flip(decide(restored, retry))).toMatchObject({
@@ -314,7 +344,7 @@ test("rollback wins and a competing promotion cannot replace the restored digest
         "denied",
       );
       const restored = yield* decide(state, rollback);
-      const recovered = yield* accept(initial, rollbackRequest);
+      const recovered = yield* finishRollback(initial, rollbackRequest);
       yield* compare(restored, recovered, Generation.make(18), retained);
       expect(yield* Effect.flip(decide(restored, promote))).toMatchObject({
         reason: "stale-generation",

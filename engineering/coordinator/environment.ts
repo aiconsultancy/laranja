@@ -32,6 +32,14 @@ const Plan = Schema.Struct({
 });
 const samePlan = Schema.toEquivalence(Plan);
 
+export function isRollback(plan: typeof Plan.Type) {
+  return (
+    plan.kind === "static" &&
+    plan.evidence !== undefined &&
+    plan.id === PlanId.make(plan.evidence)
+  );
+}
+
 // Only a verified static pointer can supply a one-step rollback target.
 const Retained = Schema.Struct({ release: ReleaseId, evidence: EvidenceId });
 // Derived by the trusted host from a separately loaded, digest-checked
@@ -49,6 +57,7 @@ const current = {
   live: Schema.NullOr(ReleaseId),
   liveEvidence: Schema.optionalKey(EvidenceId),
   previous: Schema.optionalKey(Retained),
+  failed: Schema.optionalKey(Schema.Literal(true)),
 };
 const reservation = {
   verifier: Schema.optionalKey(Principal),
@@ -58,11 +67,19 @@ const reservation = {
   plan: Plan,
 };
 const approved = { ...current, ...reservation, approver: Principal };
+const recovery = {
+  scope: Scope,
+  operation: OperationId,
+  plan: Plan,
+  verifier: Principal,
+  executor: Principal,
+};
 const State = Schema.TaggedUnion({
   idle: current,
   reserved: { ...current, ...reservation },
   approved,
   executing: { ...approved, executor: Principal },
+  recovering: { ...current, ...recovery },
 });
 
 const Action = Schema.TaggedUnion({
@@ -89,9 +106,9 @@ class Executing extends Event("Executing", {
   executor: Principal,
 }) {}
 class Cancelled extends Event("Cancelled", {}) {}
-class RolledBack extends Event("RolledBack", {
+class RecoveryStarted extends Event("RecoveryStarted", {
+  ...recovery,
   generation: Generation,
-  target: Retained,
 }) {}
 class Observed extends Event("Observed", { healthy: Schema.Boolean }) {}
 class Denied extends Rejection("Denied", {
@@ -119,7 +136,7 @@ export class Change extends Command("Change", {
     allowed: Schema.Boolean,
     action: Action,
   },
-  events: [Reserved, Approved, Executing, Observed, Cancelled, RolledBack],
+  events: [Reserved, Approved, Executing, Observed, Cancelled, RecoveryStarted],
   rejects: [Denied],
   reply: {
     result: Schema.Literals([
@@ -132,12 +149,6 @@ export class Change extends Command("Change", {
     ]),
   },
 }) {}
-
-const requiredPhase = {
-  Approve: "reserved",
-  Start: "approved",
-  Observe: "executing",
-};
 
 function reserve(
   state: typeof State.Type,
@@ -184,6 +195,23 @@ function matchesProof(plan: typeof Plan.Type, proof: typeof StaticProof.Type) {
   );
 }
 
+// After a failed cutover, live still names the last verified site. Only a
+// successful cutover moves that site into the one-step recovery slot.
+export function rollbackPlan(state: typeof State.Type) {
+  const { live, liveEvidence, previous } = state;
+  if (state._tag !== "idle" || !state.staticScope || !live || !liveEvidence)
+    return;
+  const target = state.failed
+    ? { release: live, evidence: liveEvidence }
+    : previous;
+  if (!target || (!state.failed && target.release === live)) return;
+  return {
+    ...target,
+    kind: "static",
+    id: PlanId.make(target.evidence),
+  } satisfies typeof Plan.Type;
+}
+
 function rollback(
   state: typeof State.Type,
   command: Change,
@@ -194,20 +222,12 @@ function rollback(
     return Denied.make({ reason: "stale" });
   if (command.scope !== state.staticScope)
     return Denied.make({ reason: "denied" });
-  const { previous, liveEvidence, generation } = state;
+  const { generation } = state;
+  const retained = rollbackPlan(state);
+  if (!retained) return Denied.make({ reason: "no-target" });
+  const { plan, scope, operation, actor } = command;
   if (
-    !previous ||
-    !liveEvidence ||
-    !state.live ||
-    state.live === previous.release
-  )
-    return Denied.make({ reason: "no-target" });
-  const { plan } = command;
-  if (
-    plan.kind !== "static" ||
-    plan.release !== previous.release ||
-    plan.evidence !== previous.evidence ||
-    plan.id !== PlanId.make(previous.evidence) ||
+    !samePlan(plan, retained) ||
     !matchesProof(plan, action.proof) ||
     action.proof.generation >= generation
   )
@@ -216,9 +236,13 @@ function rollback(
   if (generation === Number.MAX_SAFE_INTEGER)
     return Denied.make({ reason: "exhausted" });
   return [
-    RolledBack.make({
+    RecoveryStarted.make({
       generation: Generation.make(generation + 1),
-      target: previous,
+      scope,
+      operation,
+      plan,
+      executor: actor,
+      verifier: action.proof.verifier,
     }),
   ];
 }
@@ -245,6 +269,7 @@ function pointer({
   live,
   liveEvidence,
   previous,
+  failed,
 }: typeof State.Type) {
   return {
     generation,
@@ -252,11 +277,24 @@ function pointer({
     ...(staticScope ? { staticScope } : {}),
     ...(liveEvidence ? { liveEvidence } : {}),
     ...(previous ? { previous } : {}),
+    ...(failed ? { failed } : {}),
   };
 }
 
-function settle(state: typeof State.cases.executing.Type, healthy: boolean) {
-  if (!healthy) return State.cases.idle.make(pointer(state));
+export type InFlight =
+  | typeof State.cases.executing.Type
+  | typeof State.cases.recovering.Type;
+
+export function inFlight(state: typeof State.Type) {
+  return state._tag === "executing" || state._tag === "recovering";
+}
+
+function settle(state: InFlight, healthy: boolean) {
+  if (!healthy)
+    return State.cases.idle.make({
+      ...pointer(state),
+      ...(state.staticScope ? { failed: true } : {}),
+    });
   const { generation, live, liveEvidence, plan } = state;
   if (state.staticScope && plan.evidence) {
     return State.cases.idle.make({
@@ -264,7 +302,7 @@ function settle(state: typeof State.cases.executing.Type, healthy: boolean) {
       staticScope: state.staticScope,
       live: plan.release,
       liveEvidence: plan.evidence,
-      ...(live && liveEvidence
+      ...(state._tag === "executing" && live && liveEvidence
         ? { previous: Retained.make({ release: live, evidence: liveEvidence }) }
         : {}),
     });
@@ -289,7 +327,9 @@ export class Environment extends Aggregate("Environment", {
   transitions: {
     monotone: ({ before, after }) => after.generation >= before.generation,
     exclusive: ({ command, before }) =>
-      command.action._tag !== "Request" || before._tag === "idle",
+      (command.action._tag !== "Request" &&
+        command.action._tag !== "Rollback") ||
+      before._tag === "idle",
   },
   decide: {
     Change: (state, command) => {
@@ -298,11 +338,13 @@ export class Environment extends Aggregate("Environment", {
       if (action._tag === "Request") return reserve(state, command, action);
       if (action._tag === "Rollback") return rollback(state, command, action);
       if (state._tag === "idle") return Denied.make({ reason: "phase" });
-      const phaseMatches =
-        action._tag === "Cancel"
-          ? state._tag !== "executing"
-          : state._tag === requiredPhase[action._tag];
-      if (!phaseMatches) return Denied.make({ reason: "phase" });
+      if (
+        (action._tag === "Cancel" && inFlight(state)) ||
+        (action._tag === "Approve" && state._tag !== "reserved") ||
+        (action._tag === "Start" && state._tag !== "approved") ||
+        (action._tag === "Observe" && !inFlight(state))
+      )
+        return Denied.make({ reason: "phase" });
       if (
         command.scope !== state.scope ||
         operation !== state.operation ||
@@ -317,6 +359,8 @@ export class Environment extends Aggregate("Environment", {
         case "Cancel":
           return [Cancelled.make({})];
         case "Approve":
+          if (state._tag !== "reserved")
+            return Denied.make({ reason: "phase" });
           if (actor === state.requester) return Denied.make({ reason: "self" });
           if (state.verifier && actor !== state.verifier)
             return Denied.make({ reason: "denied" });
@@ -324,12 +368,12 @@ export class Environment extends Aggregate("Environment", {
         case "Start":
           return start(actor, state.generation, action);
         case "Observe":
-          if (state._tag !== "executing")
-            return Denied.make({ reason: "phase" });
+          if (!inFlight(state)) return Denied.make({ reason: "phase" });
           if (
-            actor === state.requester ||
-            actor === state.approver ||
-            actor === state.executor
+            actor === state.executor ||
+            actor === state.verifier ||
+            (state._tag === "executing" &&
+              (actor === state.requester || actor === state.approver))
           )
             return Denied.make({ reason: "self" });
           return [Observed.make({ healthy: action.healthy })];
@@ -364,27 +408,28 @@ export class Environment extends Aggregate("Environment", {
           })
         : state,
     Observed: (state, event) =>
-      state._tag === "executing" ? settle(state, event.healthy) : state,
+      inFlight(state) ? settle(state, event.healthy) : state,
     Cancelled: (state) => State.cases.idle.make(pointer(state)),
-    RolledBack: (state, event) =>
-      State.cases.idle.make({
-        ...(state.staticScope ? { staticScope: state.staticScope } : {}),
+    RecoveryStarted: (state, event) =>
+      State.cases.recovering.make({
+        ...pointer(state),
+        scope: event.scope,
+        operation: event.operation,
+        plan: event.plan,
+        executor: event.executor,
+        verifier: event.verifier,
         generation: event.generation,
-        live: event.target.release,
-        liveEvidence: event.target.evidence,
       }),
   },
   reply: {
     Change: (state, events) => {
+      if (state._tag === "recovering") return { result: "executing" };
       if (state._tag !== "idle") return { result: state._tag };
       const event = events[0];
       if (event?._tag === "Cancelled") return { result: "cancelled" };
       return {
         result:
-          event?._tag === "RolledBack" ||
-          (event?._tag === "Observed" && event.healthy)
-            ? "verified"
-            : "failed",
+          event?._tag === "Observed" && event.healthy ? "verified" : "failed",
       };
     },
   },

@@ -2,6 +2,7 @@ import { Schema } from "effect";
 
 import { Policy, Principal } from "../../src/hosts/access.ts";
 import { Target } from "./delivery.ts";
+import { isRollback } from "./environment.ts";
 
 const milliseconds = Schema.Natural.check(
   Schema.isLessThanOrEqualTo(8_640_000_000_000_000),
@@ -37,6 +38,7 @@ export const Rules = Schema.Struct({
 
 type Action =
   | "Request"
+  | "Rollback"
   | "Approve"
   | "Start"
   | "Deliver"
@@ -125,6 +127,24 @@ export function grant(
     (delegation.agent === principal || delegation.delegator === principal);
   const result = { principal };
 
+  if (
+    action === "Rollback" ||
+    (action === "Deliver" && isRollback(target.plan))
+  ) {
+    const project = policy.changeScope;
+    if (
+      project &&
+      target.scope !==
+        [project.organizationId, project.projectId, "production"].join("/")
+    )
+      return;
+    return principal.startsWith("user:") &&
+      !isRunner &&
+      !isObserver &&
+      grants.some(admin)
+      ? result
+      : undefined;
+  }
   if (action === "Start" || action === "Deliver" || action === "Observe") {
     if (
       !principal.startsWith("service:") ||

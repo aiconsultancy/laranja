@@ -3,7 +3,7 @@ import { Option, Schema, type SchemaAST } from "effect";
 
 import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Change, Generation } from "./environment.ts";
+import { Change, Generation, isRollback } from "./environment.ts";
 import { Delegation, Expiry } from "./permissions.ts";
 
 export const Authority = Schema.Struct({
@@ -56,13 +56,14 @@ export function journalKey(
 }
 
 export function started(kv: SyncKvStorage, target: typeof Target.Type) {
-  const record = decodeEntry(kv.get(journalKey("Start", target.operation)));
+  const action = isRollback(target.plan) ? "Rollback" : "Start";
+  const record = decodeEntry(kv.get(journalKey(action, target.operation)));
   if (Option.isNone(record)) return false;
   const { input, receipt, authority } = record.value;
   const { scope, operation, plan } = input;
   return (
     authority !== undefined &&
-    input.action._tag === "Start" &&
+    input.action._tag === action &&
     input.allowed &&
     receipt.result === "executing" &&
     receipt.operation === operation &&

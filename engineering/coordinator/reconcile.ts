@@ -7,7 +7,7 @@ import { Effect, Option, Schema } from "effect";
 import { Principal } from "../../src/release/index.ts";
 import { current, deny, type Session } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment } from "./environment.ts";
+import { Environment, inFlight } from "./environment.ts";
 import { Authority, started } from "./journal.ts";
 import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { confirmed, execution } from "./worker.ts";
@@ -75,7 +75,7 @@ export const reconcile = Effect.fnUntraced(function* (
     kv.get("dispatch") !== true ||
     !Schema.is(Environment.definition.state)(state) ||
     state.staticScope !== scope ||
-    state._tag !== "executing" ||
+    !inFlight(state) ||
     !sameTarget(execution(state), target) ||
     !started(kv, target)
   )

@@ -272,6 +272,45 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
 // Recovery checks the previously admitted bytes and immutable proof. It
 // does not require the old preview or its selection to remain active.
 const pilotBundle = Schema.fromJsonString(Bundle);
+const verifyBundle = Effect.fnUntraced(function* (
+  bucket: CandidateBucket,
+  digest: typeof Receipt.Type.artifactDigest,
+) {
+  const asset = yield* readBytes(bucket, "assets/" + digest, 3 * 1024 * 1024);
+  const bundle = yield* utf8(asset).pipe(
+    Effect.flatMap(Schema.decodeEffect(pilotBundle, strict)),
+    Effect.mapError(invalid),
+  );
+  if (!verified(bundle, digest)) return yield* invalid();
+});
+
+export const verifyRetained = Effect.fn("coordinator.verifyRetained")(
+  function* (
+    bucket: CandidateBucket,
+    release:
+      | typeof Target.Type.plan.release
+      | typeof Receipt.Type.artifactDigest,
+    id: typeof EvidenceId.Type | undefined,
+    generation: typeof Generation.Type | typeof State.Type.generation,
+  ) {
+    const digest = yield* Schema.decodeEffect(Receipt.fields.artifactDigest)(
+      release,
+    ).pipe(Effect.mapError(invalid));
+    if (!id) return yield* invalid();
+    const bytes = yield* readBytes(bucket, evidencePath(id), maxRecordBytes);
+    if ((yield* hash(bytes)) !== id) return yield* invalid();
+    const evidence = yield* staticProof(yield* utf8(bytes));
+    if (
+      evidence.id !== id ||
+      evidence.release !== digest ||
+      evidence.generation >= generation
+    )
+      return yield* invalid();
+    yield* verifyBundle(bucket, digest);
+    return evidence;
+  },
+);
+
 export const verifyPilot = Effect.fn("coordinator.verifyPilot")(function* (
   bucket: CandidateBucket,
   pointer: typeof State.Type,
@@ -284,22 +323,7 @@ export const verifyPilot = Effect.fn("coordinator.verifyPilot")(function* (
       if (id) return yield* invalid();
       continue;
     }
-    const asset = yield* readBytes(bucket, "assets/" + digest, 3 * 1024 * 1024);
-    const bundle = yield* utf8(asset).pipe(
-      Effect.flatMap(Schema.decodeEffect(pilotBundle, strict)),
-      Effect.mapError(invalid),
-    );
-    if (!verified(bundle, digest)) return yield* invalid();
-    if (id) {
-      const bytes = yield* readBytes(bucket, evidencePath(id), maxRecordBytes);
-      if ((yield* hash(bytes)) !== id) return yield* invalid();
-      const evidence = yield* staticProof(yield* utf8(bytes));
-      if (
-        evidence.id !== id ||
-        evidence.release !== digest ||
-        evidence.generation >= pointer.generation
-      )
-        return yield* invalid();
-    }
+    if (!id) yield* verifyBundle(bucket, digest);
+    else yield* verifyRetained(bucket, digest, id, pointer.generation);
   }
 });
