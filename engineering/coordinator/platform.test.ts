@@ -1,9 +1,15 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema, Stream } from "effect";
+import { Clock, Effect, Schema, Stream } from "effect";
 import { TestClock } from "effect/testing";
 
 import { image, sha } from "../../src/hosts/build.ts";
+import {
+  PlatformRelease,
+  platformTarget,
+} from "../../src/hosts/platform-evidence.ts";
+import { evidencePath } from "../../src/hosts/release-evidence.ts";
+import { UpdateId } from "../../src/hosts/runner.ts";
 import { SelfManifest } from "../../src/hosts/self-build.ts";
 import {
   approval,
@@ -19,9 +25,20 @@ import {
 } from "../../src/hosts/verify-self.ts";
 import { EvidenceId } from "../../src/release/index.ts";
 import { fixture, sign, worker } from "../../tests/site-fixture.ts";
+import { Target } from "./delivery.ts";
 import { Environment, Generation, ReleaseId } from "./environment.ts";
 import { approve, observe, request, start } from "./fixture.ts";
+import { identities } from "./identity-fixture.ts";
 import { accept, refuse } from "./prediction.ts";
+import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
+import { json as encode, selected } from "./selected-fixture.ts";
+import {
+  human,
+  observer,
+  reviewer,
+  runner,
+  scope as production,
+} from "./signed-fixture.ts";
 
 const scope = "example/gateway/production";
 const before = Version.make("11111111-1111-4111-8111-111111111111");
@@ -46,7 +63,7 @@ function deployment(
 }
 
 // Match stage-self's byte encoding, including the field order of the decoded Update.
-const approvalOf = Effect.fnUntraced(function* (update: typeof Update.Type) {
+const approvalOf = Effect.fnUntraced(function* (update: Update) {
   const bytes = yield* Schema.encodeEffect(
     Schema.fromJsonString(Schema.Unknown),
   )(update);
@@ -384,3 +401,219 @@ test("confirm the exact gateway switch and independently recover the retained ve
       });
     }).pipe(Effect.provide(TestClock.layer())),
   ));
+
+const success = Effect.fnUntraced(function* (response: Response) {
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  return yield* Effect.promise<unknown>(() => response.json());
+});
+
+const platform = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Effect.Success<ReturnType<typeof identities>>,
+) {
+  const { request, promote, run, target, put, move } = yield* selected(
+    host,
+    keys,
+    production,
+    [],
+  );
+  const call = Effect.fnUntraced(function* (
+    who: string,
+    input: unknown,
+    path: string = "/_platform",
+  ) {
+    return yield* host.request(production, yield* request(who, path, input));
+  });
+  const site = yield* host.bucket;
+  const proof = yield* Effect.promise(() =>
+    site.get(evidencePath(promote.evidence)),
+  );
+  if (!proof) return yield* Effect.die("Missing gateway proof");
+  const expected = yield* platformTarget(
+    production,
+    yield* Effect.promise(() => proof.text()),
+  );
+  const { update, promotion } = yield* stage;
+  const head = expected.candidateHead;
+  const now = yield* Clock.currentTimeMillis;
+  const manifest = SelfManifest.make({ ...update.manifest, head });
+  const plan = yield* Schema.decodeEffect(Update)({
+    ...update,
+    manifest,
+    lease: { ...update.lease, head, expires: now + 1_800_000 },
+  });
+  const digest = yield* approvalOf(plan);
+  const pair = {
+    plan: yield* encode(plan),
+    manifest: yield* encodeManifest(manifest),
+  };
+  const origin = "https://example.test";
+  const pin = {
+    target: expected,
+    approval: digest,
+    installation: { account: plan.account, worker: plan.worker, origin },
+  };
+  const gateway = { kind: "gateway", approval: digest };
+  const activation = {
+    kind: "gateway",
+    ...pair,
+    live: plan.previous,
+    observedAt: now,
+  };
+  const key = production + "/platform/";
+  yield* put(key + "approval", pin);
+  yield* put(key + "activation", activation);
+
+  expect((yield* run(human, "Request")).status).toBe(200);
+  expect((yield* run(reviewer, "Approve")).status).toBe(200);
+  expect((yield* run(runner, "Start")).status).toBe(200);
+  expect((yield* run(runner, "Deliver")).status).toBe(200);
+  expect((yield* call(human, gateway)).status).toBe(409);
+  const live = yield* Schema.decodeEffect(Target)({ ...target, generation: 1 });
+  const observed = {
+    target: live,
+    observer,
+    observedAt: yield* Clock.currentTimeMillis,
+    healthy: true,
+  };
+  yield* put(production + "/observation", observed);
+  expect((yield* run(observer, "Observe", live)).status).toBe(200);
+
+  expect((yield* call(reviewer, gateway)).status).toBe(403);
+  expect((yield* call(runner, gateway)).status).toBe(403);
+  expect((yield* call(human, { ...gateway, ...pair })).status).toBe(400);
+  expect(
+    (yield* call(human, { ...gateway, approval: sha("other plan") })).status,
+  ).toBe(409);
+  expect(yield* success(yield* call(human, gateway))).toEqual(gateway);
+  for (const patch of [
+    { healthy: false },
+    { observer: runner },
+    { observedAt: now - 31_000 },
+  ]) {
+    yield* put(production + "/observation", { ...observed, ...patch });
+    expect((yield* call(human, gateway)).status).toBe(409);
+  }
+  yield* put(production + "/observation", observed);
+  yield* put(key + "approval", {
+    ...pin,
+    installation: { ...pin.installation, worker: sha("other").slice(0, 32) },
+  });
+  expect((yield* call(human, gateway)).status).toBe(409);
+  yield* put(key + "approval", pin);
+  yield* put(key + "activation", { ...activation, plan: pair.plan + " " });
+  expect((yield* call(human, gateway)).status).toBe(409);
+
+  const offer = {
+    id: UpdateId.make(sha("offer").slice(0, 32)),
+    head,
+    current: sha("old CLI"),
+    candidate: manifest.cliDigest,
+    expires: now + 900_000,
+  };
+  const paired = {
+    ...pair,
+    origin,
+    promotion: {
+      action: "promoted",
+      approval: digest,
+      deployment: active,
+      version: next,
+    },
+    status: {
+      ...promotion,
+      worker: plan.worker,
+      name: plan.name,
+      message: "Laranja promote " + digest,
+    },
+    observation: {
+      origin,
+      observation: "gateway-version",
+      version: next,
+      consecutiveMatches: 5,
+      minimumObservationMillis: 5000,
+    },
+    offer: { action: "stage", ...offer },
+    observedAt: yield* Clock.currentTimeMillis,
+  };
+  const report = { ...offer, phase: "staged" };
+  const requestRunner = { kind: "runner", id: offer.id };
+  yield* put(key + "activation", { kind: "runner", ...paired });
+  expect((yield* call(human, requestRunner)).status).toBe(409);
+  expect((yield* call(human, { ...requestRunner, report })).status).toBe(400);
+  const mismatched = yield* encode({
+    ...report,
+    candidate: sha("unapproved CLI"),
+  });
+  yield* Effect.promise(() => site.put("runner/update-v1", mismatched));
+  expect((yield* call(human, requestRunner)).status).toBe(409);
+  const stored = yield* encode(report);
+  yield* Effect.promise(() => site.put("runner/update-v1", stored));
+  expect(
+    (yield* call(human, {
+      ...requestRunner,
+      id: sha("another offer").slice(0, 32),
+    })).status,
+  ).toBe(409);
+  expect(yield* success(yield* call(human, requestRunner))).toEqual(
+    requestRunner,
+  );
+
+  const data = { ...paired, target: expected, report };
+  yield* put(key + "evidence", data);
+  const read = Effect.gen(function* () {
+    const view = yield* success(yield* call(human, {}, "/_environment"));
+    const { platform } = yield* Schema.decodeUnknownEffect(
+      Schema.Struct({
+        platform: Schema.optionalKey(PlatformRelease),
+      }),
+    )(view);
+    const raw = yield* encode(view);
+    for (const privateValue of [
+      plan.lease.nonce,
+      plan.worker,
+      plan.account,
+      "probe-id",
+      offer.current,
+    ])
+      expect(raw).not.toContain(privateValue);
+    return platform;
+  });
+  expect(yield* read).toMatchObject({
+    approval: digest,
+    target: expected,
+    gateway: { phase: "observed", version: next },
+    runner: { phase: "unknown", id: offer.id },
+  });
+  const activated = { ...report, phase: "activated", requestedBy: human };
+  const activeRunner = yield* encode(activated);
+  yield* Effect.promise(() => site.put("runner/update-v1", activeRunner));
+  expect(yield* read).toBeUndefined();
+  yield* put(key + "evidence", { ...data, report: activated });
+  expect((yield* read)?.runner).toEqual({
+    id: offer.id,
+    phase: "activated",
+    digest: offer.candidate,
+  });
+  expect((yield* call(human, requestRunner)).status).toBe(409);
+  yield* Effect.promise(() => site.put("runner/update-v1", stored));
+  yield* put(key + "evidence", { ...data, observedAt: now - 120_000 });
+  expect(yield* read).toBeUndefined();
+  yield* put(key + "evidence", data);
+  expect((yield* move).selection?.current).toBe(false);
+  expect((yield* call(human, requestRunner)).status).toBe(409);
+  expect(yield* read).toBeUndefined();
+});
+
+test(
+  "signed preflight binds the current observed selection and projects only verified platform evidence",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime((host) => platform(host, keys), keys.jwks);
+      }),
+    ),
+  30_000,
+);

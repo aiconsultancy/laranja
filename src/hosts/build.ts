@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { Config, Option, Context, Effect, Layer, Schema } from "effect";
 
 import { Build, PlanError } from "../preview-plan/index.ts";
+import { image } from "./platform-receipts.ts";
 
 export interface Asset {
   readonly name: "index.html" | "styles.css";
@@ -22,8 +23,7 @@ export interface Asset {
 }
 export const sha = (bytes: Uint8Array | string) =>
   createHash("sha256").update(bytes).digest("hex");
-export const image =
-  "oven/bun@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d";
+export { image } from "./platform-receipts.ts";
 const script =
   "cat >/tmp/worker.ts && exec bun build --minify --target browser /tmp/worker.ts";
 const limit = 4 * 1024 * 1024;

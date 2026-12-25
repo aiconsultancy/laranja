@@ -22,6 +22,7 @@ import {
   migrate,
   type TrustedBindings,
 } from "./migration.ts";
+import {platformPreflight} from "./platform.ts";
 import { verifyRetained } from "./proof.ts";
 import { reconcile } from "./reconcile.ts";
 import { environmentRequest, servingRequest } from "./view.ts";
@@ -197,6 +198,7 @@ const run = Effect.fnUntraced(function* (
   });
   if (path === "/_recovery")
     return yield* recover(ctx, bindings, request, body);
+  if(path==="/_platform")return yield* platformPreflight(ctx,bindings,request,body);
   const host = { ctx, bindings, request };
   if (path === "/_serving") return yield* servingRequest(host);
   if (path === "/_environment")

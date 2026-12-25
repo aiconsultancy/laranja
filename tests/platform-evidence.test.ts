@@ -1,0 +1,497 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  type Brand,
+  Clock,
+  ConfigProvider,
+  DateTime,
+  Effect,
+  Schema,
+} from "effect";
+
+import { image, sha } from "../src/hosts/build.ts";
+import { platformEvidenceCommand } from "../src/hosts/platform-cli.ts";
+import {
+  PlatformApproval,
+  PlatformEvidence,
+  PlatformInstallation,
+  PlatformRelease,
+  PlatformTarget,
+  platformTarget,
+  verifyPlatformActivation,
+  verifyPlatformEvidence,
+} from "../src/hosts/platform-evidence.ts";
+import {
+  Deployment,
+  SelfManifest,
+  Update,
+} from "../src/hosts/platform-receipts.ts";
+import { EvidenceId } from "../src/release/index.ts";
+import { candidate, comparison } from "./hosted-client-fixture.ts";
+import { fixture, owner, policy, sign } from "./site-fixture.ts";
+
+type Has<K extends string, T extends Brand.Brand<K>> = T;
+export type Contract = [
+  Has<"PlatformReleaseId", typeof PlatformRelease.Type.releaseId>,
+  Has<"PlatformObservedAt", typeof PlatformRelease.Type.observedAt>,
+  Has<"ProductionEnvironment", typeof PlatformTarget.Type.scope>,
+  Has<"Revision", typeof PlatformTarget.Type.candidateHead>,
+  Has<"ModuleDigest", typeof PlatformRelease.Type.gateway.digest>,
+  Has<"CliDigest", NonNullable<typeof PlatformRelease.Type.runner.digest>>,
+];
+
+const scope = "studio/welcome/production";
+const installation = Schema.decodeSync(PlatformInstallation)({
+  account: "1".repeat(32),
+  worker: "2".repeat(32),
+  origin: "https://example.com",
+});
+const head = sha("integrated guide");
+const next = "12345678-9999-4444-8111-333333333333";
+const before = "12345678-9999-4444-8111-444444444444";
+const deployment = (id: string, version: string) =>
+  Schema.decodeSync(Deployment)({
+    id,
+    versions: [{ version_id: version, percentage: 100 }],
+  });
+const active = deployment("12345678-9999-4444-8111-555555555555", next);
+const parent = deployment("12345678-9999-4444-8111-666666666666", before);
+
+const proof = {
+  action: "register",
+  generation: 3,
+  candidateHead: head,
+  verifier: "user:check",
+  receipt: {
+    changeId: comparison.proposal.changeId,
+    version: comparison.proposal.version,
+    proposalDigest: comparison.proposalDigest,
+    head: candidate.revision,
+    root: candidate.root,
+    artifactDigest: sha("guide"),
+    key: "1".repeat(32),
+    expires: 1_900_000_000_000,
+  },
+  selection: {
+    streamId: sha("stream"),
+    candidateId: candidate.candidateId,
+    generation: candidate.generation,
+    pinDigest: sha("pin"),
+    sequence: 12,
+    selectedBy: "user:selector",
+    approvedBy: "user:approver",
+    verifiedBy: "user:reader",
+  },
+};
+
+const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const proofBytes = JSON.stringify(proof);
+const sample = Effect.gen(function* () {
+  const now = yield* Clock.currentTimeMillis;
+  const target = yield* platformTarget(scope, proofBytes);
+  const manifest = yield* Schema.decodeEffect(SelfManifest)({
+    head,
+    fingerprint: sha("build inputs"),
+    moduleDigest: sha("gateway"),
+    cliDigest: sha("CLI"),
+    arch: "arm64",
+    os: "linux",
+    image,
+  });
+  const update = yield* Schema.decodeEffect(Update)({
+    worker: installation.worker,
+    account: installation.account,
+    name: "laranja-welcome",
+    bucket: "welcome-store",
+    previous: parent,
+    recoveryDigest: sha("previous Worker"),
+    next,
+    manifest,
+    lease: {
+      nonce: "3".repeat(32),
+      branch: "main",
+      head,
+      account: installation.account,
+      zone: "example.com",
+      fingerprint: manifest.fingerprint,
+      digest: manifest.moduleDigest,
+      expires: now + 1_800_000,
+      phase: "ready",
+      resources: {
+        domain: "preview",
+        application: "private",
+        token: "probe-id",
+      },
+    },
+  });
+  const plan = yield* Schema.encodeEffect(Schema.fromJsonString(Update))(
+    update,
+  );
+  const approval = sha(plan);
+  const offer = {
+    action: "stage",
+    id: "4".repeat(32),
+    current: sha("old CLI"),
+    candidate: manifest.cliDigest,
+    head,
+    expires: now + 900_000,
+  };
+  const site = fixture();
+  site.env.ACCESS_POLICY = yield* encode({
+    ...policy,
+    runner: "service:controller.access",
+  });
+  const host = yield* Effect.promise(() =>
+    sign("", { common_name: "controller.access" }),
+  );
+  const control = Effect.fnUntraced(function* (
+    command: unknown,
+    token: string,
+  ) {
+    const reply = yield* Effect.promise(() =>
+      site.call("/p/runner", command, token),
+    );
+    expect(reply.status).toBe(200);
+    return yield* Effect.promise<unknown>(() => reply.json());
+  });
+  yield* control(offer, host);
+  yield* control({ action: "request", id: offer.id }, owner);
+  const report = yield* control({ action: "activated", id: offer.id }, host);
+  const data = yield* Schema.decodeUnknownEffect(PlatformEvidence)({
+    origin: installation.origin,
+    target,
+    plan,
+    manifest: yield* Schema.encodeEffect(Schema.fromJsonString(SelfManifest))(
+      manifest,
+    ),
+    promotion: {
+      action: "promoted",
+      approval,
+      deployment: active.id,
+      version: next,
+    },
+    status: {
+      worker: installation.worker,
+      name: update.name,
+      active,
+      parent,
+      message: "Laranja promote " + approval,
+    },
+    observation: {
+      origin: installation.origin,
+      observation: "gateway-version",
+      version: next,
+      consecutiveMatches: 5,
+      minimumObservationMillis: 5000,
+    },
+    offer,
+    report,
+    observedAt: now,
+  });
+  return { data, now, target, update, manifest };
+});
+
+test("one scoped release links an approved integrated build to the observed gateway and signed runner path", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { data, target, now, manifest, update } = yield* sample;
+      const verified = yield* verifyPlatformEvidence(
+        data,
+        target,
+        installation,
+        DateTime.makeUnsafe(now),
+      );
+      expect(verified.target.evidence).toBe(EvidenceId.make(sha(proofBytes)));
+      expect(verified.gateway).toEqual({
+        version: update.next,
+        deployment: active.id,
+        digest: manifest.moduleDigest,
+        phase: "observed",
+      });
+      expect(verified.runner).toEqual({
+        id: data.offer.id,
+        digest: manifest.cliDigest,
+        phase: "activated",
+      });
+      const line = yield* Schema.encodeEffect(
+        Schema.fromJsonString(PlatformRelease),
+      )(verified);
+      expect(line).not.toContain("probe-id");
+      expect(line).not.toContain("user:owner");
+      expect(
+        yield* Schema.decodeEffect(Schema.fromJsonString(PlatformRelease))(
+          line,
+        ),
+      ).toEqual(verified);
+      expect(
+        Schema.is(PlatformRelease)({ ...verified, releaseId: "bad" }),
+      ).toBe(false);
+      expect(Schema.is(PlatformRelease)({ ...verified, observedAt: -1 })).toBe(
+        false,
+      );
+
+      for (const phase of ["restored", "failed", "requested", null] as const) {
+        const report = phase ? { ...data.report, phase } : null;
+        const reread = yield* verifyPlatformEvidence(
+          { ...data, report, observation: null },
+          target,
+          installation,
+          DateTime.makeUnsafe(now),
+        );
+        expect(reread.releaseId).toBe(verified.releaseId);
+        expect(reread.gateway.phase).toBe("unknown");
+        expect(reread.runner.phase).toBe(
+          phase === "requested" || !phase ? "unknown" : phase,
+        );
+        expect(reread.runner.digest).toBe(
+          phase === "restored" ? data.offer.current : null,
+        );
+      }
+    }),
+  ));
+
+test("reject a different Change, environment, approval, integrated revision, deployment or supervisor offer", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { data, now, target, update } = yield* sample;
+      const { selection: _selection, ...unscoped } = proof;
+      yield* Effect.flip(platformTarget(scope, yield* encode(unscoped)));
+      const other = sha("not this build");
+      const time = DateTime.makeUnsafe(now);
+      for (const pin of [
+        {
+          ...installation,
+          account: PlatformInstallation.fields.account.make("8".repeat(32)),
+        },
+        {
+          ...installation,
+          worker: PlatformInstallation.fields.worker.make("8".repeat(32)),
+        },
+        {
+          ...installation,
+          origin: PlatformInstallation.fields.origin.make(
+            "https://elsewhere.example.com",
+          ),
+        },
+      ]) {
+        const denied = yield* Effect.flip(
+          verifyPlatformEvidence(data, target, pin, time),
+        );
+        expect(denied.reason).toBe("mismatch");
+      }
+      const expired = yield* Effect.flip(
+        verifyPlatformEvidence(
+          {
+            ...data,
+            offer: { ...data.offer, expires: now },
+            report: { ...data.report, expires: now },
+          },
+          target,
+          installation,
+          time,
+        ),
+      );
+      expect(expired.reason).toBe("stale");
+      const integration = yield* platformTarget(
+        scope,
+        yield* encode({ ...proof, candidateHead: candidate.revision }),
+      );
+      const wrongHead = yield* Effect.flip(
+        verifyPlatformEvidence(
+          { ...data, target: integration },
+          integration,
+          installation,
+          time,
+        ),
+      );
+      expect(wrongHead.reason).toBe("mismatch");
+      const reject = (patch: object) =>
+        Effect.flip(
+          verifyPlatformEvidence(
+            { ...data, ...patch },
+            target,
+            installation,
+            time,
+          ),
+        );
+      for (const changed of [
+        { origin: "https://other.example.com", observation: null },
+        { target: { ...target, changeId: "other" } },
+        { target: { ...target, scope: "studio/other/production" } },
+        { target: { ...target, evidence: other } },
+        { target: { ...target, generation: 4 } },
+        { target: { ...target, candidateHead: candidate.revision } },
+        { manifest: data.manifest + " " },
+        { plan: data.plan + " " },
+        { promotion: { ...data.promotion, action: "rolled-back" } },
+        { status: { ...data.status, parent: active } },
+        { status: { ...data.status, message: "Laranja promote " + other } },
+        { status: { ...data.status, active: deployment(active.id, before) } },
+        {
+          observation: {
+            ...data.observation,
+            origin: "https://other.example.com",
+          },
+        },
+        { observation: { ...data.observation, version: before } },
+        { observation: { ...data.observation, consecutiveMatches: 1 } },
+        { offer: { ...data.offer, head: candidate.revision } },
+        { offer: { ...data.offer, candidate: other } },
+        { report: { ...data.report, current: other } },
+        { report: { ...data.report, id: "9".repeat(32) } },
+        { report: { ...data.report, expires: now + 1 } },
+        { observedAt: now - 60000 },
+        { observedAt: now + 1 },
+        { unexpected: true },
+      ]) {
+        yield* reject(changed);
+      }
+      for (const lease of [
+        { ...update.lease, branch: "feature" },
+        { ...update.lease, head: candidate.revision },
+        { ...update.lease, fingerprint: other },
+        { ...update.lease, digest: other },
+        { ...update.lease, account: "8".repeat(32) },
+        { ...update.lease, expires: now },
+        { ...update.lease, phase: "retired" },
+      ]) {
+        const plan = yield* encode({ ...update, lease });
+        const approval = sha(plan);
+        yield* reject({
+          plan,
+          promotion: { ...data.promotion, approval },
+          status: { ...data.status, message: "Laranja promote " + approval },
+        });
+      }
+    }),
+  ));
+
+test("operator assembly refuses tampered private plan or binary before any provider read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { data, manifest } = yield* sample;
+      const root = yield* Effect.acquireRelease(
+        Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-platform-"))),
+        (path) =>
+          Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+      );
+      const plan = join(root, data.promotion.approval + ".json");
+      const promoted = join(root, "promotion.json");
+      const staged = join(root, "offer.json");
+      const evidence = join(root, "verified.json");
+      writeFileSync(plan, data.plan + " ");
+      writeFileSync(promoted, yield* encode(data.promotion));
+      writeFileSync(staged, yield* encode(data.offer));
+      writeFileSync(evidence, proofBytes);
+      writeFileSync(join(root, manifest.fingerprint + ".json"), data.manifest);
+      writeFileSync(join(root, manifest.moduleDigest + ".mjs"), "gateway");
+      writeFileSync(join(root, manifest.cliDigest + ".cli"), "different CLI", {
+        mode: 0o500,
+      });
+      const command = platformEvidenceCommand([
+        "platform-evidence",
+        root,
+        data.promotion.approval,
+        scope,
+        evidence,
+        promoted,
+        staged,
+        join(root, "snapshot.json"),
+      ]);
+      expect((yield* Effect.flip(command)).phase).toBe("update");
+      writeFileSync(plan, data.plan);
+      expect((yield* Effect.flip(command)).phase).toBe("store");
+      expect(
+        readdirSync(root).some((name) => name.startsWith("platform-")),
+      ).toBe(false);
+    }).pipe(Effect.scoped),
+  ));
+
+test("gate an exact selected plan before switching the gateway or requesting its matching runner", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { data, now, target, update } = yield* sample;
+      const time = DateTime.makeUnsafe(now);
+      const approved = PlatformApproval.make({
+        target,
+        installation,
+        approval: data.promotion.approval,
+      });
+      const gateway = {
+        kind: "gateway",
+        plan: data.plan,
+        manifest: data.manifest,
+        live: update.previous,
+        observedAt: now,
+      };
+      const { report: _report, target: _target, ...observed } = data;
+      const runner = { kind: "runner", ...observed };
+      const { action: _action, ...fields } = data.offer;
+      const staged = { ...fields, phase: "staged" } as const;
+      expect(
+        yield* verifyPlatformActivation(gateway, target, approved, time, null),
+      ).toEqual(approved);
+      expect(
+        yield* verifyPlatformActivation(runner, target, approved, time, staged),
+      ).toEqual(approved);
+      for (const changed of [
+        { ...gateway, plan: data.plan + " " },
+        { ...gateway, manifest: data.manifest + " " },
+        { ...gateway, live: active },
+        { ...gateway, observedAt: now - 60000 },
+        { ...runner, observation: null },
+        { ...runner, report: staged },
+        { ...runner, status: { ...data.status, active: parent } },
+        { ...runner, observedAt: now - 60000 },
+      ])
+        yield* Effect.flip(
+          verifyPlatformActivation(changed, target, approved, time, staged),
+        );
+      for (const status of [
+        data.report,
+        null,
+        {
+          ...staged,
+          id: PlatformEvidence.fields.offer.fields.id.make("6".repeat(32)),
+        },
+      ]) {
+        yield* Effect.flip(
+          verifyPlatformActivation(runner, target, approved, time, status),
+        );
+      }
+      const different = yield* platformTarget(
+        scope,
+        yield* encode({ ...proof, generation: 4 }),
+      );
+      expect(
+        (yield* Effect.flip(
+          verifyPlatformActivation(gateway, different, approved, time, null),
+        )).reason,
+      ).toBe("mismatch");
+      const expired = DateTime.makeUnsafe(update.lease.expires);
+      expect(
+        (yield* Effect.flip(
+          verifyPlatformActivation(gateway, target, approved, expired, null),
+        )).reason,
+      ).toBe("stale");
+    }),
+  ));
+
+test("the Access observer refuses a session holding deployment credentials", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const result = yield* Effect.flip(
+        platformEvidenceCommand(["platform-evidence", "observe", next]),
+      );
+      expect(result.phase).toBe("update");
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({ CLOUDFLARE_API_TOKEN: "fixture" }),
+        ),
+      ),
+    ),
+  ));

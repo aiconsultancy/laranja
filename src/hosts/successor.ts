@@ -23,12 +23,7 @@ import {
   Schema,
 } from "effect";
 
-import {
-  PlanError,
-  Revision,
-  Snapshots,
-  Build,
-} from "../preview-plan/index.ts";
+import { PlanError, Revision, Snapshots } from "../preview-plan/index.ts";
 import { read } from "./build.ts";
 import {
   account,
@@ -38,14 +33,13 @@ import {
   Probe,
 } from "./cloud.ts";
 import { Branch, fetchRevision, remoteTip } from "./git.ts";
+import { Lease, zone } from "./platform-receipts.ts";
 import { agreement, waitForStop } from "./preview.ts";
 import { Ticket } from "./release.ts";
 import { archiveSelf } from "./self-archive.ts";
 import { selfBuild, selfDocker } from "./self-build.ts";
 
-const zone = Schema.String.check(
-  Schema.isPattern(/^(?=.{1,209}$)(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}$/),
-).pipe(Schema.brand("PreviewZone"));
+export { Lease } from "./platform-receipts.ts";
 export const Site = Schema.Struct({
   account_id: account,
   zone_id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
@@ -63,21 +57,6 @@ export const Site = Schema.Struct({
     Schema.isBetween({ minimum: 60, maximum: 86400 }),
   ).pipe(Schema.brand("PreviewLifetimeSeconds")),
 });
-export const Lease = Schema.Struct({
-  nonce: Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
-    Schema.brand("LeaseNonce"),
-  ),
-  branch: Branch,
-  head: Revision,
-  account,
-  zone,
-  fingerprint: Build.fields.fingerprint,
-  digest: Build.fields.moduleDigest,
-  expires: Ticket.fields.expires,
-  phase: Schema.Literals(["starting", "ready", "retiring", "retired"]),
-  resources: Schema.optionalKey(Resources),
-});
-type Lease = typeof Lease.Type;
 export function decide(
   old: Lease | undefined,
   tip: typeof Revision.Type | null,

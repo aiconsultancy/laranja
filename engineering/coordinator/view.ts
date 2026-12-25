@@ -35,6 +35,7 @@ import {
   staticPlan,
   verifyRetained,
 } from "./proof.ts";
+import { platformProjection } from "./platform.ts";
 import { readProvider } from "./provider.ts";
 import { snapshot } from "./snapshot.ts";
 
@@ -321,7 +322,9 @@ const project = Effect.fnUntraced(function* (host: Host) {
   const observed = yield* health(host, who, target).pipe(
     Effect.orElseSucceed(() => undefined),
   );
+  const platform=yield* platformProjection(host.ctx,host.bindings);
   const view = yield* Schema.decodeEffect(EnvironmentView)({
+    ...(platform?{platform}:{}),
     scope,
     generation: state.generation,
     current: serving.current,

@@ -8,6 +8,7 @@ import {
   Receipt,
 } from "../release/index.ts";
 import { ProductionEnvironment as scope } from "./environment-scope.ts";
+import {PlatformRelease} from "./platform-evidence.ts";
 const slug = "[a-z][a-z0-9-]{0,62}";
 const operation = Schema.String.check(
   Schema.isPattern(new RegExp(`^${slug}$`)),
@@ -46,7 +47,7 @@ const history = Schema.Struct({
 });
 const digest = Schema.NullOr(Receipt.fields.artifactDigest);
 export const EnvironmentView = Schema.Struct({
-  scope,
+  scope,platform:Schema.optionalKey(PlatformRelease),
   generation: Generation,
   current: digest,
   previous: digest,
