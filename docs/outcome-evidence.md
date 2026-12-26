@@ -23,7 +23,7 @@ Window times are Unix milliseconds. Measurements use integer basis points, where
 
 ### Dashboard
 
-Open **Production outcome** from the workspace. Check the Change, generation, source and UTC window. Save the link for this specific release to review its measurement after a later deployment or rollback. The workspace link follows production.
+Open **Production outcome** from the workspace. Check the Change, generation, source and UTC window. Expand **Release pin** and save **Open pinned outcome** to review its measurement after a later deployment or rollback. The workspace link follows production.
 
 Once the window closes, choose **Record measurement** if available. Enter the observation time in UTC and the measured percentage, for example `52` for 52%. Check both before saving. To acknowledge a missed target, review the recorded result, explain why the shortfall is acceptable and choose **Accept shortfall**. Both entries are permanent. If the response is lost, reopen the same release link to check what was saved.
 
@@ -54,5 +54,5 @@ C-24 aims to improve onboarding completion. The baseline is 50% (5,000 basis poi
 Run the synthetic example with the pinned Bun version.
 
 ```sh
-bun test tests/outcome-evidence.test.ts tests/outcome-record.test.ts
+bun test tests/outcome-evidence.test.ts tests/outcome-record.test.ts tests/outcome-dashboard.test.ts
 ```
