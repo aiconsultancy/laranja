@@ -6,6 +6,8 @@ import {
   EnvironmentInput,
   type EnvironmentSession,
   EnvironmentView,
+  ReleaseServingTime,
+  releaseServingByHeader,
 } from "./environment-contract.ts";
 import { GatewayPreflight } from "./platform-evidence.ts";
 import { error } from "./preview-receipt.ts";
@@ -70,7 +72,11 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     });
     if (!result.ok) return yield* Effect.fail(error(result.status));
     return yield* Effect.tryPromise({
-      try: () => result.text(),
+      try: () =>
+        result.text().then((body) => ({
+          body,
+          servingBy: result.headers.get(releaseServingByHeader),
+        })),
       catch: unavailable,
     });
   });
@@ -87,7 +93,7 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     );
     const view = yield* Schema.decodeEffect(
       Schema.fromJsonString(EnvironmentView),
-    )(value, strict).pipe(Effect.mapError(unavailable));
+    )(value.body, strict).pipe(Effect.mapError(unavailable));
     if (view.scope !== scope) return yield* Effect.fail(unavailable());
     return view;
   });
@@ -97,9 +103,18 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
   };
   const readState = (path: "/_serving" | "/_status") =>
     send(path, "{}").pipe(
-      Effect.flatMap((body) =>
+      Effect.flatMap(({ body, servingBy }) =>
         Schema.decodeEffect(Schema.fromJsonString(State))(body, strict).pipe(
           Effect.mapError(unavailable),
+          Effect.map((state) => {
+            const time = servingBy === null ? undefined : Number(servingBy);
+            return {
+              state,
+              ...(Schema.is(ReleaseServingTime)(time)
+                ? { servingBy: time }
+                : {}),
+            };
+          }),
         ),
       ),
     );
@@ -123,7 +138,7 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     }).pipe(Effect.mapError(unavailable));
     const reply = yield* Schema.decodeEffect(
       Schema.fromJsonString(runnerSchema),
-    )(yield* send("/_platform", body), strict).pipe(
+    )((yield* send("/_platform", body)).body, strict).pipe(
       Effect.mapError(unavailable),
     );
     if (reply.id !== id || reply.origin !== origin)
@@ -138,19 +153,22 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     );
     if (input.scope !== scope || input.origin !== origin)
       return yield* Effect.fail(error(409));
-    const reply = yield* decode(yield* send("/_platform", body), strict).pipe(
-      Effect.mapError(unavailable),
-    );
+    const reply = yield* decode(
+      (yield* send("/_platform", body)).body,
+      strict,
+    ).pipe(Effect.mapError(unavailable));
     if (!Schema.toEquivalence(GatewayPreflight)(reply, input))
       return yield* Effect.fail(error(409));
     return reply;
   });
+  const status = readState("/_status");
   return {
     runner,
     gateway,
     session,
-    state: readState("/_status"),
-    serving: readState("/_serving"),
+    status,
+    state: status.pipe(Effect.map(({ state }) => state)),
+    serving: readState("/_serving").pipe(Effect.map(({ state }) => state)),
   };
 });
 export type ConnectedEnvironment = Effect.Success<

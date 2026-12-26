@@ -1,5 +1,7 @@
 import { Schema } from "effect";
 
+import { OutcomeGoal } from "./internal/outcome-goal.ts";
+
 export const Revision = Schema.String.check(
   Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
 ).pipe(Schema.brand("Revision"));
@@ -58,7 +60,12 @@ export const Proposal = Schema.Struct({
   constraints: Schema.Array(text),
   examples: Schema.NonEmptyArray(text),
   evidence: Schema.NonEmptyArray(text),
-});
+  outcomeGoal: Schema.optionalKey(OutcomeGoal),
+}).check(
+  Schema.makeFilter(
+    ({ outcomeGoal, owner }) => !outcomeGoal || owner.length <= 128,
+  ),
+);
 export const PreviewReceipt = Schema.Struct({
   proposal: Proposal,
   proposalDigest: sha256.pipe(Schema.brand("ProposalDigest")),

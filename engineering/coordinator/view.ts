@@ -8,6 +8,8 @@ import {
   EnvironmentInput,
   EnvironmentQuery,
   EnvironmentView,
+  ReleaseServingTime,
+  releaseServingByHeader,
 } from "../../src/hosts/environment-contract.ts";
 import { readEvidence } from "../../src/hosts/release-evidence.ts";
 import { Generation, State, initialState } from "../../src/release/index.ts";
@@ -31,7 +33,7 @@ import {
 } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
 import { records, rollbackRecovery, started } from "./journal.ts";
-import { type TrustedBindings } from "./migration.ts";
+import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
 import { platformProjection } from "./platform.ts";
 import {
@@ -112,6 +114,7 @@ const readState = Effect.fnUntraced(function* (
   const { kv } = ctx.storage;
   const raw = kv.get("state");
   const rawApplied = kv.get("applied");
+  const rawAppliedAt = kv.get("appliedAt");
   const rawPending = kv.get("pending");
   if (
     raw === undefined &&
@@ -153,7 +156,14 @@ const readState = Effect.fnUntraced(function* (
     source === "provider" || pending
       ? yield* observedTarget(bindings, scope, applied, pending)
       : applied;
-  if (target === null) return { state, scope, serving: initialState, target };
+  if (target === null)
+    return {
+      state,
+      scope,
+      serving: initialState,
+      target,
+      servingBy: undefined,
+    };
   const retained =
     target.plan.release === state.live
       ? state.previous
@@ -165,7 +175,14 @@ const readState = Effect.fnUntraced(function* (
     previous: retained?.release ?? null,
     ...(retained?.evidence ? { previousEvidence: retained.evidence } : {}),
   }).pipe(Effect.mapError(unavailable));
-  return { state, scope, serving, target };
+  const servingBy =
+    applied &&
+    !pending &&
+    sameTarget(applied, target) &&
+    Schema.is(ReleaseServingTime)(rawAppliedAt)
+      ? rawAppliedAt
+      : undefined;
+  return { state, scope, serving, target, servingBy };
 });
 
 const reader = Effect.fnUntraced(function* (
@@ -413,10 +430,27 @@ const project = Effect.fnUntraced(function* (host: Host) {
   return { view, offers };
 });
 export const statusRequest = Effect.fnUntraced(function* (host: Host) {
-  const { scope, serving } = yield* readState(host, "provider");
+  const { scope, serving, servingBy } = yield* readState(host, "provider");
   const actor = yield* reader(host, scope);
+  const activeWriter =
+    servingBy !== undefined &&
+    (yield* checkWriter(
+      host.ctx.storage.kv,
+      host.bindings,
+      host.request,
+      scope,
+    ).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    ));
   yield* actor.recheck;
-  return json(serving);
+  if (servingBy === undefined || !activeWriter) return json(serving);
+  return Response.json(serving, {
+    headers: {
+      "Cache-Control": "no-store",
+      [releaseServingByHeader]: String(servingBy),
+    },
+  });
 });
 export const servingRequest = Effect.fnUntraced(function* (host: Host) {
   return json((yield* readState(host, "serving")).serving);

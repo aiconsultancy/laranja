@@ -236,6 +236,7 @@ export const migrate = Effect.fnUntraced(function* (
         storage.transactionSync(() => {
           if (!handover(kv, source.instruction).ok) throw conflict();
           kv.put("applied", target);
+          kv.delete("appliedAt");
           const result = handover(kv, instruction);
           if (!result.ok) throw conflict();
           return result;

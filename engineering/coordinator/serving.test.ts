@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect } from "effect";
 
+import { releaseServingByHeader } from "../../src/hosts/environment-contract.ts";
 import gateway from "../../src/hosts/gateway.ts";
 import { Generation as ReleaseGeneration } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
@@ -75,7 +76,26 @@ const selectedServing = Effect.fnUntraced(function* (
   yield* success(yield* run(human, "Request"));
   yield* success(yield* run(reviewer, "Approve"));
   yield* success(yield* run(runner, "Start"));
+  const unserved = yield* host.request(
+    scope,
+    yield* request(human, "/_status", {}),
+  );
+  expect(unserved.status).toBe(200);
+  expect(unserved.headers.has(releaseServingByHeader)).toBe(false);
+  const before = yield* Clock.currentTimeMillis;
   yield* success(yield* run(runner, "Deliver"));
+  const status = yield* host.request(
+    scope,
+    yield* request(human, "/_status", {}),
+  );
+  const servedBy = Number(status.headers.get(releaseServingByHeader));
+  expect(servedBy).toBeGreaterThanOrEqual(before);
+  expect(servedBy).toBeLessThanOrEqual(yield* Clock.currentTimeMillis);
+  expect(yield* success(status)).toMatchObject({
+    generation: 1,
+    current: target.plan.release,
+    currentEvidence: target.plan.evidence,
+  });
   const live = Target.make({ ...target, generation: Generation.make(1) });
   yield* providerFault(host, "/unavailable");
   yield* bytes;
@@ -124,6 +144,13 @@ const selectedServing = Effect.fnUntraced(function* (
   );
   expect(patched.status).toBe(200);
   expect((yield* fetchSite("/")).status).toBe(503);
+  yield* providerFault(host, "/available");
+  const corruptState = yield* host.request(
+    scope,
+    yield* request(human, "/_status", {}),
+  );
+  expect(corruptState.status).toBe(503);
+  expect(corruptState.headers.has(releaseServingByHeader)).toBe(false);
 });
 
 const pendingServing = Effect.fnUntraced(function* (
@@ -207,6 +234,21 @@ const pendingServing = Effect.fnUntraced(function* (
   yield* expectPage(first.html);
   expect((yield* second.run(runner, "Deliver")).status).toBe(503);
   yield* expectPage(second.html);
+  yield* second.configure({
+    ...second.rules,
+    policy: {
+      ...second.rules.policy,
+      changeScope: { organizationId: "example", projectId: "app" },
+    },
+  });
+  const pending = yield* second.post(human, {}, scope, undefined, "/_status");
+  yield* second.configure(second.rules);
+  expect(pending.headers.has(releaseServingByHeader)).toBe(false);
+  expect(yield* success(pending)).toMatchObject({
+    generation: next.generation,
+    current: next.plan.release,
+    currentEvidence: next.plan.evidence,
+  });
 
   const store = yield* host.bucket;
   const key = manifestKey(next);

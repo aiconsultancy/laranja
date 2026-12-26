@@ -466,6 +466,28 @@ export const ReleaseSelection = Schema.Struct({
 });
 const mismatch = () => ReleaseError.make({ reason: "evidence-mismatch" });
 
+// Release evidence identifies the journal at promotion. The current selection
+// can subsequently move without changing the proposal for that release.
+export const releasedProposal = Effect.fn("change.releasedProposal")(function* (
+  store: Store,
+  actor: Actor,
+  receipt: typeof Receipt.Type,
+  streamId: typeof ChangeStreamId.Type,
+) {
+  const { key, scope, changeId } = yield* keyFor(actor, {
+    changeId: receipt.changeId,
+  });
+  if (hash(key) !== streamId) return yield* Effect.fail(reject(404));
+  const { state } = yield* load(store, { key, scope, changeId });
+  const entry = state?.snapshot.change.proposals.find(
+    ({ proposal, proposalDigest }) =>
+      proposal.version === receipt.version &&
+      proposalDigest === receipt.proposalDigest,
+  );
+  if (!entry) return yield* Effect.fail(reject(404));
+  return entry.proposal;
+});
+
 function selectedCheck(
   state: Journal,
   actor: ChangeAuthority,

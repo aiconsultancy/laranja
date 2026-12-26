@@ -1,9 +1,10 @@
 import { Effect, Schema } from "effect";
 
-import type { State } from "../release/index.ts";
 import { comparisonError, settingsPage, settingsError } from "./dashboard.ts";
+import type { ProductionRelease } from "./environment-contract.ts";
 import { commandBody, form } from "./gateway-input.ts";
 import { observation } from "./observation.ts";
+import { outcomeRecords } from "./outcome-record.ts";
 import {
   ConfigApplyInput,
   ConfigPlanInput,
@@ -27,15 +28,23 @@ export function projectSession(
   {
     signal,
     environment,
-  }: { signal: AbortSignal; environment: ProjectSession["environment"] },
-  state: () => Effect.Effect<typeof State.Type, Response>,
+    authenticate,
+  }: {
+    signal: AbortSignal;
+    environment: ProjectSession["environment"];
+    authenticate: Effect.Effect<ProjectSession["actor"], Response>;
+  },
+  production: () => Effect.Effect<ProductionRelease, Response>,
   read: Parameters<typeof watchEvents>[1],
 ): ProjectSession {
   return {
     actor,
     ...(environment ? { environment } : {}),
     config: projectConfig(store, actor),
-    evidence: observation(store, actor, state),
+    evidence: observation(store, actor, () =>
+      production().pipe(Effect.map(({ state }) => state)),
+    ),
+    outcomes: outcomeRecords(store, actor, authenticate, production),
     events: (q) => watchEvents(q, read, signal),
   };
 }

@@ -14,6 +14,7 @@ import {
   ObservationView,
   type observation,
 } from "./observation.ts";
+import type { outcomeRecords } from "./outcome-record.ts";
 import {
   ConfigQuery,
   ConfigPlanInput,
@@ -30,6 +31,7 @@ export interface ProjectSession {
   readonly environment?: EnvironmentSession;
   readonly config: ReturnType<typeof projectConfig>;
   readonly evidence: ReturnType<typeof observation>;
+  readonly outcomes: ReturnType<typeof outcomeRecords>;
   readonly events: (
     input: typeof WatchQuery.Type,
   ) => ReturnType<typeof watchEvents>;
