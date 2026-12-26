@@ -47,7 +47,7 @@ const ownerObservation = (
   overrides: Readonly<Record<string, unknown>> = {},
 ) => ({
   origin,
-  version,
+  servedVersion: version,
   observedAt: Date.now(),
   kind: "identity",
   principal: owner,
@@ -89,8 +89,8 @@ const config = (overrides: Readonly<Record<string, string>> = {}) =>
 type Route = "root" | "challenge" | "version";
 type Reply = () => Response | Promise<Response>;
 
-const redirect = (location: string) =>
-  new Response(null, { status: 302, headers: { location } });
+const redirect = (location: string, status = 302) =>
+  new Response(null, { status, headers: { location } });
 const identity = (principal: string, read: boolean) =>
   Response.json({ principal, read, publish: false });
 
@@ -137,6 +137,9 @@ test("passes with exact targets, fixed controls and separated credentials", asyn
   const { calls, report } = await execute();
 
   expect(report.outcome).toBe("passed");
+  expect(report.targetFingerprint).toBe(
+    sha([origin, issuer, owner, version, sha(moduleSource)].join("\n")),
+  );
   expect(exitCodes[report.outcome]).toBe(0);
   expect(Object.values(report.checks).map((c) => c.verdict)).toEqual(
     Array.from({ length: 5 }, () => "pass"),
@@ -168,29 +171,46 @@ test("passes with exact targets, fixed controls and separated credentials", asyn
   }
 });
 
-test("reports broken owner sign-in while HTTP is healthy", async () => {
-  const { report } = await execute({
-    config: {
-      "owner-observation": await saveFixture({
-        origin,
-        version,
-        observedAt: Date.now(),
-        kind: "denied",
-      }),
-    },
-  });
-
-  expect(report.checks.publicHttp.verdict).toBe("pass");
-  expect(report.checks.servedVersion.verdict).toBe("pass");
-  expect(report.checks.moduleDigest.verdict).toBe("pass");
-  expect(report.checks.ownerSignIn).toEqual({
-    verdict: "fail",
-    reason: "sign-in-refused",
-    status: null,
-    method: "manual-browser",
-  });
-  expect(report.outcome).toBe("failed");
-  expect(exitCodes[report.outcome]).toBe(1);
+test("reports where owner sign-in was refused while HTTP is healthy", async () => {
+  const accessDenied = { kind: "access-denied", issuer };
+  const gatewayDenied = { kind: "gateway-denied", status: 403 };
+  const cases = [
+    [accessDenied, "fail", "access-denied", null],
+    [gatewayDenied, "fail", "gateway-denied", 403],
+    [
+      { ...accessDenied, issuer: "https://other.cloudflareaccess.com" },
+      "unknown",
+      "owner-observation-target-mismatch",
+      null,
+    ],
+    [
+      { ...gatewayDenied, status: 503 },
+      "unknown",
+      "owner-observation-unusable",
+      null,
+    ],
+  ] as const;
+  for (const [evidence, verdict, reason, status] of cases) {
+    const { report } = await execute({
+      config: {
+        "owner-observation": await saveFixture({
+          origin,
+          observedAt: Date.now(),
+          ...evidence,
+        }),
+      },
+    });
+    expect(report.checks.publicHttp.verdict).toBe("pass");
+    expect(report.checks.servedVersion.verdict).toBe("pass");
+    expect(report.checks.moduleDigest.verdict).toBe("pass");
+    expect(report.checks.ownerSignIn).toMatchObject({
+      verdict,
+      reason,
+      status,
+      method: "manual-browser",
+    });
+    expect(exitCodes[report.outcome]).toBe(verdict === "fail" ? 1 : 2);
+  }
 });
 
 test("counts only fresh evidence for the exact target and the configured owner with read access", async () => {
@@ -205,16 +225,31 @@ test("counts only fresh evidence for the exact target and the configured owner w
       "fail",
       "identity-mismatch",
     ],
-    [ownerObservation({ read: false }), "fail", "read-denied"],
+    [ownerObservation({ read: false }), "fail", "gateway-read-denied"],
     [
       ownerObservation({ origin: "https://other.example.test" }),
       "unknown",
       "owner-observation-target-mismatch",
     ],
     [
-      ownerObservation({ version: otherVersion }),
+      ownerObservation({ servedVersion: otherVersion }),
       "unknown",
-      "owner-observation-target-mismatch",
+      "owner-observation-version-mismatch",
+    ],
+    [
+      ownerObservation({ servedVersion: undefined }),
+      "unknown",
+      "owner-observation-version-unconfirmed",
+    ],
+    [
+      ownerObservation({ servedVersion: undefined, version }),
+      "unknown",
+      "owner-observation-unusable",
+    ],
+    [
+      ownerObservation({ servedVersion: "invalid" }),
+      "unknown",
+      "owner-observation-unusable",
     ],
     [
       ownerObservation({ observedAt: Date.now() - 301_000 }),
@@ -249,6 +284,7 @@ test("counts only fresh evidence for the exact target and the configured owner w
     expect(report.checks.ownerSignIn).toMatchObject({ verdict, reason });
     expect(report.checks.publicHttp.verdict).toBe("pass");
     expect(report.checks.servedVersion.verdict).toBe("pass");
+    expect(report.outcome).not.toBe("passed");
   }
 });
 
@@ -293,7 +329,15 @@ test("accepts only a refusal or the exact issuer login as a challenge", async ()
   const cases: ReadonlyArray<readonly [Reply, Verdict["verdict"]]> = [
     [() => new Response(null, { status: 401 }), "pass"],
     [() => new Response(null, { status: 403 }), "pass"],
-    [() => redirect(`${issuer}/cdn-cgi/access/login`), "pass"],
+    ...([301, 302, 303, 307, 308] as const).map(
+      (status) =>
+        [
+          () => redirect(`${issuer}/cdn-cgi/access/login`, status),
+          "pass",
+        ] as const,
+    ),
+    [() => redirect(login, 304), "unknown"],
+    [() => redirect(login, 300), "unknown"],
     [() => identity(owner, true), "fail"],
     [() => new Response(null, { status: 404 }), "unknown"],
     [() => new Response(null, { status: 302 }), "unknown"],

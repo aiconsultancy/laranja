@@ -49,17 +49,26 @@ export type Target = typeof Target.Type;
 
 const ownerObservationFields = {
   origin: Origin,
-  version: Version,
   observedAt: Schema.Int.check(Schema.isGreaterThan(0)),
 };
 const OwnerObservation = Schema.Union([
   Schema.Struct({
     ...ownerObservationFields,
     kind: Schema.Literal("identity"),
+    servedVersion: Schema.optionalKey(Version),
     principal: Principal,
     read: Schema.Boolean,
   }),
-  Schema.Struct({ ...ownerObservationFields, kind: Schema.Literal("denied") }),
+  Schema.Struct({
+    ...ownerObservationFields,
+    kind: Schema.Literal("access-denied"),
+    issuer: Policy.fields.issuer,
+  }),
+  Schema.Struct({
+    ...ownerObservationFields,
+    kind: Schema.Literal("gateway-denied"),
+    status: Schema.Literals([401, 403]),
+  }),
 ]);
 const StrictBase64 = Schema.String.check(
   Schema.makeFilter(
@@ -92,9 +101,10 @@ type Failure =
   | "not-challenged"
   | "version-mismatch"
   | "digest-mismatch"
-  | "sign-in-refused"
+  | "access-denied"
   | "identity-mismatch"
-  | "read-denied";
+  | "gateway-read-denied"
+  | "gateway-denied";
 type Inconclusive =
   | "timed-out"
   | "unreachable"
@@ -103,6 +113,8 @@ type Inconclusive =
   | "owner-observation-missing"
   | "owner-observation-unusable"
   | "owner-observation-target-mismatch"
+  | "owner-observation-version-unconfirmed"
+  | "owner-observation-version-mismatch"
   | "owner-observation-outside-window"
   | "credentials-missing"
   | "credentials-malformed"
@@ -221,12 +233,14 @@ const probe = Effect.fn("OwnerAccessProbe.probe")(function* (
   );
 });
 
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
 /** Recognise a refusal or the configured issuer's login, without following it. */
 const isChallenge = (response: Response, target: Target) => {
   const { status } = response;
   if (status === 401 || status === 403) return true;
   const location = response.headers.get("location");
-  if (status < 300 || status > 399 || location === null) return false;
+  if (!redirectStatuses.has(status) || location === null) return false;
   if (!URL.canParse(location)) return false;
   const url = new URL(location);
   const login = "/cdn-cgi/access/login";
@@ -323,17 +337,27 @@ const checkOwnerSignIn = Effect.fn("OwnerAccessProbe.ownerSignIn")(function* (
     limits.ownerObservationBytes,
   ).pipe(Effect.flatMap(decodeOwnerObservation), Effect.option);
   if (Option.isNone(sample)) return unknown("owner-observation-unusable");
-  const { origin, version, observedAt } = sample.value;
-  if (origin !== target.origin || version !== target.version)
+  const { origin, observedAt } = sample.value;
+  if (origin !== target.origin)
     return unknown("owner-observation-target-mismatch");
   if (
     observedAt > startedAt ||
     startedAt - observedAt > limits.ownerObservationAgeMs
   )
     return unknown("owner-observation-outside-window");
-  if (sample.value.kind === "denied") return fail("sign-in-refused");
-  if (sample.value.principal !== target.owner) return fail("identity-mismatch");
-  return sample.value.read ? pass() : fail("read-denied");
+  const observation = sample.value;
+  if (observation.kind === "access-denied")
+    return observation.issuer === target.issuer
+      ? fail("access-denied")
+      : unknown("owner-observation-target-mismatch");
+  if (observation.kind === "gateway-denied")
+    return fail("gateway-denied", observation.status);
+  if (observation.servedVersion === undefined)
+    return unknown("owner-observation-version-unconfirmed");
+  if (observation.servedVersion !== target.version)
+    return unknown("owner-observation-version-mismatch");
+  if (observation.principal !== target.owner) return fail("identity-mismatch");
+  return observation.read ? pass() : fail("gateway-read-denied");
 });
 
 const readBundle = (path: Target["bundle"]) =>
@@ -393,6 +417,15 @@ const measure = Effect.fn("OwnerAccessProbe.run")(function* (
   return {
     advisory: true,
     observedAt,
+    targetFingerprint: sha(
+      [
+        target.origin,
+        target.issuer,
+        target.owner,
+        target.version,
+        target.digest,
+      ].join("\n"),
+    ),
     outcome: summarise(checks),
     checks,
   } as const;
@@ -461,6 +494,9 @@ const main = Effect.gen(function* () {
     onFailure: () => ({ advisory: true, outcome: invalidInput() }) as const,
     onSuccess: (report) => report,
   }),
+  Effect.catchDefect(() =>
+    Effect.succeed({ advisory: true, outcome: "unknown" } as const),
+  ),
   Effect.flatMap((report) =>
     encodeJson(report).pipe(
       Effect.flatMap((line) =>
