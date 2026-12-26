@@ -31,7 +31,7 @@ touch example.ts
 git add example.ts
 git commit -qm implementation
 reject "$sha"
-echo "- [x] defect-review claude-opus-5-5 xhigh $sha approved ref-a" >>body
+echo "- [x] defect-review claude-opus-5-6 xhigh $sha approved ref-a" >>body
 reject "$sha"
 cp body previous
 echo "- [x] defect-review gpt-6.2-sol xhigh $sha approved ref-a" >>body
@@ -40,6 +40,10 @@ mv previous body
 echo "- [x] defect-review gpt-6.2-sol xhigh $sha approved ref-b" >>body
 verify "$sha"
 cp body valid
+sed 's/claude-opus-5-6/claude-opus-5-5/' valid >body
+reject "$sha"
+sed 's/claude-opus-5-6 xhigh/claude-opus-5-6 high/' valid >body
+reject "$sha"
 sed 's/6[.]2/6X2/' valid >body
 reject "$sha"
 cat valid valid >body
