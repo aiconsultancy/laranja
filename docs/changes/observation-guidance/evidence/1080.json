@@ -1,0 +1,5 @@
+{
+  "title": "Production check guidance for a verifier on desktop",
+  "layout": "side-by-side",
+  "panels": [{ "image": "before-1080.png" }, { "image": "after-1080.png" }]
+}

@@ -1,0 +1,7 @@
+# Production check guidance
+
+The baseline is `900f553677b287618077cd56a69c1153216c7916`. Both versions render the `/p/settings` response with `settingsPage` for the authorised verifier of synthetic project `demo / guide`. Generation 8 has an expired HTTP 503 measurement from `user:verifier` at 09:18 UTC on 15 January 2027. The verifier can run a fresh probe. The previous failure remains visible as the last reliable check and in incident history.
+
+Playwright captured Chromium in light mode at 100% zoom with one pixel per CSS pixel. The mobile viewport is 390 × 1500 with a crop from y=421 to y=1126. The desktop viewport is 1080 × 1450 with a crop from y=488 to y=1126. Both captures at each size use the same crop.
+
+To reproduce the fixture, render default preview settings and an observation with `status: "unknown"`, `reason: "expired"`, `nextAction: "probe"` and `canReport: true` through `SettingsProps`. Use `https://guide.example.org`, the SHA-256 of `generation 8` as its target and the SHA-256 of `HTML` as the expected artefact. Set the report's receipt one second after the probe start. Use that report as `lastReliable` and as the first and latest report of the sole incident, with count 1. Derive the incident ID from the SHA-256 of the target, a NUL delimiter and the probe start in Unix milliseconds. Render the responses on loopback and compose the comparisons with `scripts/capn.sh`.
