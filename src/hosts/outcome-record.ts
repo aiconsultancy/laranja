@@ -86,6 +86,10 @@ const sameRelease = (a: Release, b: Release) =>
   a.changeId === b.changeId &&
   a.release === b.release &&
   a.generation === b.generation;
+const sameServingRelease = (a: typeof State.Type, b: typeof State.Type) =>
+  a.generation === b.generation &&
+  a.current === b.current &&
+  a.currentEvidence === b.currentEvidence;
 const matches = (record: RecordedMeasurement, input: Measurement) =>
   record.observation.observedAt === input.observedAt &&
   record.observation.valueBasisPoints === input.valueBasisPoints;
@@ -262,8 +266,9 @@ export function outcomeRecords(
   const deliveryAccess = Effect.fn("outcome.deliveryAccess")(function* (
     action: Access,
   ) {
-    yield* releaseState();
+    const production = yield* releaseState();
     yield* access(action);
+    return production;
   });
   return {
     get: Effect.fn("outcome.get")(function* (raw: unknown) {
@@ -271,29 +276,39 @@ export function outcomeRecords(
       const release = yield* decodeRelease(raw).pipe(Effect.mapError(invalid));
       const current = yield* releaseState();
       const { record, key } = yield* locate(store, actor, scope, release);
-      const context =
-        record?.context ??
-        (yield* currentContext(store, actor, scope, current.state, release));
-      const acceptance = record
-        ? yield* read(store, key + "/acceptance", acceptanceCodec)
-        : null;
-      if (
-        record &&
-        acceptance &&
-        acceptance.acceptance.decidedAt < record.recordedAt
-      )
+      if (!record) {
+        const context = yield* currentContext(
+          store,
+          actor,
+          scope,
+          current.state,
+          release,
+        );
+        const confirmed = yield* deliveryAccess("read");
+        if (!sameServingRelease(current.state, confirmed.state))
+          return yield* conflict();
+        const assessment: typeof OutcomeAssessment.Type =
+          confirmed.servingBy === undefined ||
+          confirmed.servingBy >= context.metric.window.start
+            ? { status: "unknown", context, observation: null }
+            : yield* assessOutcome(context, null, yield* DateTime.now).pipe(
+                Effect.mapError(unavailable),
+              );
+        return { assessment, measurement: null };
+      }
+      const acceptance = yield* read(
+        store,
+        key + "/acceptance",
+        acceptanceCodec,
+      );
+      if (acceptance && acceptance.acceptance.decidedAt < record.recordedAt)
         return yield* unavailable();
-      const assessment: typeof OutcomeAssessment.Type =
-        !record &&
-        (current.servingBy === undefined ||
-          current.servingBy >= context.metric.window.start)
-          ? { status: "unknown", context, observation: null }
-          : yield* assessOutcome(
-              context,
-              record?.observation ?? null,
-              yield* DateTime.now,
-              acceptance ?? undefined,
-            ).pipe(Effect.mapError(unavailable));
+      const assessment = yield* assessOutcome(
+        record.context,
+        record.observation,
+        yield* DateTime.now,
+        acceptance ?? undefined,
+      ).pipe(Effect.mapError(unavailable));
       yield* deliveryAccess("read");
       return { assessment, measurement: record };
     }),
@@ -348,9 +363,7 @@ export function outcomeRecords(
       yield* access("record");
       const after = yield* releaseState();
       if (
-        after.state.generation === before.state.generation &&
-        after.state.current === before.state.current &&
-        after.state.currentEvidence === before.state.currentEvidence &&
+        sameServingRelease(after.state, before.state) &&
         after.servingBy === servingBy &&
         (yield* create(store, prior.key, measurementCodec, record))
       )

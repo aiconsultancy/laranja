@@ -33,7 +33,7 @@ import {
 } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
 import { records, rollbackRecovery, started } from "./journal.ts";
-import { type TrustedBindings } from "./migration.ts";
+import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
 import { platformProjection } from "./platform.ts";
 import {
@@ -432,8 +432,19 @@ const project = Effect.fnUntraced(function* (host: Host) {
 export const statusRequest = Effect.fnUntraced(function* (host: Host) {
   const { scope, serving, servingBy } = yield* readState(host, "provider");
   const actor = yield* reader(host, scope);
+  const activeWriter =
+    servingBy !== undefined &&
+    (yield* checkWriter(
+      host.ctx.storage.kv,
+      host.bindings,
+      host.request,
+      scope,
+    ).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    ));
   yield* actor.recheck;
-  if (servingBy === undefined) return json(serving);
+  if (servingBy === undefined || !activeWriter) return json(serving);
   return Response.json(serving, {
     headers: {
       "Cache-Control": "no-store",

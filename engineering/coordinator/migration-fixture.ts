@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 
 import { Clock, Effect, Schema } from "effect";
 
+import { releaseServingByHeader } from "../../src/hosts/environment-contract.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
@@ -13,7 +14,14 @@ import { history } from "./static-fixture.ts";
 
 type Fixture = Pick<
   Effect.Success<ReturnType<typeof access>>,
-  "html" | "bytes" | "target" | "put" | "post" | "recovery"
+  | "html"
+  | "bytes"
+  | "target"
+  | "put"
+  | "post"
+  | "recovery"
+  | "configure"
+  | "rules"
 >;
 
 export const rehearse = Effect.fnUntraced(function* (
@@ -22,7 +30,7 @@ export const rehearse = Effect.fnUntraced(function* (
   fixture: Fixture,
   pauseMode: "new" | "interrupted",
 ) {
-  const { target, post, put } = fixture;
+  const { target, post, put, configure, rules } = fixture;
   const { scope } = target;
   const { state, serving, retained: prior } = yield* history("admitted");
   const applied = yield* Schema.decodeEffect(Target)({
@@ -312,6 +320,28 @@ export const rehearse = Effect.fnUntraced(function* (
     previous: state.current,
     previousEvidence: state.currentEvidence,
   };
+  const scopedRules = {
+    ...rules,
+    policy: {
+      ...rules.policy,
+      changeScope: { organizationId: "example", projectId: "app" },
+    },
+  };
+  const checkStatus = Effect.fnUntraced(function* (
+    epoch: string,
+    stamped: boolean,
+  ) {
+    const response = yield* post(operator, {}, scope, epoch, "/_status");
+    expect(response.status).toBe(200);
+    expect(yield* Effect.promise<unknown>(() => response.json())).toEqual(
+      latest,
+    );
+    expect(response.headers.has(releaseServingByHeader)).toBe(stamped);
+  });
+  yield* configure(scopedRules);
+  yield* checkStatus("3", true);
+  yield* checkStatus("2", false);
+  yield* configure(rules);
   const expected = { writer: "pilot", epoch: 4, pointer: latest };
   expect((yield* move(restore)).status).toBe(409);
   yield* stageBundle(target.plan.release, fixture.html);
@@ -345,6 +375,8 @@ export const rehearse = Effect.fnUntraced(function* (
       "3",
     )).status,
   ).toBe(409);
+  yield* configure(scopedRules);
+  yield* checkStatus("3", false);
   const provider = yield* host.provider;
   const result = yield* Effect.promise(() =>
     provider.get(provider.idFromName(scope)).fetch("https://provider.test/"),

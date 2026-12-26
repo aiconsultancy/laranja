@@ -617,3 +617,55 @@ test("preserves authentication service unavailability", async () => {
     reason: "unavailable",
   });
 });
+
+test("refuses an unrecorded assessment superseded during the storage read", async () => {
+  const { env, send, promote, session } = studio();
+  await promote({ ...draft, changeId: "C-23" }, 0);
+  const { release } = await promote(draft, 1);
+  const outcomes = await session();
+  const original = env.STORE.get.bind(env.STORE);
+  env.STORE.get = async (key) => {
+    const item = await original(key);
+    if (key.startsWith("outcomes/")) {
+      const rolledBack = await send({
+        action: "rollback",
+        generation: release.generation,
+      });
+      expect(rolledBack.status).toBe(200);
+    }
+    return item;
+  };
+  await expect(Effect.runPromise(outcomes.get(release))).rejects.toMatchObject({
+    reason: "conflict",
+  });
+});
+
+test("uses the final serving time for an unfinished window with no measurement", async () => {
+  const { env, promote, session } = studio();
+  const { release } = await promote(
+    {
+      ...draft,
+      outcomeGoal: {
+        ...goal,
+        metric: { ...goal.metric, window: { ...window, end: epoch + hour } },
+      },
+    },
+    0,
+  );
+  const snapshot = await Effect.runPromise(
+    readProjectRelease(env.STORE, undefined),
+  );
+  let first = true;
+  const outcomes = await session(
+    owner,
+    Effect.sync(() => {
+      if (!first) return snapshot;
+      first = false;
+      return { state: snapshot.state };
+    }),
+  );
+  expect(await Effect.runPromise(outcomes.get(release))).toMatchObject({
+    assessment: { status: "pending" },
+    measurement: null,
+  });
+});
