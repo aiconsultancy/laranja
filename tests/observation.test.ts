@@ -83,11 +83,15 @@ test("an observation describes a verified artefact for a bounded time without ch
     Effect.gen(function* () {
       const { env, values } = fixture();
       const site = observation(env.STORE, yield* actor(), read);
-      expect((yield* site.get({})).reason).toBe("missing");
+      expect(yield* site.get({})).toMatchObject({
+        reason: "missing",
+        nextAction: "probe",
+      });
       yield* TestClock.setTime(100001);
       const input = probe(yield* site.get({}));
       const view = yield* site.report(input);
       expect(view.status).toBe("healthy");
+      expect(view.nextAction).toBe("none");
       const alias = observation(
         env.STORE,
         yield* actor("check", config, "https://other.example.com/p/"),
@@ -113,6 +117,13 @@ test("an observation describes a verified artefact for a bounded time without ch
       const expired = yield* site.get({});
       expect(expired.status).toBe("unknown");
       expect(expired.reason).toBe("expired");
+      expect(expired.nextAction).toBe("probe");
+      expect(Schema.is(ObservationView)({ ...expired, canReport: false })).toBe(
+        false,
+      );
+      expect(
+        Schema.is(ObservationView)({ ...expired, nextAction: "ask-verifier" }),
+      ).toBe(false);
       expect(expired.report).toBeUndefined();
       expect(expired.lastReliable).toEqual(view.report);
       expect(yield* denied(site.report(input))).toBe(409);
@@ -125,10 +136,14 @@ test("an observation describes a verified artefact for a bounded time without ch
         ),
       ).toBe(409);
       expect(
-        (yield* observation(env.STORE, yield* actor(), () =>
+        yield* observation(env.STORE, yield* actor(), () =>
           Effect.succeed(initialState),
-        ).get({})).reason,
-      ).toBe("not-deployed");
+        ).get({}),
+      ).toMatchObject({
+        reason: "not-deployed",
+        canReport: false,
+        nextAction: "check-release-status",
+      });
       for (const invalid of [{ extra: "x" }, 1, ["x"]])
         expect(Schema.is(ObservationQuery)(invalid)).toBe(false);
       for (const invalid of [
@@ -217,6 +232,7 @@ test("read, submit and current verifier permissions are independent and scoped t
       expect(yield* denied(viewer.report(input))).toBe(403);
       const invalid = yield* revoked.get({});
       expect(invalid.reason).toBe("revoked");
+      expect(invalid.nextAction).toBe("ask-verifier");
       expect(invalid.report).toBeUndefined();
       for (const recipient of [other, advanced]) {
         expect((yield* recipient.get({})).reason).toBe("missing");
@@ -575,20 +591,53 @@ test("rotating additional verifiers keep the first report of an open incident", 
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
-test("the authorised MCP verifier and production readers share the same measured failure until revocation", async () => {
+test("the dashboard, CLI endpoint and MCP share production evidence and permission-aware guidance", async () => {
   const { env, call, send, verified } = fixture();
   const { promote } = await verified("welcome", 0);
   expect((await send(promote)).status).toBe(200);
   env.ACCESS_POLICY = JSON.stringify(config);
-  const reader = () => call("/p/project", { name: "get_observation" });
+  const verifier = await sign("check");
+  const get = { name: "get_observation" };
+  const reader = () => call("/p/project", get);
   const decode = Schema.decodeUnknownSync(ObservationView, {
     onExcessProperty: "error",
   });
-  const {
-    target,
-    generation,
-    current: expected,
-  } = decode(await (await reader()).json());
+  const decodeMcp = Schema.decodeUnknownSync(
+    Schema.Struct({
+      result: Schema.Struct({ structuredContent: ObservationView }),
+    }),
+  );
+  const mcp = async (params: typeof get, token?: string) =>
+    decodeMcp(
+      await (
+        await call(
+          "/p/mcp",
+          { jsonrpc: "2.0", id: 2, method: "tools/call", params },
+          token,
+        )
+      ).json(),
+    ).result.structuredContent;
+  const missing = decode(await (await reader()).json());
+  expect(missing).toMatchObject({
+    reason: "missing",
+    nextAction: "ask-verifier",
+    canReport: false,
+  });
+  expect(await mcp(get)).toEqual(missing);
+  expect(await mcp(get, verifier)).toEqual({
+    ...missing,
+    canReport: true,
+    nextAction: "probe",
+  });
+  expect(await (await call("/p/settings")).text()).toContain(
+    "Ask an authorised verifier for a fresh check.",
+  );
+  const verifierPage = await (
+    await call("/p/settings", undefined, verifier)
+  ).text();
+  expect(verifierPage).toContain("<code>laranja observation probe</code>");
+  expect(verifierPage).not.toContain("Ask an authorised verifier");
+  const { target, generation, current: expected } = missing;
   const params = {
     name: "report_observation",
     arguments: {
@@ -600,17 +649,7 @@ test("the authorised MCP verifier and production readers share the same measured
     },
   };
   expect((await call("/p/project", params)).status).toBe(403);
-  const reply = await call(
-    "/p/mcp",
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params },
-    await sign("check"),
-  );
-  const body = Schema.decodeUnknownSync(
-    Schema.Struct({
-      result: Schema.Struct({ structuredContent: ObservationView }),
-    }),
-  )(await reply.json());
-  const measured = body.result.structuredContent;
+  const measured = await mcp(params, verifier);
   expect(measured.status).toBe("unhealthy");
   expect(measured.incidents).toHaveLength(1);
   expect(decode(await (await reader()).json())).toEqual({
@@ -629,6 +668,7 @@ test("the authorised MCP verifier and production readers share the same measured
   env.ACCESS_POLICY = JSON.stringify({ ...policy, changeScope: scope });
   const revokedView = decode(await (await reader()).json());
   expect(revokedView.reason).toBe("revoked");
+  expect(revokedView.nextAction).toBe("ask-verifier");
   expect(revokedView.incidents).toEqual([]);
   expect(revokedView.lastReliable).toBeUndefined();
   const revoked = await (await call("/p/settings")).text();

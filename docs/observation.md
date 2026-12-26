@@ -15,12 +15,20 @@ laranja observation probe --json
 
 The probe checks permission and reads the production target before fetching `/` and `/styles.css` without credentials. It rejects redirects, limits the combined files to 2 MiB and allows ten seconds for both requests. Successful responses and the optional stylesheet’s 404 must carry `X-Laranja-Generation` for the expected generation. The CLI submits the result once. Check the returned status even if the command succeeded.
 
-| Status | Meaning | Next step |
+The dashboard, CLI and MCP show the same current verdict and next action for the same caller. In the CLI and MCP response, read `reason`, `nextAction` and `canReport` together.
+
+| Status | Finding | `nextAction` |
 | --- | --- | --- |
-| Healthy | The verifier received exactly the expected HTML and optional CSS. | Check the intended outcome separately. |
-| Unhealthy | A request returned an HTTP error or served files produced a different digest. | Check the route and status code, or compare the digests. |
-| Unreachable | The verifier could not complete a measurement of the expected generation. | Check connectivity, the route and its generation, then probe again. |
-| Unknown | No deployed release or fresh trusted report is available. | Check the verifier’s access and request a fresh probe after deployment. |
+| Healthy | The verifier received exactly the expected HTML and optional CSS. | `none`. Assess the intended outcome separately. |
+| Unhealthy | A request returned an HTTP error. | `check-route`. Inspect the production route from an external network. |
+| Unhealthy | The served files have a different digest. | `check-release`. Compare the expected and served digests. |
+| Unreachable | The verifier could not confirm what the expected generation served. | `check-route`. Inspect the production route from an external network. |
+| Unknown | No production release exists. | `check-release-status`. Read release status with `laranja status`. |
+| Unknown | The report is missing, expired or from a verifier who lost permission. | `probe` if you can report, otherwise `ask-verifier`. |
+
+For a route failure, check the public route and Access policy. After a repair, an authorised verifier must probe again to confirm recovery.
+
+Use the next action to investigate the current observation. Release and rollback decisions continue through the existing protected release controls.
 
 ## Integrate a verifier
 
@@ -45,3 +53,9 @@ One conditional write to the R2 journal under `observation-journals/` retains ob
 ## Production release evidence
 
 A [coordinator observer](../engineering/coordinator/README.md#independent-production-observation) uses a separate service identity with no team grants, verifier role or runner role. The gateway returns `X-Laranja-Generation` on production HTML and stylesheet responses, including an absent optional stylesheet. The external probe checks this value on both responses before comparing the bundle digest. This distinguishes a rollback from an older route serving the same content. Preview URLs omit the header. The dashboard’s project check remains separate and cannot settle a release.
+
+## Release the observation contract
+
+Ship the gateway, CLI and MCP client from the same revision. An empty environment and a missing, expired or revoked report for a reader use new action names. Mixed revisions can reject these replies during decoding. A decoding error leaves health unknown.
+
+The [standard rolling update](gateway-updates.md) requires compatible contracts, so exclude this change from that path. For a controlled installation, pause observation submissions and drain clients before switching the gateway and replacing the clients. Check the same reader and verifier views through all three clients before resuming probes. If checks fail, keep submissions paused and restore the matching gateway and clients together. Keep the independent recovery CLI and receipt available throughout.
