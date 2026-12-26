@@ -99,9 +99,12 @@ export const rehearse = Effect.fnUntraced(function* (
   const stageOrder = Effect.fnUntraced(function* (
     instruction: unknown,
     suffix = "",
+    prefix = "",
   ) {
     const text =
-      (yield* encode({ operator, instruction, target: selected })) + suffix;
+      prefix +
+      (yield* encode({ operator, instruction, target: selected })) +
+      suffix;
     const control = yield* host.control;
     yield* Effect.promise(() => control.put(scope + "/handover", text));
     return createHash("sha256").update(text, "utf8").digest("hex");
@@ -158,6 +161,8 @@ export const rehearse = Effect.fnUntraced(function* (
   expect((yield* submit(operator, firstPin.toUpperCase())).status).toBe(403);
   expect((yield* submit(operator, firstPin.slice(1))).status).toBe(403);
   expect((yield* submit(operator, firstPin, firstPin)).status).toBe(403);
+  yield* stageOrder(firstImport, "", "\uFEFF");
+  expect((yield* submit(operator, firstPin)).status).toBe(409);
   yield* stageOrder(firstImport, "\n");
   expect((yield* submit(operator, firstPin)).status).toBe(409);
   expect((yield* move(pause)).status).toBe(409);
