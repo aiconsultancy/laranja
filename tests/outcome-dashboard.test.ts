@@ -200,3 +200,26 @@ test("the outcome page can show the maximum supported window date", async () => 
   expect(html).toContain("+275760-09-13 00:00:00 UTC");
   expect(html).not.toContain("<form");
 });
+
+test("a measurement form opened before a production change cannot record against either release", async () => {
+  const { env, promote, values } = studio();
+  const first = await promote(draft, 0);
+  const oldPath = pathFor(first.release);
+  const page = await requestOutcome(env, route);
+  expect(await page.text()).toContain(
+    `action="${oldPath.replaceAll("&", "&amp;")}"`,
+  );
+
+  const next = await promote({ ...draft, changeId: "C-25" }, 1);
+  const snapshot = new Map(values);
+  const submitted = await requestOutcome(env, oldPath, owner, [
+    ["action", "record"],
+    ["observedAt", new Date(window.end).toISOString().slice(0, -1)],
+    ["percent", "52.00"],
+  ]);
+  expect(submitted.status).toBe(404);
+  expect(values).toEqual(snapshot);
+  const current = await requestOutcome(env, pathFor(next.release));
+  expect(current.status).toBe(200);
+  expect(await current.text()).toContain('name="action" value="record"');
+});
