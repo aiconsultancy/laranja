@@ -110,6 +110,43 @@ temporary Worker and check the pilot again. Stop on concurrent changes.
 A staged provider without an applied acknowledgement can return 503 before
 authorisation, so complete this check before staging the provider.
 
+## Nominated Admin channel
+
+Use the reviewed, digest-checking coordinator build. Keep the one-time
+[Admin relay](admin-channel.ts) separate from the gateway and the workload.
+Before each step, the operator verifies the serving generation, retained
+proof, desired records, origin and the exact instruction. Store the order
+as canonical UTF-8 JSON without a BOM under `<scope>/handover` in CONTROL.
+Record its R2 version. Keep exclusive control through cleanup and use
+conditional writes. Set short-lived rules for the nominated direct human
+Admin and the independent observer. Never grant the observer a release role.
+
+Pin the temporary Worker to the verified external TrustedHost namespace
+(`ENVIRONMENTS`), `ENVIRONMENT_SCOPE`, `SITE_ORIGIN` and `ORDER_DIGEST`
+(lowercase SHA-256 of that exact order text). Use only the exact
+`/p/coordinator-admin` route behind the same Access application. Disable
+workers.dev, preview URLs, logging and other triggers. Verify the binding,
+deployed versions and anonymous redirect. Remove the route and Worker after
+the step. Do not carry the relay into the next order.
+
+The nominated Admin must independently check the step, environment, epoch,
+operator, target and digest. Use a private terminal with their own Access
+login. Do not share sessions, print assertions or enable verbose traces.
+
+~~~sh
+cloudflared access curl "$site/p/coordinator-admin" -X POST -H "X-Laranja-Order: $digest"
+~~~
+
+The relay accepts no browser commands or supplied snapshot. The coordinator
+checks the order digest, caller and grants again. Compare the receipt with the
+reviewed pointer and expected writer and epoch. Import returns pilot at 1,
+Pause returns paused at 2 and Activate returns coordinator at 3. A receipt can
+be historical. Verify the fence, serving bytes and actual writer independently
+before proceeding. A missing or unexpected response means the outcome is
+unknown, including a failed recheck after a write. Reconcile before retrying
+the identical instruction. Never advance on a timeout or enable both writers.
+Retire only the exact temporary order and grants after checking their versions.
+
 ## Writer handover
 
 Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.

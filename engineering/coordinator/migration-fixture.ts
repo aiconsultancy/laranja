@@ -1,4 +1,5 @@
 import { expect } from "bun:test";
+import { createHash } from "node:crypto";
 
 import { Clock, Effect, Schema } from "effect";
 
@@ -95,33 +96,45 @@ export const rehearse = Effect.fnUntraced(function* (
   const runner = "service:runner.access";
   const observer = "service:observer.access";
   let selected: typeof Target.Type = earlier;
-  const move = Effect.fnUntraced(function* (
+  const stageOrder = Effect.fnUntraced(function* (
     instruction: unknown,
-    who: string = operator,
+    suffix = "",
   ) {
-    yield* put(scope + "/handover", {
-      operator,
-      instruction,
-      target: selected,
-    });
+    const text =
+      (yield* encode({ operator, instruction, target: selected })) + suffix;
+    const control = yield* host.control;
+    yield* Effect.promise(() => control.put(scope + "/handover", text));
+    return createHash("sha256").update(text, "utf8").digest("hex");
+  });
+  const submit = Effect.fnUntraced(function* (who: string, ...pins: string[]) {
     const assertion = yield* keys.token(who);
+    const headers = new Headers({ "Cf-Access-Jwt-Assertion": assertion });
+    for (const pin of pins) headers.append("X-Laranja-Order", pin);
     return yield* host.request(
       scope,
       new Request("https://coordinator.test/_handover", {
         method: "POST",
-        headers: { "Cf-Access-Jwt-Assertion": assertion },
+        headers,
       }),
     );
+  });
+  const move = Effect.fnUntraced(function* (
+    instruction: unknown,
+    who: string = operator,
+  ) {
+    return yield* submit(who, yield* stageOrder(instruction));
   });
   const step = Effect.fnUntraced(function* (
     instruction: unknown,
     expected: object,
   ) {
-    const response = yield* move(instruction);
+    const pin = yield* stageOrder(instruction);
+    const response = yield* submit(operator, pin);
     expect(response.status).toBe(200);
     expect(yield* Effect.promise<unknown>(() => response.json())).toMatchObject(
       expected,
     );
+    return pin;
   });
   const request = (epoch: string) =>
     post(agent, { action: "Request", target }, scope, epoch);
@@ -134,10 +147,25 @@ export const rehearse = Effect.fnUntraced(function* (
     const text = yield* Effect.promise(() => entry.text());
     return { text, version: entry.version };
   });
-  yield* step(
-    { _tag: "Import", scope, original: first, expected: first },
-    { writer: "pilot", epoch: 1, pointer: first },
-  );
+  const firstImport = {
+    _tag: "Import",
+    scope,
+    original: first,
+    expected: first,
+  };
+  const firstPin = yield* stageOrder(firstImport);
+  expect((yield* submit(operator)).status).toBe(403);
+  expect((yield* submit(operator, firstPin.toUpperCase())).status).toBe(403);
+  expect((yield* submit(operator, firstPin.slice(1))).status).toBe(403);
+  expect((yield* submit(operator, firstPin, firstPin)).status).toBe(403);
+  yield* stageOrder(firstImport, "\n");
+  expect((yield* submit(operator, firstPin)).status).toBe(409);
+  expect((yield* move(pause)).status).toBe(409);
+  expect(yield* readRelease).toEqual({
+    text: bytes,
+    version: firstWrite.version,
+  });
+  yield* step(firstImport, { writer: "pilot", epoch: 1, pointer: first });
   // A final in-flight pilot write wins before its former ETag can be fenced.
   const old = yield* Effect.promise(() =>
     bucket.put("release", original, {
@@ -200,8 +228,11 @@ export const rehearse = Effect.fnUntraced(function* (
     ),
   ).toBeNull();
   yield* host.restart;
-  yield* step(pause, paused);
+  const pausePin = yield* step(pause, paused);
   expect(yield* readRelease).toEqual(fenced);
+  yield* stageOrder(activate);
+  expect((yield* submit(operator, pausePin)).status).toBe(409);
+  expect((yield* request("3")).status).toBe(409);
   yield* step(activate, { writer: "coordinator", epoch: 3 });
   expect((yield* request("2")).status).toBe(409);
   const activeStore = yield* host.bucket;
