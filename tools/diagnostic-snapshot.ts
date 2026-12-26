@@ -344,7 +344,9 @@ function summarize(document: unknown) {
     serving: serving ?? null,
     capturedAt,
     firstFailure:
-      failures.find(({ release }) => sameRelease(candidate, release)) ?? null,
+      failures.find(
+        ({ signal }) => signal.kind !== "route" || signal.route === "candidate",
+      ) ?? null,
     observations,
     possibleCauses: [...possibleCauses],
     unavailableSources,

@@ -376,6 +376,63 @@ test("a complete capture can report a serving failure independently of the candi
   });
 });
 
+test("a failed serving probe cannot attribute a failure to a candidate sharing its release", async () => {
+  const output = await inspect({
+    ...withSources({
+      routes: captured([
+        { ...candidateRoute, status: 200, outcome: "success" },
+        {
+          ...servingRoute,
+          release: candidate,
+          status: 500,
+          outcome: "unknown",
+        },
+      ]),
+    }),
+    serving: candidate,
+  });
+  expect(output).toMatchObject({
+    firstFailure: null,
+    observations: [
+      {
+        release: candidate,
+        signal: { route: "candidate" },
+        assessment: "inconclusive",
+      },
+      {
+        release: candidate,
+        signal: { route: "serving" },
+        assessment: "failure",
+      },
+    ],
+  });
+});
+
+test("an earlier failed serving probe cannot displace the candidate's first failure", async () => {
+  const output = await inspect({
+    ...withSources({
+      routes: captured([
+        {
+          ...servingRoute,
+          at: ago(51_000),
+          release: candidate,
+          status: 500,
+          outcome: "unknown",
+        },
+        candidateRoute,
+      ]),
+    }),
+    serving: candidate,
+  });
+  expect(output).toMatchObject({
+    firstFailure: {
+      release: candidate,
+      signal: { route: "candidate", status: 503 },
+      firstAt: candidateRoute.at,
+    },
+  });
+});
+
 test("old records and records later than their collection are omitted", async () => {
   const output = await inspect(
     withSources({
