@@ -27,9 +27,12 @@ const read = Effect.fn("probe.read")(function* <E, F>(
   optional = false,
 ) {
   const response = yield* client.get(url);
+  const servedGeneration = response.headers?.["x-laranja-generation"];
+  const confirmsContent =
+    response.status === 200 || (optional && response.status === 404);
   if (
-    (response.status === 200 || (optional && response.status === 404)) &&
-    response.headers?.["x-laranja-generation"] !== String(generation)
+    (confirmsContent || servedGeneration !== undefined) &&
+    servedGeneration !== String(generation)
   )
     return yield* unavailable();
   if (response.status !== 200) return response.status;

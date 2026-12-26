@@ -9,6 +9,7 @@ import type { Store } from "./store.ts";
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 const lifetime = 60_000;
 const maxIncidents = 10;
+const maxParticipants = 4;
 const maxJournalBytes = 24 * 1024;
 const digest = Ticket.fields.artifactDigest;
 const target = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
@@ -121,18 +122,51 @@ const incidents = Schema.Array(Incident).check(
 const reliableReport = reportSchema.check(
   Schema.makeFilter(({ result }) => result.kind !== "unreachable"),
 );
+const participants = Schema.Array(Principal).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(maxParticipants),
+);
+const recordedIncident = Schema.Struct({
+  incident: Incident,
+  participants,
+}).check(
+  Schema.makeFilter(
+    ({ incident, participants }) =>
+      new Set(participants).size === participants.length &&
+      participants.includes(incident.first.verifier) &&
+      participants.includes(incident.latest.verifier),
+  ),
+);
 const journalSchema = Schema.Struct({
   latest: reportSchema,
   lastReliable: Schema.optionalKey(reliableReport),
-  incidents,
+  incidents: Schema.Array(recordedIncident).check(
+    Schema.isMaxLength(maxIncidents),
+  ),
 });
 type Journal = typeof journalSchema.Type;
 
-function record(latest: Report, previous: Journal | undefined): Journal {
+function trustedEpisode(
+  prior: typeof recordedIncident.Type | undefined,
+  latest: Report,
+  actor: Actor,
+) {
+  return prior &&
+    !prior.incident.recovered &&
+    sameTarget(prior.incident.first, latest) &&
+    prior.participants.every(actor.canObserve)
+    ? prior
+    : undefined;
+}
+
+function record(
+  latest: Report,
+  previous: Journal | undefined,
+  actor: Actor,
+): Journal {
   const retained = previous?.incidents ?? [];
-  const [incident, ...history] = retained;
-  const open =
-    incident && !incident.recovered && sameTarget(incident.first, latest);
+  const [prior, ...history] = retained;
+  const open = trustedEpisode(prior, latest, actor);
   const lastReliable =
     latest.result.kind === "unreachable" ? previous?.lastReliable : latest;
   const journal = {
@@ -142,18 +176,39 @@ function record(latest: Report, previous: Journal | undefined): Journal {
   if (interpret(latest) === "matched")
     return {
       ...journal,
-      incidents: open
-        ? [{ ...incident, recovered: latest }, ...history]
-        : retained,
+      incidents: retained.map((episode) =>
+        trustedEpisode(episode, latest, actor)
+          ? { ...episode, incident: { ...episode.incident, recovered: latest } }
+          : episode,
+      ),
     };
-  const failure = open
-    ? { ...incident, latest, count: incident.count + 1 }
-    : { id: incidentKey(latest), first: latest, latest, count: 1 };
+  const participants = [
+    ...new Set([...(open?.participants ?? []), latest.verifier]),
+  ];
+  if (open && participants.length <= maxParticipants)
+    return {
+      ...journal,
+      incidents: [
+        {
+          incident: {
+            ...open.incident,
+            latest,
+            count: open.incident.count + 1,
+          },
+          participants,
+        },
+        ...history,
+      ],
+    };
   return {
     ...journal,
-    incidents: open
-      ? [failure, ...history]
-      : [failure, ...retained.slice(0, maxIncidents - 1)],
+    incidents: [
+      {
+        incident: { id: incidentKey(latest), first: latest, latest, count: 1 },
+        participants: [latest.verifier],
+      },
+      ...retained.slice(0, maxIncidents - 1),
+    ],
   };
 }
 
@@ -210,7 +265,11 @@ export const ObservationView = Schema.Struct({
         incidents.length === 0 &&
         reason === "not-deployed"
       );
-    if (generation === 0 || !historyMatches(view, view)) return false;
+    if (
+      generation === 0 ||
+      !historyMatches(view, view.lastReliable, view.incidents)
+    )
+      return false;
     if (!report)
       return (
         reason === "missing" || reason === "expired" || reason === "revoked"
@@ -221,7 +280,8 @@ export const ObservationView = Schema.Struct({
 
 function historyMatches(
   snapshot: TargetSnapshot,
-  { lastReliable, incidents }: Pick<Journal, "lastReliable" | "incidents">,
+  lastReliable: Report | undefined,
+  incidents: typeof ObservationView.Type.incidents,
 ) {
   const belongs = (report: Report) =>
     report.generation < snapshot.generation || sameTarget(snapshot, report);
@@ -235,7 +295,11 @@ const reject = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 const unavailable = () => reject(503);
 const conflict = () => reject(409);
-const stored = Schema.fromJsonString(journalSchema);
+const Pending = Schema.Struct({
+  committed: Schema.optionalKey(journalSchema),
+  pending: reportSchema,
+});
+const stored = Schema.fromJsonString(Schema.Union([journalSchema, Pending]));
 
 function journalConflict(
   snapshot: TargetSnapshot,
@@ -252,17 +316,23 @@ function journalConflict(
     !scoped(latest) ||
     (latest.generation === snapshot.generation &&
       !sameTarget(snapshot, latest)) ||
-    !historyMatches(latest, journal) ||
+    !historyMatches(
+      latest,
+      lastReliable,
+      incidents.map(({ incident }) => incident),
+    ) ||
     (lastReliable && !scoped(lastReliable)) ||
-    !incidents.every(({ first }) => scoped(first))
+    !incidents.every(({ incident }) => scoped(incident.first))
   )
     return unavailable();
   return undefined;
 }
-const load = Effect.fn("observation.load")(function* (
-  store: Store,
-  key: string,
-) {
+type JournalAddress = { readonly store: Store; readonly key: string };
+
+const load = Effect.fn("observation.load")(function* ({
+  store,
+  key,
+}: JournalAddress) {
   const item = yield* Effect.tryPromise({
     try: () => store.get(key),
     catch: unavailable,
@@ -273,43 +343,70 @@ const load = Effect.fn("observation.load")(function* (
     try: () => item.text(),
     catch: unavailable,
   });
-  const journal = yield* Schema.decodeEffect(stored)(raw, {
+  const slot = yield* Schema.decodeEffect(stored)(raw, {
     onExcessProperty: "error",
   }).pipe(Effect.mapError(unavailable));
-  return { journal, etag: item.etag };
+  return {
+    journal: "pending" in slot ? slot.committed : slot,
+    etag: item.etag,
+  };
 });
 
-const save = Effect.fn("observation.save")(function* (
-  store: Store,
-  key: string,
-  actor: Actor,
-  previous: Effect.Success<ReturnType<typeof load>>,
-  input: typeof ObservationInput.Type,
+const put = Effect.fn("observation.put")(function* (
+  { store, key }: JournalAddress,
+  slot: typeof stored.Type,
+  etag: string | undefined,
 ) {
-  const time = receivedAt.make((yield* DateTime.now).epochMilliseconds);
-  if (
-    !fresh(input.measuredAt, time) ||
-    (previous &&
-      sameTarget(previous.journal.latest, input) &&
-      input.measuredAt <= previous.journal.latest.measuredAt)
-  )
-    return yield* Effect.fail(conflict());
-  const report = { ...input, receivedAt: time, verifier: actor.principal };
-  const journal = record(report, previous?.journal);
-  const value = yield* Schema.encodeEffect(stored)(journal).pipe(
+  const value = yield* Schema.encodeEffect(stored)(slot).pipe(
     Effect.mapError(unavailable),
   );
-  if (value.length > maxJournalBytes) return yield* Effect.fail(unavailable());
+  if (new TextEncoder().encode(value).byteLength > maxJournalBytes)
+    return yield* Effect.fail(unavailable());
   const saved = yield* Effect.tryPromise({
     try: () =>
       store.put(key, value, {
-        onlyIf: previous
-          ? { etagMatches: previous.etag }
-          : { etagDoesNotMatch: "*" },
+        onlyIf:
+          etag === undefined
+            ? { etagDoesNotMatch: "*" }
+            : { etagMatches: etag },
       }),
     catch: unavailable,
   });
   if (!saved) return yield* Effect.fail(conflict());
+  return saved.etag;
+});
+
+const save = Effect.fn("observation.save")(function* (
+  address: JournalAddress,
+  actor: Actor,
+  previous: Effect.Success<ReturnType<typeof load>>,
+  input: typeof ObservationInput.Type,
+  validateRelease: Effect.Effect<void, Response>,
+) {
+  const time = receivedAt.make((yield* DateTime.now).epochMilliseconds);
+  const committed = previous?.journal;
+  if (
+    !fresh(input.measuredAt, time) ||
+    (committed &&
+      sameTarget(committed.latest, input) &&
+      input.measuredAt <= committed.latest.measuredAt)
+  )
+    return yield* Effect.fail(conflict());
+  const report = { ...input, receivedAt: time, verifier: actor.principal };
+  const journal = record(report, committed, actor);
+  // Readers use only the committed journal while this sample is pending.
+  const staged = yield* put(
+    address,
+    {
+      ...(committed ? { committed } : {}),
+      pending: report,
+    },
+    previous?.etag,
+  );
+  // Accept the sample for the release seen here. Losing the final CAS or
+  // failing validation cannot change any committed evidence.
+  yield* validateRelease;
+  yield* put(address, journal, staged);
   return journal;
 });
 
@@ -324,9 +421,16 @@ function history(
   const lastReliable = journal?.lastReliable;
   return {
     ...(lastReliable && trusted(lastReliable) ? { lastReliable } : {}),
-    incidents: (journal?.incidents ?? []).filter(
-      ({ first, latest, recovered }) =>
-        trusted(first) && trusted(latest) && (!recovered || trusted(recovered)),
+    incidents: (journal?.incidents ?? []).flatMap(
+      ({ incident, participants }) => {
+        const { first, latest, recovered } = incident;
+        return participants.every(actor.canObserve) &&
+          trusted(first) &&
+          trusted(latest) &&
+          (!recovered || trusted(recovered))
+          ? [incident]
+          : [];
+      },
     ),
   };
 }
@@ -397,17 +501,21 @@ export function observation(
         reason: "not-deployed",
         incidents: [],
       };
-    const key = "observation-journals/" + hash(namespace.join("\0"));
-    const previous = yield* load(store, key);
+    const address = {
+      store,
+      key: "observation-journals/" + hash(namespace.join("\0")),
+    };
+    const previous = yield* load(address);
     const invalid = journalConflict(snapshot, targetFor, previous?.journal);
     if (invalid) return yield* Effect.fail(invalid);
+    const confirmRelease = Effect.suspend(readState).pipe(
+      Effect.filterOrFail((state) => matches(snapshot, state), conflict),
+      Effect.asVoid,
+    );
     const journal = input
-      ? yield* save(store, key, actor, previous, input)
+      ? yield* save(address, actor, previous, input, confirmRelease)
       : previous?.journal;
-    // A racing release may leave a report for the previous target. Never
-    // show it as proof for the new generation, even after rollback to its bytes.
-    if (!matches(snapshot, yield* readState()))
-      return yield* Effect.fail(conflict());
+    if (!input) yield* confirmRelease;
     const now = yield* DateTime.now;
     const evidence = visible(actor, snapshot, journal?.latest, now);
     return {

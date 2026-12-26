@@ -10,5 +10,5 @@ export interface Store {
     key: string,
     value: string,
     options: { onlyIf: { etagMatches: string } | { etagDoesNotMatch: "*" } },
-  ): Promise<unknown>;
+  ): Promise<{ etag: string } | null>;
 }

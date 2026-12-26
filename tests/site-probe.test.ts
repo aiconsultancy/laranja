@@ -78,9 +78,18 @@ test("a missing page, upstream failure and lost observation have distinct report
         view,
       );
       expect(failedCss.result.kind).toBe("failed");
+      const headerless = yield* probeSite(
+        {
+          get: () => Effect.succeed({ status: 503, stream: Stream.make(html) }),
+        },
+        origin,
+        view,
+      );
+      expect(headerless.result.kind).toBe("failed");
       for (const reply of [
         response(302, html),
         response(200, html, "2"),
+        response(503, html, "2"),
         Effect.fail("network"),
         response(200, new Uint8Array(2 * 1024 * 1024 + 1)),
         Effect.succeed({

@@ -358,7 +358,8 @@ test("the scoped journal keeps ten incident episodes in one bounded record", () 
   Effect.runPromise(
     Effect.gen(function* () {
       const { env, values } = fixture();
-      const site = observation(env.STORE, yield* actor(), read);
+      const signer = yield* actor();
+      const site = observation(env.STORE, signer, read);
       const current = yield* site.get({});
       yield* TestClock.setTime(101000);
       for (let index = 0; index < 12; index += 1) {
@@ -381,6 +382,27 @@ test("the scoped journal keeps ten incident episodes in one bounded record", () 
         view.incidents.every(({ recovered }) => recovered !== undefined),
       ).toBe(true);
       expect(values.size).toBe(1);
+      let release = deployed;
+      const changing = observation(
+        {
+          ...env.STORE,
+          put: (...args) => {
+            release = next;
+            return env.STORE.put(...args);
+          },
+        },
+        signer,
+        () => Effect.succeed(release),
+      );
+      expect(
+        yield* denied(
+          changing.report({
+            ...probe(current, 100024),
+            result: { kind: "unreachable" },
+          }),
+        ),
+      ).toBe(409);
+      expect((yield* changing.get({})).incidents).toEqual(view.incidents);
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
@@ -408,12 +430,104 @@ test("contention and release changes during a report cannot produce a current he
         () => Effect.succeed(release),
       );
       yield* TestClock.setTime(100001);
-      const input = probe(yield* site.get({}));
-      expect(yield* denied(race.report(input))).toBe(409);
-      expect(yield* denied(changing.report(input))).toBe(409);
-      expect((yield* changing.get({})).reason).toBe("missing");
+      const view = yield* site.get({});
+      const failure = yield* site.report(
+        yield* Schema.decodeEffect(ObservationInput)({
+          ...probe(view),
+          result: { kind: "failed", status: 503 },
+        }),
+      );
+      const recovery = probe(view, 100001);
+      expect(yield* denied(race.report(recovery))).toBe(409);
+      let writes = 0;
+      const lost = observation(
+        {
+          ...env.STORE,
+          put: (...args) =>
+            ++writes === 1 ? env.STORE.put(...args) : Promise.resolve(null),
+        },
+        signer,
+        read,
+      );
+      expect(yield* denied(lost.report(recovery))).toBe(409);
+      expect(yield* site.get({})).toEqual(failure);
+      expect(yield* denied(changing.report(recovery))).toBe(409);
+      const current = yield* changing.get({});
+      expect(current.reason).toBe("missing");
+      expect(current.lastReliable).toEqual(failure.lastReliable);
+      expect(current.incidents).toEqual(failure.incidents);
       for (const key of values.keys()) values.set(key, "{}");
       expect(yield* denied(site.get({}))).toBe(503);
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("revoking an intermediate verifier hides its incident count and a newly trusted report stays visible", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env } = fixture();
+      const shared = {
+        ...config,
+        verifiers: ["user:check", "user:peer"],
+        members: [...config.members, { principal: "user:peer", team: "build" }],
+      };
+      const site = observation(env.STORE, yield* actor("check", shared), read);
+      const peer = observation(env.STORE, yield* actor("peer", shared), read);
+      yield* TestClock.setTime(100004);
+      const view = yield* site.get({});
+      const failure = (measuredAt: number) => ({
+        ...probe(view, measuredAt),
+        result: { kind: "unreachable" } as const,
+      });
+      const first = yield* site.report(failure(100000));
+      yield* peer.report(failure(100001));
+      const latest = yield* site.report(failure(100002));
+      expect(latest.incidents.map(({ count }) => count)).toEqual([3]);
+      const revoked = observation(env.STORE, yield* actor(), read);
+      expect((yield* revoked.get({})).incidents).toEqual([]);
+      const newFailure = yield* revoked.report(failure(100003));
+      expect(newFailure.incidents.map(({ count }) => count)).toEqual([1]);
+      expect(newFailure.incidents[0]?.id).not.toBe(first.incidents[0]?.id);
+      expect((yield* site.get({})).incidents.map(({ count }) => count)).toEqual(
+        [1, 3],
+      );
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("an additional verifier starts a bounded episode without losing the previous one", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env } = fixture();
+      const names = ["check", "second", "third", "fourth", "fifth"];
+      const verifiers = names.map((name) => "user:" + name);
+      const shared = {
+        ...config,
+        verifiers,
+        members: [
+          ...config.members,
+          ...verifiers.map((principal) => ({ principal, team: "build" })),
+        ],
+      };
+      const site = observation(env.STORE, yield* actor("check", shared), read);
+      yield* TestClock.setTime(100006);
+      const view = yield* site.get({});
+      for (const [index, name] of names.entries()) {
+        const verifier = observation(
+          env.STORE,
+          yield* actor(name, shared),
+          read,
+        );
+        yield* verifier.report({
+          ...probe(view, 100000 + index),
+          result: { kind: "unreachable" },
+        });
+      }
+      const incidents = (yield* site.get({})).incidents;
+      expect(incidents.map(({ count }) => count)).toEqual([1, 4]);
+      const recovery = yield* site.report(probe(view, 100005));
+      expect(recovery.incidents.map(({ recovered }) => recovered)).toEqual([
+        recovery.report,
+        recovery.report,
+      ]);
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
