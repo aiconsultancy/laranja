@@ -1,14 +1,22 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
 import { environmentBinding } from "../src/hosts/environment-binding.ts";
 import { releaseServingByHeader } from "../src/hosts/environment-contract.ts";
 import { outcomeRecords } from "../src/hosts/outcome-record.ts";
 import { readProjectRelease } from "../src/hosts/production-release.ts";
+import { isProjectCommand } from "../src/hosts/project-cli.ts";
 import { Proposal } from "../src/preview-plan/index.ts";
 import { State } from "../src/release/index.ts";
+import {
+  acceptOutcome,
+  getOutcome,
+  mcpOutcome,
+  outcomeClients,
+  recordOutcome,
+} from "./outcome-client-fixture.ts";
 import {
   draft,
   epoch,
@@ -21,10 +29,217 @@ import {
   studio,
   window,
 } from "./outcome-studio-fixture.ts";
-import { authorize, owner, worker } from "./site-fixture.ts";
+import { authorize, owner, sign, worker } from "./site-fixture.ts";
 
 const outcomeKeys = (values: ReadonlyMap<string, string>) =>
   Array.from(values.keys()).filter((key) => key.startsWith("outcomes/"));
+
+test("the signed outcome operators agree on C-24 and retain its acceptance after rollback", async () => {
+  const site = studio();
+  const client = outcomeClients(site);
+  const previous = await site.promote({ ...draft, changeId: "C-23" }, 0);
+  const { release, receipt } = await site.promote(draft, 1);
+  expect(isProjectCommand("outcome")).toBe(true);
+  const initial = await client.project(getOutcome, release, publisher);
+  expect(initial.status).toBe(200);
+  expect(initial.headers.get("Cache-Control")).toBe("no-store");
+  const view: unknown = await initial.json();
+  expect(view).toMatchObject({
+    assessment: { status: "unknown" },
+    measurement: null,
+    canRecord: true,
+    canAccept: false,
+  });
+  expect(mcpOutcome(await client.mcp(getOutcome, release, publisher))).toEqual(
+    view,
+  );
+  expect(await client.cli("get", release, publisher, false)).toEqual(
+    Result.succeed(view),
+  );
+
+  const input = { ...release, observedAt: window.end, valueBasisPoints: 5_200 };
+  const recorded = await client.cli("record", input, publisher);
+  expect(recorded).toMatchObject({
+    _tag: "Success",
+    success: {
+      context: {
+        owner: draft.owner,
+        pin: {
+          ...release,
+          version: draft.version,
+          revision: receipt.head,
+          proposalDigest: receipt.proposalDigest,
+        },
+      },
+      observation: {
+        observedAt: input.observedAt,
+        valueBasisPoints: input.valueBasisPoints,
+      },
+      recordedBy: "service:bot.access",
+    },
+  });
+  expect(recorded).toEqual(
+    Result.succeed(
+      mcpOutcome(await client.mcp(recordOutcome, input, publisher)),
+    ),
+  );
+  const before = mcpOutcome(await client.mcp(getOutcome, release));
+  expect(before).toMatchObject({
+    assessment: {
+      status: "missed",
+      percentagePointChange: 2,
+      relativePercent: { numerator: 4, denominator: 1 },
+    },
+    canRecord: false,
+    canAccept: true,
+  });
+  expect(
+    mcpOutcome(await client.mcp(getOutcome, release, reader)),
+  ).toMatchObject({ canRecord: false, canAccept: false });
+  const rollback = await site.send({
+    action: "rollback",
+    generation: release.generation,
+  });
+  expect(rollback.status).toBe(200);
+  expect(await rollback.json()).toMatchObject({
+    current: previous.release.release,
+  });
+  const decision = {
+    ...input,
+    reason: "Keep the release and investigate the remaining drop-off",
+  };
+  const accepted = mcpOutcome(await client.mcp(acceptOutcome, decision));
+  expect(accepted).toMatchObject({
+    acceptance: { actor: "user:owner", reason: decision.reason },
+  });
+  expect(await client.cli("accept", decision)).toEqual(
+    Result.succeed(accepted),
+  );
+  expect(
+    await client.mcp(acceptOutcome, decision, await sign("approver")),
+  ).toMatchObject({ error: { code: -32009 } });
+  const saved = await client.project(getOutcome, release, reader);
+  expect(saved.status).toBe(200);
+  const retained: unknown = await saved.json();
+  expect(retained).toMatchObject({
+    assessment: {
+      status: "missed",
+      percentagePointChange: 2,
+      relativePercent: { numerator: 4, denominator: 1 },
+      acceptance: { actor: "user:owner", reason: decision.reason },
+    },
+    canRecord: false,
+    canAccept: false,
+  });
+  expect(mcpOutcome(await client.mcp(getOutcome, release, reader))).toEqual(
+    retained,
+  );
+  expect(await client.cli("get", release, reader)).toEqual(
+    Result.succeed(retained),
+  );
+  expect(outcomeKeys(site.values)).toHaveLength(2);
+});
+
+test("outcome tools enforce production and preview grants and preserve operation errors", async () => {
+  const site = studio();
+  const client = outcomeClients(site);
+  const { release } = await site.promote(draft, 0);
+  const previewOnly = await sign("reader");
+  const productionOnly = await sign("prod-only");
+  site.env.ACCESS_POLICY = JSON.stringify({
+    ...scopedPolicy,
+    members: [
+      ...scopedPolicy.members,
+      { principal: "user:prod-only", team: "prod" },
+    ],
+  });
+  expect(await client.tools(owner)).toEqual([
+    acceptOutcome,
+    getOutcome,
+    recordOutcome,
+  ]);
+  expect(await client.tools(publisher)).toEqual([getOutcome, recordOutcome]);
+  expect(await client.tools(reader)).toEqual([getOutcome]);
+  for (const token of [previewOnly, productionOnly]) {
+    expect((await client.project(getOutcome, release, token)).status).toBe(403);
+  }
+  expect(await client.tools(previewOnly)).toEqual([]);
+  expect(await client.mcp(getOutcome, release, previewOnly)).toMatchObject({
+    error: { code: -32003 },
+  });
+  expect(
+    (
+      await site.call(
+        "/p/mcp",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+        },
+        productionOnly,
+      )
+    ).status,
+  ).toBe(403);
+  expect((await client.project(getOutcome, release, owner, false)).status).toBe(
+    403,
+  );
+  expect((await client.project(getOutcome, release, "")).status).toBe(403);
+  const input = { ...release, observedAt: window.end, valueBasisPoints: 5_200 };
+  const decision = { ...input, reason: "Accept the shortfall" };
+  expect((await client.project(recordOutcome, input, reader)).status).toBe(403);
+  expect(await client.cli("record", input, reader)).toMatchObject({
+    _tag: "Failure",
+    failure: { phase: "access" },
+  });
+  expect(await client.mcp(acceptOutcome, decision, publisher)).toMatchObject({
+    error: { code: -32003 },
+  });
+  expect(
+    await client.mcp(acceptOutcome, { ...decision, actor: "user:owner" }),
+  ).toMatchObject({ error: { code: -32602 } });
+  const spoofed = { ...input, recordedBy: "user:owner" };
+  expect((await client.project(recordOutcome, spoofed, publisher)).status).toBe(
+    400,
+  );
+  expect(await client.mcp(recordOutcome, spoofed, publisher)).toMatchObject({
+    error: { code: -32602 },
+  });
+  expect(await client.cli("record", spoofed, publisher)).toMatchObject({
+    _tag: "Failure",
+    failure: { phase: "arguments" },
+  });
+  expect(outcomeKeys(site.values)).toHaveLength(0);
+
+  const wrongRelease = { ...release, generation: release.generation + 1 };
+  expect((await client.project(getOutcome, wrongRelease)).status).toBe(404);
+  expect(await client.mcp(getOutcome, wrongRelease)).toMatchObject({
+    error: { code: -32004 },
+  });
+  const saved = await client.project(recordOutcome, input, publisher);
+  expect(saved.status).toBe(200);
+  expect((await client.project(recordOutcome, input, owner)).status).toBe(409);
+  expect(await client.mcp(recordOutcome, input, owner)).toMatchObject({
+    error: { code: -32009 },
+  });
+  expect(
+    await client.cli(
+      "record",
+      { ...input, valueBasisPoints: 5_201 },
+      publisher,
+    ),
+  ).toMatchObject({ _tag: "Failure", failure: { phase: "conflict" } });
+  expect(outcomeKeys(site.values)).toHaveLength(1);
+
+  for (const key of outcomeKeys(site.values)) site.values.set(key, "damaged");
+  expect((await client.project(getOutcome, release)).status).toBe(503);
+  expect(await client.mcp(getOutcome, release)).toMatchObject({
+    error: { code: -32603 },
+  });
+  expect(await client.cli("get", release)).toMatchObject({
+    _tag: "Failure",
+    failure: { phase: "release" },
+  });
+});
 
 test("C-24 keeps the released proposal, shortfall and authorised acceptance after rollback", async () => {
   const { env, values, send, promote, session, source, select } = studio();
