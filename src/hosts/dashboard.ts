@@ -529,12 +529,12 @@ export function outcomeError(
   const messages: Readonly<Record<number, readonly [string, string]>> = {
     400: [
       "Check the outcome request",
-      "Open the release again and check the time, percentage or reason before submitting.",
+      "Check the UTC time, percentage or reason. Use up to two decimal places and a leading zero for values below 1, for example 0.5 or 52.75.",
     ],
     403: ["Access denied", "Check your preview and production permissions."],
     404: [
       "Outcome unavailable",
-      "This release has no accessible manual goal or retained measurement.",
+      "Production may have moved, or this release has no accessible goal or saved measurement. Check the current release before recording a result.",
     ],
     405: ["Outcome unavailable", "Open the outcome from the workspace."],
     409: [
@@ -553,7 +553,9 @@ export function outcomeError(
   ];
   const reload =
     release && status !== 403
-      ? `<a href="${escapeHtml(outcomeUrl(release))}">Reload outcome</a>`
+      ? status === 404
+        ? `<a href="${outcomePath}">View current outcome</a>`
+        : `<a href="${escapeHtml(outcomeUrl(release))}">Reload outcome</a>`
       : "";
   return page(
     "Production outcome",

@@ -162,7 +162,9 @@ export function outcomeContent(h: Tags, view: typeof OutcomeView.Type) {
               : h.p(
                   status === "pending"
                     ? "Record after the window closes."
-                    : "No completed measurement is available.",
+                    : canRecord
+                      ? "No completed measurement is available."
+                      : "Recording requires permission and proof this release was serving before the window opened. Check both with the project owner.",
                 ),
             h.dl
               .class("outcome-facts")
