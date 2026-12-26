@@ -21,7 +21,7 @@ if [[ -z "$changed" ]]; then
   policy=$(git diff --name-only --no-renames "$base" "$candidate" -- docs/quality.md)
   [[ -n "$policy" ]] || exit 0
 fi
-required=(claude-opus-5-5 gpt-6.2-sol)
+required=(claude-opus-5-6 gpt-6.2-sol)
 references=" "
 for role in "${required[@]}"; do
   pattern=${role//./[.]}
