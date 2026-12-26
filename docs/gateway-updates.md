@@ -60,6 +60,61 @@ Repeat from critical client networks. A local observation cannot establish globa
 
 Existing plans and recovery targets without metadata remain valid. A gateway without the route returns 404 and a missing or invalid binding returns 503. For these versions use provider history and the external checks above. Record time, method, path without private keys, response status and Ray ID when investigating mixed responses.
 
+## Verify the gateway and owner sign-in independently
+
+Run this check from a trusted checkout outside the installation being recovered. Use the approved production hostname and Access issuer, the expected Worker version from the confirmed switch, the approved module digest and the owner’s configured `user:` principal. Keep the report with the release or recovery receipt. The result describes one check from your location. Use [the serving version check](#check-which-version-is-serving-requests) for propagation across requests and client networks.
+
+### Record a fresh owner sign-in
+
+The owner opens a fresh browser session, navigates to `/p/identity` on the intended gateway and signs in through the configured Access application using their own account. Confirm the browser reaches the intended gateway and inspect the returned `principal` and `read` fields. Write the observation immediately with the approved target version and the current UTC Unix time in milliseconds. Use a private file. The report records whether the observed human identity matches the configured owner and can read previews.
+
+For example, after a fresh sign-in at a synthetic installation:
+
+```json
+{
+  "origin": "https://deploy.example.org",
+  "version": "a0a00000-0000-4000-8000-000000000001",
+  "observedAt": 1798286400000,
+  "kind": "identity",
+  "principal": "user:example-owner",
+  "read": true
+}
+```
+
+If Access refuses the fresh sign-in, record the same origin, version and time with `"kind": "denied"`. Omit `principal` and `read` from a denial observation. An interrupted browser session or unreachable login leaves the outcome unknown. Start a fresh sign-in before each check. The observation file contains only the fields above. Keep the owner’s sign-in in their browser.
+
+### Check the live gateway
+
+In a separate provider shell, use your existing Cloudflare access to fetch the exact Worker version. Use the same `GET /client/v4/accounts/{account_id}/workers/workers/{worker_id}/versions/{version_id}?include=modules` request as the [independent updater](../src/hosts/self-update.ts). Extract `.result` from the successful response and save it to a private file. The export can be up to 16 MiB and must contain one `gateway.mjs` module.
+
+Use a separate shell with the installation’s existing read-only verifier credentials in `LARANJA_CLIENT_ID` and `LARANJA_CLIENT_SECRET`. Run the check with pinned Bun and independently verified target values. These example identifiers are synthetic.
+
+```sh
+work=/absolute/path/to/private/check-directory
+bun --no-env-file tools/owner-access-probe.ts \
+  --origin=https://deploy.example.org \
+  --issuer=https://team-example.cloudflareaccess.com \
+  --owner=user:example-owner \
+  --version=a0a00000-0000-4000-8000-000000000001 \
+  --digest=0000000000000000000000000000000000000000000000000000000000000000 \
+  --bundle="$work/worker-version.json" \
+  --owner-observation="$work/owner-observation.json"
+```
+
+Use absolute local file paths. Supply an owner observation from the preceding five minutes. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation.
+
+| Check | Evidence for a pass |
+| --- | --- |
+| Public HTTP | A successful anonymous response from `/`. |
+| Protected route | Anonymous `/p/identity` returns a refusal or redirects to the configured Access login. |
+| Served version | `/p/gateway-version` reports the exact expected Worker version. |
+| Module digest | The provider export for that served version contains module bytes matching the approved SHA-256 digest. |
+| Owner sign-in | The recent browser observation for the expected origin and version identifies the configured owner with preview read access. |
+
+A different serving version, mismatched digest, public access to the identity route or a refused owner sign-in yields a failure. Missing input, lost connectivity and an unconfirmed version yield unknown for the affected check. A healthy public response can appear alongside a failed owner sign-in. The digest check links the Worker’s reported runtime version to independently exported provider bytes.
+
+Exit `0` with `passed` means all checks passed. Exit `1` with `failed` means at least one check observed a failure. Exit `2` means evidence was incomplete or the input was rejected. Keep reports together with the exact release and recovery receipts. For the recovery drill, record the failed owner sign-in while public HTTP is healthy, restore access through the [independent recovery path](#recover-independently), and repeat the fresh owner sign-in and gateway check.
+
 ## Recover independently
 
 If a command loses its response, check status-self and Cloudflare history before acting. Never resubmit a deployment blindly. An unchanged history can mean the previous request is still in flight. Keep the change freeze until Cloudflare confirms the outcome of that attempt. Never retry while the outcome remains uncertain. If the approved version is active but unhealthy, obtain approval to restore its predecessor. Run the following outside the checkout with the same operator directory, account, Worker ID and an independent Workers Scripts credential. Git, R2 downloads, a live preview and a Laranja sign-in are unnecessary.
