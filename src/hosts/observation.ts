@@ -54,11 +54,20 @@ const verdicts = {
   "http-failure": { status: "unhealthy", nextAction: "check-route" },
   "wrong-bytes": { status: "unhealthy", nextAction: "check-release" },
   unreachable: { status: "unreachable", nextAction: "check-route" },
-  "not-deployed": { status: "unknown", nextAction: "deploy" },
+  "not-deployed": { status: "unknown", nextAction: "check-release-status" },
   missing: { status: "unknown", nextAction: "probe" },
   expired: { status: "unknown", nextAction: "probe" },
   revoked: { status: "unknown", nextAction: "probe" },
 } as const;
+
+function verdict(reason: keyof typeof verdicts, canReport: boolean) {
+  const { status, nextAction } = verdicts[reason];
+  return {
+    status,
+    nextAction:
+      nextAction === "probe" && !canReport ? "ask-verifier" : nextAction,
+  } as const;
+}
 
 function interpret({ result, current }: Report) {
   switch (result.kind) {
@@ -230,7 +239,8 @@ export const ObservationView = Schema.Struct({
     "check-route",
     "check-release",
     "probe",
-    "deploy",
+    "ask-verifier",
+    "check-release-status",
   ]),
   report: Schema.optionalKey(reportSchema),
   lastReliable: Schema.optionalKey(reliableReport),
@@ -242,21 +252,20 @@ export const ObservationView = Schema.Struct({
       reason,
       current,
       generation,
+      canReport,
       status,
       nextAction,
       lastReliable,
       incidents,
     } = view;
-    if (
-      verdicts[reason].status !== status ||
-      verdicts[reason].nextAction !== nextAction
-    )
+    const expected = verdict(reason, canReport);
+    if (expected.status !== status || expected.nextAction !== nextAction)
       return false;
     if (current === null)
       return (
         generation === 0 &&
         !report &&
-        !view.canReport &&
+        !canReport &&
         !lastReliable &&
         incidents.length === 0 &&
         reason === "not-deployed"
@@ -465,7 +474,7 @@ export function observation(
     if (!current)
       return {
         ...snapshot,
-        ...verdicts["not-deployed"],
+        ...verdict("not-deployed", false),
         reason: "not-deployed",
         canReport: false,
         incidents: [],
@@ -497,7 +506,7 @@ export function observation(
       canReport: permitted,
       ...history(actor, journal, now),
       ...evidence,
-      ...verdicts[evidence.reason],
+      ...verdict(evidence.reason, permitted),
     };
   });
   return {

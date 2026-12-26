@@ -113,22 +113,35 @@ const explanation = {
   matched: "The verifier received the expected production files.",
   "wrong-bytes": "The served files differ from the expected release.",
   "http-failure": "The production request failed.",
-  unreachable: "The verifier could not reach the site. Its health is unknown.",
+  unreachable: "The verifier could not confirm what this generation served.",
   "not-deployed": "No production release",
   missing: "This release has no independent check yet.",
   expired: "The last check is too old to confirm the current release.",
   revoked: "The previous verifier no longer has permission.",
 } satisfies Record<Observation["reason"], string>;
 
-const nextStep = {
-  none: "",
-  "check-route":
-    "Check the production route and Access policy, then retry the probe.",
-  "check-release":
-    "Compare the expected and served digests before taking release action.",
-  probe: "Ask an authorised verifier for a fresh check.",
-  deploy: "A production Admin can promote a verified preview when ready.",
-} satisfies Record<Observation["nextAction"], string>;
+function nextStep(h: Tags, action: Observation["nextAction"]) {
+  switch (action) {
+    case "none":
+      return null;
+    case "check-route":
+      return h.p("Check the production route from an external network.");
+    case "check-release":
+      return h.p(
+        "Compare the expected and served digests in Release evidence.",
+      );
+    case "probe":
+      return h.p(
+        "Run ",
+        h.code("laranja observation probe"),
+        " for a fresh check.",
+      );
+    case "ask-verifier":
+      return h.p("Ask an authorised verifier for a fresh check.");
+    case "check-release-status":
+      return h.p("Check release status with ", h.code("laranja status"), ".");
+  }
+}
 
 function measuredTime(h: Tags, report: Report) {
   const measured = DateTime.make(report.measuredAt);
@@ -297,7 +310,7 @@ function evidence(h: Tags, observation: Observation) {
           ? " HTTP " + report.result.status + "."
           : "",
       ),
-      nextStep[nextAction] ? h.p(nextStep[nextAction]) : null,
+      nextStep(h, nextAction),
       retainedCheck(h, observation),
       current
         ? h.details(

@@ -83,7 +83,13 @@ import {
   environmentView,
 } from "./environment-client-fixture.ts";
 import { candidate, comparison, decision } from "./hosted-client-fixture.ts";
-import { fixture, owner, sign, worker as siteGateway } from "./site-fixture.ts";
+import {
+  fixture,
+  owner,
+  policy,
+  sign,
+  worker as siteGateway,
+} from "./site-fixture.ts";
 
 const bytes = Buffer.from("bundled");
 const receipt = Schema.decodeUnknownSync(BuildReceipt)({
@@ -371,6 +377,57 @@ test("environment CLI reads the gateway and submits the reviewed action once", a
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("observation CLI returns the gateway's next action for the authenticated caller", async () => {
+  const { env, send, verified, call } = fixture();
+  const { promote } = await verified("welcome", 0);
+  expect((await send(promote)).status).toBe(200);
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    changeScope: { organizationId: "studio", projectId: "site" },
+    members: [...policy.members, { principal: "user:check", team: "build" }],
+  });
+  const lines: unknown[] = [];
+  const logger = await Effect.runPromise(Console.Console);
+  for (const [token, nextAction] of [
+    [owner, "ask-verifier"],
+    [await sign("check"), "probe"],
+  ] as const) {
+    const endpoint = Object.assign(
+      async (url: unknown, init?: RequestInit) => {
+        expect(String(url)).toBe("https://example.com/p/project");
+        expect(new Headers(init?.headers).get("Cookie")).toBe(
+          "CF_Authorization=" + token,
+        );
+        return call("/p/project", await new Response(init?.body).json(), token);
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await Effect.runPromise(
+      projectCommand(["observation", "get", "--json"]).pipe(
+        Effect.provideService(Console.Console, captureLog(logger, lines)),
+        Effect.provideService(FetchHttpClient.Fetch, endpoint),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              LARANJA_ACCESS_JWT: token,
+              LARANJA_ORIGIN: "https://example.com",
+            }),
+          ),
+        ),
+      ),
+    );
+    const decoded = Schema.decodeUnknownSync(
+      Schema.fromJsonString(Schema.Unknown),
+    )(lines.at(-1));
+    expect(decoded).toMatchObject({
+      status: "unknown",
+      reason: "missing",
+      nextAction,
+    });
+  }
+  expect(lines).toHaveLength(2);
 });
 
 test("release handover uses a protected GET and validates the shared reply", () =>

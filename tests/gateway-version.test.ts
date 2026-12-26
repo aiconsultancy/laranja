@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 
-import { gatewayVersionBinding } from "../src/hosts/gateway-version.ts";
+import {
+  gatewayVersionBinding,
+  gatewayVersionHeader,
+} from "../src/hosts/gateway-version.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
 import { authorize, owner, policy, sign } from "./site-fixture.ts";
 
@@ -19,9 +22,9 @@ function setup(versionMetadata: unknown, accessPolicy: typeof policy = policy) {
     put: unexpectedStoreCall,
   };
   const worker = gateway(authorize);
-  return async (token = owner, method = "GET") => {
+  return async (token = owner, method = "GET", path = "/p/gateway-version") => {
     const response = await worker.fetch(
-      new Request("https://example.com/p/gateway-version", {
+      new Request(`https://example.com${path}`, {
         method,
         headers: token ? { "Cf-Access-Jwt-Assertion": token } : {},
       }),
@@ -82,5 +85,43 @@ test("gateway version is read-only and fails closed without valid runtime metada
     const response = await setup(missingOrInvalid)();
     expect(response.status).toBe(503);
     expect(await response.text()).toBe("");
+  }
+});
+
+test("identity binds the authenticated response to the same runtime version", async () => {
+  const request = setup(metadata);
+  const identity = await request(owner, "GET", "/p/identity");
+  expect(identity.status).toBe(200);
+  expect(identity.headers.get(gatewayVersionHeader)).toBe(version);
+  expect(await identity.json()).toEqual({
+    principal: "user:owner",
+    read: true,
+    publish: true,
+  });
+
+  const noGrant = await request(await sign("outsider"), "GET", "/p/identity");
+  expect(noGrant.status).toBe(200);
+  expect(noGrant.headers.get(gatewayVersionHeader)).toBe(version);
+  expect(await noGrant.json()).toEqual({
+    principal: "user:outsider",
+    read: false,
+    publish: false,
+  });
+
+  const anonymous = await request("", "GET", "/p/identity");
+  expect(anonymous.status).toBe(403);
+  expect(anonymous.headers.get(gatewayVersionHeader)).toBeNull();
+});
+
+test("identity remains usable without valid runtime metadata", async () => {
+  for (const binding of [undefined, { id: "malformed" }]) {
+    const response = await setup(binding)(owner, "GET", "/p/identity");
+    expect(response.status).toBe(200);
+    expect(response.headers.get(gatewayVersionHeader)).toBeNull();
+    expect(await response.json()).toEqual({
+      principal: "user:owner",
+      read: true,
+      publish: true,
+    });
   }
 });

@@ -60,6 +60,75 @@ Repeat from critical client networks. A local observation cannot establish globa
 
 Existing plans and recovery targets without metadata remain valid. A gateway without the route returns 404 and a missing or invalid binding returns 503. For these versions use provider history and the external checks above. Record time, method, path without private keys, response status and Ray ID when investigating mixed responses.
 
+## Verify the gateway and owner sign-in independently
+
+Run this check from a trusted checkout outside the installation being recovered. Use the approved production hostname and Access issuer, the expected Worker version from the confirmed switch, the approved module digest and the owner’s configured `user:` principal. Keep the report with the release or recovery receipt. The result describes one check from your location. Use [the serving version check](#check-which-version-is-serving-requests) for propagation across requests and client networks.
+
+### Prepare the version and verifier inputs
+
+In a separate provider shell, use your existing Cloudflare access to fetch the exact Worker version. Use the same `GET /client/v4/accounts/{account_id}/workers/workers/{worker_id}/versions/{version_id}?include=modules` request as the independent updater. Extract `.result` from the successful response and save it to a private file. The export can be up to 16 MiB and must contain one `gateway.mjs` module. [Independent updater](../src/hosts/self-update.ts)
+
+Prepare a separate shell with the installation’s existing read-only verifier credentials in `LARANJA_CLIENT_ID` and `LARANJA_CLIENT_SECRET`. Verify the target arguments and local file paths before starting the browser check.
+
+### Record a fresh owner sign-in
+
+The owner opens a fresh browser session, opens the Network panel and navigates to `/p/identity` on the intended gateway. Sign in through the configured Access application using the owner’s own account. On the final successful `GET /p/identity` response, read `principal` and `read` from the JSON body and `X-Laranja-Gateway-Version` from the response headers. Record that header’s value as `servedVersion`. Take all three values from that same response. If the header is absent, omit `servedVersion` and report unknown. If the rollout is still propagating, repeat the fresh browser check after it settles. If the recovery revision has no version header, retain the origin-level sign-in evidence alongside provider verification. The version-specific sign-in check remains unknown. Repeating the request cannot establish the missing fact.
+
+Write only the fields below to a private observation file. Set `observedAt` to the current UTC Unix time in milliseconds. This example uses a synthetic installation.
+
+```json
+{
+  "origin": "https://deploy.example.org",
+  "servedVersion": "a0a00000-0000-4000-8000-000000000001",
+  "observedAt": 1798286400000,
+  "kind": "identity",
+  "principal": "user:example-owner",
+  "read": true
+}
+```
+
+When sign-in is refused, use `origin` and `observedAt` with the applicable evidence fields below. A login redirect, unexplained 403 or interrupted browser session leaves the owner check unknown. Keep the owner’s sign-in in their browser.
+
+A refusal without a served version establishes an incident at the origin. During propagation, check the exact serving revision independently before attributing the incident to a release or considering rollback. The report fingerprint identifies the intended target.
+
+| Confirmed refusal | Additional observation fields | Independent recovery path |
+| --- | --- | --- |
+| Access rejected the owner at the configured issuer | `"kind": "access-denied"` and the observed `issuer` | Use the independent Access administrator to verify the identity provider and restore the known-good Access application or policy. |
+| Access admitted the request and a Worker request log confirms `/p/identity` returned 401 or 403 | `"kind": "gateway-denied"` and the HTTP `status` | Use the independent Cloudflare operator to check the gateway’s issuer, audience and policy. Restore the known-good gateway policy or recover the prior Worker if the release caused the refusal. |
+| Gateway returned the owner identity with `read: false` | Record the `identity` observation shown above with `"read": false` | Check the owner’s membership and preview grant in the gateway policy. Restore the known-good restricted policy independently. |
+
+For gateway recovery, follow the operator procedures for the restricted policy and compatible retained version. [Access and gateway policy](team-access.md#upgrade-and-recover), [Worker recovery](#recover-independently)
+
+### Check the live gateway
+
+Run the probe with pinned Bun immediately after recording the owner observation. These example identifiers are synthetic.
+
+```sh
+work=/absolute/path/to/private/check-directory
+bun --no-env-file tools/owner-access-probe.ts \
+  --origin=https://deploy.example.org \
+  --issuer=https://team-example.cloudflareaccess.com \
+  --owner=user:example-owner \
+  --version=a0a00000-0000-4000-8000-000000000001 \
+  --digest=0000000000000000000000000000000000000000000000000000000000000000 \
+  --bundle="$work/worker-version.json" \
+  --owner-observation="$work/owner-observation.json"
+```
+
+Use absolute local file paths. Supply an owner observation from the preceding five minutes. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Compare that fingerprint with the same trusted inputs from the release or recovery receipt.
+
+| Check | Evidence for a pass |
+| --- | --- |
+| Public HTTP | A successful anonymous response from `/`. |
+| Protected route | Anonymous `/p/identity` returns a refusal or redirects to the configured Access login. |
+| Served version | `/p/gateway-version` reports the exact expected Worker version. |
+| Module digest | The provider export for that served version contains module bytes matching the approved SHA-256 digest. |
+| Owner sign-in | The same browser response identifies the configured owner with preview read access and reports the expected Worker version. |
+
+A different serving version, mismatched digest, public access to the identity route or a refused owner sign-in yields a failure. Missing input, lost connectivity and an unconfirmed version yield unknown for the affected check. A healthy public response can appear alongside a failed owner sign-in. The digest check links the Worker’s reported runtime version to independently exported provider bytes.
+
+Exit `0` with `passed` means all checks passed. Exit `1` with `failed` means at least one check observed a failure. Exit `2` means evidence was incomplete or the input was rejected. An exit without an advisory JSON report is inconclusive. Keep reports together with the exact release and recovery receipts. For the recovery drill, record the failed owner sign-in while public HTTP is healthy, restore access through the relevant independent recovery path above, and repeat the fresh owner sign-in and gateway check.
+
 ## Recover independently
 
 If a command loses its response, check status-self and Cloudflare history before acting. Never resubmit a deployment blindly. An unchanged history can mean the previous request is still in flight. Keep the change freeze until Cloudflare confirms the outcome of that attempt. Never retry while the outcome remains uncertain. If the approved version is active but unhealthy, obtain approval to restore its predecessor. Run the following outside the checkout with the same operator directory, account, Worker ID and an independent Workers Scripts credential. Git, R2 downloads, a live preview and a Laranja sign-in are unnecessary.

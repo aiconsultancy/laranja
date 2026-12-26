@@ -6,3 +6,7 @@ export const uuid = Schema.String.check(
 export const Version = uuid.pipe(Schema.brand("GatewayVersion"));
 export const GatewayVersionReply = Schema.Struct({ version: Version });
 export const gatewayVersionBinding = "CF_VERSION_METADATA";
+export const gatewayVersionHeader = "X-Laranja-Gateway-Version";
+export const readGatewayVersionMetadata = Schema.decodeUnknownOption(
+  Schema.Struct({ id: Version }),
+);
