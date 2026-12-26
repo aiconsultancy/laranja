@@ -21,6 +21,14 @@ Window times are Unix milliseconds. Measurements use integer basis points, where
 
 ## Recording and reading
 
+### Dashboard
+
+Open **Production outcome** from the workspace. Check the Change, generation, source and UTC window. Save the link for this specific release to review its measurement after a later deployment or rollback. The workspace link follows production.
+
+Once the window closes, choose **Record measurement** if available. Enter the observation time in UTC and the measured percentage, for example `52` for 52%. Check both before saving. To acknowledge a missed target, review the recorded result, explain why the shortfall is acceptable and choose **Accept shortfall**. Both entries are permanent. If the response is lost, reopen the same release link to check what was saved.
+
+### CLI, MCP and project API
+
 On the CLI, supply a JSON file for each operation. In MCP, send the same fields as tool arguments. Project API clients post `name` and `arguments` to `/p/project` using the tool name and fields from the same table.
 
 | CLI | MCP | JSON fields |
