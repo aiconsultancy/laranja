@@ -40,8 +40,9 @@ import {
 import { commandBody, form } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
+  gatewayVersionHeader,
   GatewayVersionReply,
-  Version,
+  readGatewayVersionMetadata,
 } from "./gateway-version.ts";
 import {
   GithubRepository,
@@ -110,7 +111,6 @@ interface Bindings extends EnvironmentBindings {
   [gatewayVersionBinding]?: unknown;
   GITHUB_IMPORT_TOKEN?: unknown;
 }
-const GatewayVersionMetadata = Schema.Struct({ id: Version });
 const getMethodError = () =>
   new Response(null, {
     status: 405,
@@ -793,11 +793,11 @@ export function gateway(
     const actor = yield* authorize(env.ACCESS_POLICY, request);
     if (!canReadReleaseView(actor)) return error(403);
     if (request.method !== "GET") return getMethodError();
-    const { id } = yield* Schema.decodeUnknownEffect(GatewayVersionMetadata)(
-      env[gatewayVersionBinding],
-    ).pipe(Effect.mapError(() => error(503)));
-    const reply: typeof GatewayVersionReply.Type = { version: id };
-    return json(reply);
+    const metadata = readGatewayVersionMetadata(env[gatewayVersionBinding]);
+    if (metadata._tag === "None") return error(503);
+    return json({
+      version: metadata.value.id,
+    } satisfies typeof GatewayVersionReply.Type);
   });
   const handoverRequest = Effect.fn("gateway.handoverRequest")(function* (
     request: Request,
@@ -893,12 +893,17 @@ export function gateway(
   ) {
     const actor = yield* authorize(env.ACCESS_POLICY, request);
     const { principal, allowed } = actor;
-    if (path === "/p/identity" && request.method === "GET")
-      return json({
+    if (path === "/p/identity" && request.method === "GET") {
+      const response = json({
         principal,
         read: allowed("read"),
         publish: allowed("preview"),
       });
+      const metadata = readGatewayVersionMetadata(env[gatewayVersionBinding]);
+      if (metadata._tag === "Some")
+        response.headers.set(gatewayVersionHeader, metadata.value.id);
+      return response;
+    }
     if (path === "/p/runner")
       return yield* runnerRoute(
         request,
