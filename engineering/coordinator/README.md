@@ -134,13 +134,16 @@ operator, target and digest. Use a private terminal with their own Access
 login. Do not share sessions, print assertions or enable verbose traces.
 
 ~~~sh
-cloudflared access curl "$site/p/coordinator-admin" -X POST -H "X-Laranja-Order: $digest"
+cloudflared access curl "$site/p/coordinator-admin" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
 ~~~
 
 The relay accepts no browser commands or supplied snapshot. The coordinator
 checks the order digest, caller and grants again. Compare the receipt with the
 reviewed pointer and expected writer and epoch. Import returns pilot at 1,
-Pause returns paused at 2 and Activate returns coordinator at 3. A receipt can
+Pause returns paused at 2 and Activate returns coordinator at 3. Restore
+returns pilot at the instruction epoch plus one. SQLite can commit Restore
+while R2 is still fenced. Reconcile both before retrying the same order.
+A receipt can
 be historical. Verify the fence, serving bytes and actual writer independently
 before proceeding. A missing or unexpected response means the outcome is
 unknown, including a failed recheck after a write. Reconcile before retrying
