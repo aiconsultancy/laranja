@@ -2,6 +2,7 @@ import { DateTime, Effect, Schema } from "effect";
 
 import { ChangeScope, OutcomeGoal } from "../preview-plan/index.ts";
 import {
+  type OutcomeAssessment,
   OutcomeContext,
   OutcomeObservation,
   Principal,
@@ -11,6 +12,10 @@ import {
 } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import { releasedProposal } from "./change-coordinator.ts";
+import {
+  type ProductionRelease,
+  ReleaseServingTime,
+} from "./environment-contract.ts";
 import { hash } from "./import-site.ts";
 import { readEvidence } from "./release-evidence.ts";
 import type { Store } from "./store.ts";
@@ -35,6 +40,7 @@ const MeasurementRecord = Schema.Struct({
   context: OutcomeContext,
   observation: OutcomeObservation,
   recordedBy: Principal,
+  servingBy: ReleaseServingTime,
   recordedAt: OutcomeObservation.fields.observedAt,
 });
 type Release = typeof OutcomeRelease.Type;
@@ -50,6 +56,7 @@ class OutcomeRecordError extends Schema.TaggedError<OutcomeRecordError>()(
       "denied",
       "missing",
       "conflict",
+      "unproven-window",
       "unavailable",
     ]),
   },
@@ -62,6 +69,8 @@ const conflict = () => issue("conflict");
 const unavailable = () => issue("unavailable");
 const invalid = () => issue("invalid");
 const denied = () => issue("denied");
+const authFailure = ({ status }: Response) =>
+  status >= 500 ? unavailable() : denied();
 const strict = { onExcessProperty: "error" } as const;
 const maxRecordBytes = 8192;
 const acceptanceCodec = Schema.fromJsonString(RecordedOutcomeAcceptance);
@@ -202,7 +211,8 @@ const locate = Effect.fn("outcome.locate")(function* (
   if (
     !sameScope(record.context.pin.scope, scope) ||
     !sameRelease(record.context.pin, release) ||
-    record.context.pin.environmentId !== "production"
+    record.context.pin.environmentId !== "production" ||
+    record.servingBy >= record.context.metric.window.start
   )
     return yield* unavailable();
   const assessment = yield* assessOutcome(
@@ -219,10 +229,10 @@ export function outcomeRecords(
   store: Store,
   initial: Actor,
   authenticate: Effect.Effect<Actor, Response>,
-  state: () => Effect.Effect<typeof State.Type, Response>,
+  production: () => Effect.Effect<ProductionRelease, Response>,
 ) {
   const access = Effect.fn("outcome.authorize")(function* (action: Access) {
-    const actor = yield* authenticate.pipe(Effect.mapError(denied));
+    const actor = yield* authenticate.pipe(Effect.mapError(authFailure));
     const scope = actor.changeScope;
     if (
       !scope ||
@@ -240,15 +250,21 @@ export function outcomeRecords(
     return { actor, scope };
   });
   const releaseState = () =>
-    state().pipe(
+    production().pipe(
       Effect.mapError((e) =>
-        e.status === 403
+        e.status === 403 || e.status === 401
           ? denied()
           : e.status === 409
             ? conflict()
             : unavailable(),
       ),
     );
+  const deliveryAccess = Effect.fn("outcome.deliveryAccess")(function* (
+    action: Access,
+  ) {
+    yield* releaseState();
+    yield* access(action);
+  });
   return {
     get: Effect.fn("outcome.get")(function* (raw: unknown) {
       const { actor, scope } = yield* access("read");
@@ -257,7 +273,7 @@ export function outcomeRecords(
       const { record, key } = yield* locate(store, actor, scope, release);
       const context =
         record?.context ??
-        (yield* currentContext(store, actor, scope, current, release));
+        (yield* currentContext(store, actor, scope, current.state, release));
       const acceptance = record
         ? yield* read(store, key + "/acceptance", acceptanceCodec)
         : null;
@@ -267,13 +283,18 @@ export function outcomeRecords(
         acceptance.acceptance.decidedAt < record.recordedAt
       )
         return yield* unavailable();
-      const assessment = yield* assessOutcome(
-        context,
-        record?.observation ?? null,
-        yield* DateTime.now,
-        acceptance ?? undefined,
-      ).pipe(Effect.mapError(unavailable));
-      yield* access("read");
+      const assessment: typeof OutcomeAssessment.Type =
+        !record &&
+        (current.servingBy === undefined ||
+          current.servingBy >= context.metric.window.start)
+          ? { status: "unknown", context, observation: null }
+          : yield* assessOutcome(
+              context,
+              record?.observation ?? null,
+              yield* DateTime.now,
+              acceptance ?? undefined,
+            ).pipe(Effect.mapError(unavailable));
+      yield* deliveryAccess("read");
       return { assessment, measurement: record };
     }),
     record: Effect.fn("outcome.record")(function* (raw: unknown) {
@@ -283,15 +304,25 @@ export function outcomeRecords(
       );
       const before = yield* releaseState();
       const prior = yield* locate(store, actor, scope, input);
-      const replay = (record: RecordedMeasurement | null) =>
-        record?.recordedBy === actor.principal && matches(record, input)
-          ? Effect.succeed(record)
-          : Effect.fail(conflict());
-      if (prior.record) {
-        yield* access("record");
-        return yield* replay(prior.record);
-      }
-      const context = yield* currentContext(store, actor, scope, before, input);
+      const replay = Effect.fn("outcome.replayMeasurement")(function* (
+        record: RecordedMeasurement | null,
+      ) {
+        yield* deliveryAccess("record");
+        if (record?.recordedBy === actor.principal && matches(record, input))
+          return record;
+        return yield* conflict();
+      });
+      if (prior.record) return yield* replay(prior.record);
+      const context = yield* currentContext(
+        store,
+        actor,
+        scope,
+        before.state,
+        input,
+      );
+      const { servingBy } = before;
+      if (servingBy === undefined || servingBy >= context.metric.window.start)
+        return yield* issue("unproven-window");
       const now = yield* DateTime.now;
       const observation = OutcomeObservation.make({
         pin: context.pin,
@@ -309,6 +340,7 @@ export function outcomeRecords(
         context,
         observation,
         recordedBy: actor.principal,
+        servingBy,
         recordedAt: MeasurementRecord.fields.recordedAt.make(
           now.epochMilliseconds,
         ),
@@ -316,12 +348,12 @@ export function outcomeRecords(
       yield* access("record");
       const after = yield* releaseState();
       if (
-        after.generation !== before.generation ||
-        after.current !== before.current ||
-        after.currentEvidence !== before.currentEvidence
+        after.state.generation === before.state.generation &&
+        after.state.current === before.state.current &&
+        after.state.currentEvidence === before.state.currentEvidence &&
+        after.servingBy === servingBy &&
+        (yield* create(store, prior.key, measurementCodec, record))
       )
-        return yield* conflict();
-      if (yield* create(store, prior.key, measurementCodec, record))
         return record;
       return yield* replay((yield* locate(store, actor, scope, input)).record);
     }),
@@ -356,6 +388,7 @@ export function outcomeRecords(
       if (yield* create(store, target, acceptanceCodec, acceptance))
         return acceptance;
       const prior = yield* read(store, target, acceptanceCodec);
+      yield* deliveryAccess("accept");
       if (
         !prior ||
         prior.acceptance.actor !== actor.principal ||

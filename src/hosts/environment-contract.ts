@@ -6,9 +6,19 @@ import {
   Generation,
   Principal,
   Receipt,
+  type State,
 } from "../release/index.ts";
 import { ProductionEnvironment as scope } from "./environment-scope.ts";
 import { PlatformRelease } from "./platform-evidence.ts";
+export const releaseServingByHeader = "X-Laranja-Release-Serving-By";
+export const ReleaseServingTime = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
+).pipe(Schema.brand("ReleaseServingTime"));
+export interface ProductionRelease {
+  readonly state: typeof State.Type;
+  readonly servingBy?: typeof ReleaseServingTime.Type;
+}
+
 const slug = "[a-z][a-z0-9-]{0,62}";
 const operation = Schema.String.check(
   Schema.isPattern(new RegExp(`^${slug}$`)),

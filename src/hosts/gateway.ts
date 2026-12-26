@@ -5,7 +5,6 @@ import { Schema, Clock, DateTime, Effect, Layer } from "effect";
 
 import {
   EvidenceId,
-  initialState,
   Key,
   Receipt,
   type Registration,
@@ -14,7 +13,6 @@ import {
   type ReleaseError,
   State,
   Ticket,
-  decodeFence,
   decideRelease,
   requireCurrentGeneration,
   sameReceipt,
@@ -80,6 +78,11 @@ import {
   validateReceipt,
   verified,
 } from "./preview-receipt.ts";
+import {
+  readPilotRelease,
+  readProjectRelease,
+  servingState,
+} from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
 import { projectRoute, projectSession } from "./project-route.ts";
 import {
@@ -130,47 +133,6 @@ const json = (value: unknown) =>
 const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
 const put = (store: Store, ...args: Parameters<Store["put"]>) =>
   Effect.tryPromise({ try: () => store.put(...args), catch: () => error(503) });
-const decodeState = Schema.decodeEffect(Schema.fromJsonString(State), {
-  onExcessProperty: "error",
-});
-const readRelease = Effect.fn("gateway.readRelease")(function* (store: Store) {
-  const item = yield* get(store, "release");
-  if (!item) return null;
-  if (item.size > 65536) return yield* Effect.fail(error(503));
-  const bytes = yield* Effect.tryPromise({
-    try: () => item.arrayBuffer(),
-    catch: () => error(503),
-  });
-  const body = yield* Effect.try({
-    try: () =>
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
-    catch: () => error(503),
-  });
-  return { body, etag: item.etag };
-});
-const readState = Effect.fn("gateway.state")(function* (store: Store) {
-  const item = yield* readRelease(store);
-  if (!item) return { state: initialState, etag: undefined };
-  const state = yield* decodeState(item.body).pipe(
-    Effect.catchTag("SchemaError", () =>
-      decodeFence(item.body).pipe(Effect.andThen(Effect.fail(error(409)))),
-    ),
-  );
-  return { state, etag: item.etag };
-});
-const servingState = Effect.fn("gateway.servingState")(function* (
-  store: Store,
-) {
-  const item = yield* readRelease(store);
-  if (!item) return null;
-  const { body } = item;
-  const state = yield* decodeState(body).pipe(
-    Effect.catchTag("SchemaError", () =>
-      Effect.map(decodeFence(body), (fence) => fence.pointer),
-    ),
-  );
-  return state;
-});
 // Reserve the random URL before publishing. A retry can finish an interrupted write.
 const reserve = Effect.fn("gateway.reserve")(function* (
   store: Store,
@@ -380,7 +342,7 @@ const run = Effect.fn("gateway.run")(
       const ticket = yield* stage(store, cmd);
       return ticket instanceof Response ? ticket : json(ticket);
     }
-    const { state, etag } = yield* readState(store);
+    const { state, etag } = yield* readPilotRelease(store);
     if (cmd.action === "status") return json(state);
     yield* requireCurrentGeneration(state, cmd.generation);
     if (cmd.action === "register") {
@@ -472,7 +434,7 @@ const readHandover = Effect.fn("gateway.handover")(function* (
   endpoint: URL,
 ) {
   const entries = yield* active(store);
-  const { state } = yield* readState(store);
+  const { state } = yield* readPilotRelease(store);
   const canRegister = actor.allowed("register");
   const previews = yield* Effect.forEach(
     entries,
@@ -690,12 +652,7 @@ export function gateway(
           authorize(env.ACCESS_POLICY, request),
         ),
       },
-      () =>
-        environment?.state ??
-        readState(env.STORE).pipe(
-          Effect.map((s) => s.state),
-          Effect.mapError((e) => (e instanceof Response ? e : error(503))),
-        ),
+      () => readProjectRelease(env.STORE, environment),
       Effect.fn("project.resume")(function* (query) {
         const policy = env.ACCESS_POLICY;
         const fresh = yield* authorize(policy, request);

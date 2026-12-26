@@ -3,17 +3,31 @@ import { expect, test } from "bun:test";
 import { Effect, Schema } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
+import { environmentBinding } from "../src/hosts/environment-binding.ts";
+import {
+  type ProductionRelease,
+  releaseServingByHeader,
+} from "../src/hosts/environment-contract.ts";
 import { Comparison } from "../src/hosts/hosted-change.ts";
+import { outcomeRecords } from "../src/hosts/outcome-record.ts";
+import { readProjectRelease } from "../src/hosts/production-release.ts";
 import { projectSession } from "../src/hosts/project-route.ts";
 import { Registered, submissionDigest } from "../src/hosts/release.ts";
 import { Proposal } from "../src/preview-plan/index.ts";
 import { Receipt, Report, State, Ticket } from "../src/release/index.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
-import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
+import {
+  authorize,
+  fixture,
+  owner,
+  policy,
+  sign,
+  worker,
+} from "./site-fixture.ts";
 
 const scope = comparison.scope;
 const approver = await sign("approver");
-const verifier = await sign("check");
+const releaseVerifier = await sign("check");
 const checker = await sign("reader");
 const publisher = await sign("");
 const reader = await sign("prod");
@@ -48,8 +62,10 @@ const draft = {
   outcomeGoal: goal,
 } satisfies typeof Proposal.Encoded;
 
-function studio() {
-  const { call, send, env, values } = fixture();
+function studio(uploadedAt: number | null = epoch - 6 * hour) {
+  const { call, send, env, values } = fixture(
+    uploadedAt === null ? undefined : () => new Date(uploadedAt),
+  );
   env.ACCESS_POLICY = JSON.stringify(scopedPolicy);
   const change = async (input: unknown, principal?: string) => {
     const response = await call("/p/change", input, principal);
@@ -151,7 +167,7 @@ function studio() {
         generation,
         candidateHead,
       },
-      verifier,
+      releaseVerifier,
     );
     expect(registered.status).toBe(200);
     const { evidence } = Schema.decodeUnknownSync(Registered)(
@@ -181,7 +197,7 @@ function studio() {
   };
   const session = (
     token = owner,
-    status?: Effect.Effect<typeof State.Type, Response>,
+    status?: Effect.Effect<ProductionRelease, Response>,
   ) => {
     const request = new Request("https://example.com/p/changes", {
       headers: { "Cf-Access-Jwt-Assertion": token },
@@ -189,11 +205,7 @@ function studio() {
     const authenticate = Effect.suspend(() =>
       authorize(env.ACCESS_POLICY, request),
     );
-    const state = () =>
-      status ??
-      Schema.decodeUnknownEffect(Schema.fromJsonString(State))(
-        values.get("release"),
-      ).pipe(Effect.mapError(() => new Response(null, { status: 503 })));
+    const state = () => status ?? readProjectRelease(env.STORE, undefined);
     return Effect.runPromise(
       authenticate.pipe(
         Effect.map(
@@ -415,6 +427,12 @@ test("validates and round trips the optional adopted outcome goal with the propo
   expect(() =>
     Schema.decodeSync(Proposal)({
       ...draft,
+      outcomeGoal: { ...goal, targetBasisPoints: 4_999 },
+    }),
+  ).toThrow();
+  expect(() =>
+    Schema.decodeSync(Proposal)({
+      ...draft,
       outcomeGoal: {
         ...goal,
         metric: {
@@ -424,4 +442,178 @@ test("validates and round trips the optional adopted outcome goal with the propo
       },
     }),
   ).toThrow();
+});
+
+test("refuses an observation window that already closed when the release went live", async () => {
+  const { promote, session, values } = studio(epoch);
+  const { release } = await promote(draft, 0);
+  const outcomes = await session();
+  await expect(
+    Effect.runPromise(
+      outcomes.record({
+        ...release,
+        observedAt: window.end,
+        valueBasisPoints: 5_750,
+      }),
+    ),
+  ).rejects.toMatchObject({ reason: "unproven-window" });
+  expect(await Effect.runPromise(outcomes.get(release))).toMatchObject({
+    assessment: { status: "unknown" },
+    measurement: null,
+  });
+  expect(outcomeKeys(values)).toHaveLength(0);
+});
+
+test("requires release timing from the active authority and keeps the coordinator header private", async () => {
+  const { env, promote, session, values } = studio();
+  const { release } = await promote(draft, 0);
+  const pilot = await Effect.runPromise(
+    readProjectRelease(env.STORE, undefined),
+  );
+  if (pilot.servingBy === undefined) throw new Error("Missing pilot timing");
+  expect(pilot.servingBy).toBeLessThan(window.start);
+  const request = new Request("https://example.com/p/changes", {
+    headers: { "Cf-Access-Jwt-Assertion": owner },
+  });
+  let timing = "invalid";
+  const configured = {
+    ...env,
+    ENVIRONMENT_SCOPE: `${scope.organizationId}/${scope.projectId}/production`,
+    ENVIRONMENTS: {
+      getByName: () => ({
+        fetch: async () =>
+          Response.json(pilot.state, {
+            headers: { [releaseServingByHeader]: timing },
+          }),
+      }),
+    },
+  };
+  const connected = await Effect.runPromise(
+    environmentBinding(configured, request),
+  );
+  const outcomes = await session(
+    owner,
+    readProjectRelease(env.STORE, connected),
+  );
+  await expect(
+    Effect.runPromise(
+      outcomes.record({
+        ...release,
+        observedAt: window.end,
+        valueBasisPoints: 5_750,
+      }),
+    ),
+  ).rejects.toMatchObject({ reason: "unproven-window" });
+  expect(outcomeKeys(values)).toHaveLength(0);
+  timing = String(pilot.servingBy);
+  const saved = await Effect.runPromise(
+    outcomes.record({
+      ...release,
+      observedAt: window.end,
+      valueBasisPoints: 5_750,
+    }),
+  );
+  expect(saved.servingBy).toBe(pilot.servingBy);
+  const body = JSON.stringify({ action: "status" });
+  const response = await worker.fetch(
+    new Request("https://example.com/_release", {
+      method: "POST",
+      headers: {
+        "Cf-Access-Jwt-Assertion": owner,
+        "Content-Length": String(body.length),
+        "X-Laranja-Command": "1",
+      },
+      body,
+    }),
+    configured,
+  );
+  expect(response.status).toBe(200);
+  expect(response.headers.has(releaseServingByHeader)).toBe(false);
+  const missingStamp = studio(null);
+  const missingRelease = await missingStamp.promote(draft, 0);
+  expect(
+    await Effect.runPromise(
+      (await missingStamp.session()).get(missingRelease.release),
+    ),
+  ).toMatchObject({
+    assessment: { status: "unknown" },
+    measurement: null,
+  });
+});
+
+test("withdrawal of production access during a record read blocks its delivery and replay", async () => {
+  const { env, promote, session } = studio();
+  const { release } = await promote(draft, 0);
+  const input = { ...release, observedAt: window.end, valueBasisPoints: 5_200 };
+  const admin = await session();
+  await Effect.runPromise(admin.record(input));
+  let withdrawn = false;
+  const guarded = await session(
+    owner,
+    Effect.suspend(() =>
+      withdrawn
+        ? Effect.fail(new Response(null, { status: 403 }))
+        : readProjectRelease(env.STORE, undefined),
+    ),
+  );
+  const original = env.STORE.get.bind(env.STORE);
+  env.STORE.get = async (key) => {
+    const object = await original(key);
+    if (key.startsWith("outcomes/")) withdrawn = true;
+    return object;
+  };
+  await expect(Effect.runPromise(guarded.get(release))).rejects.toMatchObject({
+    reason: "denied",
+  });
+  withdrawn = false;
+  await expect(Effect.runPromise(guarded.record(input))).rejects.toMatchObject({
+    reason: "denied",
+  });
+});
+
+test("replays a winning measurement if the concurrent retry sees rollback", async () => {
+  const { env, send, promote, session, values } = studio();
+  await promote({ ...draft, changeId: "C-23" }, 0);
+  const { release } = await promote(draft, 1);
+  const input = { ...release, observedAt: window.end, valueBasisPoints: 5_200 };
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let reads = 0;
+  const paused = await session(
+    owner,
+    Effect.suspend(() => {
+      const read = readProjectRelease(env.STORE, undefined);
+      if (++reads !== 2) return read;
+      entered.resolve();
+      return Effect.promise(() => resume.promise).pipe(Effect.andThen(read));
+    }),
+  );
+  const pending = Effect.runPromise(paused.record(input));
+  await Promise.race([entered.promise, pending]);
+  const winner = await Effect.runPromise((await session()).record(input));
+  expect(
+    (await send({ action: "rollback", generation: release.generation })).status,
+  ).toBe(200);
+  resume.resolve();
+  expect(await pending).toEqual(winner);
+  expect(outcomeKeys(values)).toHaveLength(1);
+});
+
+test("preserves authentication service unavailability", async () => {
+  const { env } = studio();
+  const request = new Request("https://example.com/p/changes", {
+    headers: { "Cf-Access-Jwt-Assertion": owner },
+  });
+  const initial = await Effect.runPromise(
+    authorize(env.ACCESS_POLICY, request),
+  );
+  const outcomes = outcomeRecords(
+    env.STORE,
+    initial,
+    Effect.fail(new Response(null, { status: 503 })),
+    () => readProjectRelease(env.STORE, undefined),
+  );
+  await expect(Effect.runPromise(outcomes.get({}))).rejects.toMatchObject({
+    reason: "unavailable",
+  });
 });

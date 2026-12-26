@@ -63,8 +63,9 @@ export const authorize = verifier({
   },
 });
 const worker = gateway(authorize);
-function fixture() {
+function fixture(releaseClock?: () => Date) {
   const values = new Map<string, string>();
+  let releaseUploaded: Date | undefined;
   const STORE: Store = {
     async head(key) {
       const v = values.get(key);
@@ -77,6 +78,9 @@ function fixture() {
       return {
         etag: sha(value),
         size: buffer.byteLength,
+        ...(key === "release" && releaseUploaded
+          ? { uploaded: releaseUploaded }
+          : {}),
         text: async () => value,
         arrayBuffer: async () => buffer,
       };
@@ -90,6 +94,7 @@ function fixture() {
       )
         return null;
       values.set(key, value);
+      if (key === "release") releaseUploaded = releaseClock?.();
       return {};
     },
   };

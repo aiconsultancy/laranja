@@ -19,4 +19,9 @@ export const OutcomeGoal = Schema.Struct({
   }),
   baselineBasisPoints: percent,
   targetBasisPoints: percent,
-});
+}).check(
+  Schema.makeFilter(
+    ({ baselineBasisPoints, targetBasisPoints }) =>
+      targetBasisPoints >= baselineBasisPoints,
+  ),
+);

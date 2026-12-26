@@ -3,6 +3,7 @@ export interface Store {
   get(key: string): Promise<{
     etag: string;
     size: number;
+    uploaded?: Date;
     text(): Promise<string>;
     arrayBuffer(): Promise<ArrayBuffer>;
   } | null>;
