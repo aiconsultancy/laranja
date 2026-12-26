@@ -84,7 +84,7 @@ function attempt<A>(run: () => Promise<A>) {
   return Effect.tryPromise({ try: run, catch: unavailable });
 }
 
-function hash(bytes: ArrayBuffer | string) {
+export function sha256(bytes: ArrayBuffer | string) {
   return attempt(() =>
     crypto.subtle.digest(
       "SHA-256",
@@ -122,7 +122,7 @@ export const staticPlan = Effect.fnUntraced(function* (
   release: typeof Receipt.Type.artifactDigest,
 ) {
   const encoded = yield* encodeCommand(command).pipe(Effect.mapError(invalid));
-  const id = yield* hash(encoded);
+  const id = yield* sha256(encoded);
   return {
     kind: "static",
     id: Target.fields.plan.fields.id.make(id),
@@ -162,7 +162,7 @@ function proofFact(
 
 export const staticProof = Effect.fnUntraced(function* (body: string) {
   const proof = yield* decodeEvidence(body).pipe(Effect.mapError(invalid));
-  const id = EvidenceId.make(yield* hash(body));
+  const id = EvidenceId.make(yield* sha256(body));
   return proofFact(proof, yield* proofPlan(proof, id));
 });
 
@@ -206,7 +206,7 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
         : verifiedEvidenceKey(scope, current.evidence),
       maxRecordBytes,
     );
-    if ((yield* hash(archived)) !== current.evidence) return yield* invalid();
+    if ((yield* sha256(archived)) !== current.evidence) return yield* invalid();
     const proof = yield* utf8(archived).pipe(
       Effect.flatMap(decodeEvidence),
       Effect.mapError(invalid),
@@ -239,8 +239,8 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
         staticArtifactKey(scope, current.receipt.artifactDigest),
         maxArtifactBytes,
       );
-      const htmlDigest = yield* hash(artifact);
-      const bundleDigest = yield* hash(`index.html ${htmlDigest}\n`);
+      const htmlDigest = yield* sha256(artifact);
+      const bundleDigest = yield* sha256(`index.html ${htmlDigest}\n`);
       if (bundleDigest !== current.receipt.artifactDigest)
         return yield* invalid();
     }
@@ -298,7 +298,7 @@ export const verifyRetained = Effect.fn("coordinator.verifyRetained")(
     ).pipe(Effect.mapError(invalid));
     if (!id) return yield* invalid();
     const bytes = yield* readBytes(bucket, evidencePath(id), maxRecordBytes);
-    if ((yield* hash(bytes)) !== id) return yield* invalid();
+    if ((yield* sha256(bytes)) !== id) return yield* invalid();
     const evidence = yield* staticProof(yield* utf8(bytes));
     if (
       evidence.id !== id ||
