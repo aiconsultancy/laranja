@@ -1,16 +1,31 @@
-import { Effect, Schema } from "effect";
+import { DateTime, Effect, Schema } from "effect";
 
-import { comparisonError, settingsPage, settingsError } from "./dashboard.ts";
+import { outcomePath, outcomeUrl } from "./dashboard-outcome.ts";
+import {
+  comparisonError,
+  outcomeError,
+  outcomePage,
+  settingsPage,
+  settingsError,
+} from "./dashboard.ts";
 import type { ProductionRelease } from "./environment-contract.ts";
 import { commandBody, form } from "./gateway-input.ts";
 import { observation } from "./observation.ts";
-import { outcomeRecords } from "./outcome-record.ts";
+import {
+  OutcomeDecision,
+  OutcomeMeasurement,
+  OutcomeRelease,
+  outcomeRecords,
+  outcomeScope,
+  outcomeStatus,
+} from "./outcome-record.ts";
 import {
   ConfigApplyInput,
   ConfigPlanInput,
   projectConfig,
 } from "./project-config.ts";
 import { projectCall, type ProjectSession } from "./project-operations.ts";
+import { readEvidence } from "./release-evidence.ts";
 import type { Store } from "./store.ts";
 import { watchEvents, WatchQuery } from "./watch-events.ts";
 
@@ -22,6 +37,37 @@ const headers = {
 const error = (status: number) => new Response(null, { status, headers });
 const redirect = (Location: string) =>
   new Response(null, { status: 303, headers: { ...headers, Location } });
+export const projectPaths = [
+  "/p/project",
+  "/p/settings",
+  "/p/events",
+  outcomePath,
+];
+
+const currentOutcome = Effect.fn("project.currentOutcome")(function* (
+  store: Store,
+  production: () => Effect.Effect<ProductionRelease, Response>,
+) {
+  const {
+    state: { current, currentEvidence, generation },
+  } = yield* production();
+  if (!current || !currentEvidence) return yield* Effect.fail(error(404));
+  const proof = yield* readEvidence(store, currentEvidence).pipe(
+    Effect.mapError(({ reason }) =>
+      error(reason === "evidence-missing" ? 404 : 503),
+    ),
+  );
+  return yield* Schema.decodeEffect(OutcomeRelease)({
+    changeId: proof.receipt.changeId,
+    release: current,
+    generation,
+  }).pipe(Effect.mapError(() => error(503)));
+});
+
+type DashboardSession = ProjectSession & {
+  readonly currentOutcome: ReturnType<typeof currentOutcome>;
+};
+
 export function projectSession(
   store: Store,
   actor: ProjectSession["actor"],
@@ -36,7 +82,7 @@ export function projectSession(
   },
   production: () => Effect.Effect<ProductionRelease, Response>,
   read: Parameters<typeof watchEvents>[1],
-): ProjectSession {
+): DashboardSession {
   return {
     actor,
     ...(environment ? { environment } : {}),
@@ -45,11 +91,114 @@ export function projectSession(
       production().pipe(Effect.map(({ state }) => state)),
     ),
     outcomes: outcomeRecords(store, actor, authenticate, production),
+    currentOutcome: currentOutcome(store, production),
     events: (q) => watchEvents(q, read, signal),
   };
 }
 
 const strict = { onExcessProperty: "error" } as const;
+const wholeNumber = (text: string | undefined) =>
+  text && /^(0|[1-9][0-9]*)$/.test(text) ? Number(text) : undefined;
+
+function parseObservationTime(text: string | undefined) {
+  const parts = text?.match(
+    /^(\d{4}|[1-9]\d{4,5})(-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/,
+  );
+  if (!parts) return;
+  const [, year = "", dateAndMinute, seconds = "00", millis = ""] = parts;
+  const isoYear = year.length > 4 ? "+" + year.padStart(6, "0") : year;
+  const iso = `${isoYear}${dateAndMinute}:${seconds}.${millis.padEnd(3, "0")}Z`;
+  const utc = DateTime.make(iso);
+  if (utc._tag === "Some" && DateTime.formatIso(utc.value) === iso)
+    return utc.value.epochMilliseconds;
+  return undefined;
+}
+
+function parsePercentage(text: string | undefined) {
+  if (!text || !/^(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,2})?$/.test(text)) return;
+  const [whole, fraction = ""] = text.split(".");
+  return Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+}
+
+const submitOutcome = Effect.fn("project.submitOutcome")(function* (
+  request: Request,
+  session: ProjectSession,
+  release: typeof OutcomeRelease.Type,
+) {
+  const fields = yield* form(request, 16384);
+  const { action, observedAt, percent, valueBasisPoints, reason } =
+    Object.fromEntries(fields);
+  if (action === "record") {
+    const input = Schema.decodeUnknownOption(OutcomeMeasurement)({
+      ...release,
+      observedAt: parseObservationTime(observedAt),
+      valueBasisPoints: parsePercentage(percent),
+    });
+    if (fields.size !== 3 || input._tag === "None")
+      return yield* Effect.fail(error(400));
+    yield* session.outcomes.record(input.value);
+  } else if (action === "accept") {
+    const input = Schema.decodeUnknownOption(OutcomeDecision)({
+      ...release,
+      observedAt: wholeNumber(observedAt),
+      valueBasisPoints: wholeNumber(valueBasisPoints),
+      reason: reason?.replaceAll("\r\n", "\n"),
+    });
+    if (fields.size !== 4 || input._tag === "None")
+      return yield* Effect.fail(error(400));
+    yield* session.outcomes.accept(input.value);
+  } else return yield* Effect.fail(error(400));
+  return redirect(outcomeUrl(release));
+});
+
+const outcome = Effect.fn("project.outcome")(function* (
+  request: Request,
+  session: DashboardSession,
+) {
+  if (!outcomeScope(session.actor, "read")) return outcomeError(403);
+  if (request.method !== "GET" && request.method !== "POST")
+    return outcomeError(405);
+  const params = new URL(request.url).searchParams;
+  if (!params.size && request.method === "GET") {
+    return yield* session.currentOutcome.pipe(
+      Effect.flatMap(session.outcomes.get),
+      Effect.flatMap(outcomePage),
+      Effect.catch((failure) =>
+        Effect.succeed(
+          outcomeError(
+            failure instanceof Response
+              ? failure.status
+              : outcomeStatus(failure),
+          ),
+        ),
+      ),
+    );
+  }
+  const { generation, ...pin } = Object.fromEntries(params);
+  const release = Schema.decodeUnknownOption(OutcomeRelease)(
+    { ...pin, generation: wholeNumber(generation) },
+    strict,
+  );
+  if (params.size !== 3 || release._tag === "None") return outcomeError(400);
+  const reply =
+    request.method === "GET"
+      ? session.outcomes.get(release.value).pipe(Effect.flatMap(outcomePage))
+      : submitOutcome(request, session, release.value);
+  return yield* reply.pipe(
+    Effect.catch((failure) => {
+      if (failure instanceof Response)
+        return Effect.succeed(outcomeError(failure.status, release.value));
+      return Effect.succeed(
+        outcomeError(
+          outcomeStatus(failure),
+          release.value,
+          failure.reason === "unproven-window",
+        ),
+      );
+    }),
+  );
+});
+
 const settings = Effect.fn("project.settings")(function* (
   request: Request,
   session: ProjectSession,
@@ -97,9 +246,10 @@ const settings = Effect.fn("project.settings")(function* (
 export const projectRoute = Effect.fn("project.route")(function* (
   path: string,
   request: Request,
-  session: ProjectSession,
+  session: DashboardSession,
 ) {
   if (!session.actor.changeScope) return error(404);
+  if (path === outcomePath) return yield* outcome(request, session);
   if (path === "/p/settings") {
     const response = yield* settings(request, session).pipe(
       Effect.catch((e) => Effect.succeed(e)),

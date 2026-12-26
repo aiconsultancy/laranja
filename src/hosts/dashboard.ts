@@ -10,6 +10,12 @@ import {
   type Tags,
 } from "./dashboard-changes.ts";
 import {
+  outcomeContent,
+  outcomePath,
+  outcomeStyle,
+  outcomeUrl,
+} from "./dashboard-outcome.ts";
+import {
   settingsContent,
   SettingsProps,
   settingsStyle,
@@ -28,6 +34,7 @@ import { GithubRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { Comparison } from "./hosted-change.ts";
 import { ObservationView } from "./observation.ts";
+import { type OutcomeRelease, OutcomeView } from "./outcome-record.ts";
 import { previewWarnings, type ProjectConfig } from "./project-config.ts";
 import { Recent, Receipt, Command } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
@@ -306,6 +313,7 @@ const Props = Schema.Union([
     check: Schema.optionalKey(ObservationView),
   }),
   SettingsProps,
+  Schema.Struct({ outcome: OutcomeView }),
   Schema.Struct({ environment: EnvironmentView }),
   Schema.Struct({
     view: Comparison,
@@ -326,6 +334,7 @@ const Status = Html.component({
     if ("environment" in h.props)
       return environmentContent(h, h.props.environment);
     if ("config" in h.props) return settingsContent(h, h.props);
+    if ("outcome" in h.props) return outcomeContent(h, h.props.outcome);
     if ("view" in h.props)
       return comparisonContent(h, h.props.view, h.props.context);
     const { data, sources, canImport } = h.props;
@@ -441,6 +450,7 @@ type Imports = {
   readonly canImport: boolean;
   readonly changes?: boolean;
   readonly showEnvironment?: boolean;
+  readonly showOutcome?: boolean;
   readonly sources: ReadonlyMap<
     typeof Receipt.Type,
     typeof GithubRepository.Type
@@ -457,7 +467,14 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
-  { canImport, changes, sources, check, showEnvironment }: Imports = {
+  {
+    canImport,
+    changes,
+    sources,
+    check,
+    showEnvironment,
+    showOutcome,
+  }: Imports = {
     canImport: false,
     sources: new Map(),
   },
@@ -488,12 +505,10 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     ? `<details class="add"><summary>Connect repository</summary>${connectPanel()}</details>`
     : connectPanel();
   const refresh = '<a href="/p/">Refresh ↻</a>';
-  const links = showEnvironment
-    ? `<div class="links"><a href="/p/environment">Production release</a>${refresh}</div>`
-    : refresh;
+  const links = `<div class="links">${showEnvironment ? '<a href="/p/environment">Production release</a>' : ""}${showOutcome ? `<a href="${outcomePath}">Production outcome</a>` : ""}${refresh}</div>`;
   return page(
     "Change previews",
-    `<section><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div>${links}</section>
+    `<section${showOutcome ? ' class="outcome-navigation"' : ""}><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div>${links}</section>
  ${changes ? changeLookup : ""}
  ${canImport ? connect : ""}
  ${html}
@@ -501,8 +516,67 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
  <footer>Last 12 submissions · Links expire 24 hours after issue</footer>`,
     200,
     true,
-    changes ? changeLookupStyle : "",
+    (changes ? changeLookupStyle : "") +
+      (showOutcome ? ".outcome-navigation{flex-wrap:wrap}" : ""),
   );
+});
+
+export function outcomeError(
+  status: number,
+  release?: typeof OutcomeRelease.Type,
+  unproven = false,
+) {
+  const messages: Readonly<Record<number, readonly [string, string]>> = {
+    400: [
+      "Check the outcome request",
+      "Check the UTC time, percentage or reason. Use up to two decimal places and a leading zero for values below 1, for example 0.5 or 52.75.",
+    ],
+    403: ["Access denied", "Check your preview and production permissions."],
+    404: [
+      "Outcome unavailable",
+      "Production may have moved, or this release has no accessible goal or saved measurement. Check the current release before recording a result.",
+    ],
+    405: ["Outcome unavailable", "Open the outcome from the workspace."],
+    409: [
+      "Outcome could not be saved or loaded",
+      "Reload the pinned outcome to check the release, measurement and saved decision.",
+    ],
+  };
+  const [title, message] = (unproven
+    ? [
+        "Release timing unproven",
+        "The release must have been serving before the window opened.",
+      ]
+    : messages[status]) ?? [
+    "Outcome temporarily unavailable",
+    "Reload the outcome to check the saved evidence before trying again.",
+  ];
+  const reload =
+    release && status !== 403
+      ? status === 404
+        ? `<a href="${outcomePath}">View current outcome</a>`
+        : `<a href="${escapeHtml(outcomeUrl(release))}">Reload outcome</a>`
+      : "";
+  return page(
+    "Production outcome",
+    `<div class="result"><h1>${title}</h1><p>${message}</p><div class="links">${reload}<a href="/p/">Back to workspace</a></div></div>`,
+    status,
+  );
+}
+
+export const outcomePage = Effect.fn("dashboard.outcome")(function* (
+  outcome: typeof OutcomeView.Type,
+) {
+  const { html, failures } = yield* renderWorkspace({ outcome });
+  return failures.length || !html
+    ? outcomeError(503)
+    : page(
+        "Production outcome",
+        html,
+        200,
+        outcome.canRecord || outcome.canAccept,
+        outcomeStyle,
+      );
 });
 
 function environmentError(status: number) {

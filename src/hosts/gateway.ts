@@ -85,7 +85,7 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
-import { projectRoute, projectSession } from "./project-route.ts";
+import { projectPaths, projectRoute, projectSession } from "./project-route.ts";
 import {
   evidenceCodec,
   offerPath,
@@ -788,7 +788,6 @@ export function gateway(
   });
   const canPublish = (actor: Actor) =>
     actor.allowed("preview") && actor.allowed("record");
-  const projectPaths = ["/p/project", "/p/settings", "/p/events"];
   const displayCheck = (
     env: Bindings,
     request: Request,
@@ -831,6 +830,7 @@ export function gateway(
       canImport,
       changes: Boolean(actor.changeScope),
       showEnvironment: Boolean(environment) && canReadReleaseView(actor),
+      showOutcome: Boolean(actor.changeScope) && canReadReleaseView(actor),
       check: yield* displayCheck(env, request, actor, environment),
       sources: yield* sources(env.STORE, entries),
     });
