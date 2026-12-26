@@ -1,0 +1,460 @@
+import process from "node:process";
+
+/** Offline first-failure evidence. Run with `bun tools/diagnostic-snapshot.ts < input.json`. */
+import { stdin, stdout, write } from "bun";
+import { Effect, Option, Schema } from "effect";
+
+import { EnvironmentInput } from "../src/hosts/environment-contract.ts";
+import { ChangeScope } from "../src/preview-plan/index.ts";
+import { Generation, Receipt } from "../src/release/index.ts";
+
+export const limits = {
+  inputBytes: 65_536,
+  outputBytes: 16_384,
+  messageBytes: 2_048,
+  observations: 24,
+  ageMs: 900_000,
+  sourceMs: 10_000,
+  stdinMs: 5_000,
+} as const;
+
+const ServiceId = Schema.String.check(
+  Schema.isPattern(/^[a-z][a-z0-9-]{0,31}$/),
+).pipe(Schema.brand("DiagnosticServiceId"));
+
+export const Scope = Schema.Struct({
+  ...ChangeScope.fields,
+  serviceId: ServiceId,
+  environment: Schema.Literals(["production", "staging", "preview"]),
+  operation: EnvironmentInput.fields.operation,
+});
+export const Release = Schema.Struct({
+  generation: Generation.check(Schema.isGreaterThan(0)),
+  artifactDigest: Receipt.fields.artifactDigest,
+});
+const Timestamp = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
+).pipe(Schema.brand("DiagnosticTimestamp"));
+const sourceNames = [
+  "routes",
+  "currentLog",
+  "previousLog",
+  "events",
+  "configuration",
+] as const;
+type SourceName = (typeof sourceNames)[number];
+
+const Envelope = Schema.Struct({
+  scope: Scope,
+  candidate: Release,
+  serving: Release.pipe(Schema.NullOr, Schema.optionalKey),
+  capturedAt: Timestamp,
+  sources: Schema.Record(Schema.String, Schema.Unknown),
+});
+const Source = Schema.Union([
+  Schema.Struct({
+    state: Schema.Literal("captured"),
+    startedAt: Timestamp,
+    completedAt: Timestamp,
+    records: Schema.Array(Schema.Unknown),
+  }),
+  Schema.Struct({ state: Schema.Literal("pending"), startedAt: Timestamp }),
+  Schema.Struct({ state: Schema.Literal("unavailable") }),
+]);
+const recordFields = { scope: Scope, release: Release, at: Timestamp };
+const Role = Schema.Literals(["candidate", "serving"]);
+const workloadFields = { ...recordFields, role: Schema.optionalKey(Role) };
+const LogLevel = Schema.Literals(["info", "warn", "error", "fatal"]);
+const setting = Schema.NullOr(
+  Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1_000_000 })),
+);
+const RecordSchema = Schema.Union([
+  Schema.Struct({
+    source: Schema.Literal("routes"),
+    record: Schema.Struct({
+      ...recordFields,
+      route: Role,
+      status: Schema.NullOr(
+        Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 599 })),
+      ),
+      outcome: Schema.Literals([
+        "success",
+        "failure",
+        "unknown",
+        "unreachable",
+      ]),
+    }).check(
+      Schema.makeFilter(
+        ({ status, outcome }) =>
+          (status === null) === (outcome === "unreachable"),
+      ),
+    ),
+  }),
+  Schema.Struct({
+    source: Schema.Literals(["currentLog", "previousLog"]),
+    record: Schema.Struct({
+      ...workloadFields,
+      level: LogLevel,
+      message: Schema.String,
+    }),
+  }),
+  Schema.Struct({
+    source: Schema.Literal("events"),
+    record: Schema.Struct({
+      ...workloadFields,
+      reason: Schema.Literals(["OOMKilled", "Error", "BackOff", "Evicted"]),
+      exitCode: Schema.NullOr(
+        Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 255 })),
+      ),
+    }),
+  }),
+  Schema.Struct({
+    source: Schema.Literal("configuration"),
+    record: Schema.Struct({
+      ...workloadFields,
+      key: Schema.Literals(["memoryLimitMiB", "replicas", "maxConcurrency"]),
+      before: setting,
+      after: setting,
+    }),
+  }),
+]);
+
+const decodeEnvelope = Schema.decodeUnknownOption(Envelope);
+const decodeSource = Schema.decodeUnknownOption(Source);
+const decodeRecord = Schema.decodeUnknownOption(RecordSchema);
+const Json = Schema.fromJsonString(Schema.Unknown);
+const decodeJson = Schema.decodeUnknownOption(Json);
+const encodeJson = Schema.encodeEffect(Json);
+const decodeUtf8 = Option.liftThrowable((bytes: Uint8Array) =>
+  new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+);
+const sameScope = Schema.toEquivalence(Scope);
+const sameRelease = Schema.toEquivalence(Release);
+const encoder = new TextEncoder();
+
+type Rejection = "malformed" | "timed-out" | "too-large" | "unreadable";
+type Gap =
+  | "malformed"
+  | "missing"
+  | "pending"
+  | "timed-out"
+  | "unavailable"
+  | "outside-window";
+
+const boundary = {
+  customerImpact: "unknown",
+  containment: "independent-of-capture",
+  recoveryDecision: "not-made",
+} as const;
+
+const rejection = (reason: Rejection) =>
+  ({
+    version: 1,
+    capture: "rejected",
+    reason,
+    ...boundary,
+    limits,
+  }) as const;
+
+function sourceAt(value: unknown, capturedAt: number) {
+  if (value === undefined) return "missing";
+  const decoded = decodeSource(value);
+  if (Option.isNone(decoded)) return "malformed";
+  const source = decoded.value;
+  if (source.state === "unavailable") return "unavailable";
+  if (source.startedAt > capturedAt) return "malformed";
+  if (source.state === "pending") {
+    return capturedAt - source.startedAt >= limits.sourceMs
+      ? "timed-out"
+      : "pending";
+  }
+  if (
+    source.completedAt < source.startedAt ||
+    source.completedAt > capturedAt
+  ) {
+    return "malformed";
+  }
+  if (source.completedAt - source.startedAt > limits.sourceMs)
+    return "timed-out";
+  return capturedAt - source.completedAt > limits.ageMs
+    ? "outside-window"
+    : source;
+}
+
+/** Fixed signatures replace log text. Raw text and all unmodelled fields are omitted. */
+function classify(message: string) {
+  if (encoder.encode(message).byteLength > limits.messageBytes)
+    return "oversized";
+  if (/\bout of memory\b/i.test(message)) return "out-of-memory";
+  if (/\bECONNREFUSED\b/.test(message)) return "connection-refused";
+  return "unclassified";
+}
+
+const failedLog = (level: typeof LogLevel.Type) =>
+  level === "error" || level === "fatal";
+
+function project(entry: typeof RecordSchema.Type) {
+  switch (entry.source) {
+    case "routes": {
+      const { route, status, outcome } = entry.record;
+      return {
+        signal: { kind: "route", route, status, outcome },
+        failed: status === null || status >= 400 || outcome === "failure",
+      } as const;
+    }
+    case "currentLog":
+    case "previousLog": {
+      const { level, message } = entry.record;
+      return {
+        signal: { kind: "log", level, signature: classify(message) },
+        failed: failedLog(level),
+      } as const;
+    }
+    case "events": {
+      const { reason, exitCode } = entry.record;
+      return {
+        signal: { kind: "event", reason, exitCode },
+        failed: true,
+      } as const;
+    }
+    case "configuration": {
+      const { key, before, after } = entry.record;
+      return {
+        signal: { kind: "configuration", key, before, after },
+        failed: false,
+      } as const;
+    }
+  }
+}
+
+type Signal = ReturnType<typeof project>["signal"];
+interface Observation {
+  readonly source: SourceName;
+  readonly role: typeof Role.Type;
+  readonly release: typeof Release.Type;
+  readonly signal: Signal;
+  readonly assessment: "failure" | "inconclusive";
+  readonly firstAt: number;
+  readonly lastAt: number;
+  readonly count: number;
+}
+
+function possibleCause(signal: Signal) {
+  switch (signal.kind) {
+    case "configuration":
+      if (signal.before !== signal.after) return "configuration-change";
+      return;
+    case "event":
+      if (signal.reason === "OOMKilled") return "memory-exhaustion";
+      return;
+    case "log":
+      if (!failedLog(signal.level)) return;
+      if (signal.signature === "out-of-memory") return "memory-exhaustion";
+      if (signal.signature === "connection-refused")
+        return "dependency-unreachable";
+      return;
+    case "route":
+      return;
+  }
+}
+
+/** Reduces one untrusted offline document to scoped, redacted observations. */
+function summarize(document: unknown) {
+  const decoded = decodeEnvelope(document);
+  if (Option.isNone(decoded)) return rejection("malformed");
+  const { scope, candidate, serving, capturedAt, sources } = decoded.value;
+  const sharedRelease = serving && sameRelease(candidate, serving);
+  const groups = new Map<string, Observation>();
+  const unavailableSources: Array<{ source: SourceName; reason: Gap }> = [];
+  const omissions = {
+    malformed: 0,
+    outsideWindow: 0,
+    scopeMismatch: 0,
+    ambiguousRole: 0,
+    oversizedLogs: 0,
+  };
+
+  for (const source of sourceNames) {
+    const opened = sourceAt(sources[source], capturedAt);
+    if (typeof opened === "string") {
+      unavailableSources.push({ source, reason: opened });
+      continue;
+    }
+    for (const record of opened.records) {
+      const parsed = decodeRecord({ source, record });
+      if (Option.isNone(parsed)) {
+        omissions.malformed += 1;
+        continue;
+      }
+      const entry = parsed.value;
+      const { scope: observedScope, release, at } = entry.record;
+      const observedRole =
+        entry.source === "routes" ? entry.record.route : entry.record.role;
+      const expected = observedRole === "serving" ? serving : candidate;
+      if (
+        !expected ||
+        !sameScope(scope, observedScope) ||
+        !sameRelease(expected, release)
+      ) {
+        omissions.scopeMismatch += 1;
+        continue;
+      }
+      if (at > opened.completedAt || capturedAt - at > limits.ageMs) {
+        omissions.outsideWindow += 1;
+        continue;
+      }
+      if (!observedRole && sharedRelease) {
+        omissions.ambiguousRole += 1;
+        continue;
+      }
+      const role = observedRole ?? "candidate";
+      const { signal, failed } = project(entry);
+      if (signal.kind === "log" && signal.signature === "oversized") {
+        omissions.oversizedLogs += 1;
+      }
+      const key = JSON.stringify([source, role, signal]);
+      const group = groups.get(key);
+      groups.set(key, {
+        source,
+        role,
+        release: expected,
+        signal,
+        assessment: failed ? "failure" : "inconclusive",
+        firstAt: Math.min(at, group?.firstAt ?? at),
+        lastAt: Math.max(at, group?.lastAt ?? at),
+        count: (group?.count ?? 0) + 1,
+      });
+    }
+  }
+
+  const ordered = [...groups]
+    .toSorted(([leftKey, left], [rightKey, right]) => {
+      const byTime = left.firstAt - right.firstAt;
+      if (byTime !== 0 || leftKey === rightKey) return byTime;
+      return leftKey < rightKey ? -1 : 1;
+    })
+    .map(([, observation]) => observation);
+  const failures = ordered.filter(({ assessment }) => assessment === "failure");
+  const firstFailure = failures.find(({ role }) => role === "candidate");
+  const routes = ordered.filter(({ signal }) => signal.kind === "route");
+  const candidateRoute = routes.find(
+    ({ signal }) => signal.kind === "route" && signal.route === "candidate",
+  );
+  const servingRoute = routes.find(
+    ({ signal }) => signal.kind === "route" && signal.route === "serving",
+  );
+  const priority = [
+    candidateRoute,
+    servingRoute,
+    firstFailure,
+    ...failures,
+    ...ordered,
+  ];
+  const observations = [
+    ...new Set(priority.filter((entry) => entry !== undefined)),
+  ].slice(0, limits.observations);
+  const missingRoutes = [
+    ...(candidateRoute ? [] : ["candidate"]),
+    ...(serving && !servingRoute ? ["serving"] : []),
+  ];
+  const omittedObservations = ordered.length - observations.length;
+  const complete =
+    unavailableSources.length === 0 &&
+    missingRoutes.length === 0 &&
+    omittedObservations === 0 &&
+    Object.values(omissions).every((count) => count === 0);
+  const possibleCauses = new Set<
+    NonNullable<ReturnType<typeof possibleCause>>
+  >();
+  if (firstFailure) {
+    for (const evidence of ordered) {
+      if (evidence.firstAt > firstFailure.firstAt) break;
+      if (evidence.role !== "candidate" || !observations.includes(evidence))
+        continue;
+      const cause = possibleCause(evidence.signal);
+      if (cause) possibleCauses.add(cause);
+    }
+  }
+
+  return {
+    version: 1,
+    capture: complete ? "complete" : "partial",
+    scope,
+    candidate,
+    serving: serving ?? null,
+    capturedAt,
+    firstFailure: firstFailure ?? null,
+    observations,
+    possibleCauses: [...possibleCauses],
+    unavailableSources,
+    missingRoutes,
+    omissions,
+    omittedObservations,
+    ...boundary,
+    limits,
+  } as const;
+}
+
+/** Read one bounded document. Cancel the reader without waiting for the producer. */
+const read = Effect.fn("DiagnosticSnapshot.read")(function* (
+  stream: ReadableStream<Uint8Array>,
+) {
+  const reader = stream.getReader();
+  const bytes = new Uint8Array(limits.inputBytes);
+  let size = 0;
+  return yield* Effect.gen(function* () {
+    for (;;) {
+      const next = yield* Effect.tryPromise({
+        try: () => reader.read(),
+        catch: (): Rejection => "unreadable",
+      });
+      if (next.done) return bytes.subarray(0, size);
+      if (next.value.byteLength > bytes.byteLength - size) {
+        return yield* Effect.fail<Rejection>("too-large");
+      }
+      bytes.set(next.value, size);
+      size += next.value.byteLength;
+    }
+  }).pipe(
+    Effect.timeoutOption(limits.stdinMs),
+    Effect.ensuring(
+      Effect.sync(() => {
+        void reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }),
+    ),
+  );
+});
+
+export const capture = Effect.fn("DiagnosticSnapshot.capture")(function* (
+  stream: ReadableStream<Uint8Array>,
+) {
+  const input = yield* read(stream).pipe(
+    Effect.match({
+      onFailure: (reason) => reason,
+      onSuccess: (bytes) =>
+        Option.getOrElse(bytes, (): Rejection => "timed-out"),
+    }),
+  );
+  if (typeof input === "string") return rejection(input);
+  const document = Option.flatMap(decodeUtf8(input), decodeJson);
+  return Option.isNone(document)
+    ? rejection("malformed")
+    : summarize(document.value);
+});
+
+const main = Effect.gen(function* () {
+  const output = yield* capture(stdin.stream());
+  const line = (yield* encodeJson(output)) + "\n";
+  const overLimit = encoder.encode(line).byteLength > limits.outputBytes;
+  const text = overLimit
+    ? (yield* encodeJson(rejection("too-large"))) + "\n"
+    : line;
+  yield* Effect.promise(() => write(stdout, text));
+  return overLimit || output.capture === "rejected" ? 1 : 0;
+}).pipe(
+  // Drop write failures at the process boundary without printing input.
+  Effect.matchCause({ onFailure: () => 1, onSuccess: (code) => code }),
+);
+
+if (import.meta.main) process.exit(await Effect.runPromise(main));
