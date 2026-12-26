@@ -113,7 +113,7 @@ const explanation = {
   matched: "The verifier received the expected production files.",
   "wrong-bytes": "The served files differ from the expected release.",
   "http-failure": "The production request failed.",
-  unreachable: "The verifier could not reach the site. Its health is unknown.",
+  unreachable: "The verifier could not confirm what this generation served.",
   "not-deployed": "No production release",
   missing: "This release has no independent check yet.",
   expired: "The last check is too old to confirm the current release.",
