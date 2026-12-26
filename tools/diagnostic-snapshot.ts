@@ -47,7 +47,7 @@ type SourceName = (typeof sourceNames)[number];
 const Envelope = Schema.Struct({
   scope: Scope,
   candidate: Release,
-  serving: Schema.optionalKey(Release),
+  serving: Release.pipe(Schema.NullOr, Schema.optionalKey),
   capturedAt: Timestamp,
   sources: Schema.Record(Schema.String, Schema.Unknown),
 });
@@ -62,6 +62,9 @@ const Source = Schema.Union([
   Schema.Struct({ state: Schema.Literal("unavailable") }),
 ]);
 const recordFields = { scope: Scope, release: Release, at: Timestamp };
+const Role = Schema.Literals(["candidate", "serving"]);
+const workloadFields = { ...recordFields, role: Schema.optionalKey(Role) };
+const LogLevel = Schema.Literals(["info", "warn", "error", "fatal"]);
 const setting = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1_000_000 })),
 );
@@ -70,26 +73,36 @@ const RecordSchema = Schema.Union([
     source: Schema.Literal("routes"),
     record: Schema.Struct({
       ...recordFields,
-      route: Schema.Literals(["candidate", "serving"]),
-      status: Schema.Int.check(
-        Schema.isBetween({ minimum: 100, maximum: 599 }),
+      route: Role,
+      status: Schema.NullOr(
+        Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 599 })),
       ),
-      outcome: Schema.Literals(["success", "failure", "unknown"]),
-    }),
+      outcome: Schema.Literals([
+        "success",
+        "failure",
+        "unknown",
+        "unreachable",
+      ]),
+    }).check(
+      Schema.makeFilter(
+        ({ status, outcome }) =>
+          (status === null) === (outcome === "unreachable"),
+      ),
+    ),
   }),
   Schema.Struct({
     source: Schema.Literals(["currentLog", "previousLog"]),
     record: Schema.Struct({
-      ...recordFields,
-      level: Schema.Literals(["info", "warn", "error"]),
+      ...workloadFields,
+      level: LogLevel,
       message: Schema.String,
     }),
   }),
   Schema.Struct({
     source: Schema.Literal("events"),
     record: Schema.Struct({
-      ...recordFields,
-      reason: Schema.Literals(["OOMKilled", "Error", "BackOff"]),
+      ...workloadFields,
+      reason: Schema.Literals(["OOMKilled", "Error", "BackOff", "Evicted"]),
       exitCode: Schema.NullOr(
         Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 255 })),
       ),
@@ -98,7 +111,7 @@ const RecordSchema = Schema.Union([
   Schema.Struct({
     source: Schema.Literal("configuration"),
     record: Schema.Struct({
-      ...recordFields,
+      ...workloadFields,
       key: Schema.Literals(["memoryLimitMiB", "replicas", "maxConcurrency"]),
       before: setting,
       after: setting,
@@ -177,13 +190,16 @@ function classify(message: string) {
   return "unclassified";
 }
 
+const failedLog = (level: typeof LogLevel.Type) =>
+  level === "error" || level === "fatal";
+
 function project(entry: typeof RecordSchema.Type) {
   switch (entry.source) {
     case "routes": {
       const { route, status, outcome } = entry.record;
       return {
         signal: { kind: "route", route, status, outcome },
-        failed: status >= 400 || outcome === "failure",
+        failed: status === null || status >= 400 || outcome === "failure",
       } as const;
     }
     case "currentLog":
@@ -191,7 +207,7 @@ function project(entry: typeof RecordSchema.Type) {
       const { level, message } = entry.record;
       return {
         signal: { kind: "log", level, signature: classify(message) },
-        failed: level === "error",
+        failed: failedLog(level),
       } as const;
     }
     case "events": {
@@ -214,6 +230,7 @@ function project(entry: typeof RecordSchema.Type) {
 type Signal = ReturnType<typeof project>["signal"];
 interface Observation {
   readonly source: SourceName;
+  readonly role: typeof Role.Type;
   readonly release: typeof Release.Type;
   readonly signal: Signal;
   readonly assessment: "failure" | "inconclusive";
@@ -231,7 +248,7 @@ function possibleCause(signal: Signal) {
       if (signal.reason === "OOMKilled") return "memory-exhaustion";
       return;
     case "log":
-      if (signal.level !== "error") return;
+      if (!failedLog(signal.level)) return;
       if (signal.signature === "out-of-memory") return "memory-exhaustion";
       if (signal.signature === "connection-refused")
         return "dependency-unreachable";
@@ -246,12 +263,14 @@ function summarize(document: unknown) {
   const decoded = decodeEnvelope(document);
   if (Option.isNone(decoded)) return rejection("malformed");
   const { scope, candidate, serving, capturedAt, sources } = decoded.value;
+  const sharedRelease = serving && sameRelease(candidate, serving);
   const groups = new Map<string, Observation>();
   const unavailableSources: Array<{ source: SourceName; reason: Gap }> = [];
   const omissions = {
     malformed: 0,
     outsideWindow: 0,
     scopeMismatch: 0,
+    ambiguousRole: 0,
     oversizedLogs: 0,
   };
 
@@ -269,10 +288,9 @@ function summarize(document: unknown) {
       }
       const entry = parsed.value;
       const { scope: observedScope, release, at } = entry.record;
-      const expected =
-        entry.source === "routes" && entry.record.route === "serving"
-          ? serving
-          : candidate;
+      const observedRole =
+        entry.source === "routes" ? entry.record.route : entry.record.role;
+      const expected = observedRole === "serving" ? serving : candidate;
       if (
         !expected ||
         !sameScope(scope, observedScope) ||
@@ -285,14 +303,20 @@ function summarize(document: unknown) {
         omissions.outsideWindow += 1;
         continue;
       }
+      if (!observedRole && sharedRelease) {
+        omissions.ambiguousRole += 1;
+        continue;
+      }
+      const role = observedRole ?? "candidate";
       const { signal, failed } = project(entry);
       if (signal.kind === "log" && signal.signature === "oversized") {
         omissions.oversizedLogs += 1;
       }
-      const key = JSON.stringify([source, expected, signal]);
+      const key = JSON.stringify([source, role, signal]);
       const group = groups.get(key);
       groups.set(key, {
         source,
+        role,
         release: expected,
         signal,
         assessment: failed ? "failure" : "inconclusive",
@@ -303,10 +327,15 @@ function summarize(document: unknown) {
     }
   }
 
-  const ordered = [...groups.values()].toSorted(
-    (left, right) => left.firstAt - right.firstAt,
-  );
+  const ordered = [...groups]
+    .toSorted(([leftKey, left], [rightKey, right]) => {
+      const byTime = left.firstAt - right.firstAt;
+      if (byTime !== 0 || leftKey === rightKey) return byTime;
+      return leftKey < rightKey ? -1 : 1;
+    })
+    .map(([, observation]) => observation);
   const failures = ordered.filter(({ assessment }) => assessment === "failure");
+  const firstFailure = failures.find(({ role }) => role === "candidate");
   const routes = ordered.filter(({ signal }) => signal.kind === "route");
   const candidateRoute = routes.find(
     ({ signal }) => signal.kind === "route" && signal.route === "candidate",
@@ -314,7 +343,13 @@ function summarize(document: unknown) {
   const servingRoute = routes.find(
     ({ signal }) => signal.kind === "route" && signal.route === "serving",
   );
-  const priority = [candidateRoute, servingRoute, ...failures, ...ordered];
+  const priority = [
+    candidateRoute,
+    servingRoute,
+    firstFailure,
+    ...failures,
+    ...ordered,
+  ];
   const observations = [
     ...new Set(priority.filter((entry) => entry !== undefined)),
   ].slice(0, limits.observations);
@@ -331,9 +366,14 @@ function summarize(document: unknown) {
   const possibleCauses = new Set<
     NonNullable<ReturnType<typeof possibleCause>>
   >();
-  for (const { signal } of ordered) {
-    const cause = possibleCause(signal);
-    if (cause) possibleCauses.add(cause);
+  if (firstFailure) {
+    for (const evidence of ordered) {
+      if (evidence.firstAt > firstFailure.firstAt) break;
+      if (evidence.role !== "candidate" || !observations.includes(evidence))
+        continue;
+      const cause = possibleCause(evidence.signal);
+      if (cause) possibleCauses.add(cause);
+    }
   }
 
   return {
@@ -343,10 +383,7 @@ function summarize(document: unknown) {
     candidate,
     serving: serving ?? null,
     capturedAt,
-    firstFailure:
-      failures.find(
-        ({ signal }) => signal.kind !== "route" || signal.route === "candidate",
-      ) ?? null,
+    firstFailure: firstFailure ?? null,
     observations,
     possibleCauses: [...possibleCauses],
     unavailableSources,

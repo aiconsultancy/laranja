@@ -188,11 +188,7 @@ test("the CLI preserves first failure, each route, repetitions and hypotheses", 
         signal: { key: "memoryLimitMiB", before: 512, after: 128 },
       },
     ],
-    possibleCauses: [
-      "configuration-change",
-      "memory-exhaustion",
-      "dependency-unreachable",
-    ],
+    possibleCauses: ["configuration-change", "memory-exhaustion"],
     unavailableSources: [],
     omissions: { malformed: 2 },
     ...boundary,
@@ -362,7 +358,14 @@ test("a complete capture can report a serving failure independently of the candi
       currentLog: captured([]),
       previousLog: captured([]),
       events: captured([]),
-      configuration: captured([]),
+      configuration: captured([
+        {
+          ...record(ago(70_000)),
+          key: "memoryLimitMiB",
+          before: 512,
+          after: 128,
+        },
+      ]),
     }),
   );
   expect(output).toMatchObject({
@@ -371,7 +374,9 @@ test("a complete capture can report a serving failure independently of the candi
     observations: [
       { release: candidate, assessment: "inconclusive" },
       { release: serving, assessment: "failure" },
+      { source: "configuration" },
     ],
+    possibleCauses: [],
     ...boundary,
   });
 });
@@ -431,6 +436,107 @@ test("an earlier failed serving probe cannot displace the candidate's first fail
       firstAt: candidateRoute.at,
     },
   });
+});
+
+test("unreachable routes carry no HTTP status and accept serving:null", async () => {
+  const input = withSources({
+    routes: captured([
+      { ...candidateRoute, status: null, outcome: "unreachable" },
+      { ...candidateRoute, status: 200, outcome: "unreachable" },
+      { ...candidateRoute, status: null, outcome: "success" },
+    ]),
+  });
+  const output = await inspect({ ...input, serving: null });
+  expect(output).toEqual(await inspect({ ...input, serving: undefined }));
+  const firstFailure = {
+    assessment: "failure",
+    signal: { route: "candidate", status: null, outcome: "unreachable" },
+  };
+  expect(output).toMatchObject({
+    serving: null,
+    firstFailure,
+    observations: [firstFailure],
+    missingRoutes: [],
+    omissions: { malformed: 2 },
+    ...boundary,
+  });
+});
+
+test("shared release pins require an explicit role for workload evidence", async () => {
+  const output = await inspect({
+    ...withSources({
+      currentLog: captured([
+        {
+          ...record(ago(4_000)),
+          level: "fatal",
+          message: "out of memory",
+          role: "serving",
+        },
+        {
+          ...record(ago(1_000)),
+          level: "fatal",
+          message: "ECONNREFUSED",
+          role: "candidate",
+        },
+      ]),
+      events: captured([
+        backOff(5_000),
+        {
+          ...record(ago(3_000)),
+          reason: "Evicted",
+          exitCode: null,
+          role: "candidate",
+        },
+      ]),
+    }),
+    serving: candidate,
+  });
+  expect(output).toMatchObject({
+    firstFailure: {
+      source: "events",
+      signal: { reason: "Evicted" },
+      firstAt: ago(3_000),
+    },
+    observations: [
+      {
+        role: "candidate",
+        signal: { reason: "Evicted" },
+        assessment: "failure",
+      },
+      {
+        role: "serving",
+        signal: { level: "fatal", signature: "out-of-memory" },
+        assessment: "failure",
+      },
+      { role: "candidate", signal: { level: "fatal" }, assessment: "failure" },
+    ],
+    possibleCauses: [],
+    omissions: { ambiguousRole: 1 },
+  });
+});
+
+test("a fatal candidate log can establish first failure and suggest its classified cause", async () => {
+  const output = await inspect(
+    withSources({
+      currentLog: captured([
+        { ...record(ago(2_000)), level: "fatal", message: "ECONNREFUSED" },
+      ]),
+    }),
+  );
+  expect(output).toMatchObject({
+    firstFailure: { source: "currentLog", signal: { level: "fatal" } },
+    possibleCauses: ["dependency-unreachable"],
+  });
+});
+
+test("equal observation timestamps give stable output when records are reordered", async () => {
+  const repeated = backOff(1_000);
+  const oom = { ...repeated, reason: "OOMKilled", exitCode: 137 };
+  const measure = (events: ReadonlyArray<unknown>) =>
+    inspect(withSources({ events: captured(events) }));
+  expect(await measure([repeated, oom])).toEqual(
+    await measure([oom, repeated]),
+  );
 });
 
 test("old records and records later than their collection are omitted", async () => {
@@ -518,7 +624,8 @@ test("the cap preserves both routes and the first failure", () => {
   const routeSpam = Array.from(
     { length: limits.observations + 6 },
     (_, index) => ({
-      ...candidateRoute,
+      ...servingRoute,
+      at: ago(70_000),
       scope: wide,
       status: 500 + index,
     }),
@@ -527,8 +634,17 @@ test("the cap preserves both routes and the first failure", () => {
     ...envelope,
     scope: wide,
     sources: {
-      routes: captured([...routeSpam, { ...servingRoute, scope: wide }]),
+      routes: captured([...routeSpam, { ...candidateRoute, scope: wide }]),
       events: captured([{ ...backOff(60_000), scope: wide }]),
+      configuration: captured([
+        {
+          ...record(ago(80_000)),
+          scope: wide,
+          key: "replicas",
+          before: 1,
+          after: 2,
+        },
+      ]),
     },
   };
   const { exitCode, stdout, stderr } = execute(
@@ -545,13 +661,15 @@ test("the cap preserves both routes and the first failure", () => {
     capture: "partial",
     firstFailure: { source: "events", count: 1 },
     missingRoutes: [],
-    omittedObservations: 8,
+    omittedObservations: 9,
+    possibleCauses: [],
   });
   expect(output).toHaveProperty(
     "observations",
     expect.arrayContaining([
       expect.objectContaining({ source: "routes", release: candidate }),
       expect.objectContaining({ source: "routes", release: serving }),
+      expect.objectContaining({ source: "events", release: candidate }),
     ]),
   );
 });
