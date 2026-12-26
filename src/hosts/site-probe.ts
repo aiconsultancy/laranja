@@ -23,11 +23,12 @@ const read = Effect.fn("probe.read")(function* <E, F>(
   client: Client<E, F>,
   url: string,
   destination: Uint8Array,
-  generation?: typeof Generation.Type,
+  generation: typeof Generation.Type,
+  optional = false,
 ) {
   const response = yield* client.get(url);
   if (
-    generation !== undefined &&
+    (response.status === 200 || (optional && response.status === 404)) &&
     response.headers?.["x-laranja-generation"] !== String(generation)
   )
     return yield* unavailable();
@@ -50,7 +51,7 @@ const read = Effect.fn("probe.read")(function* <E, F>(
 const inspect = Effect.fn("probe.inspect")(function* <E, F>(
   client: Client<E, F>,
   origin: typeof Origin.Type,
-  generation?: typeof Generation.Type,
+  generation: typeof Generation.Type,
 ) {
   const bytes = new Uint8Array(2 * 1024 * 1024);
   const html = yield* read(client, origin + "/", bytes, generation);
@@ -61,6 +62,7 @@ const inspect = Effect.fn("probe.inspect")(function* <E, F>(
     origin + "/styles.css",
     bytes.subarray(html.byteLength),
     generation,
+    true,
   );
   if (typeof css === "number" && css !== 404)
     return { kind: "failed", status: css } as const;
@@ -81,7 +83,7 @@ export const probeSite = Effect.fn("probe.site")(function* <E, F>(
   if (origin !== view.origin || !canReport || !current)
     return yield* unavailable();
   const measuredAt = yield* Clock.currentTimeMillis;
-  const result = yield* inspect(client, origin).pipe(
+  const result = yield* inspect(client, origin, generation).pipe(
     Effect.timeout("10 seconds"),
     Effect.flatMap(Schema.decodeEffect(ObservationInput.fields.result)),
     Effect.orElseSucceed(() => ({ kind: "unreachable" }) as const),

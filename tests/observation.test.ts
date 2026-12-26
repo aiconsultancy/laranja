@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { type Brand, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
+import { settingsPage } from "../src/hosts/dashboard.ts";
 import { hash } from "../src/hosts/import-site.ts";
 import {
   observation,
@@ -10,6 +11,7 @@ import {
   ObservationQuery,
   ObservationView,
 } from "../src/hosts/observation.ts";
+import { ProjectConfig } from "../src/hosts/project-config.ts";
 import { initialState, State } from "../src/release/index.ts";
 import { authorize, fixture, policy, sign } from "./site-fixture.ts";
 
@@ -24,6 +26,10 @@ export type Contract = [
   Has<
     "HttpFailureStatus",
     Extract<typeof ObservationInput.Type.result, { kind: "failed" }>["status"]
+  >,
+  Has<
+    "ObservationIncidentId",
+    (typeof ObservationView.Type.incidents)[number]["id"]
   >,
 ];
 
@@ -64,7 +70,7 @@ const read = () => Effect.succeed(deployed);
 const probe = (view: typeof ObservationView.Type, measuredAt = 100000) =>
   Schema.decodeSync(ObservationInput)({
     generation: view.generation,
-    current,
+    current: view.current ?? current,
     target: view.target,
     measuredAt,
     result: { kind: "served", digest: current },
@@ -108,6 +114,7 @@ test("an observation describes a verified artefact for a bounded time without ch
       expect(expired.status).toBe("unknown");
       expect(expired.reason).toBe("expired");
       expect(expired.report).toBeUndefined();
+      expect(expired.lastReliable).toEqual(view.report);
       expect(yield* denied(site.report(input))).toBe(409);
       expect(
         yield* denied(
@@ -148,14 +155,14 @@ test("distinguish returned error responses, wrong bytes and lost observation", (
       const view = yield* site.get({});
       yield* TestClock.setTime(100003);
       for (const [offset, result, status, action] of [
-        [0, { kind: "failed", status: 503 }, "failed", "check-route"],
+        [0, { kind: "failed", status: 503 }, "unhealthy", "check-route"],
         [
           1,
           { kind: "served", digest: hash("wrong") },
-          "mismatch",
+          "unhealthy",
           "check-release",
         ],
-        [2, { kind: "unreachable" }, "unknown", "check-route"],
+        [2, { kind: "unreachable" }, "unreachable", "check-route"],
       ] as const) {
         const value = yield* site.report(
           yield* Schema.decodeEffect(ObservationInput)({
@@ -215,6 +222,165 @@ test("read, submit and current verifier permissions are independent and scoped t
         expect((yield* recipient.get({})).reason).toBe("missing");
         expect(yield* denied(recipient.report(input))).toBe(409);
       }
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("one incident retains the first failure, latest sighting and independently verified recovery", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env, values } = fixture();
+      const signer = yield* actor();
+      const site = observation(env.STORE, signer, read);
+      yield* TestClock.setTime(100003);
+      const view = yield* site.get({});
+      const good = yield* site.report(probe(view, 100000));
+      const failure = yield* Schema.decodeEffect(ObservationInput)({
+        ...probe(view, 100001),
+        result: { kind: "failed", status: 503 },
+      });
+      const first = yield* site.report(failure);
+      const lost = yield* site.report({
+        ...probe(view, 100002),
+        result: { kind: "unreachable" },
+      });
+      expect(lost.lastReliable).toEqual(first.report);
+      expect(lost.lastReliable).not.toEqual(good.report);
+      expect(lost.incidents).toHaveLength(1);
+      const [incident] = lost.incidents;
+      expect(incident?.id).toEqual(first.incidents[0]?.id);
+      expect(incident?.first).toEqual(first.report);
+      expect(incident?.latest).toEqual(lost.report);
+      expect(incident?.count).toBe(2);
+      expect(yield* denied(site.report(failure))).toBe(409);
+      expect(values.size).toBe(1);
+      const restarted = observation(env.STORE, signer, read);
+      expect(yield* restarted.get({})).toEqual(lost);
+      expect(
+        Schema.is(ObservationView)({
+          ...lost,
+          incidents: [{ ...lost.incidents[0], id: "incident" }],
+        }),
+      ).toBe(false);
+      yield* TestClock.setTime(160002);
+      const expired = yield* restarted.get({});
+      expect(expired.status).toBe("unknown");
+      expect(expired.incidents).toEqual(lost.incidents);
+      expect(expired.lastReliable).toEqual(first.report);
+      const recovered = yield* restarted.report(probe(view, 160002));
+      expect(recovered.incidents).toHaveLength(1);
+      const [closed] = recovered.incidents;
+      expect(closed?.id).toEqual(incident?.id);
+      expect(closed?.first).toEqual(incident?.first);
+      expect(closed?.latest).toEqual(incident?.latest);
+      expect(closed?.recovered).toEqual(recovered.report);
+      expect(recovered.status).toBe("healthy");
+      expect(yield* Schema.encodeEffect(ObservationView)(recovered)).toEqual(
+        recovered,
+      );
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("same-digest rollback cannot reuse an old result and keeps the failed generation in history", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env } = fixture();
+      const signer = yield* actor();
+      const earlier = observation(env.STORE, signer, read);
+      const failing = observation(env.STORE, signer, () =>
+        Effect.succeed(next),
+      );
+      const rollback = observation(env.STORE, signer, () =>
+        Effect.succeed(
+          Schema.decodeSync(State)({
+            generation: 3,
+            current,
+            previous: next.current,
+          }),
+        ),
+      );
+      const isolated = observation(
+        env.STORE,
+        yield* actor("check", {
+          ...config,
+          changeScope: { ...scope, projectId: "sibling" },
+        }),
+        read,
+      );
+      yield* TestClock.setTime(100003);
+      const first = probe(yield* earlier.get({}));
+      yield* earlier.report(first);
+      const failed = yield* failing.report(
+        yield* Schema.decodeEffect(ObservationInput)({
+          ...probe(yield* failing.get({}), 100001),
+          result: { kind: "failed", status: 503 },
+        }),
+      );
+      const fresh = yield* rollback.get({});
+      expect(fresh.current).toBe(first.current);
+      expect(fresh.status).toBe("unknown");
+      expect(fresh.report).toBeUndefined();
+      expect(fresh.lastReliable).toEqual(failed.report);
+      expect(fresh.incidents).toEqual(failed.incidents);
+      const page = yield* settingsPage({
+        config: yield* Schema.decodeEffect(ProjectConfig)({
+          scope,
+          origin: "default",
+          revision: 0,
+          guidance: "",
+          warningHours: 2,
+          canEdit: false,
+        }),
+        observation: fresh,
+      });
+      const html = yield* Effect.promise(() => page.text());
+      expect(html).toContain("Unknown");
+      expect(html).toContain("Last reliable check");
+      expect(html).toContain("Generation 2 · HTTP 503");
+      expect(html).toContain("Earlier release · Generation 2");
+      expect(html).toContain("Recovery unverified");
+      expect(yield* denied(rollback.report(first))).toBe(409);
+      expect(
+        yield* denied(
+          earlier.report({
+            ...first,
+            measuredAt: probe(fresh, 100002).measuredAt,
+          }),
+        ),
+      ).toBe(409);
+      const restored = yield* rollback.report(probe(fresh, 100002));
+      expect(restored.status).toBe("healthy");
+      expect(restored.incidents).toEqual(failed.incidents);
+      expect((yield* isolated.get({})).incidents).toEqual([]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("the scoped journal keeps ten incident episodes in one bounded record", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env, values } = fixture();
+      const site = observation(env.STORE, yield* actor(), read);
+      const current = yield* site.get({});
+      yield* TestClock.setTime(101000);
+      for (let index = 0; index < 12; index += 1) {
+        const measuredAt = 100000 + index * 2;
+        yield* site.report({
+          ...probe(current, measuredAt),
+          result: { kind: "unreachable" },
+        });
+        yield* site.report(probe(current, measuredAt + 1));
+      }
+      const view = yield* site.get({});
+      expect(
+        view.incidents.map(({ first }) => Number(first.measuredAt)),
+      ).toEqual([
+        100022, 100020, 100018, 100016, 100014, 100012, 100010, 100008, 100006,
+        100004,
+      ]);
+      expect(new Set(view.incidents.map(({ id }) => id)).size).toBe(10);
+      expect(
+        view.incidents.every(({ recovered }) => recovered !== undefined),
+      ).toBe(true);
+      expect(values.size).toBe(1);
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
@@ -287,7 +453,8 @@ test("the authorised MCP verifier and production readers share the same measured
     }),
   )(await reply.json());
   const measured = body.result.structuredContent;
-  expect(measured.status).toBe("failed");
+  expect(measured.status).toBe("unhealthy");
+  expect(measured.incidents).toHaveLength(1);
   expect(decode(await (await reader()).json())).toEqual({
     ...measured,
     canReport: false,
@@ -295,9 +462,19 @@ test("the authorised MCP verifier and production readers share the same measured
   const page = await (await call("/p/settings")).text();
   expect(page).toContain("HTTP 503");
   expect(page).toContain("user:check");
+  const incident = measured.incidents[0];
+  if (!incident) throw new Error("Missing measured incident");
+  expect(page).toContain("Incident history");
+  expect(page).toContain("Current release");
+  expect(page).toContain(`href="#incident-${incident.id}"`);
+  expect(page).toContain(`id="incident-${incident.id}"`);
   env.ACCESS_POLICY = JSON.stringify({ ...policy, changeScope: scope });
-  expect(decode(await (await reader()).json()).reason).toBe("revoked");
+  const revokedView = decode(await (await reader()).json());
+  expect(revokedView.reason).toBe("revoked");
+  expect(revokedView.incidents).toEqual([]);
+  expect(revokedView.lastReliable).toBeUndefined();
   const revoked = await (await call("/p/settings")).text();
   expect(revoked).not.toContain("HTTP 503");
   expect(revoked).not.toContain("user:check");
+  expect(revoked).not.toContain(incident.id);
 });

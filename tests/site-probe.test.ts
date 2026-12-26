@@ -20,9 +20,14 @@ const view = Schema.decodeSync(ObservationView)({
   reason: "missing",
   status: "unknown",
   nextAction: "probe",
+  incidents: [],
 });
-const response = (status: number, body: Uint8Array) =>
-  Effect.succeed({ status, stream: Stream.make(body) });
+const response = (status: number, body: Uint8Array, generation = "1") =>
+  Effect.succeed({
+    status,
+    headers: { "x-laranja-generation": generation },
+    stream: Stream.make(body),
+  });
 test("a probe reports the exact observed files and deployment identity, including an optional stylesheet", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -75,10 +80,12 @@ test("a missing page, upstream failure and lost observation have distinct report
       expect(failedCss.result.kind).toBe("failed");
       for (const reply of [
         response(302, html),
+        response(200, html, "2"),
         Effect.fail("network"),
         response(200, new Uint8Array(2 * 1024 * 1024 + 1)),
         Effect.succeed({
           status: 200,
+          headers: { "x-laranja-generation": "1" },
           stream: Stream.fail("interrupted body"),
         }),
       ]) {
@@ -86,6 +93,21 @@ test("a missing page, upstream failure and lost observation have distinct report
           (yield* probeSite({ get: () => reply }, origin, view)).result.kind,
         ).toBe("unreachable");
       }
+    }),
+  ));
+
+test("a matching page with stale absence of the stylesheet cannot prove the release generation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const result = yield* probeSite(
+        {
+          get: (url) =>
+            url.endsWith("/") ? response(200, html) : response(404, css, "2"),
+        },
+        origin,
+        view,
+      );
+      expect(result.result.kind).toBe("unreachable");
     }),
   ));
 

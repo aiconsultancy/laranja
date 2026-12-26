@@ -1,0 +1,5 @@
+{
+  "title": "Production incident history on mobile",
+  "layout": "side-by-side",
+  "panels": [{ "image": "before-390.png" }, { "image": "after-390.png" }]
+}

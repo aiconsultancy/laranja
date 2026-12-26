@@ -12,6 +12,8 @@ export const SettingsProps = Schema.Struct({
 
 type Config = typeof ProjectConfig.Type;
 type Observation = typeof ObservationView.Type;
+type Incident = Observation["incidents"][number];
+type Report = Incident["first"];
 
 function previewValues(
   h: Tags,
@@ -128,15 +130,153 @@ const nextStep = {
   deploy: "A production Admin can promote a verified preview when ready.",
 } satisfies Record<Observation["nextAction"], string>;
 
+function measuredTime(h: Tags, report: Report) {
+  const measured = DateTime.make(report.measuredAt);
+  if (Option.isNone(measured)) return null;
+  const iso = DateTime.formatIso(measured.value);
+  return h.time
+    .attr("datetime", iso)
+    .children(iso.slice(0, 19).replace("T", " ") + " UTC");
+}
+
+function reportResult({ result, current }: Report) {
+  switch (result.kind) {
+    case "failed":
+      return "HTTP " + result.status;
+    case "unreachable":
+      return "Probe inconclusive";
+    case "served":
+      return result.digest === current
+        ? "Expected files verified"
+        : "Unexpected files served";
+  }
+}
+
+function retainedCheck(h: Tags, { lastReliable, report }: Observation) {
+  if (
+    !lastReliable ||
+    (report?.target === lastReliable.target &&
+      report.measuredAt === lastReliable.measuredAt)
+  )
+    return null;
+  return h.div
+    .class("retained-check")
+    .children(
+      h.h3("Last reliable check"),
+      h.p(
+        "Generation " +
+          lastReliable.generation +
+          " · " +
+          reportResult(lastReliable),
+      ),
+      h.p(measuredTime(h, lastReliable), " · ", h.bdi(lastReliable.verifier)),
+    );
+}
+
+function incidentSample(
+  h: Tags,
+  label: string,
+  report: Report,
+  finding?: string,
+) {
+  return h.div(
+    h.dt(label),
+    h.dd(finding ? h.span(finding) : null, measuredTime(h, report)),
+  );
+}
+
+function incidentEntry(
+  h: Tags,
+  generation: Observation["generation"],
+  incident: Incident,
+) {
+  const { id, first, latest, count, recovered } = incident;
+  const fragment = "incident-" + id;
+  const current = first.generation === generation;
+  const finding = reportResult(latest);
+  const initialFinding = reportResult(first);
+  return h.li
+    .attr("id", fragment)
+    .children(
+      h.div
+        .class("incident-heading")
+        .children(
+          h.div(
+            h.h3(finding),
+            h.p(
+              (current ? "Current release" : "Earlier release") +
+                " · Generation " +
+                first.generation,
+            ),
+          ),
+          h.p(recovered ? "Recovery verified" : "Recovery unverified"),
+        ),
+      h.dl
+        .class("incident-samples")
+        .children(
+          incidentSample(
+            h,
+            "First report",
+            first,
+            initialFinding !== finding ? initialFinding : undefined,
+          ),
+          count > 1
+            ? incidentSample(h, "Latest of " + count + " reports", latest)
+            : null,
+          recovered ? incidentSample(h, "Verified recovery", recovered) : null,
+        ),
+      h.div
+        .class("incident-links")
+        .children(
+          h.details(
+            h.summary("Artefact and verifier"),
+            h.dl(
+              h.dt("Expected artefact SHA-256"),
+              h.dd(first.current),
+              first.result.kind === "served"
+                ? [
+                    h.dt("First served artefact SHA-256"),
+                    h.dd(first.result.digest),
+                  ]
+                : null,
+              count > 1 && latest.result.kind === "served"
+                ? [
+                    h.dt("Latest served artefact SHA-256"),
+                    h.dd(latest.result.digest),
+                  ]
+                : null,
+              h.dt("First verifier"),
+              h.dd(h.bdi(first.verifier)),
+              count > 1
+                ? [h.dt("Latest verifier"), h.dd(h.bdi(latest.verifier))]
+                : null,
+              recovered
+                ? [h.dt("Recovery verifier"), h.dd(h.bdi(recovered.verifier))]
+                : null,
+            ),
+          ),
+          h.a.attr("href", "#" + fragment).children("Incident link"),
+        ),
+    );
+}
+
+function incidentHistory(h: Tags, { generation, incidents }: Observation) {
+  if (incidents.length === 0) return null;
+  return h.div
+    .class("list incident-history")
+    .children(
+      h.aside(h.h2("Incident history")),
+      h.ol
+        .attr("role", "list")
+        .children(
+          incidents.map((incident) => incidentEntry(h, generation, incident)),
+        ),
+    );
+}
+
 function evidence(h: Tags, observation: Observation) {
   const { status, reason, report, generation, current, nextAction } =
     observation;
-  const measured = report
-    ? DateTime.make(report.measuredAt).pipe(
-        Option.map(DateTime.formatIso),
-        Option.getOrElse(() => ""),
-      )
-    : "";
   return h.div.class("production list").children(
     h.aside(h.h2("Production check"), h.span("Generation " + generation)),
     h.article(
@@ -144,16 +284,12 @@ function evidence(h: Tags, observation: Observation) {
         h.b(
           {
             healthy: "Healthy",
-            failed: "Check failed",
-            mismatch: "Release mismatch",
+            unhealthy: "Unhealthy",
+            unreachable: "Unreachable",
             unknown: "Unknown",
           }[status],
         ),
-        measured
-          ? h.time
-              .attr("datetime", measured)
-              .children(measured.slice(0, 19).replace("T", " ") + " UTC")
-          : null,
+        report ? measuredTime(h, report) : null,
       ),
       h.p(
         explanation[reason],
@@ -162,6 +298,7 @@ function evidence(h: Tags, observation: Observation) {
           : "",
       ),
       nextStep[nextAction] ? h.p(nextStep[nextAction]) : null,
+      retainedCheck(h, observation),
       current
         ? h.details(
             h.summary("Release evidence"),
@@ -212,7 +349,7 @@ export function settingsContent(
             .class("connect")
             .children("Production check unavailable. Reload to try again.")
         : observation
-          ? evidence(h, observation)
+          ? [evidence(h, observation), incidentHistory(h, observation)]
           : null,
     );
 }
@@ -223,5 +360,19 @@ export const settingsStyle = `
 .config-diff{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:8px 20px}
 .config-diff h3{margin:0;font-size:16px}.project-settings .links{margin-top:16px}
 .project-settings .live{margin-bottom:8px}.project-settings .live time{font-size:14px}
-@media(max-width:680px){.project-settings .import-fields input{font-size:16px}}
+
+.retained-check{margin-top:12px;padding:12px;border-radius:8px;background:#122521;overflow-wrap:anywhere}
+.retained-check h3,.incident-heading h3{margin:0;font-size:16px}
+.retained-check p,.incident-heading p{font-size:14px}
+.incident-history{margin-bottom:20px}
+.incident-history ol{list-style:none;padding:0;margin:0}
+.incident-history li{padding:18px 24px;border-top:1px solid #e4e6df;scroll-margin-top:12px}
+.incident-history li:target{background:#fffaf3;box-shadow:inset 4px 0 #a53c06}
+.incident-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:4px 24px;flex-wrap:wrap}
+.incident-history .incident-samples{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:8px 16px;margin:12px 0;border-radius:8px}
+.incident-samples dd{margin:1px 0 0;font:inherit}.incident-samples span,.incident-samples time{display:block;font-size:14px}
+.incident-samples time{color:#626761}
+.incident-links{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px 16px}
+.incident-links details{grid-column:1;grid-row:1;min-width:0}.incident-links a{grid-column:2;grid-row:1;padding:6px 10px}
+@media(max-width:680px){.project-settings .import-fields input{font-size:16px}.incident-history li{padding:14px 16px}.incident-history .incident-samples{grid-template-columns:1fr}}
 `;

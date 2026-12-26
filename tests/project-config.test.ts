@@ -306,7 +306,8 @@ test("settings show a failed production check with its time, verifier and next s
       origin: "https://site.example.org",
       ...snapshot,
       canReport: false,
-      status: "failed",
+      status: "unhealthy",
+      incidents: [],
       reason: "http-failure",
       nextAction: "check-route",
       report: {
