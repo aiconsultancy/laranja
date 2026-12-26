@@ -30,5 +30,5 @@ Confirm coverage of the final commit using both skills and any recorded delta ch
 
 For implementation, replace each reference with a distinct safe evidence ID and check only completed reviews. Use approved-with-observations where applicable. Keep actual reviewer SHAs and any delta checks in the table above. Remove inapplicable rows.
 
-- [ ] defect-review claude-opus-5-5 xhigh HEAD_SHA approved REF_A
+- [ ] defect-review claude-opus-5-6 xhigh HEAD_SHA approved REF_A
 - [ ] defect-review gpt-6.2-sol xhigh HEAD_SHA approved REF_B

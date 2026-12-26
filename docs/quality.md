@@ -55,7 +55,7 @@ Follow the [risk table](../AGENTS.md#risk-based-reviews) on the trusted base. A 
 For Opus, verify Claude Code 2.1.280 or newer and a signed-in session. Use the ask-opus skill or the same read-only invocation below from the repository root. Supply a reviewed, sanitised prompt on stdin. Include the committed diff, constraints and observed test results. Ask for an independent verdict with file references. Never attach credentials or raw logs. Safe mode disables project customisations. Verify that property in the installed CLI. Keep the JSON response private.
 
 ```sh
-claude -p --model claude-opus-5-5 --effort xhigh --safe-mode \
+claude -p --model claude-opus-5-6 --effort xhigh --safe-mode \
   --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
   --no-session-persistence --output-format json < "$REVIEW_PROMPT"
 ```
