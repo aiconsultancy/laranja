@@ -9,6 +9,7 @@ import type { Store } from "./store.ts";
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 const lifetime = 60_000;
 const maxIncidents = 10;
+// Ten fully populated incidents with 143-byte principals fit the byte cap.
 const maxParticipants = 4;
 const maxJournalBytes = 24 * 1024;
 const digest = Ticket.fields.artifactDigest;
@@ -146,18 +147,8 @@ const journalSchema = Schema.Struct({
 });
 type Journal = typeof journalSchema.Type;
 
-function trustedEpisode(
-  prior: typeof recordedIncident.Type | undefined,
-  latest: Report,
-  actor: Actor,
-) {
-  return prior &&
-    !prior.incident.recovered &&
-    sameTarget(prior.incident.first, latest) &&
-    prior.participants.every(actor.canObserve)
-    ? prior
-    : undefined;
-}
+const openEpisode = (episode: typeof recordedIncident.Type, latest: Report) =>
+  !episode.incident.recovered && sameTarget(episode.incident.first, latest);
 
 function record(
   latest: Report,
@@ -166,7 +157,6 @@ function record(
 ): Journal {
   const retained = previous?.incidents ?? [];
   const [prior, ...history] = retained;
-  const open = trustedEpisode(prior, latest, actor);
   const lastReliable =
     latest.result.kind === "unreachable" ? previous?.lastReliable : latest;
   const journal = {
@@ -177,29 +167,35 @@ function record(
     return {
       ...journal,
       incidents: retained.map((episode) =>
-        trustedEpisode(episode, latest, actor)
+        openEpisode(episode, latest)
           ? { ...episode, incident: { ...episode.incident, recovered: latest } }
           : episode,
       ),
     };
-  const participants = [
-    ...new Set([...(open?.participants ?? []), latest.verifier]),
-  ];
-  if (open && participants.length <= maxParticipants)
+  if (
+    prior &&
+    openEpisode(prior, latest) &&
+    prior.participants.every(actor.canObserve)
+  ) {
+    const participants = [...new Set([...prior.participants, latest.verifier])];
     return {
       ...journal,
-      incidents: [
-        {
-          incident: {
-            ...open.incident,
-            latest,
-            count: open.incident.count + 1,
-          },
-          participants,
-        },
-        ...history,
-      ],
+      incidents:
+        participants.length > maxParticipants
+          ? retained
+          : [
+              {
+                incident: {
+                  ...prior.incident,
+                  latest,
+                  count: prior.incident.count + 1,
+                },
+                participants,
+              },
+              ...history,
+            ],
     };
+  }
   return {
     ...journal,
     incidents: [
@@ -295,11 +291,7 @@ const reject = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 const unavailable = () => reject(503);
 const conflict = () => reject(409);
-const Pending = Schema.Struct({
-  committed: Schema.optionalKey(journalSchema),
-  pending: reportSchema,
-});
-const stored = Schema.fromJsonString(Schema.Union([journalSchema, Pending]));
+const stored = Schema.fromJsonString(journalSchema);
 
 function journalConflict(
   snapshot: TargetSnapshot,
@@ -343,45 +335,18 @@ const load = Effect.fn("observation.load")(function* ({
     try: () => item.text(),
     catch: unavailable,
   });
-  const slot = yield* Schema.decodeEffect(stored)(raw, {
+  const journal = yield* Schema.decodeEffect(stored)(raw, {
     onExcessProperty: "error",
   }).pipe(Effect.mapError(unavailable));
-  return {
-    journal: "pending" in slot ? slot.committed : slot,
-    etag: item.etag,
-  };
-});
-
-const put = Effect.fn("observation.put")(function* (
-  { store, key }: JournalAddress,
-  slot: typeof stored.Type,
-  etag: string | undefined,
-) {
-  const value = yield* Schema.encodeEffect(stored)(slot).pipe(
-    Effect.mapError(unavailable),
-  );
-  if (new TextEncoder().encode(value).byteLength > maxJournalBytes)
-    return yield* Effect.fail(unavailable());
-  const saved = yield* Effect.tryPromise({
-    try: () =>
-      store.put(key, value, {
-        onlyIf:
-          etag === undefined
-            ? { etagDoesNotMatch: "*" }
-            : { etagMatches: etag },
-      }),
-    catch: unavailable,
-  });
-  if (!saved) return yield* Effect.fail(conflict());
-  return saved.etag;
+  return { journal, etag: item.etag };
 });
 
 const save = Effect.fn("observation.save")(function* (
-  address: JournalAddress,
+  { store, key }: JournalAddress,
   actor: Actor,
   previous: Effect.Success<ReturnType<typeof load>>,
   input: typeof ObservationInput.Type,
-  validateRelease: Effect.Effect<void, Response>,
+  validateRelease: Effect.Effect<typeof State.Type, Response>,
 ) {
   const time = receivedAt.make((yield* DateTime.now).epochMilliseconds);
   const committed = previous?.journal;
@@ -394,19 +359,23 @@ const save = Effect.fn("observation.save")(function* (
     return yield* Effect.fail(conflict());
   const report = { ...input, receivedAt: time, verifier: actor.principal };
   const journal = record(report, committed, actor);
-  // Readers use only the committed journal while this sample is pending.
-  const staged = yield* put(
-    address,
-    {
-      ...(committed ? { committed } : {}),
-      pending: report,
-    },
-    previous?.etag,
+  const value = yield* Schema.encodeEffect(stored)(journal).pipe(
+    Effect.mapError(unavailable),
   );
-  // Accept the sample for the release seen here. Losing the final CAS or
-  // failing validation cannot change any committed evidence.
+  if (new TextEncoder().encode(value).byteLength > maxJournalBytes)
+    return yield* Effect.fail(unavailable());
+  // Accept evidence for this generation immediately before the single R2 write.
   yield* validateRelease;
-  yield* put(address, journal, staged);
+  const saved = yield* Effect.tryPromise({
+    try: () =>
+      store.put(key, value, {
+        onlyIf: previous
+          ? { etagMatches: previous.etag }
+          : { etagDoesNotMatch: "*" },
+      }),
+    catch: unavailable,
+  });
+  if (!saved) return yield* Effect.fail(conflict());
   return journal;
 });
 
@@ -490,7 +459,6 @@ export function observation(
       origin,
       generation,
       current,
-      canReport: permitted && current !== null,
     };
     if (input && !sameTarget(snapshot, input))
       return yield* Effect.fail(conflict());
@@ -499,6 +467,7 @@ export function observation(
         ...snapshot,
         ...verdicts["not-deployed"],
         reason: "not-deployed",
+        canReport: false,
         incidents: [],
       };
     const address = {
@@ -510,16 +479,22 @@ export function observation(
     if (invalid) return yield* Effect.fail(invalid);
     const confirmRelease = Effect.suspend(readState).pipe(
       Effect.filterOrFail((state) => matches(snapshot, state), conflict),
-      Effect.asVoid,
     );
     const journal = input
       ? yield* save(address, actor, previous, input, confirmRelease)
       : previous?.journal;
-    if (!input) yield* confirmRelease;
+    const observed = yield* input
+      ? readState().pipe(Effect.mapError(unavailable))
+      : confirmRelease;
+    // The sample is already committed. Reload the current view if cutover
+    // won the race, and treat an unconfirmed reply as unavailable.
+    if (!matches(snapshot, observed))
+      return yield* run().pipe(Effect.mapError(unavailable));
     const now = yield* DateTime.now;
     const evidence = visible(actor, snapshot, journal?.latest, now);
     return {
       ...snapshot,
+      canReport: permitted,
       ...history(actor, journal, now),
       ...evidence,
       ...verdicts[evidence.reason],

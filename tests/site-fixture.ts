@@ -90,7 +90,7 @@ function fixture() {
       )
         return null;
       values.set(key, value);
-      return { etag: sha(value) };
+      return {};
     },
   };
   const env = { STORE, ACCESS_POLICY: JSON.stringify(policy) };
