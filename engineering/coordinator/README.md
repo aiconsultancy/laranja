@@ -82,6 +82,31 @@ For a policy with `changeScope`, the target must match that organisation and pro
 
 Use a fresh store with one release writer. The gateway still records previews and Change decisions. A release pointer appearing there blocks new delivery. The check cannot lock out another process. The handover below covers the unscoped fixture. The unscoped HTML fixture remains for isolated decision tests.
 
+## Check Access before writer handover
+
+Before seeding PROVIDER, use `access-probe.ts` as a temporary, separate Worker.
+Bind `ENVIRONMENTS` to the private signed TrustedHost namespace and pin
+`SITE_ORIGIN` and `ENVIRONMENT_SCOPE` to the installation and production scope.
+Use only an unused exact `/p/coordinator-check` route covered by the existing
+Access application. Disable workers.dev, preview URLs, logs and other triggers.
+Keep the pilot serving and writing throughout.
+
+Check anonymous traffic meets Access. With the rules key absent, an operator
+must fail closed. Create `<scope>/rules` in CONTROL only if absent, using
+the installation policy, the separate observer, short expiries for the test
+principals and no delegations. Send GET requests with each caller's own Access
+credentials. Expect 204 for an authorised operator and 403 for the grantless
+observer. The probe forwards only the Access assertion to signed status.
+It returns no state. A 503 includes unavailable or non-initial state.
+A pass proves a permitted read of generation zero. It cannot prove successful
+import, independent observation or authority to write.
+
+Remove only the rules object created for this check, after verifying its
+version. Confirm the operator loses access, remove the exact route and
+temporary Worker and check the pilot again. Stop on concurrent changes.
+A staged provider without an applied acknowledgement can return 503 before
+authorisation, so complete this check before staging the provider.
+
 ## Writer handover
 
 Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
