@@ -1,4 +1,5 @@
 export { PlanError } from "./errors.ts";
+export { OutcomeGoal } from "./internal/outcome-goal.ts";
 export {
   Plan,
   Build,

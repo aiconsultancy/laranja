@@ -683,7 +683,13 @@ export function gateway(
     projectSession(
       env.STORE,
       actor,
-      { signal: request.signal, environment: environment?.session },
+      {
+        signal: request.signal,
+        environment: environment?.session,
+        authenticate: Effect.suspend(() =>
+          authorize(env.ACCESS_POLICY, request),
+        ),
+      },
       () =>
         environment?.state ??
         readState(env.STORE).pipe(

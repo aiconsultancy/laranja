@@ -1,15 +1,16 @@
 import { type DateTime, Effect, Schema } from "effect";
 
-import { ChangeScope, Proposal, Revision } from "../../preview-plan/index.ts";
+import {
+  ChangeScope,
+  OutcomeGoal,
+  Proposal,
+  Revision,
+} from "../../preview-plan/index.ts";
 import { Generation, Principal, Receipt } from "../schemas.ts";
 
 const slug = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/));
-const timestamp = Schema.Int.check(
-  Schema.isBetween({ minimum: 0, maximum: 8_640_000_000_000_000 }),
-).pipe(Schema.brand("OutcomeTimestamp"));
-const percent = Schema.Int.check(
-  Schema.isBetween({ minimum: 0, maximum: 10_000 }),
-).pipe(Schema.brand("PercentBasisPoints"));
+const { metric, baselineBasisPoints, targetBasisPoints } = OutcomeGoal.fields;
+const { start: timestamp } = metric.fields.window.fields;
 
 const OutcomeReleasePin = Schema.Struct({
   scope: ChangeScope,
@@ -21,28 +22,20 @@ const OutcomeReleasePin = Schema.Struct({
   release: Receipt.fields.artifactDigest,
   generation: Generation.check(Schema.isGreaterThan(0)),
 });
-const OutcomeMetric = Schema.Struct({
-  id: slug.pipe(Schema.brand("OutcomeMetricId")),
-  unit: Schema.Literal("percent"),
-  source: slug.pipe(Schema.brand("OutcomeSourceId")),
-  window: Schema.Struct({ start: timestamp, end: timestamp }).check(
-    Schema.makeFilter(({ start, end }) => start < end),
-  ),
-});
 const outcomeScope = {
   pin: OutcomeReleasePin,
-  metric: OutcomeMetric,
+  metric,
   owner: Proposal.fields.owner.check(Schema.isMaxLength(128)),
 };
 export const OutcomeContext = Schema.Struct({
   ...outcomeScope,
-  baselineBasisPoints: percent,
-  targetBasisPoints: percent,
+  baselineBasisPoints,
+  targetBasisPoints,
 });
 export const OutcomeObservation = Schema.Struct({
   ...outcomeScope,
   observedAt: timestamp,
-  valueBasisPoints: Schema.NullOr(percent),
+  valueBasisPoints: Schema.NullOr(baselineBasisPoints),
 });
 const Acceptance = Schema.Struct({
   actor: Principal,
@@ -97,7 +90,7 @@ export class OutcomeEvidenceError extends Schema.TaggedError<OutcomeEvidenceErro
   },
 ) {}
 const sameRelease = Schema.toEquivalence(OutcomeReleasePin);
-const sameMetric = Schema.toEquivalence(OutcomeMetric);
+const sameMetric = Schema.toEquivalence(metric);
 const sameContext = Schema.toEquivalence(OutcomeContext);
 const sameObservation = Schema.toEquivalence(OutcomeObservation);
 const decodeObservation = Schema.decodeUnknownEffect(

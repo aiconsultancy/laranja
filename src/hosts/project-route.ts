@@ -4,6 +4,7 @@ import type { State } from "../release/index.ts";
 import { comparisonError, settingsPage, settingsError } from "./dashboard.ts";
 import { commandBody, form } from "./gateway-input.ts";
 import { observation } from "./observation.ts";
+import { outcomeRecords } from "./outcome-record.ts";
 import {
   ConfigApplyInput,
   ConfigPlanInput,
@@ -27,7 +28,12 @@ export function projectSession(
   {
     signal,
     environment,
-  }: { signal: AbortSignal; environment: ProjectSession["environment"] },
+    authenticate,
+  }: {
+    signal: AbortSignal;
+    environment: ProjectSession["environment"];
+    authenticate: Effect.Effect<ProjectSession["actor"], Response>;
+  },
   state: () => Effect.Effect<typeof State.Type, Response>,
   read: Parameters<typeof watchEvents>[1],
 ): ProjectSession {
@@ -36,6 +42,7 @@ export function projectSession(
     ...(environment ? { environment } : {}),
     config: projectConfig(store, actor),
     evidence: observation(store, actor, state),
+    outcomes: outcomeRecords(store, actor, authenticate, state),
     events: (q) => watchEvents(q, read, signal),
   };
 }
