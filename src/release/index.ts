@@ -24,3 +24,11 @@ export {
   sameReceipt,
   type ReleaseActor,
 } from "./service.ts";
+export {
+  OutcomeAssessment,
+  OutcomeContext,
+  OutcomeEvidenceError,
+  OutcomeObservation,
+  RecordedOutcomeAcceptance,
+  assessOutcome,
+} from "./internal/outcome-evidence.ts";
