@@ -72,7 +72,7 @@ Prepare a separate shell with the installation’s existing read-only verifier c
 
 ### Record a fresh owner sign-in
 
-The owner opens a fresh browser session, opens the Network panel and navigates to `/p/identity` on the intended gateway. Sign in through the configured Access application using the owner’s own account. On the final successful `GET /p/identity` response, read `principal` and `read` from the JSON body and `X-Laranja-Gateway-Version` from the response headers. Record that header’s value as `servedVersion`. Take all three values from that same response. If the header is absent, omit `servedVersion` and report unknown. Start another fresh browser check after the expected version has propagated.
+The owner opens a fresh browser session, opens the Network panel and navigates to `/p/identity` on the intended gateway. Sign in through the configured Access application using the owner’s own account. On the final successful `GET /p/identity` response, read `principal` and `read` from the JSON body and `X-Laranja-Gateway-Version` from the response headers. Record that header’s value as `servedVersion`. Take all three values from that same response. If the header is absent, omit `servedVersion` and report unknown. If the rollout is still propagating, repeat the fresh browser check after it settles. If the recovery revision has no version header, retain the origin-level sign-in evidence alongside provider verification. The version-specific sign-in check remains unknown. Repeating the request cannot establish the missing fact.
 
 Write only the fields below to a private observation file. Set `observedAt` to the current UTC Unix time in milliseconds. This example uses a synthetic installation.
 
@@ -88,6 +88,8 @@ Write only the fields below to a private observation file. Set `observedAt` to t
 ```
 
 When sign-in is refused, use `origin` and `observedAt` with the applicable evidence fields below. A login redirect, unexplained 403 or interrupted browser session leaves the owner check unknown. Keep the owner’s sign-in in their browser.
+
+A refusal without a served version establishes an incident at the origin. During propagation, check the exact serving revision independently before attributing the incident to a release or considering rollback. The report fingerprint identifies the intended target.
 
 | Confirmed refusal | Additional observation fields | Independent recovery path |
 | --- | --- | --- |
