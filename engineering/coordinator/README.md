@@ -91,12 +91,15 @@ Use only an unused exact `/p/coordinator-check` route covered by the existing
 Access application. Disable workers.dev, preview URLs, logs and other triggers.
 Keep the pilot serving and writing throughout.
 
-Check anonymous traffic meets Access. With the rules key absent, an operator
+Reserve exclusive access to the rules key through cleanup. Confirm anonymous
+traffic meets Access and each test identity reaches the existing identity
+endpoint as itself. With the rules key absent, an operator
 must fail closed. Create `<scope>/rules` in CONTROL only if absent, using
 the installation policy, the separate observer, short expiries for the test
 principals and no delegations. Send GET requests with each caller's own Access
 credentials. Expect 204 for an authorised operator and 403 for the grantless
-observer. The probe forwards only the Access assertion to signed status.
+observer. Require an empty, no-store probe response. A denial from Access
+itself is inconclusive. The probe forwards only the Access assertion to signed status.
 It returns no state. A 503 includes unavailable or non-initial state.
 A pass proves a permitted read of generation zero. It cannot prove successful
 import, independent observation or authority to write.
