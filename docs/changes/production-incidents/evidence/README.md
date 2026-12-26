@@ -1,0 +1,7 @@
+# Production incident history evidence
+
+The baseline is `b771a68f547b5866b5142c165b79cbd8f262e4f2`. Both versions render the `/p/settings` response with `settingsPage` for a status reader of the synthetic `demo / guide` project. The current generation is 8 and its public probe is inconclusive at 09:20 UTC on 15 January 2027. The candidate also contains the first inconclusive probe at 09:18 UTC and generation 7’s last reliable HTTP 503 at 08:40 UTC. Neither incident has a verified recovery sample. The configured origin is `https://guide.example.org`.
+
+Playwright captured Chromium in light mode at 100% zoom with one pixel per CSS pixel. The mobile viewport is 390 × 1500 and the desktop viewport is 1080 × 1450. Each original starts just above Production check. The mobile crop starts at y=421 and is 1040 px high. The desktop crop starts at y=488 and is 850 px high. The tools use identical viewports and crop coordinates for the baseline and candidate.
+
+Reproduce the fixture by rendering the production status and report through `SettingsProps`. Use the baseline’s `unknown` status and the candidate’s `unreachable` status for the current sample. In the candidate, include the generation 7 report as `lastReliable` and both incident records as `incidents`. For each incident, derive its ID from the SHA-256 of the first observation target, a NUL delimiter and the first probe start in Unix milliseconds. Render the baseline and candidate on loopback and compose the two comparisons with `scripts/capn.sh`.
