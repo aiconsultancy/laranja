@@ -22,7 +22,7 @@ import {
   HandoverInstruction,
   permits,
 } from "./handover.ts";
-import { verifyPilot } from "./proof.ts";
+import { sha256, verifyPilot } from "./proof.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -35,6 +35,7 @@ const Order = Schema.Struct({
   instruction: HandoverInstruction,
   target: Target,
 });
+const OrderPin = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const conflict = () => deny(409);
 const exact = Schema.toEquivalence(Target);
 const samePointer = Schema.toEquivalence(State);
@@ -135,6 +136,8 @@ export const migrate = Effect.fnUntraced(function* (
   const { kv } = storage;
   const scope = bindings.HANDOVER;
   if (!Schema.is(Scope)(scope) || scope !== ctx.id.name) return deny();
+  const pin = request.headers.get("X-Laranja-Order");
+  if (!Schema.is(OrderPin)(pin)) return deny();
   const orderKey = scope + "/handover";
   const record = yield* controlRecord(bindings.CONTROL, orderKey);
   const { operator, instruction, target } = yield* decodeOrder(
@@ -152,6 +155,8 @@ export const migrate = Effect.fnUntraced(function* (
     target,
   });
   if (session.principal !== operator) return deny();
+  const orderPin = yield* sha256(record.text).pipe(Effect.mapError(conflict));
+  if (pin !== orderPin) return conflict();
   const recheck = Effect.gen(function* () {
     if (
       (yield* controlRecord(bindings.CONTROL, orderKey)).version !==
