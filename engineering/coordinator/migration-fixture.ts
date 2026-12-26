@@ -377,6 +377,7 @@ export const rehearse = Effect.fnUntraced(function* (
   ).toBe(409);
   yield* configure(scopedRules);
   yield* checkStatus("3", false);
+  yield* checkStatus("4", false);
   const provider = yield* host.provider;
   const result = yield* Effect.promise(() =>
     provider.get(provider.idFromName(scope)).fetch("https://provider.test/"),
