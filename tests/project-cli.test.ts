@@ -22,6 +22,13 @@ const report = {
   measuredAt: 100,
   result: { kind: "unreachable" },
 };
+const release = {
+  changeId: comparison.proposal.changeId,
+  release: "d".repeat(64),
+  generation: 1,
+};
+const measurement = { ...release, observedAt: 100, valueBasisPoints: 5200 };
+const decision = { ...measurement, reason: "Accept the observed improvement" };
 const cursor = {
   scope: comparison.scope,
   changeId: comparison.proposal.changeId,
@@ -49,6 +56,9 @@ test("CLI selects the shared project operations and preserves exact file inputs"
       [["observation", "get", "--json"], "get_observation", {}],
       [["observation", "probe"], "get_observation", {}],
       [["observation", "report", file], "report_observation", report],
+      [["outcome", "get", file, "--json"], "get_outcome", release],
+      [["outcome", "record", file], "record_outcome", measurement],
+      [["outcome", "accept", file], "accept_outcome", decision],
     ] as const) {
       writeFileSync(file, JSON.stringify(input));
       const command = await Effect.runPromise(prepareProjectCommand(args));
@@ -81,6 +91,13 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
       [["events", file], { ...query, waitSeconds: 16 }],
       [["events", file], { ...query, after: { ...cursor, token: "other" } }],
       [["observation", "report", file], { ...report, verifier: "user:spoof" }],
+      [["outcome", "get"], release],
+      [["outcome", "get", file], { ...release, generation: 0 }],
+      [
+        ["outcome", "record", file],
+        { ...measurement, valueBasisPoints: 10001 },
+      ],
+      [["outcome", "accept", file], { ...decision, actor: "user:spoof" }],
       [["events", link], query],
       [["events", file], " ".repeat(65537) + JSON.stringify(query)],
       [["events", file], "{"],
@@ -105,6 +122,7 @@ test("recovery points at the matching operation after a stale or lost reply", ()
   for (const phase of ["conflict", "release"] as const) {
     expect(projectRecovery("config", phase)).toContain("config get");
     expect(projectRecovery("observation", phase)).toContain("observation get");
+    expect(projectRecovery("outcome", phase)).toContain("outcome get");
     expect(projectRecovery("environment", phase)).toContain("environment get");
     expect(projectRecovery("events", phase)).toContain("cursor");
     expect(projectRecovery("promote", phase)).toBeUndefined();

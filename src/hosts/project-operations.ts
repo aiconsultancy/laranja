@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect";
 
+import { RecordedOutcomeAcceptance } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import { EventPage } from "./change-events.ts";
 import {
@@ -14,7 +15,17 @@ import {
   ObservationView,
   type observation,
 } from "./observation.ts";
-import type { outcomeRecords } from "./outcome-record.ts";
+import {
+  MeasurementRecord,
+  OutcomeDecision,
+  OutcomeMeasurement,
+  OutcomeRelease,
+  OutcomeView,
+  outcomeScope,
+  outcomeStatus,
+  type OutcomeRecordError,
+  type outcomeRecords,
+} from "./outcome-record.ts";
 import {
   ConfigQuery,
   ConfigPlanInput,
@@ -52,6 +63,8 @@ function document(schema: Schema.Constraint) {
 }
 const reject = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+const outcomeFailure = (error: OutcomeRecordError) =>
+  error.pipe(outcomeStatus, reject);
 const strict = { onExcessProperty: "error" } as const;
 
 // Keep the typed handler together with the codecs at the heterogeneous transport boundary.
@@ -213,6 +226,45 @@ export const operations = [
     ObservationInput,
     ObservationView,
     (s, q) => s.evidence.report(q),
+  ),
+  operation(
+    {
+      name: "get_outcome",
+      cli: { words: ["outcome", "get"], file: true },
+      description:
+        "Read manual outcome evidence and available actions for an exact Change, production artefact digest and generation.",
+      allowed: ({ actor }) => outcomeScope(actor, "read") !== undefined,
+      readOnlyHint: true,
+    },
+    OutcomeRelease,
+    OutcomeView,
+    (s, q) => s.outcomes.get(q).pipe(Effect.mapError(outcomeFailure)),
+  ),
+  operation(
+    {
+      name: "record_outcome",
+      cli: { words: ["outcome", "record"], file: true },
+      description:
+        "Record a manual measurement for the exact release after its measurement window closes. The measurement cannot be edited.",
+      allowed: ({ actor }) => outcomeScope(actor, "record") !== undefined,
+      readOnlyHint: false,
+    },
+    OutcomeMeasurement,
+    MeasurementRecord,
+    (s, q) => s.outcomes.record(q).pipe(Effect.mapError(outcomeFailure)),
+  ),
+  operation(
+    {
+      name: "accept_outcome",
+      cli: { words: ["outcome", "accept"], file: true },
+      description:
+        "Accept a recorded shortfall with its exact observation time and value and a reviewed reason. The assessment stays missed.",
+      allowed: ({ actor }) => outcomeScope(actor, "accept") !== undefined,
+      readOnlyHint: false,
+    },
+    OutcomeDecision,
+    RecordedOutcomeAcceptance,
+    (s, q) => s.outcomes.accept(q).pipe(Effect.mapError(outcomeFailure)),
   ),
 ] as const;
 export const ProjectCall = Schema.Struct({

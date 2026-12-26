@@ -1,231 +1,245 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
 import { environmentBinding } from "../src/hosts/environment-binding.ts";
-import {
-  type ProductionRelease,
-  releaseServingByHeader,
-} from "../src/hosts/environment-contract.ts";
-import { Comparison } from "../src/hosts/hosted-change.ts";
+import { releaseServingByHeader } from "../src/hosts/environment-contract.ts";
 import { outcomeRecords } from "../src/hosts/outcome-record.ts";
 import { readProjectRelease } from "../src/hosts/production-release.ts";
-import { projectSession } from "../src/hosts/project-route.ts";
-import { Registered, submissionDigest } from "../src/hosts/release.ts";
+import { isProjectCommand } from "../src/hosts/project-cli.ts";
 import { Proposal } from "../src/preview-plan/index.ts";
-import { Receipt, Report, State, Ticket } from "../src/release/index.ts";
-import { candidate, comparison } from "./hosted-client-fixture.ts";
+import { State } from "../src/release/index.ts";
 import {
-  authorize,
-  fixture,
-  owner,
-  policy,
-  sign,
-  worker,
-} from "./site-fixture.ts";
-
-const scope = comparison.scope;
-const approver = await sign("approver");
-const releaseVerifier = await sign("check");
-const checker = await sign("reader");
-const publisher = await sign("");
-const reader = await sign("prod");
-const scopedPolicy = {
-  ...policy,
-  changeScope: scope,
-  members: [...policy.members, { principal: "user:approver", team: "ops" }],
-  verifiers: ["user:check", "user:reader"],
-};
-const hour = 3_600_000;
-const epoch = Date.now();
-const window = { start: epoch - 4 * hour, end: epoch - 2 * hour };
-const goal = {
-  metric: {
-    id: "onboarding-completion",
-    source: "onboarding-funnel",
-    unit: "percent",
-    window,
-  },
-  baselineBasisPoints: 5_000,
-  targetBasisPoints: 5_750,
-} satisfies NonNullable<typeof Proposal.Encoded.outcomeGoal>;
-const draft = {
-  changeId: "C-24",
-  version: 3,
-  owner: "Jack",
-  intent: "Reduce abandonment after an interruption",
-  outcome: "Raise completion from 50% to 57.5%",
-  constraints: [],
-  examples: ["Resume sign-up on a second device"],
-  evidence: ["Onboarding completion within 48 hours"],
-  outcomeGoal: goal,
-} satisfies typeof Proposal.Encoded;
-
-function studio(uploadedAt: number | null = epoch - 6 * hour) {
-  const { call, send, env, values } = fixture(
-    uploadedAt === null ? undefined : () => new Date(uploadedAt),
-  );
-  env.ACCESS_POLICY = JSON.stringify(scopedPolicy);
-  const change = async (input: unknown, principal?: string) => {
-    const response = await call("/p/change", input, principal);
-    expect(response.status).toBe(200);
-    return Schema.decodeUnknownSync(Comparison)(await response.json());
-  };
-  const source = async (
-    proposal: typeof Proposal.Encoded,
-    revision = candidate.revision,
-    generation = 1,
-    expected = 0,
-  ) => {
-    const bytes = JSON.stringify(proposal, null, 2) + "\n";
-    return change({
-      action: "sync",
-      expected,
-      change: {
-        scope,
-        changeId: proposal.changeId,
-        proposals: [{ proposal, proposalDigest: sha(bytes) }],
-        candidates: [{ ...candidate, revision, generation }],
-        evidence: [],
-        legacyImports: [],
-        selections: [],
-      },
-    });
-  };
-  const select = async (view: typeof Comparison.Type) => {
-    const decision = {
-      changeId: view.proposal.changeId,
-      candidateId: candidate.candidateId,
-      reason: "Checked the published revision and proposal",
-    };
-    const approved = await change(
-      {
-        ...decision,
-        action: "approve",
-        expected: view.sequence,
-        review: view.review,
-      },
-      approver,
-    );
-    return change(
-      {
-        ...decision,
-        action: "select",
-        expected: approved.sequence,
-        review: approved.review,
-      },
-      publisher,
-    );
-  };
-  const promote = async (
-    proposal: typeof Proposal.Encoded,
-    generation: number,
-  ) => {
-    const view = await select(await source(proposal));
-    const { changeId, version } = view.proposal;
-    const report = Report.make({
-      changeId,
-      version,
-      proposalDigest: view.proposalDigest,
-      head: view.candidates[0].pin.revision,
-      root: view.candidates[0].pin.root,
-    });
-    const html = `<h1>Onboarding release ${generation + 1}</h1>`;
-    const stage = await send(
-      {
-        action: "preview",
-        submission: submissionDigest(report),
-        html: Buffer.from(html).toString("base64"),
-        css: null,
-        artifactDigest: sha("index.html " + sha(html) + "\n"),
-      },
-      publisher,
-    );
-    expect(stage.status).toBe(200);
-    const ticket = Schema.decodeUnknownSync(Ticket)(await stage.json());
-    const receipt = Receipt.make({ ...report, ...ticket });
-    expect((await send({ action: "record", receipt }, publisher)).status).toBe(
-      200,
-    );
-    const verified = await change(
-      {
-        action: "verify",
-        changeId,
-        candidateId: candidate.candidateId,
-        expected: view.sequence,
-        review: view.review,
-        receipt,
-      },
-      checker,
-    );
-    const candidateHead = sha("integration-" + html);
-    const registered = await send(
-      {
-        action: "register",
-        receipt,
-        generation,
-        candidateHead,
-      },
-      releaseVerifier,
-    );
-    expect(registered.status).toBe(200);
-    const { evidence } = Schema.decodeUnknownSync(Registered)(
-      await registered.json(),
-    );
-    const response = await send(
-      {
-        action: "promote",
-        key: ticket.key,
-        generation,
-        candidateHead,
-        evidence,
-      },
-      owner,
-    );
-    expect(response.status).toBe(200);
-    const state = Schema.decodeUnknownSync(State)(await response.json());
-    return {
-      verified,
-      receipt,
-      release: {
-        changeId,
-        release: ticket.artifactDigest,
-        generation: state.generation,
-      },
-    };
-  };
-  const session = (
-    token = owner,
-    status?: Effect.Effect<ProductionRelease, Response>,
-  ) => {
-    const request = new Request("https://example.com/p/changes", {
-      headers: { "Cf-Access-Jwt-Assertion": token },
-    });
-    const authenticate = Effect.suspend(() =>
-      authorize(env.ACCESS_POLICY, request),
-    );
-    const state = () => status ?? readProjectRelease(env.STORE, undefined);
-    return Effect.runPromise(
-      authenticate.pipe(
-        Effect.map(
-          (actor) =>
-            projectSession(
-              env.STORE,
-              actor,
-              { signal: request.signal, environment: undefined, authenticate },
-              state,
-              () => Effect.fail(new Response(null, { status: 404 })),
-            ).outcomes,
-        ),
-      ),
-    );
-  };
-  return { env, values, send, promote, session, source, select };
-}
+  acceptOutcome,
+  getOutcome,
+  mcpOutcome,
+  outcomeClients,
+  recordOutcome,
+} from "./outcome-client-fixture.ts";
+import {
+  draft,
+  epoch,
+  goal,
+  hour,
+  publisher,
+  reader,
+  scope,
+  scopedPolicy,
+  studio,
+  window,
+} from "./outcome-studio-fixture.ts";
+import { authorize, owner, sign, worker } from "./site-fixture.ts";
 
 const outcomeKeys = (values: ReadonlyMap<string, string>) =>
   Array.from(values.keys()).filter((key) => key.startsWith("outcomes/"));
+
+test("the signed outcome operators agree on C-24 and retain its acceptance after rollback", async () => {
+  const site = studio();
+  const client = outcomeClients(site);
+  const previous = await site.promote({ ...draft, changeId: "C-23" }, 0);
+  const { release, receipt } = await site.promote(draft, 1);
+  expect(isProjectCommand("outcome")).toBe(true);
+  const initial = await client.project(getOutcome, release, publisher);
+  expect(initial.status).toBe(200);
+  expect(initial.headers.get("Cache-Control")).toBe("no-store");
+  const view: unknown = await initial.json();
+  expect(view).toMatchObject({
+    assessment: { status: "unknown" },
+    measurement: null,
+    canRecord: true,
+    canAccept: false,
+  });
+  expect(mcpOutcome(await client.mcp(getOutcome, release, publisher))).toEqual(
+    view,
+  );
+  expect(await client.cli("get", release, publisher, false)).toEqual(
+    Result.succeed(view),
+  );
+
+  const input = { ...release, observedAt: window.end, valueBasisPoints: 5_200 };
+  const recorded = await client.cli("record", input, publisher);
+  expect(recorded).toMatchObject({
+    _tag: "Success",
+    success: {
+      context: {
+        owner: draft.owner,
+        pin: {
+          ...release,
+          version: draft.version,
+          revision: receipt.head,
+          proposalDigest: receipt.proposalDigest,
+        },
+      },
+      observation: {
+        observedAt: input.observedAt,
+        valueBasisPoints: input.valueBasisPoints,
+      },
+      recordedBy: "service:bot.access",
+    },
+  });
+  expect(recorded).toEqual(
+    Result.succeed(
+      mcpOutcome(await client.mcp(recordOutcome, input, publisher)),
+    ),
+  );
+  const before = mcpOutcome(await client.mcp(getOutcome, release));
+  expect(before).toMatchObject({
+    assessment: {
+      status: "missed",
+      percentagePointChange: 2,
+      relativePercent: { numerator: 4, denominator: 1 },
+    },
+    canRecord: false,
+    canAccept: true,
+  });
+  expect(
+    mcpOutcome(await client.mcp(getOutcome, release, reader)),
+  ).toMatchObject({ canRecord: false, canAccept: false });
+  const rollback = await site.send({
+    action: "rollback",
+    generation: release.generation,
+  });
+  expect(rollback.status).toBe(200);
+  expect(await rollback.json()).toMatchObject({
+    current: previous.release.release,
+  });
+  const decision = {
+    ...input,
+    reason: "Keep the release and investigate the remaining drop-off",
+  };
+  const accepted = mcpOutcome(await client.mcp(acceptOutcome, decision));
+  expect(accepted).toMatchObject({
+    acceptance: { actor: "user:owner", reason: decision.reason },
+  });
+  expect(await client.cli("accept", decision)).toEqual(
+    Result.succeed(accepted),
+  );
+  expect(
+    await client.mcp(acceptOutcome, decision, await sign("approver")),
+  ).toMatchObject({ error: { code: -32009 } });
+  const saved = await client.project(getOutcome, release, reader);
+  expect(saved.status).toBe(200);
+  const retained: unknown = await saved.json();
+  expect(retained).toMatchObject({
+    assessment: {
+      status: "missed",
+      percentagePointChange: 2,
+      relativePercent: { numerator: 4, denominator: 1 },
+      acceptance: { actor: "user:owner", reason: decision.reason },
+    },
+    canRecord: false,
+    canAccept: false,
+  });
+  expect(mcpOutcome(await client.mcp(getOutcome, release, reader))).toEqual(
+    retained,
+  );
+  expect(await client.cli("get", release, reader)).toEqual(
+    Result.succeed(retained),
+  );
+  expect(outcomeKeys(site.values)).toHaveLength(2);
+});
+
+test("outcome tools enforce production and preview grants and preserve operation errors", async () => {
+  const site = studio();
+  const client = outcomeClients(site);
+  const { release } = await site.promote(draft, 0);
+  const previewOnly = await sign("reader");
+  const productionOnly = await sign("prod-only");
+  site.env.ACCESS_POLICY = JSON.stringify({
+    ...scopedPolicy,
+    members: [
+      ...scopedPolicy.members,
+      { principal: "user:prod-only", team: "prod" },
+    ],
+  });
+  expect(await client.tools(owner)).toEqual([
+    acceptOutcome,
+    getOutcome,
+    recordOutcome,
+  ]);
+  expect(await client.tools(publisher)).toEqual([getOutcome, recordOutcome]);
+  expect(await client.tools(reader)).toEqual([getOutcome]);
+  for (const token of [previewOnly, productionOnly]) {
+    expect((await client.project(getOutcome, release, token)).status).toBe(403);
+  }
+  expect(await client.tools(previewOnly)).toEqual([]);
+  expect(await client.mcp(getOutcome, release, previewOnly)).toMatchObject({
+    error: { code: -32003 },
+  });
+  expect(
+    (
+      await site.call(
+        "/p/mcp",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+        },
+        productionOnly,
+      )
+    ).status,
+  ).toBe(403);
+  expect((await client.project(getOutcome, release, owner, false)).status).toBe(
+    403,
+  );
+  expect((await client.project(getOutcome, release, "")).status).toBe(403);
+  const input = { ...release, observedAt: window.end, valueBasisPoints: 5_200 };
+  const decision = { ...input, reason: "Accept the shortfall" };
+  expect((await client.project(recordOutcome, input, reader)).status).toBe(403);
+  expect(await client.cli("record", input, reader)).toMatchObject({
+    _tag: "Failure",
+    failure: { phase: "access" },
+  });
+  expect(await client.mcp(acceptOutcome, decision, publisher)).toMatchObject({
+    error: { code: -32003 },
+  });
+  expect(
+    await client.mcp(acceptOutcome, { ...decision, actor: "user:owner" }),
+  ).toMatchObject({ error: { code: -32602 } });
+  const spoofed = { ...input, recordedBy: "user:owner" };
+  expect((await client.project(recordOutcome, spoofed, publisher)).status).toBe(
+    400,
+  );
+  expect(await client.mcp(recordOutcome, spoofed, publisher)).toMatchObject({
+    error: { code: -32602 },
+  });
+  expect(await client.cli("record", spoofed, publisher)).toMatchObject({
+    _tag: "Failure",
+    failure: { phase: "arguments" },
+  });
+  expect(outcomeKeys(site.values)).toHaveLength(0);
+
+  const wrongRelease = { ...release, generation: release.generation + 1 };
+  expect((await client.project(getOutcome, wrongRelease)).status).toBe(404);
+  expect(await client.mcp(getOutcome, wrongRelease)).toMatchObject({
+    error: { code: -32004 },
+  });
+  const saved = await client.project(recordOutcome, input, publisher);
+  expect(saved.status).toBe(200);
+  expect((await client.project(recordOutcome, input, owner)).status).toBe(409);
+  expect(await client.mcp(recordOutcome, input, owner)).toMatchObject({
+    error: { code: -32009 },
+  });
+  expect(
+    await client.cli(
+      "record",
+      { ...input, valueBasisPoints: 5_201 },
+      publisher,
+    ),
+  ).toMatchObject({ _tag: "Failure", failure: { phase: "conflict" } });
+  expect(outcomeKeys(site.values)).toHaveLength(1);
+
+  for (const key of outcomeKeys(site.values)) site.values.set(key, "damaged");
+  expect((await client.project(getOutcome, release)).status).toBe(503);
+  expect(await client.mcp(getOutcome, release)).toMatchObject({
+    error: { code: -32603 },
+  });
+  expect(await client.cli("get", release)).toMatchObject({
+    _tag: "Failure",
+    failure: { phase: "release" },
+  });
+});
 
 test("C-24 keeps the released proposal, shortfall and authorised acceptance after rollback", async () => {
   const { env, values, send, promote, session, source, select } = studio();

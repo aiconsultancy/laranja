@@ -2,7 +2,7 @@ import { DateTime, Effect, Schema } from "effect";
 
 import { ChangeScope, OutcomeGoal } from "../preview-plan/index.ts";
 import {
-  type OutcomeAssessment,
+  OutcomeAssessment,
   OutcomeContext,
   OutcomeObservation,
   Principal,
@@ -22,33 +22,39 @@ import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 const pin = OutcomeContext.fields.pin;
-const OutcomeRelease = Schema.Struct({
+export const OutcomeRelease = Schema.Struct({
   changeId: pin.fields.changeId,
   release: pin.fields.release,
   generation: pin.fields.generation,
 });
-const OutcomeMeasurement = Schema.Struct({
+export const OutcomeMeasurement = Schema.Struct({
   ...OutcomeRelease.fields,
   observedAt: OutcomeObservation.fields.observedAt,
   valueBasisPoints: OutcomeGoal.fields.baselineBasisPoints,
 });
-const OutcomeDecision = Schema.Struct({
+export const OutcomeDecision = Schema.Struct({
   ...OutcomeMeasurement.fields,
   reason: RecordedOutcomeAcceptance.fields.acceptance.fields.reason,
 });
-const MeasurementRecord = Schema.Struct({
+export const MeasurementRecord = Schema.Struct({
   context: OutcomeContext,
   observation: OutcomeObservation,
   recordedBy: Principal,
   servingBy: ReleaseServingTime,
   recordedAt: OutcomeObservation.fields.observedAt,
 });
+export const OutcomeView = Schema.Struct({
+  assessment: OutcomeAssessment,
+  measurement: Schema.NullOr(MeasurementRecord),
+  canRecord: Schema.Boolean,
+  canAccept: Schema.Boolean,
+});
 type Release = typeof OutcomeRelease.Type;
 type Measurement = typeof OutcomeMeasurement.Type;
 type RecordedMeasurement = typeof MeasurementRecord.Type;
 type Access = "read" | "record" | "accept";
 
-class OutcomeRecordError extends Schema.TaggedError<OutcomeRecordError>()(
+export class OutcomeRecordError extends Schema.TaggedError<OutcomeRecordError>()(
   "OutcomeRecordError",
   {
     reason: Schema.Literals([
@@ -61,6 +67,29 @@ class OutcomeRecordError extends Schema.TaggedError<OutcomeRecordError>()(
     ]),
   },
 ) {}
+
+const statuses = {
+  invalid: 400,
+  denied: 403,
+  missing: 404,
+  conflict: 409,
+  "unproven-window": 409,
+  unavailable: 503,
+} satisfies Record<OutcomeRecordError["reason"], number>;
+
+export const outcomeStatus = (error: OutcomeRecordError) =>
+  statuses[error.reason];
+
+export function outcomeScope(actor: Actor, action: Access) {
+  if (
+    !actor.allowed("read") ||
+    !actor.allowed("status") ||
+    (action === "record" && !actor.allowed("record")) ||
+    (action === "accept" && !actor.canApproveChange(actor.principal))
+  )
+    return;
+  return actor.changeScope;
+}
 
 const issue = (reason: OutcomeRecordError["reason"]) =>
   OutcomeRecordError.make({ reason });
@@ -237,18 +266,14 @@ export function outcomeRecords(
 ) {
   const access = Effect.fn("outcome.authorize")(function* (action: Access) {
     const actor = yield* authenticate.pipe(Effect.mapError(authFailure));
-    const scope = actor.changeScope;
+    const scope = outcomeScope(actor, action);
     if (
       !scope ||
       !initial.changeScope ||
       !sameScope(scope, initial.changeScope) ||
       actor.principal !== initial.principal ||
       actor.issuer !== initial.issuer ||
-      actor.audience !== initial.audience ||
-      !actor.allowed("read") ||
-      !actor.allowed("status") ||
-      (action === "record" && !actor.allowed("record")) ||
-      (action === "accept" && !actor.canApproveChange(actor.principal))
+      actor.audience !== initial.audience
     )
       return yield* denied();
     return { actor, scope };
@@ -267,8 +292,8 @@ export function outcomeRecords(
     action: Access,
   ) {
     const production = yield* releaseState();
-    yield* access(action);
-    return production;
+    const { actor } = yield* access(action);
+    return { production, actor };
   });
   return {
     get: Effect.fn("outcome.get")(function* (raw: unknown) {
@@ -284,17 +309,27 @@ export function outcomeRecords(
           current.state,
           release,
         );
-        const confirmed = yield* deliveryAccess("read");
+        const { production: confirmed, actor: fresh } =
+          yield* deliveryAccess("read");
         if (!sameServingRelease(current.state, confirmed.state))
           return yield* conflict();
-        const assessment: typeof OutcomeAssessment.Type =
-          confirmed.servingBy === undefined ||
-          confirmed.servingBy >= context.metric.window.start
-            ? { status: "unknown", context, observation: null }
-            : yield* assessOutcome(context, null, yield* DateTime.now).pipe(
-                Effect.mapError(unavailable),
-              );
-        return { assessment, measurement: null };
+        const timingProven =
+          confirmed.servingBy !== undefined &&
+          confirmed.servingBy < context.metric.window.start;
+        const assessment: typeof OutcomeAssessment.Type = timingProven
+          ? yield* assessOutcome(context, null, yield* DateTime.now).pipe(
+              Effect.mapError(unavailable),
+            )
+          : { status: "unknown", context, observation: null };
+        return OutcomeView.make({
+          assessment,
+          measurement: null,
+          canRecord:
+            timingProven &&
+            assessment.status === "unknown" &&
+            outcomeScope(fresh, "record") !== undefined,
+          canAccept: false,
+        });
       }
       const acceptance = yield* read(
         store,
@@ -303,14 +338,24 @@ export function outcomeRecords(
       );
       if (acceptance && acceptance.acceptance.decidedAt < record.recordedAt)
         return yield* unavailable();
+      const now = yield* DateTime.now;
       const assessment = yield* assessOutcome(
         record.context,
         record.observation,
-        yield* DateTime.now,
+        now,
         acceptance ?? undefined,
       ).pipe(Effect.mapError(unavailable));
-      yield* deliveryAccess("read");
-      return { assessment, measurement: record };
+      const { actor: fresh } = yield* deliveryAccess("read");
+      return OutcomeView.make({
+        assessment,
+        measurement: record,
+        canRecord: false,
+        canAccept:
+          assessment.status === "missed" &&
+          assessment.acceptance === null &&
+          now.epochMilliseconds >= record.recordedAt &&
+          outcomeScope(fresh, "accept") !== undefined,
+      });
     }),
     record: Effect.fn("outcome.record")(function* (raw: unknown) {
       const { actor, scope } = yield* access("record");
