@@ -164,11 +164,25 @@ test("MCP advertises only the caller's project operations and rejects unexpected
   expect(admin).toContain("apply_project_config");
   expect(admin).toContain("get_observation");
   expect(admin).not.toContain("report_observation");
+  expect(admin).toContain("get_outcome");
+  expect(admin).toContain("record_outcome");
+  expect(admin).toContain("accept_outcome");
+  const developer = await toolNames(call, await sign(""));
+  expect(developer).toContain("get_outcome");
+  expect(developer).toContain("record_outcome");
+  expect(developer).not.toContain("accept_outcome");
+  const productionAdmin = await toolNames(call, await sign("prod"));
+  expect(productionAdmin).toContain("get_outcome");
+  expect(productionAdmin).not.toContain("record_outcome");
+  expect(productionAdmin).not.toContain("accept_outcome");
   const reader = await toolNames(call, await sign("reader"));
   expect(reader).toContain("get_project_config");
   expect(reader).toContain("watch_change_events");
   expect(reader).not.toContain("apply_project_config");
   expect(reader).not.toContain("get_observation");
+  expect(reader).not.toContain("get_outcome");
+  expect(reader).not.toContain("record_outcome");
+  expect(reader).not.toContain("accept_outcome");
   expect(
     await (
       await call("/p/mcp", rpc("get_project_config", { unexpected: true }))
