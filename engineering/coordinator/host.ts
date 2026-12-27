@@ -22,6 +22,7 @@ import { rollbackRecovery, started } from "./journal.ts";
 import {
   checkWriter,
   hasImport,
+  importStatus,
   migrate,
   type TrustedBindings,
 } from "./migration.ts";
@@ -235,6 +236,8 @@ const run = Effect.fnUntraced(function* (
 ) {
   const path = new URL(request.url).pathname;
   if (path === "/_handover") return yield* migrate(ctx, bindings, request);
+  if (path === "/_import-status")
+    return yield* importStatus(ctx, bindings, request);
   const body = yield* Effect.tryPromise({
     try: () => request.text(),
     catch: () => deny(400),

@@ -7,7 +7,9 @@ import { releaseServingByHeader } from "../../src/hosts/environment-contract.ts"
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
+import { Scope } from "./environment.ts";
 import type { identities } from "./identity-fixture.ts";
+import importStatusChannel from "./import-status-channel.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
 import type { access } from "./signed-fixture.ts";
 import { history } from "./static-fixture.ts";
@@ -23,6 +25,17 @@ type Fixture = Pick<
   | "configure"
   | "rules"
 >;
+
+const coordinatorFetch = (
+  host: CoordinatorRuntime,
+  name: string,
+  request: Request,
+) =>
+  Effect.runPromise(
+    Schema.decodeEffect(Scope)(name).pipe(
+      Effect.flatMap((scope) => host.request(scope, request)),
+    ),
+  );
 
 export const rehearse = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
@@ -83,7 +96,8 @@ export const rehearse = Effect.fnUntraced(function* (
     previous: typeof Target.Type | null,
     next: typeof Target.Type,
   ) {
-    expect(yield* advance(bucket, previous, next, false, Effect.void)).toBe(
+    const store = yield* host.bucket;
+    expect(yield* advance(store, previous, next, false, Effect.void)).toBe(
       "ready",
     );
     const ns = yield* host.provider;
@@ -97,7 +111,9 @@ export const rehearse = Effect.fnUntraced(function* (
   });
   const original = yield* encode(state);
   const bytes = yield* encode(first);
-  const firstWrite = yield* Effect.promise(() => bucket.put("release", bytes));
+  const { etag: firstEtag, version: firstVersion } = yield* Effect.promise(() =>
+    bucket.put("release", bytes),
+  );
   yield* switchPilot(null, earlier);
   const operator = "user:owner";
   const agent = "service:bot.access";
@@ -117,17 +133,58 @@ export const rehearse = Effect.fnUntraced(function* (
     yield* Effect.promise(() => control.put(scope + "/handover", text));
     return createHash("sha256").update(text, "utf8").digest("hex");
   });
-  const submit = Effect.fnUntraced(function* (who: string, ...pins: string[]) {
+  const handoverRequest = Effect.fnUntraced(function* (
+    path: "/_handover" | "/_import-status",
+    who: string,
+    pins: readonly string[],
+    body?: string,
+  ) {
     const assertion = yield* keys.token(who);
     const headers = new Headers({ "Cf-Access-Jwt-Assertion": assertion });
     for (const pin of pins) headers.append("X-Laranja-Order", pin);
     return yield* host.request(
       scope,
-      new Request("https://coordinator.test/_handover", {
+      new Request("https://coordinator.test" + path, {
         method: "POST",
         headers,
+        ...(body !== undefined ? { body } : {}),
       }),
     );
+  });
+  const submit = (who: string, ...pins: string[]) =>
+    handoverRequest("/_handover", who, pins);
+  const readImport = (who: string, pin: string, body?: string) =>
+    handoverRequest("/_import-status", who, [pin], body);
+  const expectStaged = Effect.fnUntraced(function* (
+    pin: string,
+    staged: boolean,
+  ) {
+    const origin = "https://pilot.example.test";
+    const assertion = yield* keys.token(operator);
+    const input = new Request(origin + "/p/coordinator-import-status", {
+      method: "POST",
+      headers: {
+        "Cf-Access-Jwt-Assertion": assertion,
+        "X-Laranja-Order": pin,
+      },
+    });
+    const response = yield* Effect.promise(() =>
+      importStatusChannel.fetch(input, {
+        SITE_ORIGIN: origin,
+        ENVIRONMENT_SCOPE: scope,
+        ORDER_DIGEST: pin,
+        ENVIRONMENTS: {
+          getByName: (name) => ({
+            fetch: (request) => coordinatorFetch(host, name, request),
+          }),
+        },
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(yield* Effect.promise<unknown>(() => response.json())).toEqual({
+      staged,
+    });
   });
   const move = Effect.fnUntraced(function* (
     instruction: unknown,
@@ -158,6 +215,27 @@ export const rehearse = Effect.fnUntraced(function* (
     const text = yield* Effect.promise(() => entry.text());
     return { text, version: entry.version };
   });
+  const recordVersions = (
+    bucket: Effect.Success<CoordinatorRuntime["bucket"]>,
+  ) =>
+    Effect.promise(() => bucket.list()).pipe(
+      Effect.map(({ objects }) =>
+        objects.map(({ key, version }) => ({ key, version })),
+      ),
+    );
+  const records = Effect.gen(function* () {
+    const namespace = yield* host.provider;
+    const provider = yield* Effect.promise(() =>
+      namespace
+        .get(namespace.idFromName(scope))
+        .fetch("https://provider.test/"),
+    );
+    return {
+      store: yield* recordVersions(yield* host.bucket),
+      control: yield* recordVersions(yield* host.control),
+      provider: yield* Effect.promise<unknown>(() => provider.json()),
+    };
+  });
   const firstImport = {
     _tag: "Import",
     scope,
@@ -176,13 +254,60 @@ export const rehearse = Effect.fnUntraced(function* (
   expect((yield* move(pause)).status).toBe(409);
   expect(yield* readRelease).toEqual({
     text: bytes,
-    version: firstWrite.version,
+    version: firstVersion,
   });
-  yield* step(firstImport, { writer: "pilot", epoch: 1, pointer: first });
+  const pin = yield* stageOrder(firstImport);
+  expect((yield* readImport(agent, pin)).status).toBe(403);
+  const otherAdmin = "user:other-admin";
+  yield* configure({
+    ...rules,
+    policy: {
+      ...rules.policy,
+      members: [
+        ...rules.policy.members,
+        { principal: otherAdmin, team: "ops" },
+      ],
+    },
+    expiries: [
+      ...rules.expiries,
+      {
+        principal: otherAdmin,
+        expires: (yield* Clock.currentTimeMillis) + 60_000,
+      },
+    ],
+  });
+  expect((yield* readImport(otherAdmin, pin)).status).toBe(403);
+  yield* configure({ ...rules, revoked: [operator] });
+  expect((yield* readImport(operator, pin)).status).toBe(403);
+  yield* configure(rules);
+  expect((yield* readImport(operator, "0".repeat(64))).status).toBe(409);
+  expect((yield* readImport(operator, pin, "{}")).status).toBe(400);
+  const proofKey = "verified/" + prior.evidence;
+  const proof = yield* Effect.promise(() => bucket.get(proofKey));
+  if (!proof) return yield* Effect.die("Missing fixture proof");
+  const proofText = yield* Effect.promise(() => proof.text());
+  yield* Effect.promise(() => bucket.delete(proofKey));
+  expect((yield* readImport(operator, pin)).status).toBe(409);
+  yield* Effect.promise(() => bucket.put(proofKey, proofText));
+  const beforeReadback = yield* records;
+  yield* expectStaged(pin, false);
+  yield* expectStaged(pin, false);
+  expect(yield* records).toEqual(beforeReadback);
+  // Discard the Import response and boot a fresh host from durable storage.
+  yield* submit(operator, pin);
+  yield* host.restart;
+  yield* expectStaged(pin, true);
+  yield* expectStaged(pin, true);
+  expect(yield* records).toEqual(beforeReadback);
+  expect(yield* readRelease).toEqual({
+    text: bytes,
+    version: firstVersion,
+  });
   // A final in-flight pilot write wins before its former ETag can be fenced.
+  const liveStore = yield* host.bucket;
   const old = yield* Effect.promise(() =>
-    bucket.put("release", original, {
-      onlyIf: { etagMatches: firstWrite.etag },
+    liveStore.put("release", original, {
+      onlyIf: { etagMatches: firstEtag },
     }),
   );
   if (!old) return yield* Effect.die("pilot write lost");
@@ -196,16 +321,27 @@ export const rehearse = Effect.fnUntraced(function* (
     (yield* move({ ...start, expected: { ...state, generation: 18 } })).status,
   ).toBe(409);
   const imported = { writer: "pilot", epoch: 1, pointer: state };
-  yield* step(start, imported);
+  const newPin = yield* stageOrder(start);
+  expect((yield* readImport(operator, newPin)).status).toBe(409);
+  const startPin = yield* step(start, imported);
+  yield* expectStaged(startPin, true);
   expect((yield* request("1")).status).toBe(409);
+
+  // This Pause could run through the write relay while the source is current.
+  const pauseOrder = yield* stageOrder(pause);
+  const beforeRejectedPause = yield* records;
+  expect((yield* readImport(operator, pauseOrder)).status).toBe(409);
+  expect(yield* records).toEqual(beforeRejectedPause);
+  yield* stageOrder(start);
 
   // An identical rewrite preserves the ETag but invalidates the staged version.
   const { etag, version } = yield* Effect.promise(() =>
-    bucket.put("release", original),
+    liveStore.put("release", original),
   );
   const staleVersion = old.version;
   expect(etag).toBe(old.etag);
   expect(version).not.toBe(staleVersion);
+  expect((yield* readImport(operator, startPin)).status).toBe(409);
   expect((yield* move(pause)).status).toBe(409);
   yield* step(start, imported);
   const marker = yield* encodeFence(version, state);
@@ -214,7 +350,7 @@ export const rehearse = Effect.fnUntraced(function* (
     // Reconstruct the durable checkpoint after the conditional R2 write and
     // before the SQLite transition. Retrying must recognise those exact bytes.
     const checkpoint = yield* Effect.promise(() =>
-      bucket.put("release", marker, { onlyIf: { etagMatches: etag } }),
+      liveStore.put("release", marker, { onlyIf: { etagMatches: etag } }),
     );
     if (!checkpoint) return yield* Effect.die("Pause checkpoint write lost");
     const checkpointVersion = checkpoint.version;
