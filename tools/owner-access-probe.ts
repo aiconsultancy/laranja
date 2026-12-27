@@ -35,6 +35,11 @@ const Owner = Principal.check(
 const ProbeFilePath = Schema.String.check(
   Schema.isPattern(/^\/[^\0\r\n]{1,1023}$/),
 ).pipe(Schema.brand("GatewayProbeFilePath"));
+// Rollback can restore an identical version, so only the operator's confirmed
+// recovery time tells a fresh owner observation from an earlier one.
+const OwnerAfter = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+  Schema.brand("OwnerRecoveryBoundary"),
+);
 
 export const Target = Schema.Struct({
   origin: Origin,
@@ -44,6 +49,7 @@ export const Target = Schema.Struct({
   digest: Build.fields.moduleDigest,
   bundle: Schema.optionalKey(ProbeFilePath),
   ownerObservation: Schema.optionalKey(ProbeFilePath),
+  ownerAfter: Schema.optionalKey(OwnerAfter),
 });
 export type Target = typeof Target.Type;
 
@@ -342,7 +348,8 @@ const checkOwnerSignIn = Effect.fn("OwnerAccessProbe.ownerSignIn")(function* (
     return unknown("owner-observation-target-mismatch");
   if (
     observedAt > startedAt ||
-    startedAt - observedAt > limits.ownerObservationAgeMs
+    startedAt - observedAt > limits.ownerObservationAgeMs ||
+    (target.ownerAfter !== undefined && observedAt <= target.ownerAfter)
   )
     return unknown("owner-observation-outside-window");
   const observation = sample.value;
@@ -435,6 +442,7 @@ export const run = (target: Target, secrets: Secrets, send: Fetch) =>
   measure(target, secrets).pipe(Effect.provide(ProbeTransport.layer(send)));
 
 const invalidInput = () => "invalid-input" as const;
+const epochMillisPattern = /^[1-9][0-9]*$/;
 
 export const parseTarget = Effect.fn("OwnerAccessProbe.parseTarget")(function* (
   args: ReadonlyArray<string>,
@@ -451,16 +459,30 @@ export const parseTarget = Effect.fn("OwnerAccessProbe.parseTarget")(function* (
           digest: { type: "string" },
           bundle: { type: "string" },
           "owner-observation": { type: "string" },
+          // Collected so a repeated boundary is refused, not overridden.
+          "owner-after": { type: "string", multiple: true },
         },
         strict: true,
         allowPositionals: false,
       }).values,
     catch: invalidInput,
   });
-  const { "owner-observation": ownerObservation, ...target } = values;
-  return yield* decodeTarget(
-    ownerObservation === undefined ? target : { ...target, ownerObservation },
-  ).pipe(Effect.mapError(invalidInput));
+  const {
+    "owner-observation": ownerObservation,
+    "owner-after": boundaries = [],
+    ...target
+  } = values;
+  const [boundary, ...duplicates] = boundaries;
+  if (
+    duplicates.length > 0 ||
+    (boundary !== undefined && !epochMillisPattern.test(boundary))
+  )
+    return yield* Effect.fail(invalidInput());
+  return yield* decodeTarget({
+    ...target,
+    ...(ownerObservation === undefined ? {} : { ownerObservation }),
+    ...(boundary === undefined ? {} : { ownerAfter: Number(boundary) }),
+  }).pipe(Effect.mapError(invalidInput));
 });
 
 const secret = (name: string) => Config.option(Config.Redacted(name));
