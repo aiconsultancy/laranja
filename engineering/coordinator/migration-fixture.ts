@@ -302,6 +302,7 @@ export const rehearse = Effect.fnUntraced(function* (
   });
   const now = yield* Clock.currentTimeMillis;
   yield* configure(withOperatorExpiry(now - 1));
+  expect((yield* readImport(operator, pin)).status).toBe(403);
   const expired = yield* inspect;
   expect(expired.status).toBe(503);
   expect(expired.headers.get("Cache-Control")).toBe("no-store");
