@@ -171,9 +171,17 @@ ETag, retained bytes, desired records and provider target. A `200` with
 Any other response leaves the outcome unknown. A stored comparison cannot
 identify a particular dispatch. The check makes no writes and grants no
 authority to Pause. Verify the fence, serving bytes and actual writer
-independently before proceeding. If the order or authority has expired, keep
-the pilot serving and resolve the uncertainty before Pause. Remove the
-read-only route and relay after the check.
+independently before proceeding. Remove the read-only route and relay after
+the check.
+
+An absent comparison is a point-in-time result. A request still in transit
+could arrive later. Keep the pilot as sole writer. Account for outstanding
+requests, verify the approved order and pilot again and obtain current
+authority before any repeat. If the old controls have expired, use a fresh
+approved inspection window with the same exact order and nominated Admin.
+Never revive expired grants. If the pilot or staged comparison differs,
+establish the current verified source and review a new Import order before
+replacing the staged comparison. Never infer absence from an error.
 
 ## Writer handover
 

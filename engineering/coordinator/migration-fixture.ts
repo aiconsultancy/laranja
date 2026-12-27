@@ -367,6 +367,9 @@ export const rehearse = Effect.fnUntraced(function* (
   }
   const fenced = yield* readRelease;
   expect(fenced.text).toBe(marker);
+  const afterPause = yield* stageOrder(start);
+  expect((yield* readImport(operator, afterPause)).status).toBe(409);
+  expect(yield* readRelease).toEqual(fenced);
   expect((yield* request("2")).status).toBe(409);
   const pausedStore = yield* host.bucket;
   expect(

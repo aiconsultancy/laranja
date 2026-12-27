@@ -213,7 +213,7 @@ export const importStatus = Effect.fnUntraced(function* (
   const { body } = request;
   if (body !== null) {
     // Workerd can expose an empty POST as a stream. Read at most one data
-    // chunk, and keep an incomplete request out of the migration gate.
+    // chunk. Bound the wait because TrustedHost serialises all operations.
     const first = yield* Stream.fromReadableStream({
       evaluate: () => body,
       onError: () => deny(400),
