@@ -177,7 +177,7 @@ private directory for this incident only and pass its absolute path. Use regular
 | `promotion.json` | Original `promote-self` receipt |
 | `failure.json` | First independent probe recording the owner denial and the version seen by the verifier |
 | `rollback.json` | Confirmed rollback receipt from the updater or its read-only reconciliation |
-| `recovery.json` | Independent owner probe on the restored version with the recovery checkpoint |
+| `recovery.json` | Independent probe targeting the restored version with the recovery checkpoint |
 
 The deployment ID groups evidence for the investigation. When `denialScope`
 is `origin`, the owner’s refusal carries no version. The verifier may have
@@ -219,7 +219,9 @@ above. Run the same command again. A missing recovery observation keeps
 the original denial visible. A missing or malformed checkpoint keeps the matching rollback receipt visible and recovery unverified. A new successful observation for the correct
 version and digest advances the next action to `reconcile-coordinator`.
 
-Exit 1 means a fresh probe still shows an owner denial. Investigate access independently.
+Exit 1 means a fresh probe still shows an owner denial. Inspect `recovery.denialScope` separately from the original denial. If the
+verifier cannot confirm the version and bytes, `versionVerified` stays
+false. Investigate access independently and keep writes frozen.
 Exit 2 means incomplete or conflicting evidence, including a confirmed
 incident pending recovery. Exit 3 means invalid arguments or required pins. Exit 0
 means the local evidence agrees. The report relies on trusted receipts

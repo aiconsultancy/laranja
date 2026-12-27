@@ -265,6 +265,30 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
       stderr: "",
       exitCode: 2,
     });
+    const refused = yield* runLockoutProbe(directory, {
+      ...probe,
+      observation: yield* observeOwner(probe.servedVersion, "refused"),
+      refuseVerifier: true,
+    });
+    expect(refused.checks.servedVersion.verdict).toBe("unknown");
+    expect(
+      yield* runLockoutReport(directory, {
+        ...reportFiles,
+        "recovery.json": yield* encodeJson(refused),
+      }),
+    ).toMatchObject({
+      report: {
+        nextAction: "investigate-owner-access",
+        recovery: {
+          status: "denied",
+          denialScope: "origin",
+          versionVerified: false,
+          receipt: recoveredReceipt,
+          probe: refused,
+        },
+      },
+      exitCode: 1,
+    });
     expect(
       yield* runLockoutReport(directory, {
         ...reportFiles,

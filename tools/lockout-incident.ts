@@ -103,6 +103,15 @@ const confirmsDenial = ({ checks: { ownerSignIn } }: ProbeReport) =>
     ? ownerSignIn.status === 401 || ownerSignIn.status === 403
     : ownerSignIn.status === null);
 
+// A separate verifier may see a different Worker during propagation. Only
+// a versioned identity response can tie the owner's sample to a Worker.
+function denialScope(probe: ProbeReport) {
+  const reason = probe.checks.ownerSignIn.reason;
+  return reason === "identity-mismatch" || reason === "gateway-read-denied"
+    ? ("worker-version" as const)
+    : ("origin" as const);
+}
+
 function confirmIncident(
   evidence: LockoutIncidentEvidence,
   deployment: DeploymentId,
@@ -192,13 +201,22 @@ function projectRecovery(
         ...target,
         version: restored,
         digest: plan.recoveryDigest,
-      }) ||
-    !confirmsVersion(probe)
+      })
   )
     return unverified("recovery-probe-unconfirmed", receipt);
   if (confirmsDenial(probe))
-    return { status: "denied", receipt, probe } as const;
-  if (probe.outcome !== "passed" || probe.checks.ownerSignIn.status !== null)
+    return {
+      status: "denied",
+      receipt,
+      probe,
+      denialScope: denialScope(probe),
+      versionVerified: confirmsVersion(probe),
+    } as const;
+  if (
+    !confirmsVersion(probe) ||
+    probe.outcome !== "passed" ||
+    probe.checks.ownerSignIn.status !== null
+  )
     return unverified("recovery-probe-unconfirmed", receipt);
 
   return { status: "verified", receipt, probe } as const;
@@ -225,17 +243,11 @@ export const projectLockoutIncident = (evidence: LockoutIncidentEvidence) =>
       } as const;
 
     const recovery = projectRecovery(incident.success, evidence.recovery);
-    // Only an identity response pins the owner's request to a specific version.
-    // The verifier may see a different Worker during propagation.
-    const denial = incident.success.failure.checks.ownerSignIn.reason;
     return {
       advisory: true,
       incidentId: incident.success.promotion.deployment,
       incident: "confirmed",
-      denialScope:
-        denial === "identity-mismatch" || denial === "gateway-read-denied"
-          ? "worker-version"
-          : "origin",
+      denialScope: denialScope(incident.success.failure),
       approval: incident.success.approval,
       failure: incident.success.failure,
       recovery,

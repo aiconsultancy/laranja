@@ -34,6 +34,7 @@ interface LockoutEvidence {
   readonly bundle: unknown;
   readonly observation?: Effect.Success<ReturnType<typeof observeOwner>>;
   readonly ownerAfter?: number;
+  readonly refuseVerifier?: boolean;
 }
 
 const gatewayResponse = (url: string, version: string, assertion?: string) =>
@@ -111,7 +112,14 @@ const transport =
 // separately from the approved version and digest.
 export const runLockoutProbe = Effect.fnUntraced(function* (
   directory: string,
-  { expected, servedVersion, bundle, observation, ownerAfter }: LockoutEvidence,
+  {
+    expected,
+    servedVersion,
+    bundle,
+    observation,
+    ownerAfter,
+    refuseVerifier,
+  }: LockoutEvidence,
 ) {
   const root = yield* Effect.promise(() => mkdtemp(join(directory, "probe-")));
   const bundlePath = join(root, "bundle.json");
@@ -132,7 +140,12 @@ export const runLockoutProbe = Effect.fnUntraced(function* (
   }
   if (ownerAfter !== undefined) args.push(`--owner-after=${ownerAfter}`);
   const target = yield* parseTarget(args);
-  return yield* run(target, secrets, transport(servedVersion));
+  const send = transport(servedVersion);
+  return yield* run(target, secrets, (url, init) =>
+    refuseVerifier && url === origin + "/p/gateway-version"
+      ? Promise.resolve(new Response(null, { status: 403 }))
+      : send(url, init),
+  );
 });
 
 export const runLockoutReport = Effect.fnUntraced(function* (
