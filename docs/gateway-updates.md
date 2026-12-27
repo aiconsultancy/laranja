@@ -162,6 +162,56 @@ owner_after=$(bun --no-env-file -e 'console.log(Date.now())')
 
 A provider receipt alone cannot establish owner access. If any check fails or remains unknown, keep writes paused. Reconcile the incident and receipt with the current release authority before resuming. This CLI does not perform that final step.
 
+### Follow one owner lockout through recovery
+
+When sign-in fails, keep writes frozen and use a trusted checkout outside
+the affected installation. The original promoted deployment ID identifies
+the incident, even after rollback changes the serving deployment. Keep a
+private directory for this incident only. Use regular files of at most
+64 KiB each. Preserve the originals separately.
+
+| File | Source |
+| --- | --- |
+| `pins.json` | Independently checked operator inputs, as shown below |
+| `plan.json` | Byte-for-byte copy of the approved `<approval>.json` from the updater |
+| `promotion.json` | Original `promote-self` receipt |
+| `failure.json` | First independent owner probe showing the denial on the promoted version |
+| `rollback.json` | Confirmed rollback receipt from the updater or its read-only reconciliation |
+| `recovery.json` | Independent owner probe on the restored version with the recovery checkpoint |
+
+Start with the first four files. Replace the example values with the target
+used by the original probe, the independently approved plan digest and the
+original promoted deployment ID.
+
+~~~json
+{
+  "target": {
+    "origin": "https://gateway.example.test",
+    "issuer": "https://example.cloudflareaccess.com",
+    "owner": "user:owner"
+  },
+  "approval": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "deployment": "3f0c9a52-7d1e-4b86-9a44-5e2d8c6b1f07"
+}
+~~~
+
+~~~bash
+bun --no-env-file tools/report-lockout.ts "$incident_directory"
+~~~
+
+After rollback, add the final two files and set `ownerAfter` in the top
+level of `pins.json` to the numeric Unix millisecond checkpoint recorded
+above. Run the same command again. A missing recovery observation keeps
+the original denial visible. A new successful observation for the correct
+version and digest advances the next action to `reconcile-coordinator`.
+
+Exit 2 means incomplete or conflicting evidence, including a confirmed
+incident pending recovery. Exit 3 means invalid arguments or pins. Exit 0
+means the local evidence agrees. The report relies on trusted receipts
+and the owner’s manual observation. It cannot authenticate the records,
+check current provider history or authorise resuming writes. Compare the
+receipt with the current release authority before unfreezing.
+
 ### Rehearse without a live installation
 
 Run `bun test tests/gateway-lockout.test.ts` from the public checkout. The drill uses a synthetic provider, an isolated operator directory and local owner observations. It interrupts the operator after the provider has applied the rollback and checks that repeated reconciliation makes no additional deployment. It exercises the operator workflow offline. A real recovery still requires an independent operator and fresh owner sign-in.
