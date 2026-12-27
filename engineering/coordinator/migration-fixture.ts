@@ -285,7 +285,8 @@ export const rehearse = Effect.fnUntraced(function* (
   expect((yield* inspect).status).toBe(404);
 
   // Let the real relay finish dispatching, then drop the reply at the client.
-  const { body: unobserved } = yield* admin;
+  const { body: unobserved, status } = yield* admin;
+  expect(status).toBe(200);
   if (unobserved) yield* Effect.promise(() => unobserved.cancel());
   yield* expose("import-status");
   expect((yield* admin).status).toBe(404);
@@ -313,6 +314,7 @@ export const rehearse = Effect.fnUntraced(function* (
   );
   yield* configure(inspectionRules);
   const beforeInspection = yield* records;
+  yield* expectStaged(yield* readImport(operator, pin), true);
   yield* expectStaged(yield* inspect, true);
   yield* expectStaged(yield* inspect, true);
   expect(yield* records).toEqual(beforeInspection);
