@@ -30,6 +30,7 @@ import {
 
 const receipt = Schema.decodeUnknownEffect(
   Schema.fromJsonString(SwitchReceipt),
+  { onExcessProperty: "error" },
 );
 const switchReceipt = Schema.decodeUnknownEffect(SwitchReceipt);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -84,8 +85,30 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
       incident: "unknown",
       nextAction: "confirm-incident",
     });
+    // A versionless browser denial can predate the deployment, even while
+    // the verifier is already reaching the candidate.
+    const earlierDenial = yield* observeOwner(retained.version, "refused");
+    const promotedAt = yield* Clock.currentTimeMillis;
+    yield* TestClock.adjust("1 second");
+    const mixed = yield* runLockoutProbe(directory, {
+      ...promotedProbe,
+      observation: earlierDenial,
+    });
+    expect(
+      yield* projectLockoutIncident({ ...incidentInputs, failure: mixed }),
+    ).toMatchObject({
+      incident: "confirmed",
+      denialScope: "origin",
+    });
+    const guarded = yield* runLockoutProbe(directory, {
+      ...promotedProbe,
+      ownerAfter: promotedAt,
+      observation: earlierDenial,
+    });
+    expect(guarded.outcome).toBe("unknown");
     const failed = yield* runLockoutProbe(directory, {
       ...promotedProbe,
+      ownerAfter: promotedAt,
       observation: yield* observeOwner(promotedVersion, "refused"),
     });
     expect(failed).toMatchObject({
@@ -103,6 +126,7 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
       advisory: true,
       incidentId: promotion.deployment,
       incident: "confirmed",
+      denialScope: "origin",
       nextAction: "verify-recovery",
       recovery: { status: "unknown" },
     });
@@ -132,7 +156,8 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
       directory,
       promotion.deployment,
     );
-    const recoveredReceipt = yield* receipt(yield* reconcile);
+    const rawReceipt = yield* reconcile;
+    const recoveredReceipt = yield* receipt(rawReceipt);
     expect(recoveredReceipt).toEqual(yield* switchReceipt(expectedReceipt));
     expect(yield* receipt(yield* reconcile)).toEqual(recoveredReceipt);
     expect(readdirSync(directory).sort()).toEqual(files);
@@ -204,18 +229,37 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
       expect(redacted).not.toContain(privateValue);
     }
 
+    const pins = {
+      target: lockoutTarget,
+      approval: promotion.approval,
+      deployment: promotion.deployment,
+    };
     const reportFiles = {
-      "pins.json": yield* encodeJson({
-        target: lockoutTarget,
-        approval: promotion.approval,
-        deployment: promotion.deployment,
-        ownerAfter,
-      }),
+      "pins.json": yield* encodeJson({ ...pins, ownerAfter }),
       "plan.json": planBytes,
       "promotion.json": yield* encodeJson(promotion),
       "failure.json": yield* encodeJson(failed),
-      "rollback.json": yield* encodeJson(recoveredReceipt),
+      "rollback.json": rawReceipt,
     };
+    for (const partial of [pins, { ...pins, ownerAfter: String(ownerAfter) }]) {
+      expect(
+        yield* runLockoutReport(directory, {
+          ...reportFiles,
+          "pins.json": yield* encodeJson(partial),
+        }),
+      ).toMatchObject({
+        report: {
+          incidentId: promotion.deployment,
+          failure: failed,
+          recovery: {
+            status: "unknown",
+            reason: "recovery-checkpoint-unconfirmed",
+            receipt: recoveredReceipt,
+          },
+        },
+        exitCode: 2,
+      });
+    }
     expect(yield* runLockoutReport(directory, reportFiles)).toEqual({
       report: receiptOnly,
       stderr: "",

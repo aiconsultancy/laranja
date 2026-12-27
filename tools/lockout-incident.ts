@@ -138,7 +138,8 @@ function confirmIncident(
   const failure = Option.getOrUndefined(decodeProbe(evidence.failure));
   if (!failure) return Result.fail("failure-probe-unavailable" as const);
   if (
-    failure.ownerAfter !== null ||
+    (failure.ownerAfter !== null &&
+      Date.parse(failure.observedAt) <= failure.ownerAfter) ||
     failure.targetFingerprint !==
       targetFingerprint({
         ...target,
@@ -192,10 +193,12 @@ function projectRecovery(
         version: restored,
         digest: plan.recoveryDigest,
       }) ||
-    probe.outcome !== "passed" ||
-    probe.checks.ownerSignIn.status !== null ||
     !confirmsVersion(probe)
   )
+    return unverified("recovery-probe-unconfirmed", receipt);
+  if (confirmsDenial(probe))
+    return { status: "denied", receipt, probe } as const;
+  if (probe.outcome !== "passed" || probe.checks.ownerSignIn.status !== null)
     return unverified("recovery-probe-unconfirmed", receipt);
 
   return { status: "verified", receipt, probe } as const;
@@ -222,16 +225,25 @@ export const projectLockoutIncident = (evidence: LockoutIncidentEvidence) =>
       } as const;
 
     const recovery = projectRecovery(incident.success, evidence.recovery);
+    // Only an identity response pins the owner's request to a specific version.
+    // The verifier may see a different Worker during propagation.
+    const denial = incident.success.failure.checks.ownerSignIn.reason;
     return {
       advisory: true,
       incidentId: incident.success.promotion.deployment,
       incident: "confirmed",
+      denialScope:
+        denial === "identity-mismatch" || denial === "gateway-read-denied"
+          ? "worker-version"
+          : "origin",
       approval: incident.success.approval,
       failure: incident.success.failure,
       recovery,
       nextAction:
         recovery.status === "verified"
           ? "reconcile-coordinator"
-          : "verify-recovery",
+          : recovery.status === "denied"
+            ? "investigate-owner-access"
+            : "verify-recovery",
     } as const;
   });

@@ -105,6 +105,22 @@ test("keeps one redacted incident and requires coordinator reconciliation after 
       nextAction: "verify-recovery",
     });
 
+    for (const [reason, scope] of [
+      ["access-denied", "origin"],
+      ["identity-mismatch", "worker-version"],
+      ["gateway-read-denied", "worker-version"],
+    ]) {
+      const ownerSignIn = { ...ownerDenied, reason, status: null };
+      const incident = yield* projectLockoutIncident({
+        ...original,
+        failure: { ...failure, checks: { ...failure.checks, ownerSignIn } },
+      });
+      expect(incident).toMatchObject({
+        incident: "confirmed",
+        denialScope: scope,
+      });
+    }
+
     const after = yield* projectLockoutIncident({ ...original, recovery });
     expect(after).toMatchObject({
       incidentId: before.incidentId,
@@ -251,13 +267,6 @@ test("keeps a matching rollback receipt advisory when the restored access eviden
           checks: { ...recovery.probe.checks, protectedRoute: passing(200) },
         },
       },
-      {
-        probe: {
-          ...recovery.probe,
-          outcome: "failed",
-          checks: { ...recovery.probe.checks, ownerSignIn: ownerDenied },
-        },
-      },
     ]) {
       expect(
         yield* projectLockoutIncident({
@@ -272,6 +281,25 @@ test("keeps a matching rollback receipt advisory when the restored access eviden
         nextAction: "verify-recovery",
       });
     }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a fresh denial after rollback needs independent access repair", () =>
+  Effect.gen(function* () {
+    const probe = {
+      ...recovery.probe,
+      outcome: "failed",
+      checks: { ...recovery.probe.checks, ownerSignIn: ownerDenied },
+    };
+    expect(
+      yield* projectLockoutIncident({
+        ...(yield* evidence),
+        recovery: { ...recovery, probe },
+      }),
+    ).toMatchObject({
+      failure,
+      recovery: { status: "denied", receipt: expectedReceipt, probe },
+      nextAction: "investigate-owner-access",
+    });
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("probe fingerprints round trip as a distinct domain value", () => {

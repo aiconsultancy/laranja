@@ -7,7 +7,7 @@ import { Effect, Schema } from "effect";
 
 import { approval, Deployment } from "../src/hosts/platform-receipts.ts";
 import { projectLockoutIncident } from "./lockout-incident.ts";
-import { OwnerAfter, OwnerTarget } from "./owner-access-probe.ts";
+import { OwnerTarget } from "./owner-access-probe.ts";
 
 // Usage: bun --no-env-file tools/report-lockout.ts /absolute/private/dir
 // Offline and advisory: a confirmed incident is not authority to release.
@@ -30,7 +30,8 @@ const Pins = Schema.Struct({
   target: OwnerTarget,
   approval,
   deployment: Deployment.fields.id,
-  ownerAfter: Schema.optionalKey(OwnerAfter),
+  // A bad checkpoint invalidates recovery, not the original incident.
+  ownerAfter: Schema.optionalKey(Schema.Unknown),
 });
 
 const Json = Schema.fromJsonString(Schema.Unknown);
@@ -106,9 +107,6 @@ const report = Effect.fn("LockoutReport.report")(function* (
     promotion: promotion?.value,
     failure: failure?.value,
   };
-  if (pins.ownerAfter === undefined)
-    return yield* projectLockoutIncident(incident);
-
   const rollback = yield* evidence("rollback.json");
   const recovery = yield* evidence("recovery.json");
   return yield* projectLockoutIncident({
@@ -121,7 +119,7 @@ const report = Effect.fn("LockoutReport.report")(function* (
   });
 });
 
-const exitCodes = { verified: 0, unknown: 2, "invalid-input": 3 };
+const exitCodes = { verified: 0, denied: 1, unknown: 2, "invalid-input": 3 };
 
 const withoutReport = (incident: "unknown" | "invalid-input") => ({
   advisory: true,

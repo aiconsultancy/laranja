@@ -167,7 +167,7 @@ A provider receipt alone cannot establish owner access. If any check fails or re
 When sign-in fails, keep writes frozen and use a trusted checkout outside
 the affected installation. The original promoted deployment ID identifies
 the incident, even after rollback changes the serving deployment. Keep a
-private directory for this incident only. Use regular files of at most
+private directory for this incident only and pass its absolute path. Use regular files of at most
 64 KiB each. Preserve the originals separately.
 
 | File | Source |
@@ -175,9 +175,23 @@ private directory for this incident only. Use regular files of at most
 | `pins.json` | Independently checked operator inputs, as shown below |
 | `plan.json` | Byte-for-byte copy of the approved `<approval>.json` from the updater |
 | `promotion.json` | Original `promote-self` receipt |
-| `failure.json` | First independent owner probe showing the denial on the promoted version |
+| `failure.json` | First independent probe recording the owner denial and the version seen by the verifier |
 | `rollback.json` | Confirmed rollback receipt from the updater or its read-only reconciliation |
 | `recovery.json` | Independent owner probe on the restored version with the recovery checkpoint |
+
+The deployment ID groups evidence for the investigation. When `denialScope`
+is `origin`, the owner’s refusal carries no version. The verifier may have
+reached a different Worker. Confirm propagation independently before
+attributing the denial or deciding to roll back. A `worker-version` refusal
+includes the version check on the owner’s identity response. Neither scope
+establishes cause.
+
+For the initial probe, use verifier credentials and `--bundle` to check the
+promoted version and module digest. Record a millisecond checkpoint just
+after promotion and pass it to the probe as `--owner-after` before collecting
+a fresh browser observation. Without this boundary an older denial can fall
+inside the probe window. This first checkpoint belongs to the failure probe.
+Reserve `pins.json`’s `ownerAfter` for the separate rollback checkpoint.
 
 Start with the first four files. Replace the example values with the target
 used by the original probe, the independently approved plan digest and the
@@ -202,11 +216,12 @@ bun --no-env-file tools/report-lockout.ts "$incident_directory"
 After rollback, add the final two files and set `ownerAfter` in the top
 level of `pins.json` to the numeric Unix millisecond checkpoint recorded
 above. Run the same command again. A missing recovery observation keeps
-the original denial visible. A new successful observation for the correct
+the original denial visible. A missing or malformed checkpoint keeps the matching rollback receipt visible and recovery unverified. A new successful observation for the correct
 version and digest advances the next action to `reconcile-coordinator`.
 
+Exit 1 means a fresh probe still shows an owner denial. Investigate access independently.
 Exit 2 means incomplete or conflicting evidence, including a confirmed
-incident pending recovery. Exit 3 means invalid arguments or pins. Exit 0
+incident pending recovery. Exit 3 means invalid arguments or required pins. Exit 0
 means the local evidence agrees. The report relies on trusted receipts
 and the owner’s manual observation. It cannot authenticate the records,
 check current provider history or authorise resuming writes. Compare the

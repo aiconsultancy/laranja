@@ -69,8 +69,6 @@ test("missing or malformed pins never disclose private inputs", async () => {
     marker,
     text.padEnd(maximumBytes + 1, " "),
     bytes,
-    JSON.stringify({ ...pins, ownerAfter: null }),
-    JSON.stringify({ ...pins, ownerAfter: String(ownerAfter) }),
     JSON.stringify({ ...pins, owner_after: ownerAfter }),
   ];
   expectRejected([await save({})]);
