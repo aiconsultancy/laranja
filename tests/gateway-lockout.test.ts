@@ -191,6 +191,58 @@ test("reconciliation rejects different recovery bytes or bindings without a muta
     expect(readdirSync(directory)).toEqual([basename(plan)]);
   }).pipe(Effect.scoped, Effect.runPromise));
 
+test.each([
+  {
+    change: "module bytes",
+    patch: {
+      modules: candidate.bundle.modules.map((entry) => ({
+        ...entry,
+        content_base64: Buffer.from("export default {};").toString("base64"),
+      })),
+    },
+  },
+  {
+    change: "STORE bucket",
+    patch: {
+      bindings: candidate.bundle.bindings.map((binding) =>
+        binding.bucket_name !== undefined
+          ? { ...binding, bucket_name: "different-synthetic-store" }
+          : binding,
+      ),
+    },
+  },
+  {
+    change: "coordinator scope",
+    patch: {
+      bindings: candidate.bundle.bindings.map((binding) =>
+        binding.text !== undefined
+          ? { ...binding, text: "studio/different/production" }
+          : binding,
+      ),
+    },
+  },
+])(
+  "reconciliation rejects changed promoted $change without a mutation",
+  ({ patch }) =>
+    Effect.gen(function* () {
+      const directory = yield* operatorDirectory;
+      approve(directory);
+      const provider = gatewayProvider({
+        initialHistory: rollbackHistory,
+        promotedBundle: { ...candidate.bundle, ...patch },
+      });
+      const error = yield* Effect.flip(
+        provider.run("reconcile-rollback-self", directory),
+      );
+      expect(error.phase).toBe("update");
+      expect(provider.requests.length).toBeGreaterThan(0);
+      expect(provider.requests.every(({ method }) => method === "GET")).toBe(
+        true,
+      );
+      expect(provider.unexpected).toEqual([]);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
 test("reconciliation rejects changed approval bytes before contacting the provider", () =>
   Effect.gen(function* () {
     const directory = yield* operatorDirectory;

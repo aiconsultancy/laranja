@@ -166,10 +166,12 @@ const switchInput = Schema.decodeUnknownOption(
 export function gatewayProvider({
   initialHistory = promotionHistory,
   retainedBundle = retained.bundle,
+  promotedBundle = candidate.bundle,
   afterCommit,
 }: {
   readonly initialHistory?: readonly (typeof promotionHistory)[number][];
   readonly retainedBundle?: typeof retained.bundle;
+  readonly promotedBundle?: typeof candidate.bundle;
   readonly afterCommit?: (signal: AbortSignal) => Promise<Response>;
 } = {}) {
   let deployments = initialHistory;
@@ -199,7 +201,7 @@ export function gatewayProvider({
             case `${installation}/versions/${priorVersion}?include=modules`:
               return success(retainedBundle);
             case `${installation}/versions/${candidateVersion}?include=modules`:
-              return success(candidate.bundle);
+              return success(promotedBundle);
           }
         }
         if (request.url === deploymentsUrl && request.method === "POST") {
