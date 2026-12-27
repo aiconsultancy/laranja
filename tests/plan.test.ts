@@ -292,9 +292,14 @@ test("the handover commands require an exact revision or approval and a private 
     const usage = cli(cwd, "--help").stdout.toString();
     expect(usage).toContain("build-handover");
     expect(usage).toContain("verify-recovery");
+    expect(usage).toContain(
+      "reconcile-rollback-self <private-dir> <approval> <promoted-deployment>",
+    );
     for (const args of [
       ["build-handover", dir, head.slice(0, 7)],
       ["build-handover", dir, head, "extra"],
+      ["reconcile-rollback-self", dir, "a".repeat(64)],
+      ["reconcile-rollback-self", dir, "a".repeat(64), "wrong-id"],
       ["verify-recovery", dir, head],
       ["verify-recovery", dir, "a".repeat(64), "extra"],
     ]) {
@@ -302,6 +307,16 @@ test("the handover commands require an exact revision or approval and a private 
       expect(result.exitCode).toBe(1);
       expect(result.stderr.toString()).toContain("Usage:");
     }
+    const unproved = cli(
+      cwd,
+      "reconcile-rollback-self",
+      dir,
+      "a".repeat(64),
+      "44444444-4444-4444-8444-444444444444",
+    );
+    expect(unproved.exitCode).toBe(1);
+    expect(unproved.stdout.toString()).toBe("");
+    expect(unproved.stderr.toString()).toContain("Gateway check failed");
     const incomplete = cli(cwd, "build-handover", dir, head);
     expect(incomplete.exitCode).toBe(1);
     expect(incomplete.stderr.toString()).toContain("Dependency files");

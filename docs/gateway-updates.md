@@ -115,7 +115,7 @@ bun --no-env-file tools/owner-access-probe.ts \
   --owner-observation="$work/owner-observation.json"
 ```
 
-Use absolute local file paths. Supply an owner observation from the preceding five minutes. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Compare that fingerprint with the same trusted inputs from the release or recovery receipt.
+Use absolute local file paths. Supply an owner observation from the preceding five minutes. For recovery, also supply `--owner-after="$owner_after"` using the [confirmed recovery checkpoint](#reconcile-a-lost-rollback-reply). This rejects observations from the previous deployment even when the same Worker version has returned. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Compare that fingerprint with the same trusted inputs from the release or recovery receipt.
 
 | Check | Evidence for a pass |
 | --- | --- |
@@ -127,7 +127,7 @@ Use absolute local file paths. Supply an owner observation from the preceding fi
 
 A different serving version, mismatched digest, public access to the identity route or a refused owner sign-in yields a failure. Missing input, lost connectivity and an unconfirmed version yield unknown for the affected check. A healthy public response can appear alongside a failed owner sign-in. The digest check links the Worker’s reported runtime version to independently exported provider bytes.
 
-Exit `0` with `passed` means all checks passed. Exit `1` with `failed` means at least one check observed a failure. Exit `2` means evidence was incomplete or the input was rejected. An exit without an advisory JSON report is inconclusive. Keep reports together with the exact release and recovery receipts. For the recovery drill, record the failed owner sign-in while public HTTP is healthy, restore access through the relevant independent recovery path above, and repeat the fresh owner sign-in and gateway check.
+Exit `0` with `passed` means all checks passed. Exit `1` with `failed` means at least one check observed a failure. Exit `2` means evidence was incomplete or the input was rejected. An exit without an advisory JSON report is inconclusive. Keep reports together with the exact release and recovery receipts. For the recovery drill, record the failed owner sign-in while public HTTP is healthy, restore access through [the independent operator path](#recover-independently), and repeat the fresh owner sign-in and gateway check.
 
 ## Recover independently
 
@@ -139,3 +139,23 @@ laranja status-self
 ~~~
 
 Rollback requires the exact deployment, approved version, promotion message and predecessor. It creates a new deployment of the retained version. Repeat the external health and permissions checks. If history differs, the prior version is unavailable, or compatibility is uncertain, stop and use the independent [recovery procedure](self-release.md#the-first-two-releases). Retain the protected plan and backup through the recovery window, then prune them under the installation's retention policy.
+
+### Reconcile a lost rollback reply
+
+Keep writes frozen. Keep the original promoted deployment ID from the `rollback-self` command, even when `status-self` shows another deployment. Use the same private directory and independent provider credentials.
+
+~~~bash
+laranja reconcile-rollback-self "$directory" "$approved_digest" "$current_deployment_id"
+~~~
+
+The command checks the retained plan, Worker versions and provider history under the operator lock. It makes no deployment request. If the exact rollback is confirmed, save the returned receipt. If the command cannot confirm it, keep the freeze and investigate provider history. **Do not resubmit the rollback.** A lost reply can mean the first write is still in flight.
+
+After either rollback command returns a confirmed receipt, capture a checkpoint in Unix milliseconds on the trusted operator machine, before the owner signs in again.
+
+~~~bash
+owner_after=$(bun --no-env-file -e 'console.log(Date.now())')
+~~~
+
+[Repeat the independent checks](#verify-the-gateway-and-owner-sign-in-independently) with the restored version, recovery digest and `--owner-after="$owner_after"`. Record the actual time of the new browser response on the same clock. A sample at or before the checkpoint is inconclusive, even if its version matches. The owner observation is a manual assertion. Keep the checkpoint, observation and report private with the receipt.
+
+A provider receipt alone cannot establish owner access. If any check fails or remains unknown, keep writes paused. Reconcile the incident and receipt with the current release authority before resuming. This CLI does not perform that final step.
