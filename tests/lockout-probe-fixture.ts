@@ -1,16 +1,22 @@
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 
-import { Effect, Option, Redacted, Schema } from "effect";
+import { Clock, Effect, Option, Redacted, Schema } from "effect";
 
+import {
+  gatewayVersionBinding,
+  gatewayVersionHeader,
+} from "../src/hosts/gateway-version.ts";
 import { parseTarget, run, type Fetch } from "../tools/owner-access-probe.ts";
+import { fixture, issuer, sign, worker } from "./site-fixture.ts";
 
 const origin = "https://lockout.example.test";
-const issuer = "https://lockout-example.cloudflareaccess.com";
-const owner = "user:example-owner";
+const owner = "user:owner";
+const verifierId = "synthetic-verifier.access";
+const verifierSecret = "synthetic-verifier-secret";
 const secrets = {
-  clientId: Option.some(Redacted.make("synthetic-verifier.access")),
-  clientSecret: Option.some(Redacted.make("synthetic-verifier-secret")),
+  clientId: Option.some(Redacted.make(verifierId)),
+  clientSecret: Option.some(Redacted.make(verifierSecret)),
 };
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -19,35 +25,80 @@ const writeJson = (path: string, value: unknown) =>
     Effect.flatMap((json) => Effect.promise(() => Bun.write(path, json))),
   );
 
-type BrowserObservation = {
-  readonly observedAt: number;
-} & (
-  | {
-      readonly kind: "identity";
-      readonly servedVersion?: string;
-      readonly read: boolean;
-    }
-  | { readonly kind: "gateway-denied"; readonly status: 401 | 403 }
-);
-
 interface LockoutEvidence {
   readonly expected: { readonly version: string; readonly digest: string };
   readonly servedVersion: string;
   readonly bundle: unknown;
-  readonly observation?: BrowserObservation;
+  readonly observation?: Effect.Success<ReturnType<typeof observeOwner>>;
   readonly ownerAfter?: number;
 }
 
+const gatewayResponse = (url: string, version: string, assertion?: string) =>
+  worker.fetch(
+    new Request(url, {
+      headers: assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {},
+    }),
+    { ...fixture().env, [gatewayVersionBinding]: { id: version } },
+  );
+
+const decodeIdentity = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    principal: Schema.String,
+    read: Schema.Boolean,
+  }),
+);
+
+// Model the manual browser step with a synthetic signed Access assertion. The
+// saved evidence still contains only the observed identity, version and time.
+export const observeOwner = Effect.fnUntraced(function* (
+  servedVersion: string,
+  access: "allowed" | "refused" = "allowed",
+) {
+  const jwt = yield* Effect.promise(() =>
+    sign(
+      "owner",
+      access === "refused" ? { aud: "incorrect-synthetic-audience" } : {},
+    ),
+  );
+  const response = yield* Effect.promise(() =>
+    gatewayResponse(`${origin}/p/identity`, servedVersion, jwt),
+  );
+  const observedAt = yield* Clock.currentTimeMillis;
+  if (response.status === 401 || response.status === 403)
+    return {
+      kind: "gateway-denied",
+      origin,
+      observedAt,
+      status: response.status,
+    } as const;
+  const identity = yield* decodeIdentity(
+    yield* Effect.promise(() => response.json()),
+  );
+  const version = response.headers.get(gatewayVersionHeader);
+  return {
+    kind: "identity",
+    origin,
+    observedAt,
+    ...identity,
+    ...(version === null ? {} : { servedVersion: version }),
+  } as const;
+});
+
 const transport =
   (servedVersion: string): Fetch =>
-  async (url) => {
+  async (url, init) => {
     switch (url) {
       case `${origin}/`:
-        return new Response("synthetic gateway");
+        return new Response("synthetic public site");
       case `${origin}/p/identity`:
-        return new Response(null, { status: 403 });
+        return gatewayResponse(url, servedVersion);
       case `${origin}/p/gateway-version`:
-        return Response.json({ version: servedVersion });
+        if (
+          init.headers["cf-access-client-id"] !== verifierId ||
+          init.headers["cf-access-client-secret"] !== verifierSecret
+        )
+          return new Response(null, { status: 403 });
+        return gatewayResponse(url, servedVersion, await sign(""));
       default:
         throw new Error("unexpected probe request");
     }
@@ -73,11 +124,7 @@ export const runLockoutProbe = Effect.fnUntraced(function* (
     `--bundle=${bundlePath}`,
   ];
   if (observation !== undefined) {
-    const sample =
-      observation.kind === "identity"
-        ? { ...observation, origin, principal: owner }
-        : { ...observation, origin };
-    yield* writeJson(ownerPath, sample);
+    yield* writeJson(ownerPath, observation);
     args.push(`--owner-observation=${ownerPath}`);
   }
   if (ownerAfter !== undefined) args.push(`--owner-after=${ownerAfter}`);

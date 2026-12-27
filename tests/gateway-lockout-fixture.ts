@@ -1,0 +1,238 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { ConfigProvider, Effect, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
+
+import { publish, sha } from "../src/hosts/build.ts";
+import { gatewayVersionBinding } from "../src/hosts/gateway-version.ts";
+import { image } from "../src/hosts/platform-receipts.ts";
+import { Deployment, Update, selfUpdate } from "../src/hosts/self-update.ts";
+
+const account = "a".repeat(32);
+const worker = "b".repeat(32);
+const name = "laranja-lockout";
+const bucket = "synthetic-store";
+const recoveryToken = "synthetic-recovery-operator";
+const provider = `https://api.cloudflare.com/client/v4/accounts/${account}/workers`;
+const installation = `${provider}/workers/${worker}`;
+export const deploymentsUrl = `${provider}/scripts/${name}/deployments`;
+
+const priorVersion = "11111111-1111-4111-8111-111111111111";
+const candidateVersion = "22222222-2222-4222-8222-222222222222";
+const priorDeployment = "33333333-3333-4333-8333-333333333333";
+const originalPromotion = "44444444-4444-4444-8444-444444444444";
+const recoveryDeployment = "55555555-5555-4555-8555-555555555555";
+const recoveryModule =
+  'export default { fetch: () => new Response("retained") };';
+const candidateModule =
+  'export default { fetch: () => new Response("promoted") };';
+const fingerprint = sha("synthetic build inputs");
+const moduleDigest = sha(candidateModule);
+const head = "d".repeat(40);
+const traffic = (
+  version: string,
+): readonly { version_id: string; percentage: number }[] => [
+  { version_id: version, percentage: 100 },
+];
+const previous = { id: priorDeployment, versions: traffic(priorVersion) };
+const plan = Schema.decodeUnknownSync(Update)({
+  account,
+  worker,
+  name,
+  bucket,
+  previous,
+  recoveryDigest: sha(recoveryModule),
+  next: candidateVersion,
+  manifest: {
+    image,
+    head,
+    arch: "arm64",
+    os: "linux",
+    fingerprint,
+    moduleDigest,
+    cliDigest: sha("synthetic CLI"),
+  },
+  lease: {
+    account,
+    head,
+    fingerprint,
+    digest: moduleDigest,
+    branch: "main",
+    phase: "ready",
+    nonce: "e".repeat(32),
+    zone: "example.test",
+    expires: 1,
+    resources: { domain: "domain", token: "token", application: "application" },
+  },
+});
+const planBytes = Buffer.from(JSON.stringify(plan));
+const approval = sha(planBytes);
+const promoteMessage = { "workers/message": `Laranja promote ${approval}` };
+const rollbackMessage = { "workers/message": `Laranja rollback ${approval}` };
+const promoted = {
+  id: originalPromotion,
+  versions: traffic(candidateVersion),
+  annotations: promoteMessage,
+};
+const rollback = {
+  id: recoveryDeployment,
+  versions: traffic(priorVersion),
+  annotations: rollbackMessage,
+};
+export const promotionHistory = [promoted, previous];
+export const rollbackHistory = [rollback, ...promotionHistory];
+export const expectedReceipt = {
+  approval,
+  deployment: recoveryDeployment,
+  version: priorVersion,
+  action: "rolled-back",
+};
+export const expectedMutation = {
+  strategy: "percentage",
+  versions: rollback.versions,
+  annotations: rollbackMessage,
+};
+const bundle = (id: string, source: string) => ({
+  id,
+  usage_model: "standard",
+  main_module: "gateway.mjs",
+  compatibility_date: "2026-01-01",
+  compatibility_flags: ["nodejs_compat"],
+  modules: [
+    {
+      name: "gateway.mjs",
+      content_type: "application/javascript+module",
+      content_base64: Buffer.from(source).toString("base64"),
+    },
+  ],
+  bindings: [
+    { name: "STORE", type: "r2_bucket", bucket_name: bucket },
+    { name: "ACCESS_POLICY", type: "secret_text" },
+    { name: gatewayVersionBinding, type: "version_metadata" },
+    {
+      name: "ENVIRONMENTS",
+      type: "durable_object_namespace",
+      class_name: "TrustedHost",
+      script_name: "synthetic-coordinator",
+    },
+    {
+      name: "ENVIRONMENT_SCOPE",
+      type: "plain_text",
+      text: "studio/welcome/production",
+    },
+  ],
+});
+export const retained = {
+  version: plan.previous.versions[0].version_id,
+  digest: plan.recoveryDigest,
+  bundle: bundle(priorVersion, recoveryModule),
+};
+export const candidate = {
+  version: plan.next,
+  digest: plan.manifest.moduleDigest,
+  bundle: bundle(candidateVersion, candidateModule),
+};
+export const changedBundle = bundle(priorVersion, "export default {};");
+
+export const operatorDirectory = Effect.acquireRelease(
+  Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-lockout-"))),
+  (directory) => Effect.sync(() => rmSync(directory, { recursive: true })),
+);
+
+export function approve(directory: string, trailingWhitespace = "") {
+  const file = join(directory, approval + ".json");
+  publish(file, Buffer.concat([planBytes, Buffer.from(trailingWhitespace)]));
+  return file;
+}
+
+const config = ConfigProvider.layer(
+  ConfigProvider.fromUnknown({
+    CLOUDFLARE_ACCOUNT_ID: account,
+    CLOUDFLARE_API_TOKEN: recoveryToken,
+    LARANJA_WORKER_ID: worker,
+  }),
+);
+const success = (result: unknown) => Response.json({ success: true, result });
+const switchInput = Schema.decodeUnknownOption(
+  Schema.Struct({
+    strategy: Schema.Literal("percentage"),
+    versions: Deployment.fields.versions,
+    annotations: Schema.Struct({ "workers/message": Schema.String }),
+  }),
+);
+
+export function gatewayProvider({
+  initialHistory = promotionHistory,
+  retainedBundle = retained.bundle,
+  afterCommit,
+}: {
+  readonly initialHistory?: readonly (typeof promotionHistory)[number][];
+  readonly retainedBundle?: typeof retained.bundle;
+  readonly afterCommit?: (signal: AbortSignal) => Promise<Response>;
+} = {}) {
+  let deployments = initialHistory;
+  const requests: { url: string; method: string }[] = [];
+  const mutations: unknown[] = [];
+  const unexpected: string[] = [];
+  const transport = Object.assign(
+    async (url: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(url, init);
+      requests.push({ url: request.url, method: request.method });
+      if (
+        request.headers.get("Authorization") === `Bearer ${recoveryToken}` &&
+        !request.headers.has("Cookie") &&
+        !request.headers.has("CF-Access-Client-Id") &&
+        !request.headers.has("CF-Access-Client-Secret")
+      ) {
+        if (request.method === "GET") {
+          switch (request.url) {
+            case installation:
+              return success({
+                id: worker,
+                name,
+                subdomain: { enabled: false, previews_enabled: false },
+              });
+            case deploymentsUrl:
+              return success({ deployments });
+            case `${installation}/versions/${priorVersion}?include=modules`:
+              return success(retainedBundle);
+            case `${installation}/versions/${candidateVersion}?include=modules`:
+              return success(candidate.bundle);
+          }
+        }
+        if (request.url === deploymentsUrl && request.method === "POST") {
+          const body: unknown = await request.json();
+          mutations.push(body);
+          const parsed = switchInput(body);
+          if (parsed._tag === "None")
+            return new Response(null, { status: 400 });
+          const deployment = { ...parsed.value, id: recoveryDeployment };
+          deployments = [deployment, ...deployments];
+          return afterCommit
+            ? afterCommit(request.signal)
+            : success(deployment);
+        }
+      }
+      unexpected.push(`${request.method} ${request.url}`);
+      return new Response(null, { status: 501 });
+    },
+    { preconnect: (url: string | URL) => unexpected.push(`PRECONNECT ${url}`) },
+  );
+  return {
+    requests,
+    mutations,
+    unexpected,
+    activeVersion: () => deployments[0]?.versions[0]?.version_id,
+    run: (
+      command: "rollback-self" | "reconcile-rollback-self",
+      directory: string,
+      promotedDeploymentId = originalPromotion,
+    ) =>
+      selfUpdate([command, directory, approval, promotedDeploymentId]).pipe(
+        Effect.provide(config),
+        Effect.provideService(FetchHttpClient.Fetch, transport),
+      ),
+  };
+}
