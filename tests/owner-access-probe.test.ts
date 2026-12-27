@@ -5,6 +5,7 @@ import { join } from "node:path";
 import process from "node:process";
 
 import { Effect, Option, Redacted } from "effect";
+import { TestClock } from "effect/testing";
 
 import { sha } from "../src/hosts/build.ts";
 import {
@@ -137,6 +138,7 @@ test("passes with exact targets, fixed controls and separated credentials", asyn
   const { calls, report } = await execute();
 
   expect(report.outcome).toBe("passed");
+  expect(report.ownerAfter).toBeNull();
   expect(report.targetFingerprint).toBe(
     sha([origin, issuer, owner, version, sha(moduleSource)].join("\n")),
   );
@@ -302,6 +304,38 @@ test("a service-based version check cannot substitute for a fresh owner observat
   });
   expect(report.outcome).toBe("unknown");
   expect(exitCodes[report.outcome]).toBe(2);
+});
+
+test("requires a fresh owner observation after the recovery checkpoint when supplied", async () => {
+  const observedAt = 1_798_286_400_000;
+  const observation = await saveFixture(ownerObservation({ observedAt }));
+  const { fetcher } = transport();
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(observedAt + 1_000);
+      for (const ownerAfter of [observedAt + 1, observedAt, observedAt - 1]) {
+        const target = yield* parseTarget(
+          config({
+            "owner-observation": observation,
+            "owner-after": String(ownerAfter),
+          }),
+        );
+        const report = yield* run(target, secrets, fetcher);
+        expect(report.checks.servedVersion.verdict).toBe("pass");
+        expect<number | null>(report.ownerAfter).toBe(ownerAfter);
+        if (ownerAfter >= observedAt) {
+          expect(report.outcome).toBe("unknown");
+          expect(report.checks.ownerSignIn).toMatchObject({
+            verdict: "unknown",
+            reason: "owner-observation-outside-window",
+          });
+        } else {
+          expect(report.outcome).toBe("passed");
+          expect(report.checks.ownerSignIn.verdict).toBe("pass");
+        }
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
 });
 
 test("does not send incomplete or malformed service credentials", async () => {
@@ -484,6 +518,15 @@ test("rejects configuration that could change the target or owner", async () => 
     config({ bundle: "s3://bucket/bundle.json" }),
     config({ bundle: "relative.json" }),
     config({ "owner-observation": "s3://bucket/observation.json" }),
+    config({ "owner-after": "0" }),
+    config({ "owner-after": "1798286400" }),
+    config({ "owner-after": "-1" }),
+    config({ "owner-after": "9007199254740992" }),
+    config({ "owner-after": "1798286400000.1" }),
+    [
+      ...config({ "owner-after": "1798286400000" }),
+      "--owner-after=1798286400001",
+    ],
     [...config(), "--token=synthetic"],
     [...config(), "positional"],
   ];
