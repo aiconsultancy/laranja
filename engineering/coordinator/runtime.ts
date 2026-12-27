@@ -5,9 +5,12 @@ import { fileURLToPath } from "node:url";
 
 import { Effect, Option, Schema, ScopedRef, Semaphore } from "effect";
 import {
+  CoreHeaders,
   Miniflare,
   convertV4MiniflareOptions,
   Response as MiniflareResponse,
+  fetch as miniflareFetch,
+  type V4WorkerOptions,
 } from "miniflare";
 
 import type { Scope } from "./environment.ts";
@@ -26,6 +29,12 @@ export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRunti
     cause: Schema.Defect(),
   },
 ) {}
+
+interface OperatorRelay {
+  readonly channel: "admin" | "import-status";
+  readonly origin: string;
+  readonly orderDigest: string;
+}
 
 export interface CoordinatorRuntime {
   readonly control: Effect.Effect<
@@ -53,6 +62,13 @@ export interface CoordinatorRuntime {
     request: Request,
   ) => Effect.Effect<Response, CoordinatorRuntimeError>;
   readonly restart: Effect.Effect<void, CoordinatorRuntimeError>;
+  readonly restartWithRelay: (
+    relay: OperatorRelay,
+  ) => Effect.Effect<void, CoordinatorRuntimeError>;
+  readonly operatorRequest: (
+    url: string,
+    headers: Record<string, string>,
+  ) => Effect.Effect<MiniflareResponse, CoordinatorRuntimeError>;
 }
 
 function attempt<A>(
@@ -65,22 +81,7 @@ function attempt<A>(
   });
 }
 
-const bundle = Effect.fnUntraced(function* (
-  trusted: boolean,
-  profile?: "lose-provider-reply" | "serving" | "origin",
-) {
-  const host =
-    profile === "origin"
-      ? "./trusted.ts"
-      : trusted
-        ? "./trusted-fixture.ts"
-        : "./unsigned-fixture.ts";
-  const entry =
-    profile === "serving"
-      ? "./serving-fixture.ts"
-      : profile === "lose-provider-reply"
-        ? "./lost-reply-fixture.ts"
-        : host;
+const bundle = Effect.fnUntraced(function* (entry: string) {
   const result = yield* attempt("bundle", () =>
     Bun.build({
       entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
@@ -98,49 +99,76 @@ const bundle = Effect.fnUntraced(function* (
   return yield* attempt("bundle", () => output.text());
 });
 
+function hostEntry(
+  trusted: boolean,
+  profile?: "lose-provider-reply" | "serving" | "origin",
+) {
+  const host =
+    profile === "origin"
+      ? "./trusted.ts"
+      : trusted
+        ? "./trusted-fixture.ts"
+        : "./unsigned-fixture.ts";
+  return profile === "serving"
+    ? "./serving-fixture.ts"
+    : profile === "lose-provider-reply"
+      ? "./lost-reply-fixture.ts"
+      : host;
+}
+
 const binding = "ENVIRONMENT";
+const coordinator = "coordinator";
+const compatibilityDate = "2026-01-01";
+
+// The offline public listener has no handover or status surface of its own.
+const unmatched: V4WorkerOptions = {
+  name: "unmatched",
+  modules: true,
+  compatibilityDate,
+  script: "export default { fetch: () => new Response(null, { status: 404 }) }",
+};
 
 const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   script: string,
   directory: string,
-  jwks?: string,
-  handoverScope?: typeof Scope.Type,
-  origin = false,
+  jwks: string | undefined,
+  handoverScope: typeof Scope.Type | undefined,
+  origin: boolean,
+  relay?: V4WorkerOptions,
 ) {
+  const host: V4WorkerOptions = {
+    name: coordinator,
+    modules: true,
+    script,
+    compatibilityDate,
+    compatibilityFlags: ["nodejs_compat"],
+    r2Buckets: origin ? ["STORE", "CONTROL", "PROVIDER"] : ["STORE", "CONTROL"],
+    bindings: handoverScope ? { HANDOVER: handoverScope } : {},
+    outboundService: (request) =>
+      jwks !== undefined &&
+      request.method === "GET" &&
+      request.url === fixtureIssuer + "/cdn-cgi/access/certs"
+        ? new MiniflareResponse(jwks)
+        : new MiniflareResponse(null, { status: 403 }),
+    d1Databases: ["INDEX"],
+    durableObjects: {
+      ...(origin
+        ? {}
+        : { PROVIDER: { className: "TrialProvider", useSQLite: true } }),
+      [binding]: {
+        className: jwks === undefined ? "EnvironmentHost" : "TrustedHost",
+        useSQLite: true,
+      },
+    },
+  };
   const runtime = yield* Effect.acquireRelease(
     Effect.try({
       try: () =>
         new Miniflare({
           ...convertV4MiniflareOptions({
-            modules: true,
-            script,
             host: "127.0.0.1",
             cf: false,
-            compatibilityDate: "2026-01-01",
-            compatibilityFlags: ["nodejs_compat"],
-            r2Buckets: origin
-              ? ["STORE", "CONTROL", "PROVIDER"]
-              : ["STORE", "CONTROL"],
-            bindings: handoverScope ? { HANDOVER: handoverScope } : {},
-            outboundService: (request) =>
-              jwks !== undefined &&
-              request.method === "GET" &&
-              request.url === fixtureIssuer + "/cdn-cgi/access/certs"
-                ? new MiniflareResponse(jwks)
-                : new MiniflareResponse(null, { status: 403 }),
-            d1Databases: ["INDEX"],
-            durableObjects: {
-              ...(origin
-                ? {}
-                : {
-                    PROVIDER: { className: "TrialProvider", useSQLite: true },
-                  }),
-              [binding]: {
-                className:
-                  jwks === undefined ? "EnvironmentHost" : "TrustedHost",
-                useSQLite: true,
-              },
-            },
+            workers: [unmatched, host, ...(relay ? [relay] : [])],
           }),
           resourcePersistencePath: directory,
         }),
@@ -149,7 +177,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     (runtime) => attempt("dispose", () => runtime.dispose()).pipe(Effect.orDie),
   );
   const namespace = yield* attempt("boot", () =>
-    runtime.getDurableObjectNamespace(binding),
+    runtime.getDurableObjectNamespace(binding, coordinator),
   );
   return { runtime, namespace };
 });
@@ -168,23 +196,52 @@ export function withRuntime<A, E, R>(
           rm(directory, { force: true, recursive: true }),
         ).pipe(Effect.orDie),
     );
-    const script = yield* bundle(jwks !== undefined, profile);
-    const open = boot(
-      script,
-      directory,
-      jwks,
-      handoverScope,
-      profile === "origin",
-    ).pipe(Effect.asSome);
-    const active = yield* ScopedRef.fromAcquire(open);
+    const script = yield* bundle(hostEntry(jwks !== undefined, profile));
+    const open = (relay?: V4WorkerOptions) =>
+      boot(
+        script,
+        directory,
+        jwks,
+        handoverScope,
+        profile === "origin",
+        relay,
+      ).pipe(Effect.asSome);
+    const active = yield* ScopedRef.fromAcquire(open());
     const restartLock = yield* Semaphore.make(1);
-    const restart = restartLock.withPermit(
-      Effect.gen(function* () {
-        // Release the first boot's SQLite handles before reopening its files.
-        yield* ScopedRef.set(active, Effect.succeedNone);
-        yield* ScopedRef.set(active, open);
-      }).pipe(Effect.uninterruptible),
-    );
+    const restart = (relay?: V4WorkerOptions) =>
+      restartLock.withPermit(
+        Effect.gen(function* () {
+          // Release the first boot's SQLite handles before reopening its files.
+          yield* ScopedRef.set(active, Effect.succeedNone);
+          yield* ScopedRef.set(active, open(relay));
+        }).pipe(Effect.uninterruptible),
+      );
+    const restartWithRelay = Effect.fnUntraced(function* (
+      relay: OperatorRelay,
+    ) {
+      if (handoverScope === undefined || jwks === undefined)
+        return yield* CoordinatorRuntimeError.make({
+          phase: "boot",
+          cause: "An operator relay requires a signed handover scope",
+        });
+      const relayScript = yield* bundle(`./${relay.channel}-channel.ts`);
+      yield* restart({
+        name: relay.channel,
+        modules: true,
+        script: relayScript,
+        compatibilityDate,
+        routes: [relay.origin + "/p/coordinator-" + relay.channel],
+        bindings: {
+          SITE_ORIGIN: relay.origin,
+          ENVIRONMENT_SCOPE: handoverScope,
+          ORDER_DIGEST: relay.orderDigest,
+        },
+        durableObjects: {
+          ENVIRONMENTS: { className: "TrustedHost", scriptName: coordinator },
+        },
+        outboundService: () => new MiniflareResponse(null, { status: 403 }),
+      });
+    });
     const resources = Effect.gen(function* () {
       const current = yield* ScopedRef.get(active);
       if (Option.isNone(current))
@@ -221,32 +278,53 @@ export function withRuntime<A, E, R>(
     });
     return yield* use({
       request,
-      restart,
+      restart: restart(),
+      restartWithRelay,
+      operatorRequest: Effect.fnUntraced(function* (url, headers) {
+        const { runtime } = yield* resources;
+        const listener = new URL(
+          yield* attempt("request", () => runtime.ready),
+        );
+        const site = new URL(url);
+        listener.pathname = site.pathname;
+        listener.search = site.search;
+        // Connect only to loopback while preserving the operator's exact URL.
+        return yield* attempt("request", (signal) =>
+          miniflareFetch(listener, {
+            method: "POST",
+            headers: { ...headers, [CoreHeaders.ORIGINAL_URL]: url },
+            redirect: "manual",
+            signal,
+          }),
+        );
+      }),
       origin: resources.pipe(
         Effect.flatMap(({ runtime }) =>
-          attempt("request", () => runtime.getR2Bucket("PROVIDER")),
+          attempt("request", () =>
+            runtime.getR2Bucket("PROVIDER", coordinator),
+          ),
         ),
       ),
       provider: resources.pipe(
         Effect.flatMap(({ runtime }) =>
           attempt("request", () =>
-            runtime.getDurableObjectNamespace("PROVIDER"),
+            runtime.getDurableObjectNamespace("PROVIDER", coordinator),
           ),
         ),
       ),
       database: resources.pipe(
         Effect.flatMap(({ runtime }) =>
-          attempt("request", () => runtime.getD1Database("INDEX")),
+          attempt("request", () => runtime.getD1Database("INDEX", coordinator)),
         ),
       ),
       control: resources.pipe(
         Effect.flatMap(({ runtime }) =>
-          attempt("request", () => runtime.getR2Bucket("CONTROL")),
+          attempt("request", () => runtime.getR2Bucket("CONTROL", coordinator)),
         ),
       ),
       bucket: resources.pipe(
         Effect.flatMap(({ runtime }) =>
-          attempt("request", () => runtime.getR2Bucket("STORE")),
+          attempt("request", () => runtime.getR2Bucket("STORE", coordinator)),
         ),
       ),
     });
