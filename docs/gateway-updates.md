@@ -4,7 +4,7 @@ Use a separate, reviewed Laranja CLI on a trusted operator machine. These comman
 
 A gateway that already uses the [environment coordinator](platform-evidence.md) must also have an external `ENVIRONMENTS` Durable Object namespace for `TrustedHost` and a plain-text `ENVIRONMENT_SCOPE`. A fenced handover can add a plain-text positive integer `ENVIRONMENT_EPOCH`. Staging inherits these bindings from the exact previous version. The updater checks the namespace, scope and epoch again at promotion. Missing members, changed targets and partial configurations block the update. This path cannot add or remove a coordinator.
 
-Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises commands in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
+Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises changes in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
 ## Upgrade a site with hosted Changes
 
@@ -148,7 +148,7 @@ Keep writes frozen. Keep the original promoted deployment ID from the `rollback-
 laranja reconcile-rollback-self "$directory" "$approved_digest" "$current_deployment_id"
 ~~~
 
-The command checks the retained plan, Worker versions and provider history under the operator lock. It makes no deployment request. If the exact rollback is confirmed, save the returned receipt. If the command cannot confirm it, keep the freeze and investigate provider history. **Do not resubmit the rollback.** A lost reply can mean the first write is still in flight.
+The command reads the approved plan from the operator’s private directory (mode `0700`), verifies both Worker versions and checks that the active rollback immediately follows the exact promotion and its predecessor. It requires exclusive operator control but creates no lock or local record and sends no deployment write. If the exact rollback is confirmed, save the returned receipt. If the command cannot confirm it, keep the freeze and investigate provider history. **Do not resubmit the rollback.** A lost reply can mean the first write is still in flight.
 
 After either rollback command returns a confirmed receipt, capture a checkpoint in Unix milliseconds on the trusted operator machine, before the owner signs in again.
 
@@ -159,3 +159,7 @@ owner_after=$(bun --no-env-file -e 'console.log(Date.now())')
 [Repeat the independent checks](#verify-the-gateway-and-owner-sign-in-independently) with the restored version, recovery digest and `--owner-after="$owner_after"`. Record the actual time of the new browser response on the same clock. A sample at or before the checkpoint is inconclusive, even if its version matches. The owner observation is a manual assertion. Keep the checkpoint, observation and report private with the receipt.
 
 A provider receipt alone cannot establish owner access. If any check fails or remains unknown, keep writes paused. Reconcile the incident and receipt with the current release authority before resuming. This CLI does not perform that final step.
+
+### Rehearse without a live installation
+
+Run `bun test tests/gateway-lockout.test.ts` from the public checkout. The drill uses a synthetic provider, an isolated operator directory and local owner observations. It interrupts the operator after the provider has applied the rollback and checks that repeated reconciliation makes no additional deployment. It exercises the operator workflow offline. A real recovery still requires an independent operator and fresh owner sign-in.
