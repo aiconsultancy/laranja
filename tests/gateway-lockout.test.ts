@@ -116,16 +116,57 @@ test("recovers after owner lockout and an interrupted rollback, then requires fr
     expect(fresh.outcome).toBe("passed");
   }).pipe(Effect.provide(TestClock.layer()), Effect.scoped, Effect.runPromise));
 
-test("reconciliation rejects an active promotion, incomplete history and different recovery bytes without a mutation", () =>
+test("an active promotion or incomplete history leaves rollback unconfirmed", () =>
+  Effect.gen(function* () {
+    const directory = yield* operatorDirectory;
+    approve(directory);
+    for (const provider of [
+      gatewayProvider(),
+      gatewayProvider({ initialHistory: rollbackHistory.slice(0, 2) }),
+    ]) {
+      const error = yield* Effect.flip(
+        provider.run("reconcile-rollback-self", directory),
+      );
+      expect(error.phase).toBe("unconfirmed");
+      expect(provider.requests.every(({ method }) => method === "GET")).toBe(
+        true,
+      );
+      expect(provider.unexpected).toEqual([]);
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("reconciliation rejects different recovery bytes or bindings without a mutation", () =>
   Effect.gen(function* () {
     const directory = yield* operatorDirectory;
     const plan = approve(directory);
     for (const provider of [
-      gatewayProvider(),
-      gatewayProvider({ initialHistory: rollbackHistory.slice(0, 2) }),
       gatewayProvider({
         initialHistory: rollbackHistory,
         retainedBundle: changedBundle,
+      }),
+      gatewayProvider({
+        initialHistory: rollbackHistory,
+        retainedBundle: {
+          ...retained.bundle,
+          modules: [
+            ...retained.bundle.modules,
+            ...retained.bundle.modules.map((entry) => ({
+              ...entry,
+              name: "extra.mjs",
+            })),
+          ],
+        },
+      }),
+      gatewayProvider({
+        initialHistory: rollbackHistory,
+        retainedBundle: {
+          ...retained.bundle,
+          bindings: retained.bundle.bindings.map((entry) =>
+            entry.text === "studio/welcome/production"
+              ? { ...entry, text: "studio/other/production" }
+              : entry,
+          ),
+        },
       }),
       gatewayProvider({
         initialHistory: rollbackHistory,

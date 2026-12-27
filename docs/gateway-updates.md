@@ -115,7 +115,7 @@ bun --no-env-file tools/owner-access-probe.ts \
   --owner-observation="$work/owner-observation.json"
 ```
 
-Use absolute local file paths. Supply an owner observation from the preceding five minutes. For recovery, also supply `--owner-after="$owner_after"` using the [confirmed recovery checkpoint](#reconcile-a-lost-rollback-reply). This rejects observations from the previous deployment even when the same Worker version has returned. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Compare that fingerprint with the same trusted inputs from the release or recovery receipt.
+Use absolute local file paths. Supply an owner observation from the preceding five minutes. For recovery, also supply `--owner-after="$owner_after"` using the [confirmed recovery checkpoint](#reconcile-a-lost-rollback-reply). This rejects observations from the previous deployment even when the same Worker version has returned. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Recompute the fingerprint using those trusted inputs. After rollback, use the receipt’s `version` and the approved staged plan’s `plan.recoveryDigest`. The receipt’s `approval` identifies the approved plan file.
 
 | Check | Evidence for a pass |
 | --- | --- |
@@ -150,13 +150,15 @@ laranja reconcile-rollback-self "$directory" "$approved_digest" "$current_deploy
 
 The command reads the approved plan from the operator’s private directory (mode `0700`), verifies both Worker versions and checks that the active rollback immediately follows the exact promotion and its predecessor. It requires exclusive operator control but creates no lock or local record and sends no deployment write. If the exact rollback is confirmed, save the returned receipt. If the command cannot confirm it, keep the freeze and investigate provider history. **Do not resubmit the rollback.** A lost reply can mean the first write is still in flight.
 
+This check covers Laranja’s single-module Worker builds. Confirm both versions contain only `gateway.mjs` before relying on it. The plan pins the main module digest and cannot attest extra modules. If a predecessor contains other modules, keep writes frozen and verify the full retained bundle independently.
+
 After either rollback command returns a confirmed receipt, capture a checkpoint in Unix milliseconds on the trusted operator machine, before the owner signs in again.
 
 ~~~bash
 owner_after=$(bun --no-env-file -e 'console.log(Date.now())')
 ~~~
 
-[Repeat the independent checks](#verify-the-gateway-and-owner-sign-in-independently) with the restored version, recovery digest and `--owner-after="$owner_after"`. Record the actual time of the new browser response on the same clock. A sample at or before the checkpoint is inconclusive, even if its version matches. The owner observation is a manual assertion. Keep the checkpoint, observation and report private with the receipt.
+[Repeat the independent checks](#verify-the-gateway-and-owner-sign-in-independently) with the receipt’s restored version, the approved `plan.recoveryDigest` as `--digest` and `--owner-after="$owner_after"`. Record the actual time of the new browser response on the same clock. A sample at or before the checkpoint is inconclusive, even if its version matches. Check that the report’s `ownerAfter` matches your checkpoint. A null value means no recovery boundary was enforced. An ordinary probe without that boundary cannot confirm recovery. The owner observation is a manual assertion. Keep the checkpoint, observation and report private with the receipt.
 
 A provider receipt alone cannot establish owner access. If any check fails or remains unknown, keep writes paused. Reconcile the incident and receipt with the current release authority before resuming. This CLI does not perform that final step.
 

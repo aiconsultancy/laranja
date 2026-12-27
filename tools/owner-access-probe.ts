@@ -37,9 +37,13 @@ const ProbeFilePath = Schema.String.check(
 ).pipe(Schema.brand("GatewayProbeFilePath"));
 // Rollback can restore an identical version, so only the operator's confirmed
 // recovery time tells a fresh owner observation from an earlier one.
-const OwnerAfter = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
-  Schema.brand("OwnerRecoveryBoundary"),
-);
+// Do not accept Unix seconds as an ineffective January 1970 checkpoint.
+const OwnerAfter = Schema.Int.check(
+  Schema.isBetween({
+    minimum: 1_000_000_000_000,
+    maximum: 8_640_000_000_000_000,
+  }),
+).pipe(Schema.brand("OwnerRecoveryBoundary"));
 
 export const Target = Schema.Struct({
   origin: Origin,
@@ -424,6 +428,7 @@ const measure = Effect.fn("OwnerAccessProbe.run")(function* (
   return {
     advisory: true,
     observedAt,
+    ownerAfter: target.ownerAfter ?? null,
     targetFingerprint: sha(
       [
         target.origin,

@@ -421,7 +421,7 @@ const reconcileRollback = Effect.fn("update.reconcileRollback")(function* (
     digest,
     promotion,
   );
-  if (!deployment) return yield* fail();
+  if (!deployment) return yield* uncertain();
   return SwitchReceipt.make({
     approval: digest,
     deployment,

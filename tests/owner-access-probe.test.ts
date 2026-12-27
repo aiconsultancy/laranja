@@ -138,6 +138,7 @@ test("passes with exact targets, fixed controls and separated credentials", asyn
   const { calls, report } = await execute();
 
   expect(report.outcome).toBe("passed");
+  expect(report.ownerAfter).toBeNull();
   expect(report.targetFingerprint).toBe(
     sha([origin, issuer, owner, version, sha(moduleSource)].join("\n")),
   );
@@ -321,6 +322,7 @@ test("requires a fresh owner observation after the recovery checkpoint when supp
         );
         const report = yield* run(target, secrets, fetcher);
         expect(report.checks.servedVersion.verdict).toBe("pass");
+        expect(report.ownerAfter).toBe(ownerAfter);
         if (ownerAfter >= observedAt) {
           expect(report.outcome).toBe("unknown");
           expect(report.checks.ownerSignIn).toMatchObject({
@@ -517,6 +519,7 @@ test("rejects configuration that could change the target or owner", async () => 
     config({ bundle: "relative.json" }),
     config({ "owner-observation": "s3://bucket/observation.json" }),
     config({ "owner-after": "0" }),
+    config({ "owner-after": "1798286400" }),
     config({ "owner-after": "-1" }),
     config({ "owner-after": "9007199254740992" }),
     config({ "owner-after": "1798286400000.1" }),
