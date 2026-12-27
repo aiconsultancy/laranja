@@ -12,6 +12,14 @@ import {
   updateTransport,
 } from "./cloud.ts";
 import { ProductionEnvironment } from "./environment-scope.ts";
+import {
+  checkSwitch,
+  deploymentHistory,
+  promotionMessage,
+  reconciledRollback,
+  rollbackMessage,
+  SwitchReceipt,
+} from "./gateway-update-history.ts";
 import { gatewayVersionBinding, Version } from "./gateway-version.ts";
 import { remoteHead } from "./git.ts";
 import { GatewayPreflight } from "./platform-evidence.ts";
@@ -23,10 +31,12 @@ import {
   matches,
   observedSwitch,
 } from "./platform-receipts.ts";
+import { checkRecoveryDirectory } from "./recovery-pair.ts";
 import { loadPair } from "./self-build.ts";
 import { Lease, singleRunner } from "./successor.ts";
 
 export { Version } from "./gateway-version.ts";
+export { checkSwitch } from "./gateway-update-history.ts";
 export {
   approval,
   Deployment,
@@ -117,6 +127,17 @@ export const StagedGatewayBundle = GatewayBundle.check(
     v.bindings.some((binding) => binding.name === gatewayVersionBinding),
   ),
 );
+const RecoveryGatewayBundle = GatewayBundle.check(
+  Schema.makeFilter(({ main_module, modules }) => {
+    const [entry] = modules;
+    return (
+      modules.length === 1 &&
+      entry?.name === main_module &&
+      Buffer.from(entry.content_base64, "base64").toString("base64") ===
+        entry.content_base64
+    );
+  }),
+);
 type GatewayBundle = typeof GatewayBundle.Type;
 const hasImportBinding = (bundle: GatewayBundle) =>
   bundle.bindings.some((binding) => binding.name === githubImportBinding);
@@ -166,17 +187,6 @@ const preflight = (error: unknown) =>
     : fail();
 const local = <A>(op: () => A) => Effect.try({ try: op, catch: fail });
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-export function checkSwitch(
-  live: Deployment,
-  previous: Deployment,
-  next: typeof Version.Type,
-  rollback: typeof generation.Type | undefined,
-) {
-  if (next === current(previous)) return false;
-  return rollback === undefined
-    ? live.id === previous.id && current(live) === current(previous)
-    : live.id === rollback && current(live) === next;
-}
 
 const installation = Effect.fn("update.installation")(function* () {
   const api = yield* updateCloud();
@@ -194,30 +204,9 @@ const installation = Effect.fn("update.installation")(function* () {
   )(yield* api.query(path));
   if (info.id !== target) return yield* fail();
   const deployments = "scripts/" + info.name + "/deployments";
-  const historyOf = Effect.fn("update.history")(function* () {
-    const history = yield* Schema.decodeUnknownEffect(
-      Schema.Struct({ deployments: Schema.NonEmptyArray(Schema.Unknown) }),
-    )(yield* api.query(deployments));
-    const active = yield* Schema.decodeUnknownEffect(Deployment)(
-      history.deployments[0],
-    );
-    const message = Schema.decodeUnknownOption(
-      Schema.Struct({
-        annotations: Schema.Struct({ "workers/message": Schema.String }),
-      }),
-    )(history.deployments[0]);
-    const parent = Schema.decodeUnknownOption(Deployment)(
-      history.deployments[1],
-    );
-    return {
-      active,
-      message:
-        message._tag === "Some"
-          ? message.value.annotations["workers/message"]
-          : undefined,
-      parent: parent._tag === "Some" ? parent.value : undefined,
-    };
-  });
+  const historyOf = Effect.fn("update.history")(() =>
+    api.query(deployments).pipe(Effect.flatMap(deploymentHistory)),
+  );
   const version = Effect.fn("update.version")(function* (
     id: typeof Version.Type,
     schema: typeof GatewayBundle = GatewayBundle,
@@ -321,14 +310,14 @@ const switchTraffic = Effect.fn("update.switch")(function* (
   const { previous, next, lease } = plan;
   const history = yield* site.historyOf();
   const { active } = history;
-  const promotion = "Laranja promote " + digest;
+  const promotion = promotionMessage(digest);
   const dest = rollback ? current(previous) : next;
   if (!checkSwitch(active, previous, next, rollback)) return yield* fail();
   if (rollback && !observedSwitch(history, previous, next, promotion))
     return yield* fail();
   if (!rollback && (yield* Clock.currentTimeMillis) >= lease.expires)
     return yield* fail();
-  const message = rollback ? "Laranja rollback " + digest : promotion;
+  const message = rollback ? rollbackMessage(digest) : promotion;
   // Never retry the mutation. A missing reply is resolved through deployment history.
   yield* site.api
     .query(site.deployments, {
@@ -347,25 +336,13 @@ const switchTraffic = Effect.fn("update.switch")(function* (
     Effect.timeout("45 seconds"),
     Effect.mapError(uncertain),
   );
-  return {
+  return SwitchReceipt.make({
     approval: digest,
     deployment,
     version: dest,
     action: rollback ? "rolled-back" : "promoted",
-  };
+  });
 });
-const sameSite = (
-  plan: Update,
-  site: Effect.Success<ReturnType<typeof installation>>,
-) =>
-  plan.account === site.api.id &&
-  plan.worker === site.target &&
-  plan.name === site.info.name;
-const validRecovery = (
-  rollback: typeof generation.Type | undefined,
-  digest: typeof Lease.Type.digest,
-  plan: Update,
-) => !rollback || digest === plan.recoveryDigest;
 const samePreflight = Schema.toEquivalence(GatewayPreflight);
 
 // A coordinated promotion needs a direct human Access session. The Access
@@ -394,10 +371,9 @@ export const gatewayPreflight = Effect.fn("update.preflight")(function* (
   if (!samePreflight(expected, reply)) return yield* fail();
 }, Effect.mapError(fail));
 
-const change = Effect.fn("update.change")(function* (
+const approvedSite = Effect.fn("update.approvedSite")(function* (
   root: string,
   digest: typeof approval.Type,
-  rollback: typeof generation.Type | undefined,
 ) {
   const bytes = yield* local(() => read(join(root, digest + ".json")));
   if (!bytes || sha(bytes) !== digest) return yield* fail();
@@ -405,14 +381,67 @@ const change = Effect.fn("update.change")(function* (
     bytes.toString(),
     { onExcessProperty: "error" },
   );
-  const { previous, next, lease } = plan;
   const site = yield* installation();
-  if (!sameSite(plan, site)) return yield* fail();
+  if (
+    plan.account !== site.api.id ||
+    plan.worker !== site.target ||
+    plan.name !== site.info.name
+  )
+    return yield* fail();
+  return { plan, site };
+});
+
+const reconcileRollback = Effect.fn("update.reconcileRollback")(function* (
+  root: string,
+  digest: typeof approval.Type,
+  promotion: typeof generation.Type,
+) {
+  const {
+    plan,
+    site: {
+      api: { id: account },
+      version,
+      historyOf,
+    },
+  } = yield* approvedSite(root, digest);
+  const destination = current(plan.previous);
+  const retained = yield* version(destination, RecoveryGatewayBundle);
+  const promoted = yield* version(plan.next, RecoveryGatewayBundle);
+  if (
+    retained.bucket !== plan.bucket ||
+    promoted.bucket !== plan.bucket ||
+    retained.digest !== plan.recoveryDigest ||
+    !matches(plan, promoted.digest, account) ||
+    !preservesGatewayBindings(retained.bundle, promoted.bundle)
+  )
+    return yield* fail();
+  const deployment = reconciledRollback(
+    yield* historyOf(),
+    plan,
+    digest,
+    promotion,
+  );
+  if (!deployment) return yield* fail();
+  return SwitchReceipt.make({
+    approval: digest,
+    deployment,
+    version: destination,
+    action: "rolled-back",
+  });
+});
+
+const change = Effect.fn("update.change")(function* (
+  root: string,
+  digest: typeof approval.Type,
+  rollback: typeof generation.Type | undefined,
+) {
+  const { plan, site } = yield* approvedSite(root, digest);
+  const { previous, next, lease } = plan;
   const { api, version } = site;
   const dest = rollback ? current(previous) : next;
   const selected = yield* version(dest);
   if (selected.bucket !== plan.bucket) return yield* fail();
-  if (!validRecovery(rollback, selected.digest, plan)) return yield* fail();
+  if (rollback && selected.digest !== plan.recoveryDigest) return yield* fail();
   if (!rollback) {
     if (!matches(plan, selected.digest, api.id)) return yield* fail();
     const old = yield* version(current(previous));
@@ -432,32 +461,38 @@ export const selfUpdate = Effect.fn("cli.selfUpdate")(
     const invalid = () => PlanError.make({ phase: "arguments" });
     if (command === "status-self" && args.length === 1) {
       const site = yield* installation();
+      const { active, message, parent } = yield* site.historyOf();
       return yield* encode({
         worker: site.target,
         name: site.info.name,
-        ...(yield* site.historyOf()),
+        active,
+        message,
+        parent,
       });
     }
     if (!dir) return yield* invalid();
+    const approved = Schema.decodeUnknownEffect(approval)(key).pipe(
+      Effect.mapError(invalid),
+    );
+    const promoted = Schema.decodeUnknownEffect(generation)(restore).pipe(
+      Effect.mapError(invalid),
+    );
+    if (command === "reconcile-rollback-self") {
+      if (args.length !== 4) return yield* invalid();
+      const digest = yield* approved;
+      const promotion = yield* promoted;
+      const root = yield* checkRecoveryDirectory(dir);
+      return yield* encode(yield* reconcileRollback(root, digest, promotion));
+    }
     const root = resolve(dir);
     const task = Effect.gen(function* () {
       if (command === "stage-self" && args.length === 2)
         return yield* encode(yield* stage(root));
-      const digest = yield* Schema.decodeUnknownEffect(approval)(key).pipe(
-        Effect.mapError(invalid),
-      );
+      const digest = yield* approved;
       if (command === "promote-self" && args.length === 3)
         return yield* encode(yield* change(root, digest, undefined));
       if (command === "rollback-self" && args.length === 4)
-        return yield* encode(
-          yield* change(
-            root,
-            digest,
-            yield* Schema.decodeUnknownEffect(generation)(restore).pipe(
-              Effect.mapError(invalid),
-            ),
-          ),
-        );
+        return yield* encode(yield* change(root, digest, yield* promoted));
       return yield* invalid();
     });
     return yield* singleRunner(root, task.pipe(Effect.mapError(preflight)));

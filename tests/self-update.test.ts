@@ -3,6 +3,10 @@ import { test, expect } from "bun:test";
 import { Effect, Schema, type Brand } from "effect";
 
 import {
+  deploymentHistory,
+  reconciledRollback,
+} from "../src/hosts/gateway-update-history.ts";
+import {
   Deployment,
   GatewayBundle,
   StagedGatewayBundle,
@@ -205,12 +209,89 @@ test("a lost response needs matching deployment history and approval", () => {
     observedSwitch(history, parent, Version.make(before), history.message),
   ).toBe(false);
 });
+
+test("reconciliation proves the exact live rollback, promotion and predecessor", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const digest = approval.make("a".repeat(64));
+      const promotedId = Deployment.fields.id.make(
+        "55555555-5555-4555-8555-555555555555",
+      );
+      const rollbackId = Deployment.fields.id.make(
+        "66666666-6666-4666-8666-666666666666",
+      );
+      const plan = {
+        previous: yield* Schema.decodeUnknownEffect(Deployment)(previous),
+        next: Version.make(after),
+      };
+      const promoted = {
+        id: promotedId,
+        versions: [{ version_id: after, percentage: 100 }],
+        annotations: { "workers/message": "Laranja promote " + digest },
+      };
+      const rollback = {
+        ...previous,
+        id: rollbackId,
+        annotations: { "workers/message": "Laranja rollback " + digest },
+      };
+      const reconcile = (
+        deployments: readonly unknown[],
+        promotion = promotedId,
+      ) =>
+        deploymentHistory({ deployments }).pipe(
+          Effect.map((history) =>
+            reconciledRollback(history, plan, digest, promotion),
+          ),
+        );
+      const chain = [rollback, promoted, previous];
+      expect(yield* reconcile(chain)).toBe(rollbackId);
+      expect(yield* reconcile(chain, plan.previous.id)).toBeUndefined();
+      const unrelated = { "workers/message": "Laranja rollback different" };
+      const split = [
+        { version_id: before, percentage: 90 },
+        { version_id: after, percentage: 10 },
+      ];
+      for (const deployments of [
+        [promoted, previous],
+        [rollback, promoted],
+        [rollback, previous, promoted],
+        [rollback, { ...promoted, annotations: unrelated }, previous],
+        [{ ...rollback, annotations: unrelated }, promoted, previous],
+        [{ ...rollback, id: previous.id }, promoted, previous],
+        [{ ...rollback, versions: promoted.versions }, promoted, previous],
+        [rollback, { ...promoted, versions: previous.versions }, previous],
+        [rollback, promoted, { ...previous, id: rollbackId }],
+        [rollback, promoted, { ...previous, versions: promoted.versions }],
+        [rollback, promoted, { ...previous, versions: split }],
+        [rollback, { ...promoted, versions: split }, previous],
+        [previous, ...chain],
+      ]) {
+        expect(yield* reconcile(deployments)).toBeUndefined();
+      }
+      expect(
+        (yield* Effect.flip(
+          reconcile([{ ...rollback, versions: split }, promoted, previous]),
+        ))._tag,
+      ).toBe("SchemaError");
+    }),
+  ));
+
 test("bad arguments are distinct from rejected plans and unknown traffic state", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       expect((yield* Effect.flip(selfUpdate(["stage-self"]))).phase).toBe(
         "arguments",
       );
+      expect(
+        (yield* Effect.flip(
+          selfUpdate(["reconcile-rollback-self", "unused", "bad", after]),
+        )).phase,
+      ).toBe("arguments");
+      expect(
+        (yield* Effect.flip(
+          selfUpdate(["reconcile-rollback-self", "unused", "a".repeat(64)]),
+        )).phase,
+      ).toBe("arguments");
     }),
   ));
 
