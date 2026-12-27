@@ -150,6 +150,17 @@ unknown, including a failed recheck after a write. Reconcile before retrying
 the identical instruction. Never advance on a timeout or enable both writers.
 Retire only the exact temporary order and grants after checking their versions.
 
+### Rehearse a lost Import reply locally
+
+Run `bun test trusted.test.ts -t "an existing release moves"` from this
+directory. The signed Workerd drill mounts one bundled relay at a time
+against the same private Durable Object namespace. It discards the Admin
+reply, restarts with only the inspection route, checks that an expired
+grant leaves the outcome unknown and reissues the grant for the same
+operator and order. The pilot can still write. The coordinator cannot
+take over from this check. The drill uses synthetic identities and local
+storage. It cannot establish the state of a hosted installation.
+
 ### Check an uncertain Import
 
 If the Import reply is missing and the exact Import order and nominated
