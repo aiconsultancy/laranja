@@ -322,7 +322,7 @@ test("requires a fresh owner observation after the recovery checkpoint when supp
         );
         const report = yield* run(target, secrets, fetcher);
         expect(report.checks.servedVersion.verdict).toBe("pass");
-        expect(report.ownerAfter).toBe(ownerAfter);
+        expect<number | null>(report.ownerAfter).toBe(ownerAfter);
         if (ownerAfter >= observedAt) {
           expect(report.outcome).toBe("unknown");
           expect(report.checks.ownerSignIn).toMatchObject({
