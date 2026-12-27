@@ -5,7 +5,9 @@ import { basename } from "node:path";
 import { Cause, Clock, Deferred, Effect, Exit, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
+import { SwitchReceipt } from "../src/hosts/gateway-update-history.ts";
 import { Version } from "../src/hosts/gateway-version.ts";
+import { projectLockoutIncident } from "../tools/lockout-incident.ts";
 import {
   approve,
   candidate,
@@ -15,23 +17,43 @@ import {
   expectedReceipt,
   gatewayProvider,
   operatorDirectory,
+  promotionHistory,
   retained,
   rollbackHistory,
 } from "./gateway-lockout-fixture.ts";
-import { observeOwner, runLockoutProbe } from "./lockout-probe-fixture.ts";
+import {
+  lockoutTarget,
+  observeOwner,
+  runLockoutProbe,
+  runLockoutReport,
+} from "./lockout-probe-fixture.ts";
 
 const receipt = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Unknown),
+  Schema.fromJsonString(SwitchReceipt),
 );
-
+const switchReceipt = Schema.decodeUnknownEffect(SwitchReceipt);
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const servedVersionOf = Schema.decodeUnknownEffect(Version);
 
-test("recovers after owner lockout and an interrupted rollback, then requires fresh sign-in evidence", () =>
+test("keeps one lockout incident through an interrupted rollback and fresh owner sign-in", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.UTC(2026, 6, 1, 12));
     const directory = yield* operatorDirectory;
     const plan = approve(directory);
-    const bytes = readFileSync(plan);
+    const planBytes = readFileSync(plan);
+    const promotion = yield* switchReceipt({
+      action: "promoted",
+      approval: expectedReceipt.approval,
+      deployment: promotionHistory[0]?.id,
+      version: candidate.version,
+    });
+    const incidentInputs = {
+      target: lockoutTarget,
+      approval: promotion.approval,
+      deployment: promotion.deployment,
+      planBytes,
+      promotion,
+    };
     const priorOwnerObservation = yield* observeOwner(retained.version);
     yield* TestClock.adjust("1 second");
     const committed = yield* Deferred.make<AbortSignal>();
@@ -47,10 +69,23 @@ test("recovers after owner lockout and an interrupted rollback, then requires fr
       },
     });
     const promotedVersion = yield* servedVersionOf(provider.activeVersion());
-    const failed = yield* runLockoutProbe(directory, {
+    const promotedProbe = {
       expected: candidate,
       servedVersion: promotedVersion,
       bundle: candidate.bundle,
+    };
+    const absent = yield* runLockoutProbe(directory, promotedProbe);
+    const unconfirmed = yield* projectLockoutIncident({
+      ...incidentInputs,
+      failure: absent,
+    });
+    expect(unconfirmed).toMatchObject({
+      incidentId: promotion.deployment,
+      incident: "unknown",
+      nextAction: "confirm-incident",
+    });
+    const failed = yield* runLockoutProbe(directory, {
+      ...promotedProbe,
       observation: yield* observeOwner(promotedVersion, "refused"),
     });
     expect(failed).toMatchObject({
@@ -62,9 +97,20 @@ test("recovers after owner lockout and an interrupted rollback, then requires fr
         ownerSignIn: { verdict: "fail", reason: "gateway-denied" },
       },
     });
+    const failedInputs = { ...incidentInputs, failure: failed };
+    const reported = yield* projectLockoutIncident(failedInputs);
+    expect(reported).toMatchObject({
+      advisory: true,
+      incidentId: promotion.deployment,
+      incident: "confirmed",
+      nextAction: "verify-recovery",
+      recovery: { status: "unknown" },
+    });
+    expect(reported.failure).toEqual(failed);
 
+    yield* TestClock.adjust("1 second");
     const attempt = yield* Effect.forkChild(
-      provider.run("rollback-self", directory),
+      provider.run("rollback-self", directory, promotion.deployment),
     );
     const replySignal = yield* Effect.raceFirst(
       Deferred.await(committed),
@@ -81,11 +127,16 @@ test("recovers after owner lockout and an interrupted rollback, then requires fr
     expect(provider.activeVersion()).toBe(expectedReceipt.version);
     const files = readdirSync(directory).sort();
 
-    const reconcile = provider.run("reconcile-rollback-self", directory);
-    expect(yield* receipt(yield* reconcile)).toEqual(expectedReceipt);
-    expect(yield* receipt(yield* reconcile)).toEqual(expectedReceipt);
+    const reconcile = provider.run(
+      "reconcile-rollback-self",
+      directory,
+      promotion.deployment,
+    );
+    const recoveredReceipt = yield* receipt(yield* reconcile);
+    expect(recoveredReceipt).toEqual(yield* switchReceipt(expectedReceipt));
+    expect(yield* receipt(yield* reconcile)).toEqual(recoveredReceipt);
     expect(readdirSync(directory).sort()).toEqual(files);
-    expect(readFileSync(plan)).toEqual(bytes);
+    expect(readFileSync(plan)).toEqual(planBytes);
     expect(provider.requests.filter(({ method }) => method !== "GET")).toEqual([
       { url: deploymentsUrl, method: "POST" },
     ]);
@@ -114,6 +165,68 @@ test("recovers after owner lockout and an interrupted rollback, then requires fr
       observation: yield* observeOwner(probe.servedVersion),
     });
     expect(fresh.outcome).toBe("passed");
+    const recovery = { receipt: recoveredReceipt, ownerAfter };
+    const receiptOnly = yield* projectLockoutIncident({
+      ...failedInputs,
+      recovery,
+    });
+    const staleRecovery = yield* projectLockoutIncident({
+      ...failedInputs,
+      recovery: { ...recovery, probe: stale },
+    });
+    const mismatchedCheckpoint = yield* projectLockoutIncident({
+      ...failedInputs,
+      recovery: { ...recovery, ownerAfter: ownerAfter + 1, probe: fresh },
+    });
+    for (const pending of [receiptOnly, staleRecovery, mismatchedCheckpoint]) {
+      expect(pending).toMatchObject({
+        incidentId: reported.incidentId,
+        incident: "confirmed",
+        nextAction: "verify-recovery",
+        recovery: { status: "unknown", receipt: recoveredReceipt },
+      });
+      expect(pending.failure).toEqual(failed);
+    }
+    const recovered = yield* projectLockoutIncident({
+      ...failedInputs,
+      recovery: { ...recovery, probe: fresh },
+    });
+    expect(recovered).toMatchObject({
+      advisory: true,
+      incidentId: reported.incidentId,
+      incident: "confirmed",
+      nextAction: "reconcile-coordinator",
+      recovery: { status: "verified", receipt: recoveredReceipt, probe: fresh },
+    });
+    expect(recovered.failure).toEqual(failed);
+    const redacted = yield* encodeJson(recovered);
+    for (const privateValue of Object.values(lockoutTarget)) {
+      expect(redacted).not.toContain(privateValue);
+    }
+
+    const reportFiles = {
+      "pins.json": yield* encodeJson({
+        target: lockoutTarget,
+        approval: promotion.approval,
+        deployment: promotion.deployment,
+        ownerAfter,
+      }),
+      "plan.json": planBytes,
+      "promotion.json": yield* encodeJson(promotion),
+      "failure.json": yield* encodeJson(failed),
+      "rollback.json": yield* encodeJson(recoveredReceipt),
+    };
+    expect(yield* runLockoutReport(directory, reportFiles)).toEqual({
+      report: receiptOnly,
+      stderr: "",
+      exitCode: 2,
+    });
+    expect(
+      yield* runLockoutReport(directory, {
+        ...reportFiles,
+        "recovery.json": yield* encodeJson(fresh),
+      }),
+    ).toEqual({ report: recovered, stderr: "", exitCode: 0 });
   }).pipe(Effect.provide(TestClock.layer()), Effect.scoped, Effect.runPromise));
 
 test("an active promotion or incomplete history leaves rollback unconfirmed", () =>
