@@ -312,6 +312,89 @@ test.each([
   ),
 );
 
+test("a hang in the last permitted sample still ends inside the transport limit", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startedAt);
+      let samples = 0;
+      const probe = yield* probeSite(
+        {
+          get: (url) => {
+            if (!url.endsWith("/")) return response(200, css);
+            return ++samples === 16 ? Effect.never : response(200, previous);
+          },
+        },
+        origin,
+        view,
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust(28_749);
+      expect(probe.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(1);
+      const result = yield* Fiber.join(probe);
+      expect(samples).toBe(16);
+      expect(result.result.kind).toBe("unreachable");
+      expect(Number(result.measuredAt)).toBe(startedAt + 15 * 1250);
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test.each([
+  {
+    name: "forward",
+    step: 14_000,
+    movesAfter: 5,
+    agreesAfter: 8,
+    expectedResult: { kind: "served", digest: expected },
+  },
+  {
+    name: "back",
+    step: -6000,
+    movesAfter: 14,
+    agreesAfter: 14,
+    expectedResult: { kind: "unreachable" },
+  },
+])(
+  "moving the wall clock $name cannot change the sampling window",
+  ({ step, movesAfter, agreesAfter, expectedResult }) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(startedAt);
+        let samples = 0;
+        const wall = yield* Clock.clockWith((clock) => {
+          const now = () =>
+            clock.currentTimeMillisUnsafe() + (samples > movesAfter ? step : 0);
+          const nanos = () => BigInt(now()) * 1_000_000n;
+          return Effect.succeed<Clock.Clock>({
+            currentTimeMillisUnsafe: now,
+            currentTimeMillis: Effect.sync(now),
+            currentTimeNanosUnsafe: nanos,
+            currentTimeNanos: Effect.sync(nanos),
+            monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+            monotonicTimeNanos: clock.monotonicTimeNanos,
+            sleep: (duration) => clock.sleep(duration),
+          });
+        });
+        const probe = yield* probeSite(
+          {
+            get: (url) =>
+              url.endsWith("/")
+                ? response(200, samples++ < agreesAfter ? previous : html)
+                : response(200, css),
+          },
+          origin,
+          view,
+        ).pipe(Effect.provideService(Clock.Clock, wall), Effect.forkChild);
+        yield* TestClock.adjust("30 seconds");
+        const result = yield* Fiber.join(probe);
+        const taken = Math.min(agreesAfter + 5, 16);
+        expect(samples).toBe(taken);
+        expect(result.result).toEqual(expectedResult);
+        expect(Number(result.measuredAt)).toBe(
+          startedAt + (taken - 1) * 1250 + step,
+        );
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+);
+
 test("an unauthorised probe refuses before network access", () =>
   Effect.runPromise(
     Effect.gen(function* () {

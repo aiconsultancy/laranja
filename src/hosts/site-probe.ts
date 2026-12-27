@@ -24,7 +24,11 @@ const probeSpacingMillis = 1250;
 const lastStartMillis = 15 * probeSpacingMillis;
 const unreachable = { kind: "unreachable" } as const;
 const decodeResult = Schema.decodeEffect(ObservationInput.fields.result);
+const decodeStart = Schema.decodeEffect(ObservationInput.fields.measuredAt);
 const sameResult = Schema.toEquivalence(ObservationInput.fields.result);
+const monotonicMillis = Effect.map(Clock.monotonicTimeNanos, (nanos) =>
+  Number(nanos / 1_000_000n),
+);
 
 const read = Effect.fn("probe.read")(function* <E, F>(
   client: Client<E, F>,
@@ -84,6 +88,7 @@ const inspect = Effect.fn("probe.inspect")(function* <E, F>(
 
 // Bound when a sample may start, not the whole window, so a slow site keeps
 // every completed sample. The last one ends inside the 30-second transport limit.
+// Wall time stamps the report but cannot stretch or cut the window if it moves.
 const sampleWindow = Effect.fn("probe.window")(function* <E, F>(
   client: Client<E, F>,
   origin: typeof Origin.Type,
@@ -95,16 +100,16 @@ const sampleWindow = Effect.fn("probe.window")(function* <E, F>(
     Effect.timeout("10 seconds"),
     Effect.orElseSucceed(() => unreachable),
   );
-  const openedAt = yield* Clock.currentTimeMillis;
-  let startedAt = openedAt;
+  const openedAt = yield* monotonicMillis;
+  let measuredAt = yield* Clock.currentTimeMillis;
   let latest: typeof ObservationInput.Type.result = unreachable;
   let samples = 0;
   let repeats = 0;
   let agreed = false;
   while (!agreed) {
-    const now = yield* Clock.currentTimeMillis;
-    if (now - openedAt > lastStartMillis) break;
-    startedAt = now;
+    const startedAt = yield* monotonicMillis;
+    if (startedAt - openedAt > lastStartMillis) break;
+    measuredAt = yield* Clock.currentTimeMillis;
     const current = yield* sample;
     samples++;
     repeats = sameResult(current, latest) ? repeats + 1 : 1;
@@ -113,18 +118,17 @@ const sampleWindow = Effect.fn("probe.window")(function* <E, F>(
       repeats >= requiredSamples &&
       current.kind === "served" &&
       current.digest === expected;
-    const elapsed = (yield* Clock.currentTimeMillis) - startedAt;
+    const elapsed = (yield* monotonicMillis) - startedAt;
     if (!agreed) yield* Effect.sleep(Math.max(0, probeSpacingMillis - elapsed));
   }
-  const measuredAt = yield* Schema.decodeEffect(
-    ObservationInput.fields.measuredAt,
-  )(startedAt).pipe(Effect.mapError(unavailable));
   // A route can lag behind the version it reports. Only a mismatch repeated in
   // every sample describes the site.
   const unchanged = samples >= requiredSamples && repeats === samples;
   return {
     agreed,
-    measuredAt,
+    measuredAt: yield* decodeStart(measuredAt).pipe(
+      Effect.mapError(unavailable),
+    ),
     result: agreed || unchanged ? latest : unreachable,
   };
 });

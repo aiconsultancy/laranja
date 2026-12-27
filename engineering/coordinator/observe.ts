@@ -65,7 +65,7 @@ if (import.meta.main) {
         Effect.gen(function* () {
           process.exitCode = 1;
           yield* Console.error(
-            "No observation. Check the target, public route and serving generation.",
+            "No observation. The site never settled on the expected files and generation, or the input is invalid. Check the target, public route and served files.",
           );
         }),
       ),
