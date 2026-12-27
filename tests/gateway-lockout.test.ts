@@ -119,7 +119,7 @@ test("recovers after owner lockout and an interrupted rollback, then requires fr
 test("an active promotion or incomplete history leaves rollback unconfirmed", () =>
   Effect.gen(function* () {
     const directory = yield* operatorDirectory;
-    approve(directory);
+    const plan = approve(directory);
     for (const provider of [
       gatewayProvider(),
       gatewayProvider({ initialHistory: rollbackHistory.slice(0, 2) }),
@@ -132,6 +132,7 @@ test("an active promotion or incomplete history leaves rollback unconfirmed", ()
         true,
       );
       expect(provider.unexpected).toEqual([]);
+      expect(readdirSync(directory)).toEqual([basename(plan)]);
     }
   }).pipe(Effect.scoped, Effect.runPromise));
 
@@ -193,6 +194,15 @@ test("reconciliation rejects different recovery bytes or bindings without a muta
 
 test.each([
   {
+    change: "module count",
+    patch: {
+      modules: candidate.bundle.modules.flatMap((entry) => [
+        entry,
+        { ...entry, name: "extra.mjs" },
+      ]),
+    },
+  },
+  {
     change: "module bytes",
     patch: {
       modules: candidate.bundle.modules.map((entry) => ({
@@ -215,7 +225,7 @@ test.each([
     change: "coordinator scope",
     patch: {
       bindings: candidate.bundle.bindings.map((binding) =>
-        binding.text !== undefined
+        binding.text === "studio/welcome/production"
           ? { ...binding, text: "studio/different/production" }
           : binding,
       ),
@@ -226,7 +236,7 @@ test.each([
   ({ patch }) =>
     Effect.gen(function* () {
       const directory = yield* operatorDirectory;
-      approve(directory);
+      const plan = approve(directory);
       const provider = gatewayProvider({
         initialHistory: rollbackHistory,
         promotedBundle: { ...candidate.bundle, ...patch },
@@ -240,6 +250,7 @@ test.each([
         true,
       );
       expect(provider.unexpected).toEqual([]);
+      expect(readdirSync(directory)).toEqual([basename(plan)]);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
