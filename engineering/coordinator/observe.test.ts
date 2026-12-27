@@ -2,11 +2,14 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
+import { ObservationInput } from "../../src/hosts/observation.ts";
+import { PlanError } from "../../src/preview-plan/index.ts";
 import { Ticket } from "../../src/release/index.ts";
 import { Report } from "./authority.ts";
 import { measureApplied } from "./observe.ts";
 
 const digest = Ticket.fields.artifactDigest.make("a".repeat(64));
+const measuredAt = ObservationInput.fields.measuredAt.make(1000);
 const input = [
   "https://site.example.org",
   "demo/web/production",
@@ -31,10 +34,11 @@ test("the independent probe binds its configured site and service to the applied
       const result = yield* measureApplied(
         input,
         text,
-        (origin, generation) => {
+        (origin, generation, expected) => {
           expect(String(origin)).toBe(input[0]);
           expect(Number(generation)).toBe(3);
-          return Effect.succeed({ digest, measuredAt: 1000 });
+          expect(expected).toBe(digest);
+          return Effect.succeed({ digest, measuredAt });
         },
       );
       expect(yield* Schema.encodeEffect(Report)(result)).toEqual({
@@ -47,10 +51,21 @@ test("the independent probe binds its configured site and service to the applied
       const wrong = yield* measureApplied(input, text, () =>
         Effect.succeed({
           digest: Ticket.fields.artifactDigest.make("d".repeat(64)),
-          measuredAt: 1000,
+          measuredAt,
         }),
       );
       expect(wrong.healthy).toBe(false);
+    }),
+  ));
+test("an inconclusive inspection yields no observation report", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const result = yield* Effect.flip(
+        measureApplied(input, yield* json(target), () =>
+          Effect.fail(PlanError.make({ phase: "release" })),
+        ),
+      );
+      expect(result).toEqual(PlanError.make({ phase: "release" }));
     }),
   ));
 test("a foreign, unverified or malformed target cannot direct the observer", () =>

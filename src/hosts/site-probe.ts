@@ -19,6 +19,13 @@ type Client<E, F> = {
 };
 
 const unavailable = () => PlanError.make({ phase: "release" });
+const requiredSamples = 5;
+const probeSpacingMillis = 1250;
+const lastStartMillis = 15 * probeSpacingMillis;
+const unreachable = { kind: "unreachable" } as const;
+const decodeResult = Schema.decodeEffect(ObservationInput.fields.result);
+const sameResult = Schema.toEquivalence(ObservationInput.fields.result);
+
 const read = Effect.fn("probe.read")(function* <E, F>(
   client: Client<E, F>,
   url: string,
@@ -75,6 +82,46 @@ const inspect = Effect.fn("probe.inspect")(function* <E, F>(
   } as const;
 });
 
+// Bound when a sample may start so a slow site still yields the samples it
+// completed. The last one ends within the caller's 30-second transport limit.
+const sampleWindow = Effect.fn("probe.window")(function* <E, F>(
+  client: Client<E, F>,
+  origin: typeof Origin.Type,
+  generation: typeof Generation.Type,
+  expected: typeof ObservationInput.Type.current,
+) {
+  const sample = inspect(client, origin, generation).pipe(
+    Effect.flatMap(decodeResult),
+    Effect.timeout("10 seconds"),
+    Effect.orElseSucceed(() => unreachable),
+  );
+  const openedAt = yield* Clock.currentTimeMillis;
+  let startedAt = openedAt;
+  let latest: typeof ObservationInput.Type.result = unreachable;
+  let consecutive = 0;
+  let sawExpected = false;
+  let confirmed = false;
+  let open = true;
+  while (open) {
+    startedAt = yield* Clock.currentTimeMillis;
+    const current = yield* sample;
+    consecutive = sameResult(current, latest) ? consecutive + 1 : 1;
+    latest = current;
+    const agrees = current.kind === "served" && current.digest === expected;
+    sawExpected ||= agrees;
+    confirmed = agrees && consecutive === requiredSamples;
+    const elapsed = (yield* Clock.currentTimeMillis) - openedAt;
+    open = !confirmed && elapsed + probeSpacingMillis <= lastStartMillis;
+    if (open) yield* Effect.sleep(probeSpacingMillis);
+  }
+  const conclusive =
+    confirmed || (!sawExpected && consecutive >= requiredSamples);
+  const measuredAt = yield* Schema.decodeEffect(
+    ObservationInput.fields.measuredAt,
+  )(startedAt).pipe(Effect.mapError(unavailable));
+  return { measuredAt, result: conclusive ? latest : unreachable };
+});
+
 // Use the uncredentialled, redirect-rejecting client for the public origin.
 // Transport failures and redirects are inconclusive, never proof of bad bytes.
 export const probeSite = Effect.fn("probe.site")(function* <E, F>(
@@ -85,11 +132,11 @@ export const probeSite = Effect.fn("probe.site")(function* <E, F>(
   const { generation, current, target, canReport } = view;
   if (origin !== view.origin || !canReport || !current)
     return yield* unavailable();
-  const measuredAt = yield* Clock.currentTimeMillis;
-  const result = yield* inspect(client, origin, generation).pipe(
-    Effect.timeout("10 seconds"),
-    Effect.flatMap(Schema.decodeEffect(ObservationInput.fields.result)),
-    Effect.orElseSucceed(() => ({ kind: "unreachable" }) as const),
+  const { measuredAt, result } = yield* sampleWindow(
+    client,
+    origin,
+    generation,
+    current,
   );
   return yield* Schema.decodeEffect(ObservationInput)({
     generation,
@@ -106,12 +153,14 @@ export const inspectGeneration = Effect.fn("probe.production")(function* <E, F>(
   client: Client<E, F>,
   origin: typeof Origin.Type,
   generation: typeof Generation.Type,
+  expected: typeof ObservationInput.Type.current,
 ) {
   if (generation === 0) return yield* unavailable();
-  const measuredAt = yield* Clock.currentTimeMillis;
-  const result = yield* inspect(client, origin, generation).pipe(
-    Effect.timeout("10 seconds"),
-    Effect.mapError(unavailable),
+  const { measuredAt, result } = yield* sampleWindow(
+    client,
+    origin,
+    generation,
+    expected,
   );
   if (result.kind !== "served") return yield* unavailable();
   return { measuredAt, digest: result.digest };

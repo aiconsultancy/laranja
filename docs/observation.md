@@ -13,15 +13,17 @@ laranja observation get --json
 laranja observation probe --json
 ```
 
-The probe checks permission and reads the production target before fetching `/` and `/styles.css` without credentials. It rejects redirects, limits the combined files to 2 MiB and allows ten seconds for both requests. Successful responses and the optional stylesheet’s 404 must carry `X-Laranja-Generation` for the expected generation. The CLI submits the result once. Check the returned status even if the command succeeded.
+The probe checks permission and reads the production target before sampling `/` and `/styles.css` without credentials. Each sample rejects redirects, limits the combined files to 2 MiB and has a ten-second limit. Successful responses and the optional stylesheet’s 404 must carry `X-Laranja-Generation` for the expected generation.
+
+The probe waits 1.25 seconds between samples and starts none after 18.75 seconds, so it takes at most 16. Five consecutive samples with the expected generation and digest confirm the release and end the check. Any other sample breaks that run. If no sample matched the release, five identical final samples establish a wrong digest under the expected generation or a repeated HTTP error status. Alternating content, an unconfirmed generation or fewer than five identical samples are inconclusive. The CLI submits the result once. Check the returned status even if the command succeeded.
 
 The dashboard, CLI and MCP show the same current verdict and next action for the same caller. In the CLI and MCP response, read `reason`, `nextAction` and `canReport` together.
 
 | Status | Finding | `nextAction` |
 | --- | --- | --- |
-| Healthy | The verifier received exactly the expected HTML and optional CSS. | `none`. Assess the intended outcome separately. |
-| Unhealthy | A request returned an HTTP error. | `check-route`. Inspect the production route from an external network. |
-| Unhealthy | The served files have a different digest. | `check-release`. Compare the expected and served digests. |
+| Healthy | Five consecutive samples confirmed the expected files and generation. | `none`. Assess the intended outcome separately. |
+| Unhealthy | The final five samples returned the same HTTP error and no sample matched. | `check-route`. Inspect the production route from an external network. |
+| Unhealthy | The final five samples confirmed the same wrong digest and no sample matched. | `check-release`. Compare the expected and served digests. |
 | Unreachable | The verifier could not confirm what the expected generation served. | `check-route`. Inspect the production route from an external network. |
 | Unknown | No production release exists. | `check-release-status`. Read release status with `laranja status`. |
 | Unknown | The report is missing, expired or from a verifier who lost permission. | `probe` if you can report, otherwise `ask-verifier`. |
@@ -32,13 +34,13 @@ Use the next action to investigate the current observation. Release and rollback
 
 ## Integrate a verifier
 
-MCP exposes `get_observation` and `report_observation`. The latter accepts the same object as `laranja observation report <report.json>`. Use the target, generation and current digest from a fresh read. Set `measuredAt` to Unix milliseconds at the start of the external check. Report exactly one result.
+MCP exposes `get_observation` and `report_observation`. The latter accepts the same object as `laranja observation report <report.json>`. Use the target, generation and current digest from a fresh read. Set `measuredAt` to Unix milliseconds at the start of the final sample used for the result. Report exactly one result.
 
 - `{"kind":"served","digest":"…"}` uses the digest of the bytes actually received. Check the generation header on the same responses before reporting. Use the [bundle digest algorithm](../src/hosts/import-site.ts) and retain an empty stylesheet as a file.
 - `{"kind":"failed","status":503}` reports a specific HTTP error.
 - `{"kind":"unreachable"}` reports an inconclusive probe, including redirects, timeouts, interrupted transfers and an unconfirmed serving generation.
 
-The verifier is trusted to make the measurement. The gateway derives its identity and receipt time. Confirm that the returned `origin` is the public site you measured. Read, probe and view the result through the same public HTTPS origin. A hostname alias has its own observation. The target binds the origin used to reach the gateway, Access application, organisation, project, production generation and expected digest. A report expires 60 seconds after probe start, including transfer time. Synchronise clocks. A future timestamp, stale target, older or repeated measurement or conflicting write requires a fresh read and probe. Losing verifier eligibility hides the evidence on subsequent reads. Reinstatement can restore a current verdict within the original time limit.
+The verifier is trusted to make the measurement. The gateway derives its identity and receipt time. Confirm that the returned `origin` is the public site you measured. Read, probe and view the result through the same public HTTPS origin. A hostname alias has its own observation. The target binds the origin used to reach the gateway, Access application, organisation, project, production generation and expected digest. A report expires 60 seconds after the final sample starts, including transfer time. Synchronise clocks. A future timestamp, stale target, older or repeated measurement or conflicting write requires a fresh read and probe. Losing verifier eligibility hides the evidence on subsequent reads. Reinstatement can restore a current verdict within the original time limit.
 
 ## Read retained incidents
 
@@ -53,6 +55,8 @@ One conditional write to the R2 journal under `observation-journals/` retains ob
 ## Production release evidence
 
 A [coordinator observer](../engineering/coordinator/README.md#independent-production-observation) uses a separate service identity with no team grants, verifier role or runner role. The gateway returns `X-Laranja-Generation` on production HTML and stylesheet responses, including an absent optional stylesheet. The external probe checks this value on both responses before comparing the bundle digest. This distinguishes a rollback from an older route serving the same content. Preview URLs omit the header. The dashboard’s project check remains separate and cannot settle a release.
+
+The coordinator observer reports agreement as healthy and a stable wrong digest as unhealthy. HTTP failures and inconclusive windows yield no report, so an unsettled release stays in flight with unknown health. The coordinator requires the report within 30 seconds of the final sample’s start. Observation alone cannot trigger a deployment or rollback.
 
 ## Release the observation contract
 
