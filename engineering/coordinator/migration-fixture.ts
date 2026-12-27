@@ -1,17 +1,18 @@
 import { expect } from "bun:test";
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
 import { Clock, Effect, Schema } from "effect";
 
 import { releaseServingByHeader } from "../../src/hosts/environment-contract.ts";
+import { load } from "../../src/hosts/preview-receipt.ts";
+import { readPilotRelease } from "../../src/hosts/production-release.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
-import { Scope } from "./environment.ts";
 import type { identities } from "./identity-fixture.ts";
-import importStatusChannel from "./import-status-channel.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
-import type { access } from "./signed-fixture.ts";
+import { type access, human as operator } from "./signed-fixture.ts";
 import { history } from "./static-fixture.ts";
 
 type Fixture = Pick<
@@ -25,17 +26,6 @@ type Fixture = Pick<
   | "configure"
   | "rules"
 >;
-
-const coordinatorFetch = (
-  host: CoordinatorRuntime,
-  name: string,
-  request: Request,
-) =>
-  Effect.runPromise(
-    Schema.decodeEffect(Scope)(name).pipe(
-      Effect.flatMap((scope) => host.request(scope, request)),
-    ),
-  );
 
 export const rehearse = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
@@ -115,7 +105,6 @@ export const rehearse = Effect.fnUntraced(function* (
     bucket.put("release", bytes),
   );
   yield* switchPilot(null, earlier);
-  const operator = "user:owner";
   const agent = "service:bot.access";
   const runner = "service:runner.access";
   const observer = "service:observer.access";
@@ -156,30 +145,11 @@ export const rehearse = Effect.fnUntraced(function* (
   const readImport = (who: string, pin: string, body?: string) =>
     handoverRequest("/_import-status", who, [pin], body);
   const expectStaged = Effect.fnUntraced(function* (
-    pin: string,
+    response: Pick<Response, "status" | "json"> & {
+      readonly headers: { get: (name: string) => string | null };
+    },
     staged: boolean,
   ) {
-    const origin = "https://pilot.example.test";
-    const assertion = yield* keys.token(operator);
-    const input = new Request(origin + "/p/coordinator-import-status", {
-      method: "POST",
-      headers: {
-        "Cf-Access-Jwt-Assertion": assertion,
-        "X-Laranja-Order": pin,
-      },
-    });
-    const response = yield* Effect.promise(() =>
-      importStatusChannel.fetch(input, {
-        SITE_ORIGIN: origin,
-        ENVIRONMENT_SCOPE: scope,
-        ORDER_DIGEST: pin,
-        ENVIRONMENTS: {
-          getByName: (name) => ({
-            fetch: (request) => coordinatorFetch(host, name, request),
-          }),
-        },
-      }),
-    );
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(yield* Effect.promise<unknown>(() => response.json())).toEqual({
@@ -290,19 +260,81 @@ export const rehearse = Effect.fnUntraced(function* (
   expect((yield* readImport(operator, pin)).status).toBe(409);
   yield* Effect.promise(() => bucket.put(proofKey, proofText));
   const beforeReadback = yield* records;
-  yield* expectStaged(pin, false);
-  yield* expectStaged(pin, false);
+  const origin = "https://pilot.example.test";
+  const assertion = yield* keys.token(operator);
+  const relayHeaders = {
+    "Cf-Access-Jwt-Assertion": assertion,
+    "Content-Length": "0",
+    "X-Laranja-Order": pin,
+  };
+  const expose = (channel: "admin" | "import-status") =>
+    host.restartWithRelay({ channel, origin, orderDigest: pin });
+  const admin = host.operatorRequest(
+    origin + "/p/coordinator-admin",
+    relayHeaders,
+  );
+  const inspect = host.operatorRequest(
+    origin + "/p/coordinator-import-status",
+    relayHeaders,
+  );
+  yield* expose("import-status");
+  yield* expectStaged(yield* inspect, false);
+  yield* expectStaged(yield* inspect, false);
   expect(yield* records).toEqual(beforeReadback);
-  // Discard the Import response and boot a fresh host from durable storage.
-  yield* submit(operator, pin);
-  yield* host.restart;
-  yield* expectStaged(pin, true);
-  yield* expectStaged(pin, true);
-  expect(yield* records).toEqual(beforeReadback);
-  expect(yield* readRelease).toEqual({
-    text: bytes,
-    version: firstVersion,
+  yield* expose("admin");
+  expect((yield* inspect).status).toBe(404);
+
+  // Let the real relay finish dispatching, then drop the reply at the client.
+  const { body: unobserved, status } = yield* admin;
+  expect(status).toBe(200);
+  if (unobserved) yield* Effect.promise(() => unobserved.cancel());
+  yield* expose("import-status");
+  expect((yield* admin).status).toBe(404);
+  expect(
+    (yield* host.operatorRequest(origin + "/_handover", relayHeaders)).status,
+  ).toBe(404);
+
+  // Stage the already-expired grant explicitly so the test uses no wall-clock wait.
+  const withOperatorExpiry = (expires: number) => ({
+    ...rules,
+    expiries: rules.expiries.map((grant) =>
+      grant.principal === operator ? { ...grant, expires } : grant,
+    ),
   });
+  const now = yield* Clock.currentTimeMillis;
+  yield* configure(withOperatorExpiry(now - 1));
+  expect((yield* readImport(operator, pin)).status).toBe(403);
+  const expired = yield* inspect;
+  expect(expired.status).toBe(503);
+  expect(expired.headers.get("Cache-Control")).toBe("no-store");
+  expect(yield* Effect.promise(() => expired.text())).toBe("");
+
+  const inspectionRules = withOperatorExpiry(
+    (yield* Clock.currentTimeMillis) + 600_000,
+  );
+  yield* configure(inspectionRules);
+  const beforeInspection = yield* records;
+  yield* expectStaged(yield* readImport(operator, pin), true);
+  yield* expectStaged(yield* inspect, true);
+  yield* expectStaged(yield* inspect, true);
+  expect(yield* records).toEqual(beforeInspection);
+  const rulesKey = scope + "/rules";
+  expect(
+    beforeInspection.control.filter(({ key }) => key !== rulesKey),
+  ).toEqual(beforeReadback.control.filter(({ key }) => key !== rulesKey));
+  expect(beforeInspection.store).toEqual(beforeReadback.store);
+  expect(beforeInspection.provider).toEqual(beforeReadback.provider);
+  expect(yield* readRelease).toEqual({ text: bytes, version: firstVersion });
+  const servingStore = yield* host.bucket;
+  expect(yield* readPilotRelease(servingStore)).toMatchObject({
+    state: first,
+    etag: firstEtag,
+  });
+  const served = yield* load(servingStore, prior.digest);
+  expect(served).toEqual({ html: Buffer.from(prior.html), css: null });
+  expect((yield* request("1")).status).toBe(409);
+  yield* host.restart;
+  expect((yield* inspect).status).toBe(404);
   // A final in-flight pilot write wins before its former ETag can be fenced.
   const liveStore = yield* host.bucket;
   const old = yield* Effect.promise(() =>
@@ -324,7 +356,7 @@ export const rehearse = Effect.fnUntraced(function* (
   const newPin = yield* stageOrder(start);
   expect((yield* readImport(operator, newPin)).status).toBe(409);
   const startPin = yield* step(start, imported);
-  yield* expectStaged(startPin, true);
+  yield* expectStaged(yield* readImport(operator, startPin), true);
   expect((yield* request("1")).status).toBe(409);
 
   // This Pause could run through the write relay while the source is current.
@@ -460,7 +492,7 @@ export const rehearse = Effect.fnUntraced(function* (
     previousEvidence: state.currentEvidence,
   };
   const scopedRules = {
-    ...rules,
+    ...inspectionRules,
     policy: {
       ...rules.policy,
       changeScope: { organizationId: "example", projectId: "app" },
@@ -480,7 +512,7 @@ export const rehearse = Effect.fnUntraced(function* (
   yield* configure(scopedRules);
   yield* checkStatus("3", true);
   yield* checkStatus("2", false);
-  yield* configure(rules);
+  yield* configure(inspectionRules);
   const expected = { writer: "pilot", epoch: 4, pointer: latest };
   expect((yield* move(restore)).status).toBe(409);
   yield* stageBundle(target.plan.release, fixture.html);
