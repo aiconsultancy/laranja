@@ -98,9 +98,7 @@ const exercise = Effect.fnUntraced(function* (
       return yield* Fiber.join(fiber);
     });
 
-  expect(
-    yield* Effect.flip(measure((sample) => sample % 2 === 0)),
-  ).toMatchObject({
+  expect(yield* Effect.flip(measure(() => true))).toMatchObject({
     phase: "release",
   });
   const observation = scope + "/observation";

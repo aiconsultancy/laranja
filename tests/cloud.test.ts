@@ -2697,10 +2697,8 @@ test("production measurement binds both files to the same generation even when a
           yield* TestClock.adjust("30 seconds");
           return yield* Fiber.join(probe);
         });
-      expect((yield* measure("1", "1")).digest).toBe(bundleDigest(html, css));
-      expect((yield* measure("1", "1", 404)).digest).toBe(
-        bundleDigest(html, null),
-      );
+      for (const status of [200, 404])
+        expect(Number(yield* measure("1", "1", status))).toBe(105_000);
       for (const inconclusive of [
         measure("2", "1"),
         measure("1", "2"),

@@ -35,12 +35,12 @@ export const measureApplied = Effect.fn("observer.measureApplied")(function* (
   const expected = yield* Schema.decodeEffect(Ticket.fields.artifactDigest)(
     target.plan.release,
   );
-  const result = yield* inspect(origin, generation, expected);
+  const observedAt = yield* inspect(origin, generation, expected);
   return yield* Schema.decodeEffect(Report)({
     observer,
     target,
-    healthy: result.digest === expected,
-    observedAt: result.measuredAt,
+    healthy: true,
+    observedAt,
   });
 });
 

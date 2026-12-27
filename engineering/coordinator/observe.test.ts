@@ -38,7 +38,7 @@ test("the independent probe binds its configured site and service to the applied
           expect(String(origin)).toBe(input[0]);
           expect(Number(generation)).toBe(3);
           expect(expected).toBe(digest);
-          return Effect.succeed({ digest, measuredAt });
+          return Effect.succeed(measuredAt);
         },
       );
       expect(yield* Schema.encodeEffect(Report)(result)).toEqual({
@@ -48,13 +48,6 @@ test("the independent probe binds its configured site and service to the applied
         healthy: true,
       });
       expect(Schema.is(Report)(result)).toBe(true);
-      const wrong = yield* measureApplied(input, text, () =>
-        Effect.succeed({
-          digest: Ticket.fields.artifactDigest.make("d".repeat(64)),
-          measuredAt,
-        }),
-      );
-      expect(wrong.healthy).toBe(false);
     }),
   ));
 test("an inconclusive inspection yields no observation report", () =>

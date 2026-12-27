@@ -6,7 +6,7 @@ import { TestClock } from "effect/testing";
 import { Origin } from "../src/hosts/cloud.ts";
 import { bundleDigest, hash } from "../src/hosts/import-site.ts";
 import { ObservationView } from "../src/hosts/observation.ts";
-import { probeSite } from "../src/hosts/site-probe.ts";
+import { inspectGeneration, probeSite } from "../src/hosts/site-probe.ts";
 
 const origin = Origin.make("https://site.example.org");
 const html = new TextEncoder().encode("current");
@@ -204,37 +204,48 @@ test.each([
     page: (sample: number) => (sample === 0 ? html : previous),
   },
   {
-    name: "stable wrong bytes",
+    name: "a late generation that still serves the previous bytes",
+    page: () => previous,
+    generation: (sample: number) => (sample < 11 ? "0" : "1"),
+  },
+  {
+    name: "the same wrong bytes in every sample",
     page: () => previous,
     digest: bundleDigest(previous, css),
   },
-])("the probe exhausts the request budget for $name", ({ page, digest }) =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      let samples = 0;
-      let requests = 0;
-      const result = yield* finish(
-        probeSite(
-          {
-            get: (url) => {
-              requests++;
-              return url.endsWith("/")
-                ? response(200, page(samples++))
-                : response(200, css);
-            },
+])(
+  "the probe exhausts the request budget for $name",
+  ({ page, generation, digest }) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        let samples = 0;
+        let requests = 0;
+        const client = {
+          get: (url: string) => {
+            requests++;
+            if (!url.endsWith("/")) return response(200, css);
+            const sample = samples++;
+            return response(200, page(sample), generation?.(sample));
           },
+        };
+        const result = yield* finish(probeSite(client, origin, view));
+        expect(samples).toBe(16);
+        expect(requests).toBeLessThanOrEqual(32);
+        expect(Number(result.measuredAt)).toBe(startedAt + 15 * 1250);
+        expect(result.result).toEqual(
+          digest ? { kind: "served", digest } : { kind: "unreachable" },
+        );
+        samples = 0;
+        const refused = yield* inspectGeneration(
+          client,
           origin,
-          view,
-        ),
-      );
-      expect(samples).toBe(16);
-      expect(requests).toBe(32);
-      expect(Number(result.measuredAt)).toBe(startedAt + 15 * 1250);
-      expect(result.result).toEqual(
-        digest ? { kind: "served", digest } : { kind: "unreachable" },
-      );
-    }),
-  ),
+          view.generation,
+          expected,
+        ).pipe(Effect.flip, finish);
+        expect(refused.phase).toBe("release");
+        expect(samples).toBe(16);
+      }),
+    ),
 );
 
 test("a hung origin is interrupted after ten seconds per sample and opens no late sample", () =>
@@ -261,15 +272,18 @@ test("a hung origin is interrupted after ten seconds per sample and opens no lat
         view,
       ).pipe(Effect.forkChild);
       yield* TestClock.adjust("30 seconds");
-      expect(ended).toEqual([110_000, 121_250]);
-      expect(samples).toEqual([100_000, 111_250]);
+      expect(ended).toEqual([110_000, 120_000]);
+      expect(samples).toEqual([100_000, 110_000]);
       const result = yield* Fiber.join(probe);
       expect(result.result.kind).toBe("unreachable");
-      expect(Number(result.measuredAt)).toBe(111_250);
+      expect(Number(result.measuredAt)).toBe(110_000);
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
-test("a slow site that keeps serving the same wrong bytes still yields a conclusive report", () =>
+test.each([
+  { name: "the release", page: html },
+  { name: "the same wrong bytes", page: previous },
+])("a slow site still yields a conclusive report for $name", ({ page }) =>
   Effect.runPromise(
     Effect.gen(function* () {
       let samples = 0;
@@ -277,10 +291,10 @@ test("a slow site that keeps serving the same wrong bytes still yields a conclus
         probeSite(
           {
             get: (url) => {
-              const page = url.endsWith("/");
-              if (page) samples++;
-              return response(200, page ? previous : css).pipe(
-                Effect.delay("1 second"),
+              const isPage = url.endsWith("/");
+              if (isPage) samples++;
+              return response(200, isPage ? page : css).pipe(
+                Effect.delay("2 seconds"),
               );
             },
           },
@@ -288,14 +302,15 @@ test("a slow site that keeps serving the same wrong bytes still yields a conclus
           view,
         ),
       );
-      expect(samples).toBe(6);
+      expect(samples).toBe(5);
       expect(result.result).toEqual({
         kind: "served",
-        digest: bundleDigest(previous, css),
+        digest: bundleDigest(page, css),
       });
-      expect(Number(result.measuredAt)).toBe(startedAt + 5 * 3250);
+      expect(Number(result.measuredAt)).toBe(startedAt + 4 * 4000);
     }),
-  ));
+  ),
+);
 
 test("an unauthorised probe refuses before network access", () =>
   Effect.runPromise(
