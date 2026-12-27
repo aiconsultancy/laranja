@@ -4,7 +4,7 @@ Use a separate, reviewed Laranja CLI on a trusted operator machine. These comman
 
 A gateway that already uses the [environment coordinator](platform-evidence.md) must also have an external `ENVIRONMENTS` Durable Object namespace for `TrustedHost` and a plain-text `ENVIRONMENT_SCOPE`. A fenced handover can add a plain-text positive integer `ENVIRONMENT_EPOCH`. Staging inherits these bindings from the exact previous version. The updater checks the namespace, scope and epoch again at promotion. Missing members, changed targets and partial configurations block the update. This path cannot add or remove a coordinator.
 
-Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises commands in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
+Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises changes in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
 ## Upgrade a site with hosted Changes
 
@@ -115,7 +115,7 @@ bun --no-env-file tools/owner-access-probe.ts \
   --owner-observation="$work/owner-observation.json"
 ```
 
-Use absolute local file paths. Supply an owner observation from the preceding five minutes. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Compare that fingerprint with the same trusted inputs from the release or recovery receipt.
+Use absolute local file paths. Supply an owner observation from the preceding five minutes. For recovery, also supply `--owner-after="$owner_after"` using the [confirmed recovery checkpoint](#reconcile-a-lost-rollback-reply). This rejects observations from the previous deployment even when the same Worker version has returned. Keep the provider export and the owner observation private. The probe reads verifier credentials from the environment, sends them only to the configured origin’s `/p/gateway-version` endpoint, and stops at any redirect. The report contains a timestamp, verdicts, fixed reason codes and HTTP statuses. It identifies the owner check as a manual browser observation. `targetFingerprint` is the SHA-256 of the UTF-8 origin, issuer, owner principal, expected Worker version and approved module digest, joined by newlines without a final newline. Recompute the fingerprint using those trusted inputs and confirm it matches the report’s `targetFingerprint`. After rollback, use the receipt’s `version` and the approved staged plan’s `plan.recoveryDigest`. The receipt’s `approval` identifies the approved plan file.
 
 | Check | Evidence for a pass |
 | --- | --- |
@@ -127,7 +127,7 @@ Use absolute local file paths. Supply an owner observation from the preceding fi
 
 A different serving version, mismatched digest, public access to the identity route or a refused owner sign-in yields a failure. Missing input, lost connectivity and an unconfirmed version yield unknown for the affected check. A healthy public response can appear alongside a failed owner sign-in. The digest check links the Worker’s reported runtime version to independently exported provider bytes.
 
-Exit `0` with `passed` means all checks passed. Exit `1` with `failed` means at least one check observed a failure. Exit `2` means evidence was incomplete or the input was rejected. An exit without an advisory JSON report is inconclusive. Keep reports together with the exact release and recovery receipts. For the recovery drill, record the failed owner sign-in while public HTTP is healthy, restore access through the relevant independent recovery path above, and repeat the fresh owner sign-in and gateway check.
+Exit `0` with `passed` means all checks passed. Exit `1` with `failed` means at least one check observed a failure. Exit `2` means evidence was incomplete or the input was rejected. An exit without an advisory JSON report is inconclusive. Keep reports together with the exact release and recovery receipts. For the recovery drill, record the failed owner sign-in while public HTTP is healthy, restore access through [the independent operator path](#recover-independently), and repeat the fresh owner sign-in and gateway check.
 
 ## Recover independently
 
@@ -139,3 +139,29 @@ laranja status-self
 ~~~
 
 Rollback requires the exact deployment, approved version, promotion message and predecessor. It creates a new deployment of the retained version. Repeat the external health and permissions checks. If history differs, the prior version is unavailable, or compatibility is uncertain, stop and use the independent [recovery procedure](self-release.md#the-first-two-releases). Retain the protected plan and backup through the recovery window, then prune them under the installation's retention policy.
+
+### Reconcile a lost rollback reply
+
+Keep writes frozen. Keep the original promoted deployment ID from the `rollback-self` command, even when `status-self` shows another deployment. Use the same private directory and independent provider credentials.
+
+~~~bash
+laranja reconcile-rollback-self "$directory" "$approved_digest" "$current_deployment_id"
+~~~
+
+The command reads the approved plan from the operator’s private directory (mode `0700`), verifies both Worker versions and checks that the active rollback immediately follows the exact promotion and its predecessor. It requires exclusive operator control but creates no lock or local record and sends no deployment write. If the exact rollback is confirmed, save the returned receipt. If the command cannot confirm it, keep the freeze and investigate provider history. **Do not resubmit the rollback.** A lost reply can mean the first write is still in flight.
+
+This check covers Laranja’s single-module Worker builds. Confirm both versions contain only `gateway.mjs` before relying on it. The plan pins the main module digest and cannot attest extra modules. If a predecessor contains other modules, keep writes frozen and verify the full retained bundle independently.
+
+After either rollback command returns a confirmed receipt, capture a checkpoint in Unix milliseconds on the trusted operator machine, before the owner signs in again.
+
+~~~bash
+owner_after=$(bun --no-env-file -e 'console.log(Date.now())')
+~~~
+
+[Repeat the independent checks](#verify-the-gateway-and-owner-sign-in-independently) with the receipt’s restored version, the approved `plan.recoveryDigest` as `--digest` and `--owner-after="$owner_after"`. Record the actual time of the new browser response on the same clock. A sample at or before the checkpoint is inconclusive, even if its version matches. Check that the report’s `ownerAfter` matches your checkpoint. A null value means no recovery boundary was enforced. An ordinary probe without that boundary cannot confirm recovery. The owner observation is a manual assertion. Keep the checkpoint, observation and report private with the receipt.
+
+A provider receipt alone cannot establish owner access. If any check fails or remains unknown, keep writes paused. Reconcile the incident and receipt with the current release authority before resuming. This CLI does not perform that final step.
+
+### Rehearse without a live installation
+
+Run `bun test tests/gateway-lockout.test.ts` from the public checkout. The drill uses a synthetic provider, an isolated operator directory and local owner observations. It interrupts the operator after the provider has applied the rollback and checks that repeated reconciliation makes no additional deployment. It exercises the operator workflow offline. A real recovery still requires an independent operator and fresh owner sign-in.
