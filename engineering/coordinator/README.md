@@ -150,6 +150,39 @@ unknown, including a failed recheck after a write. Reconcile before retrying
 the identical instruction. Never advance on a timeout or enable both writers.
 Retire only the exact temporary order and grants after checking their versions.
 
+### Check an uncertain Import
+
+If the Import reply is missing and the exact Import order and nominated
+Admin’s authority are still current, remove the Admin relay and its route.
+Use the separate [read-only relay](import-status-channel.ts) with the same
+verified binding, scope, origin and order digest. Expose only the exact
+`/p/coordinator-import-status` route behind the same Access application, with
+workers.dev, preview URLs, logging and other triggers disabled. The same
+nominated Admin checks the order and uses their own Access login.
+
+~~~sh
+cloudflared access curl "$site/p/coordinator-import-status" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
+~~~
+
+A `200` with `{"staged":true}` confirms the exact Import comparison is in the
+coordinator and matches the current verified pilot pointer, R2 version and
+ETag, retained bytes, desired records and provider target. A `200` with
+`{"staged":false}` confirms the comparison is absent at the time of the check.
+Any other response leaves the outcome unknown. A stored comparison cannot
+identify a particular dispatch. The check makes no writes and grants no
+authority to Pause. Verify the fence, serving bytes and actual writer
+independently before proceeding. Remove the read-only route and relay after
+the check.
+
+An absent comparison is a point-in-time result. A request still in transit
+could arrive later. Keep the pilot as sole writer. Account for outstanding
+requests, verify the approved order and pilot again and obtain current
+authority before any repeat. If the old controls have expired, use a fresh
+approved inspection window with the same exact order and nominated Admin.
+Never revive expired grants. If the pilot or staged comparison differs,
+establish the current verified source and review a new Import order before
+replacing the staged comparison. Never infer absence from an error.
+
 ## Writer handover
 
 Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
@@ -159,7 +192,7 @@ Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs.
 3. Activate checks the fence and target before enabling the coordinator. Each signed command that can change state needs the current writer epoch. Prior receipts remain readable with current authority. The [SQLite gate](handover.ts) serialises transitions with the same object that owns release decisions.
 4. Restore requires a settled, independently observed target, matching provider and desired state, and the pilot-format assets and evidence for the resulting pointer. The test stages these archive bytes separately. Close the coordinator gate before conditionally returning the key to the pilot. Preserve the latest verified generation, original snapshot and prior receipts. Reopening the pilot ends this rehearsal.
 
-Retry the same instruction after a lost response. Historical receipts cannot reactivate a writer. If the pilot wins before fencing, recheck its state and repeat the comparison. Once fenced, keep the installation paused and reconcile any change before proceeding. The rehearsal accepts a canonical initial pointer and HTML-only releases. It writes JSON with a trailing newline on restoration to distinguish an unchanged pointer from its original ETag. Never use this fixture as a live migration script. Keep the fence-aware gateway serving until Restore has put the ordinary pointer back. An older gateway cannot read the fence. A production rollout still needs verified archive transfer, a supported provider adapter and recovery from failed observations.
+Use the read-only Import check after an uncertain Import. For subsequent steps, reconcile before retrying the same instruction. Historical receipts cannot reactivate a writer. If the pilot wins before fencing, recheck its state and repeat the comparison. Once fenced, keep the installation paused and reconcile any change before proceeding. The rehearsal accepts a canonical initial pointer and HTML-only releases. It writes JSON with a trailing newline on restoration to distinguish an unchanged pointer from its original ETag. Never use this fixture as a live migration script. Keep the fence-aware gateway serving until Restore has put the ordinary pointer back. An older gateway cannot read the fence. A production rollout still needs verified archive transfer, a supported provider adapter and recovery from failed observations.
 
 ## Independent static rollback
 

@@ -4,6 +4,7 @@ import { Effect } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import admin from "./admin-channel.ts";
+import inspectImport from "./import-status-channel.ts";
 
 const origin = "https://site.example.org";
 const path = "/p/coordinator-admin";
@@ -240,3 +241,77 @@ test(
     ),
   10_000,
 );
+
+const statusUrl = origin + "/p/coordinator-import-status";
+const readStatus = (...args: Parameters<typeof inspectImport.fetch>) =>
+  Effect.promise(() => inspectImport.fetch(...args));
+
+test("an isolated Import inspection can report presence or absence but cannot dispatch a handover", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const staged of [false, true]) {
+        const { calls, env } = fixture(() =>
+          Promise.resolve(Response.json({ staged })),
+        );
+        const input = request({}, {}, statusUrl);
+        yield* expectEmpty(yield* run(input, env), 404);
+        yield* expectEmpty(yield* readStatus(request(), env), 404);
+        expect(calls).toHaveLength(0);
+        const response = yield* readStatus(input, env);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("Cache-Control")).toBe("no-store");
+        expect(
+          yield* Effect.promise((): Promise<unknown> => response.json()),
+        ).toEqual({ staged });
+        expect(calls).toHaveLength(1);
+        const call = calls.at(0);
+        expect(call?.name).toBe(scope);
+        expect(call?.input.url).toBe(
+          "https://coordinator.invalid/_import-status",
+        );
+        expect(call?.input.method).toBe("POST");
+        expect(call?.input.redirect).toBe("manual");
+        expect(call?.input.body).toBeNull();
+        expect(call && Object.fromEntries(call.input.headers)).toEqual({
+          [assertion.toLowerCase()]: token,
+          [orderHeader.toLowerCase()]: digest,
+        });
+      }
+    }),
+  ));
+
+test("Import inspection refuses unauthorised input and keeps uncertain results distinct from absence", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { calls, env } = fixture(() =>
+        Promise.resolve(Response.json({ staged: false })),
+      );
+      for (const [input, status] of [
+        [request({}, {}, statusUrl + "?execute=true"), 404],
+        [request({}, { method: "GET" }, statusUrl), 405],
+        [request({ Origin: origin }, {}, statusUrl), 403],
+        [request({ "Sec-Fetch-Site": "none" }, {}, statusUrl), 403],
+        [request({ [assertion]: "" }, {}, statusUrl), 403],
+        [request({ [orderHeader]: "b".repeat(64) }, {}, statusUrl), 403],
+        [request({}, { body: "Import" }, statusUrl), 400],
+      ] as const) {
+        yield* expectEmpty(yield* readStatus(input, env), status);
+      }
+      expect(calls).toHaveLength(0);
+      for (const reply of [
+        Response.json(receipt),
+        Response.json({ staged: "false" }),
+        Response.json({ staged: false, pointer: initialState }),
+        Response.json({ staged: false }, { status: 409 }),
+        new Response(null, { status: 404 }),
+        new Response(""),
+      ]) {
+        const probe = fixture(() => Promise.resolve(reply));
+        yield* expectEmpty(
+          yield* readStatus(request({}, {}, statusUrl), probe.env),
+          503,
+        );
+        expect(probe.calls).toHaveLength(1);
+      }
+    }),
+  ));

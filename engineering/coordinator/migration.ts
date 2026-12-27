@@ -3,7 +3,7 @@ import type {
   R2Bucket,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema, Stream } from "effect";
 
 import {
   encodeFence,
@@ -53,12 +53,12 @@ const Source = Schema.Struct({
   etag: Schema.NonEmptyString,
   version: Schema.NonEmptyString,
 });
+const sameSource = Schema.toEquivalence(Source);
+const decodeSource = Schema.decodeUnknownOption(Source, {
+  onExcessProperty: "error",
+});
 const readSource = (kv: SyncKvStorage) =>
-  Option.getOrUndefined(
-    Schema.decodeUnknownOption(Source, { onExcessProperty: "error" })(
-      kv.get(backup),
-    ),
-  );
+  Option.getOrUndefined(decodeSource(kv.get(backup)));
 const marker = (source: typeof Source.Type) =>
   encodeFence(source.version, source.instruction.original).pipe(
     Effect.mapError(conflict),
@@ -127,17 +127,16 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
-export const migrate = Effect.fnUntraced(function* (
-  ctx: DurableObjectState,
+const checkedOrder = Effect.fnUntraced(function* (
+  { id }: Pick<DurableObjectState, "id">,
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const { storage } = ctx;
-  const { kv } = storage;
   const scope = bindings.HANDOVER;
-  if (!Schema.is(Scope)(scope) || scope !== ctx.id.name) return deny();
+  if (!Schema.is(Scope)(scope) || scope !== id.name)
+    return yield* Effect.fail(deny());
   const pin = request.headers.get("X-Laranja-Order");
-  if (!Schema.is(OrderPin)(pin)) return deny();
+  if (!Schema.is(OrderPin)(pin)) return yield* Effect.fail(deny());
   const orderKey = scope + "/handover";
   const record = yield* controlRecord(bindings.CONTROL, orderKey);
   const { operator, instruction, target } = yield* decodeOrder(
@@ -148,15 +147,15 @@ export const migrate = Effect.fnUntraced(function* (
     target.scope !== scope ||
     !operator.startsWith("user:")
   )
-    return deny();
+    return yield* Effect.fail(deny());
   // Require the nominated human and the existing direct production admin grant.
   const session = yield* authorize(bindings.CONTROL, request, {
     action: "Cancel",
     target,
   });
-  if (session.principal !== operator) return deny();
+  if (session.principal !== operator) return yield* Effect.fail(deny());
   const orderPin = yield* sha256(record.text).pipe(Effect.mapError(conflict));
-  if (pin !== orderPin) return conflict();
+  if (pin !== orderPin) return yield* Effect.fail(conflict());
   const recheck = Effect.gen(function* () {
     if (
       (yield* controlRecord(bindings.CONTROL, orderKey)).version !==
@@ -165,42 +164,126 @@ export const migrate = Effect.fnUntraced(function* (
       return yield* Effect.fail(conflict());
     yield* current(bindings.CONTROL, session);
   });
+  return { scope, instruction, target, recheck };
+});
+
+const verifiedSource = Effect.fnUntraced(function* (
+  kv: Pick<SyncKvStorage, "get">,
+  store: R2Bucket,
+  pilot: Effect.Success<ReturnType<typeof readPilot>>,
+  instruction: typeof HandoverInstruction.cases.Import.Type,
+  target: typeof Target.Type,
+) {
+  const { original } = instruction;
+  if (
+    currentHandover(kv) !== null ||
+    kv.get("state") !== undefined ||
+    !samePointer(original, instruction.expected) ||
+    original.current === null ||
+    target.generation !== Generation.make(original.generation) ||
+    target.plan.release !== ReleaseId.make(original.current) ||
+    target.plan.evidence !== original.currentEvidence ||
+    pilot.text !== (yield* encodePointer(original))
+  )
+    return yield* Effect.fail(conflict());
+  const source = Source.make({
+    instruction,
+    target,
+    etag: pilot.etag,
+    version: pilot.version,
+  });
+  yield* marker(source);
+  yield* verifyPilot(store, original).pipe(Effect.mapError(conflict));
+  return source;
+});
+
+export const importStatus = Effect.fnUntraced(function* (
+  ctx: Pick<DurableObjectState, "id"> & {
+    readonly storage: { readonly kv: Pick<SyncKvStorage, "get"> };
+  },
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const { instruction, target, recheck } = yield* checkedOrder(
+    ctx,
+    bindings,
+    request,
+  );
+  if (instruction._tag !== "Import") return conflict();
+  const { body } = request;
+  if (body !== null) {
+    // Workerd can expose an empty POST as a stream. Read at most one data
+    // chunk. Bound the wait because TrustedHost serialises all operations.
+    const first = yield* Stream.fromReadableStream({
+      evaluate: () => body,
+      onError: () => deny(400),
+    }).pipe(
+      Stream.filter((chunk) => chunk.byteLength > 0),
+      Stream.runHead,
+      Effect.timeout("1 second"),
+      Effect.mapError(() => deny(400)),
+    );
+    if (Option.isSome(first)) return deny(400);
+  }
+  const { kv } = ctx.storage;
   const pilot = yield* readPilot(bindings.STORE);
-  const before = currentHandover(kv);
-  const applied = kv.get("applied");
+  if (!(yield* confirmed(bindings, target))) return conflict();
+  const source = yield* verifiedSource(
+    kv,
+    bindings.STORE,
+    pilot,
+    instruction,
+    target,
+  );
+  const saved = kv.get(backup);
+  if (saved !== undefined) {
+    const staged = decodeSource(saved);
+    if (Option.isNone(staged) || !sameSource(source, staged.value))
+      return conflict();
+  }
+  const latest = yield* readPilot(bindings.STORE);
+  if (latest.version !== pilot.version || latest.etag !== pilot.etag)
+    return conflict();
+  yield* recheck;
+  return Response.json(
+    { staged: saved !== undefined },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+});
+
+export const migrate = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const { storage } = ctx;
+  const { kv } = storage;
+  const { scope, instruction, target, recheck } = yield* checkedOrder(
+    ctx,
+    bindings,
+    request,
+  );
+  const pilot = yield* readPilot(bindings.STORE);
   if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag === "Import") {
-    const { original } = instruction;
-    if (
-      before !== null ||
-      kv.get("state") !== undefined ||
-      !samePointer(original, instruction.expected) ||
-      original.current === null ||
-      target.generation !== Generation.make(original.generation) ||
-      target.plan.release !== ReleaseId.make(original.current) ||
-      target.plan.evidence !== original.currentEvidence ||
-      pilot.text !== (yield* encodePointer(original))
-    )
-      return conflict();
-    const source = Source.make({
+    const source = yield* verifiedSource(
+      kv,
+      bindings.STORE,
+      pilot,
       instruction,
       target,
-      etag: pilot.etag,
-      version: pilot.version,
-    });
-    yield* marker(source);
-    yield* verifyPilot(bindings.STORE, original).pipe(
-      Effect.mapError(conflict),
     );
     yield* recheck;
     // Import is a comparison, never a grant. A newer pilot snapshot can
     // replace this staged input until its exact version has been fenced.
     kv.put(backup, source);
     return Response.json(
-      { writer: "pilot", epoch: 1, pointer: original },
+      { writer: "pilot", epoch: 1, pointer: instruction.original },
       { headers: { "Cache-Control": "no-store" } },
     );
   }
+  const before = currentHandover(kv);
+  const applied = kv.get("applied");
   const source = readSource(kv);
   if (!source) return conflict();
   const expectedMarker = yield* marker(source);
