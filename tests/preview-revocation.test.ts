@@ -17,6 +17,7 @@ export type Contract = [
   Has<"CandidateId", Trial["retired"]["candidateId"]>,
   Has<"CandidateGeneration", Trial["retired"]["generation"]>,
   Has<"WorkerPreviewId", Trial["retired"]["previewId"]>,
+  Has<"PreviewApiOrigin", Trial["apiOrigin"]>,
   Has<"PreviewBackendId", Trial["retired"]["backend"]>,
   Has<"PreviewDataDigest", Trial["sibling"]["dataDigest"]>,
   Has<"RevocationTrialId", Trial["context"]["run"]>,
@@ -64,6 +65,8 @@ const sibling = {
   origin: "https://b.example.org",
   dataDigest: "2".repeat(64),
 };
+const apiOrigin = "https://private.example.org";
+const otherApi = "https://other.example.org";
 const resource = "/records/test-a";
 const operations = {
   read: { method: "GET", path: resource },
@@ -99,6 +102,7 @@ const routes = [
   },
 ] as const;
 const trial = {
+  apiOrigin,
   operations,
   context,
   retired,
@@ -107,6 +111,7 @@ const trial = {
 } satisfies typeof RevocationTrial.Encoded;
 const { run, sessionRef, assertionRef, controlRef } = context;
 const original = {
+  apiOrigin,
   previewId: retired.previewId,
   backend: retired.backend,
   subject: "worker:edge:preview:first",
@@ -129,6 +134,7 @@ const sample = (offset: number) => ({ run, ...window(offset) });
 const service = (offset: number) =>
   ({
     ...sample(offset),
+    apiOrigin,
     actor: controlRef,
     backend: retired.backend,
     status: 200,
@@ -139,10 +145,12 @@ const denial = (offset: number) => {
   const block = { ...sample(offset), status: 403 } as const;
   return {
     ...window(offset),
+    sibling: { ...served(offset), stack: sibling, target: operations.read },
     health: { ...service(offset), target: operations.health },
     control: pair(service(offset)),
     originalSubject: pair({
       ...block,
+      apiOrigin,
       backend: retired.backend,
       actor: assertionRef,
       decision: "grant-revoked",
@@ -169,24 +177,45 @@ const readback = (offset: number) => ({
 const trace = {
   context,
   original,
-  sessionStartedAt: start,
+  sessionStartedAt: start - 1000,
   sessionExpiresAt: start + 60000,
   before: {
     ...window(0),
-    retired: { stack: retired, ...served(0), target: operations.read },
-    sibling: { stack: sibling, ...served(0), target: operations.read },
+    retired: {
+      stack: retired,
+      ...served(0),
+      completedAt: start + 1,
+      target: operations.read,
+    },
+    sibling: {
+      stack: sibling,
+      ...served(0),
+      completedAt: start + 1,
+      target: operations.read,
+    },
     originalSubject: pair({
       ...served(0),
+      startedAt: start + 2,
+      apiOrigin,
       actor: assertionRef,
       backend: retired.backend,
     }),
-    routes: Array.map(routes, (route) => pair({ ...served(0), route })),
+    routes: Array.map(routes, (route) =>
+      pair({ ...served(0), startedAt: start + 2, route }),
+    ),
   },
   revocation: {
     run,
+    apiOrigin,
     at: start + 10,
     backend: original.backend,
     subject: original.subject,
+  },
+  clientRevocation: {
+    ...event,
+    actor: sessionRef,
+    scope: "registered-origins",
+    at: start + 15,
   },
   beforeRemoval: denial(20),
   removal: { ...event, at: start + 30, state: "requested" },
@@ -207,14 +236,14 @@ const trace = {
   reuse: readback(80),
   afterReplacement: {
     ...denial(90),
-    completedAt: start + 99,
+    completedAt: start + 100,
     replacementControl: {
       ...readback(90),
-      startedAt: start + 98,
-      completedAt: start + 99,
+      startedAt: start + 99,
+      completedAt: start + 100,
     },
   },
-  surviving: { ...served(100), stack: sibling, target: operations.read },
+  surviving: { ...served(110), stack: sibling, target: operations.read },
 } as const satisfies typeof RevocationTrace.Encoded;
 
 const refuse = Effect.fnUntraced(function* (
@@ -257,6 +286,13 @@ test("validate the independently supplied registration before judging any eviden
   Effect.runPromise(
     Effect.gen(function* () {
       for (const bad of [
+        { apiOrigin: "https://Private.example.org" },
+        { apiOrigin: apiOrigin + "/other" },
+        { apiOrigin: "http://private.example.org" },
+        { apiOrigin: sibling.origin },
+        { apiOrigin: routes[1].origin },
+        { retired: { ...retired, dataDigest: operations.write.bodyDigest } },
+        { sibling: { ...sibling, dataDigest: operations.write.bodyDigest } },
         {
           operations: {
             ...operations,
@@ -411,6 +447,15 @@ test("every registered origin needs both clients denied throughout the trial", (
                 change({ ...probe, completedAt: current.completedAt + 1 }),
                 "coverage",
               );
+              if (stage === "afterReplacement")
+                yield* check(
+                  change({
+                    ...probe,
+                    completedAt:
+                      trace.afterReplacement.replacementControl.startedAt,
+                  }),
+                  "timing",
+                );
               if (client === "formerClient")
                 yield* check(
                   change({ ...probe, actor: controlRef }),
@@ -430,6 +475,10 @@ test("bind health and every API read and write to the original backend and exact
         const round = trace[stage];
         const check = (patch: unknown, reason: RevocationError["reason"]) =>
           refuse(reason, { ...trace, [stage]: patch });
+        yield* check(
+          { ...round, health: { ...round.health, apiOrigin: otherApi } },
+          "identity",
+        );
         yield* check(
           { ...round, health: { ...round.health, status: 503 } },
           "evidence",
@@ -453,12 +502,20 @@ test("bind health and every API read and write to the original backend and exact
             });
             for (const bad of [
               { actor: sessionRef },
+              { apiOrigin: otherApi },
               { backend: sibling.backend },
               { run: assertionRef },
-              { startedAt: start },
               { target: { ...operations[method], path: "/other" } },
             ])
               yield* check(alter(bad), "identity");
+            if (stage === "afterReplacement")
+              yield* check(
+                alter({
+                  completedAt:
+                    trace.afterReplacement.replacementControl.startedAt,
+                }),
+                "timing",
+              );
             if (method === "write")
               yield* check(
                 alter({
@@ -485,6 +542,32 @@ test("bind health and every API read and write to the original backend and exact
     }),
   ));
 
+test("identify the exact API probe outside its phase", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const phase of ["before", ...stages] as const) {
+        const round = trace[phase];
+        const stale = {
+          ...round.originalSubject.write,
+          startedAt: round.startedAt - 1,
+        };
+        const error = yield* Effect.flip(
+          assessPreviewRevocation(trial, {
+            ...trace,
+            [phase]: {
+              ...round,
+              originalSubject: { ...round.originalSubject, write: stale },
+            },
+          }),
+        );
+        expect(error).toMatchObject({
+          reason: "timing",
+          apiProbe: { phase, role: "originalSubject", method: "PUT" },
+        });
+      }
+    }),
+  ));
+
 test("refuse substituted identities, missing propagation evidence and unconfirmed reuse", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -504,6 +587,15 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
         { original: { ...original, issuer: "https://other.example.org" } },
         { original: { ...original, actor: controlRef } },
         { original: { ...original, backend: sibling.backend } },
+        { original: { ...original, apiOrigin: otherApi } },
+        { revocation: { ...trace.revocation, apiOrigin: otherApi } },
+        { clientRevocation: { ...trace.clientRevocation, actor: controlRef } },
+        {
+          clientRevocation: {
+            ...trace.clientRevocation,
+            previewId: sibling.previewId,
+          },
+        },
         {
           revocation: {
             ...trace.revocation,
@@ -524,6 +616,7 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
         { reuse: { ...trace.reuse, previewId: retired.previewId } },
       ])
         yield* refuse("identity", { ...trace, ...bad });
+      yield* refuse("identity", trace, { ...trial, apiOrigin: otherApi });
       for (const stack of [retired, sibling]) {
         const { backend, previewId, dataDigest } = stack;
         for (const patch of [
@@ -552,6 +645,8 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
       for (const bad of [
         { original: { ...original, subject: "worker:edge" } },
         { sessionStartedAt: 0 },
+        { clientRevocation: undefined },
+        { clientRevocation: { ...trace.clientRevocation, scope: "session" } },
         { beforeRemoval: undefined },
         { afterRemoval: undefined },
         { afterReplacement: undefined },
@@ -587,6 +682,45 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
     }),
   ));
 
+test("check the same session and sibling marker during every denial round", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const stage of stages) {
+        const round = trace[stage];
+        const check = (patch: object, reason: RevocationError["reason"]) =>
+          refuse(reason, {
+            ...trace,
+            [stage]: { ...round, sibling: { ...round.sibling, ...patch } },
+          });
+        yield* check({ actor: controlRef }, "identity");
+        yield* check({ status: 503 }, "evidence");
+        yield* check(
+          { stack: { ...sibling, dataDigest: operations.write.bodyDigest } },
+          "sibling",
+        );
+      }
+    }),
+  ));
+
+test("a replacement serving the retired write body fails even with new identities", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const dataDigest = operations.write.bodyDigest;
+      yield* refuse("identity", {
+        ...trace,
+        replacement: { ...trace.replacement, dataDigest },
+        reuse: { ...trace.reuse, dataDigest },
+        afterReplacement: {
+          ...trace.afterReplacement,
+          replacementControl: {
+            ...trace.afterReplacement.replacementControl,
+            dataDigest,
+          },
+        },
+      });
+    }),
+  ));
+
 test("complete each round within the observed phase and session lifetimes", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -601,7 +735,66 @@ test("complete each round within the observed phase and session lifetimes", () =
         reuse,
       } = trace;
       for (const bad of [
-        { original: { ...original, issuedAt: start + 1 } },
+        { original: { ...original, issuedAt: start } },
+        { sessionStartedAt: start },
+        {
+          clientRevocation: {
+            ...trace.clientRevocation,
+            at: trace.revocation.at,
+          },
+        },
+        {
+          clientRevocation: {
+            ...trace.clientRevocation,
+            at: beforeRemoval.startedAt,
+          },
+        },
+        {
+          before: {
+            ...before,
+            retired: {
+              ...before.retired,
+              completedAt: before.originalSubject.write.startedAt,
+            },
+          },
+        },
+        {
+          before: {
+            ...before,
+            sibling: {
+              ...before.sibling,
+              completedAt: before.routes[0].write.startedAt,
+            },
+          },
+        },
+        {
+          before: {
+            ...before,
+            originalSubject: {
+              ...before.originalSubject,
+              write: {
+                ...before.originalSubject.write,
+                startedAt: before.retired.completedAt,
+              },
+            },
+          },
+        },
+        {
+          before: {
+            ...before,
+            routes: [
+              {
+                ...before.routes[0],
+                write: {
+                  ...before.routes[0].write,
+                  startedAt: before.retired.completedAt,
+                },
+              },
+              ...before.routes.slice(1),
+            ],
+          },
+        },
+        { reuse: { ...reuse, startedAt: reuse.completedAt } },
         { sessionStartedAt: start + 1 },
         { original: { ...original, expiresAt: afterReplacement.completedAt } },
         { sessionExpiresAt: afterReplacement.completedAt },
@@ -636,6 +829,7 @@ test("bind baseline and surviving probes to the registered read, write, actor an
       const { before, surviving } = trace;
       for (const field of [
         "revocation",
+        "clientRevocation",
         "removal",
         "propagation",
         "absence",
@@ -666,6 +860,7 @@ test("bind baseline and surviving probes to the registered read, write, actor an
         for (const patch of [
           { actor: controlRef },
           { backend: sibling.backend },
+          { apiOrigin: otherApi },
           { run: controlRef },
           { target: { ...probe.target, path: "/other" } },
         ]) {
@@ -706,6 +901,10 @@ test("the authorised control must still read the replacement at the stable URL i
       yield* check(undefined, "evidence");
       yield* check({ ...final, status: 403 }, "evidence");
       yield* check(trace.reuse, "timing");
+      yield* check(
+        { ...final, startedAt: round.routes[0].formerClient.read.completedAt },
+        "timing",
+      );
       yield* check(
         { ...final, startedAt: round.startedAt, completedAt: round.startedAt },
         "timing",
