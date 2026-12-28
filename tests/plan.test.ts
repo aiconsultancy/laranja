@@ -457,6 +457,7 @@ test("detection bounds package reads and declines oversized, invalid UTF-8 and l
       );
     }
     symlinkSync("../pkg02/package.json", join(cwd, "web/package.json"));
+    writeFileSync(join(cwd, "package-lock.json"), "");
     symlinkSync("pkg02/package.json", join(cwd, "bun.lock"));
     commit();
     const result = cli(cwd, "plan", "--json", "--detect");
@@ -476,5 +477,46 @@ test("detection bounds package reads and declines oversized, invalid UTF-8 and l
     ]);
     expect(services[17]?.setup.review).toEqual(["package-limit"]);
     expect(services[18]?.setup.framework).toBe("static");
+  });
+});
+
+test("an adjacent package cannot override Worker discovery or a conflicting manager", () => {
+  checkout((cwd, commit) => {
+    const pkg = JSON.stringify({
+      packageManager: "yarn@4.1.0",
+      scripts: { test: "secret" },
+      dependencies: { vite: "5" },
+    });
+    writeFileSync(join(cwd, "package-lock.json"), "");
+    for (const dir of ["edge", "web"])
+      writeFileSync(join(cwd, dir, "package.json"), pkg);
+    commit();
+    const result = cli(cwd, "plan", "--detect", "--json");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).not.toContain("secret");
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      services: [
+        {
+          root: "edge",
+          kind: "worker",
+          setup: {
+            framework: "worker",
+            manager: null,
+            test: null,
+            review: ["worker-bindings"],
+          },
+        },
+        {
+          root: "web",
+          kind: "package",
+          setup: {
+            framework: "vite",
+            manager: null,
+            test: "test",
+            review: ["package-manager", "build-script", "output"],
+          },
+        },
+      ],
+    });
   });
 });
