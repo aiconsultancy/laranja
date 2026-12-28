@@ -113,7 +113,10 @@ authorisation, so complete this check before staging the provider.
 ## Handover approval
 
 Import, Pause, Activate and Restore each need two people. The order names them.
-Agree the people before storing it, because any edit changes its digest.
+Agree the people before storing it, because any edit changes its digest. The
+example below is spaced for reading. Store the exact compact text that
+`JSON.stringify` writes. Any other form cannot be approved, because a repeated
+key could show the approver a different order from the one that runs.
 
 ~~~json
 {
@@ -162,15 +165,28 @@ approval with the order and the approver’s authority. It changes nothing else.
 It checks the approval before a step starts and again before each write.
 
 **If the approval reply is lost**, the approval may or may not be stored. No
-step has run. The same approver repeats the same request. A repeat also renews
-an approval that has expired. If repeats keep failing, check the approver’s
-login and grants, the rules and the order version. A damaged approval blocks
-its order, so store a new order.
+step has run. The same approver repeats the same request. A repeat replaces the
+stored approval, so it also renews one that has expired. If repeats keep
+failing, check the approver’s login and grants, the rules and the order version.
 
 **If an approval lapses during a step**, the step stops as it does when the
 operator loses access. The pilot may already be fenced with neither side able
-to write. Have the approver renew the same order, then have the operator repeat
-it.
+to write. If the requester or approver lost access, correct the rules first.
+Replace the Admin relay with the approval relay, have the approver renew the
+same order, then restore the Admin relay and have the operator repeat it.
+
+**The last check admits each write.** The rules and the release pointer are
+separate R2 objects. A revocation that lands while an admitted write is in
+flight cannot cancel it. Pause can then leave the pilot fenced with no writer.
+It cannot leave two. Before an urgent revocation, stop the relay and let
+outstanding requests finish.
+
+**While its approval is current, an order can be repeated.** Import compares
+the pilot again and can record a newer R2 version of the same pointer. That
+moves no writer, and Pause still needs its own approval. A completed step
+returns its original receipt while its target is still serving. Once the
+coordinator has settled a newer release, a repeated Activate is refused. That
+release needed the new writer epoch, so it already proves the step completed.
 
 **Arrange a backup approver before Pause.** Restore also needs a second person.
 Give the backup a verifier grant and an expiry that covers the whole window. If
@@ -218,8 +234,7 @@ with the reviewed pointer and expected writer and epoch. Import returns pilot
 at 1, Pause returns paused at 2 and Activate returns coordinator at 3. Restore
 returns pilot at the instruction epoch plus one. SQLite can commit Restore
 while R2 is still fenced. Reconcile both before retrying the same order.
-A receipt can
-be historical. Verify the fence, serving bytes and actual writer independently
+A receipt can be historical. Verify the fence, serving bytes and actual writer independently
 before proceeding. A missing or unexpected response means the outcome is
 unknown, including a failed recheck after a write. Reconcile before retrying
 the identical order while its approval is current. Never advance on a timeout
@@ -268,8 +283,8 @@ the check.
 An absent comparison is a point-in-time result. A request still in transit
 could arrive later. Keep the pilot as sole writer. Account for outstanding
 requests, verify the approved order and pilot again and obtain current
-authority and approval before any repeat. If the old controls have expired, use a fresh
-approved inspection window with the same exact order and nominated Admin.
+authority and approval before any repeat. If the old controls have expired, use
+a fresh approved inspection window with the same exact order and nominated Admin.
 Never revive expired grants. If the pilot or staged comparison differs,
 establish the current verified source and review a new Import order before
 replacing the staged comparison. Never infer absence from an error.

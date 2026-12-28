@@ -88,6 +88,11 @@ export const pilot = Effect.fnUntraced(function* (
   );
   yield* switchPilot(null, earlier);
 
+  const stageText = Effect.fnUntraced(function* (text: string) {
+    const control = yield* host.control;
+    yield* Effect.promise(() => control.put(scope + "/handover", text));
+    return createHash("sha256").update(text, "utf8").digest("hex");
+  });
   const stageOrder = Effect.fnUntraced(function* (
     instruction: unknown,
     target: typeof Target.Type,
@@ -98,13 +103,8 @@ export const pilot = Effect.fnUntraced(function* (
     }: { approval?: object | null; prefix?: string; suffix?: string } = {},
   ) {
     const order = { operator, instruction, target };
-    const text =
-      prefix +
-      (yield* encode(approval ? { ...order, approval } : order)) +
-      suffix;
-    const control = yield* host.control;
-    yield* Effect.promise(() => control.put(scope + "/handover", text));
-    return createHash("sha256").update(text, "utf8").digest("hex");
+    const text = yield* encode(approval ? { ...order, approval } : order);
+    return yield* stageText(prefix + text + suffix);
   });
   const call = Effect.fnUntraced(function* (
     path: HandoverPath,
@@ -165,6 +165,7 @@ export const pilot = Effect.fnUntraced(function* (
     stageBundle,
     switchPilot,
     stageOrder,
+    stageText,
     readRelease,
     records,
     submit: (who: string, ...pins: string[]) => call("/_handover", who, pins),

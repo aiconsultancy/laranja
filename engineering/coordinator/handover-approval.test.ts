@@ -390,13 +390,13 @@ test(
         });
         const first = yield* decide;
         yield* host.restart;
-        expect(yield* decide).toMatchObject({
-          approvedAt: first.approvedAt,
-          authority: { policyVersion: first.authority.policyVersion },
-        });
+        const repeated = yield* decide;
+        expect(repeated.approvedAt).toBeGreaterThan(first.approvedAt);
+        expect(repeated.authority.policyVersion).toBe(
+          first.authority.policyVersion,
+        );
         yield* configure(staffed);
         const renewed = yield* decide;
-        expect(renewed.approvedAt).toBe(first.approvedAt);
         expect(renewed.authority.policyVersion).not.toBe(
           first.authority.policyVersion,
         );
@@ -414,6 +414,23 @@ test(
         const { policy } = staffed;
         yield* site.importPilot;
         yield* expectRefused(yield* stage(pause, null), [approver, operator]);
+        // The approver must be able to trust the text. Refuse a repeated key
+        // whose first value is not the one that would run.
+        const order = { operator, instruction: pause, target: site.earlier };
+        const { approve, snapshot, submit } = site;
+        const text = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )({ ...order, approval: parties });
+        for (const unclear of [
+          text + "\n",
+          text.replace('"instruction":', '"instruction":null,"instruction":'),
+        ]) {
+          const pin = yield* site.stageText(unclear);
+          const before = yield* snapshot;
+          expect((yield* approve(pin)).status).toBe(409);
+          expect((yield* submit(operator, pin)).status).toBe(403);
+          expect(yield* snapshot).toEqual(before);
+        }
         // Naming an approver, or a decision by anybody else, is not approval.
         yield* expectRefused(yield* stage(pause), [
           operator,
@@ -592,28 +609,29 @@ test(
         expect(yield* readRelease).toEqual(fence);
         yield* submitDuring(yield* stage(activate), "expire");
 
-        // A damaged approval blocks its order. A new one can name the backup.
         const restorePaused = { ...restore, epoch: 2 };
-        const blocked = yield* stage(restorePaused);
-        yield* submitDuring(blocked, "corrupt");
-        expect((yield* approve(blocked)).status).toBe(409);
+        yield* submitDuring(yield* stage(restorePaused), "corrupt");
         expect(yield* readRelease).toEqual(fence);
-        const finish = site.run(
-          restorePaused,
-          { epoch: 3, writer: "pilot", pointer: first },
-          { requester, approver: backup },
+        // A new order can name the backup approver. Its approval lapses after
+        // Restore commits to SQLite and before it reopens the pilot in R2.
+        const covered = { requester, approver: backup };
+        const reopening = yield* stage(restorePaused, covered);
+        expect((yield* approve(reopening, backup)).status).toBe(200);
+        yield* put(fault, "expire-reopening");
+        expect((yield* submit(operator, reopening)).status).toBe(403);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(fault));
+        const reopened = { epoch: 3, writer: "pilot", pointer: first };
+        const committed = yield* snapshot;
+        expect(committed.storage["handover:fence"]).toMatchObject({
+          epoch: reopened.epoch,
+        });
+        expect(yield* readRelease).toEqual(fence);
+        expect((yield* submit(operator, reopening)).status).toBe(403);
+        expect(yield* site.run(restorePaused, reopened, covered)).toBe(
+          reopening,
         );
-        const restored = yield* finish;
-        const desired = site.bytes + "\n";
-        expect((yield* readRelease).text).toBe(desired);
-
-        // Reconstruct Restore after its SQLite commit and before its R2 write.
-        const reopened = yield* host.bucket;
-        yield* Effect.promise(() => reopened.put("release", marker));
-        yield* submitDuring(restored, "expire", backup);
-        expect((yield* readRelease).text).toBe(marker);
-        expect(yield* finish).toBe(restored);
-        expect((yield* readRelease).text).toBe(desired);
+        expect((yield* readRelease).text).toBe(site.bytes + "\n");
       }),
     ),
   30_000,

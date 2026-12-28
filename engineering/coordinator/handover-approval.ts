@@ -57,6 +57,12 @@ const strict = { onExcessProperty: "error" } as const;
 const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), strict);
 const decodeApproval = Schema.decodeUnknownOption(HandoverApproval, strict);
 const sameOrder = Schema.toEquivalence(Order);
+const Json = Schema.fromJsonString(Schema.Unknown);
+const canonical = (text: string) =>
+  Schema.decodeEffect(Json)(text).pipe(
+    Effect.flatMap(Schema.encodeEffect(Json)),
+    Effect.mapError(conflict),
+  );
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
   "handover:approval:" + digest;
@@ -96,7 +102,7 @@ export const checkedOrder = Effect.fnUntraced(function* (
       return yield* Effect.fail(conflict());
     return yield* current(bindings.CONTROL, session);
   });
-  return { scope, digest, order, session, recheck };
+  return { scope, digest, order, text: record.text, session, recheck };
 });
 
 function partiesGranted(
@@ -117,29 +123,18 @@ function partiesGranted(
   );
 }
 
-// Returns undefined when no approval exists and null when one is unusable.
-function savedApproval(
-  kv: ReadStore,
-  { digest, order }: Pick<CheckedOrder, "digest" | "order">,
-) {
-  const saved = kv.get(approvalKey(digest));
-  if (saved === undefined) return undefined;
-  const approval = Option.getOrNull(decodeApproval(saved));
-  return approval?.digest === digest &&
-    sameOrder(approval.order, order) &&
-    !approval.authority.delegation
-    ? approval
-    : null;
-}
-
 export function isApproved(
   kv: ReadStore,
   { digest, order, session: { rules, authority } }: CheckedOrder,
   now: number,
 ) {
-  const saved = savedApproval(kv, { digest, order });
+  const saved = Option.getOrUndefined(
+    decodeApproval(kv.get(approvalKey(digest))),
+  );
   return (
-    !!saved &&
+    saved?.digest === digest &&
+    sameOrder(saved.order, order) &&
+    !saved.authority.delegation &&
     saved.authority.policyVersion === authority.policyVersion &&
     now < saved.authority.expires &&
     partiesGranted(rules, saved.order, now)
@@ -170,35 +165,34 @@ export const approvedOrder = Effect.fnUntraced(function* (
   };
 });
 
-// Records the caller's own decision and nothing else. A repeat keeps the first
-// approval time and renews the authority for the same order and approver.
+// Records the caller's own decision and nothing else. A repeat replaces the
+// record, so its time and authority always describe the same decision.
 export const approveOrder = Effect.fnUntraced(function* (
   ctx: Pick<DurableObjectState, "id"> & {
-    readonly storage: { readonly kv: Pick<SyncKvStorage, "get" | "put"> };
+    readonly storage: { readonly kv: Pick<SyncKvStorage, "put"> };
   },
   bindings: OrderBindings,
   request: Request,
 ) {
-  const { digest, order, session, recheck } = yield* checkedOrder(
+  const { digest, order, text, session, recheck } = yield* checkedOrder(
     ctx,
     bindings,
     request,
     "approver",
   );
   if (!Schema.is(ApprovedOrder)(order)) return deny();
-  const { kv } = ctx.storage;
-  const prior = savedApproval(kv, { digest, order });
-  if (prior === null) return conflict();
+  // Reject a repeated key, which could show the approver a different order.
+  if (text !== (yield* canonical(text))) return conflict();
   const now = yield* recheck;
   if (!partiesGranted(session.rules, order, now)) return deny();
   const { authority, principal } = session;
-  kv.put(
+  ctx.storage.kv.put(
     approvalKey(digest),
     HandoverApproval.make({
       digest,
       order,
       authority,
-      approvedAt: prior?.approvedAt ?? now,
+      approvedAt: now,
     }),
   );
   return Response.json(
