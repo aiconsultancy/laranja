@@ -77,7 +77,7 @@ const preview = Effect.fnUntraced(function* (mode: "sign-in" | "link") {
   });
   const stepThree = (token: string, current: Saved) => ({
     step: 3,
-    fields: current.fields,
+    fields: structuredClone(current.fields),
     finish: Effect.gen(function* () {
       const actor = yield* authenticate(token);
       const now = yield* DateTime.now;
@@ -183,7 +183,8 @@ for (const mode of ["sign-in", "link"] as const) {
       Effect.gen(function* () {
         const site = yield* preview(mode);
         const input = structuredClone(fields);
-        const { link } = yield* site.save(initial, input);
+        const { link, fields: returned } = yield* site.save(initial, input);
+        Object.assign(returned.stepTwo, { reminders: true });
         input.stepOne.displayName = "Changed locally";
         const restored = yield* site.resume(yield* anotherSession(), link);
         expect(restored.fields).toEqual(fields);
@@ -213,7 +214,9 @@ for (const mode of ["sign-in", "link"] as const) {
         expect(yield* refused(other.finish)).toBe(403);
         expect(yield* second.finish).toBe("complete");
         expect(yield* refused(second.finish)).toBe(403);
-        expect((yield* site.resume(initial, link)).fields).toEqual(fields);
+        const original = yield* site.resume(initial, link);
+        expect(original.fields).toEqual(fields);
+        expect(yield* original.finish).toBe("complete");
       }).pipe(Effect.provide(TestClock.layer())),
     ),
   );
@@ -335,5 +338,12 @@ test("a fresh link replaces the old link and two simultaneous uses restore once"
       ]);
       expect(yield* refused(site.resume(initial, link))).toBe(403);
       expect(yield* refused(site.resume(initial, null))).toBe(403);
+      const replacement = yield* site.save(initial, fields);
+      expect(replacement.link).not.toBeNull();
+      expect(replacement.link).not.toBe(link);
+      expect(yield* refused(site.resume(initial, link))).toBe(403);
+      const restored = yield* site.resume(initial, replacement.link);
+      expect(restored.fields).toEqual(fields);
+      expect(yield* restored.finish).toBe("complete");
     }).pipe(Effect.provide(TestClock.layer())),
   ));
