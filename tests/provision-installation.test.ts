@@ -172,6 +172,10 @@ test("do not serve after resource loss, Access drift or an inconsistent first-ow
       if (!invitation || !application)
         return yield* Effect.die("expected a pending invitation");
       const { reservation } = invitation;
+      const overlong = {
+        ...reservation,
+        expiresAt: reservation.openedAt + 601,
+      };
       const { ingress } = inventory(plan);
       const live = current.resources;
       const drift = (
@@ -204,6 +208,13 @@ test("do not serve after resource loss, Access drift or an inconsistent first-ow
         drift({ hostnameBinding: null }),
         drift({ project: null }),
         drift({ stores: "d".repeat(64) }),
+        tamper({
+          invitation: {
+            ...invitation,
+            reservation: overlong,
+            record: { state: "pending", reservation: overlong },
+          },
+        }),
         tamper({ checkpoint: null }),
         tamper({ application: null }),
         tamper({ invitation: null }),
@@ -408,3 +419,52 @@ test("the pending reservation uses the actual verified Access application on res
       expect(resume.writes).not.toContain("protect");
     }),
   ));
+
+for (const [field, update] of [
+  [
+    "expiry",
+    `data = json_set(data,
+    '$.control.invitation.reservation.expiresAt', 1800000550,
+    '$.control.invitation.record.reservation.expiresAt', 1800000550)`,
+  ],
+  ["clock", "greatest = 1800000001"],
+  [
+    "pending state",
+    "data = json_set(data, '$.control.invitation.record.state', 'revoked')",
+  ],
+] as const)
+  test(
+    "a schema-valid change to the seed " +
+      field +
+      " freezes before its checkpoint",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const run = install(yield* initial);
+          const held = operator(db, { stopAfter: "record-project" });
+          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+          db.run(`CREATE TRIGGER alter_seed AFTER UPDATE OF data ON installation
+        WHEN OLD.greatest IS NULL AND NEW.greatest IS NOT NULL
+        BEGIN UPDATE installation SET ${update}; END`);
+          const rejected = operator(db);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer))))
+              .reason,
+          ).toBe("evidence");
+          expect(rejected.writes).toEqual([]);
+          const written = load(db);
+          expect(written.control.invitation).not.toBeNull();
+          expect(written.control.checkpoint?.through).toBe("project");
+          expect(written.inventory.resources.gateway?.state).toBe("staged");
+          using reopened = Database.deserialize(db.serialize());
+          reopened.run("DROP TRIGGER alter_seed");
+          const retry = operator(reopened);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
+          ).toBe("evidence");
+          expect(retry.writes).toEqual([]);
+          expect(load(reopened)).toEqual(written);
+        }),
+      ),
+  );

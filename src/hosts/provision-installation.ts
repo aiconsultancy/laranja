@@ -33,6 +33,9 @@ const Checkpoint = Schema.Struct({
   through: Schema.Literals(steps),
 });
 
+// Offline installer ceiling. A live adapter needs a reviewed lifetime policy.
+export const maxInstallationInvitationSeconds = 600;
+
 // Stored outside the workload. The Access receipt and original invitation
 // come from the operator, independently of the observed resource inventory.
 export const ProvisioningState = Schema.Struct({
@@ -61,12 +64,13 @@ type Write =
 // If atomicity is uncertain, freeze the installation for reconciliation.
 // Read the invitation record at firstOwnerKey. Use the same durable clock
 // as InvitationTime for greatestSecond. A concurrent advance conflicts.
-// Validate the whole seed, prepare the mutation and recheck all pins before
-// calling ready once at submission under the installation lock. Preserve
-// clock advances even on a later failure. Once seeded, establish a durable
-// stop before sampling and verify each advance. Submit synchronously on success without
-// further preparation. Keep the stop until readback proves the result and
-// clock agree. An uncertain reply requires independent reconciliation.
+// Prepare the mutation and recheck all pins before calling ready once at
+// submission under the installation lock. Submit immediately on success.
+// Establish a durable stop before seeding and before each guarded sample.
+// Verify the exact seed and every advance. Preserve advances even on failure.
+// Keep the stop until readback proves the result and clock agree. A missing
+// record or clock freezes both paths. InvitationTime.exclusive must honour
+// this stop even if the journal already shows completion.
 export class InstallationOperator extends Context.Service<
   InstallationOperator,
   {
@@ -116,6 +120,7 @@ function identityMatches(
       expiresAt,
     }) ||
     !sameReservation(reservation, record.reservation) ||
+    expiresAt - openedAt > maxInstallationInvitationSeconds ||
     greatestSecond < openedAt
   )
     return false;
@@ -184,6 +189,7 @@ const submit = Effect.fnUntraced(function* (
   let open = true;
   let refusal: OwnerClaimError | undefined;
   let approved = false;
+  // A failed confirmation requires reconciliation even on guard refusal.
   const outcome = yield* Effect.suspend(() =>
     operator.apply(current, state, write, (advance) => {
       if (!open) return false;
@@ -198,7 +204,6 @@ const submit = Effect.fnUntraced(function* (
       return approved;
     }),
   ).pipe(
-    Effect.mapError((error) => refusal ?? error),
     Effect.ensuring(
       Effect.sync(() => {
         open = false;

@@ -13,6 +13,7 @@ import {
 } from "../src/hosts/installation.ts";
 import {
   InstallationOperator,
+  maxInstallationInvitationSeconds,
   ProvisioningState,
 } from "../src/hosts/provision-installation.ts";
 import {
@@ -35,7 +36,9 @@ const Snapshot = Schema.Struct({
   inventory: InstallationEvidence,
   control: ProvisioningState,
 });
-const decode = Schema.decodeOption(Schema.fromJsonString(Snapshot));
+const decode = Schema.decodeOption(Schema.fromJsonString(Snapshot), {
+  onExcessProperty: "error",
+});
 const encode = Schema.encodeOption(Schema.fromJsonString(Schema.Unknown));
 const sameInventory = Schema.toEquivalence(InstallationEvidence);
 const sameControl = Schema.toEquivalence(ProvisioningState);
@@ -52,13 +55,21 @@ export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
 }
 export function load(db: Database) {
   const row = db
-    .query<{ data: string }, []>(
-      `SELECT CASE WHEN greatest IS NULL THEN data
+    .query<{ data: string; greatest: number | null }, []>(
+      `SELECT greatest, CASE WHEN greatest IS NULL THEN data
       ELSE json_set(data, '${timePath}', greatest) END AS data FROM installation`,
     )
     .get();
   const result = decode(row?.data ?? "");
-  strictEqual(result._tag, "Some");
+  // json_set cannot attach a nested clock to a null invitation. Compare the
+  // separate column even when JSON decoding would accept a missing record.
+  if (
+    Option.isNone(result) ||
+    (result.value.control.invitation?.greatestSecond ?? null) !== row?.greatest
+  ) {
+    db.run("DELETE FROM dispatch_ready");
+    throw new Error("unconfirmed installation state");
+  }
   return result.value;
 }
 export function fresh() {
@@ -130,7 +141,7 @@ function change(
         provider,
         ownerPrincipal: evidence.access.ownerPrincipal,
         openedAt: now,
-        expiresAt: now + 600,
+        expiresAt: now + maxInstallationInvitationSeconds,
       };
       return {
         inventory: evidence,
@@ -213,12 +224,16 @@ function advance(
 function verifyState(
   db: Database,
   expected: typeof Snapshot.Type,
-  greatestSecond: typeof InvitationWatermark.Type,
+  greatestSecond: typeof InvitationWatermark.Type | undefined,
 ) {
   const persisted = load(db);
   const { control, inventory } = expected;
-  ok(control.invitation);
   ok(sameInventory(inventory, persisted.inventory));
+  if (greatestSecond === undefined) {
+    ok(sameControl(control, persisted.control));
+    return;
+  }
+  ok(control.invitation);
   ok(
     sameControl(
       { ...control, invitation: { ...control.invitation, greatestSecond } },
@@ -230,7 +245,7 @@ function verifyState(
 function confirm(
   db: Database,
   expected: typeof Snapshot.Type,
-  greatestSecond: typeof InvitationWatermark.Type,
+  greatestSecond: typeof InvitationWatermark.Type | undefined,
 ) {
   // Read back the complete result before restoring permission at commit.
   db.transaction(() => {
@@ -263,24 +278,23 @@ function dispatch(
       latest.inventory.resources.ingress !== null)
   )
     return false;
-  if (
-    prepared.seedAt !== undefined &&
-    prepared.seedAt !== Math.floor(clock.currentTimeMillisUnsafe() / 1000)
-  )
-    return false;
-  if (!control.invitation) {
+  if (!prepared.expected.control.invitation) {
     if (!ready(() => undefined)) return false;
     prepared.submit();
     return true;
   }
   strictEqual(db.run("DELETE FROM dispatch_ready WHERE id = 1").changes, 1);
   checkReady(db, false);
-  let greatest = control.invitation.greatestSecond;
+  let greatest = control.invitation?.greatestSecond;
   verifyState(db, latest, greatest);
-  const eligible = ready((second) => {
-    greatest = advance(db, latest, greatest, second);
-    return greatest;
-  });
+  const eligible =
+    ready((second) => {
+      if (greatest === undefined) return undefined;
+      greatest = advance(db, latest, greatest, second);
+      return greatest;
+    }) &&
+    (prepared.seedAt === undefined ||
+      prepared.seedAt === Math.floor(clock.currentTimeMillisUnsafe() / 1000));
   if (eligible) {
     try {
       prepared.submit();
