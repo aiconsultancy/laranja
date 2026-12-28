@@ -135,7 +135,7 @@ function select(
 function readWindow(watch: typeof Watch.Type, window: Window) {
   if (window.observer !== watch.observer || window.body.locked)
     return Effect.succeed(null);
-  return capture(window.body).pipe(
+  return capture(window.body, "route-window").pipe(
     Effect.map((snapshot) =>
       snapshot.capture === "rejected" ? null : snapshot,
     ),

@@ -333,6 +333,14 @@ test("reject malformed and overlapping intervals and hidden retries before a fin
     { records: null },
     { startedAt: now - 20, records: [extra(now - 20), ...routes.records] },
     { records: [extra(now - 11)] },
+    { records: [extra(now - 9)] },
+    {
+      startedAt: now - 20,
+      records: [
+        { ...extra(now - 20), route: "serving", release: target.serving },
+        ...routes.records,
+      ],
+    },
     { records: [{ ...extra(now - 10), release: target.serving }] },
   ]) {
     const invalid = {
@@ -374,3 +382,75 @@ test("an initial candidate can be watched without a serving release", () =>
       ).toMatchObject({ heartbeat: "invalid" });
     }).pipe(Effect.provide(TestClock.layer())),
   ));
+
+test("route comparisons require unambiguous raw JSON and a dedicated source", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const input = documentAt(now);
+      const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+      const compact = yield* encode(input);
+      const failures = yield* encode(
+        documentAt(now, failed).sources.routes.records,
+      );
+      const compare = (raw: string) =>
+        monitorRoutes(pins, pulse, [
+          { observer, body: new Blob([raw]).stream() },
+        ]);
+      expect(yield* compare(compact + "\n")).toMatchObject({
+        accepted: true,
+        recommendation: "none",
+      });
+      for (const raw of [
+        compact.replace('"records":', '"records":' + failures + ',"records":'),
+        " " + compact,
+        yield* encode({
+          ...input,
+          sources: {
+            ...input.sources,
+            currentLog: {
+              state: "captured",
+              startedAt: now,
+              completedAt: now - 1,
+              records: [],
+            },
+          },
+        }),
+      ])
+        expect(yield* compare(raw)).toMatchObject({
+          accepted: false,
+          progression: "hold",
+          recommendation: "check-windows",
+        });
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("capture intervals include both probes and start after the previous snapshot", async () => {
+  const interval = (at: number) => {
+    const input = documentAt(at);
+    const routes = input.sources.routes;
+    return {
+      ...input,
+      capturedAt: at + 10,
+      sources: {
+        routes: {
+          ...routes,
+          startedAt: at - 10,
+          completedAt: at + 5,
+          records: routes.records.map((record) =>
+            record.route === "serving" ? { ...record, at: at + 1 } : record,
+          ),
+        },
+      },
+    };
+  };
+  const last = interval(now - 10);
+  expect(await replay([interval(now - 31), last])).toMatchObject({
+    accepted: true,
+    recommendation: "none",
+  });
+  expect(await replay([interval(now - 28), last])).toMatchObject({
+    accepted: false,
+    progression: "hold",
+  });
+});

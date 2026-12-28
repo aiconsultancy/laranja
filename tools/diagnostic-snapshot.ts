@@ -481,6 +481,7 @@ const read = Effect.fn("DiagnosticSnapshot.read")(function* (
 
 export const capture = Effect.fn("DiagnosticSnapshot.capture")(function* (
   stream: ReadableStream<Uint8Array>,
+  format: "diagnostic" | "route-window" = "diagnostic",
 ) {
   const input = yield* read(stream).pipe(
     Effect.match({
@@ -490,10 +491,26 @@ export const capture = Effect.fn("DiagnosticSnapshot.capture")(function* (
     }),
   );
   if (typeof input === "string") return rejection(input);
-  const document = Option.flatMap(decodeUtf8(input), decodeJson);
-  return Option.isNone(document)
-    ? rejection("malformed")
-    : summarize(document.value);
+  const text = decodeUtf8(input);
+  if (Option.isNone(text)) return rejection("malformed");
+  const document = decodeJson(text.value);
+  if (Option.isNone(document)) return rejection("malformed");
+  if (format === "route-window") {
+    // Match the exact compact encoding so duplicate keys cannot hide a failure.
+    const compact = yield* encodeJson(document.value).pipe(Effect.option);
+    if (
+      Option.isNone(compact) ||
+      (text.value !== compact.value && text.value !== compact.value + "\n")
+    )
+      return rejection("malformed");
+    const envelope = decodeEnvelope(document.value);
+    if (
+      Option.isNone(envelope) ||
+      Object.keys(envelope.value.sources).some((name) => name !== "routes")
+    )
+      return rejection("malformed");
+  }
+  return summarize(document.value);
 });
 
 const main = Effect.gen(function* () {
