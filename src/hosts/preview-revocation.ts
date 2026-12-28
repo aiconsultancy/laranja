@@ -180,8 +180,8 @@ const accessDenial = {
   decision: Schema.Literal("access-denied"),
 };
 const anonymous = denied({ ...accessDenial, actor: Schema.Null });
-// Only Worker identities reach the protected resource. A client session
-// does not become an API grant even when its preview is still open.
+// Anonymous callers and client sessions have no direct API grant,
+// even while the preview is open.
 const apiAccess = { ...apiTarget, decision: Schema.Literal("access-denied") };
 const clientProbes = {
   anonymousApi: denied({ ...apiAccess, actor: Schema.Null }),

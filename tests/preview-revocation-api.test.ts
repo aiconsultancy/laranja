@@ -56,3 +56,58 @@ test("require the direct API to deny anonymous and client GET and PUT even befor
       }
     }),
   ));
+
+test("bind API reads to the baseline before PUTs and to continuous controls after revocation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const role of ["clientApi", "anonymousApi"] as const) {
+        const { before, beforeRemoval, afterReplacement } = trace;
+        const latest = afterReplacement[role];
+        const at = afterReplacement.replacementControl.startedAt;
+        const collision = {
+          ...afterReplacement,
+          [role]: { ...latest, write: { ...latest.write, completedAt: at } },
+          health: { ...afterReplacement.health, completedAt: at },
+          sibling: { ...afterReplacement.sibling, completedAt: at },
+          control: {
+            read: { ...afterReplacement.control.read, completedAt: at },
+            write: { ...afterReplacement.control.write, completedAt: at },
+          },
+        };
+        const overlap = {
+          ...before,
+          [role]: {
+            ...before[role],
+            read: {
+              ...before[role].read,
+              completedAt: before.originalSubject.write.startedAt,
+            },
+          },
+        };
+        const late = {
+          ...beforeRemoval,
+          health: {
+            ...beforeRemoval.health,
+            startedAt: beforeRemoval.startedAt + 1,
+          },
+          [role]: {
+            ...beforeRemoval[role],
+            read: {
+              ...beforeRemoval[role].read,
+              startedAt: beforeRemoval.startedAt,
+            },
+          },
+        };
+        for (const patch of [
+          { before: overlap },
+          { beforeRemoval: late },
+          { afterReplacement: collision },
+        ]) {
+          const denied = yield* Effect.flip(
+            assessPreviewRevocation(trial, { ...trace, ...patch }),
+          );
+          expect(denied.reason).toBe("timing");
+        }
+      }
+    }),
+  ));
