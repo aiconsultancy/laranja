@@ -11,6 +11,7 @@ import {
   type InstallationPlan,
 } from "../src/hosts/installation.ts";
 import {
+  InstallationOperator,
   type ProvisioningState,
   provisionInstallation,
 } from "../src/hosts/provision-installation.ts";
@@ -146,19 +147,6 @@ test("pin drift and ownership changes stop before provisioning, even at submissi
     }),
   ));
 
-test("independent readback catches a false success without a retry", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      using db = fresh();
-      const { writes, layer } = operator(db, { noOp: true });
-      const run = install(yield* initial);
-      expect((yield* Effect.flip(run.pipe(Effect.provide(layer)))).reason).toBe(
-        "conflict",
-      );
-      expect(writes).toEqual(["record-reserve"]);
-    }),
-  ));
-
 test("do not serve after resource loss, Access drift or an inconsistent first-owner store", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -217,7 +205,10 @@ test("do not serve after resource loss, Access drift or an inconsistent first-ow
         }),
         tamper({ checkpoint: null }),
         tamper({ application: null }),
-        tamper({ invitation: null }),
+        tamper({
+          checkpoint: null,
+          invitation: { ...invitation, greatestSecond: reservation.expiresAt },
+        }),
         tamper({ checkpoint: { plan, through: "stage" } }),
         tamper({
           invitation: {
@@ -262,6 +253,21 @@ test("do not serve after resource loss, Access drift or an inconsistent first-ow
       }
       save(db, { inventory: current, control });
       const valid = operator(db);
+      const unguarded = run.pipe(
+        Effect.provideService(
+          InstallationOperator,
+          InstallationOperator.of({
+            read: () => Effect.succeed(control),
+            apply: (_before, _state, _write, ready) =>
+              Effect.sync(() => {
+                expect(ready(() => undefined)).toBe(false);
+                return "applied" as const;
+              }),
+          }),
+        ),
+        Effect.provide(valid.layer),
+      );
+      expect((yield* Effect.flip(unguarded)).reason).toBe("evidence");
       yield* run.pipe(Effect.provide(valid.layer));
       expect(valid.writes).toEqual([
         "serve",
@@ -420,51 +426,71 @@ test("the pending reservation uses the actual verified Access application on res
     }),
   ));
 
-for (const [field, update] of [
+const changeSeed = (update: string) => `AFTER UPDATE OF data ON installation
+  WHEN OLD.greatest IS NULL AND NEW.greatest IS NOT NULL
+  BEGIN UPDATE installation SET ${update}; END`;
+const ignoreWrite =
+  "BEFORE UPDATE OF data ON installation BEGIN SELECT RAISE(IGNORE); END";
+for (const [failure, checkpoint, trigger] of [
   [
-    "expiry",
-    `data = json_set(data,
-    '$.control.invitation.reservation.expiresAt', 1800000550,
-    '$.control.invitation.record.reservation.expiresAt', 1800000550)`,
+    "changed Access audience",
+    "reserve",
+    `AFTER UPDATE OF data ON installation
+    WHEN json_type(OLD.data, '$.control.application') = 'null'
+    BEGIN UPDATE installation SET data = json_set(data,
+      '$.control.application.audience', '${"d".repeat(64)}',
+      '$.inventory.resources.ingress.application.audience', '${"d".repeat(64)}'); END`,
   ],
-  ["clock", "greatest = 1800000001"],
+  ["ignored protection", "reserve", ignoreWrite],
+  ["ignored seed", "project", ignoreWrite],
   [
-    "pending state",
-    "data = json_set(data, '$.control.invitation.record.state', 'revoked')",
+    "changed seed expiry",
+    "project",
+    changeSeed(`data = json_set(data,
+    '$.control.invitation.reservation.expiresAt', 1800000550,
+    '$.control.invitation.record.reservation.expiresAt', 1800000550)`),
+  ],
+  ["changed seed clock", "project", changeSeed("greatest = 1800000001")],
+  [
+    "changed pending state",
+    "project",
+    changeSeed(
+      "data = json_set(data, '$.control.invitation.record.state', 'revoked')",
+    ),
   ],
 ] as const)
-  test(
-    "a schema-valid change to the seed " +
-      field +
-      " freezes before its checkpoint",
-    () =>
-      Effect.runPromise(
-        Effect.gen(function* () {
-          using db = fresh();
-          const run = install(yield* initial);
-          const held = operator(db, { stopAfter: "record-project" });
-          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
-          db.run(`CREATE TRIGGER alter_seed AFTER UPDATE OF data ON installation
-        WHEN OLD.greatest IS NULL AND NEW.greatest IS NOT NULL
-        BEGIN UPDATE installation SET ${update}; END`);
-          const rejected = operator(db);
-          expect(
-            (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer))))
-              .reason,
-          ).toBe("evidence");
-          expect(rejected.writes).toEqual([]);
-          const written = load(db);
+  test(failure + " freezes before its checkpoint", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const run = install(yield* initial);
+        const held = operator(db, { stopAfter: "record-" + checkpoint });
+        yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+        db.run("CREATE TRIGGER alter_result " + trigger);
+        const rejected = operator(db);
+        expect(
+          (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer)))).reason,
+        ).toBe("evidence");
+        expect(rejected.writes).toEqual([]);
+        const written = load(db);
+        expect(written.control.checkpoint?.through).toBe(checkpoint);
+        expect(written.inventory.resources.gateway?.state).not.toBe("serving");
+        if (failure === "changed Access audience") {
+          expect(written.control.application?.audience).toMatch(/^d{64}$/);
+          expect(written.inventory.resources.ingress).toMatchObject({
+            application: written.control.application,
+          });
+        }
+        if (checkpoint === "project" && trigger !== ignoreWrite)
           expect(written.control.invitation).not.toBeNull();
-          expect(written.control.checkpoint?.through).toBe("project");
-          expect(written.inventory.resources.gateway?.state).toBe("staged");
-          using reopened = Database.deserialize(db.serialize());
-          reopened.run("DROP TRIGGER alter_seed");
-          const retry = operator(reopened);
-          expect(
-            (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
-          ).toBe("evidence");
-          expect(retry.writes).toEqual([]);
-          expect(load(reopened)).toEqual(written);
-        }),
-      ),
+        using reopened = Database.deserialize(db.serialize());
+        reopened.run("DROP TRIGGER alter_result");
+        const retry = operator(reopened);
+        expect(
+          (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
+        ).toBe("evidence");
+        expect(retry.writes).toEqual([]);
+        expect(load(reopened)).toEqual(written);
+      }),
+    ),
   );

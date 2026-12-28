@@ -141,6 +141,16 @@ test("invalid seed seconds and overflowing expiry leave the reservation retryabl
       ).toBe("conflict");
       expect(stale.writes).toEqual([]);
       expect(load(db)).toEqual(prior);
+      yield* clock.setTime(1_800_000_000_000);
+      db.run(`CREATE TRIGGER abort_seed BEFORE UPDATE ON installation
+        BEGIN SELECT RAISE(ABORT, 'seed aborted'); END`);
+      const aborted = operator(db);
+      expect(
+        (yield* Effect.flip(run.pipe(Effect.provide(aborted.layer)))).reason,
+      ).toBe("evidence");
+      expect(aborted.writes).toEqual([]);
+      expect(load(db)).toEqual(prior);
+      db.run("DROP TRIGGER abort_seed");
       using reopened = Database.deserialize(db.serialize());
       yield* clock.setTime(1_800_000_001_000);
       const resumed = operator(reopened);
@@ -175,8 +185,16 @@ test("an operator cannot skip, reuse or defer the submission guard", () =>
           ),
         );
       const omitted = run(() => Effect.succeed("applied"));
-      expect((yield* Effect.flip(omitted)).reason).toBe("conflict");
+      expect((yield* Effect.flip(omitted)).reason).toBe("evidence");
       expect(reads).toBe(1);
+      const noProgress = run((_before, _state, _write, ready) =>
+        Effect.sync(() => {
+          expect(ready(() => undefined)).toBe(true);
+          return "applied" as const;
+        }),
+      );
+      expect((yield* Effect.flip(noProgress)).reason).toBe("conflict");
+      expect(reads).toBe(3);
       const repeated = run((_before, _state, _write, ready) =>
         Effect.sync(() => {
           expect(ready(() => undefined)).toBe(true);
@@ -433,6 +451,10 @@ for (const {
 for (const [missing, update] of [
   ["invitation", "data = json_set(data, '$.control.invitation', NULL)"],
   ["clock", "greatest = NULL"],
+  [
+    "invitation and clock",
+    "data = json_set(data, '$.control.invitation', NULL), greatest = NULL",
+  ],
 ] as const)
   test(
     "loss of the " + missing + " before its checkpoint cannot allow reseeding",

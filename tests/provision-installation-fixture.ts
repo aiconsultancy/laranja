@@ -55,17 +55,24 @@ export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
 }
 export function load(db: Database) {
   const row = db
-    .query<{ data: string; greatest: number | null }, []>(
-      `SELECT greatest, CASE WHEN greatest IS NULL THEN data
+    .query<
+      { data: string; greatest: number | null; seeded: number | null },
+      []
+    >(
+      `SELECT greatest, (SELECT seeded FROM dispatch_ready WHERE id = 1) AS seeded,
+      CASE WHEN greatest IS NULL THEN data
       ELSE json_set(data, '${timePath}', greatest) END AS data FROM installation`,
     )
     .get();
   const result = decode(row?.data ?? "");
-  // json_set cannot attach a nested clock to a null invitation. Compare the
-  // separate column even when JSON decoding would accept a missing record.
+  // A null invitation cannot absorb a nested clock. The independent journal
+  // also records whether the pair must exist, even before its checkpoint.
   if (
     Option.isNone(result) ||
-    (result.value.control.invitation?.greatestSecond ?? null) !== row?.greatest
+    (result.value.control.invitation?.greatestSecond ?? null) !==
+      row?.greatest ||
+    (row.seeded !== null &&
+      row.seeded !== Number(result.value.control.invitation !== null))
   ) {
     db.run("DELETE FROM dispatch_ready");
     throw new Error("unconfirmed installation state");
@@ -77,8 +84,10 @@ export function fresh() {
   db.run(
     `CREATE TABLE installation (data TEXT NOT NULL CHECK(json_type(data, '${timePath}') IS NULL), greatest INTEGER)`,
   );
-  db.run("CREATE TABLE dispatch_ready (id INTEGER PRIMARY KEY CHECK(id = 1))");
-  db.run("INSERT INTO dispatch_ready VALUES (1)");
+  db.run(`CREATE TABLE dispatch_ready (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    seeded INTEGER NOT NULL CHECK(seeded IN (0, 1)))`);
+  db.run("INSERT INTO dispatch_ready VALUES (1, 0)");
   db.run("INSERT INTO installation (data) VALUES ('{}')");
   save(db, {
     inventory: empty,
@@ -170,7 +179,7 @@ const encodeChecked = Schema.encodeOption(Schema.fromJsonString(Snapshot));
 
 // Prepare and validate every byte before the last clock check. Once a clock
 // exists, the prepared update preserves its live value inside SQLite.
-function prepare(db: Database, args: Apply, clock: Clock.Clock, noOp: boolean) {
+function prepare(db: Database, args: Apply, clock: Clock.Clock) {
   const [, control] = args;
   const updated = checked(change(args, clock));
   strictEqual(updated._tag, "Some");
@@ -190,7 +199,7 @@ function prepare(db: Database, args: Apply, clock: Clock.Clock, noOp: boolean) {
   return {
     seedAt,
     expected: updated.value,
-    submit: noOp ? () => undefined : submit,
+    submit,
   };
 }
 
@@ -249,7 +258,11 @@ function confirm(
 ) {
   // Read back the complete result before restoring permission at commit.
   db.transaction(() => {
-    strictEqual(db.run("INSERT INTO dispatch_ready VALUES (1)").changes, 1);
+    const seeded = Number(expected.control.invitation !== null);
+    strictEqual(
+      db.run("INSERT INTO dispatch_ready VALUES (1, ?)", [seeded]).changes,
+      1,
+    );
     checkReady(db, true);
     verifyState(db, expected, greatestSecond);
   })();
@@ -278,11 +291,6 @@ function dispatch(
       latest.inventory.resources.ingress !== null)
   )
     return false;
-  if (!prepared.expected.control.invitation) {
-    if (!ready(() => undefined)) return false;
-    prepared.submit();
-    return true;
-  }
   strictEqual(db.run("DELETE FROM dispatch_ready WHERE id = 1").changes, 1);
   checkReady(db, false);
   let greatest = control.invitation?.greatestSecond;
@@ -315,7 +323,6 @@ export function operator(
     readonly afterPrepare?: Effect.Effect<void>;
     readonly release?: typeof pin;
     readonly measure?: () => typeof pin;
-    readonly noOp?: boolean;
   } = {},
 ) {
   const writes: string[] = [];
@@ -358,7 +365,7 @@ export function operator(
                 ? "record-" + write.next.through
                 : write.resource;
             const prepared = yield* Effect.try({
-              try: () => prepare(db, args, clock, options.noOp ?? false),
+              try: () => prepare(db, args, clock),
               catch: () => InstallationError.make({ reason: "evidence" }),
             });
             if (options.afterPrepare) yield* options.afterPrepare;

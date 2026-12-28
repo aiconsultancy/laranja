@@ -139,6 +139,8 @@ export class InstallationError extends Schema.TaggedError<InstallationError>()(
   },
 ) {}
 
+// A provisioning adapter must refuse reads while the operator journal is
+// frozen, even if the inventory appears complete.
 export class InstallationReader extends Context.Service<
   InstallationReader,
   {

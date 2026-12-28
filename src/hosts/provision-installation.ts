@@ -65,12 +65,14 @@ type Write =
 // Read the invitation record at firstOwnerKey. Use the same durable clock
 // as InvitationTime for greatestSecond. A concurrent advance conflicts.
 // Prepare the mutation and recheck all pins before calling ready once at
-// submission under the installation lock. Submit immediately on success.
-// Establish a durable stop before seeding and before each guarded sample.
-// Verify the exact seed and every advance. Preserve advances even on failure.
-// Keep the stop until readback proves the result and clock agree. A missing
-// record or clock freezes both paths. InvitationTime.exclusive must honour
-// this stop even if the journal already shows completion.
+// submission under the installation lock. Validate the seed against the
+// 600-second ceiling and recheck its opening second at dispatch. Submit
+// immediately on success. Preserve clock advances even on failure.
+// Establish a durable stop before every mutation and guarded clock sample.
+// Restore readiness only on exact readback. Record seed existence outside
+// the invitation and clock so joint loss cannot reopen the window.
+// Both readers and InvitationTime.exclusive must refuse while frozen,
+// including after completion. Uncertain outcomes need reconciliation.
 export class InstallationOperator extends Context.Service<
   InstallationOperator,
   {
@@ -210,8 +212,12 @@ const submit = Effect.fnUntraced(function* (
       }),
     ),
   );
+  if (outcome === "applied") {
+    if (!approved) return yield* InstallationError.make({ reason: "evidence" });
+    return;
+  }
   if (refusal) return yield* refusal;
-  if (!approved || outcome !== "applied") return yield* conflict();
+  return yield* conflict();
 });
 
 export const provisionInstallation = Effect.fn("installation.provision")(
@@ -228,6 +234,8 @@ export const provisionInstallation = Effect.fn("installation.provision")(
         Effect.mapError(() => InstallationError.make({ reason: "evidence" })),
       );
       if (!identityMatches(current, state)) return yield* conflict();
+      const next = progress(current, state);
+      if (!next || next.rank <= previous) return yield* conflict();
       const invitation = state.invitation;
       if (
         invitation &&
@@ -236,8 +244,6 @@ export const provisionInstallation = Effect.fn("installation.provision")(
             invitation.greatestSecond >= invitation.reservation.expiresAt))
       )
         return yield* OwnerClaimError.make({ reason: "denied" });
-      const next = progress(current, state);
-      if (!next || next.rank <= previous) return yield* conflict();
       if (next.step === null)
         return InstallationInspection.make({
           ...current.target,
