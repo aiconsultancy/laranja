@@ -6,23 +6,23 @@ The protected watcher still builds the standard gateway and CLI with the three r
 
 Use a trusted Linux builder with Docker, the [pinned Bun version](../.bun-version) and a clean clone of the reviewed revision. Keep a separately reviewed CLI with these commands on the operator machine. Bootstrap that CLI under the existing root recipe before changing any pins. Never run candidate code as the recovery tool.
 
-The list of coordinator modules is compiled into the builder. When the coordinator has gained or lost a module since your trusted builder was made, `build-handover` stops with `Self-build failed`. Use the trusted builder to make its successor from the same reviewed revision first. Check the new CLI against the receipt before you run it.
+The list of coordinator modules is compiled into the builder, so an older one can leave out a new module or stage one that is no longer used. Always let the trusted builder make a CLI from the reviewed revision first, then prepare the archive with that CLI. Set `APPROVED_COMMIT` to the full reviewed commit and run the whole block. It stops before running the new CLI if its digest does not match the receipt.
 
 ~~~bash
-head=$(git rev-parse HEAD)
-receipt=$(laranja build-self "$head" --json)
-builder=$(jq -r .cliPath <<< "$receipt")
-echo "$(jq -r .cliDigest <<< "$receipt")  $builder" | sha256sum --check
+(
+  set -eu
+  archive=$(mktemp -d)
+  receipt=$(laranja build-self "$APPROVED_COMMIT" --json)
+  builder=$(jq -er .cliPath <<< "$receipt")
+  echo "$(jq -er .cliDigest <<< "$receipt")  $builder" | sha256sum -c -
+  "$builder" build-handover "$archive" "$APPROVED_COMMIT" > "$archive/receipt"
+  jq . <<< "$receipt"
+  jq .plan "$archive/receipt"
+  echo "Archive $archive"
+)
 ~~~
 
-Then prepare the archive. Run `laranja` instead of `"$builder"` if you did not need a successor. With a successor, the pilot’s `moduleDigest` and `cliDigest` in the plan must match its receipt.
-
-~~~bash
-head=$(git rev-parse HEAD)
-archive=$(mktemp -d)
-"$builder" build-handover "$archive" "$head" > "$archive/receipt"
-jq '.plan' "$archive/receipt"
-~~~
+The pilot’s `moduleDigest` and `cliDigest` in the plan must match the receipt printed above it. They differ only if the revision also changes the build image or commands. In that case run `build-self` with the verified new CLI and compare with that receipt instead.
 
 The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The builder rejects missing coordinator sources and any export other than `TrustedHost`. Keep both profiles under the private archive, separate from the watcher's live store.
 
