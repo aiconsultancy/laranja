@@ -52,6 +52,14 @@ The observation response contains the ten most recent incidents for this project
 
 One conditional write to the R2 journal under `observation-journals/` retains observations and incidents within the same project and Access application. The gateway checks the release immediately before writing. A failed generation check or conditional write leaves the committed evidence intact. If production advances after a measurement is accepted, the reply shows the new generation and the accepted sample remains in the previous generation’s evidence. If the reply is unavailable, reload before submitting another probe. Keep that prefix separate from temporary preview expiry rules. The previous `observations/` prefix held 60-second samples. After upgrading, run a fresh probe with the matching CLI and gateway release. This check is advisory. Recovery and traffic changes require the separate release controls.
 
+## Collect evidence on first failure
+
+Start containment independently. The [offline collector](../tools/collect-diagnostics.ts) takes the affected scope, candidate and serving release (or `null`). The caller triggers it once on first failure. Supply a `DiagnosticReader` with cancellable reads that return JSON arrays. Run `bun test tests/collect-diagnostics.test.ts` for a synthetic example.
+
+The collector requests the two logs, route checks, events, configuration changes, terminations, resource peaks, Worker errors and traces in parallel. Each read gets ten seconds and 6 KiB of UTF-8 before and after JSON encoding. A failed, malformed, oversized or timed-out read leaves a gap in the snapshot. An empty array records a successful read with no observations. The single-document command still expects the original five sources and reads any of the four additional sources present.
+
+Only retain the returned snapshot. It includes restart counts and termination reasons, CPU and memory peaks, Worker error categories, and span types, durations and outcomes. HTTP spans add status and a fixed excerpt classification. As with logs, the raw text never appears. Keep both captures and collector inputs private. The fixtures simulate source access. Hosted collection, retention and incident routing remain separate work.
+
 ## Review an offline failure snapshot
 
 Run `bun tools/diagnostic-snapshot.ts < input.json` with a scoped [fixture](../tests/diagnostic-snapshot.test.ts). Read `routeHistory.candidate` and `routeHistory.serving` separately, even when both share the same release. Each summary keeps the first and latest samples by measurement time, the count of accepted records including repeats, and the last reliable sample. These survive the 24-group limit on detailed observations. An absent serving release has a null history. An expected route with no accepted records has a zero count and null samples.
