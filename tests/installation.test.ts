@@ -23,7 +23,9 @@ export type InstallationContract = [
   Has<"InstallationPlan", Exclude<Inspection, { state: "installed" }>["plan"]>,
   Has<"ZoneId", Evidence["zone"]["id"]>,
   Has<"InstallationZone", Evidence["zone"]["name"]>,
-  Has<"InstallationAccessDigest", Evidence["access"]["policyDigest"]>,
+  Has<"AccessIssuer", Evidence["access"]["issuer"]>,
+  Has<"PrincipalId", Evidence["access"]["ownerPrincipal"]>,
+  Has<"InstallationAccessDigest", Evidence["access"]["intendedPolicyDigest"]>,
 ];
 
 const target: typeof InstallationTarget.Encoded = {
@@ -43,7 +45,8 @@ const access = {
   account: target.account,
   owner: target.owner,
   issuer: "https://example.cloudflareaccess.com",
-  policyDigest: "d".repeat(64),
+  ownerPrincipal: "user:owner-1",
+  intendedPolicyDigest: "d".repeat(64),
   eligible: true,
 } as const;
 const resources = {
@@ -62,6 +65,25 @@ const empty: typeof InstallationEvidence.Encoded = {
   journal: null,
   resources,
 };
+function inventory(plan: NonNullable<Evidence["journal"]>["plan"]) {
+  return {
+    ingress: {
+      plan,
+      state: "complete",
+      policyDigest: access.intendedPolicyDigest,
+    },
+    stores: plan,
+    coordinator: plan,
+    workflows: plan,
+    gateway: {
+      plan,
+      state: "serving",
+      allRoutesProtected: true,
+      alternateUrlsDenied: true,
+    },
+    project: plan,
+  } as const;
+}
 const reader = (evidence: unknown, release = pin) =>
   Layer.succeed(
     InstallationReader,
@@ -86,7 +108,7 @@ test("new, interrupted and completed inspections match the launcher contract", (
       const partial = {
         ...empty,
         journal: { phase: "reserved", plan },
-        resources: { ...resources, ingress: plan },
+        resources: { ...resources, ingress: { plan, state: "partial" } },
       };
       const resumed = yield* confirmInstallation(target, plan).pipe(
         Effect.provide(reader(partial)),
@@ -99,15 +121,27 @@ test("new, interrupted and completed inspections match the launcher contract", (
       const complete: typeof InstallationEvidence.Encoded = {
         ...empty,
         journal: { phase: "complete", plan },
-        resources: {
-          ingress: plan,
-          stores: plan,
-          coordinator: plan,
-          workflows: plan,
-          gateway: plan,
-          project: plan,
-        },
+        resources: inventory(plan),
       };
+      for (const progress of [resources, complete.resources]) {
+        expect(
+          (yield* inspect({ ...partial, resources: progress })).state,
+        ).toBe("partial");
+      }
+      for (const missing of Object.keys(complete.resources)) {
+        const incomplete = {
+          ...complete,
+          resources: { ...complete.resources, [missing]: null },
+        };
+        expect((yield* Effect.flip(inspect(incomplete))).reason).toBe(
+          "conflict",
+        );
+      }
+      const reassigned = {
+        ...complete,
+        access: { ...access, ownerPrincipal: "user:owner-2" },
+      };
+      expect((yield* Effect.flip(inspect(reassigned))).reason).toBe("conflict");
       const installed = yield* inspect(complete);
       expect(yield* encode(installed)).toEqual({
         ...target,
@@ -177,18 +211,20 @@ test("an unavailable or ambiguous inventory cannot establish absence", () =>
           Effect.provideService(InstallationReader, {
             pin,
             read: () =>
-              Effect.fail(InstallationError.make({ reason: "evidence" })),
+              Effect.fail(InstallationError.make({ reason: "conflict" })),
           }),
         ),
       );
-      expect(unavailable.reason).toBe("evidence");
+      expect(unavailable.reason).toBe("conflict");
       for (const bad of [
         { permissionsConfirmed: false },
         { zone: { ...zone, active: false } },
         { zone: { ...zone, id: "invalid" } },
         { zone: { ...zone, name: "-bad.org" } },
         { access: { ...access, eligible: false } },
-        { access: { ...access, policyDigest: "invalid" } },
+        { access: { ...access, intendedPolicyDigest: "invalid" } },
+        { access: { ...access, ownerPrincipal: "service:agent.access" } },
+        { access: { ...access, ownerPrincipal: undefined } },
         { resources: { ...resources, project: undefined } },
         { resources: { ...resources, stores: "foreign" } },
         { journal: { phase: "unknown" } },
@@ -216,15 +252,72 @@ test("refuses cross-target, foreign, unprotected and incomplete installations", 
         { zone: { ...zone, name: "ample.org" } },
         { access: { ...access, account: "b".repeat(32) } },
         { access: { ...access, owner: "other@example.org" } },
-        { resources: { ...resources, ingress: plan } },
+        { resources: { ...resources, ingress: inventory(plan).ingress } },
         { journal: { ...journal, plan: foreign } },
         { journal, resources: { ...resources, stores: foreign } },
-        { journal, resources: { ...resources, gateway: plan } },
+        { journal, access: { ...access, ownerPrincipal: "user:owner-2" } },
         { journal: { phase: "complete", plan } },
       ])
         expect((yield* Effect.flip(inspect({ ...empty, ...bad }))).reason).toBe(
           "conflict",
         );
+    }),
+  ));
+
+test("staged gateways have no routes and serving gateways need complete protected ingress", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const first = yield* inspect(empty);
+      expect(first.state).toBe("new");
+      if (first.state !== "new") return;
+      const { plan } = first;
+      const full = inventory(plan);
+      const staged = {
+        plan,
+        state: "staged",
+        noServingRoutes: true,
+        alternateUrlsDenied: true,
+      };
+      const pending = { plan, state: "partial" };
+      const reserved = { ...empty, journal: { phase: "reserved", plan } };
+      for (const ingress of [null, pending, full.ingress]) {
+        const current = yield* inspect({
+          ...reserved,
+          resources: { ...resources, ingress, gateway: staged },
+        });
+        expect(current.state).toBe("partial");
+      }
+      const completed = { ...empty, journal: { phase: "complete", plan } };
+      expect(
+        (yield* Effect.flip(
+          inspect({ ...completed, resources: { ...full, gateway: staged } }),
+        )).reason,
+      ).toBe("conflict");
+      for (const base of [reserved, completed]) {
+        for (const ingress of [
+          null,
+          pending,
+          { ...full.ingress, plan: "f".repeat(64) },
+          { ...full.ingress, policyDigest: "e".repeat(64) },
+        ]) {
+          const invalid = { ...base, resources: { ...full, ingress } };
+          expect((yield* Effect.flip(inspect(invalid))).reason).toBe(
+            "conflict",
+          );
+        }
+        for (const gateway of [
+          { ...staged, noServingRoutes: false },
+          { ...staged, alternateUrlsDenied: false },
+          { ...full.gateway, allRoutesProtected: false },
+          { ...full.gateway, alternateUrlsDenied: false },
+          { ...full.gateway, alternateUrlsDenied: undefined },
+        ]) {
+          const invalid = { ...base, resources: { ...full, gateway } };
+          expect((yield* Effect.flip(inspect(invalid))).reason).toBe(
+            "evidence",
+          );
+        }
+      }
     }),
   ));
 
@@ -252,6 +345,11 @@ test("confirmation rechecks each immutable input and rejects stale plans", () =>
         [{ ...target, owner }, { ...empty, access: { ...access, owner } }, pin],
         [{ ...target, version }, empty, { ...pin, version }],
         [target, empty, { ...pin, cliDigest: "e".repeat(64) }],
+        [
+          target,
+          { ...empty, access: { ...access, ownerPrincipal: "user:owner-2" } },
+          pin,
+        ],
         [target, { ...empty, zone: { ...zone, id: account } }, pin],
         [target, { ...empty, zone: { ...zone, name: target.host } }, pin],
         [
@@ -264,7 +362,10 @@ test("confirmation rechecks each immutable input and rejects stale plans", () =>
         ],
         [
           target,
-          { ...empty, access: { ...access, policyDigest: "f".repeat(64) } },
+          {
+            ...empty,
+            access: { ...access, intendedPolicyDigest: "f".repeat(64) },
+          },
           pin,
         ],
       ] as const) {

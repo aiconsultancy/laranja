@@ -1,6 +1,6 @@
 import { Context, Effect, Schema } from "effect";
 
-import { Policy } from "./access.ts";
+import { Policy, Principal } from "./access.ts";
 import { hash } from "./import-site.ts";
 import { account, ZoneId } from "./platform-receipts.ts";
 import { Origin } from "./release-origin.ts";
@@ -52,6 +52,31 @@ export const InstallationInspection = Schema.Union([
 // Only the trusted reader can supply the verified binary pin and cloud facts.
 // A null resource means confirmed absence. An inconclusive read must fail.
 const Pin = Schema.Struct({ version, cliDigest: CliDigest });
+const AccessDigest = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("InstallationAccessDigest"));
+const Ingress = Schema.Union([
+  Schema.Struct({ plan: Plan, state: Schema.Literal("partial") }),
+  Schema.Struct({
+    plan: Plan,
+    state: Schema.Literal("complete"),
+    policyDigest: AccessDigest,
+  }),
+]);
+const Gateway = Schema.Union([
+  Schema.Struct({
+    plan: Plan,
+    state: Schema.Literal("staged"),
+    noServingRoutes: Schema.Literal(true),
+    alternateUrlsDenied: Schema.Literal(true),
+  }),
+  Schema.Struct({
+    plan: Plan,
+    state: Schema.Literal("serving"),
+    allRoutesProtected: Schema.Literal(true),
+    alternateUrlsDenied: Schema.Literal(true),
+  }),
+]);
 export const InstallationEvidence = Schema.Struct({
   host,
   zone: Schema.Struct({
@@ -66,9 +91,9 @@ export const InstallationEvidence = Schema.Struct({
     account,
     issuer: Policy.fields.issuer,
     owner,
-    policyDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
-      Schema.brand("InstallationAccessDigest"),
-    ),
+    // Independently resolved user:<subject> for this issuer and owner address.
+    ownerPrincipal: Principal.check(Schema.isPattern(/^user:/)),
+    intendedPolicyDigest: AccessDigest,
     eligible: Schema.Literal(true),
   }),
   permissionsConfirmed: Schema.Literal(true),
@@ -79,11 +104,11 @@ export const InstallationEvidence = Schema.Struct({
     }),
   ),
   resources: Schema.Struct({
-    ingress: Schema.NullOr(Plan),
+    ingress: Schema.NullOr(Ingress),
     stores: Schema.NullOr(Plan),
     coordinator: Schema.NullOr(Plan),
     workflows: Schema.NullOr(Plan),
-    gateway: Schema.NullOr(Plan),
+    gateway: Schema.NullOr(Gateway),
     project: Schema.NullOr(Plan),
   }),
 });
@@ -115,20 +140,33 @@ const strict = { onExcessProperty: "error" } as const;
 const refuse = (reason: InstallationError["reason"]) =>
   InstallationError.make({ reason });
 
+function safeIngress({ resources, access }: typeof InstallationEvidence.Type) {
+  const { gateway, ingress } = resources;
+  if (ingress?.state === "complete")
+    return ingress.policyDigest === access.intendedPolicyDigest;
+  return gateway?.state !== "serving";
+}
+
 function stateOf(
-  { journal, resources }: typeof InstallationEvidence.Type,
+  evidence: typeof InstallationEvidence.Type,
   plan: typeof Plan.Type,
 ) {
-  const entries = Object.values(resources);
+  const { journal, resources } = evidence;
+  const entries = Object.values(resources).map((resource) =>
+    typeof resource === "string" ? resource : (resource?.plan ?? null),
+  );
   if (!journal) return entries.every((entry) => entry === null) ? "new" : null;
   if (
     journal.plan !== plan ||
-    entries.some((entry) => entry !== null && entry !== plan)
+    entries.some((entry) => entry !== null && entry !== plan) ||
+    !safeIngress(evidence)
   )
     return null;
-  if (resources.gateway && !resources.ingress) return null;
   if (journal.phase === "reserved") return "partial";
-  return entries.every((entry) => entry === plan) ? "installed" : null;
+  return resources.gateway?.state === "serving" &&
+    entries.every((entry) => entry === plan)
+    ? "installed"
+    : null;
 }
 
 export const inspectInstallation = Effect.fn("installation.inspect")(function* (
@@ -143,12 +181,11 @@ export const inspectInstallation = Effect.fn("installation.inspect")(function* (
     Effect.mapError(() => refuse("release")),
   );
   if (target.version !== pin.version) return yield* refuse("release");
-  const evidence = yield* reader.read(target).pipe(
-    Effect.flatMap((raw) =>
-      Schema.decodeUnknownEffect(InstallationEvidence)(raw, strict),
-    ),
-    Effect.mapError(() => refuse("evidence")),
-  );
+  const raw = yield* reader.read(target);
+  const evidence = yield* Schema.decodeUnknownEffect(InstallationEvidence)(
+    raw,
+    strict,
+  ).pipe(Effect.mapError(() => refuse("evidence")));
   const { zone, access } = evidence;
   if (
     zone.account !== target.account ||
@@ -173,7 +210,8 @@ export const inspectInstallation = Effect.fn("installation.inspect")(function* (
         zone.id,
         zone.name,
         access.issuer,
-        access.policyDigest,
+        access.ownerPrincipal,
+        access.intendedPolicyDigest,
       ].join("\0"),
     ),
   );
