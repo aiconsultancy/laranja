@@ -19,6 +19,7 @@ export type Contract = [
   Has<"CandidateGeneration", Trial["retired"]["generation"]>,
   Has<"WorkerPreviewId", Trial["retired"]["previewId"]>,
   Has<"PreviewApiOrigin", Trial["apiOrigin"]>,
+  Has<"PreviewStoreId", Trial["retired"]["storeId"]>,
   Has<"PreviewBackendId", Trial["retired"]["backend"]>,
   Has<"PreviewDataDigest", Trial["sibling"]["dataDigest"]>,
   Has<"RevocationTrialId", Trial["context"]["run"]>,
@@ -121,6 +122,8 @@ test("validate the independently supplied registration before judging any eviden
         { sibling: { ...sibling, dataDigest: "short" } },
         { sibling: { ...sibling, candidateId: retired.candidateId } },
         { sibling: { ...sibling, backend: retired.backend } },
+        { sibling: { ...sibling, storeId: retired.storeId } },
+        { retired: { ...retired, storeId: "" } },
         { sibling: { ...sibling, previewId: retired.previewId } },
         { sibling: { ...sibling, dataDigest: retired.dataDigest } },
         { sibling: { ...sibling, origin: routes[1].origin } },
@@ -177,7 +180,7 @@ test("prove the prior session worked on every route before revoking its access",
           { target: { ...first[method].target, path: "/other" } },
         ]) {
           const bad = { ...first, [method]: { ...first[method], ...patch } };
-          yield* refuse("coverage", {
+          yield* refuse("route" in patch ? "coverage" : "identity", {
             ...trace,
             before: { ...before, routes: [bad, ...rest] },
           });
@@ -216,6 +219,10 @@ test("confirm baseline reads return the retiring marker and authorised writes ta
           "timing",
         ],
         ["write", { mutationApplied: false }, "evidence"],
+        ["read", { storeId: sibling.storeId }, "evidence"],
+        ["write", { storeId: sibling.storeId }, "evidence"],
+        ["write", { outOfScopeMutations: true }, "evidence"],
+        ["write", { outOfScopeMutations: undefined }, "evidence"],
       ] as const) {
         const subject = before.originalSubject;
         yield* refuse(reason, {
@@ -247,6 +254,35 @@ const badDenials = [
   { mutationApplied: undefined },
 ];
 
+const badAccessDenials = [
+  ...badDenials,
+  { decision: undefined },
+  { decision: "grant-revoked" },
+];
+test("reject anonymous access and backend denials while the original grant is live", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { before } = trace;
+      for (const entry of before.routes) {
+        const { anonymous } = entry;
+        const rest = before.routes.filter((other) => other !== entry);
+        for (const key of ["read", "write"] as const) {
+          for (const bad of [...badAccessDenials, { status: 200 }]) {
+            const probe = { ...anonymous[key], ...bad };
+            const changed = {
+              ...entry,
+              anonymous: { ...anonymous, [key]: probe },
+            };
+            yield* refuse("evidence", {
+              ...trace,
+              before: { ...before, routes: [changed, ...rest] },
+            });
+          }
+        }
+      }
+    }),
+  ));
+
 test("every registered origin needs both clients denied throughout the trial", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -268,14 +304,14 @@ test("every registered origin needs both clients denied throughout the trial", (
                 ...rest,
               ];
               const probe = entry[client][key];
-              for (const patch of badDenials)
+              for (const patch of badAccessDenials)
                 yield* check(change({ ...probe, ...patch }), "evidence");
               yield* check(
                 change({
                   ...probe,
                   target: { ...probe.target, path: "/other" },
                 }),
-                "coverage",
+                "identity",
               );
               if (key === "write")
                 yield* check(
@@ -283,7 +319,7 @@ test("every registered origin needs both clients denied throughout the trial", (
                     ...probe,
                     target: { ...probe.target, bodyDigest: "8".repeat(64) },
                   }),
-                  "coverage",
+                  "identity",
                 );
               for (const status of [200, 302, 404, 503, undefined]) {
                 yield* check(change({ ...probe, status }), "evidence");
@@ -292,7 +328,7 @@ test("every registered origin needs both clients denied throughout the trial", (
                 change({ ...probe, route: { ...probe.route, generation: 3 } }),
                 "coverage",
               );
-              yield* check(change({ ...probe, run: controlRef }), "coverage");
+              yield* check(change({ ...probe, run: controlRef }), "identity");
               yield* check(
                 change({ ...probe, completedAt: current.completedAt + 1 }),
                 "timing",
@@ -309,7 +345,7 @@ test("every registered origin needs both clients denied throughout the trial", (
               if (client === "formerClient")
                 yield* check(
                   change({ ...probe, actor: controlRef }),
-                  "coverage",
+                  "identity",
                 );
             }
           }
@@ -389,6 +425,14 @@ test("bind health and every API read and write to the original backend and exact
               for (const patch of badDenials)
                 yield* check(alter(patch), "evidence");
             } else {
+              yield* check(alter({ storeId: sibling.storeId }), "evidence");
+              if (method === "write") {
+                yield* check(alter({ outOfScopeMutations: true }), "evidence");
+                yield* check(
+                  alter({ outOfScopeMutations: undefined }),
+                  "evidence",
+                );
+              }
               yield* check(
                 alter(
                   method === "read"
@@ -456,6 +500,41 @@ test("every denied operation needs verified healthy controls throughout its inte
             });
           }
         }
+      }
+    }),
+  ));
+
+test("identify the registered route or sibling on a failed session probe", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const round = trace.beforeRemoval;
+      const [entry, ...rest] = round.routes;
+      const formerClient = {
+        ...entry.formerClient,
+        write: { ...entry.formerClient.write, actor: controlRef },
+      };
+      for (const [patch, origin, method] of [
+        [
+          { routes: [{ ...entry, formerClient }, ...rest] },
+          routes[0].origin,
+          "PUT",
+        ],
+        [
+          { sibling: { ...round.sibling, actor: controlRef } },
+          sibling.origin,
+          "GET",
+        ],
+      ] as const) {
+        const error = yield* Effect.flip(
+          assessPreviewRevocation(trial, {
+            ...trace,
+            beforeRemoval: { ...round, ...patch },
+          }),
+        );
+        expect(error).toMatchObject({
+          reason: "identity",
+          edgeProbe: { phase: "beforeRemoval", origin, method },
+        });
       }
     }),
   ));
@@ -539,6 +618,7 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
         const { backend, previewId, dataDigest } = stack;
         for (const patch of [
           { backend },
+          { storeId: stack.storeId },
           { dataDigest },
           { previewId, subject: "worker:edge:preview:" + previewId },
         ]) {
@@ -552,6 +632,10 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
             reuse: { ...trace.reuse, ...readback },
             afterReplacement: {
               ...trace.afterReplacement,
+              replacementServing: {
+                ...trace.afterReplacement.replacementServing,
+                ...readback,
+              },
               replacementControl: {
                 ...trace.afterReplacement.replacementControl,
                 ...readback,
@@ -630,6 +714,10 @@ test("a replacement serving the retired write body fails even with new identitie
         reuse: { ...trace.reuse, dataDigest },
         afterReplacement: {
           ...trace.afterReplacement,
+          replacementServing: {
+            ...trace.afterReplacement.replacementServing,
+            dataDigest,
+          },
           replacementControl: {
             ...trace.afterReplacement.replacementControl,
             dataDigest,
@@ -800,6 +888,44 @@ test("bind baseline and surviving probes to the registered read, write, actor an
         write: { ...operations.write, path: "/other" },
       };
       yield* refuse("identity", trace, { ...trial, operations: changed });
+    }),
+  ));
+
+test("a hostname outage between successful replacement reads cannot establish denial", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const round = trace.afterReplacement;
+      const span = round.replacementServing;
+      const check = (
+        replacementServing: unknown,
+        reason: RevocationError["reason"],
+      ) =>
+        refuse(reason, {
+          ...trace,
+          afterReplacement: { ...round, replacementServing },
+        });
+      yield* check(undefined, "evidence");
+      yield* check({ ...span, verifiedThroughout: false }, "evidence");
+      yield* check({ ...span, status: 403 }, "evidence");
+      yield* check(
+        { ...span, completedAt: round.originalSubject.read.startedAt },
+        "timing",
+      );
+      yield* check(
+        { ...span, startedAt: round.originalSubject.write.completedAt },
+        "timing",
+      );
+      for (const patch of [
+        { run: controlRef },
+        { actor: sessionRef },
+        { storeId: sibling.storeId },
+        { origin: sibling.origin },
+        { previewId: retired.previewId },
+        { backend: sibling.backend },
+        { target: operations.health },
+        { dataDigest: sibling.dataDigest },
+      ])
+        yield* check({ ...span, ...patch }, "identity");
     }),
   ));
 

@@ -28,6 +28,7 @@ const retired = {
   generation: 2,
   previewId: "first",
   backend: "api-first",
+  storeId: "store-first",
   origin: "https://a.example.org",
   dataDigest: "1".repeat(64),
 };
@@ -36,6 +37,7 @@ const sibling = {
   generation: 1,
   previewId: "second",
   backend: "api-second",
+  storeId: "store-second",
   origin: "https://b.example.org",
   dataDigest: "2".repeat(64),
 };
@@ -96,8 +98,19 @@ const original = {
 };
 const allowed = <T>(probe: T, dataDigest: string) =>
   ({
-    read: { ...probe, target: operations.read, dataDigest },
-    write: { ...probe, target: operations.write, mutationApplied: true },
+    read: {
+      ...probe,
+      target: operations.read,
+      storeId: retired.storeId,
+      dataDigest,
+    },
+    write: {
+      ...probe,
+      target: operations.write,
+      storeId: retired.storeId,
+      mutationApplied: true,
+      outOfScopeMutations: false,
+    },
   }) as const;
 const baseline = <T>(probe: T) => {
   const pair = allowed(probe, retired.dataDigest);
@@ -122,19 +135,22 @@ const service = (offset: number) =>
   }) as const;
 const served = (offset: number) =>
   ({ ...sample(offset), actor: sessionRef, status: 200 }) as const;
+const blocked = {
+  run,
+  status: 403,
+  protectedDataDisclosed: false,
+  mutationApplied: false,
+} as const;
+const denied = <T>(probe: T) => ({
+  read: { ...blocked, ...probe, target: operations.read },
+  write: { ...blocked, ...probe, target: operations.write },
+});
+const access = { decision: "access-denied" } as const;
 const denial = (offset: number) => {
-  const block = {
-    run,
+  const period = {
     startedAt: start + offset + 2,
     completedAt: start + offset + 6,
-    status: 403,
-    protectedDataDisclosed: false,
-    mutationApplied: false,
-  } as const;
-  const denied = <T>(probe: T) => ({
-    read: { ...block, ...probe, target: operations.read },
-    write: { ...block, ...probe, target: operations.write },
-  });
+  };
   return {
     ...window(offset),
     sibling: {
@@ -146,14 +162,15 @@ const denial = (offset: number) => {
     health: { ...service(offset), target: operations.health },
     control: allowed(service(offset), operations.write.bodyDigest),
     originalSubject: denied({
+      ...period,
       apiOrigin,
       backend: retired.backend,
       actor: assertionRef,
       decision: "grant-revoked",
     } as const),
     routes: Array.map(routes, (route) => ({
-      anonymous: denied({ route, actor: null }),
-      formerClient: denied({ route, actor: sessionRef }),
+      anonymous: denied({ ...access, ...period, route, actor: null }),
+      formerClient: denied({ ...access, ...period, route, actor: sessionRef }),
     })),
   };
 };
@@ -161,6 +178,7 @@ const replacement = {
   origin: retired.origin,
   previewId: "third",
   backend: "api-third",
+  storeId: "store-third",
   dataDigest: "6".repeat(64),
 };
 const event = { run, previewId: retired.previewId };
@@ -196,9 +214,16 @@ export const trace = {
       actor: assertionRef,
       backend: retired.backend,
     }),
-    routes: Array.map(routes, (route) =>
-      baseline({ ...served(0), startedAt: start + 2, route }),
-    ),
+    routes: Array.map(routes, (route) => {
+      const pair = denied({ ...access, route, actor: null, ...window(0) });
+      return {
+        ...baseline({ ...served(0), startedAt: start + 2, route }),
+        anonymous: {
+          read: { ...pair.read, completedAt: start + 1 },
+          write: { ...pair.write, startedAt: start + 2 },
+        },
+      };
+    }),
   },
   revocation: {
     run,
@@ -233,6 +258,11 @@ export const trace = {
   afterReplacement: {
     ...denial(90),
     completedAt: start + 100,
+    replacementServing: {
+      ...readback(90),
+      completedAt: start + 100,
+      verifiedThroughout: true,
+    },
     replacementControl: {
       ...readback(90),
       startedAt: start + 99,
