@@ -11,6 +11,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { Schema } from "effect";
+
+import { DetectedPlan } from "../src/hosts/managed-discovery.ts";
+
 const env = {
   PATH: process.env["PATH"],
   GIT_CONFIG_NOSYSTEM: "1",
@@ -323,5 +327,154 @@ test("the handover commands require an exact revision or approval and a private 
     const missing = cli(cwd, "verify-recovery", dir, "0".repeat(64));
     expect(missing.exitCode).toBe(1);
     expect(missing.stdout.toString()).toBe("");
+  });
+});
+
+test("opt-in discovery reports only known script names from committed regular files", () => {
+  checkout((cwd, commit) => {
+    mkdirSync(join(cwd, "site"));
+    writeFileSync(join(cwd, "site/index.html"), "static");
+    writeFileSync(
+      join(cwd, "web/package.json"),
+      JSON.stringify({
+        scripts: { build: "vite build", test: "echo private-command; exit 1" },
+        devDependencies: { vite: "private-version" },
+        packageManager: "bun@1.5.0",
+      }),
+    );
+    writeFileSync(join(cwd, "bun.lock"), "");
+    const head = commit();
+    writeFileSync(join(cwd, "web/package.json"), "invalid");
+    writeFileSync(join(cwd, "package-lock.json"), "");
+    const result = cli(cwd, "plan", "--detect", "--json");
+    expect(result.exitCode).toBe(0);
+    const output = result.stdout.toString();
+    expect(output).not.toContain("private-");
+    expect(result.stderr.toString()).toBe("");
+    expect(JSON.parse(output)).toMatchObject({
+      head,
+      advisory: true,
+      services: [
+        {
+          root: "edge",
+          setup: { framework: "worker", review: ["worker-bindings"] },
+        },
+        {
+          root: "site",
+          setup: {
+            framework: "static",
+            defaultOutput: ".",
+            review: ["test-script"],
+          },
+        },
+        {
+          root: "web",
+          setup: {
+            framework: "vite",
+            manager: "bun",
+            build: "build",
+            test: "test",
+            defaultOutput: "dist",
+            review: [],
+          },
+        },
+      ],
+    });
+    const base = commit();
+    const changed = cli(cwd, "plan", "--base", head, "--json", "--detect");
+    expect(changed.exitCode).toBe(0);
+    expect(JSON.parse(changed.stdout.toString())).toMatchObject({
+      head: base,
+      base: head,
+      services: [
+        { root: "edge" },
+        { root: "site" },
+        {
+          root: "web",
+          setup: { framework: null, review: ["package-invalid"] },
+        },
+      ],
+    });
+    expect(cli(cwd, "plan", "--json").stdout.toString()).not.toContain(
+      '"setup"',
+    );
+  });
+});
+
+test("detection holds ambiguous packages, removed markers and conflicting managers for review", () => {
+  checkout((cwd, commit) => {
+    const base = commit();
+    writeFileSync(join(cwd, "web/package.json"), "{}");
+    writeFileSync(join(cwd, "package-lock.json"), "");
+    writeFileSync(join(cwd, "bun.lock"), "");
+    writeFileSync(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        scripts: { build: "custom", test: " " },
+        dependencies: { vite: "4" },
+      }),
+    );
+    rmSync(join(cwd, "edge/wrangler.jsonc"));
+    commit();
+    const diff = cli(cwd, "plan", "--base", base, "--detect", "--json");
+    expect(diff.exitCode).toBe(0);
+    expect(JSON.parse(diff.stdout.toString())).toMatchObject({
+      services: [
+        {
+          root: ".",
+          setup: {
+            manager: null,
+            build: "build",
+            test: null,
+            defaultOutput: null,
+            review: ["package-manager", "test-script", "output"],
+          },
+        },
+        { root: "edge", action: "review", setup: { review: ["root-changed"] } },
+        { root: "web", action: "review", setup: { review: ["root-changed"] } },
+      ],
+    });
+    for (const flags of [["--detect"], ["--json", "--detect", "--detect"]]) {
+      const failure = cli(cwd, "plan", ...flags);
+      expect(failure.exitCode).toBe(1);
+      expect(failure.stdout.toString()).toBe("");
+    }
+  });
+});
+
+test("detection bounds package reads and declines oversized, invalid UTF-8 and linked inputs", () => {
+  checkout((cwd, commit) => {
+    for (let i = 0; i < 17; i++) {
+      const path = join(cwd, "pkg" + String(i).padStart(2, "0"));
+      mkdirSync(path);
+      writeFileSync(
+        join(path, "package.json"),
+        i === 0
+          ? " ".repeat(65536) + "{}"
+          : i === 1
+            ? new Uint8Array([0xff])
+            : "{}",
+      );
+    }
+    symlinkSync("../pkg02/package.json", join(cwd, "web/package.json"));
+    symlinkSync("pkg02/package.json", join(cwd, "bun.lock"));
+    commit();
+    const result = cli(cwd, "plan", "--json", "--detect");
+    expect(result.exitCode).toBe(0);
+    const { services } = Schema.decodeSync(Schema.fromJsonString(DetectedPlan))(
+      result.stdout.toString(),
+    );
+    expect(services).toHaveLength(19);
+    expect(services[1]?.setup.review).toEqual(["package-invalid"]);
+    expect(services[2]?.setup.review).toEqual(["package-invalid"]);
+    expect(services[3]?.setup.review).toEqual([
+      "package-manager",
+      "framework",
+      "build-script",
+      "test-script",
+      "output",
+    ]);
+    expect(services[17]?.setup.review).toEqual(["package-limit"]);
+    expect(services[18]?.setup.framework).toBe("static");
   });
 });

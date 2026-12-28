@@ -25,13 +25,21 @@ The JSON output contains `advisory: true`, `head`, `base`, `unmatched` and `serv
 
 ## How matching works
 
-The planner reads names, modes and object IDs from Git. It does not open the project files. A regular Wrangler TOML, JSON or JSONC marker takes precedence over package.json, which takes precedence over index.html. Generated dist, node_modules and .git directories are excluded from discovery. A package might be a library or a workspace rather than an application.
+By default the planner reads only names, modes and object IDs from Git. A regular Wrangler TOML, JSON or JSONC marker takes precedence over package.json, which takes precedence over index.html. Generated dist, node_modules and .git directories are excluded from discovery. A package might be a library or a workspace rather than an application.
 
 Changed files count towards every containing candidate, including a root package. Changes to package.json, laranja.yaml or a recognised Bun, npm, pnpm or Yarn lockfile at the repository root select all candidates. Deleted files, renames and changes of executable mode count. A symlink cannot declare a service. Git submodules are compared by recorded revision only.
 
 `unmatched` counts changed paths outside the detected roots and shared inputs. In a repository with no detected services, a root lockfile alone yields zero unmatched paths and no service rows. Check for cross-service dependencies even when the count is zero. This first planner cannot infer workspace imports, custom shared inputs or whether documentation feeds a build. Never use it to skip a required check or authorise a release.
 
 Each Git command has a 15-second timeout. The CLI expects complete local trees, valid UTF-8 paths without control, format or line separator characters or backslashes, and at most 16 MiB of tree output per revision. It uses the local Git executable and configuration. It is an inspection tool for trusted checkouts, separate from the bootstrap installer.
+
+## Inspect managed build suggestions
+
+Run `laranja plan --json --detect` in a trusted local checkout. Add `--base origin/main` to compare revisions. The existing plan gains a `setup` field per service. Check the entries in `review` before choosing a build. A change of kind or a missing root requires review of the old service first.
+
+For a package, look for a regular lockfile in the service or repository root. The CLI suggests Bun, npm, pnpm or Yarn when those markers agree and the package's own manager declaration, if present, names the same tool. Confirm workspace conventions separately. A Vite dependency suggests Vite. With the exact script `vite build`, the suggested default output is `dist`. Configuration can change it. The CLI reports only the names of nonblank `build` and `test` scripts. Review their contents and the package manager before running anything. Static folders suggest the service root as output. A Wrangler marker prompts a binding review.
+
+This opt-in check reads at most 16 current package manifests in service order from the same commit, using Git object IDs. The 16 MiB per-call Git limit applies. The parser accepts up to 64 KiB of UTF-8 JSON per manifest. An unreadable or malformed manifest, an unknown setup or a package outside this budget needs manual review. No dependency installation, configuration evaluation, script execution or provider lookup occurs. An empty review list gives no assurance of build success, secret availability, domain readiness or deployment permission.
 
 ## Plan registered inputs across repositories
 
