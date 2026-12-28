@@ -20,7 +20,14 @@ import { Scope } from "./environment.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import { HandoverInstruction, type InspectionStore } from "./handover.ts";
 import { Authority } from "./journal.ts";
-import { grant, type Rules } from "./permissions.ts";
+import {
+  grant,
+  compatibleGrants,
+  possibleGrant,
+  type GrantFact,
+  type RequiredGrant,
+  type Rules,
+} from "./permissions.ts";
 import { sha256 } from "./proof.ts";
 
 const ApprovedOrder = Schema.Struct({
@@ -150,8 +157,28 @@ export function decisionWindow(
 }
 export type Decision = NonNullable<ReturnType<typeof decisionWindow>>;
 type Version = PolicyUse["policyVersion"];
+function approvalUse(
+  { authority, approvedAt, order }: typeof HandoverApproval.Type,
+  { through = approvedAt, executed = true } = {},
+) {
+  const { operator, target, approval } = order;
+  const grants: RequiredGrant[] = [
+    {
+      action: "Request",
+      principal: approval.requester,
+      target,
+      delegation: undefined,
+    },
+    { action: "Approve", principal: approval.approver, target },
+  ];
+  if (executed) grants.push({ action: "Cancel", principal: operator, target });
+  return policyUse(authority, approvedAt, through, grants);
+}
+
 export const decisionUse = ({ approval, through }: Decision) =>
-  policyUse(approval.authority, approval.approvedAt, through);
+  approvalUse(approval, { through });
+
+type PolicySpan = { first: number; last: number; grants: GrantFact[] };
 
 // Each policy version names a single write of the scoped rules object.
 // If two retained uses need the same version, that version must have
@@ -160,36 +187,53 @@ export function orderedPolicies(
   sequence: readonly PolicyUse[],
   imports: readonly Decision[],
   transitions: readonly Decision[],
+  session: CheckedOrder["session"],
 ) {
+  // The earliest deadline and latest lower bound for each version
+  // delimit the period where no other version could have intervened.
+  const ranges = new Map<Version, PolicySpan>();
+  const record = (step: PolicyUse, from = step.from) => {
+    const { policyVersion, grants, through } = step;
+    if (from > through) return false;
+    const span = ranges.get(policyVersion) ?? {
+      first: through,
+      last: from,
+      grants: [],
+    };
+    span.first = Math.min(through, span.first);
+    span.last = Math.max(from, span.last);
+    for (const required of grants) {
+      if (
+        policyVersion === session.authority.policyVersion &&
+        !possibleGrant(session.rules, required, from, through)
+      )
+        return false;
+      span.grants.push({ required, from, through });
+    }
+    ranges.set(policyVersion, span);
+    return true;
+  };
   const versions = new Set<Version>();
   let earliest = 0;
   let previous: Version | undefined;
-  for (const { policyVersion, from, through } of sequence) {
-    earliest = Math.max(earliest, from);
-    if (earliest > through) return false;
-    if (previous === policyVersion) continue;
-    if (versions.has(policyVersion)) return false;
-    versions.add(policyVersion);
-    previous = policyVersion;
+  for (const step of sequence) {
+    earliest = Math.max(earliest, step.from);
+    if (!record(step, earliest)) return false;
+    if (previous === step.policyVersion) continue;
+    if (versions.has(step.policyVersion)) return false;
+    versions.add(step.policyVersion);
+    previous = step.policyVersion;
   }
 
-  // The earliest deadline and latest lower bound for each version
-  // delimit the period where no other version could have intervened.
-  const ranges = new Map<Version, { first: number; last: number }>();
-  const record = ({ policyVersion, from, through }: PolicyUse) => {
-    const prior = ranges.get(policyVersion);
-    ranges.set(policyVersion, {
-      first: Math.min(through, prior?.first ?? through),
-      last: Math.max(from, prior?.last ?? from),
-    });
-  };
-  for (const step of sequence) record(step);
   // An order may be approved early. A later renewal can also establish
   // when the policy changed, even if it did not admit another write.
   for (const { approval, renewal } of [...imports, ...transitions]) {
-    record(policyUse(approval.authority, approval.approvedAt));
-    if (renewal) record(policyUse(renewal.authority, renewal.approvedAt));
+    if (!record(approvalUse(approval))) return false;
+    if (renewal && !record(approvalUse(renewal, { executed: false })))
+      return false;
   }
+  for (const span of ranges.values())
+    if (!compatibleGrants(span.grants)) return false;
   const spans = [...ranges.values()]
     .filter(({ first, last }) => first <= last)
     .sort((a, b) => a.first - b.first || a.last - b.last);

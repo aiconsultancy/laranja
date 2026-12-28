@@ -222,13 +222,8 @@ function matchesImport(
   // A replaced staging can leave older executions under other digests.
   if (!possibleImport(source.instruction.original)) return;
   const found: PolicyUse[][] = [];
-  for (const {
-    approval: {
-      authority,
-      order: { instruction, target },
-    },
-    through,
-  } of imports) {
+  for (const step of imports) {
+    const { instruction, target } = step.approval.order;
     if (
       instruction._tag !== "Import" ||
       !possibleImport(instruction.original) ||
@@ -237,11 +232,11 @@ function matchesImport(
     )
       return;
     if (
-      through >= earliest &&
+      step.through >= earliest &&
       sameInstruction(instruction, source.instruction) &&
       exact(target, source.target)
     )
-      found.push([policyUse(authority, earliest, through)]);
+      found.push([{ ...decisionUse(step), from: earliest }]);
   }
   return imports.length ? found : [[]];
 }
@@ -258,6 +253,7 @@ function switchTimes(
     instruction,
   }: NonNullable<ReturnType<typeof transitionReceipts>>,
   now: number,
+  policyVersion: PolicyUse["policyVersion"],
 ) {
   const since = kv.get("appliedAt");
   if (
@@ -315,6 +311,23 @@ function switchTimes(
     for (let i = 0; i <= last; i++)
       paths.push([...steps, ...open.slice(0, i), refresh, ...open.slice(i)]);
   }
+  // A rollback may dispatch with freshly checked authority. If its
+  // last retained decision already used the inspection policy, the
+  // intervening dispatch must have used that same version too.
+  const dispatcher = open.at(-1);
+  if (
+    state._tag === "recovering" &&
+    kv.get("pending") !== undefined &&
+    dispatcher
+  )
+    for (const path of paths)
+      if (path.at(-1)?.policyVersion === policyVersion)
+        path.push({
+          policyVersion,
+          from: 0,
+          through: now,
+          grants: dispatcher.grants,
+        });
   return { restoreAfter, paths };
 }
 
@@ -354,7 +367,13 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     return conflict();
   const staging = matchesImport(source, imports, earliest);
   if (!staging?.length) return conflict();
-  const times = switchTimes(kv, source.target, history, now);
+  const times = switchTimes(
+    kv,
+    source.target,
+    history,
+    now,
+    checked.session.authority.policyVersion,
+  );
   if (!times?.paths.length) return conflict();
   const gates: Decision[] = [];
   for (const step of receipts) {
@@ -400,10 +419,12 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   if (
     !staging.some((start) =>
       times.paths.some((path) =>
-        orderedPolicies([...start, ...prefix, ...path, ...suffix], imports, [
-          ...gates,
-          ...decisions,
-        ]),
+        orderedPolicies(
+          [...start, ...prefix, ...path, ...suffix],
+          imports,
+          [...gates, ...decisions],
+          checked.session,
+        ),
       ),
     )
   )

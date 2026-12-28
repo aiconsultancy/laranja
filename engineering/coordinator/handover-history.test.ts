@@ -521,6 +521,51 @@ test(
           ...next,
           generation: next.generation + 1,
         });
+        // A replaced version can still be compared across both Starts.
+        // A second delegation needs its own ID in those same rules.
+        const decode = Schema.decodeUnknownEffect(JournalEntry);
+        const first = yield* decode(waiting["Start:" + live.operation]);
+        const executing = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.executing,
+        )(waiting["state"]);
+        const earlier = first.authority;
+        if (!earlier) return yield* Effect.die("Missing first Start");
+        const retained = { ...waiting };
+        for (const phase of ["admit", "Approve", "Start"]) {
+          const key = phase + ":" + next.operation;
+          const row = yield* decode(waiting[key]);
+          retained[key] = {
+            ...row,
+            authority: {
+              ...row.authority,
+              policyVersion: earlier.policyVersion,
+            },
+          };
+        }
+        yield* check(retained, 409);
+        const requestKey = "admit:" + next.operation;
+        const request = yield* decode(retained[requestKey]);
+        retained[requestKey] = {
+          ...request,
+          authority: {
+            ...request.authority,
+            delegation: { ...request.authority?.delegation, id: "another" },
+          },
+        };
+        yield* check(retained, 200);
+        const start = "Start:" + next.operation;
+        for (const saved of [retained, waiting]) {
+          const row = yield* decode(saved[start]);
+          for (const actor of [observer, "service:other.access"])
+            yield* check(
+              {
+                ...saved,
+                state: { ...executing, executor: actor },
+                [start]: { ...row, input: { ...row.input, actor } },
+              },
+              409,
+            );
+        }
         yield* check({ ...waiting, pending }, 200);
         for (const action of ["Start", "Approve", "admit"]) {
           const key = action + ":" + next.operation;
@@ -529,13 +574,19 @@ test(
           );
           const authority = decision.authority;
           if (!authority) return yield* Effect.die("Missing signed admission");
-          const expired =
-            action === "admit"
-              ? {
-                  ...authority,
-                  delegation: { ...authority.delegation, expires: observedAt },
-                }
-              : { ...authority, expires: observedAt };
+          // A shortened token may still allow the earlier Start. A
+          // different delegation under the same rules is contradictory.
+          if (action === "admit") {
+            const changed = {
+              ...authority,
+              delegation: { ...authority.delegation, expires: observedAt },
+            };
+            yield* check(
+              { ...waiting, [key]: { ...decision, authority: changed } },
+              409,
+            );
+          }
+          const expired = { ...authority, expires: observedAt };
           const started = {
             ...waiting,
             [key]: { ...decision, authority: expired },

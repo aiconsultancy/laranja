@@ -193,7 +193,7 @@ function reserve(
   ];
 }
 
-const isDigest = (reference: string) => /^[a-f0-9]{64}$/.test(reference);
+export const isDigest = (reference: string) => /^[a-f0-9]{64}$/.test(reference);
 
 function matchesProof(plan: typeof Plan.Type, proof: typeof StaticProof.Type) {
   return (

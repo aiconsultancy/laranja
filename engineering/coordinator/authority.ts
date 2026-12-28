@@ -23,7 +23,13 @@ import {
   RecoveryReceipt,
   rollbackRecovery,
 } from "./journal.ts";
-import { Delegation, Rules, active, grant } from "./permissions.ts";
+import {
+  Delegation,
+  Rules,
+  active,
+  grant,
+  type RequiredGrant,
+} from "./permissions.ts";
 import { verifyCandidate, verifyRetained } from "./proof.ts";
 import { possibleRollback } from "./snapshot.ts";
 
@@ -341,13 +347,15 @@ export type PolicyUse = {
   readonly policyVersion: typeof Authority.Type.policyVersion;
   readonly from: number;
   readonly through: number;
+  readonly grants: readonly RequiredGrant[];
 };
 export function policyUse(
   { policyVersion }: typeof Authority.Type,
   from: number,
   through = from,
+  grants: readonly RequiredGrant[] = [],
 ): PolicyUse {
-  return { policyVersion, from, through };
+  return { policyVersion, from, through, grants };
 }
 type Open = Exclude<State, { _tag: "idle" }>;
 type Phase =
@@ -425,10 +433,16 @@ function promotionWindow(
     alreadyLive(phase, base.plan)
   )
     return;
+  const grants: RequiredGrant[] = [
+    { principal: actor, target: base, action: "Request", delegation },
+    { principal: proof.verifier, target: base, action: "Approve" },
+  ];
+  if (executor)
+    grants.push({ principal: executor, target: base, action: "Start" });
   const through = Math.min(expires, delegation?.expires ?? expires) - 1;
   if (phase._tag === "reserved")
     return savedEntry(kv, "Approve", base) === undefined
-      ? { through, policyVersion }
+      ? { through, policyVersion, grants }
       : undefined;
   const approval = participant(kv, base, "Approve");
   if (
@@ -443,6 +457,7 @@ function promotionWindow(
   return {
     through: Math.min(through, approval.authority.expires - 1),
     policyVersion,
+    grants,
   };
 }
 
@@ -504,14 +519,26 @@ function rollbackWindow(
         return;
     }
   }
+  const reserved = { ...target, generation };
   const steps = [
     policyUse(
       entry.authority,
       0,
       Math.min(entry.authority.expires - 1, through),
+      [{ action: "Rollback", principal: actor, target: reserved }],
     ),
   ];
-  if (recovery) steps.push(policyUse(recovery.authority, recovery.recordedAt));
+  if (recovery)
+    steps.push(
+      policyUse(recovery.authority, recovery.recordedAt, recovery.recordedAt, [
+        {
+          action: "Rollback",
+          principal: recovery.operator,
+          target,
+          replacing: { actor, reserved },
+        },
+      ]),
+    );
   return steps;
 }
 
@@ -571,7 +598,14 @@ function admissionWindow(
     actor,
   );
   if (!window || window.policyVersion !== entry.authority.policyVersion) return;
-  return [policyUse(entry.authority, 0, Math.min(latest, window.through))];
+  return [
+    policyUse(
+      entry.authority,
+      0,
+      Math.min(latest, window.through),
+      window.grants,
+    ),
+  ];
 }
 
 export function openWindow(
@@ -608,7 +642,11 @@ export function reconciliation(
   )
     return {
       at: saved.acknowledgedAt,
-      steps: [policyUse(saved.authority, saved.acknowledgedAt)],
+      steps: [
+        policyUse(saved.authority, saved.acknowledgedAt, saved.acknowledgedAt, [
+          { action: "Cancel", principal: saved.operator, target },
+        ]),
+      ],
     };
   return undefined;
 }
@@ -650,6 +688,7 @@ export function inspectedObservation(
       authority,
       Math.max(observedAt, settledAfter),
       Math.min(observedAt + 30_000, authority.expires - 1),
+      [{ action: "Observe", principal: first.observer, target }],
     );
   return {
     steps: [...admission, ...reconciled.steps, observation(first)],

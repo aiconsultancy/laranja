@@ -462,6 +462,7 @@ const changedProofs = Effect.fnUntraced(function* (
       : [
           { generation: input.generation },
           { generation: input.generation - 1 },
+          { promotionId: "not-a-digest" },
         ];
   return [...patches, { release: other }, { id: other }].map((change) => ({
     [key]: {
@@ -473,6 +474,75 @@ const changedProofs = Effect.fnUntraced(function* (
     },
   }));
 });
+
+test(
+  "a pending rollback after a refresh needs a feasible dispatch under the same rules",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const report = Effect.gen(function* () {
+          const observedAt = yield* Clock.currentTimeMillis;
+          yield* site.put(scope + "/observation", {
+            observer,
+            target: live,
+            observedAt,
+            healthy: false,
+          });
+          return observedAt;
+        });
+        yield* report;
+        yield* send(observer, "Observe", live);
+        const { plan } = site.applied;
+        if (!plan.evidence)
+          return yield* Effect.die("Missing imported evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...site.applied,
+          operation: "recover",
+          generation: live.generation,
+          plan: { ...plan, id: plan.evidence },
+        });
+        const pending = yield* Schema.decodeEffect(Target)({
+          ...rollback,
+          generation: rollback.generation + 1,
+        });
+        yield* send(requester, "Rollback", rollback);
+        const { post } = site.candidate;
+        yield* site.configure({ ...site.staffed, revoked: [requester] });
+        const observedAt = yield* report;
+        expect(
+          (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
+        expect(
+          (yield* post(
+            requester,
+            { action: "Deliver", target: rollback },
+            scope,
+            "3",
+          )).status,
+        ).toBe(403);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        yield* site.loadSnapshot({ ...storage, pending });
+        const before = yield* site.snapshot;
+        const denied = yield* site.readReceipt(operator, active);
+        expect(denied.status).toBe(409);
+        expect(yield* Effect.promise(() => denied.text())).toBe("");
+        expect(yield* site.snapshot).toEqual(before);
+        // A subsequent replacement leaves room for a different version
+        // at dispatch. The reader cannot infer the grants in that gap.
+        yield* site.configure({ ...site.staffed, revoked: [requester] });
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+      }),
+    ),
+  30_000,
+);
 
 test(
   "a failed observation stays readable through rollback and Restore",
@@ -554,7 +624,43 @@ test(
           },
         });
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        // A refresh after the nomination was removed cannot be
+        // followed by a dispatch under those same replacement rules.
+        const current = (yield* site.snapshot).control.find(
+          ({ key }) => key === scope + "/rules",
+        );
+        if (!current) return yield* Effect.die("Missing current policy");
+        const refreshed = {
+          ...waiting,
+          [recoveryKey]: recovery,
+          ["refresh:" + live.operation]: {
+            target: live,
+            observer,
+            healthy: false,
+            observedAt,
+            authority: {
+              ...recovery.authority,
+              policyVersion: current.version,
+            },
+          },
+        };
+        yield* site.loadSnapshot(refreshed);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        yield* site.loadSnapshot({ ...refreshed, pending: restored });
+        const blocked = yield* site.readReceipt(operator, active);
+        expect(blocked.status).toBe(409);
+        expect(yield* Effect.promise(() => blocked.text())).toBe("");
         for (const patch of [
+          // The same version cannot still admit the original Admin
+          // after the successor took over.
+          {
+            ["recovery:reconcile:" + restored.operation]: {
+              target: restored,
+              operator,
+              acknowledgedAt: acknowledged,
+              authority: recovery.authority,
+            },
+          },
           { [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 } },
           { ["admit:" + restored.operation]: undefined },
           ...(yield* changedProofs(storage, restored)),

@@ -394,13 +394,17 @@ A refresh cannot replace a missing or invalid original report. After Restore,
 an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
 It checks whether the retained releases fit the number of completed switches
-and the generations in the retained rollback proofs. It cannot reconstruct
-older release history or confirm archived bytes.
+and the generations in the retained rollback proofs. It reads admission rows
+by operation, without auditing the journal’s position index, reconstructing
+older releases or checking archived bytes.
 
-A rules version identifies one write to the scoped policy. The recorded
-approvals, retained release decisions, reopening attempts and inspection
-must fit an order in which no replaced version becomes current again.
-Inspection cannot tell when an unrecorded policy change happened.
+A rules version identifies one write to the scoped policy. The approvals
+and renewals for executed or attempted orders, retained release decisions
+and inspection must fit an order in which no replaced version becomes
+current again. Inspection checks roles against the rules where the version
+still matches. For older versions only the retained role assignments can
+be compared. Inspection skips unused orders and cannot tell when an
+unrecorded policy change happened.
 
 Approval windows must allow the steps and attempts to run in order.
 An execution proves its own decision even when the separate approval row is
@@ -442,8 +446,12 @@ milliseconds. A different approval may have reopened the pilot. A refusal,
 missing order or unexpected reply leaves the result unknown. Keep writes on
 hold. No receipt authorises a retry or a manual write.
 
-Run `bun test handover-history.test.ts handover-receipt.test.ts reopening.test.ts` here to check signed
-local inspection across restart and recovery after lost replies.
+Run the model and signed inspection checks here to cover restart and
+recovery after lost replies.
+
+~~~sh
+bun test handover-snapshot.test.ts handover-history.test.ts handover-receipt.test.ts reopening.test.ts
+~~~
 
 ## Nominated Admin channel
 

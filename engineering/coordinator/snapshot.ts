@@ -6,6 +6,7 @@ import {
   type Change,
   type Environment,
   inFlight,
+  isDigest,
   isRollback,
   ReleaseId,
   type Scope,
@@ -65,6 +66,7 @@ export function possibleRollback(
   generation: Model["generation"],
   proof: typeof Change.fields.action.cases.Rollback.fields.proof.Type,
 ) {
+  if (!isDigest(proof.promotionId)) return false;
   if (
     proof.id === original.currentEvidence ||
     proof.id === original.previousEvidence
