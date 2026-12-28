@@ -73,6 +73,8 @@ type Write =
 // an unprotected route. Preserve the stop and any clock advances separately.
 // Keep a permanent seed marker outside the invitation and clock so joint
 // loss cannot reopen the window, including during operator reconciliation.
+// Quarantine confirmed seed loss until independent reconciliation. If a
+// durable stop cannot be verified, take the journal out of service.
 // Both readers and InvitationTime.exclusive must refuse while frozen,
 // including after completion. Uncertain outcomes need reconciliation.
 export class InstallationOperator extends Context.Service<
@@ -191,12 +193,16 @@ const submit = Effect.fnUntraced(function* (
   write: Write,
 ) {
   let open = true;
+  let reused = false;
   let refusal: OwnerClaimError | undefined;
   let approved = false;
   // A failed confirmation requires reconciliation even on guard refusal.
   const outcome = yield* Effect.suspend(() =>
     operator.apply(current, state, write, (advance) => {
-      if (!open) return false;
+      if (!open) {
+        reused = true;
+        return false;
+      }
       open = false;
       const pending = state.invitation;
       if (pending)
@@ -204,7 +210,7 @@ const submit = Effect.fnUntraced(function* (
           start: pending.greatestSecond,
           end: pending.reservation.expiresAt,
         });
-      approved = !refusal;
+      approved = !refusal && !reused;
       return approved;
     }),
   ).pipe(
@@ -215,7 +221,8 @@ const submit = Effect.fnUntraced(function* (
     ),
   );
   if (outcome === "applied") {
-    if (!approved) return yield* InstallationError.make({ reason: "evidence" });
+    if (!approved || reused)
+      return yield* InstallationError.make({ reason: "evidence" });
     return;
   }
   if (refusal) return yield* refusal;

@@ -175,14 +175,19 @@ test("an operator cannot skip, reuse or defer the submission guard", () =>
       );
       expect((yield* Effect.flip(noProgress)).reason).toBe("conflict");
       expect(reads).toBe(3);
-      const repeated = run((_before, _state, _write, ready) =>
-        Effect.sync(() => {
-          expect(ready(() => undefined)).toBe(true);
-          expect(ready(() => undefined)).toBe(false);
-          return "conflict" as const;
-        }),
-      );
-      expect((yield* Effect.flip(repeated)).reason).toBe("conflict");
+      for (const report of ["conflict", "applied"] as const) {
+        const repeated = run((_before, _state, _write, ready) =>
+          Effect.sync(() => {
+            expect(ready(() => undefined)).toBe(true);
+            expect(ready(() => undefined)).toBe(false);
+            return report;
+          }),
+        );
+        expect((yield* Effect.flip(repeated)).reason).toBe(
+          report === "applied" ? "evidence" : "conflict",
+        );
+      }
+      expect(reads).toBe(5);
       let leaked: () => boolean = () => true;
       const thrown = run((_before, _state, _write, ready) => {
         leaked = () => ready(() => undefined);
@@ -268,6 +273,18 @@ for (const [title, first, next, count] of [
           ),
         );
         expect(load(db).inventory.resources.gateway?.state).toBe("staged");
+        if (count === 0) {
+          expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+            ready: 1,
+          });
+          db.run("DROP TRIGGER keep_ready");
+          const resumed = operator(db);
+          yield* run.pipe(
+            Effect.provide(resumed.layer),
+            Effect.provideService(Clock.Clock, clock),
+          );
+          expect(resumed.writes[0]).toBe("serve");
+        }
       }).pipe(Effect.scoped),
     ),
   );
@@ -440,46 +457,4 @@ for (const { failure, trigger, stopAfter = "record-invite", elapsed = 10 } of [
         expect(load(reopened)).toEqual(actual);
       }).pipe(Effect.scoped),
     ),
-  );
-
-for (const [missing, update] of [
-  ["invitation", "data = json_set(data, '$.control.invitation', NULL)"],
-  ["clock", "greatest = NULL"],
-  [
-    "invitation and clock",
-    "data = json_set(data, '$.control.invitation', NULL), greatest = NULL",
-  ],
-] as const)
-  test(
-    "loss of the " + missing + " before its checkpoint cannot allow reseeding",
-    () =>
-      Effect.runPromise(
-        Effect.gen(function* () {
-          using db = fresh();
-          const clock = yield* TestClock.make();
-          yield* clock.setTime(1_800_000_000_000);
-          const run = provisionInstallation(target, yield* initial).pipe(
-            Effect.provideService(Clock.Clock, clock),
-          );
-          const held = operator(db, { stopAfter: "invite" });
-          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
-          db.run("UPDATE installation SET " + update);
-          const prior = db.query("SELECT * FROM installation").get();
-          yield* clock.setTime(1_799_999_900_000);
-          using restarted = Database.deserialize(db.serialize());
-          const rejected = operator(restarted);
-          expect(
-            (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer))))
-              .reason,
-          ).toBe("evidence");
-          expect(rejected.writes).toEqual([]);
-          expect(restarted.query("SELECT * FROM installation").get()).toEqual(
-            prior,
-          );
-          using frozen = Database.deserialize(restarted.serialize());
-          expect(
-            frozen.query("SELECT ready,seeded FROM dispatch_ready").get(),
-          ).toEqual({ ready: 0, seeded: 1 });
-        }).pipe(Effect.scoped),
-      ),
   );

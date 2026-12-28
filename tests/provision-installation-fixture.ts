@@ -53,6 +53,24 @@ export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
     snapshot.control.invitation?.greatestSecond ?? null,
   ]);
 }
+// A committed seed mismatch requires reconciliation even if an apparently
+// valid pair reappears. Never clear this separate marker during provisioning.
+function quarantine(db: Database) {
+  try {
+    db.run("INSERT OR IGNORE INTO quarantine VALUES (1)");
+    db.run("UPDATE dispatch_ready SET ready = 0 WHERE ready = 1");
+    const stop = db
+      .query(`SELECT id FROM quarantine
+      UNION ALL SELECT id FROM dispatch_ready WHERE ready = 0`)
+      .get();
+    ok(stop);
+  } catch (error) {
+    // No confirmed durable stop: take this journal out of service.
+    db.close();
+    throw error;
+  }
+}
+
 export function load(db: Database) {
   const row = db
     .query<
@@ -73,7 +91,8 @@ export function load(db: Database) {
       row?.greatest ||
     row.seeded !== Number(result.value.control.invitation !== null)
   ) {
-    db.run("UPDATE dispatch_ready SET ready = 0 WHERE ready = 1");
+    // A mismatch within a transaction rolls back with that write.
+    if (!db.inTransaction) quarantine(db);
     throw new Error("unconfirmed installation state");
   }
   return result.value;
@@ -88,6 +107,7 @@ export function fresh() {
     id INTEGER PRIMARY KEY CHECK(id = 1),
     ready INTEGER NOT NULL CHECK(ready IN (0, 1)),
     seeded INTEGER NOT NULL CHECK(seeded IN (0, 1)))`);
+  db.run("CREATE TABLE quarantine (id INTEGER PRIMARY KEY CHECK(id = 1))");
   db.run("INSERT INTO dispatch_ready VALUES (1, 1, 0)");
   db.run("INSERT INTO installation (id, data) VALUES (1, '{}')");
   save(db, {
@@ -208,7 +228,7 @@ function prepare(db: Database, args: Apply, clock: Clock.Clock) {
 function checkReady(db: Database, expected: boolean) {
   const marker = db
     .query<{ ready: number }, []>(
-      "SELECT ready FROM dispatch_ready WHERE id = 1",
+      "SELECT ready FROM dispatch_ready WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM quarantine)",
     )
     .get();
   strictEqual(marker?.ready, Number(expected));
@@ -266,10 +286,10 @@ function dispatch(
   prepared: ReturnType<typeof prepare>,
 ) {
   const [current, control, write, ready] = args;
+  if (db.inTransaction) return false;
   checkReady(db, true);
   const latest = load(db);
   if (
-    db.inTransaction ||
     !sameInventory(latest.inventory, current.evidence) ||
     !sameControl(latest.control, control) ||
     current.pin.cliDigest !== measured.cliDigest ||
@@ -331,6 +351,7 @@ export function operator(
   const release = options.release ?? { ...pin };
   const read = Effect.try({
     try: () => {
+      strictEqual(db.inTransaction, false);
       checkReady(db, true);
       return load(db);
     },
