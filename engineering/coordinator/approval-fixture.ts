@@ -6,7 +6,6 @@ import type {
 import { Effect, Schema } from "effect";
 
 import { HandoverApproval } from "./handover-approval.ts";
-import { currentHandover } from "./handover.ts";
 import { TrustedHost as Host } from "./host.ts";
 import type { TrustedBindings } from "./migration.ts";
 import { Expiry } from "./permissions.ts";
@@ -15,7 +14,7 @@ export { TrialProvider } from "./trial-provider.ts";
 
 const Damage = Schema.Literals(["expire", "corrupt"]);
 const Fault = Schema.fromJsonString(
-  Schema.Literals([...Damage.literals, "expire-reopening", "replace-rules"]),
+  Schema.Literals([...Damage.literals, "expire-late", "replace-rules"]),
 );
 
 function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
@@ -35,7 +34,8 @@ function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
 // Test entry point only. CONTROL can hold one <scope>/approval-fault, which
 // acts after a step has passed its first approval check.
 // - "expire" and "corrupt" damage stored approvals on each provider read.
-// - "expire-reopening" does so once Restore has committed to SQLite.
+// - "expire-late" expires them on the second order check after that read, which
+//   is the last check before a step's final write.
 // - "replace-rules" lands after the next check has read the old rules.
 // GET returns the object's whole storage so a test can prove what a command
 // left unchanged.
@@ -51,6 +51,8 @@ export class TrustedHost extends Host {
     const provider = trialProvider(bindings.PROVIDER);
     const faultKey = HANDOVER + "/approval-fault";
     const rulesKey = HANDOVER + "/rules";
+    const orderKey = HANDOVER + "/handover";
+    let checks = 0;
     const read = Effect.fnUntraced(function* (key: string) {
       const item = yield* Effect.promise(() => CONTROL.get(key));
       return item ? yield* Effect.promise(() => item.text()) : undefined;
@@ -61,11 +63,10 @@ export class TrustedHost extends Host {
         ? undefined
         : yield* Schema.decodeEffect(Fault)(text).pipe(Effect.orDie);
     });
-    const beforeRead = Effect.gen(function* () {
-      if (
-        currentHandover(kv)?.writer === "pilot" &&
-        (yield* fault) === "expire-reopening"
-      )
+    const beforeRead = Effect.fnUntraced(function* (key: string) {
+      if (key !== orderKey) return;
+      checks++;
+      if (checks === 2 && (yield* fault) === "expire-late")
         damage(kv, "expire");
     });
     const afterCheck = Effect.gen(function* () {
@@ -81,7 +82,7 @@ export class TrustedHost extends Host {
         get: (bucket, name) => {
           if (name === "get")
             return (key: string) =>
-              Effect.runPromise(beforeRead).then(() => bucket.get(key));
+              Effect.runPromise(beforeRead(key)).then(() => bucket.get(key));
           if (name === "head")
             return (key: string) =>
               bucket
@@ -97,6 +98,7 @@ export class TrustedHost extends Host {
             Effect.tap(() =>
               fault.pipe(
                 Effect.map((name) => {
+                  checks = 0;
                   if (Schema.is(Damage)(name)) damage(kv, name);
                 }),
               ),

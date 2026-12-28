@@ -144,6 +144,25 @@ function changePhase(
   return undefined;
 }
 
+const receiptSlot = (instruction: typeof HandoverInstruction.Type) =>
+  "handover:receipt:" +
+  (instruction._tag === "Import" ? "import" : instruction.epoch);
+
+// Reads the receipt of an accepted instruction. It cannot start a transition.
+export function savedHandover(
+  kv: Pick<Store, "get">,
+  instruction: typeof HandoverInstruction.Type,
+) {
+  const saved = kv.get(receiptSlot(instruction));
+  if (saved === undefined) return undefined;
+  const receipt = decodeReceipt(saved);
+  return readFence(kv) &&
+    Option.isSome(receipt) &&
+    sameInstruction(instruction, receipt.value.instruction)
+    ? reply(receipt.value.fence)
+    : conflict();
+}
+
 // Called only by the owning object, in storage.transactionSync and under its
 // concurrency gate. Accepted receipts have one slot per source epoch and stay
 // available for retries. Replaying a receipt never changes the current fence.
@@ -155,18 +174,8 @@ export function handover(
   if (before === undefined || (before && before.scope !== instruction.scope))
     return conflict();
   const { scope } = instruction;
-  const slot =
-    "handover:receipt:" +
-    (instruction._tag === "Import" ? "import" : instruction.epoch);
-  const saved = kv.get(slot);
-  if (saved !== undefined) {
-    const receipt = decodeReceipt(saved);
-    return before &&
-      Option.isSome(receipt) &&
-      sameInstruction(instruction, receipt.value.instruction)
-      ? reply(receipt.value.fence)
-      : conflict();
-  }
+  const saved = savedHandover(kv, instruction);
+  if (saved) return saved;
 
   let fence: typeof Fence.Type;
   if (instruction._tag === "Import") {
@@ -210,6 +219,6 @@ export function handover(
     });
   }
   kv.put(fenceKey, fence);
-  kv.put(slot, Receipt.make({ instruction, fence }));
+  kv.put(receiptSlot(instruction), Receipt.make({ instruction, fence }));
   return reply(fence);
 }
