@@ -29,7 +29,8 @@ const encoder = new TextEncoder();
 const overBudget = (text: string) =>
   text.length > sourceBytes || encoder.encode(text).byteLength > sourceBytes;
 
-/** The reader must cap each JSON array at sourceBytes and honour cancellation. */
+/** Read a bounded JSON.stringify array, optionally ending in one LF.
+ * Readers must honour interruption and promptly release their resources. */
 export class DiagnosticReader extends Context.Service<
   DiagnosticReader,
   {
@@ -56,10 +57,13 @@ const collectSource = Effect.fn("DiagnosticReader.collect")(function* (
   if (overBudget(input.value)) return { state: "too-large" } as const;
   const records = decodeRecords(input.value);
   if (Option.isNone(records)) return { state: "malformed" } as const;
-  // Compact numbers can expand enough to crowd out other sources in the envelope.
+  // Reject duplicate keys and lossy number conversions before assembling the envelope.
   const encoded = encodeRecords(records.value);
-  if (Option.isNone(encoded)) return { state: "malformed" } as const;
-  if (overBudget(encoded.value)) return { state: "too-large" } as const;
+  if (
+    Option.isNone(encoded) ||
+    (input.value !== encoded.value && input.value !== encoded.value + "\n")
+  )
+    return { state: "malformed" } as const;
   const completedAt = yield* Clock.currentTimeMillis;
   return {
     state: "captured",
@@ -90,5 +94,5 @@ export const collectDiagnostics = Effect.fn("Diagnostics.collect")(function* (
     sources: Object.fromEntries(entries),
   }).pipe(Effect.option);
   if (Option.isNone(document)) return rejection("malformed");
-  return yield* capture(new Blob([document.value]).stream());
+  return yield* capture(new Blob([document.value]).stream(), "diagnostic");
 });

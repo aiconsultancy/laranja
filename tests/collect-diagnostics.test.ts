@@ -110,6 +110,7 @@ test("one scoped pass redacts raw records and retains the candidate's first fail
     ...target,
     capture: "complete",
     capturedAt: now,
+    routeStartedAt: now,
     firstFailure: {
       source: "terminations",
       signal: {
@@ -251,6 +252,68 @@ test("scope, timing, role and numeric constraints apply to every additional sour
   ]);
   expect(JSON.stringify(output)).not.toContain(canary);
 });
+
+test("raw reader arrays reject duplicate keys and numbers changed by JSON decoding", async () => {
+  const valid = JSON.stringify([request]);
+  const inspect = (text: string) =>
+    run((_, source) =>
+      Effect.succeed(
+        source === "traces" ? text : JSON.stringify(evidence[source]),
+      ),
+    );
+  expect(await inspect(valid + "\n")).toMatchObject({
+    capture: "complete",
+    unavailableSources: [],
+  });
+  for (const raw of [
+    valid.replace(
+      '"outcome":"failure"',
+      '"outcome":"failure","outcome":"success"',
+    ),
+    valid.replace('"projectId":', '"projectId":"other","projectId":'),
+    valid.replace('"durationMs":42', '"durationMs":42.000000000000000001'),
+    valid.replace('"durationMs":42', '"durationMs":1e-500'),
+    valid.replace('"durationMs":42', '"durationMs":1e400'),
+    valid.replace('"durationMs":42', '"durationMs":01'),
+    valid + "\n\n",
+    " " + valid,
+  ]) {
+    const snapshot = await inspect(raw);
+    expect(snapshot).toMatchObject({
+      capture: "partial",
+      firstFailure: { source: "terminations" },
+      unavailableSources: [{ source: "traces", reason: "malformed" }],
+    });
+    expect(JSON.stringify(snapshot)).not.toContain(canary);
+  }
+});
+
+test("a reader can delay cleanup without changing the timeout or losing another source", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const read: Read = (_, source) =>
+        source === "traces"
+          ? Effect.never.pipe(Effect.onInterrupt(() => Effect.sleep(1_000)))
+          : Effect.succeed(JSON.stringify(evidence[source]));
+      const [snapshot] = yield* Effect.all(
+        [
+          collectDiagnostics(target).pipe(
+            Effect.provideService(DiagnosticReader, { read }),
+          ),
+          TestClock.adjust(limits.sourceMs + 1_000),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(snapshot).toMatchObject({
+        ...boundary,
+        capture: "partial",
+        capturedAt: now + limits.sourceMs + 1_000,
+        firstFailure: { source: "terminations" },
+        unavailableSources: [{ source: "traces", reason: "timed-out" }],
+      });
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
 
 test("compact values that expand on encoding cannot crowd out another source", async () => {
   const packed = "[" + "1e-6,".repeat(1_200) + "0]";
