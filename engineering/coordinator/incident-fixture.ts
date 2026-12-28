@@ -184,6 +184,8 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
     ).pipe(Effect.provideService(Clock.Clock, time));
   return {
     registration,
+    verify,
+    recipientToken: keys.token,
     replacement,
     successor,
     transfers,

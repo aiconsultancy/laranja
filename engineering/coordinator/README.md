@@ -27,6 +27,12 @@ The authenticated rehearsal uses local Access keys and a trusted registration fo
 
 The fixtures supply registration, applied state and stable sample IDs. The unsigned replay keeps its original keys. Authenticated reports have separate storage, projections and capacity. The Access signature verifies caller identity. It does not sign the body. Retain the operation’s full delegation history in the registration. Before hosting, verify all historical participants against the journal, confirm the provider target independently and align the token and transaction clocks. Candidate workspace checks, other producers and independent recovery imports remain separate work. This trial has no hosted route, notification or release authority. It leaves [gateway observation history](../../docs/observation.md#read-retained-incidents) unchanged.
 
+### Read a private incident notice offline
+
+Run `bun test ./incident-notice.test.ts` here. A trusted host assigns one specific incident to a private inbox for a principal and team. On every read, verify the recipient under the current issuer and audience. Recheck direct production access through the nominated team, recipient expiry, current registration and observer eligibility inside the transaction. Withhold the entire notice if the assignment changed or an earlier sample belongs to an observer that is no longer eligible.
+
+The recipient gets the incident ID, service and operation scope, affected release, first and latest measurement times and sample count. These describe historical evidence. They confer no action or claim of current health. The host supplies the exact recorded service and target, retains participant history and resolves the assignment independently of the caller and report. This trial sends no notification and registers no endpoint. External destinations still require delivery-time checks, redelivery controls and acknowledgement.
+
 ## Static restart rehearsal
 
 Run `bun test binding.test.ts restart.test.ts` here after both frozen installs. The [harness](runtime.ts) builds the Worker, addresses an object by its full environment name, disposes the runtime and opens a new one against the same directory. It only restarts between completed calls. The [binding test](binding.test.ts) checks the original pointer and refuses a different seed. The [histories](restart.test.ts) compare settled decisions with the shared static service, including a lost observation and a stale callback.

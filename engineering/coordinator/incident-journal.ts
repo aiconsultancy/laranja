@@ -20,7 +20,7 @@ import { grant, Rules } from "./permissions.ts";
 export const Subject = Schema.Struct({ scope: Scope, release: Release });
 type Subject = typeof Subject.Type;
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
-const IncidentId = digest.pipe(Schema.brand("CoordinatorIncidentId"));
+export const IncidentId = digest.pipe(Schema.brand("CoordinatorIncidentId"));
 const maxSamples = 64;
 
 // The redacted subset of diagnostic signals that proves a failure.
@@ -91,7 +91,7 @@ const sameSubject = Schema.toEquivalence(Subject);
 const sameSample = Schema.toEquivalence(Sample);
 const sameSignedSample = Schema.toEquivalence(SignedSample);
 
-interface Storage {
+export interface Storage {
   readonly transactionSync: DurableObjectStorage["transactionSync"];
   readonly kv: {
     readonly get: (key: string) => unknown;
@@ -227,7 +227,7 @@ const sameRegistration = Schema.toEquivalence(Registration);
 const decodeTarget = Schema.decodeUnknownOption(Target, strict);
 const sameTarget = Schema.toEquivalence(Target);
 
-function servingSubject(
+export function servingSubject(
   owner: typeof Environment.Type,
   { rules, target, serviceId }: typeof Registration.Type,
 ) {
@@ -340,3 +340,42 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     return typeof result === "string" ? result : "recorded";
   });
 });
+
+// A signed summary is visible only while every contributing observer
+// remains eligible. Never derive it from just the first and last samples.
+export function visibleSummary(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  registration: typeof Registration.Type,
+  clock: Clock.Clock,
+) {
+  const subject = servingSubject(owner, registration);
+  if (!subject) return;
+  const loaded = load("signed", storage, owner, subject);
+  if (typeof loaded === "string" || !loaded.saved) return;
+  const { rules, target } = registration;
+  const { issuer, audience } = rules.policy;
+  const now = clock.currentTimeMillisUnsafe();
+  if (
+    !grant(rules, rules.observer, "Observe", target, now) ||
+    rules.delegations.some(
+      (d) =>
+        d.operation === target.operation &&
+        (d.agent === rules.observer || d.delegator === rules.observer),
+    )
+  )
+    return;
+  if (
+    !loaded.saved.samples.every(
+      (s) =>
+        "reporter" in s &&
+        s.at <= now &&
+        s.reporter.principal === rules.observer &&
+        s.reporter.issuer === issuer &&
+        s.reporter.audience === audience,
+    )
+  )
+    return;
+  const { id, first, latest, count } = project(loaded.id, loaded.saved);
+  return { id, ...subject, firstAt: first.at, latestAt: latest.at, count };
+}
