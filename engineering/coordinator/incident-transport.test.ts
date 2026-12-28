@@ -17,7 +17,11 @@ import { agent, human } from "./signed-fixture.ts";
 const attempt = { action: "attempt" };
 const fixture = Effect.fnUntraced(function* (db: Database) {
   const data = yield* setup(db);
-  const { inbox, store, clock, verify, recipientToken } = data;
+  const { inbox, store, clock, verify } = data;
+  const recipientToken: typeof data.recipientToken = (...args) =>
+    data
+      .recipientToken(...args)
+      .pipe(Effect.provideService(Clock.Clock, clock));
   const target = { ...inbox, recipient: agent };
   const resolve = () => target;
   const token = yield* recipientToken(agent);
@@ -39,7 +43,7 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     deliverIncidentNotice(input, store, owner, resolve, verify, request()).pipe(
       Effect.provideService(Clock.Clock, clock),
     );
-  return { ...data, target, request, transfer, inboxCommand };
+  return { ...data, target, request, transfer, inboxCommand, recipientToken };
 });
 const lost = (store: Storage): Storage => ({
   ...store,
@@ -287,5 +291,31 @@ test("a second eligible service or another application cannot confirm the origin
           .status,
       ).toBe(403);
       expect((yield* transfer(received)).state).toBe("received");
+    }).pipe(Effect.scoped),
+  ));
+
+test("sign destination tokens on the transport clock when the caller crosses a second", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { now, clock, recipientToken, transfer, request, store } =
+        yield* fixture(db);
+      const token = yield* recipientToken(agent).pipe(
+        Effect.provideService(Clock.Clock, {
+          ...clock,
+          currentTimeMillis: Effect.succeed(now + 1000),
+        }),
+      );
+      expect(
+        (yield* transfer(attempt, store, undefined, request(token))).state,
+      ).toBe("offer");
+      const future = yield* recipientToken(agent, {
+        iat: Math.floor(now / 1000) + 1,
+      });
+      expect(
+        (yield* Effect.flip(
+          transfer(attempt, store, undefined, request(future)),
+        )).status,
+      ).toBe(403);
     }).pipe(Effect.scoped),
   ));
