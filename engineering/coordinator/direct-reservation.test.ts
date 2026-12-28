@@ -497,3 +497,51 @@ test("stop at the exact read or result boundary when the directory lookup crosse
       }
     }).pipe(Effect.scoped),
   ));
+
+test("deny a monotonic clock before the signed not-before time and reject the wrong request envelope", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { registration, now, store } = yield* setup();
+      const clock = yield* TestClock.make();
+      const issued = Math.floor(now / 1000);
+      const token = yield* Effect.promise(() =>
+        sign("owner", {
+          iat: issued - 5,
+          nbf: issued,
+          exp: issued + 30,
+        }),
+      );
+      let reads = 0;
+      const host = {
+        scope,
+        verify: authorize,
+        current: () => registration,
+        store: {
+          ...store,
+          get(key: string) {
+            reads++;
+            return store.get(key);
+          },
+        },
+      };
+      const run = (input: Request, target = scope) =>
+        directReservation({ ...host, scope: target }, input, "ship").pipe(
+          Effect.provideService(Clock.Clock, clock),
+        );
+      yield* clock.setTime(issued * 1000 - 1);
+      expect((yield* Effect.flip(run(request(token)))).status).toBe(403);
+      yield* clock.setTime(issued * 1000);
+      const headers = request(token).headers;
+      for (const invalid of [
+        run(new Request(destination.origin, { headers })),
+        run(
+          new Request("https://other.example.org", { method: "POST", headers }),
+        ),
+        run(request(token), Scope.make("studio/other/production")),
+      ])
+        expect((yield* Effect.flip(invalid)).status).toBe(403);
+      expect(reads).toBe(0);
+      yield* run(request(token));
+      expect(reads).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
