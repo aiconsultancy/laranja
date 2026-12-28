@@ -110,9 +110,13 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
-  // Compare the entire authoritative snapshot and commit one outcome in the
-  // same synchronous operation. A failed comparison must change nothing.
-  readonly recordIfCurrent: (expected: Snapshot, next: Snapshot) => boolean;
+  // Compare the authoritative settings AND the latest coordinator view
+  // (stream, journal digest, sequence and contents) in one synchronous commit.
+  readonly recordIfCurrent: (
+    review: typeof Comparison.Type,
+    expected: Snapshot,
+    next: Snapshot,
+  ) => boolean;
 }
 const read = (host: Host) =>
   Effect.try({ try: () => host.current(), catch: unavailable }).pipe(
@@ -407,7 +411,8 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
       try: () => {
         if (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
           return access();
-        if (host.recordIfCurrent(snapshot, next) !== true) return conflict();
+        if (host.recordIfCurrent(tip.review, snapshot, next) !== true)
+          return conflict();
         return undefined;
       },
       catch: unavailable,
