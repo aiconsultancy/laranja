@@ -44,8 +44,20 @@ export const draft = {
   owner: "Jack",
   intent: "Reduce abandonment after an interruption",
   outcome: "Raise completion from 50% to 57.5%",
-  constraints: [],
-  examples: ["Resume sign-up on a second device"],
+  constraints: [
+    "Keep each draft private to its applicant under current organisation permissions.",
+    "Use the existing sign-in provider.",
+  ],
+  examples: [
+    "Reopen a draft saved at step two and continue at step three",
+    "Return from a second device after 24 hours",
+    "Recover every field from both completed steps",
+    "Keep a second applicant out of the draft",
+    "Respect changed membership without granting new permissions",
+    "Finish in one visit without using recovery",
+    "Stop restoring the draft at exactly 48 hours",
+    "Require the applicant’s verified human sign-in",
+  ],
   evidence: ["Onboarding completion within 48 hours"],
   outcomeGoal: goal,
 } satisfies typeof Proposal.Encoded;
