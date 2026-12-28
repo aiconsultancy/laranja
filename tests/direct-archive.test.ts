@@ -782,7 +782,13 @@ test("a competing create can win, but a revoked grant cannot confirm or retry", 
 test("withhold conflict and absence after a grant or observation changes during a read", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const result of ["missing", "size", "bytes"] as const) {
+      for (const result of [
+        "missing",
+        "size",
+        "bytes",
+        "get-error",
+        "body-error",
+      ] as const) {
         for (const change of ["revoke", "observe"] as const) {
           for (const delay of result === "missing" ? [2] : [1, 2]) {
             const { host, site, review, env, store, values } = setup();
@@ -814,15 +820,18 @@ test("withhold conflict and absence after a grant or observation changes during 
             store.get = async (key) => {
               const obj = await env.STORE.get(key);
               if (!key.startsWith("direct/") || ++reads !== delay) return obj;
-              if (result === "bytes" && obj)
+              if ((result === "bytes" || result === "body-error") && obj)
                 return {
                   ...obj,
                   arrayBuffer: async () => {
                     changed = true;
+                    if (result === "body-error")
+                      throw new Error("read interrupted");
                     return new ArrayBuffer(obj.size);
                   },
                 };
               changed = true;
+              if (result === "get-error") throw new Error("read interrupted");
               return result === "size" && obj ? { ...obj, size: 1 } : null;
             };
             const failure = yield* Effect.flip(
@@ -853,6 +862,29 @@ test("a read-only review cannot be upgraded to an archive request", () =>
           archiveDirectSite(host, request(), original, upload),
         )).reason,
       ).toBe("stale");
+      expect(values.size).toBe(0);
+    }),
+  ));
+
+test("recheck the registration again in the write turn after accepting absence", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env, site, host, review, store, values } = setup();
+      let read = false;
+      let checks = 0;
+      store.get = (key) => {
+        if (key.startsWith("direct/")) read = true;
+        return env.STORE.get(key);
+      };
+      const late = {
+        ...host,
+        current: () => (read && ++checks >= 2 ? [] : [site]),
+      };
+      const result = yield* Effect.flip(
+        archiveDirectSite(late, request(), yield* review, upload),
+      );
+      expect(result.reason).toBe("denied");
+      expect(checks).toBe(2);
       expect(values.size).toBe(0);
     }),
   ));
