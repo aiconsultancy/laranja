@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 
-import { Clock, DateTime, Effect, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Option, Result, Schema } from "effect";
 
 import { ChangeScope } from "../preview-plan/index.ts";
 import { Generation, Principal, Receipt, State } from "../release/index.ts";
@@ -493,7 +493,19 @@ export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
   ).pipe(Effect.mapError(invalid));
   const key = archivePrefix(first.registered) + "assets/" + digest;
   const clock = yield* Clock.Clock;
-  if (!(yield* compareArchive(first, key, body))) {
+  // Missing and conflicting objects reveal archive state too. A changed
+  // registration or observation takes precedence over every read outcome.
+  const readCurrent = Effect.fnUntraced(function* (checked: Checked) {
+    const outcome = yield* Effect.result(compareArchive(checked, key, body));
+    const failure = yield* Effect.try({
+      try: () => dispatchFailure(host, checked, clock),
+      catch: unavailable,
+    });
+    if (failure) return yield* failure;
+    if (Result.isFailure(outcome)) return yield* outcome.failure;
+    return outcome.success;
+  });
+  if (!(yield* readCurrent(first))) {
     const refusal = yield* Effect.tryPromise({
       try: () => {
         const failure = dispatchFailure(host, first, clock);
@@ -520,12 +532,7 @@ export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
     !sameRelease(first.serving, fresh.serving)
   )
     return yield* stale();
-  if (!(yield* compareArchive(fresh, key, body)))
+  if (!(yield* readCurrent(fresh)))
     return yield* DirectSiteError.make({ reason: "archive-missing" });
-  const failure = yield* Effect.try({
-    try: () => dispatchFailure(host, fresh, clock),
-    catch: unavailable,
-  });
-  if (failure) return yield* failure;
   return DirectSiteArchive.make({ archived: true, view: fresh.view });
 });

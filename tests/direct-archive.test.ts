@@ -457,6 +457,7 @@ test("expired or superseded reports at dispatch and confirmation require a fresh
         [2, "expiry"],
         [1, "replace"],
         [2, "replace"],
+        [1, "write"],
       ] as const) {
         const { store, site, env, host, values } = setup();
         // The synthetic store commits synchronously. Advance the registration
@@ -522,6 +523,17 @@ test("expired or superseded reports at dispatch and confirmation require a fresh
           }
           return env.STORE.get(key);
         };
+        if (change === "write") {
+          const put = store.put.bind(store);
+          store.put = async (key, body, options) => {
+            const result = await put(key, body, options);
+            if (key.startsWith("direct/")) {
+              entered.resolve();
+              await resume.promise;
+            }
+            return result;
+          };
+        }
         const now = yield* Clock.currentTimeMillis;
         const archive = archiveDirectSite(deployed, request(), view, upload);
         const attempt =
@@ -531,7 +543,7 @@ test("expired or superseded reports at dispatch and confirmation require a fresh
               )
             : archive;
         const fiber = yield* attempt.pipe(Effect.flip, Effect.forkChild);
-        if (change === "replace") {
+        if (change !== "expiry") {
           yield* Effect.promise(() => entered.promise);
           yield* observer.report(
             yield* Schema.decodeEffect(ObservationInput)({
@@ -539,7 +551,10 @@ test("expired or superseded reports at dispatch and confirmation require a fresh
               generation: 3,
               current,
               measuredAt: yield* Clock.currentTimeMillis,
-              result: { kind: "failed", status: 503 },
+              result:
+                change === "write"
+                  ? { kind: "served", digest: current }
+                  : { kind: "failed", status: 503 },
             }),
           );
           expect(observationRevision).toBe(2);
@@ -550,7 +565,7 @@ test("expired or superseded reports at dispatch and confirmation require a fresh
         expect(reads).toBe(delay);
         expect(
           [...values.keys()].filter((k) => k.startsWith("direct/")),
-        ).toHaveLength(delay - 1);
+        ).toHaveLength(change === "write" ? 1 : delay - 1);
       }
     }),
   ));
@@ -761,5 +776,83 @@ test("a competing create can win, but a revoked grant cannot confirm or retry", 
         } else expect((yield* archive).archived).toBe(true);
         expect(values.size).toBe(1);
       }
+    }),
+  ));
+
+test("withhold conflict and absence after a grant or observation changes during a read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const result of ["missing", "size", "bytes"] as const) {
+        for (const change of ["revoke", "observe"] as const) {
+          for (const delay of result === "missing" ? [2] : [1, 2]) {
+            const { host, site, review, env, store, values } = setup();
+            let changed = false;
+            let reads = 0;
+            const guarded = {
+              ...host,
+              current: () => [
+                {
+                  ...site,
+                  binding:
+                    changed && change === "revoke"
+                      ? {
+                          ...binding,
+                          policy: { ...binding.policy, members: [] },
+                        }
+                      : binding,
+                  archiveStateNow: () => ({
+                    ...archiveSnapshot,
+                    observationRevision:
+                      changed && change === "observe" ? 1 : 0,
+                  }),
+                },
+              ],
+            };
+            const view = yield* review;
+            if (delay === 1)
+              yield* archiveDirectSite(host, request(), view, upload);
+            store.get = async (key) => {
+              const obj = await env.STORE.get(key);
+              if (!key.startsWith("direct/") || ++reads !== delay) return obj;
+              if (result === "bytes" && obj)
+                return {
+                  ...obj,
+                  arrayBuffer: async () => {
+                    changed = true;
+                    return new ArrayBuffer(obj.size);
+                  },
+                };
+              changed = true;
+              return result === "size" && obj ? { ...obj, size: 1 } : null;
+            };
+            const failure = yield* Effect.flip(
+              archiveDirectSite(guarded, request(), view, upload),
+            );
+            expect(failure.reason).toBe("stale");
+            expect(changed).toBe(true);
+            expect(values.size).toBe(1);
+          }
+        }
+      }
+    }),
+  ));
+
+test("a read-only review cannot be upgraded to an archive request", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { host, site, values } = setup();
+      const { binding, store, state } = site;
+      const original = yield* reviewDirectSite(
+        { ...host, current: () => [{ binding, store, state }] },
+        request(),
+        plan,
+        upload,
+      );
+      expect(
+        (yield* Effect.flip(
+          archiveDirectSite(host, request(), original, upload),
+        )).reason,
+      ).toBe("stale");
+      expect(values.size).toBe(0);
     }),
   ));
