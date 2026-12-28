@@ -31,6 +31,8 @@ const Plan = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
   Schema.brand("InstallationPlan"),
 );
 
+export { Plan as InstallationPlan };
+
 export const InstallationTarget = Schema.Struct({
   account,
   host,
@@ -55,12 +57,21 @@ const Pin = Schema.Struct({ version, cliDigest: CliDigest });
 const AccessDigest = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{64}$/),
 ).pipe(Schema.brand("InstallationAccessDigest"));
+export const InstallationApplication = Schema.Struct({
+  host,
+  issuer: Policy.fields.issuer,
+  audience: Policy.fields.audience,
+  provider: Schema.String.check(
+    Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/),
+  ).pipe(Schema.brand("OwnerIdentityProviderId")),
+});
 const Ingress = Schema.Union([
   Schema.Struct({ plan: Plan, state: Schema.Literal("partial") }),
   Schema.Struct({
     plan: Plan,
     state: Schema.Literal("complete"),
     policyDigest: AccessDigest,
+    application: Schema.optionalKey(InstallationApplication),
   }),
 ]);
 const Gateway = Schema.Union([
@@ -142,11 +153,20 @@ const strict = { onExcessProperty: "error" } as const;
 const refuse = (reason: InstallationError["reason"]) =>
   InstallationError.make({ reason });
 
-function safeIngress({ resources, access }: typeof InstallationEvidence.Type) {
+function safeIngress({
+  host: expected,
+  resources,
+  access,
+}: typeof InstallationEvidence.Type) {
   const { gateway, ingress, hostnameBinding } = resources;
   if (gateway?.state === "serving" && !hostnameBinding) return false;
   if (ingress?.state === "complete")
-    return ingress.policyDigest === access.intendedPolicyDigest;
+    return (
+      ingress.policyDigest === access.intendedPolicyDigest &&
+      (!ingress.application ||
+        (ingress.application.host === expected &&
+          ingress.application.issuer === access.issuer))
+    );
   return gateway?.state !== "serving";
 }
 
@@ -172,9 +192,7 @@ function stateOf(
     : null;
 }
 
-export const inspectInstallation = Effect.fn("installation.inspect")(function* (
-  input: unknown,
-) {
+const inspect = Effect.fnUntraced(function* (input: unknown) {
   const target = yield* Schema.decodeUnknownEffect(InstallationTarget)(
     input,
     strict,
@@ -220,6 +238,35 @@ export const inspectInstallation = Effect.fn("installation.inspect")(function* (
   );
   const state = stateOf(evidence, plan);
   if (!state) return yield* refuse("conflict");
+  return { target, plan, state, evidence } as const;
+});
+
+export const installedOwner = Effect.fn("installation.installedOwner")(
+  function* (input: unknown) {
+    const { target, plan, state, evidence } = yield* inspect(input);
+    const { ingress } = evidence.resources;
+    if (
+      state !== "installed" ||
+      ingress?.state !== "complete" ||
+      !ingress.application
+    )
+      return yield* refuse("conflict");
+    const { issuer, provider, audience } = ingress.application;
+    return {
+      target,
+      plan,
+      issuer,
+      provider,
+      audience,
+      ownerPrincipal: evidence.access.ownerPrincipal,
+    };
+  },
+);
+
+export const inspectInstallation = Effect.fn("installation.inspect")(function* (
+  input: unknown,
+) {
+  const { target, plan, state } = yield* inspect(input);
   if (state === "installed")
     return InstallationInspection.make({ ...target, state });
   return InstallationInspection.make({ ...target, state, plan });
