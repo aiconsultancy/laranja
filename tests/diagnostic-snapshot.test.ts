@@ -456,6 +456,10 @@ test("unreachable routes carry no HTTP status and accept serving:null", async ()
     serving: null,
     firstFailure,
     observations: [firstFailure],
+    routeHistory: {
+      candidate: { lastReliable: null, count: 1 },
+      serving: null,
+    },
     missingRoutes: [],
     omissions: { malformed: 2 },
     ...boundary,
@@ -613,6 +617,74 @@ test("log classification has a UTF-8 byte limit", async () => {
   });
 });
 
+test("route history keeps the last reliable sample through inconclusive probes on a shared release", async () => {
+  const failed = { at: ago(400), status: 200, outcome: "failure" };
+  const lost = { at: ago(100), status: null, outcome: "unreachable" };
+  const passed = { at: ago(500), status: 200, outcome: "success" };
+  const routes = [
+    { ...candidateRoute, ...lost },
+    { ...candidateRoute, ...failed, body: canary },
+    { ...servingRoute, release: candidate, ...passed },
+    { ...candidateRoute, at: ago(300), status: 200, outcome: "unknown" },
+    { ...candidateRoute, at: ago(200), status: 302, outcome: "success" },
+    { ...candidateRoute, at: ago(10), release: serving },
+    { ...candidateRoute, at: ago(20), scope: { ...scope, operation: "other" } },
+    { ...candidateRoute, at: ago(limits.ageMs + 1) },
+    { ...candidateRoute, at: ago(30), status: 700 },
+  ];
+  const output = await inspect({
+    ...withSources({ routes: captured(routes) }),
+    serving: candidate,
+  });
+  expect(output).toMatchObject({
+    routeHistory: {
+      candidate: {
+        first: failed,
+        latest: lost,
+        lastReliable: failed,
+        count: 4,
+      },
+      serving: {
+        first: passed,
+        latest: passed,
+        lastReliable: passed,
+        count: 1,
+      },
+    },
+    omissions: { malformed: 1, outsideWindow: 1, scopeMismatch: 2 },
+    ...boundary,
+  });
+  expect(JSON.stringify(output)).not.toContain(canary);
+});
+
+test("contradictory samples at the same time cannot replace earlier evidence", async () => {
+  const earlier = { at: ago(900), status: 503, outcome: "success" };
+  const at = ago(100);
+  const routes = [
+    { ...candidateRoute, ...earlier },
+    { ...candidateRoute, at, status: 200, outcome: "success" },
+    { ...candidateRoute, at },
+    { ...candidateRoute, at },
+  ];
+  const measure = (records: ReadonlyArray<unknown>) =>
+    inspect(withSources({ routes: captured(records) }));
+  const result = await measure(routes);
+  expect(result).toEqual(await measure(routes.toReversed()));
+  expect(result).toMatchObject({
+    routeHistory: {
+      candidate: {
+        first: earlier,
+        latest: { at, outcome: "conflicting" },
+        lastReliable: earlier,
+        count: 4,
+      },
+      serving: { first: null, latest: null, lastReliable: null, count: 0 },
+    },
+    missingRoutes: ["serving"],
+    ...boundary,
+  });
+});
+
 test("the cap preserves both routes and the first failure", () => {
   const wide = {
     ...scope,
@@ -630,11 +702,18 @@ test("the cap preserves both routes and the first failure", () => {
       status: 500 + index,
     }),
   );
+  const lastReliable = { at: ago(40_000), status: 200, outcome: "success" };
+  const latest = { at: ago(10_000), status: null, outcome: "unreachable" };
   const input = {
     ...envelope,
     scope: wide,
     sources: {
-      routes: captured([...routeSpam, { ...candidateRoute, scope: wide }]),
+      routes: captured([
+        ...routeSpam,
+        { ...candidateRoute, scope: wide },
+        { ...servingRoute, scope: wide, ...lastReliable },
+        { ...servingRoute, scope: wide, ...latest },
+      ]),
       events: captured([{ ...backOff(60_000), scope: wide }]),
       configuration: captured([
         {
@@ -661,9 +740,18 @@ test("the cap preserves both routes and the first failure", () => {
     capture: "partial",
     firstFailure: { source: "events", count: 1 },
     missingRoutes: [],
-    omittedObservations: 9,
+    omittedObservations: 11,
+    routeHistory: {
+      serving: { latest, lastReliable, count: routeSpam.length + 2 },
+    },
     possibleCauses: [],
   });
+  for (const { at } of [latest, lastReliable]) {
+    expect(output).not.toHaveProperty(
+      "observations",
+      expect.arrayContaining([expect.objectContaining({ lastAt: at })]),
+    );
+  }
   expect(output).toHaveProperty(
     "observations",
     expect.arrayContaining([
