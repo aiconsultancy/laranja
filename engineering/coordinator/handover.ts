@@ -173,9 +173,9 @@ function follows(
 
 // A historical receipt needs an unbroken path to today's gate. Walk only
 // the four possible slots plus a guard for a step after terminal epoch 4.
-export function transitionReceipt(
+export function transitionReceipts(
   kv: Pick<Store, "get">,
-  instruction: Exclude<typeof HandoverInstruction.Type, { _tag: "Import" }>,
+  expectedScope: typeof Scope.Type,
 ) {
   const current = readFence(kv);
   const start = Option.getOrUndefined(
@@ -184,8 +184,11 @@ export function transitionReceipt(
   if (!current || start?.instruction._tag !== "Import") return undefined;
   const { scope, original, expected } = start.instruction;
   let previous = start.fence;
+  const imported = Option.getOrUndefined(decodePointer(kv.get("original")));
   if (
-    scope !== instruction.scope ||
+    scope !== expectedScope ||
+    !imported ||
+    !samePointer(imported, original) ||
     previous.scope !== scope ||
     previous.phase !== "imported" ||
     previous.epoch !== 1 ||
@@ -194,17 +197,24 @@ export function transitionReceipt(
     !samePointer(previous.pointer, original)
   )
     return undefined;
-  let match: typeof Receipt.Type | undefined;
+  const receipts: (typeof Receipt.Type)[] = [];
   for (const epoch of [1, 2, 3, 4]) {
     const saved = kv.get(receiptKey(Epoch.make(epoch)));
     if (saved === undefined) continue;
     const receipt = Option.getOrUndefined(decodeReceipt(saved));
     if (!receipt || previous.epoch !== epoch || !follows(previous, receipt))
       return undefined;
-    if (sameInstruction(instruction, receipt.instruction)) match = receipt;
+    receipts.push(receipt);
     previous = receipt.fence;
   }
-  return sameFence(previous, current) ? match : undefined;
+  if (!sameFence(previous, current)) return undefined;
+  // A paused or restored gate freezes the coordinator. Compare even the
+  // previous release and its evidence against the saved coordinator state.
+  if (current.phase !== "active") {
+    const pointer = idlePointer(kv, scope);
+    if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
+  }
+  return receipts;
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.

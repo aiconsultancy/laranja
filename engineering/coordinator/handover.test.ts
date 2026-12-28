@@ -18,7 +18,7 @@ import {
   HandoverInstruction,
   HandoverPermit,
   permits,
-  transitionReceipt,
+  transitionReceipts,
 } from "./handover.ts";
 import { snapshot } from "./snapshot.ts";
 
@@ -207,7 +207,7 @@ test("historical receipts require a continuous legal history through the current
   expect(handover(kv, pause).ok).toBe(true);
   expect(handover(kv, activate).ok).toBe(true);
   expect(handover(kv, restore).ok).toBe(true);
-  expect(transitionReceipt(kv, activate)).toBeDefined();
+  expect(transitionReceipts(kv, scope)).toBeDefined();
   const gate = kv.get("handover:fence");
   for (const [phase, epoch] of [
     ["paused", 4],
@@ -216,19 +216,18 @@ test("historical receipts require a continuous legal history through the current
     ["imported", 4],
   ]) {
     kv.put("handover:fence", { scope, phase, epoch, pointer: legacy });
-    expect(transitionReceipt(kv, activate)).toBeUndefined();
+    expect(transitionReceipts(kv, scope)).toBeUndefined();
   }
   kv.put("handover:fence", gate);
   const terminal = kv.get("handover:receipt:3");
   const impossible = { scope, phase: "paused", epoch: 4, pointer: legacy };
   kv.put("handover:receipt:3", { instruction: restore, fence: impossible });
   kv.put("handover:fence", impossible);
-  expect(transitionReceipt(kv, activate)).toBeUndefined();
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
   kv.put("handover:fence", gate);
   kv.put("handover:receipt:3", terminal);
   kv.delete("handover:receipt:2");
-  expect(transitionReceipt(kv, pause)).toBeUndefined();
-  expect(transitionReceipt(kv, restore)).toBeUndefined();
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
 });
 
 test("inspection rejects impossible pointer changes and extra receipts after Restore", () => {
@@ -245,15 +244,26 @@ test("inspection rejects impossible pointer changes and extra receipts after Res
     kv.put("handover:fence", fence);
   };
   inject(activate, "active", verified);
-  expect(transitionReceipt(kv, activate)).toBeUndefined();
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
   inject(activate, "active", legacy);
   expect(handover(kv, restore).ok).toBe(true);
   inject(restore, "restored", { ...legacy, previous: null });
-  expect(transitionReceipt(kv, restore)).toBeUndefined();
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
   inject(restore, "restored", verified);
-  expect(transitionReceipt(kv, restore)).toBeDefined();
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
+  kv.put("state", snapshot(scope, verified));
+  kv.put("applied", applied(verified));
+  for (const pointer of [
+    { ...verified, previous: legacy.previous },
+    { ...verified, previousEvidence: EvidenceId.make("5".repeat(64)) },
+  ]) {
+    inject(restore, "restored", pointer);
+    expect(transitionReceipts(kv, scope)).toBeUndefined();
+  }
+  inject(restore, "restored", verified);
+  expect(transitionReceipts(kv, scope)).toBeDefined();
   kv.put("handover:receipt:4", kv.get("handover:receipt:3"));
-  expect(transitionReceipt(kv, restore)).toBeUndefined();
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
 });
 
 test("pause and restore wait for idle state and a reconciled verified switch", () => {

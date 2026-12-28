@@ -52,15 +52,25 @@ const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
 const sameTarget = Schema.toEquivalence(Target);
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
+const sameDecision = Schema.toEquivalence(HandoverApproval);
 export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
-  execution: Approval,
+  execution: Approval | undefined,
+  now: number,
 ) {
+  const attempts = yield* readAttempts(kv);
+  const saved = kv.get(confirmedKey);
+  if (!execution) {
+    if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
+    return undefined;
+  }
   // A renewed approval can change time, and a backup can have a different
   // order. One digest must always identify the same complete order.
   const orders = new Map([[execution.digest, execution.order]]);
   const matches = (approval: Approval) => {
-    if (!validDecision(approval)) return false;
+    if (!validDecision(approval, now)) return false;
+    if (stampOf(approval) === stampOf(execution))
+      return sameDecision(approval, execution);
     const { digest, order } = approval;
     const known = orders.get(digest);
     if (known) return sameOrder(known, order);
@@ -71,8 +81,6 @@ export const reopeningRecord = Effect.fnUntraced(function* (
       sameTarget(order.target, execution.order.target)
     );
   };
-  const attempts = yield* readAttempts(kv);
-  const saved = kv.get(confirmedKey);
   if (saved !== undefined) {
     const approval = yield* decodeConfirmed(saved).pipe(
       Effect.mapError(conflict),

@@ -72,8 +72,9 @@ const canonical = (text: string) =>
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
   "handover:approval:" + digest;
+const executionPrefix = "handover:execution:";
 const executionKey = (digest: typeof OrderDigest.Type) =>
-  "handover:execution:" + digest;
+  executionPrefix + digest;
 
 // The approval behind an order's SQLite effect: the latest staging for Import,
 // otherwise the committed transition. Renewing an approval never changes it.
@@ -86,15 +87,19 @@ export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
 
 // Inspect the grant at the recorded decision time. Expiry since then must
 // not erase valid historical evidence.
-export function validDecision({
-  order: {
-    operator,
-    approval: { requester, approver },
-  },
-  authority,
-  approvedAt,
-}: typeof HandoverApproval.Type) {
+export function validDecision(
+  {
+    order: {
+      operator,
+      approval: { requester, approver },
+    },
+    authority,
+    approvedAt,
+  }: typeof HandoverApproval.Type,
+  now: number,
+) {
   return (
+    approvedAt <= now &&
     approvedAt < authority.expires &&
     !authority.delegation &&
     human(operator) &&
@@ -110,17 +115,45 @@ export function validDecision({
 export const hasExecution = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
   kv.get(executionKey(digest)) !== undefined;
 
-// Readback requires the order that actually committed the SQLite transition.
-// Its historical approval need not still authorise writes.
-export function committedApproval(
-  kv: ReadStore,
+// Receipts are keyed by epoch, executions by digest. Check the entire
+// execution prefix before attributing a transition to a particular order.
+// Only Import can stage more than once. Reject a truncated scan.
+const inspectionLimit = 64;
+export const executionRecords = (kv: Pick<SyncKvStorage, "list">) =>
+  kv.list({ prefix: executionPrefix, limit: inspectionLimit + 1 });
+
+export function committedApprovals(
+  entries: Iterable<[string, unknown]>,
   { digest, order }: Pick<CheckedOrder, "digest" | "order">,
+  now: number,
 ) {
-  const saved = executedBy(kv, digest);
-  return saved?.digest === digest &&
-    sameOrder(saved.order, order) &&
-    validDecision(saved)
-    ? saved
+  const transitions = new Map<
+    typeof HandoverInstruction.Type._tag,
+    typeof HandoverApproval.Type
+  >();
+  let count = 0;
+  for (const [key, value] of entries) {
+    if (++count > inspectionLimit) return undefined;
+    const saved = Option.getOrUndefined(decodeApproval(value));
+    if (
+      !saved ||
+      key !== executionKey(saved.digest) ||
+      !validDecision(saved, now)
+    )
+      return undefined;
+    const { instruction, target } = saved.order;
+    if (
+      instruction.scope !== order.instruction.scope ||
+      target.scope !== instruction.scope
+    )
+      return undefined;
+    if (instruction._tag === "Import") continue;
+    if (transitions.has(instruction._tag)) return undefined;
+    transitions.set(instruction._tag, saved);
+  }
+  const execution = transitions.get(order.instruction._tag);
+  return execution?.digest === digest && sameOrder(execution.order, order)
+    ? { execution, transitions }
     : undefined;
 }
 

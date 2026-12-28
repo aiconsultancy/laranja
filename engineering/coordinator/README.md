@@ -304,8 +304,9 @@ somebody other than the person who makes it.
 4. Write that pointer as compact JSON followed by one newline, with `If-Match`
    set to the current fence’s ETag. If R2 refuses, stop.
 
-Before a live Pause, choose the tool for these conditional writes and rehearse
-it. It must send `If-Match`.
+Before a live Pause, retain the exact bytes and digest of each order before
+replacing it, including any backup orders. Choose and rehearse a tool that
+sends `If-Match` for these conditional writes.
 
 Before a live Pause, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
 through a reviewed private binding. Keep the executable relay closed during
@@ -355,6 +356,8 @@ again before returning. It neither needs nor renews an approval.
 Compare the returned order digest, approval time, instruction, epoch, phase
 and pointer with your records. Pause and Activate receipts may be historical.
 The coordinator checks the chain of SQLite receipts up to the current gate.
+Inspection refuses ambiguous or incomplete histories and more than 64
+execution records, including earlier Import stagings.
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the
 fence looks unchanged. Account for outstanding writes and check R2 separately.

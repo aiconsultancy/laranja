@@ -3,7 +3,7 @@ import type {
   R2Bucket,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
-import { Effect, Option, Schema, Stream } from "effect";
+import { Clock, Effect, Option, Schema, Stream } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
@@ -13,7 +13,8 @@ import { Scope, Generation, ReleaseId } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
-  committedApproval,
+  committedApprovals,
+  executionRecords,
   executedBy,
   recordExecution,
 } from "./handover-approval.ts";
@@ -25,7 +26,7 @@ import {
   HandoverInstruction,
   permits,
   savedHandover,
-  transitionReceipt,
+  transitionReceipts,
 } from "./handover.ts";
 import { verifyPilot } from "./proof.ts";
 import {
@@ -59,7 +60,7 @@ const sameSource = Schema.toEquivalence(Source);
 const decodeSource = Schema.decodeUnknownOption(Source, {
   onExcessProperty: "error",
 });
-const readSource = (kv: SyncKvStorage) =>
+const readSource = (kv: Pick<SyncKvStorage, "get">) =>
   Option.getOrUndefined(decodeSource(kv.get(backup)));
 const marker = (source: typeof Source.Type) =>
   encodeFence(source.version, source.instruction.original).pipe(
@@ -171,7 +172,7 @@ const verifiedSource = Effect.fnUntraced(function* (
 });
 
 type ReadHost = Pick<DurableObjectState, "id"> & {
-  readonly storage: { readonly kv: Pick<SyncKvStorage, "get"> };
+  readonly storage: { readonly kv: Pick<SyncKvStorage, "get" | "list"> };
 };
 const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
   const { body } = request;
@@ -191,6 +192,8 @@ const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
   }
 });
 
+const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+
 // A private inspection uses a separate CONTROL key. Supplying an old order
 // here cannot make it available to the approval or execution handlers.
 export const handoverReceipt = Effect.fnUntraced(function* (
@@ -201,7 +204,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const checked = yield* checkedOrder(ctx, bindings, request, "reader");
   yield* requireEmptyBody(request);
   const {
-    order: { instruction, target },
+    order: { instruction },
     digest,
     recheck,
     scope,
@@ -209,14 +212,40 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   if (!Schema.is(ProductionEnvironment)(scope)) return deny();
   if (instruction._tag === "Import") return conflict();
   const { kv } = ctx.storage;
-  const execution = committedApproval(kv, checked);
-  const receipt = transitionReceipt(kv, instruction);
-  if (!execution || !receipt || !matchesTarget(receipt.fence.pointer, target))
+  const now = yield* Clock.currentTimeMillis;
+  const saved = committedApprovals(executionRecords(kv), checked, now);
+  const receipts = transitionReceipts(kv, scope);
+  if (!saved || !receipts || receipts.length !== saved.transitions.size)
     return conflict();
-  const reopening =
-    instruction._tag === "Restore"
-      ? yield* reopeningRecord(kv, execution)
-      : undefined;
+  const { execution, transitions } = saved;
+  const source = readSource(kv);
+  const applied = kv.get("applied");
+  if (
+    !source ||
+    source.instruction.scope !== scope ||
+    !Schema.is(Target)(applied)
+  )
+    return conflict();
+  for (const step of receipts) {
+    // Restore captures the last applied target. Earlier transitions used
+    // the staged pilot target, even if the coordinator has since advanced.
+    const expected =
+      step.instruction._tag === "Restore" ? applied : source.target;
+    const admission = transitions.get(step.instruction._tag);
+    if (
+      !admission ||
+      !sameInstruction(step.instruction, admission.order.instruction) ||
+      !exact(expected, admission.order.target) ||
+      !matchesTarget(step.fence.pointer, admission.order.target)
+    )
+      return conflict();
+  }
+  const receipt = receipts.find((step) =>
+    sameInstruction(step.instruction, instruction),
+  );
+  if (!receipt) return conflict();
+  const result = yield* reopeningRecord(kv, transitions.get("Restore"), now);
+  const reopening = instruction._tag === "Restore" ? result : undefined;
   yield* recheck;
   return Response.json(
     { order: digest, approvedAt: execution.approvedAt, receipt, reopening },

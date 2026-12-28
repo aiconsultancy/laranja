@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 
 import {
   activate,
@@ -15,8 +15,8 @@ import {
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
-import { committedApproval } from "./handover-approval.ts";
-import { transitionReceipt } from "./handover.ts";
+import { committedApprovals, validDecision } from "./handover-approval.ts";
+import { transitionReceipts } from "./handover.ts";
 import { reopeningRecord } from "./reopening.ts";
 import {
   agent,
@@ -57,11 +57,13 @@ test(
         const imported = yield* site.importPilot;
         const pin = yield* site.run(pause, site.paused);
         expect((yield* readReceipt(operator, pin)).status).toBe(403);
+        yield* inspect(site, pause, pin);
         const active = yield* site.run(activate, {
           epoch: 3,
           writer: "coordinator",
           pointer: site.first,
         });
+        yield* inspect(site, activate, active);
         const restored = yield* site.run(restore, {
           epoch: 4,
           writer: "pilot",
@@ -149,12 +151,15 @@ test(
         if (instruction._tag !== "Restore")
           return yield* Effect.die("Missing Restore");
         const values = new Map(Object.entries(after.storage));
-        expect(transitionReceipt(values, instruction)).toBeDefined();
+        expect(transitionReceipts(values, instruction.scope)).toBeDefined();
         values.set("handover:fence", paused.storage["handover:fence"]);
-        expect(transitionReceipt(values, instruction)).toBeUndefined();
+        expect(transitionReceipts(values, instruction.scope)).toBeUndefined();
         const records = new Map<string, unknown>();
+        const now = approval.approvedAt + 1;
         const refused = Effect.gen(function* () {
-          const error = yield* Effect.flip(reopeningRecord(records, approval));
+          const error = yield* Effect.flip(
+            reopeningRecord(records, approval, now),
+          );
           expect(error.status).toBe(409);
         });
         records.set("handover:reopening-attempts", {
@@ -207,7 +212,7 @@ test(
           fence: "v",
           approvals: [first, { ...first, approvedAt: first.approvedAt + 1 }],
         });
-        expect((yield* reopeningRecord(records, approval))._tag).toBe(
+        expect((yield* reopeningRecord(records, approval, now))?._tag).toBe(
           "Unconfirmed",
         );
       }),
@@ -220,7 +225,7 @@ test(
   () =>
     drill((site) =>
       Effect.gen(function* () {
-        yield* site.importPilot;
+        const imported = yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
         const active = yield* site.run(activate, {
           epoch: 3,
@@ -236,10 +241,21 @@ test(
         const committed = yield* decodeRecord(execution(snapshot, pin));
         const key = "handover:execution:" + pin;
         const records = new Map(Object.entries(snapshot.storage));
+        const now = yield* Clock.currentTimeMillis;
+        const read = () =>
+          committedApprovals(
+            Array.from(records).filter(([name]) =>
+              name.startsWith("handover:execution:"),
+            ),
+            committed,
+            now,
+          )?.execution;
         const confirm = "handover:reopening";
         const attempts = "handover:reopening-attempts";
         const refused = Effect.gen(function* () {
-          const error = yield* Effect.flip(reopeningRecord(records, committed));
+          const error = yield* Effect.flip(
+            reopeningRecord(records, committed, now),
+          );
           expect(error.status).toBe(409);
         });
         for (const digest of [paused, active]) {
@@ -264,13 +280,38 @@ test(
           yield* refused;
         }
         records.delete(otherKey);
-        for (const offset of [0, 1]) {
-          const invalid = {
+        records.delete(confirm);
+        // No R2 stamp is needed for two SQLite executions to conflict.
+        expect(read()).toEqual(committed);
+        records.set(otherKey, winning);
+        expect(read()).toBeUndefined();
+        records.delete(otherKey);
+        const { order, authority } = committed;
+        const { approval } = order;
+        for (const invalid of [
+          { ...committed, approvedAt: authority.expires },
+          { ...committed, approvedAt: authority.expires + 1 },
+          { ...committed, approvedAt: now + 1 },
+          {
             ...committed,
-            approvedAt: committed.authority.expires + offset,
-          };
+            authority: {
+              ...authority,
+              delegation: site.staffed.delegations[0],
+            },
+          },
+          { ...committed, order: { ...order, operator: agent } },
+          {
+            ...committed,
+            order: { ...order, approval: { ...approval, requester: agent } },
+          },
+          ...[agent, operator, requester].map((approver) => ({
+            ...committed,
+            order: { ...order, approval: { ...approval, approver } },
+          })),
+        ]) {
+          expect(validDecision(yield* decodeRecord(invalid), now)).toBe(false);
           records.set(key, invalid);
-          expect(committedApproval(records, committed)).toBeUndefined();
+          expect(read()).toBeUndefined();
           records.set(key, committed);
           records.set(confirm, invalid);
           yield* refused;
@@ -279,21 +320,59 @@ test(
           yield* refused;
           records.delete(attempts);
         }
+        for (const invalid of [
+          {
+            ...committed,
+            authority: { ...authority, expires: authority.expires + 1 },
+          },
+          { ...committed, authority: { ...authority, policyVersion: "other" } },
+          { ...winning, order: { ...winning.order, target: site.applied } },
+          {
+            ...winning,
+            order: { ...winning.order, instruction: restorePaused },
+          },
+        ]) {
+          records.set(confirm, invalid);
+          yield* refused;
+          records.delete(confirm);
+          records.set(attempts, { fence: "v", approvals: [invalid] });
+          yield* refused;
+          records.delete(attempts);
+        }
+        records.set(confirm, committed);
+        expect(
+          (yield* Effect.flip(reopeningRecord(records, undefined, now))).status,
+        ).toBe(409);
+        records.delete(confirm);
+        records.set(attempts, { fence: "v", approvals: [committed] });
+        expect(
+          (yield* Effect.flip(reopeningRecord(records, undefined, now))).status,
+        ).toBe(409);
+        records.delete(attempts);
         const historical = yield* decodeRecord({
           ...committed,
           approvedAt: 1,
           authority: { ...committed.authority, expires: 2 },
         });
         records.set(key, historical);
-        expect(committedApproval(records, committed)).toEqual(historical);
+        expect(read()).toEqual(historical);
         records.set(confirm, historical);
-        expect((yield* reopeningRecord(records, historical))._tag).toBe(
+        expect((yield* reopeningRecord(records, historical, now))?._tag).toBe(
           "Confirmed",
         );
         records.delete(confirm);
         records.set(key, committed);
         records.set(attempts, { fence: "v", approvals: [winning, winning] });
         yield* refused;
+
+        // Only Import can stage more than once. Reject a partial scan.
+        const staged = yield* decodeRecord(execution(snapshot, imported));
+        for (let i = 0; i < 61; i++) {
+          const digest = i.toString(16).padStart(64, "0");
+          records.set("handover:execution:" + digest, { ...staged, digest });
+          if (i === 59) expect(read()).toEqual(committed);
+        }
+        expect(read()).toBeUndefined();
       }),
     ),
   30_000,
