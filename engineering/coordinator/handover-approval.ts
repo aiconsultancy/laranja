@@ -66,24 +66,17 @@ const canonical = (text: string) =>
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
   "handover:approval:" + digest;
+const executionKey = (digest: typeof OrderDigest.Type) =>
+  "handover:execution:" + digest;
 
-// What an approved order did, with the approval that admitted it. "execution"
-// is the SQLite effect: the latest staging for Import, otherwise the committed
-// transition. "reopening" is the R2 write that returns control to the pilot,
-// which another order can finish for an interrupted Restore.
-type Effected = "execution" | "reopening";
-const effectKey = (effect: Effected, digest: typeof OrderDigest.Type) =>
-  "handover:" + effect + ":" + digest;
-export const recordEffect = (
+// The approval behind an order's SQLite effect: the latest staging for Import,
+// otherwise the committed transition. Renewing an approval never changes it.
+export const recordExecution = (
   kv: Pick<SyncKvStorage, "put">,
-  effect: Effected,
   approval: typeof HandoverApproval.Type,
-) => kv.put(effectKey(effect, approval.digest), approval);
-export const effectOf = (
-  kv: ReadStore,
-  effect: Effected,
-  digest: typeof OrderDigest.Type,
-) => Option.getOrUndefined(decodeApproval(kv.get(effectKey(effect, digest))));
+) => kv.put(executionKey(approval.digest), approval);
+export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
+  Option.getOrUndefined(decodeApproval(kv.get(executionKey(digest))));
 
 export const checkedOrder = Effect.fnUntraced(function* (
   { id }: Pick<DurableObjectState, "id">,

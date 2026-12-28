@@ -1,6 +1,7 @@
 import type {
   DurableObjectNamespace,
   DurableObjectState,
+  R2PutOptions,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
 import { Effect, Schema } from "effect";
@@ -14,7 +15,13 @@ export { TrialProvider } from "./trial-provider.ts";
 
 const Damage = Schema.Literals(["expire", "corrupt"]);
 const Fault = Schema.fromJsonString(
-  Schema.Literals([...Damage.literals, "expire-late", "replace-rules"]),
+  Schema.Literals([
+    ...Damage.literals,
+    "expire-late",
+    "replace-rules",
+    "lose-reopening",
+    "beat-reopening",
+  ]),
 );
 
 function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
@@ -37,6 +44,8 @@ function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
 // - "expire-late" expires them on the second order check after that read, which
 //   is the last check before a step's final write.
 // - "replace-rules" lands after the next check has read the old rules.
+// - "lose-reopening" drops R2's confirmation of the write that reopens the pilot.
+// - "beat-reopening" writes the same bytes by hand just before that write.
 // GET returns the object's whole storage so a test can prove what a command
 // left unchanged.
 export class TrustedHost extends Host {
@@ -46,7 +55,7 @@ export class TrustedHost extends Host {
       PROVIDER: DurableObjectNamespace;
     },
   ) {
-    const { CONTROL, HANDOVER } = bindings;
+    const { CONTROL, HANDOVER, STORE } = bindings;
     const { kv } = ctx.storage;
     const provider = trialProvider(bindings.PROVIDER);
     const faultKey = HANDOVER + "/approval-fault";
@@ -76,8 +85,32 @@ export class TrustedHost extends Host {
       yield* Effect.promise(() => CONTROL.put(rulesKey, rules));
       yield* Effect.promise(() => CONTROL.delete(faultKey));
     });
+    const reopen = Effect.fnUntraced(function* (
+      name: string,
+      body: string,
+      options: R2PutOptions,
+    ) {
+      const active = yield* fault;
+      if (active === "beat-reopening")
+        yield* Effect.promise(() => STORE.put(name, body));
+      const saved = yield* Effect.promise(() => STORE.put(name, body, options));
+      if (active === "lose-reopening")
+        return yield* Effect.die("R2 confirmation lost");
+      return saved;
+    });
     super(ctx, {
       ...bindings,
+      STORE: new Proxy(STORE, {
+        get: (bucket, name) => {
+          if (name === "get") return (key: string) => bucket.get(key);
+          if (name === "put")
+            return (key: string, body: string, options?: R2PutOptions) =>
+              options?.customMetadata
+                ? Effect.runPromise(reopen(key, body, options))
+                : bucket.put(key, body, options);
+          return undefined;
+        },
+      }),
       CONTROL: new Proxy(CONTROL, {
         get: (bucket, name) => {
           if (name === "get")

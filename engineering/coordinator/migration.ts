@@ -12,8 +12,8 @@ import { Scope, Generation, ReleaseId } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
-  effectOf,
-  recordEffect,
+  executedBy,
+  recordExecution,
 } from "./handover-approval.ts";
 import {
   currentHandover,
@@ -25,6 +25,7 @@ import {
   savedHandover,
 } from "./handover.ts";
 import { verifyPilot } from "./proof.ts";
+import { confirmReopening, findReopening, reopenPilot } from "./reopening.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -36,11 +37,7 @@ const conflict = () => deny(409);
 const exact = Schema.toEquivalence(Target);
 const samePointer = Schema.toEquivalence(State);
 export const hasImport = (kv: SyncKvStorage) => kv.get(backup) !== undefined;
-const Pointer = Schema.fromJsonString(State);
-const encodePointer = Schema.encodeEffect(Pointer);
-const decodePointer = Schema.decodeOption(Pointer, {
-  onExcessProperty: "error",
-});
+const encodePointer = Schema.encodeEffect(Schema.fromJsonString(State));
 const key = "release";
 const backup = "migration:source";
 const maxPilotPointerSize = 64 * 1024;
@@ -87,7 +84,7 @@ const readPilot = Effect.fnUntraced(function* (
     text,
     etag: item.etag,
     version: item.version,
-    order: item.customMetadata?.["order"],
+    stamp: item.customMetadata?.["approval"],
   };
 });
 
@@ -239,11 +236,11 @@ export const migrate = Effect.fnUntraced(function* (
     // fresh approval can replace it until its exact version has been fenced.
     const staged = readSource(kv);
     if (!staged || !sameSource(staged, source)) {
-      const used = effectOf(kv, "execution", digest);
+      const used = executedBy(kv, digest);
       if (used?.approvedAt === approval.approvedAt) return conflict();
       storage.transactionSync(() => {
         kv.put(backup, source);
-        recordEffect(kv, "execution", approval);
+        recordExecution(kv, approval);
       });
     }
     return Response.json(
@@ -258,16 +255,23 @@ export const migrate = Effect.fnUntraced(function* (
   const expectedMarker = yield* marker(source);
   const paused = pilot.text === expectedMarker;
   // A completed order returns its receipt even after a newer release. Pause and
-  // Activate need the intact fence. Restore needs its own confirmed R2 write
-  // and a pointer that the pilot accepts.
-  const settled =
-    instruction._tag === "Restore"
-      ? effectOf(kv, "reopening", digest) &&
-        Option.isSome(decodePointer(pilot.text))
-      : paused && effectOf(kv, "execution", digest);
-  if (settled) {
+  // Activate need the intact fence.
+  if (instruction._tag !== "Restore" && paused && executedBy(kv, digest)) {
     yield* recheck;
     return savedHandover(kv, instruction) ?? conflict();
+  }
+  // Restore needs proof that this order reopened a pilot that is still open.
+  if (
+    instruction._tag === "Restore" &&
+    before?.epoch === instruction.epoch + 1
+  ) {
+    const found = yield* findReopening(kv, pilot, before.pointer);
+    if (found?.approval.digest === digest) {
+      if (!found.unchanged && !found.published) return conflict();
+      yield* recheck;
+      confirmReopening(storage, found.approval);
+      return savedHandover(kv, instruction) ?? conflict();
+    }
   }
   if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag === "Pause" && before === null) {
@@ -304,7 +308,7 @@ export const migrate = Effect.fnUntraced(function* (
           kv.delete("appliedAt");
           const result = handover(kv, instruction);
           if (!result.ok) throw conflict();
-          recordEffect(kv, "execution", approval);
+          recordExecution(kv, approval);
           return result;
         }),
       catch: conflict,
@@ -335,31 +339,21 @@ export const migrate = Effect.fnUntraced(function* (
     const result = handover(kv, instruction);
     // A repeat that only reads the receipt has executed nothing.
     if (result.ok && currentHandover(kv)?.epoch !== before.epoch)
-      recordEffect(kv, "execution", approval);
+      recordExecution(kv, approval);
     return result;
   });
   if (!response.ok || instruction._tag !== "Restore") return response;
   const after = currentHandover(kv);
   if (!after || after.epoch !== instruction.epoch + 1) return conflict();
-  // Import accepts canonical pilot bytes. A trailing newline on restoration
-  // also fences delayed ETag writes when no promotion occurred.
-  const desired = (yield* encodePointer(after.pointer)) + "\n";
-  if (pilot.text === desired) {
-    // R2 kept this order's write although its confirmation was lost.
-    if (pilot.order === digest) recordEffect(kv, "reopening", approval);
+  // Another order may have reopened the pilot. This one can read that result.
+  const found = yield* findReopening(kv, pilot, after.pointer);
+  if (found) {
+    if (!found.unchanged) return conflict();
+    confirmReopening(storage, found.approval);
     return response;
   }
   if (!paused) return conflict();
   const admitted = yield* recheck;
-  const saved = yield* Effect.tryPromise({
-    try: () =>
-      bindings.STORE.put(key, desired, {
-        onlyIf: { etagMatches: pilot.etag },
-        customMetadata: { order: digest },
-      }),
-    catch: conflict,
-  });
-  if (!saved) return conflict();
-  recordEffect(kv, "reopening", admitted);
+  yield* reopenPilot(storage, bindings.STORE, pilot, after.pointer, admitted);
   return response;
 });

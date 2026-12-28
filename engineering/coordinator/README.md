@@ -188,16 +188,22 @@ planned change let requests finish first.
 Import stages at most one R2 version of the pilot. After that, a changed version
 needs a fresh approval. After the latest completed Pause, Activate or Restore,
 the same order returns its original receipt, even once a newer release has
-started. A completed Pause or Activate also needs the fence intact. A completed
-Restore needs a pointer that the pilot accepts, and only the order that reopened
-the pilot can answer after a newer release.
+started. A completed Pause or Activate also needs the fence intact.
+
+**Hold pilot releases until Restore returns 200.** Restore reopens the pilot
+once. The coordinator saves each attempt before it writes to R2 and stamps the
+R2 object with the approval it used. If the confirmation is lost, repeat the
+order. The stamp shows which approval reopened the pilot. A later pilot release
+removes the stamp, and the coordinator can then identify the write only if there
+was a single attempt. It refuses matching bytes without a stamp, a pilot that
+was fenced again and an older pointer. Compare R2 with SQLite in those cases.
+Another order cannot reopen the pilot after a confirmed Restore.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that
-reopens the pilot. A renewal does not replace the record of a transition. If R2
-accepted the reopening but its confirmation was lost, the order recorded on the
-R2 object is credited when it is repeated, with the approval current at that
-time. The approval that admitted Pause’s R2 fence is not recorded separately.
+reopens the pilot. Renewing an approval does not replace the record of a
+transition or the reopening. The approval that admitted Pause’s R2 fence is not
+recorded separately.
 
 **Arrange a backup approver before Pause.** Restore also needs a second person.
 Give the backup a verifier grant and an expiry that covers the whole window. If
