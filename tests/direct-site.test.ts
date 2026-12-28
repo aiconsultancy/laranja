@@ -16,6 +16,7 @@ import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
 type Has<Name extends string, T extends Brand.Brand<Name>> = T;
 type Input = typeof DirectSiteInput.Type;
 export type Contract = [
+  Has<"DirectSiteBindingRevision", typeof DirectSiteBinding.Type.revision>,
   Has<"ArtifactDigest", Input["artifactDigest"]>,
   Has<"OrganizationId", Input["organizationId"]>,
   Has<"ProjectId", Input["projectId"]>,
@@ -38,6 +39,7 @@ const access = {
 };
 const binding = {
   ...destination,
+  revision: 1,
   policy: access,
   testsRequired: false,
   lockedTestsRequired: false,
@@ -47,7 +49,10 @@ const request = (jwt = owner, url: string = destination.origin) =>
 const bytes = (text: string) => new TextEncoder().encode(text);
 const html = bytes("<h1>Welcome</h1>");
 const css = bytes("body{color:navy}");
-const upload = { "index.html": html, "styles.css": css };
+const upload = {
+  "index.html": new Blob([html]),
+  "styles.css": new Blob([css]),
+};
 const plan = {
   ...destination,
   generation: 3,
@@ -61,25 +66,28 @@ const setup = Effect.fnUntraced(function* () {
     current: live,
     previous: null,
   });
-  const host = {
-    current: () => binding,
-    verify: authorize,
+  const site = {
+    binding,
     store: env.STORE,
-    state: () => Effect.succeed(state),
+    state: () =>
+      Effect.succeed({ ...destination, revision: 1, release: state }),
   };
-  return { host, values };
+  const host = { current: () => [site], verify: authorize };
+  return { host, site, state, values };
 });
 test("a healthy production route and an untested folder are separate facts", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { host, values } = yield* setup();
+      const { host, site, values } = yield* setup();
       const actor = yield* authorize(
         yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
           access,
         ),
         request(yield* Effect.promise(() => sign("check"))),
       );
-      const observer = observation(host.store, actor, host.state);
+      const observer = observation(site.store, actor, () =>
+        site.state().pipe(Effect.map((s) => s.release)),
+      );
       const before = yield* observer.get({});
       yield* observer.report(
         yield* Schema.decodeEffect(ObservationInput)({
@@ -97,11 +105,12 @@ test("a healthy production route and an untested folder are separate facts", () 
         [true, false],
         [true, true],
       ] as const) {
-        const current = () => ({
-          ...binding,
-          testsRequired,
-          lockedTestsRequired,
-        });
+        const current = () => [
+          {
+            ...site,
+            binding: { ...binding, testsRequired, lockedTestsRequired },
+          },
+        ];
         const view = yield* reviewDirectSite(
           { ...host, current },
           request(),
@@ -128,12 +137,14 @@ test("a healthy production route and an untested folder are separate facts", () 
 test("a first upload has unknown health and needs no repository, report or workflow", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { host, values } = yield* setup();
+      const { host, site, values } = yield* setup();
+      const emptyState = () =>
+        Effect.succeed({ ...destination, revision: 1, release: initialState });
       const view = yield* reviewDirectSite(
-        { ...host, state: () => Effect.succeed(initialState) },
+        { ...host, current: () => [{ ...site, state: emptyState }] },
         request(),
         { ...plan, generation: 0, artifactDigest: bundleDigest(html, null) },
-        { "index.html": html },
+        { "index.html": upload["index.html"] },
       );
       expect(view.serving.reason).toBe("not-deployed");
       expect(view.serving.status).toBe("unknown");
@@ -148,7 +159,7 @@ test("a first upload has unknown health and needs no repository, report or workf
 test("deny a forged destination, visitor role, stale generation or changing host policy", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { host, values } = yield* setup();
+      const { host, site, values } = yield* setup();
       for (const patch of [
         { environment: "preview" },
         { serviceId: "api" },
@@ -167,6 +178,8 @@ test("deny a forged destination, visitor role, stale generation or changing host
       for (const req of [
         request("invalid"),
         request(yield* Effect.promise(() => sign("reader"))),
+        request(yield* Effect.promise(() => sign("prod"))),
+        request(yield* Effect.promise(() => sign("check"))),
         request(owner, "https://other.example.org"),
       ]) {
         expect(
@@ -185,8 +198,12 @@ test("deny a forged destination, visitor role, stale generation or changing host
         { serviceId: "other" },
       ]) {
         let reads = 0;
-        const current = () =>
-          reads++ === 0 ? binding : { ...binding, ...update };
+        const current = () => [
+          {
+            ...site,
+            binding: reads++ === 0 ? binding : { ...binding, ...update },
+          },
+        ];
         expect(
           (yield* Effect.flip(
             reviewDirectSite({ ...host, current }, request(), plan, upload),
@@ -208,7 +225,7 @@ test("only bounded, exact, static HTML and optional CSS contribute bytes", () =>
         { "index.html": new Uint8Array([0xff]) },
         { "index.html": new Uint8Array([0]) },
         { "index.html": html, "styles.css": new Uint8Array(2 * 1024 * 1024) },
-        { "index.html": html },
+        { "index.html": upload["index.html"] },
         { ...upload, "styles.css": bytes("other") },
       ]) {
         expect(
@@ -223,15 +240,16 @@ test("the public local folder uses the existing bundle manifest without Git", ()
   Effect.runPromise(
     Effect.gen(function* () {
       const { host } = yield* setup();
-      const read = (name: string) =>
-        Effect.promise(() =>
-          Bun.file(
-            new URL("../examples/welcome/" + name, import.meta.url),
-          ).bytes(),
-        );
-      const page = yield* read("index.html");
-      const style = yield* read("styles.css");
-      const artifactDigest = bundleDigest(page, style);
+      const page = Bun.file(
+        new URL("../examples/welcome/index.html", import.meta.url),
+      );
+      const style = Bun.file(
+        new URL("../examples/welcome/styles.css", import.meta.url),
+      );
+      const artifactDigest = bundleDigest(
+        yield* Effect.promise(() => page.slice(0, 2048).bytes()),
+        yield* Effect.promise(() => style.slice(0, 2048).bytes()),
+      );
       const view = yield* reviewDirectSite(
         host,
         request(),
@@ -259,7 +277,7 @@ test("a matching digest cannot make an invalid file acceptable", () =>
             host,
             request(),
             { ...plan, artifactDigest: bundleDigest(page, null) },
-            { "index.html": page },
+            { "index.html": new Blob([page]) },
           ),
         );
         expect(failure.reason).toBe("invalid-upload");
@@ -279,5 +297,95 @@ test("a matching digest cannot make an invalid file acceptable", () =>
           ),
         )).reason,
       ).toBe("unavailable");
+    }),
+  ));
+
+test("bind every state read to the resolved service, origin and revision", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { host, site } = yield* setup();
+      const original = yield* site.state();
+      for (const patch of [
+        { serviceId: "other" },
+        { origin: "https://other.example.org" },
+        { revision: 2 },
+        { organizationId: "another" },
+      ]) {
+        const current = () => [
+          { ...site, state: () => Effect.succeed({ ...original, ...patch }) },
+        ];
+        expect(
+          (yield* Effect.flip(
+            reviewDirectSite({ ...host, current }, request(), plan, upload),
+          )).reason,
+        ).toBe("stale");
+      }
+      for (const patch of [
+        { serviceId: "other" },
+        { origin: "https://other.example.org" },
+      ]) {
+        const current = () => [
+          site,
+          { ...site, binding: { ...binding, ...patch } },
+        ];
+        expect(
+          (yield* Effect.flip(
+            reviewDirectSite({ ...host, current }, request(), plan, upload),
+          )).reason,
+        ).toBe("unavailable");
+      }
+      for (const when of [2, 3]) {
+        let reads = 0;
+        const state = () =>
+          Effect.succeed(
+            ++reads >= when
+              ? { ...original, release: { ...original.release, generation: 4 } }
+              : original,
+          );
+        expect(
+          (yield* Effect.flip(
+            reviewDirectSite(
+              { ...host, current: () => [{ ...site, state }] },
+              request(),
+              plan,
+              upload,
+            ),
+          )).reason,
+        ).toBe("stale");
+      }
+      let checks = 0;
+      const verify: typeof authorize = (policy, req) =>
+        authorize(policy, ++checks === 1 ? req : request("bad"));
+      expect(
+        (yield* Effect.flip(
+          reviewDirectSite({ ...host, verify }, request(), plan, upload),
+        )).reason,
+      ).toBe("denied");
+      expect(checks).toBe(2);
+    }),
+  ));
+
+test("intrinsic Blob reads cap combined bytes even for a misleading file size", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { host } = yield* setup();
+      for (const style of [
+        new Uint8Array(2 * 1024 * 1024).fill(32),
+        bytes("version https://git-lfs.github.com/spec/v1"),
+        new Uint8Array([0xff]),
+        new Uint8Array([0]),
+      ]) {
+        const blob = new Blob([style]);
+        Object.defineProperty(blob, "size", { value: 0 });
+        const result = yield* Effect.flip(
+          reviewDirectSite(
+            host,
+            request(),
+            { ...plan, artifactDigest: bundleDigest(html, style) },
+            { "index.html": upload["index.html"], "styles.css": blob },
+          ),
+        );
+        expect(result.reason).toBe("invalid-upload");
+      }
     }),
   ));
