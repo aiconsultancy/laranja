@@ -324,6 +324,9 @@ test("compact values that expand on encoding cannot crowd out another source", a
   expect(output).toMatchObject({
     capture: "partial",
     firstFailure: { source: "terminations" },
+    unavailableSources: collectionSources
+      .filter((source) => source !== "terminations")
+      .map((source) => ({ source, reason: "malformed" })),
   });
 });
 
@@ -379,4 +382,44 @@ test("peak units and durations round-trip with checked integer bounds", () => {
     Option.isNone(Schema.decodeOption(Peak)({ ...peak, memoryMiB: -1 })),
   ).toBe(true);
   expect(Option.isNone(Schema.decodeOption(TraceDuration)(1.5))).toBe(true);
+});
+
+test("an expected 404 does not displace a later termination and configuration evidence", async () => {
+  for (const outcome of ["success", "failure"]) {
+    const traces = [{ ...request, at: now - 600000, status: 404, outcome }];
+    const result = await run((_, source) =>
+      Effect.succeed(
+        JSON.stringify(source === "traces" ? traces : evidence[source]),
+      ),
+    );
+    expect(result).toMatchObject({
+      capture: "complete",
+      firstFailure: {
+        source: outcome === "success" ? "terminations" : "traces",
+      },
+      possibleCauses:
+        outcome === "success"
+          ? ["configuration-change", "memory-exhaustion"]
+          : [],
+    });
+  }
+});
+test("an interrupted source does not discard a sibling memory error", async () => {
+  const result = await run((_, source) =>
+    source === "events"
+      ? Effect.interrupt
+      : Effect.succeed(
+          JSON.stringify(
+            source === "workerErrors"
+              ? [{ ...point, category: "memory-limit" }]
+              : [],
+          ),
+        ),
+  );
+  expect(result).toMatchObject({
+    capture: "partial",
+    firstFailure: { source: "workerErrors" },
+    unavailableSources: [{ source: "events", reason: "unavailable" }],
+    possibleCauses: ["memory-exhaustion"],
+  });
 });

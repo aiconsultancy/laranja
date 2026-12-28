@@ -60,7 +60,7 @@ The collector requests the two logs, route checks, events, configuration changes
 
 The collector requests cancellation at ten seconds and waits for cleanup. Use only readers that honour interruption and release resources promptly. Blocking or uninterruptible readers can delay the snapshot indefinitely. Never wait for capture before containing a failure.
 
-Only retain the returned snapshot. It includes restart counts and termination reasons, CPU and memory peaks, Worker error categories, and span types, durations and outcomes. HTTP spans add status and a fixed excerpt classification. As with logs, the raw text never appears. Keep both captures and collector inputs private. The fixtures simulate source access. Hosted collection, retention and incident routing remain separate work.
+Only retain the returned snapshot. It includes restart counts and termination reasons, CPU and memory peaks, Worker error categories, and span types, durations and outcomes. HTTP spans add status and a fixed excerpt classification. A 5xx span always indicates failure. Ordinary request traces can include expected 4xx responses, so use the reported outcome for those. A dedicated route probe still treats every 4xx as a failure. As with logs, the raw text never appears. Keep both captures and collector inputs private. The fixtures simulate source access. Hosted collection, retention and incident routing remain separate work.
 
 ## Review an offline failure snapshot
 

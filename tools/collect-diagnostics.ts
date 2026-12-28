@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Option, Schema } from "effect";
+import { Clock, Context, Effect, Exit, Option, Schema } from "effect";
 
 import {
   capture,
@@ -47,12 +47,12 @@ const collectSource = Effect.fn("DiagnosticReader.collect")(function* (
 ) {
   const reader = yield* DiagnosticReader;
   const startedAt = yield* Clock.currentTimeMillis;
-  const input = yield* Effect.suspend(() => reader.read(target, source)).pipe(
+  const result = yield* Effect.suspend(() => reader.read(target, source)).pipe(
     Effect.timeoutOption(limits.sourceMs),
-    Effect.orElseSucceed(() => null),
-    Effect.catchDefect(() => Effect.succeed(null)),
+    Effect.exit,
   );
-  if (!input) return { state: "unavailable" } as const;
+  if (Exit.isFailure(result)) return { state: "unavailable" } as const;
+  const input = result.value;
   if (Option.isNone(input)) return { state: "timed-out" } as const;
   if (overBudget(input.value)) return { state: "too-large" } as const;
   const records = decodeRecords(input.value);

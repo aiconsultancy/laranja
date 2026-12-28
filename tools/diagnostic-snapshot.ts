@@ -330,7 +330,7 @@ function project(entry: typeof RecordSchema.Type) {
           status,
           signature: classify(excerpt),
         },
-        failed: failed || status >= 400,
+        failed: failed || status >= 500,
       } as const;
     }
     case "configuration": {
@@ -408,8 +408,10 @@ function possibleCause(signal: Signal) {
       if (signal.signature === "connection-refused")
         return "dependency-unreachable";
       return;
-    case "peak":
     case "worker-error":
+      if (signal.category === "memory-limit") return "memory-exhaustion";
+      return;
+    case "peak":
     case "trace":
     case "route":
       return;
