@@ -9,11 +9,13 @@ import { verifier } from "../../src/hosts/access.ts";
 import { bundleDigest, hash } from "../../src/hosts/import-site.ts";
 import {
   EntryIdentity,
+  PlanError,
   RepositoryPath,
   type Snapshot,
 } from "../../src/preview-plan/index.ts";
 import {
   acceptExternal,
+  IntakeError,
   ExternalReport,
   testedInputs,
   type ExternalBinding,
@@ -24,6 +26,7 @@ import { storage } from "./incident-fixture.ts";
 type Has<T extends string, V extends Brand.Brand<T>> = V;
 type Report = typeof ExternalReport.Type;
 export type Contract = [
+  Has<"ExternalCheckId", Report["checks"][number]["id"]>,
   Has<"ExternalWorkflowDigest", Report["workflow"]>,
   Has<"ExternalInputDigest", Report["testedInputs"]>,
   Has<"ExternalRunId", Report["run"]>,
@@ -107,7 +110,7 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     issuer: keys.issuer,
     audience: keys.audience,
     members: [{ principal: producer, team: "ci" }],
-    grants: [{ team: "ci", preview: "Developer", production: null }],
+    grants: [],
     changeScope: scope,
   } as const;
   const binding = {
@@ -115,6 +118,7 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     inputs,
     mode: "external",
     previousTriggerDisabled: true,
+    requiredChecks: ["lint", "unit"],
     policy,
   } satisfies typeof ExternalBinding.Encoded;
   const report = {
@@ -127,6 +131,10 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
       new TextEncoder().encode(atob(bundle.html)),
       null,
     ),
+    checks: [
+      { id: "lint", outcome: "passed" },
+      { id: "unit", outcome: "passed" },
+    ],
     result: "passed",
     passed: 118,
     failed: 0,
@@ -153,7 +161,23 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     current: () => binding,
     verify,
     read,
-    completed: () => Effect.succeed(report),
+    completed: () =>
+      Effect.succeed({
+        ...run,
+        pin,
+        issuer: keys.issuer,
+        audience: keys.audience,
+        testedInputs: report.testedInputs,
+        artifactDigest: report.artifactDigest,
+        checks: [
+          { id: "lint", outcome: "passed" },
+          { id: "unit", outcome: "passed" },
+        ],
+        result: "passed",
+        passed: 118,
+        failed: 0,
+        skipped: 0,
+      }),
   };
   const accept = (
     submitted: unknown = report,
@@ -190,7 +214,13 @@ test("verify an external build once, replay after restart and retain a failed at
         results[0],
       );
       expect(reopened.writes()).toBe(0);
-      const red = { ...report, attempt: 2, result: "failed", failed: 1 };
+      const red = {
+        ...report,
+        attempt: 2,
+        result: "failed",
+        failed: 1,
+        checks: [report.checks[0], { id: "unit", outcome: "failed" }],
+      };
       const retry = {
         ...host,
         current: () => ({ ...binding, attempt: 2 }),
@@ -236,6 +266,13 @@ test("reject substituted uploads, producers, tested trees, workflow and results"
         { testedInputs: hash("fake inputs") },
         { artifactDigest: hash("fake bytes") },
         { passed: 0 },
+        { checks: [] },
+        { checks: [report.checks[0]] },
+        { checks: [report.checks[0], report.checks[0]] },
+        { checks: [...report.checks, { id: "extra", outcome: "passed" }] },
+        { checks: [report.checks[0], { id: "unit", outcome: "failed" }] },
+        { checks: [report.checks[0], { id: "unit", outcome: "skipped" }] },
+        { checks: [report.checks[0], { id: "unknown", outcome: "passed" }] },
         { failed: 1 },
         { skipped: 1 },
         { passed: 1.2 },
@@ -268,6 +305,19 @@ test("reject substituted uploads, producers, tested trees, workflow and results"
         expect((yield* Effect.flip(accept(report, host, other))).reason).toBe(
           "mismatch",
         );
+      }
+      for (const checks of [
+        [report.checks[0]],
+        [report.checks[0], { id: "unit", outcome: "failed" }],
+      ]) {
+        expect(
+          (yield* Effect.flip(
+            accept(report, {
+              ...host,
+              completed: () => Effect.succeed({ ...report, checks }),
+            }),
+          )).reason,
+        ).toBe("mismatch");
       }
       expect(store.writes()).toBe(0);
     }).pipe(Effect.scoped),
@@ -309,8 +359,21 @@ test("disable the old trigger and recheck admission at the transaction on every 
       ).toBe("denied");
       for (const patch of [
         { previousTriggerDisabled: false },
+        { requiredChecks: ["lint", "lint"] },
+        {
+          policy: {
+            ...policy,
+            grants: [{ team: "ci", preview: "Developer", production: null }],
+          },
+        },
         { mode: "managed" },
         { policy: { ...policy, members: [] } },
+        {
+          policy: {
+            ...policy,
+            grants: [{ team: "ci", preview: "Admin", production: null }],
+          },
+        },
         {
           policy: {
             ...policy,
@@ -379,7 +442,59 @@ test("recover a lost acknowledgement and fail closed on damaged evidence", () =>
       expect(
         (yield* Effect.flip(accept(report, host, bundle, token, reopened)))
           .reason,
-      ).toBe("conflict");
+      ).toBe("unavailable");
       expect(reopened.writes()).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
+
+test("an outage cannot count as a report and rotating producer credentials cannot count a run twice", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { report, host, token, other, store, accept, binding } =
+        yield* fixture(db);
+      for (const request of [
+        new Request("https://coordinator.example.org", {
+          headers: { "Cf-Access-Jwt-Assertion": token },
+        }),
+        new Request("https://coordinator.example.org", { method: "POST" }),
+      ])
+        expect(
+          (yield* Effect.flip(
+            acceptExternal(store, host, request, report, bundle),
+          )).reason,
+        ).toBe("denied");
+      for (const patch of [
+        {
+          current: () => {
+            throw new Error("offline");
+          },
+        },
+        { read: () => Effect.fail(PlanError.make({ phase: "tree" })) },
+        {
+          completed: () =>
+            Effect.fail(IntakeError.make({ reason: "unavailable" })),
+        },
+      ])
+        expect(
+          (yield* Effect.flip(accept(report, { ...host, ...patch }))).reason,
+        ).toBe("unavailable");
+      expect(store.writes()).toBe(0);
+      yield* accept();
+      const producer = "service:other.access";
+      const rotated = { ...report, producer };
+      const policy = {
+        ...binding.policy,
+        members: [{ principal: producer, team: "ci" }],
+      };
+      const changed = {
+        ...host,
+        current: () => ({ ...binding, producer, policy }),
+        completed: () => Effect.succeed(rotated),
+      };
+      expect(
+        (yield* Effect.flip(accept(rotated, changed, bundle, other))).reason,
+      ).toBe("conflict");
+      expect(store.writes()).toBe(1);
     }).pipe(Effect.scoped),
   ));

@@ -1,6 +1,11 @@
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
+import {
+  grantsFor,
+  Policy,
+  Principal,
+  type verifier,
+} from "../../src/hosts/access.ts";
 import { Scope as Destination } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { verified } from "../../src/hosts/preview-receipt.ts";
@@ -37,10 +42,17 @@ const Run = Schema.Struct({
   serviceId: Target.fields.serviceId,
   environment: Target.fields.environment,
 });
+const CheckId = Schema.String.check(
+  Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
+).pipe(Schema.brand("ExternalCheckId"));
 export const ExternalBinding = Schema.Struct({
   ...Run.fields,
   policy: Policy,
   inputs: InputRegistration,
+  requiredChecks: Schema.NonEmptyArray(CheckId).check(
+    Schema.isMaxLength(64),
+    Schema.makeFilter((ids) => new Set(ids).size === ids.length),
+  ),
   mode: Schema.Literal("external"),
   previousTriggerDisabled: Schema.Literal(true),
 });
@@ -55,6 +67,12 @@ export const ExternalReport = Schema.Struct({
   pin: CandidatePin,
   testedInputs: InputDigest,
   artifactDigest: Receipt.fields.artifactDigest,
+  checks: Schema.NonEmptyArray(
+    Schema.Struct({
+      id: CheckId,
+      outcome: Schema.Literals(["passed", "failed", "skipped"]),
+    }),
+  ).check(Schema.isMaxLength(64)),
   result: Schema.Literals(["passed", "failed"]),
   passed: count,
   failed: count,
@@ -63,7 +81,10 @@ export const ExternalReport = Schema.Struct({
   Schema.makeFilter(
     (r) =>
       r.result === "failed" ||
-      (r.passed > 0 && r.failed === 0 && r.skipped === 0),
+      (r.passed > 0 &&
+        r.failed === 0 &&
+        r.skipped === 0 &&
+        r.checks.every((c) => c.outcome === "passed")),
   ),
 );
 type Report = typeof ExternalReport.Type;
@@ -89,30 +110,36 @@ const conflict = () => IntakeError.make({ reason: "conflict" });
 // planInputs sorts repositories, paths and entries. Hash positional tuples,
 // independent of the order of properties in submitted JSON. The full pin
 // and workflow digest are also compared separately.
-export const testedInputs = Effect.fn("handover.testedInputs")(function* (
-  registration: unknown,
-  read: Parameters<typeof planInputs>[1],
-) {
-  const { contributions } = yield* planInputs(registration, read);
-  const tuples = contributions.map(
-    ({ source, base, revision, paths, files }) => [
-      source.scope.organizationId,
-      source.scope.projectId,
-      source.provider,
-      source.connectionId,
-      source.repositoryId,
-      source.ref,
-      base,
-      revision,
-      paths,
-      files.map(({ path, before, after }) => [path, before, after]),
-    ],
-  );
-  const bytes = yield* Schema.encodeEffect(
-    Schema.fromJsonString(Schema.Unknown),
-  )(tuples);
-  return InputDigest.make(hash(bytes));
-}, Effect.mapError(mismatch));
+export const testedInputs = Effect.fn("handover.testedInputs")(
+  function* (registration: unknown, read: Parameters<typeof planInputs>[1]) {
+    const { contributions } = yield* planInputs(registration, read);
+    const tuples = contributions.map(
+      ({ source, base, revision, paths, files }) => [
+        source.scope.organizationId,
+        source.scope.projectId,
+        source.provider,
+        source.connectionId,
+        source.repositoryId,
+        source.ref,
+        base,
+        revision,
+        paths,
+        files.map(({ path, before, after }) => [path, before, after]),
+      ],
+    );
+    const bytes = yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(tuples);
+    return InputDigest.make(hash(bytes));
+  },
+  Effect.mapError((error) =>
+    Schema.isSchemaError(error) ||
+    error.phase === "arguments" ||
+    error.phase === "mismatch"
+      ? mismatch()
+      : unavailable(),
+  ),
+);
 
 interface Host {
   readonly destination: unknown;
@@ -127,6 +154,8 @@ function eligible({ producer, policy, inputs }: Binding) {
   return (
     policy.changeScope &&
     sameScope(policy.changeScope, inputs.pin.scope) &&
+    policy.members.some((m) => m.principal === producer) &&
+    grantsFor(policy, producer).length === 0 &&
     policy.runner !== producer &&
     !policy.verifiers?.includes(producer)
   );
@@ -148,9 +177,6 @@ const checkBundle = Effect.fnUntraced(function* (
 
 function key(report: Report) {
   const {
-    issuer,
-    audience,
-    producer,
     run,
     attempt,
     serviceId,
@@ -161,9 +187,6 @@ function key(report: Report) {
     "external-run:" +
     hash(
       [
-        issuer,
-        audience,
-        producer,
         scope.organizationId,
         scope.projectId,
         serviceId,
@@ -203,17 +226,16 @@ export const acceptExternal = Effect.fn("handover.acceptExternal")(function* (
     binding.policy,
   ).pipe(Effect.mapError(unavailable));
   const actor = yield* host.verify(raw, request).pipe(Effect.mapError(denied));
-  if (
-    actor.principal !== binding.producer ||
-    !actor.allowed("record") ||
-    actor.allowed("rollback")
-  )
-    return yield* denied();
+  if (actor.principal !== binding.producer) return yield* denied();
   const report = yield* Schema.decodeUnknownEffect(ExternalReport)(
     submitted,
     strict,
   ).pipe(Effect.mapError(mismatch));
   if (
+    report.checks.length !== binding.requiredChecks.length ||
+    !binding.requiredChecks.every((id) =>
+      report.checks.some((c) => c.id === id),
+    ) ||
     !sameRun(report, binding) ||
     !samePin(report.pin, binding.inputs.pin) ||
     report.issuer !== actor.issuer ||
@@ -241,8 +263,8 @@ export const acceptExternal = Effect.fn("handover.acceptExternal")(function* (
         )
           return denied();
         if (saved !== undefined) {
-          if (Option.isNone(previous) || !sameReport(previous.value, report))
-            return conflict();
+          if (Option.isNone(previous)) return unavailable();
+          if (!sameReport(previous.value, report)) return conflict();
         } else {
           storage.kv.put(address, report);
           const stored = readReport(storage.kv.get(address));
