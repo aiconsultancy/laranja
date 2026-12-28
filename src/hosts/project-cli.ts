@@ -4,6 +4,12 @@ import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
+import {
+  exportPreferences,
+  readPreferences,
+  planPreferences,
+} from "./project-config-file.ts";
+import { ProjectConfig, ConfigPlan } from "./project-config.ts";
 import { operations, ProjectCall } from "./project-operations.ts";
 
 type Operation = (typeof operations)[number];
@@ -50,6 +56,16 @@ export const prepareProjectCommand = Effect.fn("cli.prepareProject")(function* (
   const raw = operation.cli.file
     ? (yield* readAgreement(file).pipe(Effect.mapError(invalid))).source
     : "{}";
+  if (operation.name === "plan_project_config" && /\.ya?ml$/i.test(file)) {
+    const preferences = yield* readPreferences(raw);
+    const { expected, guidance, warningHours } = preferences;
+    return {
+      operation,
+      input: { expected, guidance, warningHours },
+      probe,
+      preferences,
+    };
+  }
   const input = yield* Schema.decodeEffect(
     Schema.fromJsonString(operation.input),
   )(raw, strict).pipe(Effect.mapError(invalid));
@@ -76,7 +92,17 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
 export const projectCommand = Effect.fn("cli.project")(function* (
   args: readonly string[],
 ) {
-  const { operation, input, probe } = yield* prepareProjectCommand(args);
+  const get = invoke("get_project_config", ProjectConfig, {});
+  if (args.length === 2 && args[0] === "config" && args[1] === "export")
+    return yield* Console.log(yield* exportPreferences(yield* get));
+  const { operation, input, probe, preferences } =
+    yield* prepareProjectCommand(args);
+  if (preferences) {
+    const plan = yield* planPreferences(preferences, get, (edit) =>
+      invoke("plan_project_config", ConfigPlan, edit),
+    );
+    return yield* write(plan);
+  }
   if (probe && operation.name === "get_observation") {
     const state = yield* invoke(operation.name, operation.output, input);
     if (!state.canReport || !state.current)
