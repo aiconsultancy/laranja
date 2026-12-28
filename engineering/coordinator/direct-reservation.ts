@@ -5,6 +5,7 @@ import {
   DirectSiteArchive,
   DirectSiteBinding,
   directArchiveReader,
+  directApplication,
 } from "../../src/hosts/direct-site.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { verified } from "../../src/hosts/preview-receipt.ts";
@@ -38,6 +39,7 @@ function matches({ binding, archive, rules, reviewer }: Registration) {
   const { view } = archive;
   const { input } = view;
   return (
+    view.application === directApplication(binding.policy) &&
     view.next === "review-plan" &&
     !binding.testsRequired &&
     !binding.lockedTestsRequired &&

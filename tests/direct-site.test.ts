@@ -27,6 +27,7 @@ export type Contract = [
   Has<"DiagnosticServiceId", Input["serviceId"]>,
   Has<"ReleaseGeneration", Input["generation"]>,
   Has<"PrincipalId", typeof DirectSiteView.Type.principal>,
+  Has<"DirectSiteApplication", typeof DirectSiteView.Type.application>,
 ];
 const scope = { organizationId: "studio", projectId: "marketing" };
 const destination = {

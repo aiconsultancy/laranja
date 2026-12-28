@@ -167,7 +167,24 @@ test("refuse substituted archives, changed scope and grants, locked gates and da
         const token = yield* Effect.promise(() => sign(user));
         expect((yield* Effect.flip(run(undefined, token))).status).toBe(403);
       }
+      expect(archive.view.application).toMatch(/^[a-f0-9]{64}$/);
       for (const patch of [
+        ...[
+          { issuer: "https://other.cloudflareaccess.com" },
+          { audience: "c".repeat(64) },
+        ].map((update) => {
+          const policy = { ...binding.policy, ...update };
+          return {
+            binding: { ...binding, policy },
+            rules: { ...rules, policy },
+          };
+        }),
+        {
+          archive: {
+            ...archive,
+            view: { ...archive.view, application: "b".repeat(64) },
+          },
+        },
         { reviewer: archive.view.principal },
         { compatible: false },
         { archive: { ...archive, archived: false } },
