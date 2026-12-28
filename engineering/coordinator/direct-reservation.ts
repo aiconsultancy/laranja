@@ -133,6 +133,7 @@ export const directReservation = Effect.fn("coordinator.directReservation")(
       request.method !== "POST"
     )
       return yield* Effect.fail(deny());
+    let last = yield* Clock.currentTimeMillis;
     const actor = yield* authenticatedActor(
       rules.policy,
       request,
@@ -161,27 +162,48 @@ export const directReservation = Effect.fn("coordinator.directReservation")(
       },
     }).pipe(Effect.mapError(deny));
     const registered = initial.value;
+    const expires = rules.expiries.reduce(
+      (end, row) =>
+        row.principal === actor.principal || row.principal === reviewer
+          ? Math.min(end, row.expires)
+          : end,
+      Number(actor.expires),
+    );
     const clock = yield* Clock.Clock;
-    let last = yield* Clock.currentTimeMillis;
     // No yield between reading current authority and starting each I/O or
     // choosing the result. The host resolves a trusted synchronous snapshot.
     const check = () => {
       try {
-        const now = clock.currentTimeMillisUnsafe();
+        const before = clock.currentTimeMillisUnsafe();
         const current = read(host.current());
+        if (Option.isNone(current) || !same(registered, current.value))
+          return false;
+        const requester = grant(
+          rules,
+          actor.principal,
+          "Request",
+          target,
+          before,
+        );
         if (
-          Option.isNone(current) ||
-          !same(registered, current.value) ||
-          !(now >= last && now < actor.expires)
+          !requester ||
+          requester.delegation ||
+          !grant(rules, reviewer, "Approve", target, before)
+        )
+          return false;
+        // Only time can change within this synchronous turn. Check the
+        // exact expiries again after decoding and comparing the directory.
+        const now = clock.currentTimeMillisUnsafe();
+        if (
+          !(now >= before && before >= last) ||
+          !actor.sessionActiveAt(before) ||
+          !actor.sessionActiveAt(now) ||
+          !Number.isSafeInteger(now) ||
+          now >= expires
         )
           return false;
         last = now;
-        const requester = grant(rules, actor.principal, "Request", target, now);
-        return (
-          !!requester &&
-          !requester.delegation &&
-          !!grant(rules, reviewer, "Approve", target, now)
-        );
+        return true;
       } catch {
         return false;
       }

@@ -146,6 +146,18 @@ test(
             requester: command.actor,
             verifier: registration.reviewer,
           });
+          expect(
+            yield* client.decide({ ...command, action: { _tag: "Cancel" } }),
+          ).toMatchObject({ result: "cancelled" });
+          const replacement = yield* run(
+            () => ({ ...registration, policyVersion: "v2" }),
+            owner,
+            "replacement",
+          );
+          expect(yield* client.decide(replacement)).toMatchObject({
+            result: "reserved",
+            operation: "replacement",
+          });
         }),
       ),
     ),
@@ -418,6 +430,70 @@ test("recheck the binding during each clock sample and on a failed body read", (
         expect(failure.status).toBe(phase === "never" ? 503 : 403);
         expect(reads).toBe(phase === "before" ? 0 : 1);
         expect(bodies).toBe(phase === "before" || phase === "metadata" ? 0 : 1);
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("stop at the exact read or result boundary when the directory lookup crosses expiry", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { registration, now, store } = yield* setup();
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(now);
+      for (const [expiry, seconds] of [
+        [60000, 120],
+        [30000, 30],
+        [-2000, 120],
+      ] as const) {
+        const issued = Math.floor(now / 1000);
+        const token = yield* Effect.promise(() =>
+          sign("owner", {
+            iat: issued - 5,
+            nbf: issued,
+            exp: issued + seconds,
+          }),
+        );
+        for (const boundary of [2, 3, 4]) {
+          let calls = 0;
+          let reads = 0;
+          let bodies = 0;
+          const host = {
+            scope,
+            verify: authorize,
+            current: () => {
+              calls++;
+              return registration;
+            },
+            store: {
+              ...store,
+              get(key: string) {
+                reads++;
+                return store.get(key).then(
+                  (item) =>
+                    item && {
+                      ...item,
+                      arrayBuffer() {
+                        bodies++;
+                        return item.arrayBuffer();
+                      },
+                    },
+                );
+              },
+            },
+          };
+          const failure = yield* Effect.flip(
+            directReservation(host, request(token), "ship").pipe(
+              Effect.provideService(Clock.Clock, {
+                ...clock,
+                currentTimeMillisUnsafe: () =>
+                  now + (calls >= boundary ? expiry : 0),
+              }),
+            ),
+          );
+          expect(failure.status).toBe(403);
+          expect(reads).toBe(boundary > 2 ? 1 : 0);
+          expect(bodies).toBe(boundary > 3 ? 1 : 0);
+        }
       }
     }).pipe(Effect.scoped),
   ));
