@@ -316,12 +316,14 @@ function summarize(document: unknown) {
     oversizedLogs: 0,
   };
 
+  let routeStartedAt: typeof Timestamp.Type | null = null;
   for (const source of sourceNames) {
     const opened = sourceAt(sources[source], capturedAt);
     if (typeof opened === "string") {
       unavailableSources.push({ source, reason: opened });
       continue;
     }
+    if (source === "routes") routeStartedAt = opened.startedAt;
     for (const record of opened.records) {
       const parsed = decodeRecord({ source, record });
       if (Option.isNone(parsed)) {
@@ -430,6 +432,7 @@ function summarize(document: unknown) {
     serving: serving ?? null,
     capturedAt,
     firstFailure: firstFailure ?? null,
+    routeStartedAt,
     routeHistory: {
       candidate: summarizeRoute(samples.candidate),
       serving: serving ? summarizeRoute(samples.serving) : null,

@@ -86,6 +86,13 @@ function compare(
   } as const;
 }
 
+function oneAttempt(history: History, startedAt: typeof Timestamp.Type) {
+  return (
+    !history.first ||
+    (history.first.at >= startedAt && history.first.at === history.latest?.at)
+  );
+}
+
 /** Never splice overlapping or replayed summaries. They may disagree on an
  * intermediate sample that one of the two summaries no longer carries. */
 function select(
@@ -101,7 +108,8 @@ function select(
       !snapshot ||
       !sameTarget(watch, snapshot) ||
       snapshot.capturedAt > start ||
-      snapshot.capturedAt <= previous ||
+      snapshot.routeStartedAt === null ||
+      snapshot.routeStartedAt <= previous ||
       snapshot.omissions.malformed > 0 ||
       snapshot.omissions.scopeMismatch > 0 ||
       snapshot.omissions.outsideWindow > 0
@@ -109,8 +117,8 @@ function select(
       break;
     const routes = snapshot.routeHistory;
     if (
-      (routes.candidate.first && routes.candidate.first.at <= previous) ||
-      (routes.serving?.first && routes.serving.first.at <= previous)
+      !oneAttempt(routes.candidate, snapshot.routeStartedAt) ||
+      (routes.serving && !oneAttempt(routes.serving, snapshot.routeStartedAt))
     )
       break;
     candidate.push(routes.candidate);

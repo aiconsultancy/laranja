@@ -296,16 +296,81 @@ test("receipt round-trip and refusal of human pins and a different sender", asyn
     progression: "hold",
     recommendation: "check-pins",
   });
-  const result = await Effect.runPromise(
-    monitorRoutes(pins, null, [
-      {
-        ...windowOf(documentAt(now)),
-        observer: Principal.make("service:other.access"),
-      },
-    ]),
-  );
-  expect(result).toMatchObject({
-    accepted: false,
-    candidate: { lastReliable: null },
-  });
+  for (const sender of [observer, Principal.make("service:other.access")]) {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        return yield* monitorRoutes(pins, pulse, [
+          { ...windowOf(documentAt(now)), observer: sender },
+        ]);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+    expect(result).toMatchObject({
+      heartbeat: "current",
+      accepted: sender === observer,
+      candidate: { status: sender === observer ? "healthy" : "unknown" },
+    });
+  }
 });
+
+test("reject malformed and overlapping intervals and hidden retries before a final success", async () => {
+  const first = documentAt(now - 100, failed);
+  const middle = documentAt(now - 10);
+  const last = documentAt(now);
+  const routes = middle.sources.routes;
+  const extra = (at: number) => ({
+    scope,
+    release: target.candidate,
+    route: "candidate",
+    at,
+    ...failed,
+  });
+  for (const changed of [
+    { startedAt: now - 101 },
+    { startedAt: now - 100 },
+    { completedAt: now - 11 },
+    { completedAt: now },
+    { records: null },
+    { startedAt: now - 20, records: [extra(now - 20), ...routes.records] },
+    { records: [extra(now - 11)] },
+    { records: [{ ...extra(now - 10), release: target.serving }] },
+  ]) {
+    const invalid = {
+      ...middle,
+      sources: { routes: { ...routes, ...changed } },
+    };
+    expect(await replay([first, invalid, last])).toMatchObject({
+      accepted: false,
+      progression: "hold",
+      recommendation: "check-windows",
+      candidate: {
+        status: "unknown",
+        lastReliable: { ...failed, at: first.capturedAt },
+      },
+    });
+  }
+});
+
+test("an initial candidate can be watched without a serving release", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const initial = { ...pins, serving: null };
+      const receipt = { ...pulse, serving: null };
+      const input = { ...documentAt(now, passing, null), serving: null };
+      expect(
+        yield* monitorRoutes(initial, receipt, [windowOf(input)]),
+      ).toMatchObject({
+        accepted: true,
+        candidate: { status: "healthy" },
+        serving: null,
+        recommendation: "none",
+      });
+      expect(
+        yield* monitorRoutes({ ...initial, extra: true }, receipt, []),
+      ).toMatchObject({ recommendation: "check-pins" });
+      expect(
+        yield* monitorRoutes(initial, { ...receipt, extra: true }, []),
+      ).toMatchObject({ heartbeat: "invalid" });
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
