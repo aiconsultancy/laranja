@@ -32,7 +32,7 @@ export const Release = Schema.Struct({
   generation: Generation.check(Schema.isGreaterThan(0)),
   artifactDigest: Receipt.fields.artifactDigest,
 });
-const Timestamp = Schema.Int.check(
+export const Timestamp = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
 ).pipe(Schema.brand("DiagnosticTimestamp"));
 const sourceNames = [
@@ -316,12 +316,14 @@ function summarize(document: unknown) {
     oversizedLogs: 0,
   };
 
+  let routeStartedAt: typeof Timestamp.Type | null = null;
   for (const source of sourceNames) {
     const opened = sourceAt(sources[source], capturedAt);
     if (typeof opened === "string") {
       unavailableSources.push({ source, reason: opened });
       continue;
     }
+    if (source === "routes") routeStartedAt = opened.startedAt;
     for (const record of opened.records) {
       const parsed = decodeRecord({ source, record });
       if (Option.isNone(parsed)) {
@@ -430,6 +432,7 @@ function summarize(document: unknown) {
     serving: serving ?? null,
     capturedAt,
     firstFailure: firstFailure ?? null,
+    routeStartedAt,
     routeHistory: {
       candidate: summarizeRoute(samples.candidate),
       serving: serving ? summarizeRoute(samples.serving) : null,
@@ -478,6 +481,7 @@ const read = Effect.fn("DiagnosticSnapshot.read")(function* (
 
 export const capture = Effect.fn("DiagnosticSnapshot.capture")(function* (
   stream: ReadableStream<Uint8Array>,
+  format: "diagnostic" | "route-window" = "diagnostic",
 ) {
   const input = yield* read(stream).pipe(
     Effect.match({
@@ -487,10 +491,26 @@ export const capture = Effect.fn("DiagnosticSnapshot.capture")(function* (
     }),
   );
   if (typeof input === "string") return rejection(input);
-  const document = Option.flatMap(decodeUtf8(input), decodeJson);
-  return Option.isNone(document)
-    ? rejection("malformed")
-    : summarize(document.value);
+  const text = decodeUtf8(input);
+  if (Option.isNone(text)) return rejection("malformed");
+  const document = decodeJson(text.value);
+  if (Option.isNone(document)) return rejection("malformed");
+  if (format === "route-window") {
+    // Match the exact compact encoding so duplicate keys cannot hide a failure.
+    const compact = yield* encodeJson(document.value).pipe(Effect.option);
+    if (
+      Option.isNone(compact) ||
+      (text.value !== compact.value && text.value !== compact.value + "\n")
+    )
+      return rejection("malformed");
+    const envelope = decodeEnvelope(document.value);
+    if (
+      Option.isNone(envelope) ||
+      Object.keys(envelope.value.sources).some((name) => name !== "routes")
+    )
+      return rejection("malformed");
+  }
+  return summarize(document.value);
 });
 
 const main = Effect.gen(function* () {
