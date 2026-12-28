@@ -26,7 +26,7 @@ export type DirectoryContract = [
   Has<"OrganizationId", Row["organizationId"]>,
   Has<"TeamId", Row["team"]>,
   Has<"ProjectId", Row["projectId"]>,
-  Has<"ServiceId", Row["serviceId"]>,
+  Has<"DiagnosticServiceId", Row["serviceId"]>,
   Has<"SourceRepositoryId", Row["repositoryId"]>,
   Has<"ServiceRoot", Row["root"]>,
   Has<"ReleaseGeneration", Row["generation"]>,
@@ -453,6 +453,7 @@ test("registration and grant snapshots refuse ambiguous or malformed scope", () 
     [{ ...product, services: [web, { ...web, root: "docs" }] }],
     ...[
       { serviceId: "../app" },
+      { serviceId: "a".repeat(33) },
       { root: "../" },
       { token: "private" },
       { environments: [] },

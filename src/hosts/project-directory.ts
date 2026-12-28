@@ -7,6 +7,7 @@ import {
 } from "../preview-plan/index.ts";
 import { Generation, Principal } from "../release/index.ts";
 import { grantsFor, Policy, Role, type verifier } from "./access.ts";
+import { Scope as DiagnosticScope } from "./diagnostic-contract.ts";
 import { EnvironmentInput } from "./environment-contract.ts";
 import { ObservationView } from "./observation.ts";
 
@@ -18,9 +19,7 @@ const { team } = Policy.fields.members.value.fields;
 
 // A suggestion for a new installation. It creates no team or membership.
 export const firstImportTeam = team.make("default");
-const ServiceId = Schema.String.check(
-  Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
-).pipe(Schema.brand("ServiceId"));
+const ServiceId = DiagnosticScope.fields.serviceId;
 const Environment = Schema.Struct({
   environment: Schema.Literals(["preview", "production"]),
   audience: Schema.Literals(["public", "team", "private"]),
