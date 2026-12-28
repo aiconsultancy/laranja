@@ -423,7 +423,24 @@ export const IncidentRecovery = Schema.Struct({
 type Recovery = typeof IncidentRecovery.Type;
 const readRecovery = Schema.decodeUnknownOption(IncidentRecovery, strict);
 const sameRecovery = Schema.toEquivalence(IncidentRecovery);
-const sameJournal = Schema.toEquivalence(Journal);
+function sameHistory(a: Journal, b: Journal) {
+  return (
+    a.receipt !== undefined &&
+    b.receipt !== undefined &&
+    sameReceipt(a.receipt, b.receipt) &&
+    sameSubject(a.subject, b.subject) &&
+    a.samples.length === b.samples.length &&
+    a.samples.every((sample, index) => {
+      const other = b.samples[index];
+      return (
+        other !== undefined &&
+        "reporter" in sample &&
+        "reporter" in other &&
+        sameSignedSample(sample, other)
+      );
+    })
+  );
+}
 
 function admittedHistory(
   storage: Storage,
@@ -440,7 +457,6 @@ function admittedHistory(
     if (
       retained.saved.receipt?.appliedAt !== appliedAt ||
       !summary ||
-      summary.firstAt < appliedAt ||
       (replacedAt !== null && summary.latestAt >= replacedAt)
     )
       return;
@@ -463,7 +479,7 @@ function mergeSamples(source: Journal, destination: Journal | undefined) {
       )
         return;
     } else {
-      if (samples.length === maxSamples) return;
+      if (samples.length === maxSamples) return "full";
       samples.push(sample);
     }
   }
@@ -555,10 +571,15 @@ export const reconcileIncident = Effect.fn("incident.reconcile")(function* (
         )
           return "denied";
         if (!next) return "conflict";
-        if (into.saved && sameJournal(into.saved, next)) return "replay";
+        if (next === "full") return next;
+        if (into.saved && sameHistory(into.saved, next)) return "replay";
         storage.kv.put(into.key, next);
-        const saved = decodeJournal(storage.kv.get(into.key));
-        if (Option.isNone(saved) || !sameJournal(next, saved.value))
+        const saved = load("signed", storage, owner, expected);
+        if (
+          typeof saved === "string" ||
+          !saved.saved ||
+          !sameHistory(next, saved.saved)
+        )
           throw new Error("unconfirmed incident import");
         return "recorded";
       }),

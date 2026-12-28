@@ -322,7 +322,14 @@ test("signed evidence has independent identity, capacity and strict attribution"
         { ...report.sample, reporter: { ...reporter, audience: undefined } },
       ]) {
         store.transactionSync(() =>
-          store.kv.put(key, { subject, samples: [sample] }),
+          store.kv.put(key, {
+            receipt: {
+              target: store.kv.get("applied"),
+              appliedAt: store.kv.get("appliedAt"),
+            },
+            subject,
+            samples: [sample],
+          }),
         );
         expect(rebuildSignedIncident(store, owner, subject)).toBe("corrupt");
         expect(yield* submit(store)).toBe("corrupt");

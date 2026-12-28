@@ -316,6 +316,8 @@ test("restored targets cannot reuse a signed incident across different applied r
           "conflict",
         );
         expect(yield* run(current, into)).toBe("denied");
+        expect(yield* run(current, local, into)).toBe("denied");
+        expect(local.writes()).toBe(0);
         expect(into.writes()).toBe(before);
       }
       expect(yield* run(current)).toBe("recorded");
@@ -332,5 +334,48 @@ test("restored targets cannot reuse a signed incident across different applied r
       expect(
         (yield* Effect.flip(inbox(imported.id, { action: "poll" }))).status,
       ).toBe(403);
+    }).pipe(Effect.scoped),
+  ));
+
+test("capacity includes distinct samples only and readback cannot lose attribution", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      const { submit, store, local, run, sample, recovery, subject } =
+        yield* operator(external, db);
+      const current = () => ({ ...recovery, replacedAt: null });
+      const first = sample("0");
+      expect(yield* submit(store, undefined, first)).toBe("recorded");
+      const stripped = {
+        ...local,
+        kv: {
+          ...local.kv,
+          put: (key: string) =>
+            local.kv.put(key, {
+              receipt: {
+                target: recovery.registration.target,
+                appliedAt: recovery.appliedAt,
+              },
+              subject,
+              samples: [first.sample],
+            }),
+        },
+      };
+      expect(yield* run(current, stripped)).toBe("unavailable");
+      expect(rebuildSignedIncident(local, owner, subject)).toBe("missing");
+      local.transactionSync(() => {
+        local.kv.put("applied", store.kv.get("applied"));
+        local.kv.put("appliedAt", recovery.appliedAt);
+      });
+      for (let i = 0; i < 64; i++)
+        expect(yield* submit(local, undefined, sample(String(i)))).toBe(
+          "recorded",
+        );
+      const before = local.writes();
+      expect(yield* run(current)).toBe("replay");
+      expect(yield* submit(store, undefined, sample("65"))).toBe("recorded");
+      expect(yield* run(current)).toBe("full");
+      expect(local.writes()).toBe(before);
     }).pipe(Effect.scoped),
   ));
