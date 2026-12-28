@@ -53,8 +53,18 @@ test("one receipt survives a lost response, restart, duplicate acknowledgement a
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { store, run, ack, pending, submit, report, now, read, inbox } =
-        yield* delivery(db);
+      const {
+        store,
+        run,
+        ack,
+        pending,
+        submit,
+        report,
+        now,
+        read,
+        inbox,
+        clock,
+      } = yield* delivery(db);
       const before = store.writes();
       expect(yield* run(poll)).toEqual(pending);
       expect(store.writes()).toBe(before);
@@ -75,6 +85,7 @@ test("one receipt survives a lost response, restart, duplicate acknowledgement a
       expect(store.writes()).toBe(Number(before) + 1);
       using reboot = Database.deserialize(db.serialize());
       const reopened = storage(reboot);
+      yield* clock.setTime(now + 1000);
       const receipt = yield* run(poll, reopened);
       expect(receipt).toMatchObject({
         state: "acknowledged",
@@ -85,16 +96,47 @@ test("one receipt survives a lost response, restart, duplicate acknowledgement a
       expect(reopened.writes()).toBe(0);
       const extra = {
         ...report,
-        sample: { ...report.sample, id: hash("third"), at: now },
+        sample: { ...report.sample, id: hash("third"), at: now + 1000 },
       };
       expect(yield* submit(reopened, undefined, extra)).toBe("recorded");
+      reopened.transactionSync(() => {
+        reopened.kv.put("applied", {
+          ...inbox.registration.target,
+          operation: "deploy-r43",
+          generation: 43,
+        });
+        reopened.kv.put("appliedAt", now + 1000);
+      });
+      const recorded = reopened.writes();
       expect(yield* run(poll, reopened)).toEqual(receipt);
+      expect(yield* run(ack, reopened)).toEqual(receipt);
       expect((yield* read(human, () => inbox, reopened)).count).toBe(3);
       const other = yield* run(poll, reopened, agent);
       expect(other.state).toBe("pending");
       expect(other.delivery).not.toBe(ack.delivery);
       expect((yield* Effect.flip(run(ack, reopened, agent))).status).toBe(403);
-      expect(reopened.writes()).toBe(1);
+      const { rules } = inbox.registration;
+      const { policy } = rules;
+      const team = "another";
+      const otherTeam = {
+        ...policy,
+        members: [...policy.members, { team, principal: human }],
+        grants: [
+          ...policy.grants,
+          { team, production: "Viewer", preview: null },
+        ],
+      };
+      const next = yield* run(poll, reopened, human, () => ({
+        ...inbox,
+        team,
+        registration: {
+          ...inbox.registration,
+          rules: { ...rules, policy: otherTeam },
+        },
+      }));
+      expect(next.state).toBe("pending");
+      expect(next.delivery).not.toBe(ack.delivery);
+      expect(reopened.writes()).toBe(recorded);
     }).pipe(Effect.scoped),
   ));
 
