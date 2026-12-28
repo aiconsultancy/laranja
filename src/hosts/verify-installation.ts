@@ -175,7 +175,13 @@ export const verifyInstallation = Effect.fn("installation.verify")(
       control.reservation,
       strict,
     ).pipe(Effect.mapError(unavailable));
-    const installed = yield* installedOwner(input);
+    const installed = yield* installedOwner(input).pipe(
+      Effect.mapError(({ reason }) =>
+        Schema.is(InstallationError.fields.reason)(reason)
+          ? InstallationError.make({ reason })
+          : unavailable(),
+      ),
+    );
     const { target, plan } = installed;
     const { openedAt, expiresAt } = reservation;
     const reader = yield* InstallationReader;

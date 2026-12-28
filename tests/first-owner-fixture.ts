@@ -109,7 +109,8 @@ export const bootstrap = Effect.fnUntraced(function* () {
   const layer = (
     storage: Store = store,
     expected = reservation,
-    read = () => Effect.succeed<unknown>(complete),
+    read: typeof InstallationReader.Service.read = () =>
+      Effect.succeed<unknown>(complete),
   ) =>
     Layer.mergeAll(
       time(),

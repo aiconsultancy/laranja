@@ -311,7 +311,36 @@ test("revoked and expired pending invitations do not permit a link", () =>
 test("sanitize probe defects, pin failures and a stalled provider", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { run, clock, expected } = yield* setup();
+      const { run, clock, expected, layer, complete } = yield* setup();
+      const detail = "private provider detail";
+      const providerError = Object.assign(
+        InstallationError.make({ reason: "release" }),
+        {
+          cause: new Error(detail),
+          diagnostics: detail,
+          message: detail,
+        },
+      );
+      for (const failAt of [1, 2]) {
+        let inspections = 0;
+        const readers = layer(undefined, undefined, () =>
+          ++inspections === failAt
+            ? Effect.fail(providerError)
+            : Effect.succeed(complete),
+        );
+        const refused = yield* Effect.flip(
+          run(undefined, undefined, undefined, readers),
+        );
+        expect(refused.reason).toBe(failAt === 1 ? "release" : "unavailable");
+        expect(refused).not.toBe(providerError);
+        expect(refused.cause).toBeUndefined();
+        expect(String(refused)).not.toContain(detail);
+        expect(
+          yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
+            refused,
+          ),
+        ).not.toContain(detail);
+      }
       const failure = () => {
         throw new Error("private provider detail");
       };
