@@ -1,0 +1,385 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+
+import { type Brand, Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import { customFetch } from "jose";
+
+import { verifier } from "../../src/hosts/access.ts";
+import { bundleDigest, hash } from "../../src/hosts/import-site.ts";
+import {
+  EntryIdentity,
+  RepositoryPath,
+  type Snapshot,
+} from "../../src/preview-plan/index.ts";
+import {
+  acceptExternal,
+  ExternalReport,
+  testedInputs,
+  type ExternalBinding,
+} from "./external-handover.ts";
+import { identities } from "./identity-fixture.ts";
+import { storage } from "./incident-fixture.ts";
+
+type Has<T extends string, V extends Brand.Brand<T>> = V;
+type Report = typeof ExternalReport.Type;
+export type Contract = [
+  Has<"ExternalWorkflowDigest", Report["workflow"]>,
+  Has<"ExternalInputDigest", Report["testedInputs"]>,
+  Has<"ExternalRunId", Report["run"]>,
+  Has<"ExternalRunAttempt", Report["attempt"]>,
+  Has<"ArtifactDigest", Report["artifactDigest"]>,
+];
+const scope = { organizationId: "studio", projectId: "shop" };
+const source = {
+  scope,
+  provider: "github",
+  connectionId: "app",
+  repositoryId: "shop",
+  ref: "refs/heads/feature",
+} as const;
+const pin = {
+  source,
+  scope,
+  changeId: "C-24",
+  version: 1,
+  proposalDigest: hash("proposal"),
+  generation: 1,
+  candidateId: "resume",
+  contributor: "writer",
+  specification: "Resume on sign-in",
+  root: "site",
+  base: "a".repeat(40),
+  revision: "b".repeat(40),
+};
+const primary = {
+  source,
+  base: pin.base,
+  revision: pin.revision,
+  paths: [pin.root] as const,
+};
+const shared = {
+  ...primary,
+  source: { ...source, repositoryId: "shared" },
+  paths: ["shared"] as const,
+};
+const inputs = { pin, contributions: [primary, shared] as const };
+const files = (revision: Snapshot["revision"], mode: string): Snapshot => ({
+  revision,
+  files: new Map(
+    ["site/index.html", "shared/styles.css", "bun.lock"].map((path) => [
+      RepositoryPath.make(path),
+      {
+        regular: true,
+        entryIdentity: EntryIdentity.make(mode + " blob " + "d".repeat(40)),
+      },
+    ]),
+  ),
+});
+const trees =
+  (mode: string): Parameters<typeof testedInputs>[1] =>
+  ({ source, base, revision }) =>
+    Effect.succeed({
+      source,
+      base: files(base, "100644"),
+      head: files(revision, source.repositoryId === "shared" ? mode : "100644"),
+    });
+const read = trees("100644");
+const bundle = { html: btoa("<h1>welcome</h1>"), css: null };
+const producer = "service:ci.access";
+const fixture = Effect.fnUntraced(function* (db: Database) {
+  const keys = yield* identities();
+  const clock = yield* TestClock.make();
+  const now = yield* Clock.currentTimeMillis;
+  yield* clock.setTime(now);
+  const verify = verifier({
+    [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
+  });
+  const run = {
+    producer,
+    workflow: hash("approved pipeline"),
+    run: 814,
+    attempt: 1,
+    serviceId: "marketing",
+    environment: "preview",
+  } as const;
+  const policy = {
+    issuer: keys.issuer,
+    audience: keys.audience,
+    members: [{ principal: producer, team: "ci" }],
+    grants: [{ team: "ci", preview: "Developer", production: null }],
+    changeScope: scope,
+  } as const;
+  const binding = {
+    ...run,
+    inputs,
+    mode: "external",
+    previousTriggerDisabled: true,
+    policy,
+  } satisfies typeof ExternalBinding.Encoded;
+  const report = {
+    ...run,
+    pin,
+    issuer: keys.issuer,
+    audience: keys.audience,
+    testedInputs: yield* testedInputs(inputs, read),
+    artifactDigest: bundleDigest(
+      new TextEncoder().encode(atob(bundle.html)),
+      null,
+    ),
+    result: "passed",
+    passed: 118,
+    failed: 0,
+    skipped: 0,
+  } satisfies typeof ExternalReport.Encoded;
+  const store = storage(db);
+  const token = yield* keys
+    .token(producer)
+    .pipe(Effect.provideService(Clock.Clock, clock));
+  const other = yield* keys
+    .token("service:other.access")
+    .pipe(Effect.provideService(Clock.Clock, clock));
+  const request = (assertion: string) =>
+    new Request("https://coordinator.example.org", {
+      method: "POST",
+      headers: { "Cf-Access-Jwt-Assertion": assertion },
+    });
+  const host = {
+    destination: {
+      ...scope,
+      environment: run.environment,
+      serviceId: run.serviceId,
+    },
+    current: () => binding,
+    verify,
+    read,
+    completed: () => Effect.succeed(report),
+  };
+  const accept = (
+    submitted: unknown = report,
+    server: Parameters<typeof acceptExternal>[1] = host,
+    upload: unknown = bundle,
+    assertion = token,
+    source: Parameters<typeof acceptExternal>[0] = store,
+    time: Clock.Clock = clock,
+  ) =>
+    acceptExternal(source, server, request(assertion), submitted, upload).pipe(
+      Effect.provideService(Clock.Clock, time),
+    );
+  return { report, store, host, binding, accept, token, other, clock, now };
+});
+
+test("verify an external build once, replay after restart and retain a failed attempt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { report, store, accept, host, binding, token } =
+        yield* fixture(db);
+      const results = yield* Effect.all([accept(), accept()], {
+        concurrency: 2,
+      });
+      const decoded = yield* Schema.decodeEffect(ExternalReport)(report);
+      expect(results).toEqual([
+        { report: decoded, extraBuilds: 0 },
+        { report: decoded, extraBuilds: 0 },
+      ]);
+      expect(store.writes()).toBe(1);
+      using reboot = Database.deserialize(db.serialize());
+      const reopened = storage(reboot);
+      expect(yield* accept(report, host, bundle, token, reopened)).toEqual(
+        results[0],
+      );
+      expect(reopened.writes()).toBe(0);
+      const red = { ...report, attempt: 2, result: "failed", failed: 1 };
+      const retry = {
+        ...host,
+        current: () => ({ ...binding, attempt: 2 }),
+        completed: () => Effect.succeed(red),
+      };
+      const first = yield* accept(red, retry);
+      expect(first.report.result).toBe("failed");
+      expect(yield* accept(red, retry)).toEqual(first);
+      expect(store.writes()).toBe(2);
+      const replacement = { ...report, attempt: 2 };
+      const conflict = yield* Effect.flip(
+        accept(replacement, {
+          ...retry,
+          completed: () => Effect.succeed(replacement),
+        }),
+      );
+      expect(conflict.reason).toBe("conflict");
+      expect(store.writes()).toBe(2);
+      const codec = Schema.fromJsonString(ExternalReport);
+      expect(
+        yield* Schema.decodeEffect(codec)(
+          yield* Schema.encodeEffect(codec)(results[0].report),
+        ),
+      ).toEqual(results[0].report);
+    }).pipe(Effect.scoped),
+  ));
+
+test("reject substituted uploads, producers, tested trees, workflow and results", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { report, store, host, accept } = yield* fixture(db);
+      for (const patch of [
+        { workflow: hash("other") },
+        { run: 815 },
+        { attempt: 2 },
+        { producer: "service:other.access" },
+        { serviceId: "other" },
+        { environment: "production" },
+        { pin: { ...pin, generation: 2 } },
+        { issuer: "https://other.cloudflareaccess.com" },
+        { audience: "c".repeat(64) },
+        { testedInputs: hash("fake inputs") },
+        { artifactDigest: hash("fake bytes") },
+        { passed: 0 },
+        { failed: 1 },
+        { skipped: 1 },
+        { passed: 1.2 },
+        { result: "skipped" },
+        { secret: "unexpected" },
+      ]) {
+        const submitted = { ...report, ...patch };
+        expect(
+          (yield* Effect.flip(
+            accept(submitted, {
+              ...host,
+              completed: () => Effect.succeed(submitted),
+            }),
+          )).reason,
+        ).toBe("mismatch");
+      }
+      expect(
+        (yield* Effect.flip(accept({ ...report, passed: 1 }))).reason,
+      ).toBe("mismatch");
+      expect(
+        (yield* Effect.flip(accept(report, { ...host, read: trees("100755") })))
+          .reason,
+      ).toBe("mismatch");
+      for (const other of [
+        { ...bundle, css: "" },
+        { ...bundle, html: btoa("changed") },
+        { ...bundle, html: "?!" },
+        { ...bundle, command: "run" },
+      ]) {
+        expect((yield* Effect.flip(accept(report, host, other))).reason).toBe(
+          "mismatch",
+        );
+      }
+      expect(store.writes()).toBe(0);
+    }).pipe(Effect.scoped),
+  ));
+
+test("disable the old trigger and recheck admission at the transaction on every retry", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { binding, other, clock, now, accept, token, host, report, store } =
+        yield* fixture(db);
+      for (const patch of [
+        { projectId: "other" },
+        { serviceId: "other" },
+        { environment: "production" },
+      ]) {
+        expect(
+          (yield* Effect.flip(
+            accept(report, {
+              ...host,
+              destination: { ...host.destination, ...patch },
+            }),
+          )).reason,
+        ).toBe("denied");
+      }
+      const policy = binding.policy;
+      const delayed = {
+        ...clock,
+        currentTimeMillisUnsafe: () =>
+          db.inTransaction ? now + 3_600_000 : now,
+      };
+      expect(
+        (yield* Effect.flip(
+          accept(report, host, bundle, token, store, delayed),
+        )).reason,
+      ).toBe("denied");
+      expect(
+        (yield* Effect.flip(accept(report, host, bundle, other))).reason,
+      ).toBe("denied");
+      for (const patch of [
+        { previousTriggerDisabled: false },
+        { mode: "managed" },
+        { policy: { ...policy, members: [] } },
+        {
+          policy: {
+            ...policy,
+            grants: [{ team: "ci", preview: "Developer", production: "Admin" }],
+          },
+        },
+        { policy: { ...policy, runner: producer } },
+        { policy: { ...policy, verifiers: [producer] } },
+        {
+          policy: { ...policy, changeScope: { ...scope, projectId: "other" } },
+        },
+      ]) {
+        const changed = { ...binding, ...patch };
+        for (const current of [
+          () => changed,
+          () => (db.inTransaction ? changed : binding),
+        ])
+          expect(
+            (yield* Effect.flip(accept(report, { ...host, current }))).reason,
+          ).toBe("denied");
+      }
+      expect(store.writes()).toBe(0);
+      yield* accept();
+      expect(
+        (yield* Effect.flip(
+          accept(report, {
+            ...host,
+            current: () => ({ ...binding, previousTriggerDisabled: false }),
+          }),
+        )).reason,
+      ).toBe("denied");
+      expect(store.writes()).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
+
+test("recover a lost acknowledgement and fail closed on damaged evidence", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { report, host, token, store, accept } = yield* fixture(db);
+      expect(
+        yield* testedInputs(
+          { ...inputs, contributions: [shared, primary] },
+          read,
+        ),
+      ).toBe(report.testedInputs);
+      const interrupted = {
+        ...store,
+        transactionSync: <T>(run: () => T) => {
+          store.transactionSync(run);
+          throw new Error("response lost");
+        },
+      };
+      expect(
+        (yield* Effect.flip(accept(report, host, bundle, token, interrupted)))
+          .reason,
+      ).toBe("unavailable");
+      expect(store.writes()).toBe(1);
+      using reboot = Database.deserialize(db.serialize());
+      const reopened = storage(reboot);
+      expect(
+        (yield* accept(report, host, bundle, token, reopened)).report,
+      ).toEqual(yield* Schema.decodeEffect(ExternalReport)(report));
+      expect(reopened.writes()).toBe(0);
+      reboot.run("UPDATE kv SET value='{}'");
+      expect(
+        (yield* Effect.flip(accept(report, host, bundle, token, reopened)))
+          .reason,
+      ).toBe("conflict");
+      expect(reopened.writes()).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
