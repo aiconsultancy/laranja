@@ -363,6 +363,34 @@ test("capacity includes distinct samples only and readback cannot lose attributi
         },
       };
       expect(yield* run(current, stripped)).toBe("unavailable");
+      const loaded = rebuildSignedIncident(store, owner, subject);
+      if (typeof loaded === "string" || !("reporter" in loaded.first))
+        return yield* Effect.die("expected signed incident");
+      const different = {
+        ...loaded.first,
+        reporter: {
+          ...loaded.first.reporter,
+          principal: "service:different.access",
+        },
+      };
+      const revised = (samples: readonly unknown[]) => ({
+        ...local,
+        kv: {
+          ...local.kv,
+          put: (key: string) =>
+            local.kv.put(key, {
+              receipt: {
+                target: recovery.registration.target,
+                appliedAt: recovery.appliedAt,
+              },
+              subject,
+              samples,
+            }),
+        },
+      });
+      expect(yield* run(current, revised([different]))).toBe("unavailable");
+      expect(yield* submit(store, undefined, sample("1"))).toBe("recorded");
+      expect(yield* run(current, revised([loaded.first]))).toBe("unavailable");
       expect(rebuildSignedIncident(local, owner, subject)).toBe("missing");
       local.transactionSync(() => {
         local.kv.put("applied", store.kv.get("applied"));
@@ -377,5 +405,49 @@ test("capacity includes distinct samples only and readback cannot lose attributi
       expect(yield* submit(store, undefined, sample("65"))).toBe("recorded");
       expect(yield* run(current)).toBe("full");
       expect(local.writes()).toBe(before);
+    }).pipe(Effect.scoped),
+  ));
+
+test("signed history rejects internally inconsistent targets and pre-application samples on every path", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      const { submit, store, run, recovery, subject, sample } = yield* operator(
+        external,
+        db,
+      );
+      expect(yield* submit(store, undefined, sample("first"))).toBe("recorded");
+      const result = rebuildSignedIncident(store, owner, subject);
+      if (typeof result === "string")
+        return yield* Effect.die("expected incident");
+      const { target } = recovery.registration;
+      const { appliedAt } = recovery;
+      const current = () => ({ ...recovery, replacedAt: null });
+      for (const patch of [
+        { operation: "different" },
+        { scope: "studio/other/production" },
+        { generation: 43 },
+        { plan: { ...target.plan, release: hash("different") } },
+        {},
+      ]) {
+        const first = Object.keys(patch).length
+          ? result.first
+          : { ...result.first, at: appliedAt - 1 };
+        store.transactionSync(() =>
+          store.kv.put("signed-incident:" + result.id, {
+            subject,
+            samples: [first],
+            receipt: { target: { ...target, ...patch }, appliedAt },
+          }),
+        );
+        const before = store.writes();
+        expect(rebuildSignedIncident(store, owner, subject)).toBe("corrupt");
+        expect(yield* submit(store, undefined, sample("another"))).toBe(
+          "corrupt",
+        );
+        expect(yield* run(current)).toBe("denied");
+        expect(store.writes()).toBe(before);
+      }
     }).pipe(Effect.scoped),
   ));

@@ -105,6 +105,18 @@ export interface Storage {
 type Source = "unsigned" | "signed";
 const sourceOf = (sample: typeof SavedSample.Type): Source =>
   "reporter" in sample ? "signed" : "unsigned";
+function boundToReceipt(owner: typeof Environment.Type, journal: Journal) {
+  const { receipt, subject, samples } = journal;
+  if (!receipt) return false;
+  const { target, appliedAt } = receipt;
+  const expected = targetSubject(owner, target, subject.scope);
+  return (
+    expected !== undefined &&
+    sameSubject(expected, subject) &&
+    samples.every((sample) => sample.at >= appliedAt)
+  );
+}
+
 function load(
   source: Source,
   storage: Storage,
@@ -137,7 +149,9 @@ function load(
   if (
     Option.isNone(saved) ||
     !sameSubject(subject, saved.value.subject) ||
-    signed !== (saved.value.receipt !== undefined) ||
+    (signed
+      ? !boundToReceipt(owner, saved.value)
+      : saved.value.receipt !== undefined) ||
     saved.value.samples.some((sample) => sourceOf(sample) !== source)
   )
     return "corrupt";
@@ -240,11 +254,21 @@ export function servingSubject(
   { rules, target, serviceId }: typeof Registration.Type,
 ) {
   const project = rules.policy.changeScope;
+  if (!project || rules.scope !== owner) return;
+  return targetSubject(owner, target, { ...project, serviceId });
+}
+
+function targetSubject(
+  owner: typeof Environment.Type,
+  target: typeof Target.Type,
+  {
+    organizationId,
+    projectId,
+    serviceId,
+  }: Pick<Subject["scope"], "organizationId" | "projectId" | "serviceId">,
+) {
   if (
-    !project ||
-    [project.organizationId, project.projectId, "production"].join("/") !==
-      owner ||
-    rules.scope !== owner ||
+    [organizationId, projectId, "production"].join("/") !== owner ||
     target.scope !== owner ||
     target.plan.kind !== "static" ||
     !target.plan.evidence
@@ -253,7 +277,8 @@ export function servingSubject(
   return Option.getOrUndefined(
     Schema.decodeOption(Subject)({
       scope: {
-        ...project,
+        organizationId,
+        projectId,
         environment: "production",
         serviceId,
         operation: target.operation,
@@ -369,7 +394,6 @@ export function visibleSummary(
     !sameTarget(registration.target, loaded.saved.receipt.target)
   )
     return;
-  const { appliedAt } = loaded.saved.receipt;
   const { rules, target } = registration;
   const { issuer, audience } = rules.policy;
   const now = clock.currentTimeMillisUnsafe();
@@ -386,7 +410,6 @@ export function visibleSummary(
     !loaded.saved.samples.every(
       (s) =>
         "reporter" in s &&
-        appliedAt <= s.at &&
         s.at <= now &&
         s.reporter.principal === rules.observer &&
         s.reporter.issuer === issuer &&
