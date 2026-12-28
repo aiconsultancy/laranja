@@ -293,7 +293,7 @@ test("bound the canonical envelope before loading it and recheck expiry after th
         ).pipe(
           Effect.provideService(Clock.Clock, {
             ...clock,
-            currentTimeMillis: Effect.sync(() => now + (reads ? 31000 : 0)),
+            currentTimeMillisUnsafe: () => now + (reads ? 31000 : 0),
           }),
         );
       expect((yield* Effect.flip(check(true))).status).toBe(403);
@@ -368,4 +368,56 @@ test("check both grants before archive I/O and withhold outages after revocation
       expect(reads).toBe(1);
       expect(bodies).toBe(0);
     }),
+  ));
+
+test("recheck the binding during each clock sample and on a failed body read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { registration, now, store } = yield* setup();
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(now);
+      for (const phase of ["before", "metadata", "body", "never"]) {
+        let reads = 0;
+        let bodies = 0;
+        let changed = false;
+        const host = {
+          scope,
+          verify: authorize,
+          current: () => (changed ? undefined : registration),
+          store: {
+            ...store,
+            get(key: string) {
+              reads++;
+              return store.get(key).then(
+                (item) =>
+                  item && {
+                    ...item,
+                    arrayBuffer() {
+                      bodies++;
+                      return Promise.reject(new Error("body offline"));
+                    },
+                  },
+              );
+            },
+          },
+        };
+        const failure = yield* Effect.flip(
+          directReservation(host, request(), "ship").pipe(
+            Effect.provideService(Clock.Clock, {
+              ...clock,
+              currentTimeMillisUnsafe: () => {
+                changed =
+                  phase === "before" ||
+                  (phase === "metadata" && reads > 0) ||
+                  (phase === "body" && bodies > 0);
+                return now;
+              },
+            }),
+          ),
+        );
+        expect(failure.status).toBe(phase === "never" ? 503 : 403);
+        expect(reads).toBe(phase === "before" ? 0 : 1);
+        expect(bodies).toBe(phase === "before" || phase === "metadata" ? 0 : 1);
+      }
+    }).pipe(Effect.scoped),
   ));

@@ -255,6 +255,7 @@ test("reject a changed review, signed caller, bytes or effective test gate", () 
         [{ ...view, approval: true }, "denied"],
         [{ ...view, input: { ...plan, generation: 1 } }, "stale"],
         [{ ...view, revision: 2 }, "stale"],
+        [{ ...view, application: "b".repeat(64) }, "stale"],
         [{ ...view, observationRevision: 1 }, "stale"],
         [{ ...view, observationRevision: -1 }, "denied"],
         [{ ...view, serving: { ...view.serving, status: "healthy" } }, "stale"],

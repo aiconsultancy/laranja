@@ -70,13 +70,13 @@ const unavailable = () =>
 const confirm = Effect.fnUntraced(function* (
   store: Store,
   { binding, archive }: Registration,
-  check: Effect.Effect<void, Response>,
+  check: () => boolean,
 ) {
   const { artifactDigest } = archive.view.input;
-  yield* check;
+  const reader = directArchiveReader(store, binding);
   const object = yield* Effect.tryPromise({
     try: () =>
-      directArchiveReader(store, binding).get("assets/" + artifactDigest),
+      check() ? reader.get("assets/" + artifactDigest) : Promise.resolve(null),
     catch: unavailable,
   });
   if (
@@ -86,9 +86,8 @@ const confirm = Effect.fnUntraced(function* (
     object.size > maxEncoded
   )
     return yield* Effect.fail(deny());
-  yield* check;
   const raw = yield* Effect.tryPromise({
-    try: () => object.arrayBuffer(),
+    try: () => (check() ? object.arrayBuffer() : Promise.resolve(null)),
     catch: unavailable,
   });
   if (!(raw instanceof ArrayBuffer) || raw.byteLength !== object.size)
@@ -162,24 +161,33 @@ export const directReservation = Effect.fn("coordinator.directReservation")(
       },
     }).pipe(Effect.mapError(deny));
     const registered = initial.value;
-    const began = yield* Clock.currentTimeMillis;
-    const check = Effect.gen(function* () {
-      const current = yield* latest();
-      const now = yield* Clock.currentTimeMillis;
-      const requester = grant(rules, actor.principal, "Request", target, now);
-      if (
-        Option.isNone(current) ||
-        !same(registered, current.value) ||
-        now < began ||
-        now >= actor.expires ||
-        !requester ||
-        requester.delegation ||
-        !grant(rules, reviewer, "Approve", target, now)
-      )
-        return yield* Effect.fail(deny());
-    });
+    const clock = yield* Clock.Clock;
+    let last = yield* Clock.currentTimeMillis;
+    // No yield between reading current authority and starting each I/O or
+    // choosing the result. The host resolves a trusted synchronous snapshot.
+    const check = () => {
+      try {
+        const now = clock.currentTimeMillisUnsafe();
+        const current = read(host.current());
+        if (
+          Option.isNone(current) ||
+          !same(registered, current.value) ||
+          !(now >= last && now < actor.expires)
+        )
+          return false;
+        last = now;
+        const requester = grant(rules, actor.principal, "Request", target, now);
+        return (
+          !!requester &&
+          !requester.delegation &&
+          !!grant(rules, reviewer, "Approve", target, now)
+        );
+      } catch {
+        return false;
+      }
+    };
     const result = yield* Effect.result(confirm(host.store, registered, check));
-    yield* check;
+    if (!check()) return yield* Effect.fail(deny());
     if (Result.isFailure(result)) return yield* Effect.fail(result.failure);
     return Change.make({
       ...target,
