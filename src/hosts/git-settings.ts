@@ -9,6 +9,7 @@ import {
 } from "../preview-plan/index.ts";
 import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
+import { GithubConnectedBranch } from "./github-connection.ts";
 import {
   ChangeSequence,
   ChangeStreamId,
@@ -54,7 +55,11 @@ export const SettingsPatch = Schema.Struct({
   next: ConfigPlanInput,
   digest: ConfigApplyInput.fields.digest,
 });
-const accepted = Schema.Struct({
+const locks = Schema.Struct({
+  guidance: Schema.Boolean,
+  warningHours: Schema.Boolean,
+});
+const incoming = Schema.Struct({
   source: SourceAlias,
   base: Revision,
   head: Revision,
@@ -68,6 +73,13 @@ const accepted = Schema.Struct({
   review: Comparison,
 });
 
+// Retain the immutable Change comparison and field locks from acceptance.
+// Never refresh this evidence from a branch that can be deleted or reused.
+export const GitSettingsReceipt = Schema.Struct({
+  ...incoming.fields,
+  lockedAtAcceptance: locks,
+});
+
 // Only the trusted host supplies the owner, effective values at base, current
 // protected ref and independently verified approval. Never parse these from Git.
 export const GitSettingsSnapshot = Schema.Struct({
@@ -76,11 +88,10 @@ export const GitSettingsSnapshot = Schema.Struct({
   source: SourceAlias,
   base: Revision,
   prior: values,
-  locked: Schema.Struct({
-    guidance: Schema.Boolean,
-    warningHours: Schema.Boolean,
-  }),
-  accepted: Schema.NullOr(accepted),
+  locked: locks,
+  head: Revision,
+  accepted: Schema.NullOr(GitSettingsReceipt),
+  incoming: Schema.optionalKey(incoming),
 });
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 type Snapshot = typeof GitSettingsSnapshot.Type;
@@ -93,6 +104,13 @@ const read = (host: Host) =>
     Effect.flatMap(Schema.decodeUnknownEffect(GitSettingsSnapshot, strict)),
     Effect.mapError(unavailable),
   );
+
+const branch = Schema.is(GithubConnectedBranch);
+function canonicalRef(ref: typeof SourceAlias.Type.ref) {
+  return (
+    ref.startsWith("refs/heads/") && branch(ref.slice("refs/heads/".length))
+  );
+}
 
 const open = Effect.fnUntraced(function* (host: Host, request: Request) {
   const snapshot = yield* read(host);
@@ -108,6 +126,12 @@ const open = Effect.fnUntraced(function* (host: Host, request: Request) {
     !sameScope(prior.scope, source.scope)
   )
     return yield* access();
+  if (
+    !canonicalRef(source.ref) ||
+    snapshot.head !==
+      (snapshot.incoming?.head ?? snapshot.accepted?.head ?? snapshot.base)
+  )
+    return yield* conflict();
   const confirm = Effect.gen(function* () {
     if (!sameSnapshot(snapshot, yield* read(host))) return yield* conflict();
     if (!actor.sessionActiveAt(yield* Clock.currentTimeMillis))
@@ -165,7 +189,7 @@ const inspect = Effect.fnUntraced(function* (
   });
 });
 
-type Tip = typeof accepted.Type;
+type Tip = typeof incoming.Type;
 type Session = Effect.Success<ReturnType<typeof open>>;
 
 function matchesChange(tip: Tip, snapshot: Snapshot) {
@@ -175,6 +199,8 @@ function matchesChange(tip: Tip, snapshot: Snapshot) {
     sameScope(review.scope, source.scope) &&
     sameScope(pin.scope, source.scope) &&
     pin.source !== null &&
+    canonicalRef(pin.source.ref) &&
+    pin.source.ref !== source.ref &&
     sameSource(pin.source, { ...source, ref: pin.source.ref }) &&
     pin.root === "." &&
     pin.changeId === review.proposal.changeId &&
@@ -214,10 +240,10 @@ function approvedBy({ pin, review, approvalSequence, author }: Tip) {
   return undefined;
 }
 
-// Use the current signed Change comparison, never a detached approval or
-// digest. The protected tip must identify that exact candidate and event.
-const effective = Effect.fnUntraced(function* (
-  { actor, snapshot }: Session,
+// Verify one complete decision, including the exact candidate and event.
+// Live grants are checked when accepting. Historical decisions carry no grant.
+const verifyDecision = Effect.fnUntraced(function* (
+  snapshot: Snapshot,
   tip: Tip,
 ) {
   if (
@@ -229,13 +255,7 @@ const effective = Effect.fnUntraced(function* (
   )
     return yield* conflict();
   const by = approvedBy(tip);
-  if (
-    !by ||
-    by === tip.author ||
-    !actor.canApproveChange(by) ||
-    !actor.canApproveChange(tip.author)
-  )
-    return yield* evidence();
+  if (!by || by === tip.author) return yield* evidence();
   const checked = yield* inspect(snapshot, tip.author, tip.yaml).pipe(
     Effect.mapError((e) =>
       e.phase === "arguments" || e.phase === "access" ? evidence() : e,
@@ -243,22 +263,51 @@ const effective = Effect.fnUntraced(function* (
   );
   if (checked.digest !== tip.pin.specification) return yield* conflict();
   const { expected, guidance, warningHours } = checked.next;
-  return values.make({
+  const current = values.make({
     scope: tip.source.scope,
     origin: "project",
     revision: ProjectConfig.fields.revision.make(expected + 1),
     guidance,
     warningHours,
   });
+  return { current, by };
 });
 
-const proposalBase = Effect.fnUntraced(function* (session: Session) {
-  const { snapshot } = session;
+const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
   const tip = snapshot.accepted;
   if (!tip) return snapshot;
-  const prior = yield* effective(session, tip);
-  return { ...snapshot, base: tip.head, prior };
+  const { current } = yield* verifyDecision(
+    { ...snapshot, locked: tip.lockedAtAcceptance },
+    tip,
+  );
+  return { ...snapshot, base: tip.head, prior: current };
 });
+
+// Verify once at protected-ref acceptance. The trusted host retains this
+// result with the parent values. No upload or client supplies a receipt.
+export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
+  function* (host: Host, request: Request) {
+    const session = yield* open(host, request);
+    const { actor, snapshot } = session;
+    const tip = snapshot.incoming;
+    if (!actor.canApproveChange(actor.principal)) return yield* access();
+    if (
+      !tip ||
+      tip.streamId === snapshot.accepted?.streamId ||
+      tip.pin.source?.ref === snapshot.accepted?.pin.source?.ref
+    )
+      return yield* conflict();
+    const current = yield* proposalBase(session);
+    const { by } = yield* verifyDecision(current, tip);
+    if (!actor.canApproveChange(by) || !actor.canApproveChange(tip.author))
+      return yield* evidence();
+    yield* session.confirm;
+    return GitSettingsReceipt.make({
+      ...tip,
+      lockedAtAcceptance: snapshot.locked,
+    });
+  },
+);
 
 export const proposeSettings = Effect.fn("config.proposeGit")(function* (
   host: Host,
@@ -266,6 +315,7 @@ export const proposeSettings = Effect.fn("config.proposeGit")(function* (
   input: unknown,
 ) {
   const session = yield* open(host, request);
+  if (session.snapshot.incoming) return yield* conflict();
   const { actor, confirm } = session;
   if (!actor.canApproveChange(actor.principal)) return yield* access();
   const text = yield* Schema.decodeUnknownEffect(yaml)(input).pipe(
@@ -289,6 +339,7 @@ export const reviewSettingsPatch = Effect.fn("config.reviewGit")(function* (
   input: unknown,
 ) {
   const session = yield* open(host, request);
+  if (session.snapshot.incoming) return yield* conflict();
   const { actor } = session;
   const patch = yield* Schema.decodeUnknownEffect(
     SettingsPatch,
@@ -325,8 +376,8 @@ export const acceptedSettings = Effect.fn("config.acceptedGit")(function* (
 ) {
   const session = yield* open(host, request);
   const tip = session.snapshot.accepted;
-  if (!tip) return yield* conflict();
-  const current = yield* effective(session, tip);
+  if (!tip || session.snapshot.incoming) return yield* conflict();
+  const { prior: current } = yield* proposalBase(session);
   yield* session.confirm;
   return GitSettings.make({
     owner: "git",
