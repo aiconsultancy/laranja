@@ -4,8 +4,13 @@ import { ChangeScope } from "../preview-plan/index.ts";
 import { Generation, Principal, Receipt, State } from "../release/index.ts";
 import { Policy, type verifier } from "./access.ts";
 import { Scope } from "./diagnostic-contract.ts";
-import { bundleDigest } from "./import-site.ts";
-import { observation, ObservationView } from "./observation.ts";
+import { bundleDigest, hash } from "./import-site.ts";
+import {
+  observation,
+  ObservationView,
+  ObservationInput,
+  ObservationRegistration,
+} from "./observation.ts";
 import { Origin } from "./release-origin.ts";
 import type { Store } from "./store.ts";
 
@@ -44,7 +49,14 @@ export const DirectSiteBinding = Schema.Struct({
   ),
 );
 
+export const directRegistration = ({
+  serviceId,
+  revision,
+}: typeof DirectSiteBinding.Type) =>
+  ObservationRegistration.make(hash([serviceId, revision].join("\0")));
+
 export const DirectSiteView = Schema.Struct({
+  revision: DirectSiteBinding.fields.revision,
   input: DirectSiteInput,
   principal: Principal,
   tests: Schema.Literal("Not run"),
@@ -54,6 +66,7 @@ export const DirectSiteView = Schema.Struct({
     generation: Generation,
     status: ObservationView.fields.status,
     reason: ObservationView.fields.reason,
+    measuredAt: Schema.optionalKey(ObservationInput.fields.measuredAt),
   }),
 });
 export class DirectSiteError extends Schema.TaggedError<DirectSiteError>()(
@@ -128,7 +141,10 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
-  const sites = yield* Effect.try({ try: host.current, catch: unavailable });
+  const sites = yield* Effect.try({
+    try: () => host.current(),
+    catch: unavailable,
+  });
   const origins = new Set<string>();
   const services = new Set<string>();
   let found;
@@ -147,7 +163,7 @@ const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
     origins.add(registered.origin);
     services.add(key);
     if (registered.origin === origin)
-      found = { registered, store: site.store, state: site.state };
+      found = { registered, site, store: site.store, state: site.state };
   }
   if (!found) return yield* denied();
   return found;
@@ -163,7 +179,7 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
   input: unknown,
   upload: unknown,
 ) {
-  const { registered, store, state } = yield* resolve(
+  const { registered, site, store, state } = yield* resolve(
     host,
     new URL(request.url).origin,
   );
@@ -171,11 +187,7 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
     DirectSiteInput,
     strict,
   )(input).pipe(Effect.mapError(denied));
-  if (
-    !sameDestination(plan, registered) ||
-    new URL(request.url).origin !== registered.origin
-  )
-    return yield* denied();
+  if (!sameDestination(plan, registered)) return yield* denied();
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     registered.policy,
   ).pipe(Effect.mapError(unavailable));
@@ -184,7 +196,11 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
   const digest = yield* inspectUpload(upload);
   if (digest !== plan.artifactDigest) return yield* invalid();
   const read = () =>
-    state().pipe(
+    Effect.try({
+      try: () => site.state(),
+      catch: () => new Response(null, { status: 503 }),
+    }).pipe(
+      Effect.flatten,
       Effect.flatMap(Schema.decodeUnknownEffect(BoundState, strict)),
       Effect.mapError((e) =>
         e instanceof Response ? e : new Response(null, { status: 503 }),
@@ -196,10 +212,11 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
       ),
       Effect.map((s) => s.release),
     );
-  const { current, generation, status, reason } = yield* observation(
+  const { current, generation, status, reason, report } = yield* observation(
     store,
     actor,
     read,
+    directRegistration(registered),
   )
     .get({})
     .pipe(Effect.mapError(readFailure));
@@ -221,12 +238,19 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
     return yield* stale();
   return DirectSiteView.make({
     input: plan,
+    revision: registered.revision,
     principal: actor.principal,
     tests: "Not run",
     next:
       registered.lockedTestsRequired || registered.testsRequired
         ? "provide-test-evidence"
         : "review-plan",
-    serving: { current, generation, status, reason },
+    serving: {
+      current,
+      generation,
+      status,
+      reason,
+      ...(report ? { measuredAt: report.measuredAt } : {}),
+    },
   });
 });

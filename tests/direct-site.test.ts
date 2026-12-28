@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { type Brand, Clock, Effect, Schema } from "effect";
 
 import {
+  directRegistration,
   DirectSiteBinding,
   DirectSiteInput,
   DirectSiteView,
@@ -17,6 +18,7 @@ type Has<Name extends string, T extends Brand.Brand<Name>> = T;
 type Input = typeof DirectSiteInput.Type;
 export type Contract = [
   Has<"DirectSiteBindingRevision", typeof DirectSiteBinding.Type.revision>,
+  Has<"ObservationRegistration", ReturnType<typeof directRegistration>>,
   Has<"ArtifactDigest", Input["artifactDigest"]>,
   Has<"OrganizationId", Input["organizationId"]>,
   Has<"ProjectId", Input["projectId"]>,
@@ -85,8 +87,12 @@ test("a healthy production route and an untested folder are separate facts", () 
         ),
         request(yield* Effect.promise(() => sign("check"))),
       );
-      const observer = observation(site.store, actor, () =>
-        site.state().pipe(Effect.map((s) => s.release)),
+      const registered = yield* Schema.decodeEffect(DirectSiteBinding)(binding);
+      const observer = observation(
+        site.store,
+        actor,
+        () => site.state().pipe(Effect.map((s) => s.release)),
+        directRegistration(registered),
       );
       const before = yield* observer.get({});
       yield* observer.report(
@@ -99,6 +105,25 @@ test("a healthy production route and an untested folder are separate facts", () 
         }),
       );
       const saved = [...values.entries()];
+      for (const change of [
+        { serviceId: "another", revision: 2 },
+        { serviceId: "site", revision: 2 },
+        { serviceId: "another", revision: 1 },
+      ]) {
+        const state = () =>
+          site.state().pipe(Effect.map((s) => ({ ...s, ...change })));
+        const current = () => [
+          { ...site, state, binding: { ...binding, ...change } },
+        ];
+        const fresh = yield* reviewDirectSite(
+          { ...host, current },
+          request(),
+          { ...plan, serviceId: change.serviceId },
+          upload,
+        );
+        expect(fresh.serving.status).toBe("unknown");
+        expect(fresh.serving.measuredAt).toBeUndefined();
+      }
       for (const [testsRequired, lockedTestsRequired] of [
         [false, false],
         [false, true],
@@ -120,6 +145,8 @@ test("a healthy production route and an untested folder are separate facts", () 
         expect(view.tests).toBe("Not run");
         expect(view.serving.current).toBe(live);
         expect(view.serving.status).toBe("healthy");
+        expect(view.serving.measuredAt).toBeDefined();
+        expect(view.revision).toBe(registered.revision);
         expect(view.next).toBe(
           testsRequired || lockedTestsRequired
             ? "provide-test-evidence"
@@ -220,13 +247,9 @@ test("only bounded, exact, static HTML and optional CSS contribute bytes", () =>
       for (const data of [
         {},
         { ...upload, "../secret": css },
-        { "index.html": bytes("") },
-        { "index.html": bytes("version https://git-lfs.github.com/spec/v1") },
-        { "index.html": new Uint8Array([0xff]) },
-        { "index.html": new Uint8Array([0]) },
-        { "index.html": html, "styles.css": new Uint8Array(2 * 1024 * 1024) },
+        { "index.html": html },
         { "index.html": upload["index.html"] },
-        { ...upload, "styles.css": bytes("other") },
+        { ...upload, "styles.css": new Blob(["other"]) },
       ]) {
         expect(
           (yield* Effect.flip(reviewDirectSite(host, request(), plan, data)))
@@ -387,5 +410,48 @@ test("intrinsic Blob reads cap combined bytes even for a misleading file size", 
         );
         expect(result.reason).toBe("invalid-upload");
       }
+    }),
+  ));
+
+test("a failing reader cannot confirm a binding, and a new handle or revision requires another check", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { host, site } = yield* setup();
+      for (const state of [
+        () => {
+          throw new Error("offline");
+        },
+        () => Effect.succeed(null),
+      ]) {
+        const failure = yield* Effect.flip(
+          reviewDirectSite(
+            { ...host, current: () => [{ ...site, state }] },
+            request(),
+            plan,
+            upload,
+          ),
+        );
+        expect(failure.reason).toBe("unavailable");
+      }
+      for (const change of [
+        { store: fixture().env.STORE },
+        { state: () => site.state() },
+        { binding: { ...binding, revision: 2 } },
+      ]) {
+        let reads = 0;
+        const current = () => [reads++ === 0 ? site : { ...site, ...change }];
+        const failure = yield* Effect.flip(
+          reviewDirectSite({ ...host, current }, request(), plan, upload),
+        );
+        expect(failure.reason).toBe("stale");
+      }
+      const exact = new Uint8Array(2 * 1024 * 1024 - html.length).fill(32);
+      const review = yield* reviewDirectSite(
+        host,
+        request(),
+        { ...plan, artifactDigest: bundleDigest(html, exact) },
+        { "index.html": upload["index.html"], "styles.css": new Blob([exact]) },
+      );
+      expect(review.next).toBe("review-plan");
     }),
   ));

@@ -432,11 +432,19 @@ function visible(
 
 // Observations are short-lived reports from an independent verifier. They
 // neither change release state nor authorise a promotion or automatic recovery.
+// Optional per-registration isolation. Existing gateway callers keep the
+// original namespace and target hashes, including all retained history.
+export const ObservationRegistration = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("ObservationRegistration"));
 export function observation(
   store: Store,
   actor: Actor,
   readState: () => Effect.Effect<typeof State.Type, Response>,
+  registration?: typeof ObservationRegistration.Type,
 ) {
+  const suffix =
+    registration === undefined ? [] : ["registration", registration];
   const run = Effect.fn("observation.check")(function* (
     input?: typeof ObservationInput.Type,
   ): Effect.fn.Return<typeof ObservationView.Type, Response> {
@@ -456,6 +464,7 @@ export function observation(
       scope.projectId,
       "production",
       origin,
+      ...suffix,
     ];
     const targetFor = (
       state: Pick<typeof State.Type, "current" | "generation">,
