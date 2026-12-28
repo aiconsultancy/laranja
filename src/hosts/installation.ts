@@ -57,12 +57,14 @@ const Pin = Schema.Struct({ version, cliDigest: CliDigest });
 const AccessDigest = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{64}$/),
 ).pipe(Schema.brand("InstallationAccessDigest"));
+export const maxOwnerProviderLength = 128;
 export const InstallationApplication = Schema.Struct({
   host,
   issuer: Policy.fields.issuer,
   audience: Policy.fields.audience,
   provider: Schema.String.check(
-    Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/),
+    Schema.isMaxLength(maxOwnerProviderLength),
+    Schema.isPattern(/^[a-zA-Z0-9_-]+$/),
   ).pipe(Schema.brand("OwnerIdentityProviderId")),
 });
 const Ingress = Schema.Union([
@@ -133,12 +135,15 @@ export class InstallationError extends Schema.TaggedError<InstallationError>()(
       "target",
       "release",
       "evidence",
+      "reconcile",
       "conflict",
       "changed",
     ]),
   },
 ) {}
 
+// A provisioning adapter must refuse reads while the operator journal is
+// frozen, even if the inventory appears complete.
 export class InstallationReader extends Context.Service<
   InstallationReader,
   {
@@ -238,7 +243,7 @@ const inspect = Effect.fnUntraced(function* (input: unknown) {
   );
   const state = stateOf(evidence, plan);
   if (!state) return yield* refuse("conflict");
-  return { target, plan, state, evidence } as const;
+  return { target, plan, state, evidence, pin } as const;
 });
 
 export const installedOwner = Effect.fn("installation.installedOwner")(
@@ -272,15 +277,24 @@ export const inspectInstallation = Effect.fn("installation.inspect")(function* (
   return InstallationInspection.make({ ...target, state, plan });
 });
 
-export const confirmInstallation = Effect.fn("installation.confirm")(function* (
+// A completed repeat still has to match the original immutable inputs.
+export const confirmedInventory = Effect.fnUntraced(function* (
   input: unknown,
   expected: unknown,
 ) {
   const plan = yield* Schema.decodeUnknownEffect(Plan)(expected).pipe(
     Effect.mapError(() => refuse("changed")),
   );
-  const current = yield* inspectInstallation(input);
-  if (current.state === "installed" || current.plan !== plan)
-    return yield* refuse("changed");
+  const current = yield* inspect(input);
+  if (current.plan !== plan) return yield* refuse("changed");
   return current;
+});
+
+export const confirmInstallation = Effect.fn("installation.confirm")(function* (
+  input: unknown,
+  expected: unknown,
+) {
+  const { target, state, plan } = yield* confirmedInventory(input, expected);
+  if (state === "installed") return yield* refuse("changed");
+  return InstallationInspection.make({ ...target, state, plan });
 });

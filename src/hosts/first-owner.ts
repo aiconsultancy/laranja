@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Schema } from "effect";
+import { Clock, Context, Effect, Option, Schema } from "effect";
 import { decodeJwt } from "jose";
 
 import { Policy, type verifier } from "./access.ts";
@@ -14,6 +14,9 @@ import type { Store } from "./store.ts";
 // Unix seconds, like the signed authentication and assertion times.
 const seconds = Schema.Int.check(
   Schema.isBetween({ minimum: 1_000_000_000, maximum: 9_999_999_999 }),
+);
+export const InvitationWatermark = seconds.pipe(
+  Schema.brand("InvitationWatermark"),
 );
 const { provider } = InstallationApplication.fields;
 const { issuer, ownerPrincipal } = InstallationEvidence.fields.access.fields;
@@ -65,6 +68,31 @@ export const OwnerRecord = Schema.Union([
 ]);
 const codec = Schema.fromJsonString(OwnerRecord);
 const maxRecordBytes = 4096;
+const withinRecordLimit = (bytes: string) =>
+  new TextEncoder().encode(bytes).length <= maxRecordBytes;
+const encodeRecord = Schema.encodeOption(codec);
+
+// Pending and revoked have the same encoded size. A claim adds two
+// ten-digit Unix seconds. Reserve that space before accepting a new seed.
+export const InstallableOwnerRecord = OwnerRecord.check(
+  Schema.makeFilter((record) => {
+    if (!Option.exists(encodeRecord(record), withinRecordLimit)) return false;
+    if (record.state !== "pending") return true;
+    const { reservation } = record;
+    const last = reservation.expiresAt - 1;
+    if (last <= reservation.openedAt) return false;
+    return Option.exists(
+      encodeRecord({
+        state: "claimed",
+        reservation,
+        authenticatedAt: authenticatedAt.make(last),
+        boundAt: boundAt.make(last),
+      }),
+      withinRecordLimit,
+    );
+  }),
+);
+
 const strict = { onExcessProperty: "error" } as const;
 const matches = Schema.toEquivalence(OwnerReservation);
 
@@ -96,7 +124,9 @@ type Advance = (observed: number) => unknown;
 // Operator-owned, shared across processes for this installation. Atomically
 // retain and return the greatest observed Unix second, including after restart.
 // Hold the installation lock through synchronous dispatch, never through
-// remote completion. Run once or fail before entry. Each advance is durable
+// remote completion. Refuse entry during an installation freeze, quarantine
+// or loss of operator admission, even after the journal reports completion.
+// Run once or fail before entry. Each advance is durable
 // before returning even on a later throw. Never retry the callback or reset
 // missing or uncertain state.
 export class InvitationTime extends Context.Service<
@@ -295,6 +325,8 @@ function submissionFailure(
   return typeof updated === "number" ? denied() : updated;
 }
 
+export { submissionFailure as invitationSubmissionFailure };
+
 // Only terminal decisions can replace a pending record. The time check
 // and conditional write use a single synchronous dispatch boundary.
 const commit = Effect.fnUntraced(function* (
@@ -308,8 +340,7 @@ const commit = Effect.fnUntraced(function* (
   const bytes = yield* Schema.encodeEffect(codec)(decision).pipe(
     Effect.mapError(unavailable),
   );
-  if (new TextEncoder().encode(bytes).length > maxRecordBytes)
-    return yield* unavailable();
+  if (!withinRecordLimit(bytes)) return yield* unavailable();
   const result = yield* Effect.tryPromise({
     try: () =>
       time.exclusive<Promise<"applied" | "conflict" | OwnerClaimError>>(
