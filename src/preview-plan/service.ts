@@ -33,7 +33,7 @@ export class Snapshots extends Context.Service<
   }
 >()("laranja/preview-plan/Snapshots") {}
 
-export const shared = [
+export const sharedRootInputs = Object.freeze([
   "bun.lock",
   "bun.lockb",
   "package.json",
@@ -41,7 +41,7 @@ export const shared = [
   "package-lock.json",
   "pnpm-lock.yaml",
   "yarn.lock",
-];
+]);
 const worker = ["wrangler.toml", "wrangler.jsonc", "wrangler.json"];
 
 function discover(snapshot: Snapshot) {
@@ -104,7 +104,7 @@ function changes(
       base.files.get(path)?.entryIdentity
     )
       continue;
-    if (shared.includes(path)) {
+    if (sharedRootInputs.includes(path)) {
       for (const root of roots) {
         reasons.set(root, reasons.get(root) ?? path);
       }

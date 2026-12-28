@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect";
 
 import { PlanError } from "../errors.ts";
 import { RepositoryPath, Revision, ServiceRoot } from "../schemas.ts";
-import { shared, type Snapshot } from "../service.ts";
+import { sharedRootInputs, type Snapshot } from "../service.ts";
 import { CandidatePin, ChangeScope, SourceAlias } from "./change.ts";
 
 const Contribution = Schema.Struct({
@@ -63,20 +63,18 @@ function entries(paths: Contribution["paths"], { head, base }: Trees) {
   const available = new Set([...head.files.keys(), ...base.files.keys()]);
   const selected = new Set<typeof RepositoryPath.Type>();
   for (const root of paths) {
-    let present = false;
+    const prefix = root + "/";
+    let present = root === ".";
     for (const path of available) {
-      if (
-        root === "." ||
-        path === String(root) ||
-        path.startsWith(root + "/")
-      ) {
+      if (root === "." || path === String(root) || path.startsWith(prefix)) {
         selected.add(path);
         present = true;
       }
     }
     if (!present) return;
   }
-  for (const path of available) if (shared.includes(path)) selected.add(path);
+  for (const path of available)
+    if (sharedRootInputs.includes(path)) selected.add(path);
   return [...selected].sort().map((path) => ({
     path,
     before: base.files.get(path)?.entryIdentity ?? null,

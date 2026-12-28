@@ -60,7 +60,10 @@ const tree = (revision: string, files: Record<string, string>): Snapshot => ({
   files: new Map(
     Object.entries(files).map(([path, value]) => [
       RepositoryPath.make(path),
-      { regular: true, entryIdentity: EntryIdentity.make(value) },
+      {
+        regular: value.startsWith("100"),
+        entryIdentity: EntryIdentity.make(value),
+      },
     ]),
   ),
 });
@@ -162,7 +165,6 @@ test("reject malformed or ambiguous registrations before reading any tree", asyn
       [{ ...primary, base: common.base }],
       [{ ...primary, revision: common.revision }],
       [{ ...primary, revision: "main" }],
-      Array(17).fill(primary),
     ].map((contributions) => ({ pin, contributions })),
   ]) {
     const error = await Effect.runPromise(
@@ -235,4 +237,69 @@ test("selection ignores sibling edits and still pins a newer shared revision", a
   expect(updated.changed).toBe(false);
   expect(updated.contributions.at(1)?.revision).toBe(Revision.make(revision));
   expect(updated).not.toEqual(initial);
+});
+
+test("the repository root exists even when both commits have empty trees", async () => {
+  const plan = await Effect.runPromise(
+    planInputs(
+      {
+        pin: { ...pin, root: "." },
+        contributions: [{ ...primary, paths: ["."] }],
+      },
+      (input) =>
+        Effect.succeed({
+          source: input.source,
+          base: tree(input.base, {}),
+          head: tree(input.revision, {}),
+        }),
+    ),
+  );
+  expect(plan.changed).toBe(false);
+  expect(plan.contributions).toHaveLength(1);
+  expect(plan.contributions.at(0)?.files).toEqual([]);
+});
+
+test("bound distinct contributing repositories and paths before reading", async () => {
+  const sources = Array.from({ length: 16 }, (_, i) => ({
+    ...common,
+    source: { ...common.source, repositoryId: "repo-" + String(i) },
+  }));
+  const paths = Array.from({ length: 64 }, (_, i) => "folder-" + String(i));
+  for (const contributions of [
+    [primary, ...sources],
+    [{ ...primary, paths: [pin.root, ...paths] }],
+  ]) {
+    const failure = planInputs({ pin, contributions }, () =>
+      Effect.die("unexpected read"),
+    );
+    expect((await Effect.runPromise(failure.pipe(Effect.flip))).phase).toBe(
+      "arguments",
+    );
+  }
+});
+
+test("changes confined to a linked repository count without following the link", async () => {
+  const link = "120000 blob " + "1".repeat(40);
+  const dependency = "160000 commit " + "2".repeat(40);
+  const plan = await Effect.runPromise(
+    planInputs(registration, (input) => {
+      const local = input.source.repositoryId === "web";
+      const rows = local
+        ? { "apps/web/a": blob, "shared/styles/a": blob }
+        : { "api/schema.json": link };
+      return Effect.succeed({
+        source: input.source,
+        base: tree(input.base, rows),
+        head: tree(
+          input.revision,
+          local ? rows : { "api/schema.json": dependency },
+        ),
+      });
+    }),
+  );
+  expect(plan.changed).toBe(true);
+  expect(plan.contributions.at(1)?.files.at(0)).toMatchObject({
+    before: link,
+    after: dependency,
+  });
 });
