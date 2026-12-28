@@ -38,6 +38,17 @@ export const goal = {
   baselineBasisPoints: 5_000,
   targetBasisPoints: 5_750,
 } satisfies NonNullable<typeof Proposal.Encoded.outcomeGoal>;
+export const checks = {
+  restore: "Reopen a draft saved at step two and continue at step three",
+  secondDevice: "Return from a second device after 24 hours",
+  fields: "Recover every field from both completed steps",
+  otherApplicant: "Keep a second applicant out of the draft",
+  grants: "Respect changed membership without granting new permissions",
+  normal: "Finish in one visit without using recovery",
+  expiry: "Stop restoring the draft at exactly 48 hours",
+  identity: "Require the applicant’s verified human sign-in",
+};
+
 export const draft = {
   changeId: "C-24",
   version: 3,
@@ -49,14 +60,14 @@ export const draft = {
     "Use the existing sign-in provider.",
   ],
   examples: [
-    "Reopen a draft saved at step two and continue at step three",
-    "Return from a second device after 24 hours",
-    "Recover every field from both completed steps",
-    "Keep a second applicant out of the draft",
-    "Respect changed membership without granting new permissions",
-    "Finish in one visit without using recovery",
-    "Stop restoring the draft at exactly 48 hours",
-    "Require the applicant’s verified human sign-in",
+    checks.restore,
+    checks.secondDevice,
+    checks.fields,
+    checks.otherApplicant,
+    checks.grants,
+    checks.normal,
+    checks.expiry,
+    checks.identity,
   ],
   evidence: ["Onboarding completion within 48 hours"],
   outcomeGoal: goal,

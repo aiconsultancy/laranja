@@ -4,9 +4,14 @@ import { randomBytes } from "node:crypto";
 import { type Brand, DateTime, Effect, Ref, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import type { Policy, Principal } from "../src/hosts/access.ts";
+import { Policy, type Principal } from "../src/hosts/access.ts";
 import { ChangeScope, Proposal } from "../src/preview-plan/index.ts";
-import { draft, scope, scopedPolicy } from "./outcome-studio-fixture.ts";
+import {
+  checks,
+  draft,
+  scope,
+  scopedPolicy,
+} from "./outcome-studio-fixture.ts";
 import { authorize, owner, sign } from "./site-fixture.ts";
 
 const Fields = Schema.Struct({
@@ -41,10 +46,12 @@ const anotherSession = () =>
 const denied = () => Effect.fail(new Response(null, { status: 403 }));
 const sameScope = Schema.toEquivalence(ChangeScope);
 
-// Each preview has one synthetic application. The test clock ages drafts.
+// Each preview has an independent draft per applicant. The test clock ages drafts.
 // Existing Access verification uses live time and locally signed assertions.
 const preview = Effect.fnUntraced(function* (mode: "sign-in" | "link") {
-  const saved = yield* Ref.make<Saved | null>(null);
+  const saved = yield* Ref.make<ReadonlyMap<Saved["applicant"], Saved>>(
+    new Map(),
+  );
   const permissions = yield* Ref.make<typeof Policy.Encoded>(scopedPolicy);
   const authenticate = Effect.fnUntraced(function* (token: string) {
     const policy = yield* Ref.get(permissions);
@@ -79,9 +86,12 @@ const preview = Effect.fnUntraced(function* (mode: "sign-in" | "link") {
         DateTime.isGreaterThanOrEqualTo(now, current.expires)
       )
         return yield* denied();
-      const completed = yield* Ref.modify(saved, (stored) =>
-        stored === current ? [true, null] : [false, stored],
-      );
+      const completed = yield* Ref.modify(saved, (drafts) => {
+        if (drafts.get(actor.principal) !== current) return [false, drafts];
+        const remaining = new Map(drafts);
+        remaining.delete(actor.principal);
+        return [true, remaining];
+      });
       if (!completed) return yield* denied();
       return "complete";
     }),
@@ -105,12 +115,9 @@ const preview = Effect.fnUntraced(function* (mode: "sign-in" | "link") {
       expires: DateTime.add(now, { hours: 48 }),
       link,
     };
-    const accepted = yield* Ref.modify(saved, (stored) =>
-      stored && stored.applicant !== actor.principal
-        ? [false, stored]
-        : [true, current],
+    yield* Ref.update(saved, (drafts) =>
+      new Map(drafts).set(actor.principal, current),
     );
-    if (!accepted) return yield* denied();
     return { ...stepThree(token, current), link };
   });
   const resume = Effect.fnUntraced(function* (
@@ -119,15 +126,18 @@ const preview = Effect.fnUntraced(function* (mode: "sign-in" | "link") {
   ) {
     const actor = yield* authenticate(token);
     const now = yield* DateTime.now;
-    const current = yield* Ref.modify(saved, (stored) => {
-      if (!stored || stored.applicant !== actor.principal)
-        return [null, stored];
-      if (DateTime.isGreaterThanOrEqualTo(now, stored.expires))
-        return [null, null];
+    const current = yield* Ref.modify(saved, (drafts) => {
+      const stored = drafts.get(actor.principal);
+      if (!stored) return [null, drafts];
+      if (DateTime.isGreaterThanOrEqualTo(now, stored.expires)) {
+        const remaining = new Map(drafts);
+        remaining.delete(actor.principal);
+        return [null, remaining];
+      }
       if (stored.link !== link || (mode === "link" && !link))
-        return [null, stored];
+        return [null, drafts];
       const resumed = { ...stored, link: null };
-      return [resumed, resumed];
+      return [resumed, new Map(drafts).set(actor.principal, resumed)];
     });
     if (!current) return yield* denied();
     return stepThree(token, current);
@@ -135,12 +145,11 @@ const preview = Effect.fnUntraced(function* (mode: "sign-in" | "link") {
   return { save, resume, permissions, authenticate };
 });
 
-const checks = draft.examples;
 const refused = <A>(operation: Effect.Effect<A, Response>) =>
   Effect.flip(operation).pipe(Effect.map((response) => response.status));
 
 for (const mode of ["sign-in", "link"] as const) {
-  test(mode + " · " + checks[0], () =>
+  test(mode + " · " + checks.restore, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -148,11 +157,12 @@ for (const mode of ["sign-in", "link"] as const) {
         expect(link !== null).toBe(mode === "link");
         const restored = yield* site.resume(yield* anotherSession(), link);
         expect(restored.step).toBe(3);
+        expect(yield* restored.finish).toBe("complete");
       }).pipe(Effect.provide(TestClock.layer())),
     ),
   );
 
-  test(mode + " · " + checks[1], () =>
+  test(mode + " · " + checks.secondDevice, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -167,7 +177,7 @@ for (const mode of ["sign-in", "link"] as const) {
     ),
   );
 
-  test(mode + " · " + checks[2], () =>
+  test(mode + " · " + checks.fields, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -180,7 +190,7 @@ for (const mode of ["sign-in", "link"] as const) {
     ),
   );
 
-  test(mode + " · " + checks[3], () =>
+  test(mode + " · " + checks.otherApplicant, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -188,12 +198,18 @@ for (const mode of ["sign-in", "link"] as const) {
         // The second account has the same email claim and stronger permissions.
         expect((yield* site.authenticate(owner)).allowed("promote")).toBe(true);
         expect(yield* refused(site.resume(owner, link))).toBe(403);
+        const other = yield* site.save(owner, {
+          ...fields,
+          stepOne: { displayName: "Second" },
+        });
+        expect(yield* other.finish).toBe("complete");
+        expect(yield* refused(other.finish)).toBe(403);
         expect((yield* site.resume(initial, link)).fields).toEqual(fields);
       }).pipe(Effect.provide(TestClock.layer())),
     ),
   );
 
-  test(mode + " · " + checks[4], () =>
+  test(mode + " · " + checks.grants, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -204,9 +220,12 @@ for (const mode of ["sign-in", "link"] as const) {
         );
         for (const change of [
           { members: [] },
+          { grants: [] },
           { changeScope: { ...scope, organizationId: "elsewhere" } },
         ]) {
-          yield* Ref.set(site.permissions, { ...original, ...change });
+          const changed = { ...original, ...change };
+          yield* Schema.decodeEffect(Policy)(changed);
+          yield* Ref.set(site.permissions, changed);
           expect(yield* refused(site.resume(initial, link))).toBe(403);
         }
         yield* Ref.set(site.permissions, original);
@@ -221,7 +240,7 @@ for (const mode of ["sign-in", "link"] as const) {
     ),
   );
 
-  test(mode + " · " + checks[5], () =>
+  test(mode + " · " + checks.normal, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -232,7 +251,7 @@ for (const mode of ["sign-in", "link"] as const) {
     ),
   );
 
-  test(mode + " · " + checks[6], () =>
+  test(mode + " · " + checks.expiry, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -249,7 +268,7 @@ for (const mode of ["sign-in", "link"] as const) {
     ),
   );
 
-  test(mode + " · " + checks[7], () =>
+  test(mode + " · " + checks.identity, () =>
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
@@ -268,12 +287,13 @@ for (const mode of ["sign-in", "link"] as const) {
   );
 }
 
-test("C-24 candidates share eight checks and isolate each applicant’s data", () =>
+test("C-24 candidates share eight checks and keep separate drafts for the same applicant", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const proposal = yield* Schema.decodeEffect(Proposal)(draft);
       expect(proposal.changeId).toBe(Proposal.fields.changeId.make("C-24"));
       expect(proposal.examples).toHaveLength(8);
+      expect([...proposal.examples]).toEqual(Object.values(checks));
       const a = yield* preview("sign-in");
       const b = yield* preview("link");
       const otherFields = { ...fields, stepOne: { displayName: "Second" } };
@@ -293,6 +313,7 @@ test("a fresh link replaces the old link and two simultaneous uses restore once"
       const old = yield* site.save(initial, fields);
       const { link } = yield* site.save(initial, fields);
       if (!link) return yield* Effect.die("Missing link");
+      expect(yield* refused(old.finish)).toBe(403);
       const encoded = yield* Schema.encodeEffect(Link)(link);
       expect(yield* Schema.decodeEffect(Link)(encoded)).toBe(link);
       expect(Schema.is(Link)("invalid")).toBe(false);
