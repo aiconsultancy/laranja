@@ -12,6 +12,7 @@ import {
   exitCodes,
   parseTarget,
   run,
+  TargetFingerprint,
   type Fetch,
   type ProbeInit,
   type Secrets,
@@ -140,7 +141,9 @@ test("passes with exact targets, fixed controls and separated credentials", asyn
   expect(report.outcome).toBe("passed");
   expect(report.ownerAfter).toBeNull();
   expect(report.targetFingerprint).toBe(
-    sha([origin, issuer, owner, version, sha(moduleSource)].join("\n")),
+    TargetFingerprint.make(
+      sha([origin, issuer, owner, version, sha(moduleSource)].join("\n")),
+    ),
   );
   expect(exitCodes[report.outcome]).toBe(0);
   expect(Object.values(report.checks).map((c) => c.verdict)).toEqual(
