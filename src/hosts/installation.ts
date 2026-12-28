@@ -31,6 +31,8 @@ const Plan = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
   Schema.brand("InstallationPlan"),
 );
 
+export { Plan as InstallationPlan };
+
 export const InstallationTarget = Schema.Struct({
   account,
   host,

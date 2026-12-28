@@ -27,6 +27,14 @@ The reader must confirm that the selected zone is authoritative for the exact ho
 
 A reservation can resume with a staged gateway only after the reader confirms it serves no route. Any owned binding at this stage must be DNS only or inactive. Report a gateway with any active route as serving. A serving gateway requires complete ingress matching the plan and the intended policy digest, protection on every serving route and independent denial on alternate URLs, including preview and workers.dev addresses. A completed journal needs a serving gateway and the entire matching inventory. The launcher then skips provisioning and must still verify the site. Rechecking a plan confers no authority to write. The installer must reserve conditionally and recheck ownership as it provisions. These tests exercise neither live provisioning nor sign-in.
 
+## Rehearse the first owner claim
+
+Run `bun test tests/first-owner.test.ts`. The [claim handler](../src/hosts/first-owner.ts) is offline and has no HTTP route. The fixture starts after installation verification. It supplies a dedicated operator store with one pending invitation and an independent copy of the exact reservation. Both must match the installed target, plan, Access issuer and application audience, provider, owner email, human subject and invitation window. The installer alone may create that record, once. Revocation must change the pending record so a concurrent claim loses its conditional write. Never reset a claimed record.
+
+The fixture uses the existing Access verifier with locally signed assertions. Its signed `identity_provider_id`, `email_verified` and `auth_time` are synthetic requirements. Before connecting a live provider, independently prove equivalent evidence is available and bound to the same assertion. Stop if it is missing. Require a sign-in after the invitation opened and less than five minutes old at dispatch. Renewing a token cannot refresh the underlying sign-in. The invitation and assertion must both remain valid.
+
+Only one matching conditional write can bind the reserved issuer and subject. After an interrupted reply, inspect the saved state under operator control. An error leaves the claim unconfirmed. This drill does not grant application roles, enrol an approver or authorise a release.
+
 ## First install when a release ships
 
 1. Check out the exact reviewed release commit. Inspect `bootstrap.sh` and `bootstrap.lock` together. Use a Cloudflare account with a managed DNS zone, a dedicated unused hostname and a configured Access identity provider. Confirm the intended owner can authenticate and has an independently resolvable subject. If needed, have them sign in with the intended provider first. Cloudflare-only hosting requires neither Kubernetes nor a running Laranja instance.
