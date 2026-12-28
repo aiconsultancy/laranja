@@ -36,6 +36,7 @@ export type DirectoryContract = [
   Has<"ReleaseGeneration", Row["generation"]>,
   Has<"ObservationIncidentId", Row["incidents"][number]>,
   Has<"EnvironmentOperation", Row["activity"][number]>,
+  Has<"DirectoryPolicyRevision", typeof DirectoryAccess.Type.revision>,
   Has<"DirectoryAccessExpiry", typeof DirectoryAccess.Type.expires>,
 ];
 
@@ -142,12 +143,6 @@ const restricted = {
     },
   ],
 };
-const registry = {
-  organizationId,
-  issuer,
-  audience,
-  projects: [product, docs, tools, restricted],
-};
 const principals = { person: "user:owner", agent: "service:bot.access" };
 const memberships = [
   { principal: principals.person, team: "ops" },
@@ -177,6 +172,19 @@ const policies = [
     { team: "research", preview: "Admin", production: "Admin" },
   ]),
 ];
+const registry = {
+  organizationId,
+  issuer,
+  audience,
+  preparedFor: {
+    organizationId,
+    principal: principals.person,
+    revision: 1,
+    expires: 1000,
+    policies,
+  },
+  projects: [product, docs, tools, restricted],
+};
 const actor = (token = owner, app: typeof policy = policy) =>
   authorize(
     JSON.stringify(app),
@@ -189,19 +197,20 @@ const session = Effect.fnUntraced(function* (
   app: typeof policy = policy,
 ) {
   const who = yield* actor(token, app);
-  const registered = yield* Schema.decodeUnknownEffect(
-    DirectoryRegistry,
-    strict,
-  )(registry);
   const access = yield* Schema.decodeEffect(
     DirectoryAccess,
     strict,
   )({
     organizationId,
     principal: who.principal,
+    revision: 1,
     expires: (yield* Clock.currentTimeMillis) + 60_000,
     policies,
   });
+  const registered = yield* Schema.decodeUnknownEffect(
+    DirectoryRegistry,
+    strict,
+  )({ ...registry, preparedFor: access });
   const view = (query: typeof DirectoryQuery.Encoded = {}) =>
     Schema.decodeEffect(
       DirectoryQuery,
@@ -353,6 +362,17 @@ test("an expired, revoked or mismatched snapshot cannot enlarge a verified ident
   Effect.runPromise(
     Effect.gen(function* () {
       const { who, registered, access } = yield* session();
+      const other = yield* session(yield* Effect.promise(() => sign("")));
+      expect(
+        yield* projectDirectory(other.who, registered, other.access, {}),
+      ).toEqual(empty);
+      const revised = yield* Schema.decodeEffect(DirectoryAccess)({
+        ...access,
+        revision: 2,
+      });
+      expect(yield* projectDirectory(who, registered, revised, {})).toEqual(
+        empty,
+      );
       const read = (input: typeof DirectoryAccess.Encoded) =>
         Schema.decodeEffect(
           DirectoryAccess,
@@ -389,6 +409,7 @@ test("an expired, revoked or mismatched snapshot cannot enlarge a verified ident
         ).toEqual(empty);
         const other = yield* Schema.decodeUnknownEffect(DirectoryRegistry)({
           ...registry,
+          preparedFor: access,
           ...patch,
         });
         expect(yield* projectDirectory(who, other, access, {})).toEqual(empty);
@@ -514,11 +535,13 @@ test("registration and grant snapshots refuse ambiguous or malformed scope", () 
   const access = {
     organizationId,
     principal: principals.person,
+    revision: 1,
     expires: 1000,
     policies,
   };
   const decode = Schema.decodeUnknownOption(DirectoryAccess, strict);
   for (const patch of [
+    { revision: -1 },
     { expires: 0 },
     { expires: 1.5 },
     { policies: [policy] },
@@ -581,7 +604,12 @@ test("same-project shared roots preserve each grant and allow disjoint sibling p
           ]),
         ],
       });
-      const result = yield* projectDirectory(who, shared, multiple, {});
+      const result = yield* projectDirectory(
+        who,
+        { ...shared, preparedFor: multiple },
+        multiple,
+        {},
+      );
       expect(result.counts.services).toBe(3);
       for (const row of (yield* Schema.encodeEffect(DirectoryView)(result))
         .rows)
@@ -627,6 +655,7 @@ test("the host projects current observation references and drops a revoked verif
       );
       const id = failed.incidents[0]?.id;
       if (!id) return yield* Effect.die("expected incident");
+      let previous: typeof DirectoryRegistry.Type | undefined;
       for (const active of [true, false]) {
         const current = { ...app, verifiers: active ? ["user:check"] : [] };
         const who = yield* actor(owner, current);
@@ -635,14 +664,28 @@ test("the host projects current observation references and drops a revoked verif
           organizationId,
           principal: who.principal,
           expires: (yield* Clock.currentTimeMillis) + 60_000,
+          revision: active ? 1 : 2,
           policies: [current],
         });
         const snapshot = yield* Schema.decodeUnknownEffect(DirectoryRegistry)({
           ...registry,
+          preparedFor: access,
           projects: [
             {
               ...tools,
               services: [
+                {
+                  ...web,
+                  serviceId: "other",
+                  root: "docs",
+                  environments: [
+                    {
+                      ...privateProduction,
+                      incidents: [],
+                      activity: ["second-operation"],
+                    },
+                  ],
+                },
                 {
                   ...web,
                   environments: [
@@ -657,12 +700,37 @@ test("the host projects current observation references and drops a revoked verif
           ],
         });
         const all = yield* projectDirectory(who, snapshot, access, {});
-        expect(all.counts.services).toBe(1);
+        expect(all.counts.services).toBe(2);
+        expect(
+          (yield* projectDirectory(who, snapshot, access, {
+            search: "second-operation",
+          })).rows.map((r) => String(r.serviceId)),
+        ).toEqual(["other"]);
+        if (previous) {
+          expect(
+            yield* projectDirectory(who, previous, access, { search: id }),
+          ).toEqual(empty);
+          expect(
+            yield* projectDirectory(
+              who,
+              previous,
+              {
+                ...access,
+                revision: previous.preparedFor.revision,
+                expires: previous.preparedFor.expires,
+              },
+              {},
+            ),
+          ).toEqual(empty);
+        }
+        previous = snapshot;
         expect(all.counts.incidents).toBe(active ? 1 : 0);
         const found = yield* projectDirectory(who, snapshot, access, {
           search: id,
         });
-        expect(found.counts.services).toBe(active ? 1 : 0);
+        expect(found.rows.map((r) => String(r.serviceId))).toEqual(
+          active ? ["web"] : [],
+        );
       }
     }),
   ));

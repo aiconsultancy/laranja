@@ -58,6 +58,26 @@ const Project = Schema.Struct({
   ),
 );
 
+// Supplied afresh by the trusted host. Expire the whole snapshot at the
+// earliest session or grant expiry. An unscoped policy cannot list a project.
+export const DirectoryAccess = Schema.Struct({
+  organizationId,
+  principal: Principal,
+  revision: Schema.Natural.pipe(Schema.brand("DirectoryPolicyRevision")),
+  expires: Schema.Int.check(
+    Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
+  ).pipe(Schema.brand("DirectoryAccessExpiry")),
+  policies: Schema.Array(Policy),
+}).check(
+  Schema.makeFilter(
+    ({ organizationId, policies }) =>
+      policies.every((p) => p.changeScope?.organizationId === organizationId) &&
+      new Set(policies.map((p) => p.changeScope?.projectId)).size ===
+        policies.length,
+  ),
+);
+const sameAccess = Schema.toEquivalence(DirectoryAccess);
+
 // One trusted organisation registry. A service name is local to a project,
 // and canonical repository roots cannot overlap across projects even via
 // another connection. Supply only current caller-visible incident references
@@ -66,6 +86,7 @@ export const DirectoryRegistry = Schema.Struct({
   organizationId,
   issuer,
   audience,
+  preparedFor: DirectoryAccess,
   projects: Schema.Array(Project),
 }).check(
   Schema.makeFilter(({ projects }) => {
@@ -98,23 +119,6 @@ export const DirectoryRegistry = Schema.Struct({
   }),
 );
 
-// Supplied afresh by the trusted host. Expire the whole snapshot at the
-// earliest session or grant expiry. An unscoped policy cannot list a project.
-export const DirectoryAccess = Schema.Struct({
-  organizationId,
-  principal: Principal,
-  expires: Schema.Int.check(
-    Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
-  ).pipe(Schema.brand("DirectoryAccessExpiry")),
-  policies: Schema.Array(Policy),
-}).check(
-  Schema.makeFilter(
-    ({ organizationId, policies }) =>
-      policies.every((p) => p.changeScope?.organizationId === organizationId) &&
-      new Set(policies.map((p) => p.changeScope?.projectId)).size ===
-        policies.length,
-  ),
-);
 export const DirectoryQuery = Schema.Struct({
   team: Schema.optionalKey(team),
   search: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
@@ -253,6 +257,7 @@ export const projectDirectory = Effect.fn("project.directory")(function* (
     actor.issuer !== registry.issuer ||
     actor.audience !== registry.audience ||
     actor.principal !== access.principal ||
+    !sameAccess(registry.preparedFor, access) ||
     access.organizationId !== registry.organizationId ||
     !actor.sessionActiveAt(now) ||
     !(now < access.expires)
