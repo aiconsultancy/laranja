@@ -64,7 +64,8 @@ const locks = Schema.Struct({
   guidance: Schema.Boolean,
   warningHours: Schema.Boolean,
 });
-// Observe Git and the authoritative journal together at the protected ref move.
+// Only bind a single-parent move from the previous protected tip after a
+// complete tree comparison shows that only the regular settings file changed.
 export const GitSettingsObservation = Schema.Struct({
   source: SourceAlias,
   base: Revision,
@@ -114,8 +115,8 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
-  // Atomically compare settings, the protected move and the current journal
-  // bytes behind this authenticated comparison before recording either result.
+  // Atomically compare settings, the signed intake and protected move, and
+  // this comparison under the snapshot policy against current journal bytes.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,

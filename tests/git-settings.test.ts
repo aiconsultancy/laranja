@@ -268,7 +268,7 @@ test("the approval event must match the exact Change stream and candidate even f
 test("require live grants and a distinct canonical candidate at acceptance", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { incoming, writer } = yield* submitted();
+      const { incoming, writer, refresh } = yield* submitted();
       const { review, proposal, pin } = incoming;
       const { author } = proposal;
       expect(review.reportedBy).not.toBe(author);
@@ -283,29 +283,35 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
           verify(current, yield* Effect.promise(() => sign("reader"))),
         )).phase,
       ).toBe("access");
-      for (const change of [
-        { incoming: { ...incoming, proposal: { ...proposal, author: by } } },
-        { policy: { ...access, runner: by } },
-        { locked: { ...state.locked, warningHours: true } },
-        {
-          policy: {
+      const reviewer = yield* Effect.promise(() => sign("reviewer"));
+      for (const [policy, jwt] of [
+        [{ ...access, runner: by }, owner],
+        [
+          {
             ...access,
             members: access.members.filter((m) => m.principal !== by),
           },
-        },
-      ])
+          owner,
+        ],
+        [{ ...access, verifiers: [author] }, reviewer],
+      ] as const) {
+        const stale = writer({ ...current, policy });
         expect(
-          (yield* Effect.flip(verify({ ...current, ...change }))).phase,
+          (yield* Effect.flip(verifySettingsAcceptance(stale, request(jwt))))
+            .phase,
+        ).toBe("conflict");
+        expect((yield* restart(stale)).rejected).toEqual([]);
+        const fresh = yield* refresh(policy, jwt);
+        const pending = fresh.writer({
+          ...current,
+          policy,
+          incoming: fresh.incoming,
+        });
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(pending, request(jwt))))
+            .phase,
         ).toBe("evidence");
-      const reviewer = yield* Effect.promise(() => sign("reviewer"));
-      expect(
-        (yield* Effect.flip(
-          verify(
-            { ...current, policy: { ...access, verifiers: [author] } },
-            reviewer,
-          ),
-        )).phase,
-      ).toBe("evidence");
+      }
       for (const ref of [
         "HEAD",
         "main",
@@ -431,7 +437,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       };
       const current = { ...initialized, accepted, policy };
       const proposed = yaml.replace("expected: 0", "expected: 1");
-      const { incoming, authorToken, writer } = yield* submitted(
+      const { incoming, authorToken, writer, tree } = yield* submitted(
         proposed.replace("warningHours: 4", "warningHours: 0"),
         current,
       );
@@ -483,10 +489,15 @@ test("recover forward from an unaccepted protected commit using only the last ac
         (yield* Effect.flip(reviewSettingsPatch(host(saved), reviewer, early)))
           .phase,
       ).toBe("conflict");
-      const child = yield* submitted(text, {
-        ...pending,
-        rejected: saved.rejected,
-      });
+      const child = yield* submitted(
+        text,
+        {
+          ...pending,
+          rejected: saved.rejected,
+        },
+        "normal",
+        tree,
+      );
       const recovery = child.writer({
         ...saved,
         head: child.incoming.head,
@@ -544,12 +555,6 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
           incoming: {
             ...incoming,
             pin: { ...incoming.pin, source: accepted.pin.source },
-          },
-        },
-        {
-          incoming: {
-            ...incoming,
-            proposal: { ...incoming.proposal, acceptedHead: state.base },
           },
         },
       ]) {
@@ -619,13 +624,18 @@ test("a session or snapshot can expire during read, review or proposal", () =>
 test("reject a first tip once, even after grant restoration or lost acknowledgement", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { incoming, writer } = yield* submitted();
+      const { incoming, writer, refresh, tree } = yield* submitted();
       const policy = {
         ...access,
         members: access.members.filter((m) => m.principal !== "user:reviewer"),
       };
-      const pending = { ...state, head, incoming, policy };
-      const durable = writer(pending);
+      const fresh = yield* refresh(policy);
+      const durable = fresh.writer({
+        ...state,
+        head,
+        incoming: fresh.incoming,
+        policy,
+      });
       const lost = {
         ...durable,
         recordIfCurrent: (
@@ -650,6 +660,35 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
         (yield* Effect.flip(verifySettingsAcceptance(retry, request()))).phase,
       ).toBe("conflict");
       expect((yield* restart(retry)).accepted).toBeNull();
+      const replacement = yaml.replace("Check navigation.", "Check checkout.");
+      for (const rejected of [saved.rejected, []]) {
+        const previous = { ...state, head, rejected };
+        const child = yield* submitted(replacement, previous, "normal", tree);
+        const tip = {
+          ...previous,
+          head: child.incoming.head,
+          incoming: child.incoming,
+        };
+        // Independent hosts exercise the two outcomes from this same starting state.
+        const blocked = child.writer({
+          ...tip,
+          locked: { ...state.locked, warningHours: true },
+        });
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(blocked, request())))
+            .phase,
+        ).toBe("evidence");
+        expect((yield* restart(blocked)).rejected).toEqual([
+          ...rejected,
+          child.incoming.head,
+        ]);
+        const pending = child.writer(tip);
+        const receipt = yield* verifySettingsAcceptance(pending, request());
+        expect(receipt.base).toBe(incoming.head);
+        expect((yield* acceptedSettings(pending, request())).head).toBe(
+          receipt.head,
+        );
+      }
       expect(
         (yield* Effect.flip(
           proposeSettings(host(initialized), request(), yaml),
@@ -807,5 +846,62 @@ test("a lost acceptance acknowledgement leaves one readable receipt", () =>
       yield* cleanup;
       const result = yield* acceptedSettings(host(saved), request());
       expect(Number(result.effective.revision)).toBe(1);
+    }),
+  ));
+
+test("the protected move requires the actual previous tip, one parent and a single settings diff", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const scenario of [
+        "rewind",
+        "merge",
+        "orphan",
+        "addition",
+        "deletion",
+        "mode",
+        "unchanged",
+      ] as const) {
+        const failure = yield* Effect.flip(submitted(yaml, state, scenario));
+        if (!("phase" in failure))
+          return yield* Effect.die("Expected a tree refusal");
+        expect(failure.phase).toBe("tree");
+      }
+    }),
+  ));
+
+test("even a genuine approval cannot substitute a different Admin's intake", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { incoming, writer } = yield* submitted(
+        yaml,
+        state,
+        "other-intake",
+      );
+      expect(incoming.review.candidates[0].approvalStatus).toBe("current");
+      expect(incoming.proposal.author).toBe(incoming.review.reportedBy);
+      const initial = { ...state, head, incoming };
+      const pending = writer(initial);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+          .phase,
+      ).toBe("conflict");
+      expect(pending.current()).toBe(initial);
+    }),
+  ));
+
+test("an unrelated candidate removal preserves the original pre-move approval on refresh", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { incoming, retireOther } = yield* submitted();
+      const { review, writer } = yield* retireOther;
+      expect(review.sequence).toBeGreaterThan(incoming.sequenceAtMove);
+      const pending = writer({
+        ...state,
+        head,
+        incoming: { ...incoming, review },
+      });
+      const receipt = yield* verifySettingsAcceptance(pending, request());
+      expect(receipt.approvalSequence).toBe(incoming.approvalSequence);
+      expect(receipt.review.review).toBe(review.review);
     }),
   ));
