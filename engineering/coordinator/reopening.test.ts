@@ -263,6 +263,22 @@ test.each(["same approval", "backup order"])(
             : admitted,
         );
         expect(attempts(settled)).toBeUndefined();
+        // Inspect through the original order even if the backup reopened R2.
+        yield* site.pinReceipt(restorePaused);
+        const beforeRead = yield* snapshot;
+        const read = yield* site.readReceipt(operator, pin);
+        expect(read.status).toBe(200);
+        const winner = yield* decodeRecord(reopening(settled));
+        expect(yield* Effect.promise<unknown>(() => read.json())).toEqual({
+          order: pin,
+          approvedAt: (yield* decodeRecord(admitted)).approvedAt,
+          receipt: settled.storage["handover:receipt:" + restorePaused.epoch],
+          reopening: {
+            _tag: "Confirmed",
+            stamp: order + ":" + winner.approvedAt,
+          },
+        });
+        expect(yield* snapshot).toEqual(beforeRead);
       }),
     ),
   30_000,

@@ -46,13 +46,23 @@ const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
 // a write here, even if a stamp is visible on the live object.
 const sameTarget = Schema.toEquivalence(Target);
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
 export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
-  { instruction, target }: Approval["order"],
+  execution: Approval,
 ) {
-  const matches = ({ order }: Approval) =>
-    sameInstruction(order.instruction, instruction) &&
-    sameTarget(order.target, target);
+  // A renewed approval can change time, and a backup can have a different
+  // order. One digest must always identify the same complete order.
+  const orders = new Map([[execution.digest, execution.order]]);
+  const matches = ({ digest, order }: Approval) => {
+    const known = orders.get(digest);
+    if (known) return sameOrder(known, order);
+    orders.set(digest, order);
+    return (
+      sameInstruction(order.instruction, execution.order.instruction) &&
+      sameTarget(order.target, execution.order.target)
+    );
+  };
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
   if (saved !== undefined) {

@@ -96,6 +96,17 @@ test(
         expect((yield* readReceipt(operator, pin)).status).toBe(409);
         expect((yield* readReceipt(operator, restored, "{}")).status).toBe(400);
         expect(yield* snapshot).toEqual(before);
+        yield* configure({
+          ...staffed,
+          policy: {
+            ...staffed.policy,
+            grants: staffed.policy.grants.map((grant) => ({
+              ...grant,
+              production: "Viewer",
+            })),
+          },
+        });
+        expect((yield* readReceipt(operator, restored)).status).toBe(403);
         yield* configure({ ...staffed, revoked: [operator] });
         expect((yield* readReceipt(operator, restored)).status).toBe(403);
         yield* configure({
@@ -142,7 +153,7 @@ test(
         expect(transitionReceipt(values, instruction)).toBeUndefined();
         const records = new Map<string, unknown>();
         const refused = Effect.gen(function* () {
-          const error = yield* Effect.flip(reopeningRecord(records, order));
+          const error = yield* Effect.flip(reopeningRecord(records, approval));
           expect(error.status).toBe(409);
         });
         records.set("handover:reopening-attempts", {
@@ -162,6 +173,42 @@ test(
           order: { ...order, target: site.applied },
         });
         yield* refused;
+        // The same digest cannot represent two nominations, even in attempts
+        // attributed to a different order than the one that closed SQLite.
+        records.set("handover:reopening", {
+          ...approval,
+          order: { ...order, operator: requester },
+        });
+        yield* refused;
+        records.delete("handover:reopening");
+        const changed = { ...approval, order: { ...order, approval: covered } };
+        records.set("handover:reopening-attempts", {
+          fence: "v",
+          approvals: [changed],
+        });
+        yield* refused;
+        const other = yield* site.stage(restorePaused, covered);
+        const first = { ...changed, digest: other };
+        const second = {
+          ...first,
+          approvedAt: first.approvedAt + 1,
+          order: {
+            ...first.order,
+            approval: { ...covered, requester: operator },
+          },
+        };
+        records.set("handover:reopening-attempts", {
+          fence: "v",
+          approvals: [first, second],
+        });
+        yield* refused;
+        records.set("handover:reopening-attempts", {
+          fence: "v",
+          approvals: [first, { ...first, approvedAt: first.approvedAt + 1 }],
+        });
+        expect((yield* reopeningRecord(records, approval))._tag).toBe(
+          "Unconfirmed",
+        );
       }),
     ),
   30_000,

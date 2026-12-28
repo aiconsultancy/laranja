@@ -290,16 +290,17 @@ digest of the order that reopened the pilot.
 No order can reopen a replaced fence. That needs a manual write, approved by
 somebody other than the person who makes it.
 
-1. Confirm that SQLite holds the Restore receipt and that the coordinator is no
-   longer the writer.
-2. Account for every held, failed or timed-out pilot release or fence write.
-   This write can bring back an ETag that a delayed one still expects.
+1. Confirm that SQLite holds the Restore receipt and blocks new coordinator releases.
+2. Account for every held, failed or timed-out pilot release, fence write and
+   Restore attempt. A manual write can bring back an ETag that a delayed one
+   still expects.
 3. Choose the pointer whose generation, release digest and evidence match both
    the provider and the latest verified release. It is the one inside the
    current fence or, if the pilot has published nothing since Restore, the one
-   in the Restore receipt. Prove that from the saved R2 objects and write
-   history. A missing stamp proves nothing. If neither pointer matches or the
-   history is unclear, leave the pilot fenced and escalate.
+   in the Restore receipt. Prove that from independently saved object copies,
+   metadata and operator records. Do not assume R2 retains earlier versions.
+   A missing stamp proves nothing. If neither pointer matches or the history
+   is unclear, leave the pilot fenced and escalate.
 4. Write that pointer as compact JSON followed by one newline, with `If-Match`
    set to the current fence’s ETag. If R2 refuses, stop.
 
@@ -333,9 +334,15 @@ Hold releases, close the approval and execution relays and drain outstanding
 requests. Retain every original order and its digest, including orders naming a
 backup approver. To inspect Pause, Activate or Restore, copy the exact order
 that committed the SQLite transition to `<scope>/handover-receipt` in CONTROL.
-Record the object version and remove only that version afterwards. Never
-restore an executable order to `<scope>/handover` just to read a receipt.
+If the committing order is uncertain, inspect the retained copies for that
+step one at a time. A 409 is inconclusive, even if another order succeeded.
+Never restore an executable order to `<scope>/handover` just to inspect it.
 For Import use the [separate check](#check-an-uncertain-import).
+
+Keep exclusive control of the inspection key from creation through cleanup.
+Create it only if absent, record its version and check the version again
+before deleting it. A check followed by a delete is not atomic. If the
+version changes or exclusive control is lost, stop without deleting it.
 
 The original nominated operator needs a current direct production Admin grant
 and their own Access login. Through the private TrustedHost binding for that
@@ -347,13 +354,15 @@ again before returning. It neither needs nor renews an approval.
 
 Compare the returned order digest, approval time, instruction, epoch, phase
 and pointer with your records. Pause and Activate receipts may be historical.
-A Restore receipt must match the current SQLite gate in phase `restored`.
-This proves that the coordinator stopped writing. Check R2 separately.
+The coordinator checks the chain of SQLite receipts up to the current gate.
+A Restore receipt requires the gate to be `restored`, which blocks new
+coordinator releases. An earlier R2 write can still land late, even if the
+fence looks unchanged. Account for outstanding writes and check R2 separately.
 
 | Restore `reopening` | What SQLite recorded |
 | --- | --- |
 | `NoRecord` | No saved attempt or confirmation. The R2 outcome is unknown. |
-| `Unconfirmed` | The original fence version and every attempted approval stamp. Compare them with R2 metadata and write history. Reading never confirms a write. |
+| `Unconfirmed` | The original fence version and every attempted approval stamp. Compare them with saved R2 metadata and operator records. Reading never confirms a write. |
 | `Confirmed` | The stamp that reopened the pilot. Confirmation removes the attempts. Later writes may have changed R2. |
 
 Each stamp is the order digest, a colon and the approval time in Unix

@@ -18,6 +18,7 @@ import {
   HandoverInstruction,
   HandoverPermit,
   permits,
+  transitionReceipt,
 } from "./handover.ts";
 import { snapshot } from "./snapshot.ts";
 
@@ -200,6 +201,35 @@ test("each epoch enables at most one writer and historical receipts never reopen
       expect(kv.get("count")).toBe(5);
     }),
   ));
+
+test("historical receipts require a continuous legal history through the current gate", () => {
+  const kv = imported();
+  expect(handover(kv, pause).ok).toBe(true);
+  expect(handover(kv, activate).ok).toBe(true);
+  expect(handover(kv, restore).ok).toBe(true);
+  expect(transitionReceipt(kv, activate)).toBeDefined();
+  const gate = kv.get("handover:fence");
+  for (const [phase, epoch] of [
+    ["paused", 4],
+    ["restored", 5],
+    ["active", 3],
+    ["imported", 4],
+  ]) {
+    kv.put("handover:fence", { scope, phase, epoch, pointer: legacy });
+    expect(transitionReceipt(kv, activate)).toBeUndefined();
+  }
+  kv.put("handover:fence", gate);
+  const terminal = kv.get("handover:receipt:3");
+  const impossible = { scope, phase: "paused", epoch: 4, pointer: legacy };
+  kv.put("handover:receipt:3", { instruction: restore, fence: impossible });
+  kv.put("handover:fence", impossible);
+  expect(transitionReceipt(kv, activate)).toBeUndefined();
+  kv.put("handover:fence", gate);
+  kv.put("handover:receipt:3", terminal);
+  kv.delete("handover:receipt:2");
+  expect(transitionReceipt(kv, pause)).toBeUndefined();
+  expect(transitionReceipt(kv, restore)).toBeUndefined();
+});
 
 test("pause and restore wait for idle state and a reconciled verified switch", () => {
   const kv = imported();

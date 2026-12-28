@@ -215,7 +215,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     return conflict();
   const reopening =
     instruction._tag === "Restore"
-      ? yield* reopeningRecord(kv, execution.order)
+      ? yield* reopeningRecord(kv, execution)
       : undefined;
   yield* recheck;
   return Response.json(

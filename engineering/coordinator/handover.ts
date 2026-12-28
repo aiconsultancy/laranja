@@ -144,47 +144,67 @@ function changePhase(
   return undefined;
 }
 
+const receiptKey = (slot: "import" | typeof Epoch.Type) =>
+  "handover:receipt:" + slot;
 const receiptSlot = (instruction: typeof HandoverInstruction.Type) =>
-  "handover:receipt:" +
-  (instruction._tag === "Import" ? "import" : instruction.epoch);
+  receiptKey(instruction._tag === "Import" ? "import" : instruction.epoch);
 
-// A historical receipt can describe an earlier phase. Restore is terminal,
-// so its receipt must still match the gate before a manual recovery.
 const sameFence = Schema.toEquivalence(Fence);
-const phaseAfter = {
-  Pause: "paused",
-  Activate: "active",
-  Restore: "restored",
-} as const;
+function follows(
+  before: typeof Fence.Type,
+  { instruction, fence }: typeof Receipt.Type,
+) {
+  if (
+    instruction._tag === "Import" ||
+    instruction.scope !== before.scope ||
+    fence.scope !== before.scope ||
+    instruction.epoch !== before.epoch ||
+    fence.epoch !== before.epoch + 1 ||
+    fence.phase !== changePhase(before.phase, instruction._tag)
+  )
+    return false;
+  // Only an active coordinator could have advanced the release.
+  return (
+    samePointer(before.pointer, fence.pointer) ||
+    (before.phase === "active" &&
+      fence.pointer.generation > before.pointer.generation)
+  );
+}
+
+// A historical receipt needs an unbroken path to today's gate. Walk only
+// the four possible slots, even if a damaged record claims a later epoch.
 export function transitionReceipt(
   kv: Pick<Store, "get">,
   instruction: Exclude<typeof HandoverInstruction.Type, { _tag: "Import" }>,
 ) {
   const current = readFence(kv);
-  const receipt = Option.getOrUndefined(
-    decodeReceipt(kv.get(receiptSlot(instruction))),
+  const start = Option.getOrUndefined(
+    decodeReceipt(kv.get(receiptKey("import"))),
   );
+  if (!current || start?.instruction._tag !== "Import") return undefined;
+  const { scope, original, expected } = start.instruction;
+  let previous = start.fence;
   if (
-    !receipt ||
-    !current ||
-    !sameInstruction(instruction, receipt.instruction)
+    scope !== instruction.scope ||
+    previous.scope !== scope ||
+    previous.phase !== "imported" ||
+    previous.epoch !== 1 ||
+    original.current === null ||
+    !samePointer(original, expected) ||
+    !samePointer(previous.pointer, original)
   )
     return undefined;
-  const { fence } = receipt;
-  if (
-    fence.scope !== instruction.scope ||
-    current.scope !== instruction.scope ||
-    fence.epoch !== instruction.epoch + 1 ||
-    fence.phase !== phaseAfter[instruction._tag] ||
-    current.epoch < fence.epoch
-  )
-    return undefined;
-  if (
-    (instruction._tag === "Restore" || current.epoch === fence.epoch) &&
-    !sameFence(current, fence)
-  )
-    return undefined;
-  return receipt;
+  let match: typeof Receipt.Type | undefined;
+  for (const epoch of [1, 2, 3]) {
+    const saved = kv.get(receiptKey(Epoch.make(epoch)));
+    if (saved === undefined) continue;
+    const receipt = Option.getOrUndefined(decodeReceipt(saved));
+    if (!receipt || previous.epoch !== epoch || !follows(previous, receipt))
+      return undefined;
+    if (sameInstruction(instruction, receipt.instruction)) match = receipt;
+    previous = receipt.fence;
+  }
+  return sameFence(previous, current) ? match : undefined;
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.
