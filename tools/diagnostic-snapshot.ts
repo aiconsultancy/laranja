@@ -4,9 +4,15 @@ import process from "node:process";
 import { stdin, stdout, write } from "bun";
 import { Effect, Option, Schema } from "effect";
 
-import { EnvironmentInput } from "../src/hosts/environment-contract.ts";
-import { ChangeScope } from "../src/preview-plan/index.ts";
-import { Generation, Receipt } from "../src/release/index.ts";
+import {
+  abnormalTermination,
+  Release,
+  Role,
+  Scope,
+  Termination,
+  Timestamp,
+} from "../src/hosts/diagnostic-contract.ts";
+export { Release, Scope, Timestamp };
 
 export const limits = {
   inputBytes: 65_536,
@@ -18,23 +24,6 @@ export const limits = {
   stdinMs: 5_000,
 } as const;
 
-const ServiceId = Schema.String.check(
-  Schema.isPattern(/^[a-z][a-z0-9-]{0,31}$/),
-).pipe(Schema.brand("DiagnosticServiceId"));
-
-export const Scope = Schema.Struct({
-  ...ChangeScope.fields,
-  serviceId: ServiceId,
-  environment: Schema.Literals(["production", "staging", "preview"]),
-  operation: EnvironmentInput.fields.operation,
-});
-export const Release = Schema.Struct({
-  generation: Generation.check(Schema.isGreaterThan(0)),
-  artifactDigest: Receipt.fields.artifactDigest,
-});
-export const Timestamp = Schema.Int.check(
-  Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
-).pipe(Schema.brand("DiagnosticTimestamp"));
 const sourceNames = [
   "routes",
   "currentLog",
@@ -79,14 +68,10 @@ const Source = Schema.Union([
   }),
 ]);
 const recordFields = { scope: Scope, release: Release, at: Timestamp };
-const Role = Schema.Literals(["candidate", "serving"]);
 const workloadFields = { ...recordFields, role: Schema.optionalKey(Role) };
 const LogLevel = Schema.Literals(["info", "warn", "error", "fatal"]);
 const setting = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1_000_000 })),
-);
-const exitCode = Schema.Int.check(
-  Schema.isBetween({ minimum: 0, maximum: 255 }),
 );
 const status = Schema.Int.check(
   Schema.isBetween({ minimum: 100, maximum: 599 }),
@@ -137,7 +122,7 @@ const RecordSchema = Schema.Union([
     record: Schema.Struct({
       ...workloadFields,
       reason: Schema.Literals(["OOMKilled", "Error", "BackOff", "Evicted"]),
-      exitCode: Schema.NullOr(exitCode),
+      exitCode: Schema.NullOr(Termination.fields.exitCode),
     }),
   }),
   Schema.Struct({
@@ -153,9 +138,7 @@ const RecordSchema = Schema.Union([
     source: Schema.Literal("terminations"),
     record: Schema.Struct({
       ...workloadFields,
-      reason: Schema.Literals(["OOMKilled", "Error", "Evicted", "Completed"]),
-      exitCode,
-      restarts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+      ...Termination.fields,
     }),
   }),
   Schema.Struct({
@@ -295,7 +278,7 @@ function project(entry: typeof RecordSchema.Type) {
       const { reason, exitCode, restarts } = entry.record;
       return {
         signal: { kind: "termination", reason, exitCode, restarts },
-        failed: reason !== "Completed" || exitCode !== 0,
+        failed: abnormalTermination(entry.record),
       } as const;
     }
     case "peaks": {
