@@ -228,6 +228,44 @@ function project(entry: typeof RecordSchema.Type) {
 }
 
 type Signal = ReturnType<typeof project>["signal"];
+type RouteSample = Pick<
+  Extract<Signal, { kind: "route" }>,
+  "status" | "outcome"
+> & {
+  readonly at: typeof Timestamp.Type;
+};
+type RouteReading =
+  | RouteSample
+  | { readonly at: typeof Timestamp.Type; readonly outcome: "conflicting" };
+
+/** A definite HTTP error or a typed 2xx result is evidence about this route only. */
+function reliableRoute(sample: RouteReading) {
+  if (sample.outcome === "conflicting" || sample.status === null) return false;
+  return (
+    sample.status >= 400 ||
+    (sample.status >= 200 &&
+      sample.status < 300 &&
+      sample.outcome !== "unknown")
+  );
+}
+
+function summarizeRoute(samples: ReadonlyArray<RouteSample>) {
+  const times = new Map<typeof Timestamp.Type, RouteReading>();
+  for (const sample of samples) {
+    const prior = times.get(sample.at);
+    if (!prior) times.set(sample.at, sample);
+    else if (prior.outcome !== sample.outcome || prior.status !== sample.status)
+      times.set(sample.at, { at: sample.at, outcome: "conflicting" });
+  }
+  const ordered = [...times.values()].toSorted((a, b) => a.at - b.at);
+  return {
+    count: samples.length,
+    first: ordered.at(0) ?? null,
+    latest: ordered.at(-1) ?? null,
+    lastReliable: ordered.findLast(reliableRoute) ?? null,
+  };
+}
+
 interface Observation {
   readonly source: SourceName;
   readonly role: typeof Role.Type;
@@ -265,6 +303,10 @@ function summarize(document: unknown) {
   const { scope, candidate, serving, capturedAt, sources } = decoded.value;
   const sharedRelease = serving && sameRelease(candidate, serving);
   const groups = new Map<string, Observation>();
+  const samples: Record<typeof Role.Type, RouteSample[]> = {
+    candidate: [],
+    serving: [],
+  };
   const unavailableSources: Array<{ source: SourceName; reason: Gap }> = [];
   const omissions = {
     malformed: 0,
@@ -309,6 +351,10 @@ function summarize(document: unknown) {
       }
       const role = observedRole ?? "candidate";
       const { signal, failed } = project(entry);
+      if (signal.kind === "route") {
+        const { status, outcome } = signal;
+        samples[role].push({ at, status, outcome });
+      }
       if (signal.kind === "log" && signal.signature === "oversized") {
         omissions.oversizedLogs += 1;
       }
@@ -384,6 +430,10 @@ function summarize(document: unknown) {
     serving: serving ?? null,
     capturedAt,
     firstFailure: firstFailure ?? null,
+    routeHistory: {
+      candidate: summarizeRoute(samples.candidate),
+      serving: serving ? summarizeRoute(samples.serving) : null,
+    },
     observations,
     possibleCauses: [...possibleCauses],
     unavailableSources,

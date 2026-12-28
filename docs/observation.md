@@ -52,6 +52,12 @@ The observation response contains the ten most recent incidents for this project
 
 One conditional write to the R2 journal under `observation-journals/` retains observations and incidents within the same project and Access application. The gateway checks the release immediately before writing. A failed generation check or conditional write leaves the committed evidence intact. If production advances after a measurement is accepted, the reply shows the new generation and the accepted sample remains in the previous generation’s evidence. If the reply is unavailable, reload before submitting another probe. Keep that prefix separate from temporary preview expiry rules. The previous `observations/` prefix held 60-second samples. After upgrading, run a fresh probe with the matching CLI and gateway release. This check is advisory. Recovery and traffic changes require the separate release controls.
 
+## Review an offline failure snapshot
+
+Run `bun tools/diagnostic-snapshot.ts < input.json` with a scoped [fixture](../tests/diagnostic-snapshot.test.ts). Read `routeHistory.candidate` and `routeHistory.serving` separately, even when both share the same release. Each summary keeps the first and latest samples by measurement time, the count of accepted records including repeats, and the last reliable sample. These survive the 24-group limit on detailed observations. An absent serving release has a null history. An expected route with no accepted records has a zero count and null samples.
+
+A 4xx or 5xx records an HTTP error. A 2xx needs an explicit success or failure to count as reliable. If records disagree at one timestamp, that reading is `conflicting`. An inconclusive or conflicting reading leaves earlier reliable evidence intact. The summary covers one input document and retains only timestamps, statuses and outcomes for each route. It cannot certify current health, establish customer impact or authorise recovery.
+
 ## Production release evidence
 
 A [coordinator observer](../engineering/coordinator/README.md#independent-production-observation) uses a separate service identity with no team grants, verifier role or runner role. The gateway returns `X-Laranja-Generation` on production HTML and stylesheet responses, including an absent optional stylesheet. The external probe checks this value on both responses before comparing the bundle digest. This distinguishes a rollback from an older route serving the same content. Preview URLs omit the header. The dashboard’s project check remains separate and cannot settle a release.
