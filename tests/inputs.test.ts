@@ -303,3 +303,30 @@ test("changes confined to a linked repository count without following the link",
     after: dependency,
   });
 });
+
+test("accept 16 repositories with 64 distinct selected paths each", async () => {
+  const paths = [
+    pin.root,
+    ...Array.from({ length: 63 }, (_, i) => "folder-" + String(i)),
+  ];
+  const rest = Array.from({ length: 15 }, (_, i) => ({
+    ...common,
+    paths,
+    source: { ...common.source, repositoryId: "repo-" + String(i) },
+  }));
+  const rows = Object.fromEntries(paths.map((path) => [path + "/item", blob]));
+  const plan = await Effect.runPromise(
+    planInputs(
+      { pin, contributions: [{ ...primary, paths }, ...rest] },
+      (input) =>
+        Effect.succeed({
+          source: input.source,
+          base: tree(input.base, rows),
+          head: tree(input.revision, rows),
+        }),
+    ),
+  );
+  expect(plan.contributions).toHaveLength(16);
+  for (const entry of plan.contributions) expect(entry.files).toHaveLength(64);
+  expect(plan.changed).toBe(false);
+});
