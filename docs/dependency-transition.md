@@ -22,7 +22,7 @@ The list of coordinator modules is compiled into the builder, so an older one ca
 )
 ~~~
 
-The pilot’s `moduleDigest` and `cliDigest` in the plan must match the receipt printed above it. They differ only if the revision also changes the build image or commands. In that case run `build-self` with the verified new CLI and compare with that receipt instead. A verifier accepts only the image it was built with, so a revision that changes the image also needs a separately reviewed verifier before you can rely on its archive.
+The pilot’s `moduleDigest` and `cliDigest` in the plan must match the receipt printed above it. They differ only if the revision also changes the build image or commands. In that case run `build-self` with the verified new CLI and compare with that receipt instead. A verifier accepts only the build image pinned in its own source, so a revision that changes the image also needs a separately reviewed verifier before you can rely on its archive.
 
 The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The builder rejects missing coordinator sources and any export other than `TrustedHost`. Keep both profiles under the private archive, separate from the watcher's live store.
 
@@ -42,7 +42,7 @@ approved_digest=SEPARATELY_APPROVED_DIGEST
 laranja verify-recovery "$archive" "$approved_digest"
 ~~~
 
-This rechecks the plan and all four archived artefacts without Git, Docker, sign-in or a provider call. If the candidate archive has been lost, explicitly use the narrower check.
+This rechecks the plan and all four archived artefacts without Git, Docker, sign-in or a provider call. If the candidate archive has been lost, set both variables as above and explicitly use the narrower check.
 
 ~~~bash
 laranja verify-recovery "$archive" "$approved_digest" --pilot-only
