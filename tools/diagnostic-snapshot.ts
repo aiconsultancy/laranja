@@ -525,10 +525,25 @@ function summarize(document: unknown) {
   const servingRoute = routes.find(
     ({ signal }) => signal.kind === "route" && signal.route === "serving",
   );
+  const possibleCauses = new Map<
+    NonNullable<ReturnType<typeof possibleCause>>,
+    Observation
+  >();
+  if (firstFailure) {
+    for (const evidence of ordered) {
+      if (evidence.firstAt > firstFailure.firstAt) break;
+      if (evidence.role !== "candidate") continue;
+      const cause = possibleCause(evidence.signal);
+      if (cause && !possibleCauses.has(cause))
+        possibleCauses.set(cause, evidence);
+    }
+  }
+
   const priority = [
     candidateRoute,
     servingRoute,
     firstFailure,
+    ...(ordered.length > limits.observations ? possibleCauses.values() : []),
     ...failures,
     ...ordered,
   ];
@@ -545,19 +560,6 @@ function summarize(document: unknown) {
     missingRoutes.length === 0 &&
     omittedObservations === 0 &&
     Object.values(omissions).every((count) => count === 0);
-  const possibleCauses = new Set<
-    NonNullable<ReturnType<typeof possibleCause>>
-  >();
-  if (firstFailure) {
-    for (const evidence of ordered) {
-      if (evidence.firstAt > firstFailure.firstAt) break;
-      if (evidence.role !== "candidate" || !observations.includes(evidence))
-        continue;
-      const cause = possibleCause(evidence.signal);
-      if (cause) possibleCauses.add(cause);
-    }
-  }
-
   return {
     version: 1,
     capture: complete ? "complete" : "partial",
@@ -572,7 +574,7 @@ function summarize(document: unknown) {
       serving: serving ? summarizeRoute(samples.serving) : null,
     },
     observations,
-    possibleCauses: [...possibleCauses],
+    possibleCauses: [...possibleCauses.keys()],
     unavailableSources,
     missingRoutes,
     omissions,

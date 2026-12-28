@@ -423,3 +423,47 @@ test("an interrupted source does not discard a sibling memory error", async () =
     possibleCauses: ["memory-exhaustion"],
   });
 });
+
+test("the detail cap preserves configuration and memory evidence during a crash loop", async () => {
+  for (const delay of [0, 1]) {
+    const input = {
+      ...evidence,
+      currentLog: [],
+      previousLog: [],
+      terminations: [],
+      events: Array.from({ length: 10 }, (_, exitCode) => ({
+        ...point,
+        reason: "Error",
+        exitCode,
+      })),
+      workerErrors: [{ ...point, category: "memory-limit" }],
+      traces: Array.from({ length: 18 }, (_, durationMs) => ({
+        ...point,
+        at: point.at + delay,
+        span: "handler",
+        durationMs,
+        outcome: "failure",
+      })),
+    };
+    const result = await run((_, source) =>
+      Effect.succeed(JSON.stringify(input[source])),
+    );
+    expect(result).toMatchObject({
+      capture: "partial",
+      possibleCauses: ["configuration-change", "memory-exhaustion"],
+      unavailableSources: [],
+      omittedObservations: 9,
+    });
+    if (result.capture === "rejected")
+      throw new Error("expected a bounded snapshot");
+    expect(result.observations).toHaveLength(limits.observations);
+    const sources = result.observations.map((row) => row.source);
+    for (const name of [
+      "workerErrors",
+      "configuration",
+      "routes",
+      "events",
+    ] as const)
+      expect(sources).toContain(name);
+  }
+});
