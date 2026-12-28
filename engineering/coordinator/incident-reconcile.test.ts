@@ -52,7 +52,11 @@ const operator = Effect.fnUntraced(function* (
       method: "POST",
       headers: { "Cf-Access-Jwt-Assertion": token },
     });
-  const login = auth(yield* recipientToken(human));
+  const login = auth(
+    yield* recipientToken(human).pipe(
+      Effect.provideService(Clock.Clock, clock),
+    ),
+  );
   const resolve = () => recovery;
   const run = (
     current: () => unknown = resolve,
@@ -265,5 +269,68 @@ test("conflicting IDs cannot partially import a journal and a failed readback ro
       store.transactionSync(() => store.kv.put("pending", true));
       expect(yield* run(undefined, empty)).toBe("denied");
       expect(rebuildSignedIncident(empty, owner, subject)).toBe("missing");
+    }).pipe(Effect.scoped),
+  ));
+
+test("restored targets cannot reuse a signed incident across different applied receipts", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      const { submit, store, local, run, sample, recovery, subject, inbox } =
+        yield* operator(external, db);
+      const { registration, appliedAt } = recovery;
+      const { target } = registration;
+      const current = () => ({ ...recovery, replacedAt: null });
+      expect(yield* submit(store, undefined, sample("offline"))).toBe(
+        "recorded",
+      );
+      for (const patch of [
+        { id: hash("other-plan") },
+        { evidence: hash("other-proof") },
+        {},
+      ]) {
+        using restored = new Database();
+        const into = storage(restored);
+        const other = { ...target, plan: { ...target.plan, ...patch } };
+        into.transactionSync(() => {
+          into.kv.put("applied", other);
+          into.kv.put(
+            "appliedAt",
+            Object.keys(patch).length ? appliedAt : appliedAt - 1,
+          );
+        });
+        expect(
+          yield* submit(
+            into,
+            () => ({ ...registration, target: other }),
+            sample("other"),
+          ),
+        ).toBe("recorded");
+        into.transactionSync(() => {
+          into.kv.put("applied", target);
+          into.kv.put("appliedAt", appliedAt);
+        });
+        const before = into.writes();
+        expect(yield* submit(into, undefined, sample("another"))).toBe(
+          "conflict",
+        );
+        expect(yield* run(current, into)).toBe("denied");
+        expect(into.writes()).toBe(before);
+      }
+      expect(yield* run(current)).toBe("recorded");
+      const imported = rebuildSignedIncident(local, owner, subject);
+      if (typeof imported === "string")
+        return yield* Effect.die("expected incident");
+      local.transactionSync(() =>
+        local.kv.put("signed-incident:" + imported.id, {
+          subject,
+          samples: [imported.first],
+        }),
+      );
+      expect(yield* run(current)).toBe("denied");
+      expect(
+        (yield* Effect.flip(inbox(imported.id, { action: "poll" }))).status,
+      ).toBe(403);
     }).pipe(Effect.scoped),
   ));

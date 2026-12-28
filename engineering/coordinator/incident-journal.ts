@@ -67,7 +67,10 @@ const SignedSample = Schema.Struct({
   Schema.makeFilter(({ role }) => role === "serving"),
 );
 const SavedSample = Schema.Union([SignedSample, Sample]);
+const Receipt = Schema.Struct({ target: Target, appliedAt: Timestamp });
+const sameReceipt = Schema.toEquivalence(Receipt);
 const Journal = Schema.Struct({
+  receipt: Schema.optionalKey(Receipt),
   subject: Subject,
   samples: Schema.NonEmptyArray(SavedSample).check(
     Schema.isMaxLength(maxSamples),
@@ -134,6 +137,7 @@ function load(
   if (
     Option.isNone(saved) ||
     !sameSubject(subject, saved.value.subject) ||
+    signed !== (saved.value.receipt !== undefined) ||
     saved.value.samples.some((sample) => sourceOf(sample) !== source)
   )
     return "corrupt";
@@ -183,21 +187,24 @@ export function recordFailure(
   if (!sameSubject(expected, subject) || role !== sample.role)
     return "mismatch";
   return storage.transactionSync(() =>
-    append("unsigned", storage, owner, subject, sample),
+    append(undefined, storage, owner, subject, sample),
   );
 }
 
 function append(
-  source: Source,
+  receipt: typeof Receipt.Type | undefined,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
   sample: typeof SavedSample.Type,
 ) {
+  const source = receipt ? "signed" : "unsigned";
   if (sourceOf(sample) !== source) return "invalid";
   const loaded = load(source, storage, owner, subject);
   if (typeof loaded === "string") return loaded;
   const { saved, key, id } = loaded;
+  if (receipt && saved?.receipt && !sameReceipt(receipt, saved.receipt))
+    return "conflict";
   const previous = saved?.samples.find((entry) => entry.id === sample.id);
   if (previous) {
     const identical =
@@ -208,6 +215,7 @@ function append(
   }
   if (saved && saved.samples.length >= maxSamples) return "full";
   const next: Journal = {
+    ...(receipt && { receipt }),
     subject,
     samples: saved ? [...saved.samples, sample] : [sample],
   };
@@ -267,7 +275,7 @@ function freshApplication(
 ) {
   const applied = decodeTarget(kv.get("applied"));
   const since = kv.get("appliedAt");
-  return (
+  if (
     Option.isSome(applied) &&
     sameTarget(target, applied.value) &&
     kv.get("pending") === undefined &&
@@ -275,7 +283,9 @@ function freshApplication(
     since <= at &&
     at <= now &&
     now - at <= 30_000
-  );
+  )
+    return { target, appliedAt: since };
+  return undefined;
 }
 
 // Only the registered observer can submit evidence for an acknowledged
@@ -328,8 +338,9 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
       !grant(rules, principal, "Observe", target, now)
     )
       return "denied";
-    if (!freshApplication(storage.kv, target, sample.at, now)) return "denied";
-    const result = append("signed", storage, owner, expected, {
+    const receipt = freshApplication(storage.kv, target, sample.at, now);
+    if (!receipt) return "denied";
+    const result = append(receipt, storage, owner, expected, {
       ...sample,
       reporter: {
         principal,
@@ -352,7 +363,13 @@ export function visibleSummary(
   const subject = servingSubject(owner, registration);
   if (!subject) return;
   const loaded = load("signed", storage, owner, subject);
-  if (typeof loaded === "string" || !loaded.saved) return;
+  if (
+    typeof loaded === "string" ||
+    !loaded.saved?.receipt ||
+    !sameTarget(registration.target, loaded.saved.receipt.target)
+  )
+    return;
+  const { appliedAt } = loaded.saved.receipt;
   const { rules, target } = registration;
   const { issuer, audience } = rules.policy;
   const now = clock.currentTimeMillisUnsafe();
@@ -369,6 +386,7 @@ export function visibleSummary(
     !loaded.saved.samples.every(
       (s) =>
         "reporter" in s &&
+        appliedAt <= s.at &&
         s.at <= now &&
         s.reporter.principal === rules.observer &&
         s.reporter.issuer === issuer &&
@@ -420,6 +438,7 @@ function admittedHistory(
   if (retained.saved) {
     const summary = visibleSummary(storage, owner, registration, clock);
     if (
+      retained.saved.receipt?.appliedAt !== appliedAt ||
       !summary ||
       summary.firstAt < appliedAt ||
       (replacedAt !== null && summary.latestAt >= replacedAt)
@@ -448,7 +467,7 @@ function mergeSamples(source: Journal, destination: Journal | undefined) {
       samples.push(sample);
     }
   }
-  return { subject: destination.subject, samples };
+  return { ...destination, samples };
 }
 
 function retainedTarget(
