@@ -126,7 +126,9 @@ const trustedNow = Effect.gen(function* () {
   return typeof result === "number" ? result : yield* result;
 });
 
-// Submit exactly once before returning. No deferred submission or internal
+// Finish preparation, then call guard once at the actual submission point.
+// If false, return undefined without writing. If true, immediately submit
+// exactly once before returning. No deferred submission or internal
 // retry. Only the result can be asynchronous. A generic Store does not
 // guarantee this, so the operator must supply a dedicated adapter.
 // Resolve only on confirmed application or a failed ETag precondition.
@@ -136,7 +138,8 @@ interface InvitationStore extends Pick<Store, "get"> {
     key: string,
     value: string,
     etag: string,
-  ): { readonly completion: Promise<"applied" | "conflict"> };
+    guard: () => boolean,
+  ): { readonly completion: Promise<"applied" | "conflict"> } | undefined;
 }
 
 // The installer owns this dedicated store and the independent reservation.
@@ -276,6 +279,22 @@ const authenticate = Effect.fnUntraced(function* (
   return proof;
 });
 
+function submissionFailure(
+  clock: Clock.Clock,
+  advance: Advance,
+  window: { readonly start: number; readonly end: number },
+) {
+  const dispatch = observe(advance, clock.currentTimeMillisUnsafe());
+  if (typeof dispatch !== "number") return dispatch;
+  if (dispatch < window.start || dispatch >= window.end) return denied();
+  // Durable advancement may cross a second. Retain the new observation
+  // and refuse this attempt even if the new second is still eligible.
+  const current = clock.currentTimeMillisUnsafe();
+  if (Math.floor(current / 1000) === dispatch) return;
+  const updated = observe(advance, current);
+  return typeof updated === "number" ? denied() : updated;
+}
+
 // Only terminal decisions can replace a pending record. The time check
 // and conditional write use a single synchronous dispatch boundary.
 const commit = Effect.fnUntraced(function* (
@@ -295,23 +314,29 @@ const commit = Effect.fnUntraced(function* (
     try: () =>
       time.exclusive<Promise<"applied" | "conflict" | OwnerClaimError>>(
         (advance) => {
-          const dispatch = observe(advance, clock.currentTimeMillisUnsafe());
-          if (typeof dispatch !== "number") return Promise.resolve(dispatch);
-          if (dispatch < window.start || dispatch >= window.end)
-            return Promise.resolve(denied());
-          // Durable advancement can be slow. A changed second needs a fresh
-          // attempt. Retain the later observation even when refusing dispatch.
-          const current = clock.currentTimeMillisUnsafe();
-          if (Math.floor(current / 1000) !== dispatch) {
-            const updated = observe(advance, current);
-            return Promise.resolve(
-              typeof updated === "number" ? denied() : updated,
+          let open = true;
+          let refusal: OwnerClaimError | undefined = unavailable();
+          const guard = () => {
+            if (!open) return false;
+            open = false;
+            refusal = submissionFailure(clock, advance, window);
+            return !refusal;
+          };
+          try {
+            const submitted = store.submitNow(
+              firstOwnerKey,
+              bytes,
+              etag,
+              guard,
             );
+            // Observe late rejection even if releasing the lock throws.
+            const completion = submitted?.completion.catch(unavailable);
+            if (refusal || !completion)
+              return Promise.resolve(refusal ?? unavailable());
+            return completion;
+          } finally {
+            open = false;
           }
-          // Observe late rejection even if releasing the lock throws.
-          return store
-            .submitNow(firstOwnerKey, bytes, etag)
-            .completion.catch(unavailable);
         },
       ),
     catch: unavailable,

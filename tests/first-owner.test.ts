@@ -1,16 +1,8 @@
 import { expect, test } from "bun:test";
 
-import {
-  type Brand,
-  Clock,
-  Deferred,
-  Effect,
-  Layer,
-  Ref,
-  Schema,
-} from "effect";
+import { type Brand, Clock, Deferred, Effect, Ref, Schema } from "effect";
 import { TestClock } from "effect/testing";
-import { generateKeyPair, SignJWT, decodeJwt, type JWTPayload } from "jose";
+import { generateKeyPair, SignJWT, decodeJwt } from "jose";
 
 import {
   claimFirstOwner,
@@ -24,20 +16,10 @@ import {
   OwnerRecord,
   OwnerReservation,
 } from "../src/hosts/first-owner.ts";
-import {
-  inspectInstallation,
-  installedOwner,
-  InstallationReader,
-} from "../src/hosts/installation.ts";
 import type { Store } from "../src/hosts/store.ts";
-import {
-  target,
-  empty,
-  inventory,
-  reader,
-  pin,
-} from "./installation-fixture.ts";
-import { audience, authorize, fixture, sign } from "./site-fixture.ts";
+import { bootstrap, immediate, request } from "./first-owner-fixture.ts";
+import { target, empty } from "./installation-fixture.ts";
+import { audience, authorize } from "./site-fixture.ts";
 
 type Has<T extends string, Value extends Brand.Brand<T>> = Value;
 type Reservation = typeof OwnerReservation.Type;
@@ -51,144 +33,6 @@ export type OwnerContract = [
   Has<"OwnerAuthenticationTime", Bound["authenticatedAt"]>,
   Has<"OwnerBindingTime", Bound["boundAt"]>,
 ];
-
-const immediate = (store: Store): typeof OwnerControl.Service.store => ({
-  get: (key) => store.get(key),
-  submitNow: (key, value, etag) => ({
-    completion: store
-      .put(key, value, { onlyIf: { etagMatches: etag } })
-      .then((result) => {
-        if (
-          result === null ||
-          (result instanceof Response && result.status === 412)
-        )
-          return "conflict";
-        if (
-          result &&
-          typeof result === "object" &&
-          Object.getPrototypeOf(result) === Object.prototype &&
-          Object.keys(result).length === 0
-        )
-          return "applied";
-        throw new Error("unknown outcome");
-      }),
-  }),
-});
-const bootstrap = Effect.fnUntraced(function* () {
-  const { env, values } = fixture();
-  const store = env.STORE;
-  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-  const first = yield* inspectInstallation(target).pipe(
-    Effect.provide(reader(empty)),
-  );
-  if (first.state !== "new")
-    return yield* Effect.die("expected a fresh installation");
-  const { plan } = first;
-  const complete = {
-    ...empty,
-    journal: { plan, phase: "complete" },
-    resources: inventory(plan),
-  } as const;
-  const installed = yield* installedOwner(target).pipe(
-    Effect.provide(reader(complete)),
-  );
-  const reservation: typeof OwnerReservation.Encoded = {
-    ...installed,
-    openedAt: now - 60,
-    expiresAt: now + 600,
-  };
-  const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-  const pending = yield* encode({ reservation, state: "pending" });
-  values.set(firstOwnerKey, pending);
-  const login = (extra: JWTPayload = {}, subject = "owner") =>
-    Effect.promise(() =>
-      sign(subject, {
-        email_verified: true,
-        identity_provider_id: reservation.provider,
-        auth_time: now - 1,
-        iat: now,
-        ...extra,
-      }),
-    );
-  // A new service on each restart, backed by the same synthetic durable state.
-  const journal = new Map([[firstOwnerKey, now - 3600]]);
-  let locked = false;
-  const time = () =>
-    Layer.succeed(
-      InvitationTime,
-      InvitationTime.of({
-        exclusive(run) {
-          if (locked) throw new Error("installation busy");
-          locked = true;
-          try {
-            return run((observed) => {
-              const prior = journal.get(firstOwnerKey);
-              if (prior === undefined || prior >= observed) return prior;
-              journal.set(firstOwnerKey, observed);
-              return journal.get(firstOwnerKey);
-            });
-          } finally {
-            locked = false;
-          }
-        },
-      }),
-    );
-  const layer = (
-    storage: Store = store,
-    expected = reservation,
-    read = () => Effect.succeed<unknown>(complete),
-  ) =>
-    Layer.mergeAll(
-      time(),
-      Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
-      Layer.succeed(
-        OwnerControl,
-        OwnerControl.of({
-          store: immediate(storage),
-          verify: authorize,
-          reservation: expected,
-        }),
-      ),
-    );
-  const operator = (
-    storage: Store = store,
-    expected = reservation,
-    read = () => Effect.succeed<unknown>(complete),
-  ) =>
-    Layer.mergeAll(
-      time(),
-      Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
-      Layer.succeed(
-        InvitationOperator,
-        InvitationOperator.of({
-          store: immediate(storage),
-          reservation: expected,
-        }),
-      ),
-    );
-  return {
-    store,
-    values,
-    journal,
-    locked: () => locked,
-    pending,
-    reservation,
-    now,
-    login,
-    layer,
-    operator,
-    complete,
-  };
-});
-const request = (jwt: string, host = target.host) =>
-  new Request("https://" + host + "/_claim", {
-    method: "POST",
-    headers: {
-      Origin: "https://" + host,
-      "Cf-Access-Jwt-Assertion": jwt,
-      "Cf-Access-Authenticated-User-Email": target.owner,
-    },
-  });
 
 test("two verified sign-ins read pending together and only one binds the owner", () =>
   Effect.runPromise(
@@ -995,6 +839,106 @@ test("an identical competing revocation cannot turn a failed or uncertain acknow
         expect(
           yield* operatorInvitationRecord.pipe(Effect.provide(operator())),
         ).toBe("revoked");
+      }
+    }),
+  ));
+
+test("adapter preparation cannot carry a claim or revocation over expiry", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      for (const action of ["claim", "revoke"] as const) {
+        const {
+          now,
+          reservation,
+          store,
+          login,
+          operator,
+          layer,
+          locked,
+          journal,
+        } = yield* bootstrap();
+        let prepared = false;
+        let writes = 0;
+        const adapter = immediate({
+          ...store,
+          put: () => {
+            writes++;
+            return Promise.resolve({});
+          },
+        });
+        const slow: typeof OwnerControl.Service.store = {
+          get: adapter.get,
+          submitNow(...args) {
+            expect(locked()).toBe(true);
+            prepared = true;
+            return adapter.submitNow(...args);
+          },
+        };
+        const effect =
+          action === "claim"
+            ? claimFirstOwner(request(yield* login())).pipe(
+                Effect.provideService(OwnerControl, {
+                  store: slow,
+                  reservation,
+                  verify: authorize,
+                }),
+                Effect.provide(layer()),
+              )
+            : revokeFirstOwnerInvitation.pipe(
+                Effect.provideService(InvitationOperator, {
+                  store: slow,
+                  reservation,
+                }),
+                Effect.provide(operator()),
+              );
+        const result = yield* Effect.flip(
+          effect.pipe(
+            at(clock, now, () => (prepared ? reservation.expiresAt : now)),
+          ),
+        );
+        expect(result.reason).toBe("denied");
+        expect(writes).toBe(0);
+        expect(journal.get(firstOwnerKey)).toBe(reservation.expiresAt);
+      }
+    }),
+  ));
+
+test("busy lock, failed submission and release failure all leave the decision unconfirmed", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const fault of ["busy", "submission", "release"] as const) {
+        const { operator, store } = yield* bootstrap();
+        let sent = false;
+        const pending = Promise.withResolvers<unknown>();
+        const error = () => {
+          throw new Error(fault);
+        };
+        const adapter = {
+          ...store,
+          put: () => {
+            if (fault === "submission") return error();
+            sent = true;
+            return pending.promise;
+          },
+        };
+        const refusal = yield* Effect.flip(
+          revokeFirstOwnerInvitation.pipe(
+            Effect.provideService(InvitationTime, {
+              exclusive(run) {
+                if (fault === "busy") return error();
+                const value = run((observed) => observed);
+                if (sent) return error();
+                return value;
+              },
+            }),
+            Effect.provide(operator(adapter)),
+          ),
+        );
+        expect(refusal.reason).toBe("unavailable");
+        expect(sent).toBe(fault === "release");
+        if (sent) pending.reject(new Error("lost reply after lock release"));
+        yield* Effect.yieldNow;
       }
     }),
   ));
