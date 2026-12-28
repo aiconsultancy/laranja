@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
 
 import {
   archiveDirectSite,
@@ -94,7 +95,7 @@ const setup = Effect.fnUntraced(function* () {
       request(token),
       operation,
     );
-  return { run, values, registration, input, now };
+  return { run, values, registration, input, now, store: env.STORE };
 });
 
 test(
@@ -205,4 +206,57 @@ test("refuse substituted archives, changed scope and grants, locked gates and da
       values.clear();
       expect((yield* Effect.flip(run())).status).toBe(403);
     }),
+  ));
+
+test("bound the canonical envelope before loading it and recheck expiry after the archive read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { store, values, registration, now, run } = yield* setup();
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(now);
+      let reads = 0;
+      const token = yield* Effect.promise(() =>
+        sign("owner", { exp: Math.floor(now / 1000) + 30 }),
+      );
+      const check = (huge: boolean) =>
+        directReservation(
+          {
+            scope,
+            verify: authorize,
+            current: () => registration,
+            store: {
+              ...store,
+              get: (key) =>
+                store.get(key).then((item) => {
+                  if (!item) return null;
+                  return {
+                    ...item,
+                    size: huge ? 4 * 1024 * 1024 : item.size,
+                    arrayBuffer() {
+                      reads++;
+                      return item.arrayBuffer();
+                    },
+                    text() {
+                      reads++;
+                      return item.text();
+                    },
+                  };
+                }),
+            },
+          },
+          request(token),
+          "ship",
+        ).pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillis: Effect.sync(() => now + (reads ? 31000 : 0)),
+          }),
+        );
+      expect((yield* Effect.flip(check(true))).status).toBe(403);
+      expect(reads).toBe(0);
+      expect((yield* Effect.flip(check(false))).status).toBe(403);
+      expect(reads).toBe(1);
+      for (const [key, body] of values) values.set(key, body + " ");
+      expect((yield* Effect.flip(run())).status).toBe(403);
+    }).pipe(Effect.scoped),
   ));

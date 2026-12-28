@@ -7,7 +7,8 @@ import {
   directArchiveReader,
 } from "../../src/hosts/direct-site.ts";
 import { hash } from "../../src/hosts/import-site.ts";
-import { load } from "../../src/hosts/preview-receipt.ts";
+import { verified } from "../../src/hosts/preview-receipt.ts";
+import { Bundle } from "../../src/hosts/release.ts";
 import type { Store } from "../../src/hosts/store.ts";
 import { EvidenceId } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
@@ -58,6 +59,50 @@ function matches({ binding, archive, rules, reviewer }: Registration) {
 const deny = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
 const encode = Schema.encodeEffect(Schema.fromJsonString(DirectSiteArchive));
+
+// Two base64 fields, each padded independently, plus the fixed JSON envelope.
+const maxEncoded = 4 * (Math.ceil((2 * 1024 * 1024) / 3) + 1) + 32;
+const codec = Schema.fromJsonString(Bundle);
+const unavailable = () =>
+  new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+const confirm = Effect.fnUntraced(function* (
+  store: Store,
+  { binding, archive }: Registration,
+) {
+  const { artifactDigest } = archive.view.input;
+  const object = yield* Effect.tryPromise({
+    try: () =>
+      directArchiveReader(store, binding).get("assets/" + artifactDigest),
+    catch: unavailable,
+  });
+  if (
+    !object ||
+    !Number.isSafeInteger(object.size) ||
+    object.size <= 0 ||
+    object.size > maxEncoded
+  )
+    return yield* Effect.fail(deny());
+  const raw = yield* Effect.tryPromise({
+    try: () => object.arrayBuffer(),
+    catch: unavailable,
+  });
+  if (!(raw instanceof ArrayBuffer) || raw.byteLength !== object.size)
+    return yield* Effect.fail(deny());
+  const text = yield* Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw),
+    catch: deny,
+  });
+  const bundle = yield* Schema.decodeEffect(codec)(text, strict).pipe(
+    Effect.mapError(deny),
+  );
+  if (
+    (yield* Schema.encodeEffect(codec)(bundle).pipe(Effect.mapError(deny))) !==
+      text ||
+    !verified(bundle, artifactDigest)
+  )
+    return yield* Effect.fail(deny());
+});
 
 // Produce the existing Domain Request input for the isolated replay host.
 // This is neither an approval nor a dispatch capability.
@@ -111,18 +156,16 @@ export const directReservation = Effect.fn("coordinator.directReservation")(
         id: hash(["direct-request-v1", op, evidence].join("\0")),
       },
     }).pipe(Effect.mapError(deny));
-    const bytes = yield* load(
-      directArchiveReader(host.store, binding),
-      artifactDigest,
-    ).pipe(Effect.mapError(deny));
+    yield* confirm(host.store, initial.value);
     const final = yield* latest();
     const now = yield* Clock.currentTimeMillis;
+    const requester = grant(rules, actor.principal, "Request", target, now);
     if (
-      !bytes ||
       Option.isNone(final) ||
       !same(initial.value, final.value) ||
       now >= actor.expires ||
-      !grant(rules, actor.principal, "Request", target, now) ||
+      !requester ||
+      requester.delegation ||
       !grant(rules, reviewer, "Approve", target, now)
     )
       return yield* Effect.fail(deny());
