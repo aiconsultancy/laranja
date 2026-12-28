@@ -201,3 +201,125 @@ export const deliverIncidentNotice = Effect.fn("incident.deliverNotice")(
     );
   },
 );
+
+// A configured service pulls one reminder for its own destination. Only an
+// explicit transport receipt stops retries as delivered. It does not claim
+// the incident, grant access to evidence or authorise a recovery.
+const delay = 5_000;
+const budget = 3;
+export const TransportRequest = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("attempt") }),
+  Schema.Struct({ action: Schema.Literal("received"), delivery: DeliveryId }),
+]);
+const TransportLog = Schema.Struct({
+  delivery: DeliveryId,
+  attempts: Schema.NonEmptyArray(Timestamp).check(Schema.isMaxLength(budget)),
+  received: Schema.NullOr(Timestamp),
+}).check(
+  Schema.makeFilter(({ attempts, received }) =>
+    attempts.every(
+      (at, i) =>
+        (i === 0 || at >= (attempts[i - 1] ?? Infinity) + delay) &&
+        (received === null || at <= received),
+    ),
+  ),
+);
+type Log = typeof TransportLog.Type;
+const readLog = Schema.decodeUnknownOption(TransportLog, strict);
+const sameLog = Schema.toEquivalence(TransportLog);
+
+export const TransportReply = Schema.Union([
+  Schema.Struct({
+    state: Schema.Literal("offer"),
+    delivery: DeliveryId,
+    ...Subject.fields,
+    id: IncidentId,
+  }),
+  Schema.Struct({ state: Schema.Literal("waiting"), retryAt: Timestamp }),
+  Schema.Struct({ state: Schema.Literal("exhausted") }),
+  Schema.Struct({
+    state: Schema.Literal("received"),
+    delivery: DeliveryId,
+    at: Timestamp,
+  }),
+  Acknowledged,
+]);
+
+function persistLog(storage: Storage, key: string, log: Log) {
+  storage.kv.put(key, log);
+  const stored = readLog(storage.kv.get(key));
+  if (Option.isNone(stored) || !sameLog(stored.value, log)) throw withheld();
+}
+
+function prepareTransport(
+  storage: Storage,
+  command: typeof TransportRequest.Type,
+  inbox: typeof Inbox.Type,
+  notice: typeof IncidentNotice.Type,
+) {
+  const delivery = deliveryId(inbox);
+  const key = "incident-transport:" + delivery;
+  const poll = prepareDelivery(storage, { action: "poll" }, inbox, notice);
+  const raw = storage.kv.get(key);
+  const saved = readLog(raw);
+  return (
+    now: typeof Timestamp.Type,
+  ): typeof TransportReply.Type | undefined => {
+    if (
+      !inbox.recipient.startsWith("service:") ||
+      (command.action === "received" && command.delivery !== delivery)
+    )
+      return;
+    const pending = poll(now);
+    if (!pending) return;
+    const log = Option.getOrUndefined(saved);
+    const last = log?.attempts.at(-1);
+    if (
+      raw !== undefined &&
+      (!log ||
+        !last ||
+        log.delivery !== delivery ||
+        log.attempts[0] < notice.firstAt ||
+        last > now ||
+        (log.received !== null && log.received > now))
+    )
+      return;
+    if (command.action === "received") {
+      if (!log) return;
+      if (log.received === null)
+        persistLog(storage, key, { ...log, received: now });
+      return { state: "received", delivery, at: log.received ?? now };
+    }
+    if (pending.state === "acknowledged") return pending;
+    if (log?.received) return { state: "received", delivery, at: log.received };
+    if (log && last) {
+      if (now < last + delay)
+        return { state: "waiting", retryAt: Timestamp.make(last + delay) };
+      if (log.attempts.length === budget) return { state: "exhausted" };
+    }
+    if (!Schema.is(Timestamp)(now + delay)) return;
+    const attempts: Log["attempts"] = log ? [...log.attempts, now] : [now];
+    persistLog(storage, key, { delivery, attempts, received: null });
+    return {
+      state: "offer",
+      delivery,
+      id: notice.id,
+      scope: notice.scope,
+      release: notice.release,
+    };
+  };
+}
+
+export const transferIncidentNotice = Effect.fn("incident.transferNotice")(
+  function* (input: unknown, ...context: Context) {
+    const [storage, , , , request] = context;
+    if (request.method !== "POST") return yield* Effect.fail(withheld());
+    const command = yield* Schema.decodeUnknownEffect(TransportRequest)(
+      input,
+      strict,
+    ).pipe(Effect.mapError(withheld));
+    return yield* withNotice(...context, (inbox, notice) =>
+      prepareTransport(storage, command, inbox, notice),
+    );
+  },
+);
