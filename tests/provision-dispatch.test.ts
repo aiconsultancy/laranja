@@ -64,7 +64,7 @@ for (const stopAfter of ["record-invite", "serve", "record-serve"])
       ),
   );
 
-test("a failed serving mutation cannot roll back a clock advance", () =>
+test("the guard enforces the prior clock even when an adapter echoes a lower sample", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
@@ -75,40 +75,30 @@ test("a failed serving mutation cannot roll back a clock advance", () =>
       );
       const held = operator(db, { stopAfter: "record-invite" });
       yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
-      db.run(`CREATE TRIGGER reject_serving BEFORE UPDATE ON installation
-      WHEN json_extract(NEW.data, '$.inventory.resources.gateway.state') = 'serving'
-      BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`);
-      yield* clock.setTime(1_800_000_010_000);
-      const interrupted = operator(db);
-      expect(
-        (yield* Effect.flip(run.pipe(Effect.provide(interrupted.layer))))
-          .reason,
-      ).toBe("evidence");
-      using reopened = Database.deserialize(db.serialize());
-      reopened.run("DROP TRIGGER reject_serving");
-      expect(load(reopened).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(1_800_000_010),
-      );
+      const { inventory, control } = load(db);
+      const { invitation } = control;
+      if (!invitation) return yield* Effect.die("missing invitation");
+      const greatestSecond = InvitationWatermark.make(1_800_000_010);
       yield* clock.setTime(1_800_000_005_000);
-      const retry = operator(reopened);
-      expect(
-        (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
-      ).toBe("denied");
-      expect(load(reopened).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(1_800_000_010),
+      const faulty = run.pipe(
+        Effect.provide(reader(inventory)),
+        Effect.provideService(
+          InstallationOperator,
+          InstallationOperator.of({
+            read: () =>
+              Effect.succeed({
+                ...control,
+                invitation: { ...invitation, greatestSecond },
+              }),
+            apply: (_prior, _state, _write, ready) =>
+              Effect.sync(() => {
+                expect(ready((second) => second)).toBe(false);
+                return "conflict" as const;
+              }),
+          }),
+        ),
       );
-      expect(retry.writes).toEqual([]);
-      expect(load(reopened).inventory.resources.gateway?.state).toBe("staged");
-      yield* clock.setTime(1_800_000_011_000);
-      yield* run.pipe(Effect.provide(retry.layer));
-      expect(load(reopened).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(1_800_000_011),
-      );
-      expect(retry.writes).toEqual([
-        "serve",
-        "record-serve",
-        "record-complete",
-      ]);
+      expect((yield* Effect.flip(faulty)).reason).toBe("denied");
     }).pipe(Effect.scoped),
   ));
 
@@ -141,16 +131,6 @@ test("invalid seed seconds and overflowing expiry leave the reservation retryabl
       ).toBe("conflict");
       expect(stale.writes).toEqual([]);
       expect(load(db)).toEqual(prior);
-      yield* clock.setTime(1_800_000_000_000);
-      db.run(`CREATE TRIGGER abort_seed BEFORE UPDATE ON installation
-        BEGIN SELECT RAISE(ABORT, 'seed aborted'); END`);
-      const aborted = operator(db);
-      expect(
-        (yield* Effect.flip(run.pipe(Effect.provide(aborted.layer)))).reason,
-      ).toBe("evidence");
-      expect(aborted.writes).toEqual([]);
-      expect(load(db)).toEqual(prior);
-      db.run("DROP TRIGGER abort_seed");
       using reopened = Database.deserialize(db.serialize());
       yield* clock.setTime(1_800_000_001_000);
       const resumed = operator(reopened);
@@ -249,7 +229,7 @@ for (const [title, first, next, count] of [
         );
         if (count === 0)
           db.run(
-            "CREATE TRIGGER keep_ready BEFORE DELETE ON dispatch_ready BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER keep_ready BEFORE UPDATE OF ready ON dispatch_ready WHEN NEW.ready = 0 BEGIN SELECT RAISE(IGNORE); END",
           );
         const sampledWhileStopped: boolean[] = [];
         const retry = operator(db);
@@ -260,7 +240,9 @@ for (const [title, first, next, count] of [
               currentTimeMillis: clock.currentTimeMillis,
               currentTimeMillisUnsafe: () => {
                 sampledWhileStopped.push(
-                  db.query("SELECT id FROM dispatch_ready").get() === null,
+                  db
+                    .query("SELECT id FROM dispatch_ready WHERE ready=0")
+                    .get() !== null,
                 );
                 return (
                   (1_800_000_000 +
@@ -371,42 +353,51 @@ test("a concurrent trusted clock advance invalidates the prepared mutation", () 
     }).pipe(Effect.scoped),
   ));
 
+test("the rehearsal has exactly one installation row", () => {
+  using db = fresh();
+  const prior = load(db);
+  expect(() =>
+    db.run("INSERT INTO installation (data) VALUES ('{}')"),
+  ).toThrow();
+  expect(load(db)).toEqual(prior);
+});
+
 const failedRestore =
-  "BEFORE INSERT ON dispatch_ready BEGIN SELECT RAISE(IGNORE); END";
-for (const {
-  failure,
-  trigger,
-  stopAfter = "record-invite",
-  elapsed = 10,
-  state = "serving",
-  phase = "reserved",
-  storedSecond = elapsed,
-} of [
-  { failure: "failed readiness insert", trigger: failedRestore },
+  "BEFORE UPDATE OF ready ON dispatch_ready WHEN NEW.ready = 1 BEGIN SELECT RAISE(IGNORE); END";
+for (const { failure, trigger, stopAfter = "record-invite", elapsed = 10 } of [
+  { failure: "failed restoration", trigger: failedRestore },
   {
     failure: "failed restoration after a refusal",
     trigger: failedRestore,
     elapsed: 600,
-    state: "staged" as const,
   },
   {
     failure: "ignored serving update",
     trigger:
       "BEFORE UPDATE OF data ON installation BEGIN SELECT RAISE(IGNORE); END",
-    state: "staged" as const,
+  },
+  {
+    failure: "aborted serving update",
+    trigger:
+      "BEFORE UPDATE OF data ON installation BEGIN SELECT RAISE(ABORT,'aborted'); END",
   },
   {
     failure: "unconfirmed completion",
     trigger: failedRestore,
     stopAfter: "record-serve",
-    phase: "complete" as const,
   },
   {
     failure: "clock rollback during the serving update",
     trigger: `AFTER UPDATE OF data ON installation
      WHEN json_extract(NEW.data, '$.inventory.resources.gateway.state') = 'serving'
      BEGIN UPDATE installation SET greatest = 1800000000; END`,
-    storedSecond: 0,
+  },
+  {
+    failure: "loss of Access ingress during the serving update",
+    trigger: `AFTER UPDATE OF data ON installation
+     WHEN json_extract(OLD.data, '$.inventory.resources.gateway.state') = 'staged'
+      AND json_extract(NEW.data, '$.inventory.resources.gateway.state') = 'serving'
+     BEGIN UPDATE installation SET data = json_set(data,'$.inventory.resources.ingress',NULL); END`,
   },
 ])
   test(failure + " freezes progress across restart", () =>
@@ -420,21 +411,24 @@ for (const {
         );
         const held = operator(db, { stopAfter });
         yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+        const prior = load(db);
         db.run("CREATE TRIGGER lose_confirmation " + trigger);
         yield* clock.setTime(1_800_000_000_000 + elapsed * 1000);
-        const lost = operator(db, {
-          stopAfter: phase === "complete" ? "record-complete" : "serve",
-        });
+        const lost = operator(db);
         expect(
           (yield* Effect.flip(run.pipe(Effect.provide(lost.layer)))).reason,
         ).toBe("evidence");
         expect(lost.writes).toEqual([]);
         const actual = load(db);
-        expect(actual.inventory.resources.gateway?.state).toBe(state);
+        expect(actual.inventory).toEqual(prior.inventory);
+        expect(actual.inventory.resources.ingress?.state).toBe("complete");
+        expect(actual.control.checkpoint).toEqual(prior.control.checkpoint);
         expect(actual.control.invitation?.greatestSecond).toBe(
-          InvitationWatermark.make(1_800_000_000 + storedSecond),
+          InvitationWatermark.make(1_800_000_000 + elapsed),
         );
-        expect(actual.inventory.journal?.phase).toBe(phase);
+        expect(
+          db.query("SELECT ready,seeded FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0, seeded: 1 });
         using reopened = Database.deserialize(db.serialize());
         reopened.run("DROP TRIGGER lose_confirmation");
         yield* clock.setTime(1_800_000_001_000);
@@ -484,8 +478,8 @@ for (const [missing, update] of [
           );
           using frozen = Database.deserialize(restarted.serialize());
           expect(
-            frozen.query("SELECT id FROM dispatch_ready").get(),
-          ).toBeNull();
+            frozen.query("SELECT ready,seeded FROM dispatch_ready").get(),
+          ).toEqual({ ready: 0, seeded: 1 });
         }).pipe(Effect.scoped),
       ),
   );

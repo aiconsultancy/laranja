@@ -69,8 +69,10 @@ type Write =
 // 600-second ceiling and recheck its opening second at dispatch. Submit
 // immediately on success. Preserve clock advances even on failure.
 // Establish a durable stop before every mutation and guarded clock sample.
-// Restore readiness only on exact readback. Record seed existence outside
-// the invitation and clock so joint loss cannot reopen the window.
+// A mutation and its verified result must commit together. Never expose
+// an unprotected route. Preserve the stop and any clock advances separately.
+// Keep a permanent seed marker outside the invitation and clock so joint
+// loss cannot reopen the window, including during operator reconciliation.
 // Both readers and InvitationTime.exclusive must refuse while frozen,
 // including after completion. Uncertain outcomes need reconciliation.
 export class InstallationOperator extends Context.Service<
@@ -196,11 +198,11 @@ const submit = Effect.fnUntraced(function* (
     operator.apply(current, state, write, (advance) => {
       if (!open) return false;
       open = false;
-      const pending = state.invitation?.reservation;
+      const pending = state.invitation;
       if (pending)
         refusal = invitationSubmissionFailure(clock, advance, {
-          start: pending.openedAt,
-          end: pending.expiresAt,
+          start: pending.greatestSecond,
+          end: pending.reservation.expiresAt,
         });
       approved = !refusal;
       return approved;

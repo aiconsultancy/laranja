@@ -444,6 +444,11 @@ for (const [failure, checkpoint, trigger] of [
   ["ignored protection", "reserve", ignoreWrite],
   ["ignored seed", "project", ignoreWrite],
   [
+    "aborted seed",
+    "project",
+    "BEFORE UPDATE OF data ON installation BEGIN SELECT RAISE(ABORT, 'seed aborted'); END",
+  ],
+  [
     "changed seed expiry",
     "project",
     changeSeed(`data = json_set(data,
@@ -466,23 +471,17 @@ for (const [failure, checkpoint, trigger] of [
         const run = install(yield* initial);
         const held = operator(db, { stopAfter: "record-" + checkpoint });
         yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+        const prior = load(db);
         db.run("CREATE TRIGGER alter_result " + trigger);
         const rejected = operator(db);
         expect(
           (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer)))).reason,
         ).toBe("evidence");
         expect(rejected.writes).toEqual([]);
-        const written = load(db);
-        expect(written.control.checkpoint?.through).toBe(checkpoint);
-        expect(written.inventory.resources.gateway?.state).not.toBe("serving");
-        if (failure === "changed Access audience") {
-          expect(written.control.application?.audience).toMatch(/^d{64}$/);
-          expect(written.inventory.resources.ingress).toMatchObject({
-            application: written.control.application,
-          });
-        }
-        if (checkpoint === "project" && trigger !== ignoreWrite)
-          expect(written.control.invitation).not.toBeNull();
+        expect(load(db)).toEqual(prior);
+        expect(
+          db.query("SELECT ready,seeded FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0, seeded: 0 });
         using reopened = Database.deserialize(db.serialize());
         reopened.run("DROP TRIGGER alter_result");
         const retry = operator(reopened);
@@ -490,7 +489,7 @@ for (const [failure, checkpoint, trigger] of [
           (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
         ).toBe("evidence");
         expect(retry.writes).toEqual([]);
-        expect(load(reopened)).toEqual(written);
+        expect(load(reopened)).toEqual(prior);
       }),
     ),
   );

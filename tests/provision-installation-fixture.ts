@@ -71,10 +71,9 @@ export function load(db: Database) {
     Option.isNone(result) ||
     (result.value.control.invitation?.greatestSecond ?? null) !==
       row?.greatest ||
-    (row.seeded !== null &&
-      row.seeded !== Number(result.value.control.invitation !== null))
+    row.seeded !== Number(result.value.control.invitation !== null)
   ) {
-    db.run("DELETE FROM dispatch_ready");
+    db.run("UPDATE dispatch_ready SET ready = 0 WHERE ready = 1");
     throw new Error("unconfirmed installation state");
   }
   return result.value;
@@ -82,13 +81,15 @@ export function load(db: Database) {
 export function fresh() {
   const db = new Database();
   db.run(
-    `CREATE TABLE installation (data TEXT NOT NULL CHECK(json_type(data, '${timePath}') IS NULL), greatest INTEGER)`,
+    `CREATE TABLE installation (id INTEGER PRIMARY KEY CHECK(id = 1),
+      data TEXT NOT NULL CHECK(json_type(data, '${timePath}') IS NULL), greatest INTEGER)`,
   );
   db.run(`CREATE TABLE dispatch_ready (
     id INTEGER PRIMARY KEY CHECK(id = 1),
+    ready INTEGER NOT NULL CHECK(ready IN (0, 1)),
     seeded INTEGER NOT NULL CHECK(seeded IN (0, 1)))`);
-  db.run("INSERT INTO dispatch_ready VALUES (1, 0)");
-  db.run("INSERT INTO installation (data) VALUES ('{}')");
+  db.run("INSERT INTO dispatch_ready VALUES (1, 1, 0)");
+  db.run("INSERT INTO installation (id, data) VALUES (1, '{}')");
   save(db, {
     inventory: empty,
     control: { checkpoint: null, application: null, invitation: null },
@@ -203,13 +204,14 @@ function prepare(db: Database, args: Apply, clock: Clock.Clock) {
   };
 }
 
-// A missing permission freezes the installation across restarts. Consume
-// and confirm it before sampling. Restore it only after exact readback.
+// Keep the evidence of prior seeding even when a failure freezes dispatch.
 function checkReady(db: Database, expected: boolean) {
-  strictEqual(
-    !!db.query("SELECT id FROM dispatch_ready WHERE id = 1").get(),
-    expected,
-  );
+  const marker = db
+    .query<{ ready: number }, []>(
+      "SELECT ready FROM dispatch_ready WHERE id = 1",
+    )
+    .get();
+  strictEqual(marker?.ready, Number(expected));
 }
 function advance(
   db: Database,
@@ -219,14 +221,17 @@ function advance(
 ) {
   if (second <= prior) return prior;
   const greatest = InvitationWatermark.make(second);
-  strictEqual(
-    db.run("UPDATE installation SET greatest = ? WHERE greatest = ?", [
-      greatest,
-      prior,
-    ]).changes,
-    1,
-  );
-  verifyState(db, expected, greatest);
+  db.transaction(() => {
+    strictEqual(
+      db.run("UPDATE installation SET greatest = ? WHERE greatest = ?", [
+        greatest,
+        prior,
+      ]).changes,
+      1,
+    );
+    checkReady(db, false);
+    verifyState(db, expected, greatest);
+  })();
   return greatest;
 }
 
@@ -249,23 +254,6 @@ function verifyState(
       persisted.control,
     ),
   );
-}
-
-function confirm(
-  db: Database,
-  expected: typeof Snapshot.Type,
-  greatestSecond: typeof InvitationWatermark.Type | undefined,
-) {
-  // Read back the complete result before restoring permission at commit.
-  db.transaction(() => {
-    const seeded = Number(expected.control.invitation !== null);
-    strictEqual(
-      db.run("INSERT INTO dispatch_ready VALUES (1, ?)", [seeded]).changes,
-      1,
-    );
-    checkReady(db, true);
-    verifyState(db, expected, greatestSecond);
-  })();
 }
 
 // A single connection and synchronous dispatch model one installation lock.
@@ -291,10 +279,33 @@ function dispatch(
       latest.inventory.resources.ingress !== null)
   )
     return false;
-  strictEqual(db.run("DELETE FROM dispatch_ready WHERE id = 1").changes, 1);
-  checkReady(db, false);
   let greatest = control.invitation?.greatestSecond;
-  verifyState(db, latest, greatest);
+  db.transaction(() => {
+    strictEqual(
+      db.run("UPDATE dispatch_ready SET ready = 0 WHERE id = 1 AND ready = 1")
+        .changes,
+      1,
+    );
+    checkReady(db, false);
+    verifyState(db, latest, greatest);
+  })();
+
+  // Prepare the transaction before the final clock check. No workload change
+  // is visible unless the complete result and journal are verified together.
+  const commit = db.transaction((eligible: boolean) => {
+    if (eligible) prepared.submit();
+    const expected = eligible ? prepared.expected : latest;
+    const seeded = Number(expected.control.invitation !== null);
+    strictEqual(
+      db.run(
+        "UPDATE dispatch_ready SET ready = 1, seeded = max(seeded, ?) WHERE id = 1 AND ready = 0",
+        [seeded],
+      ).changes,
+      1,
+    );
+    checkReady(db, true);
+    verifyState(db, expected, greatest);
+  });
   const eligible =
     ready((second) => {
       if (greatest === undefined) return undefined;
@@ -303,16 +314,7 @@ function dispatch(
     }) &&
     (prepared.seedAt === undefined ||
       prepared.seedAt === Math.floor(clock.currentTimeMillisUnsafe() / 1000));
-  if (eligible) {
-    try {
-      prepared.submit();
-    } catch (error) {
-      // Retry an aborted local statement only on exact unchanged readback.
-      confirm(db, latest, greatest);
-      throw error;
-    }
-  }
-  confirm(db, eligible ? prepared.expected : latest, greatest);
+  commit(eligible);
   return eligible;
 }
 
