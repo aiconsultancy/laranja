@@ -658,7 +658,7 @@ test("route history keeps the last reliable sample through inconclusive probes o
 });
 
 test("contradictory samples at the same time cannot replace earlier evidence", async () => {
-  const earlier = { at: ago(900), status: 503, outcome: "unknown" };
+  const earlier = { at: ago(900), status: 503, outcome: "success" };
   const at = ago(100);
   const routes = [
     { ...candidateRoute, ...earlier },
@@ -746,6 +746,12 @@ test("the cap preserves both routes and the first failure", () => {
     },
     possibleCauses: [],
   });
+  for (const { at } of [latest, lastReliable]) {
+    expect(output).not.toHaveProperty(
+      "observations",
+      expect.arrayContaining([expect.objectContaining({ lastAt: at })]),
+    );
+  }
   expect(output).toHaveProperty(
     "observations",
     expect.arrayContaining([
