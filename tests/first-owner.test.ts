@@ -907,9 +907,15 @@ test("adapter preparation cannot carry a claim or revocation over expiry", () =>
 test("busy lock, failed submission and release failure all leave the decision unconfirmed", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const fault of ["busy", "submission", "release"] as const) {
+      for (const fault of [
+        "busy",
+        "busy-dispatch",
+        "submission",
+        "release",
+      ] as const) {
         const { operator, store } = yield* bootstrap();
         let sent = false;
+        let acquisitions = 0;
         const pending = Promise.withResolvers<unknown>();
         const error = () => {
           throw new Error(fault);
@@ -926,7 +932,12 @@ test("busy lock, failed submission and release failure all leave the decision un
           revokeFirstOwnerInvitation.pipe(
             Effect.provideService(InvitationTime, {
               exclusive(run) {
-                if (fault === "busy") return error();
+                acquisitions++;
+                if (
+                  fault === "busy" ||
+                  (fault === "busy-dispatch" && acquisitions === 3)
+                )
+                  return error();
                 const value = run((observed) => observed);
                 if (sent) return error();
                 return value;
@@ -937,6 +948,7 @@ test("busy lock, failed submission and release failure all leave the decision un
         );
         expect(refusal.reason).toBe("unavailable");
         expect(sent).toBe(fault === "release");
+        if (fault === "busy-dispatch") expect(acquisitions).toBe(3);
         if (sent) pending.reject(new Error("lost reply after lock release"));
         yield* Effect.yieldNow;
       }
