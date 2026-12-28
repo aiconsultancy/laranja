@@ -998,12 +998,13 @@ test(
   30_000,
 );
 
-test(
-  "R2's stamp picks the approval that landed from several attempts",
-  () =>
+test.each(["lose-reopening", "late-reopening"])(
+  "R2's stamp picks the approval that landed from several attempts: %s",
+  (outcome) =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { approve, first, put, snapshot, stage, submit } = site;
+        const { approve, first, put, readRelease, snapshot, stage, submit } =
+          site;
         const { pin, admitted, fence } = yield* interruptReopening(
           site,
           host,
@@ -1012,19 +1013,23 @@ test(
         const other = yield* stage(restorePaused, covered);
         expect((yield* approve(other, backup)).status).toBe(200);
         const fault = scope + "/approval-fault";
-        yield* put(fault, "lose-reopening");
+        yield* put(fault, outcome);
         expect((yield* submit(operator, other)).status).not.toBe(200);
         const control = yield* host.control;
         yield* Effect.promise(() => control.delete(fault));
         const uncertain = yield* snapshot;
-        const landed = uncertain.storage[approvalKey(OrderDigest.make(other))];
+        const newest = uncertain.storage[approvalKey(OrderDigest.make(other))];
         expect(attempts(uncertain)).toEqual({
           fence: fence.version,
-          approvals: [admitted, landed],
+          approvals: [admitted, newest],
         });
         const reopened = { epoch: 3, writer: "pilot", pointer: first };
+        const written = yield* readRelease;
         expect(yield* site.run(restorePaused, reopened)).toBe(pin);
-        expect(reopening(yield* snapshot)).toEqual(landed);
+        expect(reopening(yield* snapshot)).toEqual(
+          outcome === "late-reopening" ? admitted : newest,
+        );
+        expect(yield* readRelease).toEqual(written);
       }),
     ),
   30_000,

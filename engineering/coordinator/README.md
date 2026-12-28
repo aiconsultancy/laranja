@@ -201,20 +201,36 @@ reopening was not confirmed first, the order then returns 409 and the outcome
 stays unknown. The same happens if somebody fenced the pilot again. Once a
 reopening is confirmed, no order can write another.
 
-**To close the pilot again, write a new fence.** Stop the relay and wait for
-outstanding requests. Encode the same pointer with
-[`encodeFence`](../../src/release/index.ts) and a version that has never been
-used, such as `recovery-` and a random ID. The pilot keeps serving that release
-and accepts no new one. Never put the original fence back. R2 compares content,
-so a Restore already in flight could overwrite an identical copy. It cannot
-overwrite a new version.
+**To close the pilot again, write a new fence.** First confirm that SQLite has
+committed Restore. Until then the coordinator may still be the writer, so leave
+the original fence in place and repeat the order.
 
-**If the outcome stays unknown, reconcile it by hand.** Keep the relay stopped.
-Save the R2 object with its metadata and the coordinator’s storage as evidence.
-A surviving `approval` value starts with the digest of the order that reopened
-the pilot. Compare the pointer, storage and provider’s target. No order can
-reopen a replaced fence. That needs a separately approved manual write of the
-pointer from the Restore receipt, as compact JSON followed by one newline.
+1. Hold pilot releases, stop the relay and wait for outstanding requests.
+2. Read the R2 `release` object. Save it with its metadata and ETag.
+3. Encode the pointer you just read with
+   [`encodeFence`](../../src/release/index.ts) and a version that has never been
+   used, such as `recovery-` and a random ID.
+4. Write the fence with `If-Match` set to the saved ETag. If R2 refuses, start
+   again from step 2. Never write it unconditionally.
+
+The pilot keeps serving that release and accepts no new one. Never put the
+original fence back. R2 compares content, so a Restore already in flight could
+overwrite an identical copy. It cannot overwrite a new version.
+
+**If the outcome stays unknown, reconcile it by hand.** Keep the relay stopped
+and pilot releases on hold. Save the R2 object with its metadata and the
+coordinator’s storage as evidence. A surviving `approval` value starts with the
+digest of the order that reopened the pilot.
+
+No order can reopen a replaced fence. That needs a manual write with its own
+approval. Before it, confirm that SQLite holds the Restore receipt, that the
+coordinator is no longer the writer, and that the pointer inside the current
+fence matches the provider and the latest verified release. Write that pointer
+as compact JSON followed by one newline, with `If-Match` set to the fence’s
+ETag. Stop on any mismatch.
+
+No route returns the saved receipt or attempts yet. Arrange reviewed, read-only
+access to the coordinator’s storage before a live Pause.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that

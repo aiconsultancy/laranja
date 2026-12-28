@@ -22,6 +22,7 @@ const Fault = Schema.fromJsonString(
     "replace-rules",
     "fail-reopening",
     "lose-reopening",
+    "late-reopening",
     "beat-reopening",
     "fence-reopening",
   ]),
@@ -49,6 +50,7 @@ function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
 // - "replace-rules" lands after the next check has read the old rules.
 // - "fail-reopening" stops the write that reopens the pilot before R2 gets it.
 // - "lose-reopening" drops R2's confirmation of that write.
+// - "late-reopening" lands the first saved attempt just before it.
 // - "beat-reopening" writes the same bytes by hand just before it.
 // - "fence-reopening" closes the pilot with a new recovery fence just before it.
 // GET returns the object's whole storage so a test can prove what a command
@@ -98,6 +100,14 @@ export class TrustedHost extends Host {
       const active = yield* fault;
       if (active === "fail-reopening")
         return yield* Effect.die("R2 write not sent");
+      if (active === "late-reopening") {
+        const { approvals } = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ approvals: Schema.NonEmptyArray(HandoverApproval) }),
+        )(kv.get("handover:reopening-attempts")).pipe(Effect.orDie);
+        const [{ digest, approvedAt }] = approvals;
+        const customMetadata = { approval: digest + ":" + approvedAt };
+        yield* Effect.promise(() => STORE.put(name, body, { customMetadata }));
+      }
       if (active === "beat-reopening")
         yield* Effect.promise(() => STORE.put(name, body));
       if (active === "fence-reopening") {
