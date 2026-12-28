@@ -38,12 +38,12 @@ export function verified(
   if (bundleDigest(html, css) === expected) return { html, css };
   return;
 }
-export const get = (store: Store, key: string) =>
+export const get = (store: Pick<Store, "get">, key: string) =>
   Effect.tryPromise({ try: () => store.get(key), catch: () => error(503) });
 export const read = (obj: { text(): Promise<string> }) =>
   Effect.tryPromise({ try: () => obj.text(), catch: () => error(503) });
 export const load = Effect.fn("gateway.load")(function* (
-  store: Store,
+  store: Pick<Store, "get">,
   expected: typeof Ticket.Type.artifactDigest,
 ) {
   const stored = yield* get(store, "assets/" + expected);
