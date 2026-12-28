@@ -163,3 +163,23 @@ export const request = (jwt: string, host = target.host) =>
       "Cf-Access-Authenticated-User-Email": target.owner,
     },
   });
+
+export const atClaimDispatch = (
+  clock: Clock.Clock,
+  verification: number,
+  dispatch: number | (() => number) = verification,
+) => {
+  let sampled = 0;
+  return Effect.provideService(Clock.Clock, {
+    currentTimeMillis: Effect.succeed(verification * 1000),
+    currentTimeMillisUnsafe: () =>
+      sampled++ < 2
+        ? verification * 1000
+        : (typeof dispatch === "number" ? dispatch : dispatch()) * 1000,
+    currentTimeNanos: clock.currentTimeNanos,
+    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: clock.monotonicTimeNanos,
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    sleep: (duration) => clock.sleep(duration),
+  });
+};

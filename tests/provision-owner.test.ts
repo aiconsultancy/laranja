@@ -8,6 +8,7 @@ import {
   claimFirstOwner,
   firstOwnerStatus,
   InvitationWatermark,
+  OwnerControl,
   OwnerRecord,
   operatorInvitationRecord,
   revokeFirstOwnerInvitation,
@@ -18,7 +19,7 @@ import {
   InstallationVerifier,
   verifyInstallation,
 } from "../src/hosts/verify-installation.ts";
-import { request } from "./first-owner-fixture.ts";
+import { atClaimDispatch, request } from "./first-owner-fixture.ts";
 import { target } from "./installation-fixture.ts";
 import {
   fresh,
@@ -38,13 +39,22 @@ const install = Effect.fnUntraced(function* (db: InstallationJournal) {
   const at = Effect.provideService(Clock.Clock, clock);
   yield* clock.setTime((now - 60) * 1000);
   const provision = provisionInstallation(target, yield* initial).pipe(at);
+  // Provisioning resumes after seeding. Its final clock is newer than the
+  // opening second, so it supplies a meaningful floor for every handoff.
+  const interrupted = operator(db, { stopAfter: "invite" });
+  expect(
+    (yield* Effect.flip(provision.pipe(Effect.provide(interrupted.layer))))
+      .reason,
+  ).toBe("evidence");
+  yield* clock.setTime((now - 30) * 1000);
   yield* provision.pipe(Effect.provide(operator(db).layer));
   const original = readReady(db);
   const { invitation } = original.control;
   ok(invitation);
   const { reservation } = invitation;
   expect(invitation.record.state).toBe("pending");
-  expect(invitation.greatestSecond).toBe(InvitationWatermark.make(now - 60));
+  expect(invitation.greatestSecond).toBe(InvitationWatermark.make(now - 30));
+  expect(invitation.greatestSecond).toBeGreaterThan(reservation.openedAt);
   yield* clock.setTime(now * 1000);
   const login = (age: number, subject = "owner") =>
     Effect.promise(() =>
@@ -57,6 +67,7 @@ const install = Effect.fnUntraced(function* (db: InstallationJournal) {
       }),
     );
   const { expected } = observedInstallation(reservation, now * 1000);
+  const probes = yield* Ref.make(0);
   const verify = (journal: InstallationJournal) => {
     // All other inputs are fixed. The only possible change is one
     // pending-to-terminal transition, persisted across reopen.
@@ -70,12 +81,12 @@ const install = Effect.fnUntraced(function* (db: InstallationJournal) {
             ...observedInstallation(reservation, time).measurement,
             probeId,
             epoch: epoch(),
-          })),
+          })).pipe(Effect.tap(() => Ref.update(probes, (n) => n + 1))),
       }),
       at,
     );
   };
-  return { original, now, clock, login, at, provision, verify };
+  return { original, now, clock, login, at, provision, verify, probes };
 });
 
 test("two signed claims share the installed invitation and only one survives a restart", () =>
@@ -155,7 +166,7 @@ test("two signed claims share the installed invitation and only one survives a r
           (yield* Effect.flip(claimFirstOwner(request(token)).pipe(again, at)))
             .reason,
         ).toBe("conflict");
-      const repeat = operator(restarted);
+      const repeat = resumed.installer;
       const writes = restarted.query("SELECT total_changes()").get();
       expect((yield* provision.pipe(Effect.provide(repeat.layer))).state).toBe(
         "installed",
@@ -170,7 +181,7 @@ test("a clock advance survives reopening, revocation settles the same invitation
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { original, clock, now, at, login, provision, verify } =
+      const { original, clock, now, at, login, provision, verify, probes } =
         yield* install(db);
       const { visitor } = yield* handoff(db, original);
       expect(yield* firstOwnerStatus.pipe(Effect.provide(visitor), at)).toBe(
@@ -190,7 +201,11 @@ test("a clock advance survives reopening, revocation settles the same invitation
       yield* clock.setTime((now + 1) * 1000);
       expect(yield* revoke).toBe("revoked");
       using restarted = reopened.reopen();
-      const { visitor: claim, recovery } = yield* handoff(restarted, original);
+      const {
+        visitor: claim,
+        recovery,
+        installer,
+      } = yield* handoff(restarted, original);
       expect(
         yield* operatorInvitationRecord.pipe(Effect.provide(recovery)),
       ).toBe("revoked");
@@ -198,6 +213,7 @@ test("a clock advance survives reopening, revocation settles the same invitation
         (yield* Effect.flip(verify(restarted).pipe(Effect.provide(claim))))
           .reason,
       ).toBe("evidence");
+      expect(yield* Ref.get(probes)).toBe(1);
       expect(
         (yield* Effect.flip(
           claimFirstOwner(request(yield* login(1))).pipe(
@@ -207,9 +223,8 @@ test("a clock advance survives reopening, revocation settles the same invitation
         )).reason,
       ).toBe("conflict");
       expect(
-        (yield* Effect.flip(
-          provision.pipe(Effect.provide(operator(restarted).layer)),
-        )).reason,
+        (yield* Effect.flip(provision.pipe(Effect.provide(installer.layer))))
+          .reason,
       ).toBe("denied");
       expect(load(restarted).control.invitation?.greatestSecond).toBe(
         InvitationWatermark.make(now + 1),
@@ -217,40 +232,156 @@ test("a clock advance survives reopening, revocation settles the same invitation
     }).pipe(Effect.scoped),
   ));
 
-test("a lost claim write freezes both owner services and their shared clock across restart", () =>
+for (const fault of ["clock", "application"] as const)
+  test(
+    "a changed " +
+      fault +
+      " cannot replace the retained installation after reopening",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const { original, now, at, login, provision } = yield* install(db);
+          if (fault === "clock")
+            db.run("UPDATE installation SET greatest = ?", [now - 45]);
+          else
+            db.run(
+              `UPDATE installation SET data = json_set(data, '$.control.application.provider', 'other')`,
+            );
+          using restarted = db.reopen();
+          const { visitor, recovery, time, installer } = yield* handoff(
+            restarted,
+            original,
+          );
+          const writes = restarted.query("SELECT total_changes()").get();
+          expect(
+            (yield* Effect.flip(
+              operatorInvitationRecord.pipe(Effect.provide(recovery)),
+            )).reason,
+          ).toBe("unavailable");
+          expect(
+            (yield* Effect.flip(
+              claimFirstOwner(request(yield* login(1))).pipe(
+                Effect.provide(visitor),
+                at,
+              ),
+            )).reason,
+          ).toBe("unavailable");
+          expect(() => time.exclusive(() => true)).toThrow();
+          expect(
+            (yield* Effect.flip(
+              provision.pipe(Effect.provide(installer.layer)),
+            )).reason,
+          ).toBe("evidence");
+          expect(restarted.query("SELECT total_changes()").get()).toEqual(
+            writes,
+          );
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+test("a changed second during the final guard keeps the watermark and permits a later claim", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { original, now, at, login } = yield* install(db);
+      const { original, now, clock, login, at } = yield* install(db);
       const { visitor } = yield* handoff(db, original);
-      db.run(`CREATE TRIGGER lose_claim BEFORE UPDATE OF data ON installation
-        WHEN json_extract(NEW.data,'$.control.invitation.record.state') = 'claimed'
-        BEGIN SELECT RAISE(IGNORE); END`);
-      const claim = claimFirstOwner(request(yield* login(1))).pipe(at);
-      expect(
-        (yield* Effect.flip(claim.pipe(Effect.provide(visitor)))).reason,
-      ).toBe("unavailable");
-      const frozen = load(db);
-      expect(frozen.control.invitation?.record.state).toBe("pending");
-      expect(frozen.control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(now),
+      const claim = claimFirstOwner(request(yield* login(1))).pipe(
+        Effect.provide(visitor),
       );
-      using restarted = db.reopen();
-      restarted.run("DROP TRIGGER lose_claim");
-      const resumed = yield* handoff(restarted, original);
-      const again = Effect.provide(resumed.visitor);
-      expect(() => resumed.time.exclusive(() => true)).toThrow();
-      expect((yield* Effect.flip(claim.pipe(again))).reason).toBe(
-        "unavailable",
-      );
-      expect(
-        (yield* Effect.flip(firstOwnerStatus.pipe(again, at))).reason,
-      ).toBe("unavailable");
+      let second = now;
       expect(
         (yield* Effect.flip(
-          revokeFirstOwnerInvitation.pipe(Effect.provide(resumed.recovery), at),
+          claim.pipe(atClaimDispatch(clock, now, () => ++second)),
         )).reason,
-      ).toBe("unavailable");
-      expect(load(restarted)).toEqual(frozen);
+      ).toBe("denied");
+      const pending = readReady(db);
+      expect(pending.control.invitation?.record.state).toBe("pending");
+      expect(pending.control.invitation?.greatestSecond).toBe(
+        InvitationWatermark.make(now + 2),
+      );
+      yield* clock.setTime((now + 3) * 1000);
+      expect(yield* claim.pipe(at)).toBe("claimed");
     }).pipe(Effect.scoped),
   ));
+
+for (const handling of ["propagated", "caught"] as const)
+  test(
+    "a " +
+      handling +
+      " claim write failure freezes both services and the clock on restart",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const { original, now, at, login, clock, verify, provision, probes } =
+            yield* install(db);
+          const { visitor } = yield* handoff(db, original);
+          db.run(`CREATE TRIGGER lose_claim BEFORE UPDATE OF data ON installation
+        WHEN json_extract(NEW.data,'$.control.invitation.record.state') = 'claimed'
+        BEGIN SELECT RAISE(IGNORE); END`);
+          const claim = claimFirstOwner(request(yield* login(1)));
+          const control = yield* OwnerControl.pipe(Effect.provide(visitor));
+          let caught = false;
+          const wrapped = OwnerControl.of({
+            ...control,
+            store: {
+              get: control.store.get,
+              submitNow(...args) {
+                try {
+                  return control.store.submitNow(...args);
+                } catch {
+                  caught = true;
+                  return undefined;
+                }
+              },
+            },
+          });
+          const attempt = claim.pipe(
+            Effect.provideService(
+              OwnerControl,
+              handling === "caught" ? wrapped : control,
+            ),
+            Effect.provide(visitor),
+            atClaimDispatch(clock, now, now + 5),
+          );
+          expect((yield* Effect.flip(attempt)).reason).toBe("unavailable");
+          expect(caught).toBe(handling === "caught");
+          const frozen = load(db);
+          expect(frozen.control.invitation?.record.state).toBe("pending");
+          expect(frozen.control.invitation?.greatestSecond).toBe(
+            InvitationWatermark.make(now + 5),
+          );
+          using restarted = db.reopen();
+          restarted.run("DROP TRIGGER lose_claim");
+          const resumed = yield* handoff(restarted, original);
+          const again = Effect.provide(resumed.visitor);
+          expect(() => resumed.time.exclusive(() => true)).toThrow();
+          expect((yield* Effect.flip(claim.pipe(again, at))).reason).toBe(
+            "unavailable",
+          );
+          expect(
+            (yield* Effect.flip(firstOwnerStatus.pipe(again, at))).reason,
+          ).toBe("unavailable");
+          expect(
+            (yield* Effect.flip(
+              revokeFirstOwnerInvitation.pipe(
+                Effect.provide(resumed.recovery),
+                at,
+              ),
+            )).reason,
+          ).toBe("unavailable");
+          expect(
+            (yield* Effect.flip(verify(restarted).pipe(again))).reason,
+          ).toBe("evidence");
+          expect(yield* Ref.get(probes)).toBe(0);
+          const repeat = resumed.installer;
+          expect(
+            (yield* Effect.flip(provision.pipe(Effect.provide(repeat.layer))))
+              .reason,
+          ).toBe("evidence");
+          expect(repeat.writes).toEqual([]);
+          expect(load(restarted)).toEqual(frozen);
+        }).pipe(Effect.scoped),
+      ),
+  );

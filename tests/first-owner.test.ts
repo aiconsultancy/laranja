@@ -17,7 +17,12 @@ import {
   OwnerReservation,
 } from "../src/hosts/first-owner.ts";
 import type { Store } from "../src/hosts/store.ts";
-import { bootstrap, immediate, request } from "./first-owner-fixture.ts";
+import {
+  atClaimDispatch as at,
+  bootstrap,
+  immediate,
+  request,
+} from "./first-owner-fixture.ts";
 import { target, empty } from "./installation-fixture.ts";
 import { audience, authorize } from "./site-fixture.ts";
 
@@ -510,26 +515,6 @@ test("a clock rewind during inspection is denied and the signed start is inclusi
       }
     }).pipe(Effect.provide(TestClock.layer())),
   ));
-
-const at = (
-  clock: Clock.Clock,
-  verification: number,
-  dispatch: number | (() => number) = verification,
-) => {
-  let sampled = 0;
-  return Effect.provideService(Clock.Clock, {
-    currentTimeMillis: Effect.succeed(verification * 1000),
-    currentTimeMillisUnsafe: () =>
-      sampled++ < 2
-        ? verification * 1000
-        : (typeof dispatch === "number" ? dispatch : dispatch()) * 1000,
-    currentTimeNanos: clock.currentTimeNanos,
-    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-    monotonicTimeNanos: clock.monotonicTimeNanos,
-    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-    sleep: (duration) => clock.sleep(duration),
-  });
-};
 
 test("check the invitation, assertion and sign-in again at the exact dispatch boundary", () =>
   Effect.runPromise(

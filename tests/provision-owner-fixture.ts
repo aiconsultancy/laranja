@@ -26,8 +26,8 @@ const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 
 // Keep the original installer receipt independent of the mutable owner record.
 // Only the decision and the watermark can change after handoff.
-function current(db: InstallationJournal, original: Snapshot) {
-  const snapshot = readReady(db);
+function retained(snapshot: Snapshot, original: Snapshot) {
+  ok(original.control.invitation);
   const { invitation } = snapshot.control;
   ok(invitation);
   const { record, greatestSecond, reservation } = invitation;
@@ -40,12 +40,13 @@ function current(db: InstallationJournal, original: Snapshot) {
   });
   deepStrictEqual(record.reservation, reservation);
   ok(greatestSecond >= reservation.openedAt);
+  ok(greatestSecond >= original.control.invitation.greatestSecond);
   if (record.state === "claimed") ok(greatestSecond >= record.boundAt);
   return { snapshot, invitation };
 }
 
 function enter(db: InstallationJournal, original: Snapshot) {
-  const { snapshot, invitation } = current(db, original);
+  const { snapshot, invitation } = retained(readReady(db), original);
   return { snapshot, invitation, ...beginDispatch(db, snapshot) };
 }
 
@@ -56,8 +57,11 @@ export const handoff = Effect.fnUntraced(function* (
   strictEqual(original.control.checkpoint?.through, "complete");
   ok(original.control.invitation);
   const { reservation } = original.control.invitation;
+  const installer = operator(db, {
+    validateRead: (snapshot) => retained(snapshot, original),
+  });
   const reader = yield* InstallationReader.pipe(
-    Effect.provide(operator(db).layer),
+    Effect.provide(installer.layer),
   );
   let active: ReturnType<typeof enter> | undefined;
   const time = InvitationTime.of({
@@ -67,7 +71,10 @@ export const handoff = Effect.fnUntraced(function* (
       try {
         const result = run((observed) => {
           strictEqual(active, session);
-          return session.advance(observed);
+          active = undefined;
+          const greatest = session.advance(observed);
+          active = session;
+          return greatest;
         });
         // Time-only checks and a refused guard still preserve advances.
         if (active) session.commit();
@@ -80,7 +87,7 @@ export const handoff = Effect.fnUntraced(function* (
   const store: typeof OwnerControl.Service.store = {
     async get(key) {
       strictEqual(key, firstOwnerKey);
-      const { invitation } = current(db, original);
+      const { invitation } = retained(readReady(db), original);
       const value = Option.getOrThrow(encode(invitation.record));
       const { buffer } = new TextEncoder().encode(value);
       return {
@@ -117,8 +124,10 @@ export const handoff = Effect.fnUntraced(function* (
           }
         : undefined;
       if (!guard()) return undefined;
-      commit(mutation);
+      // A caller can catch a write failure. Never follow it with the
+      // time-only commit that would otherwise clear the durable stop.
       active = undefined;
+      commit(mutation);
       return { completion: Promise.resolve(matches ? "applied" : "conflict") };
     },
   };
@@ -127,6 +136,7 @@ export const handoff = Effect.fnUntraced(function* (
     Layer.succeed(InstallationReader, reader),
   );
   return {
+    installer,
     reader,
     time,
     visitor: Layer.merge(

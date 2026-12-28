@@ -393,6 +393,7 @@ function dispatch(
 export function operator(
   db: InstallationJournal,
   options: {
+    readonly validateRead?: (snapshot: typeof Snapshot.Type) => void;
     readonly stopAfter?: string;
     readonly afterPrepare?: Effect.Effect<void>;
     readonly release?: typeof pin;
@@ -406,7 +407,11 @@ export function operator(
   const writes: string[] = [];
   const release = options.release ?? { ...pin };
   const read = Effect.try({
-    try: () => readReady(db),
+    try: () => {
+      const snapshot = readReady(db);
+      options.validateRead?.(snapshot);
+      return snapshot;
+    },
     catch: failure,
   });
   const layer = Layer.merge(
