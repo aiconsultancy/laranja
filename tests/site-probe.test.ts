@@ -431,7 +431,16 @@ test("a mismatch confirmation requires the exact wrong bundle and a complete, co
   Effect.runPromise(
     Effect.gen(function* () {
       const wrong = bundleDigest(previous, css);
+      const invalid = inspectGeneration(
+        { get: () => Effect.die("unexpected network call") },
+        origin,
+        view.generation,
+        expected,
+        expected,
+      );
+      expect((yield* Effect.flip(invalid)).phase).toBe("release");
       for (const page of [
+        response(200, previous).pipe(Effect.delay("5 seconds")),
         response(200, html),
         response(200, other),
         response(503, previous),

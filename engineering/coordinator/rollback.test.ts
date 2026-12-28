@@ -419,7 +419,6 @@ const rehearse = Effect.fnUntraced(function* (
     200,
   );
   const bindings = {
-    STORE: yield* host.bucket,
     ACCESS_POLICY: yield* json({
       ...rules.policy,
       changeScope: { organizationId: "example", projectId: "app" },
@@ -427,13 +426,47 @@ const rehearse = Effect.fnUntraced(function* (
     ENVIRONMENT_SCOPE: scope,
     ENVIRONMENTS: namespace(host),
   };
-  const page = yield* Effect.promise(() =>
-    gateway.fetch(new Request("https://example.test/"), bindings),
-  );
-  expect(page.status).toBe(200);
-  const bytes = yield* Effect.promise(() => page.arrayBuffer());
-  expect(new Uint8Array(bytes)).toEqual(first.client.html);
-  yield* observe(client, restored);
+  const restoredPage = Effect.gen(function* () {
+    const STORE = yield* host.bucket;
+    const get = (path: string) =>
+      Effect.promise(() =>
+        gateway.fetch(new Request("https://example.test" + path), {
+          ...bindings,
+          STORE,
+        }),
+      );
+    const page = yield* get("/");
+    const css = yield* get("/styles.css");
+    expect(page.status).toBe(200);
+    expect(css.status).toBe(404);
+    for (const response of [page, css])
+      expect(response.headers.get("X-Laranja-Generation")).toBe("3");
+    const bytes = new Uint8Array(
+      yield* Effect.promise(() => page.arrayBuffer()),
+    );
+    expect(bytes).toEqual(first.client.html);
+    return bytes;
+  });
+  const retainedBytes = yield* restoredPage;
+  if (scenario === "failed promotion") {
+    const verified = yield* probeWindow(restored, () => retainedBytes, 4);
+    yield* client.put(scope + "/observation", verified);
+    expect(
+      yield* result(yield* run(observer, "Observe", restored)),
+    ).toMatchObject({
+      result: "verified",
+      generation: 3,
+      actor: observer,
+    });
+    yield* host.restart;
+    expect(yield* matchesDesired(yield* host.bucket, restored)).toBe(true);
+    const bytes = yield* restoredPage;
+    expect(yield* probeWindow(restored, () => bytes, 4)).toMatchObject({
+      target: restored,
+      observer,
+      healthy: true,
+    });
+  } else yield* observe(client, restored);
   expect(yield* result(yield* start)).toEqual(receipt);
   expect((yield* deliver).status).toBe(409);
   expect(

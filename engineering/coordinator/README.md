@@ -421,7 +421,17 @@ The observer [samples the site](../../docs/observation.md#check-from-outside-the
 
 ### Persistent wrong files
 
-A signed negative observation **permanently settles this execution as failed**. Never automate this step. After allowing for propagation, independently compare the applied target, provider and public route. Confirm the exact generation on both responses and calculate the [bundle digest](../../src/hosts/import-site.ts) of the wrong files. Keep the target, measurements and digest with the incident. Verify that a compatible, previously verified release and its evidence are available for recovery.
+A signed negative observation **permanently settles this execution as failed**. Never automate this step. After allowing for propagation, independently compare the applied target, provider and public route. Confirm the exact generation on both responses and calculate the [bundle digest](../../src/hosts/import-site.ts) of the wrong files. Keep the target, measurements, digest and exact command with the incident. The report itself carries only the target, observer, time and verdict. Review the irreversible decision before starting the fresh window.
+
+For example, from the checkout root with both independently captured files, run the following command. Omit the last argument only for a generation-confirmed 404 on the stylesheet. Keep an empty stylesheet as a file.
+
+```sh
+bun -e 'import { bundleDigest } from "./src/hosts/import-site.ts"
+const [page, css] = Bun.argv.slice(1)
+console.log(bundleDigest(await Bun.file(page).bytes(), css ? await Bun.file(css).bytes() : null))' index.html styles.css
+```
+
+Verify that a compatible, previously verified release and its evidence are available for recovery.
 
 Only after that investigation, have the independent observer repeat the check against that exact target and wrong digest.
 
@@ -431,7 +441,9 @@ bun engineering/coordinator/observe.ts "$target_file" "$origin" "$scope" "$obser
 
 This separate check emits a negative report only if **every sample** in a fresh window returns those same wrong bytes under the applied generation, with at least five samples. If the digest equals the planned digest, the site converges, a sample fails or the files vary, stop. There is no report. Use the ordinary observer again. Missing observation alone cannot establish failure.
 
-On success, review the exact target and negative result, then use the same trusted publisher and signed Observe procedure above. If the report expires, repeat the measurement. Check the failed receipt before a separately authorised direct human Admin starts [independent static rollback](#independent-static-rollback). The observer cannot request rollback. Verify the retained files under the new generation with the ordinary observer. This procedure cannot recover a missing archive or a disputed provider switch.
+Persistent HTTP errors, redirects and varying files still leave the release in flight. There is no automatic rollback.
+
+On success, check the target and negative result against the reviewed decision, then use the same trusted publisher and signed Observe procedure above. If the report expires, repeat the measurement. Check the failed receipt before a separately authorised direct human Admin starts [independent static rollback](#independent-static-rollback). The observer cannot request rollback. Verify the retained files under the new generation with the ordinary observer. This procedure cannot recover a missing archive or a disputed provider switch.
 
 ## Production clients
 
