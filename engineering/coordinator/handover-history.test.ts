@@ -565,3 +565,182 @@ test(
     ),
   30_000,
 );
+
+test(
+  "replacing identical rules permits refresh but cannot revive Start for dispatch",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const client = yield* access(
+          host,
+          keys,
+          Generation.make(live.generation),
+          Target.fields.operation.make("next"),
+        );
+        const { target, post, configure, rules } = client;
+        const healthy = Effect.gen(function* () {
+          const observedAt = yield* Clock.currentTimeMillis;
+          yield* site.put(scope + "/observation", {
+            observer,
+            target: live,
+            healthy: true,
+            observedAt,
+          });
+          return observedAt;
+        });
+        yield* healthy;
+        yield* send(observer, "Observe", live);
+        yield* send(agent, "Request", target);
+        yield* send(reviewer, "Approve", target);
+        yield* send(runner, "Start", target);
+        yield* configure(rules);
+        const observedAt = yield* healthy;
+        expect(
+          (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        expect(
+          (yield* post(runner, { target, action: "Deliver" }, scope, "3"))
+            .status,
+        ).toBe(403);
+        const { storage } = yield* site.snapshot;
+        yield* site.loadSnapshot({
+          ...storage,
+          pending: { ...target, generation: target.generation + 1 },
+        });
+        const initial = yield* site.snapshot;
+        const refused = yield* site.readReceipt(operator, active);
+        expect(refused.status).toBe(409);
+        expect(yield* Effect.promise(() => refused.text())).toBe("");
+        expect(yield* site.snapshot).toEqual(initial);
+      }),
+    ),
+  30_000,
+);
+
+test.each([false, true])(
+  "rollback evidence must have been promoted before the intervening switch (after failure %s)",
+  (failed) =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const observe = Effect.fnUntraced(function* (
+          target: typeof Target.Type,
+          healthy: boolean,
+        ) {
+          yield* site.put(scope + "/observation", {
+            observer,
+            target,
+            healthy,
+            observedAt: yield* Clock.currentTimeMillis,
+          });
+          yield* send(observer, "Observe", target);
+        });
+        const archive = Effect.fnUntraced(function* ({
+          target,
+          html,
+          bytes,
+        }: typeof site.candidate) {
+          const store = yield* host.bucket;
+          yield* site.stageBundle(target.plan.release, html);
+          yield* Effect.promise(() =>
+            store.put("verified/" + target.plan.evidence, bytes),
+          );
+        });
+        const advance = Effect.fnUntraced(function* (
+          base: typeof Target.Type,
+          operation: string,
+          healthy: boolean,
+        ) {
+          const client = yield* access(
+            host,
+            keys,
+            Generation.make(base.generation),
+            Target.fields.operation.make(operation),
+          );
+          const { target } = client;
+          yield* archive(client);
+          yield* send(agent, "Request", target);
+          yield* send(reviewer, "Approve", target);
+          yield* send(runner, "Start", target);
+          yield* send(runner, "Deliver", target);
+          const next = yield* Schema.decodeEffect(Target)({
+            ...target,
+            generation: target.generation + 1,
+          });
+          yield* observe(next, healthy);
+          return next;
+        });
+        const reject = Effect.gen(function* () {
+          const initial = yield* site.snapshot;
+          const response = yield* site.readReceipt(operator, active);
+          expect(response.status).toBe(409);
+          expect(yield* Effect.promise(() => response.text())).toBe("");
+          expect(yield* site.snapshot).toEqual(initial);
+        });
+        yield* archive(site.candidate);
+        yield* observe(live, true);
+        const second = yield* advance(live, "second", true);
+        const applied = failed
+          ? yield* advance(second, "third", false)
+          : second;
+        if (failed) {
+          const { storage } = yield* site.snapshot;
+          const state = yield* Schema.decodeUnknownEffect(
+            Environment.definition.state.cases.idle,
+          )(storage["state"]);
+          const previous = {
+            release: applied.plan.release,
+            evidence: applied.plan.evidence,
+          };
+          yield* site.loadSnapshot({
+            ...storage,
+            state: { ...state, previous },
+          });
+          yield* reject;
+          yield* site.loadSnapshot(storage);
+        }
+        const { plan } = failed ? second : live;
+        if (!plan.evidence) return yield* Effect.die("Missing predecessor");
+        const reserved = yield* Schema.decodeEffect(Target)({
+          scope,
+          operation: "recover",
+          generation: applied.generation,
+          plan: { ...plan, id: plan.evidence },
+        });
+        yield* send(operator, "Rollback", reserved);
+        const { storage } = yield* site.snapshot;
+        const key = "admit:" + reserved.operation;
+        const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          storage[key],
+        );
+        const { input } = row;
+        const { action } = input;
+        if (action._tag !== "Rollback")
+          return yield* Effect.die("Missing rollback");
+        expect(action.proof.generation + 2).toBe(reserved.generation);
+        for (const generation of [
+          site.state.generation - 1,
+          reserved.generation - 1,
+        ]) {
+          const proof = { ...action.proof, generation };
+          yield* site.loadSnapshot({
+            ...storage,
+            [key]: {
+              ...row,
+              input: { ...input, action: { ...action, proof } },
+            },
+          });
+          yield* reject;
+        }
+      }),
+    ),
+  30_000,
+);

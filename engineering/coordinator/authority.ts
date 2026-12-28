@@ -2,7 +2,7 @@ import type { R2Bucket, SyncKvStorage } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { changeAuthority } from "../../src/hosts/access.ts";
-import { Principal } from "../../src/release/index.ts";
+import { Principal, type State as Pilot } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
   alreadyLive,
@@ -334,6 +334,12 @@ export function unobserved(kv: Reader, target: typeof Target.Type) {
 }
 
 type State = typeof Environment.definition.state.Type;
+type Version = typeof Authority.Type.policyVersion;
+type Admission = {
+  through: number;
+  versions: readonly Version[];
+  resumedAt?: number;
+};
 type Open = Exclude<State, { _tag: "idle" }>;
 type Phase =
   | Open
@@ -362,6 +368,7 @@ function promotionWindow(
   kv: Reader,
   base: typeof Target.Type,
   phase: Exclude<Phase, { _tag: "recovering" }>,
+  original: typeof Pilot.Type,
   executor?: typeof Principal.Type,
 ) {
   const request = participant(kv, base, "Request");
@@ -382,6 +389,21 @@ function promotionWindow(
         !delegation.delegator.startsWith("user:") ||
         delegation.delegator === proof.verifier ||
         !sameTarget({ ...delegation, scope: base.scope }, base)))
+  )
+    return;
+  // Promotion evidence fixes a single base generation. It cannot
+  // have been live before that promotion was even requested.
+  const retained = phase._tag === "settled" ? phase.state : phase;
+  if (
+    proof.id === original.currentEvidence ||
+    proof.id === original.previousEvidence ||
+    proof.id === retained.previous?.evidence ||
+    ((phase._tag !== "settled" || retained.failed) &&
+      proof.id === retained.liveEvidence) ||
+    (phase._tag === "settled" &&
+      retained._tag !== "idle" &&
+      retained._tag !== "recovering" &&
+      proof.id === retained.plan.evidence)
   )
     return;
   if (phase._tag === "settled") {
@@ -423,7 +445,8 @@ function rollbackWindow(
   phase: Extract<Phase, { _tag: "executing" | "recovering" | "settled" }>,
   entry: NonNullable<ReturnType<typeof executionEntry>>,
   through: number,
-) {
+  original: typeof Pilot.Type,
+): Admission | undefined {
   const { action, actor, generation } = entry.input;
   const recovery = rollbackRecovery(kv, target);
   if (
@@ -441,6 +464,32 @@ function rollbackWindow(
         recovery.recordedAt >= recovery.authority.expires))
   )
     return;
+  // Import checked both immutable evidence objects before staging.
+  // A later proof needed a promotion and another switch to make the
+  // promoted site eligible for recovery.
+  const { proof } = action;
+  if (
+    proof.id === original.currentEvidence ||
+    proof.id === original.previousEvidence
+  ) {
+    const release =
+      proof.id === original.currentEvidence
+        ? original.current
+        : original.previous;
+    if (
+      !original.currentEvidence ||
+      proof.release !== release ||
+      proof.generation >= original.generation
+    )
+      return;
+  } else if (
+    proof.generation < original.generation ||
+    proof.generation > generation - 2 ||
+    (original.currentEvidence &&
+      proof.release === original.current &&
+      proof.generation <= original.generation)
+  )
+    return;
   if (phase._tag === "recovering") {
     const retained = rollbackPlan({ ...phase, _tag: "idle" });
     if (
@@ -450,7 +499,16 @@ function rollbackWindow(
     )
       return;
   } else if (phase.observer === action.proof.verifier) return;
-  return Math.min(entry.authority.expires - 1, recovery?.recordedAt ?? through);
+  return {
+    through: Math.min(
+      entry.authority.expires - 1,
+      recovery?.recordedAt ?? through,
+    ),
+    ...(recovery ? { resumedAt: recovery.recordedAt } : {}),
+    versions: recovery
+      ? [entry.authority.policyVersion, recovery.authority.policyVersion]
+      : [entry.authority.policyVersion],
+  };
 }
 
 // The applied operation and any open successor share these admission
@@ -461,7 +519,8 @@ function admissionWindow(
   target: typeof Target.Type,
   phase: Phase,
   through: number,
-) {
+  original: typeof Pilot.Type,
+): Admission | undefined {
   if (
     target.plan.kind !== "static" ||
     kv.get(journalKey("Cancel", target.operation)) !== undefined
@@ -474,7 +533,10 @@ function admissionWindow(
       kv.get(journalKey("Start", target.operation)) !== undefined
     )
       return;
-    return promotionWindow(kv, target, phase)?.through;
+    const window = promotionWindow(kv, target, phase, original);
+    return (
+      window && { through: window.through, versions: [window.policyVersion] }
+    );
   }
   const entry = executionEntry(kv, target);
   if (!entry || entry.authority.delegation) return;
@@ -487,7 +549,7 @@ function admissionWindow(
     return;
   const latest = Math.min(through, entry.authority.expires - 1);
   if (action._tag === "Rollback")
-    return rollbackWindow(kv, target, phase, entry, through);
+    return rollbackWindow(kv, target, phase, entry, through, original);
   if (
     phase._tag === "recovering" ||
     !actor.startsWith("service:") ||
@@ -499,14 +561,41 @@ function admissionWindow(
     !action.approverGranted
   )
     return;
-  const window = promotionWindow(kv, { ...target, generation }, phase, actor);
+  const window = promotionWindow(
+    kv,
+    { ...target, generation },
+    phase,
+    original,
+    actor,
+  );
   if (!window || window.policyVersion !== entry.authority.policyVersion) return;
-  return Math.min(latest, window.through);
+  return {
+    through: Math.min(latest, window.through),
+    versions: [window.policyVersion],
+  };
 }
 
-export function openWindow(kv: Reader, state: Open, through: number) {
+export function openWindow(
+  kv: Reader,
+  state: State,
+  through: number,
+  original: typeof Pilot.Type,
+): Admission | undefined {
+  if (state._tag === "idle") return { through, versions: [] };
   if (!unobserved(kv, state)) return;
-  return admissionWindow(kv, state, state, through);
+  return admissionWindow(kv, state, state, through, original);
+}
+
+// Each version names one write of the scoped rules object. Replacing
+// the rules, even with identical bytes, cannot restore an older version.
+export function orderedPolicies(versions: readonly Version[]) {
+  const seen = new Set<Version>();
+  for (const [i, version] of versions.entries()) {
+    if (versions[i - 1] === version) continue;
+    if (seen.has(version)) return false;
+    seen.add(version);
+  }
+  return true;
 }
 
 const decodeRecovery = Schema.decodeUnknownOption(RecoveryReceipt, {
@@ -519,7 +608,7 @@ export function reconciliation(
   now: number,
 ) {
   const value = kv.get(reconcileKey(target));
-  if (value === undefined) return since;
+  if (value === undefined) return { at: since, versions: [] };
   const saved = Option.getOrUndefined(decodeRecovery(value));
   if (
     saved &&
@@ -530,7 +619,10 @@ export function reconciliation(
     saved.acknowledgedAt <= now &&
     saved.acknowledgedAt < saved.authority.expires
   )
-    return saved.acknowledgedAt;
+    return {
+      at: saved.acknowledgedAt,
+      versions: [saved.authority.policyVersion],
+    };
   return undefined;
 }
 
@@ -540,14 +632,15 @@ export function inspectedObservation(
   kv: Reader,
   target: typeof Target.Type,
   since: number,
-  reconciled: number,
+  reconciled: NonNullable<ReturnType<typeof reconciliation>>,
   now: number,
   state: State,
+  original: typeof Pilot.Type,
 ) {
   const history = reportHistory(kv, target);
   if (!history) return;
   const { first, latest } = history;
-  const settledAfter = Math.max(first.observedAt, reconciled);
+  const settledAfter = Math.max(first.observedAt, reconciled.at);
   if (
     !first.observer.startsWith("service:") ||
     first.observedAt < since ||
@@ -557,15 +650,26 @@ export function inspectedObservation(
     Math.max(settledAfter, latest.observedAt) >= latest.authority.expires
   )
     return;
-  const activatedBy = admissionWindow(
+  const admission = admissionWindow(
     kv,
     target,
     { _tag: "settled", observer: first.observer, state },
     since,
+    original,
   );
-  if (activatedBy === undefined) return;
+  if (!admission) return;
   return {
-    activatedBy,
+    activatedBy: admission.through,
+    versions: [
+      ...admission.versions,
+      ...reconciled.versions,
+      first.authority.policyVersion,
+    ],
+    refresh: first === latest ? [] : [latest.authority.policyVersion],
+    refreshThrough: Math.min(
+      latest.observedAt + 30_000,
+      latest.authority.expires - 1,
+    ),
     settledAfter,
     restoreAfter: Math.max(settledAfter, latest.observedAt),
     healthy: first.healthy,

@@ -397,6 +397,11 @@ It checks whether the retained releases fit the number of completed switches.
 It cannot reconstruct older release history or confirm archived bytes.
 
 Approval windows must allow the steps and attempts to run in order.
+An execution proves its own decision even when the separate approval row is
+missing. In that case the check uses the decision’s recorded expiry. A lost
+renewal could have shortened the window. Reconcile any missing records with
+your independent copies before relying on the timing.
+
 A stamp needs the exact decision in the SQLite execution or the separate
 retained approval. A later renewal alone cannot prove an earlier stamp.
 

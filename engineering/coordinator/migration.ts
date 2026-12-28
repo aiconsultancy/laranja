@@ -11,6 +11,7 @@ import {
   deny,
   inspectedObservation,
   openWindow,
+  orderedPolicies,
   reconciliation,
   unobserved,
 } from "./authority.ts";
@@ -235,7 +236,11 @@ function matchesImport(
 function switchTimes(
   kv: Pick<SyncKvStorage, "get">,
   original: typeof Target.Type,
-  { state, applied }: NonNullable<ReturnType<typeof transitionReceipts>>,
+  {
+    state,
+    applied,
+    instruction,
+  }: NonNullable<ReturnType<typeof transitionReceipts>>,
   now: number,
 ) {
   const since = kv.get("appliedAt");
@@ -252,15 +257,14 @@ function switchTimes(
     kv.get(reconcileKey(state)) !== undefined
   )
     return undefined;
-  const through =
-    state._tag === "idle"
-      ? now
-      : openWindow(
-          kv,
-          state,
-          acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
-        );
-  if (through === undefined) return undefined;
+  const open = openWindow(
+    kv,
+    state,
+    acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
+    instruction.original,
+  );
+  if (!open) return undefined;
+  const { through } = open;
   if (applied.generation === original.generation)
     return since === undefined &&
       exact(applied, original) &&
@@ -271,7 +275,10 @@ function switchTimes(
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
   const reconciled = reconciliation(kv, applied, since, now);
   if (reconciled === undefined) return undefined;
-  if (acknowledged) return { activatedBy: through, restoreAfter: 0 };
+  if (acknowledged)
+    return orderedPolicies([...open.versions, ...reconciled.versions])
+      ? { activatedBy: through, restoreAfter: 0 }
+      : undefined;
   const report = inspectedObservation(
     kv,
     applied,
@@ -279,15 +286,44 @@ function switchTimes(
     reconciled,
     now,
     state,
+    instruction.original,
   );
-  if (!report || report.healthy !== !state.failed) return undefined;
+  if (
+    !report ||
+    report.healthy !== !state.failed ||
+    report.settledAfter > through
+  )
+    return undefined;
   // A refresh may follow Start but cannot follow a pending dispatch.
   // Promotion dispatch rechecks all three retained grants. Rollback
   // dispatch can use fresh authority, including a nominated successor.
   const pendingPromotion =
     state._tag === "executing" && kv.get("pending") !== undefined;
-  const earliest = pendingPromotion ? report.restoreAfter : report.settledAfter;
-  return earliest <= through ? report : undefined;
+  if (
+    report.restoreAfter <= through &&
+    orderedPolicies([...report.versions, ...report.refresh, ...open.versions])
+  )
+    return report;
+  if (pendingPromotion) return undefined;
+  // A rollback takeover is recorded once. A refresh can fall before
+  // or after that record when the delivery itself has not yet started.
+  if (
+    (open.resumedAt === undefined || open.resumedAt <= report.refreshThrough) &&
+    orderedPolicies([...report.versions, ...open.versions, ...report.refresh])
+  )
+    return report;
+  if (
+    open.resumedAt !== undefined &&
+    report.restoreAfter <= open.resumedAt &&
+    orderedPolicies([
+      ...report.versions,
+      ...open.versions.slice(0, 1),
+      ...report.refresh,
+      ...open.versions.slice(1),
+    ])
+  )
+    return report;
+  return undefined;
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order

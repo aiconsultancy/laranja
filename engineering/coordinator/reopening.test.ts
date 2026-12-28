@@ -459,7 +459,10 @@ const changedProofs = Effect.fnUntraced(function* (
   const patches =
     action._tag === "Request"
       ? [{ generation: input.generation + 1 }, { promotionId: other }]
-      : [{ generation: input.generation }];
+      : [
+          { generation: input.generation },
+          { generation: input.generation - 1 },
+        ];
   return [...patches, { release: other }, { id: other }].map((change) => ({
     [key]: {
       ...entry,
@@ -534,6 +537,23 @@ test(
         const acknowledged = yield* Schema.decodeUnknownEffect(Schema.Natural)(
           storage["appliedAt"],
         );
+        // A takeover can be recorded before dispatch. A late refresh
+        // does not invalidate a successor's freshly authorised retry.
+        const observedAt = yield* Clock.currentTimeMillis;
+        expect(observedAt).toBeGreaterThan(recovery.recordedAt);
+        yield* site.loadSnapshot({
+          ...waiting,
+          pending: restored,
+          [recoveryKey]: recovery,
+          ["refresh:" + live.operation]: {
+            target: live,
+            observer,
+            healthy: false,
+            observedAt,
+            authority: recovery.authority,
+          },
+        });
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         for (const patch of [
           { [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 } },
           { ["admit:" + restored.operation]: undefined },
