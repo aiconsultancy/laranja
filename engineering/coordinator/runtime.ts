@@ -31,7 +31,7 @@ export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRunti
 ) {}
 
 interface OperatorRelay {
-  readonly channel: "admin" | "import-status";
+  readonly channel: "admin" | "approval" | "import-status";
   readonly origin: string;
   readonly orderDigest: string;
 }
@@ -99,10 +99,10 @@ const bundle = Effect.fnUntraced(function* (entry: string) {
   return yield* attempt("bundle", () => output.text());
 });
 
-function hostEntry(
-  trusted: boolean,
-  profile?: "lose-provider-reply" | "serving" | "origin",
-) {
+type Profile = "approval" | "lose-provider-reply" | "serving" | "origin";
+
+function hostEntry(trusted: boolean, profile?: Profile) {
+  if (profile === "approval") return "./approval-fixture.ts";
   const host =
     profile === "origin"
       ? "./trusted.ts"
@@ -186,7 +186,7 @@ export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
   jwks?: string,
   handoverScope?: typeof Scope.Type,
-  profile?: "lose-provider-reply" | "serving" | "origin",
+  profile?: Profile,
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(

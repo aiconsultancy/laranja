@@ -1,0 +1,167 @@
+import { expect } from "bun:test";
+
+import { Clock, Effect, Schema } from "effect";
+
+import { Generation } from "../../src/release/index.ts";
+import type { Target } from "./delivery.ts";
+import { HandoverApproval } from "./handover-approval.ts";
+import { identities } from "./identity-fixture.ts";
+import type { Rules } from "./permissions.ts";
+import { pilot } from "./pilot-fixture.ts";
+import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
+import {
+  access,
+  human as operator,
+  reviewer as approver,
+  scope,
+} from "./signed-fixture.ts";
+
+export const requester = "user:requester";
+export const backup = "user:backup";
+export const parties = { requester, approver };
+export const pause = { _tag: "Pause", scope, epoch: 1 };
+export const activate = { _tag: "Activate", scope, epoch: 2 };
+export const restore = { _tag: "Restore", scope, epoch: 3 };
+
+// Adds a separate requester and a second eligible approver.
+export const staff = (rules: typeof Rules.Encoded, expires: number) => ({
+  ...rules,
+  policy: {
+    ...rules.policy,
+    verifiers: [approver, backup],
+    members: [
+      ...rules.policy.members,
+      { principal: requester, team: "ops" },
+      { principal: backup, team: "build" },
+    ],
+  },
+  expiries: [
+    ...rules.expiries,
+    { principal: requester, expires },
+    { principal: backup, expires },
+  ],
+});
+
+type Keys = Effect.Success<ReturnType<typeof identities>>;
+
+// A pilot with a separate requester, approver and backup approver, plus the
+// calls and whole-state snapshots that the approval tests share.
+const setUp = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Keys,
+) {
+  const candidate = yield* access(host, keys, Generation.make(17));
+  const { configure, put, rules } = candidate;
+  const site = yield* pilot(host, keys, scope);
+  const staffed = staff(rules, (yield* Clock.currentTimeMillis) + 600_000);
+  yield* configure(staffed);
+  const { first, earlier, approve, submit } = site;
+  const stage = (
+    instruction: unknown,
+    approval: object | null = parties,
+    target = earlier,
+  ) => site.stageOrder(instruction, target, { approval });
+  const importOrder = {
+    _tag: "Import",
+    scope,
+    original: first,
+    expected: first,
+  };
+  const run = Effect.fnUntraced(function* (
+    instruction: unknown,
+    receipt: object,
+    approval: typeof parties = parties,
+    target: typeof Target.Type = earlier,
+  ) {
+    const pin = yield* stage(instruction, approval, target);
+    expect((yield* approve(pin, approval.approver)).status).toBe(200);
+    const response = yield* submit(operator, pin);
+    expect(response.status).toBe(200);
+    expect(yield* Effect.promise<unknown>(() => response.json())).toEqual(
+      receipt,
+    );
+    return pin;
+  });
+  const expectRefused = Effect.fnUntraced(function* (
+    pin: string,
+    callers: readonly string[] = [],
+  ) {
+    const before = yield* snapshot;
+    for (const who of callers)
+      expect((yield* approve(pin, who)).status).toBe(403);
+    expect((yield* submit(operator, pin)).status).toBe(403);
+    expect(yield* snapshot).toEqual(before);
+  });
+  const imported = { epoch: 1, writer: "pilot", pointer: first };
+  // Everything a refused command must leave alone: R2, provider and SQLite.
+  const snapshot = Effect.gen(function* () {
+    const response = yield* host.request(
+      scope,
+      new Request("https://coordinator.test/"),
+    );
+    const storage = yield* Schema.decodeUnknownEffect(
+      Schema.Record(Schema.String, Schema.Unknown),
+    )(yield* Effect.promise<unknown>(() => response.json()));
+    return { ...(yield* site.records), storage };
+  });
+  return {
+    ...site,
+    candidate,
+    snapshot,
+    expectRefused,
+    configure,
+    put,
+    staffed,
+    stage,
+    run,
+    importOrder,
+    imported,
+    importPilot: run(importOrder, imported),
+    paused: { epoch: 2, writer: "paused", pointer: first },
+  };
+});
+
+export type Site = Effect.Success<ReturnType<typeof setUp>>;
+type Snapshot = Effect.Success<Site["snapshot"]>;
+export const withoutApprovals = ({ storage, ...shared }: Snapshot) => ({
+  ...shared,
+  storage: Object.fromEntries(
+    Object.entries(storage).filter(
+      ([key]) => !key.startsWith("handover:approval:"),
+    ),
+  ),
+});
+
+export const execution = ({ storage }: Snapshot, pin: string) =>
+  storage["handover:execution:" + pin];
+export const reopening = ({ storage }: Snapshot) =>
+  storage["handover:reopening"];
+export const attempts = ({ storage }: Snapshot) =>
+  storage["handover:reopening-attempts"];
+export const decodeRecord = Schema.decodeUnknownEffect(HandoverApproval);
+
+// Another order for the same step, with the backup approver.
+export const covered = { requester, approver: backup };
+export const restorePaused = { ...restore, epoch: 2 };
+
+export const drill = <E>(
+  use: (
+    site: Site,
+    host: CoordinatorRuntime,
+    keys: Keys,
+  ) => Effect.Effect<void, E>,
+) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      yield* withRuntime(
+        (host) =>
+          setUp(host, keys).pipe(
+            Effect.flatMap((site) => use(site, host, keys)),
+          ),
+        keys.jwks,
+        scope,
+        "approval",
+      );
+    }),
+  );

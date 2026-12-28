@@ -5,15 +5,16 @@ import type {
 } from "@cloudflare/workers-types";
 import { Effect, Option, Schema, Stream } from "effect";
 
-import {
-  encodeFence,
-  fenceMaxSize,
-  Principal,
-  State,
-} from "../../src/release/index.ts";
-import { authorize, controlRecord, current, deny } from "./authority.ts";
+import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
+import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Scope, Generation, ReleaseId } from "./environment.ts";
+import {
+  approvedOrder,
+  checkedOrder,
+  executedBy,
+  recordExecution,
+} from "./handover-approval.ts";
 import {
   currentHandover,
   Epoch,
@@ -21,8 +22,10 @@ import {
   idlePointer,
   HandoverInstruction,
   permits,
+  savedHandover,
 } from "./handover.ts";
-import { sha256, verifyPilot } from "./proof.ts";
+import { verifyPilot } from "./proof.ts";
+import { confirmReopening, findReopening, reopenPilot } from "./reopening.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -30,20 +33,11 @@ export interface TrustedBindings extends Bindings {
   HANDOVER?: string;
 }
 
-const Order = Schema.Struct({
-  operator: Principal,
-  instruction: HandoverInstruction,
-  target: Target,
-});
-const OrderPin = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const conflict = () => deny(409);
 const exact = Schema.toEquivalence(Target);
 const samePointer = Schema.toEquivalence(State);
 export const hasImport = (kv: SyncKvStorage) => kv.get(backup) !== undefined;
 const encodePointer = Schema.encodeEffect(Schema.fromJsonString(State));
-const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), {
-  onExcessProperty: "error",
-});
 const key = "release";
 const backup = "migration:source";
 const maxPilotPointerSize = 64 * 1024;
@@ -86,7 +80,12 @@ const readPilot = Effect.fnUntraced(function* (
       new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
     catch: conflict,
   });
-  return { text, etag: item.etag, version: item.version };
+  return {
+    text,
+    etag: item.etag,
+    version: item.version,
+    stamp: item.customMetadata?.["approval"],
+  };
 });
 
 // The pilot write path requires an ordinary State. Its serving path can read
@@ -127,46 +126,6 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
-const checkedOrder = Effect.fnUntraced(function* (
-  { id }: Pick<DurableObjectState, "id">,
-  bindings: TrustedBindings,
-  request: Request,
-) {
-  const scope = bindings.HANDOVER;
-  if (!Schema.is(Scope)(scope) || scope !== id.name)
-    return yield* Effect.fail(deny());
-  const pin = request.headers.get("X-Laranja-Order");
-  if (!Schema.is(OrderPin)(pin)) return yield* Effect.fail(deny());
-  const orderKey = scope + "/handover";
-  const record = yield* controlRecord(bindings.CONTROL, orderKey);
-  const { operator, instruction, target } = yield* decodeOrder(
-    record.text,
-  ).pipe(Effect.mapError(conflict));
-  if (
-    instruction.scope !== scope ||
-    target.scope !== scope ||
-    !operator.startsWith("user:")
-  )
-    return yield* Effect.fail(deny());
-  // Require the nominated human and the existing direct production admin grant.
-  const session = yield* authorize(bindings.CONTROL, request, {
-    action: "Cancel",
-    target,
-  });
-  if (session.principal !== operator) return yield* Effect.fail(deny());
-  const orderPin = yield* sha256(record.text).pipe(Effect.mapError(conflict));
-  if (pin !== orderPin) return yield* Effect.fail(conflict());
-  const recheck = Effect.gen(function* () {
-    if (
-      (yield* controlRecord(bindings.CONTROL, orderKey)).version !==
-      record.version
-    )
-      return yield* Effect.fail(conflict());
-    yield* current(bindings.CONTROL, session);
-  });
-  return { scope, instruction, target, recheck };
-});
-
 const verifiedSource = Effect.fnUntraced(function* (
   kv: Pick<SyncKvStorage, "get">,
   store: R2Bucket,
@@ -204,11 +163,10 @@ export const importStatus = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const { instruction, target, recheck } = yield* checkedOrder(
-    ctx,
-    bindings,
-    request,
-  );
+  const {
+    order: { instruction, target },
+    recheck,
+  } = yield* checkedOrder(ctx, bindings, request, "operator");
   if (instruction._tag !== "Import") return conflict();
   const { body } = request;
   if (body !== null) {
@@ -258,14 +216,14 @@ export const migrate = Effect.fnUntraced(function* (
 ) {
   const { storage } = ctx;
   const { kv } = storage;
-  const { scope, instruction, target, recheck } = yield* checkedOrder(
+  const { scope, digest, instruction, target, recheck } = yield* approvedOrder(
     ctx,
     bindings,
     request,
   );
   const pilot = yield* readPilot(bindings.STORE);
-  if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag === "Import") {
+    if (!(yield* confirmed(bindings, target))) return conflict();
     const source = yield* verifiedSource(
       kv,
       bindings.STORE,
@@ -273,10 +231,18 @@ export const migrate = Effect.fnUntraced(function* (
       instruction,
       target,
     );
-    yield* recheck;
-    // Import is a comparison, never a grant. A newer pilot snapshot can
-    // replace this staged input until its exact version has been fenced.
-    kv.put(backup, source);
+    const approval = yield* recheck;
+    // Import is a comparison, never a grant. One approval stages one source. A
+    // fresh approval can replace it until its exact version has been fenced.
+    const staged = readSource(kv);
+    if (!staged || !sameSource(staged, source)) {
+      const used = executedBy(kv, digest);
+      if (used?.approvedAt === approval.approvedAt) return conflict();
+      storage.transactionSync(() => {
+        kv.put(backup, source);
+        recordExecution(kv, approval);
+      });
+    }
     return Response.json(
       { writer: "pilot", epoch: 1, pointer: instruction.original },
       { headers: { "Cache-Control": "no-store" } },
@@ -288,6 +254,26 @@ export const migrate = Effect.fnUntraced(function* (
   if (!source) return conflict();
   const expectedMarker = yield* marker(source);
   const paused = pilot.text === expectedMarker;
+  // A completed order returns its receipt even after a newer release. Pause and
+  // Activate need the intact fence.
+  if (instruction._tag !== "Restore" && paused && executedBy(kv, digest)) {
+    yield* recheck;
+    return savedHandover(kv, instruction) ?? conflict();
+  }
+  // Restore needs proof that this order reopened a pilot that is still open.
+  if (
+    instruction._tag === "Restore" &&
+    before?.epoch === instruction.epoch + 1
+  ) {
+    const found = yield* findReopening(kv, pilot, before.pointer);
+    if (found?.approval.digest === digest) {
+      if (!found.unchanged && !found.published) return conflict();
+      yield* recheck;
+      confirmReopening(storage, found.approval);
+      return savedHandover(kv, instruction) ?? conflict();
+    }
+  }
+  if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag === "Pause" && before === null) {
     if (
       instruction.epoch !== 1 ||
@@ -313,7 +299,7 @@ export const migrate = Effect.fnUntraced(function* (
       });
       if (!saved) return conflict();
     }
-    yield* recheck;
+    const approval = yield* recheck;
     return yield* Effect.try({
       try: () =>
         storage.transactionSync(() => {
@@ -322,6 +308,7 @@ export const migrate = Effect.fnUntraced(function* (
           kv.delete("appliedAt");
           const result = handover(kv, instruction);
           if (!result.ok) throw conflict();
+          recordExecution(kv, approval);
           return result;
         }),
       catch: conflict,
@@ -338,7 +325,7 @@ export const migrate = Effect.fnUntraced(function* (
 
   // Close the SQLite gate first. On interruption the same instruction can
   // finish the conditional write, with both sides refusing new releases.
-  yield* recheck;
+  const approval = yield* recheck;
   const response = storage.transactionSync(() => {
     const latest = idlePointer(kv, scope);
     const serving = kv.get("applied");
@@ -349,21 +336,24 @@ export const migrate = Effect.fnUntraced(function* (
       !exact(serving, target)
     )
       return conflict();
-    return handover(kv, instruction);
+    const result = handover(kv, instruction);
+    // A repeat that only reads the receipt has executed nothing.
+    if (result.ok && currentHandover(kv)?.epoch !== before.epoch)
+      recordExecution(kv, approval);
+    return result;
   });
   if (!response.ok || instruction._tag !== "Restore") return response;
   const after = currentHandover(kv);
   if (!after || after.epoch !== instruction.epoch + 1) return conflict();
-  // Import accepts canonical pilot bytes. A trailing newline on restoration
-  // also fences delayed ETag writes when no promotion occurred.
-  const desired = (yield* encodePointer(after.pointer)) + "\n";
-  if (pilot.text === desired) return response;
+  // Another order may have reopened the pilot. This one can read that result.
+  const found = yield* findReopening(kv, pilot, after.pointer);
+  if (found) {
+    if (!found.unchanged) return conflict();
+    confirmReopening(storage, found.approval);
+    return response;
+  }
   if (!paused) return conflict();
-  yield* recheck;
-  const saved = yield* Effect.tryPromise({
-    try: () =>
-      bindings.STORE.put(key, desired, { onlyIf: { etagMatches: pilot.etag } }),
-    catch: conflict,
-  });
-  return saved ? response : conflict();
+  const admitted = yield* recheck;
+  yield* reopenPilot(storage, bindings.STORE, pilot, after.pointer, admitted);
+  return response;
 });

@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import type { EnvironmentBindings } from "../../src/hosts/environment-binding.ts";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { Origin } from "../../src/hosts/release-origin.ts";
+import { OrderDigest } from "./handover-order.ts";
 
 export type Bindings = Required<
   Pick<EnvironmentBindings, "ENVIRONMENTS" | "ENVIRONMENT_SCOPE">
@@ -15,6 +16,10 @@ export type Bindings = Required<
 // the environment can select another.
 type Route =
   | { readonly path: "/p/coordinator-admin"; readonly target: "/_handover" }
+  | {
+      readonly path: "/p/coordinator-approval";
+      readonly target: "/_handover-approval";
+    }
   | {
       readonly path: "/p/coordinator-import-status";
       readonly target: "/_import-status";
@@ -34,9 +39,6 @@ const reply = (status: number) =>
 // no answer, never evidence that nothing was staged.
 const outcomeUnknown = () => reply(503);
 
-const Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)).pipe(
-  Schema.brand("HandoverOrderDigest"),
-);
 const isAssertion = Schema.is(
   Schema.String.check(Schema.isPattern(/^[\w-]+(?:\.[\w-]+){2}$/u)),
 );
@@ -79,7 +81,7 @@ const relayOrder = Effect.fn("operator.relay")(function* (
   const scope = yield* Schema.decodeEffect(ProductionEnvironment)(
     env.ENVIRONMENT_SCOPE,
   );
-  const order = yield* Schema.decodeEffect(Digest)(env.ORDER_DIGEST);
+  const order = yield* Schema.decodeEffect(OrderDigest)(env.ORDER_DIGEST);
   if (request.url !== origin + operation.path) return reply(404);
   if (request.method !== "POST") return reply(405);
   const browser = [...request.headers].some(

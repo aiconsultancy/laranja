@@ -110,6 +110,160 @@ temporary Worker and check the pilot again. Stop on concurrent changes.
 A staged provider without an applied acknowledgement can return 503 before
 authorisation, so complete this check before staging the provider.
 
+## Handover approval
+
+Import, Pause, Activate and Restore each need two people. The order names them.
+Agree the people before storing it, because any edit changes its digest. The
+example below is spaced for reading. Store the exact compact text that
+`JSON.stringify` writes. Any other form cannot be approved, because a repeated
+key could show the approver a different order from the one that runs.
+
+~~~json
+{
+  "operator": "user:operator",
+  "instruction": { "_tag": "Pause", "scope": "example/app/production", "epoch": 1 },
+  "target": {
+    "scope": "example/app/production",
+    "operation": "example-release",
+    "generation": 17,
+    "plan": { "kind": "static", "id": "…", "release": "…", "evidence": "…" }
+  },
+  "approval": { "requester": "user:requester", "approver": "user:approver" }
+}
+~~~
+
+| Person | Must currently hold | Does |
+| --- | --- | --- |
+| Requester | A direct Request grant. The operator can also be the requester. | Asks for the step. |
+| Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Reviews the exact order and approves it with their own login. |
+| Operator | A direct production Admin grant. | Runs the approved order. |
+
+All three are people. Services, the runner, the observer and delegated agents
+are refused. Naming an approver in the order is not approval.
+
+1. Set the short-lived rules first. Replacing the rules, even with identical
+   contents, ends every approval given under the old ones.
+2. [Store the order](#nominated-admin-channel) and give the approver its exact
+   text and digest.
+3. Deploy the separate [approval relay](approval-channel.ts) with the same
+   pinned binding, scope, origin and order digest as the Admin relay below.
+   Expose only the exact `/p/coordinator-approval` route, with the same
+   restrictions.
+4. The approver checks the step, environment, epoch, target and people. They
+   calculate the SHA-256 digest from the exact text they reviewed and send that
+   value from a private terminal. Do not rely on a digest somebody else sent.
+5. Remove the approval route and relay. The operator then uses the Admin relay
+   with the same order.
+
+~~~sh
+cloudflared access curl "$site/p/coordinator-approval" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
+~~~
+
+A `200` returns the order digest, step, approver and the time the approver’s
+login ends, in Unix milliseconds. The approval lasts until then unless the
+rules end it sooner. The [coordinator](handover-approval.ts) stores the
+approval with the order and the approver’s authority. It changes nothing else.
+It checks the approval before a step starts and again before each write.
+
+**If the approval reply is lost**, the approval may or may not be stored. No
+step has run. The same approver repeats the same request. A repeat replaces the
+stored approval, so it also renews one that has expired. If repeats keep
+failing, check the approver’s login and grants, the rules, the order version and
+that the stored text is compact JSON with no trailing newline.
+
+**If an approval lapses during a step**, the step stops as it does when the
+operator loses access. The pilot may already be fenced with neither side able
+to write. If the requester or approver lost access, correct the rules first.
+Replace the Admin relay with the approval relay, have the approver renew the
+same order, then restore the Admin relay and have the operator repeat it.
+
+**The last check admits each write.** The rules and the release pointer are
+separate R2 objects. A revocation that lands while an admitted write is in
+flight cannot cancel it. Pause can then leave the pilot fenced with no writer.
+It cannot leave two. For an urgent revocation replace the rules first, then stop
+the relay, wait for outstanding requests and compare R2 with SQLite. For a
+planned change let requests finish first.
+
+**While its approval is current, an order can be repeated.** One approval of an
+Import stages at most one R2 version of the pilot. After that, a changed version
+needs a fresh approval. After the latest completed Pause, Activate or Restore,
+the same order returns its original receipt, even once a newer release has
+started. A completed Pause or Activate also needs the fence intact.
+
+**Hold pilot releases until Restore returns 200.** Restore reopens the pilot
+once. The coordinator saves the approval and the fence version before it writes
+to R2, and stamps the R2 object with the approval. If the reply or confirmation
+is lost, compare R2, SQLite and the provider’s observed target, then repeat the
+order. The stamp shows which approval reopened the pilot.
+
+Any other write removes the stamp, including a later pilot release. If the
+reopening was not confirmed first, the order then returns 409 and the outcome
+stays unknown. The same happens if somebody fenced the pilot again. Once a
+reopening is confirmed, no order can write another.
+
+**To close the pilot again, write a new fence.** Do this only while the pilot
+is open after Restore.
+
+1. Hold pilot releases, stop the relay and wait for outstanding requests.
+2. Read the R2 `release` object. Save it with its metadata and ETag.
+3. If it holds a fence, stop. The pilot is already closed. Never wrap that
+   pointer again, because the fence from Pause can hold an older release than
+   the one Restore returns. If that original fence is still there, repeat the
+   order. Otherwise reconcile by hand as described below.
+4. Confirm that SQLite has committed Restore. Encode the pointer you just read
+   with [`encodeFence`](../../src/release/index.ts) and a version that has never
+   been used, such as `recovery-` and a random ID.
+5. Write the fence with `If-Match` set to the saved ETag. If R2 refuses, start
+   again from step 2. Never write it unconditionally.
+
+The pilot keeps serving that release and accepts no new one. Never put the
+original fence back. R2 compares content, so a Restore already in flight could
+overwrite an identical copy. It cannot overwrite a new version.
+
+**If the outcome stays unknown, reconcile it by hand.** Keep the relay stopped
+and pilot releases on hold. Save the R2 object with its metadata and the
+coordinator’s storage as evidence. A surviving `approval` value starts with the
+digest of the order that reopened the pilot.
+
+No order can reopen a replaced fence. That needs a manual write, approved by
+somebody other than the person who makes it.
+
+1. Confirm that SQLite holds the Restore receipt and that the coordinator is no
+   longer the writer.
+2. Account for every held, failed or timed-out pilot release or fence write.
+   This write can bring back an ETag that a delayed one still expects.
+3. Choose the pointer whose generation, release digest and evidence match both
+   the provider and the latest verified release. It is the one inside the
+   current fence or, if the pilot has published nothing since Restore, the one
+   in the Restore receipt. Prove that from the saved R2 objects and write
+   history. A missing stamp proves nothing. If neither pointer matches or the
+   history is unclear, leave the pilot fenced and escalate.
+4. Write that pointer as compact JSON followed by one newline, with `If-Match`
+   set to the current fence’s ETag. If R2 refuses, stop.
+
+Before a live Pause, choose the tool for these conditional writes and rehearse
+it. It must send `If-Match`.
+
+No route returns the saved receipt or attempts yet. Arrange reviewed, read-only
+access to the coordinator’s storage before a live Pause.
+
+**The coordinator records what each approval admitted.** It keeps the approval
+behind the latest Import staging, each SQLite transition and the R2 write that
+reopens the pilot. Renewing an approval does not replace the record of a
+transition or the reopening. The approval that admitted Pause’s R2 fence is not
+recorded separately.
+
+**Arrange a backup approver before Pause.** Restore also needs a second person.
+Give the backup a verifier grant and an expiry that covers the whole window. If
+the first approver is unavailable, store a new order that names the backup.
+Without an approver, a paused installation cannot use this route to restore.
+
+An older order without `approval` can only be inspected with the Import check
+below. Nobody can approve or run it. Issue a new order to run that step.
+
+The coordinator compares identities. Before granting roles, confirm that the
+operator, requester and approver accounts belong to the people you expect.
+
 ## Nominated Admin channel
 
 Use the reviewed, digest-checking coordinator build. Keep the one-time
@@ -119,7 +273,9 @@ proof, desired records, origin and the exact instruction. Store the order
 as canonical UTF-8 JSON without a BOM under `<scope>/handover` in CONTROL.
 Record its R2 version. Keep exclusive control through cleanup and use
 conditional writes. Set short-lived rules for the nominated direct human
-Admin and the independent observer. Never grant the observer a release role.
+Admin, the requester, the approver and the independent observer. Never grant
+the observer a release role. Have that exact order
+[approved](#handover-approval) before deploying this relay.
 
 Pin the temporary Worker to the verified external TrustedHost namespace
 (`ENVIRONMENTS`), `ENVIRONMENT_SCOPE`, `SITE_ORIGIN` and `ORDER_DIGEST`
@@ -138,16 +294,16 @@ cloudflared access curl "$site/p/coordinator-admin" -X POST -H "Content-Length: 
 ~~~
 
 The relay accepts no browser commands or supplied snapshot. The coordinator
-checks the order digest, caller and grants again. Compare the receipt with the
-reviewed pointer and expected writer and epoch. Import returns pilot at 1,
-Pause returns paused at 2 and Activate returns coordinator at 3. Restore
+checks the order digest, caller, approval and grants again. Compare the receipt
+with the reviewed pointer and expected writer and epoch. Import returns pilot
+at 1, Pause returns paused at 2 and Activate returns coordinator at 3. Restore
 returns pilot at the instruction epoch plus one. SQLite can commit Restore
 while R2 is still fenced. Reconcile both before retrying the same order.
-A receipt can
-be historical. Verify the fence, serving bytes and actual writer independently
+A receipt can be historical. Verify the fence, serving bytes and actual writer independently
 before proceeding. A missing or unexpected response means the outcome is
 unknown, including a failed recheck after a write. Reconcile before retrying
-the identical instruction. Never advance on a timeout or enable both writers.
+the identical order while its approval is current. Never advance on a timeout
+or enable both writers.
 Retire only the exact temporary order and grants after checking their versions.
 
 ### Rehearse a lost Import reply locally
@@ -160,6 +316,12 @@ grant leaves the outcome unknown and reissues the grant for the same
 operator and order. The pilot can still write. The coordinator cannot
 take over from this check. The drill uses synthetic identities and local
 storage. It cannot establish the state of a hosted installation.
+
+Run `bun test handover-approval.test.ts` for refused, expired and withdrawn
+approvals. It also drops the Admin reply for Pause, Activate and Restore, then
+repeats each order and requires the same receipt with no further writes. Run
+`bun test reopening.test.ts` for interrupted Restores, new recovery fences and
+the manual write.
 
 ### Check an uncertain Import
 
@@ -188,17 +350,17 @@ the check.
 An absent comparison is a point-in-time result. A request still in transit
 could arrive later. Keep the pilot as sole writer. Account for outstanding
 requests, verify the approved order and pilot again and obtain current
-authority before any repeat. If the old controls have expired, use a fresh
-approved inspection window with the same exact order and nominated Admin.
+authority and approval before any repeat. If the old controls have expired, use
+a fresh approved inspection window with the same exact order and nominated Admin.
 Never revive expired grants. If the pilot or staged comparison differs,
 establish the current verified source and review a new Import order before
 replacing the staged comparison. Never infer absence from an error.
 
 ## Writer handover
 
-Run `bun test handover.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
+Run `bun test handover.test.ts handover-approval.test.ts reopening.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
 
-1. An operator places a [scoped instruction](migration.ts), target and nominated human in CONTROL. That same human must authenticate with a current direct production admin grant. The private handover call does not accept a replacement snapshot in the request body. Import compares the expected and actual canonical pilot pointer, archived data and confirmed target.
+1. An operator places a [scoped instruction](migration.ts), target, nominated human, requester and independent approver in CONTROL. The approver [approves that exact order](#handover-approval). The nominated human must then authenticate with a current direct production admin grant. The private handover call does not accept a replacement snapshot in the request body. Import compares the expected and actual canonical pilot pointer, archived data and confirmed target.
 2. The pilot advances to generation 17 after the first comparison. A stale pause fails and the pilot keeps control. Repeat Import with the newly confirmed target. Pause fences the R2 key before committing the imported SQLite state. If the reply is lost, the stored comparison identifies the same fence after restart. A conditional replacement of the pilot release key prevents a delayed write using the former ETag. The [fence](../../src/release/internal/serving.ts) binds the R2 source version to a nested snapshot of the verified site. Only the gateway’s static serving path can use that snapshot. It checks the bundle digest on each read. A release command requires an ordinary top-level pointer and cannot use the fence as write authority.
 3. Activate checks the fence and target before enabling the coordinator. Each signed command that can change state needs the current writer epoch. Prior receipts remain readable with current authority. The [SQLite gate](handover.ts) serialises transitions with the same object that owns release decisions.
 4. Restore requires a settled, independently observed target, matching provider and desired state, and the pilot-format assets and evidence for the resulting pointer. The test stages these archive bytes separately. Close the coordinator gate before conditionally returning the key to the pilot. Preserve the latest verified generation, original snapshot and prior receipts. Reopening the pilot ends this rehearsal.
