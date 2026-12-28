@@ -2698,7 +2698,10 @@ test("production measurement binds both files to the same generation even when a
           return yield* Fiber.join(probe);
         });
       for (const status of [200, 404])
-        expect(Number(yield* measure("1", "1", status))).toBe(105_000);
+        expect(yield* measure("1", "1", status)).toMatchObject({
+          observedAt: 105_000,
+          healthy: true,
+        });
       for (const inconclusive of [
         measure("2", "1"),
         measure("1", "2"),

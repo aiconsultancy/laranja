@@ -23,12 +23,14 @@ export const inspectProduction = Effect.fn("observation.production")(
     origin: typeof Origin.Type,
     generation: typeof Generation.Type,
     expected: typeof ObservationInput.Type.current,
+    mismatch?: typeof ObservationInput.Type.current,
   ) {
     return yield* inspectGeneration(
       yield* publicSiteClient,
       origin,
       generation,
       expected,
+      mismatch,
     );
   },
   (effect) => connected(effect, "release"),
