@@ -91,6 +91,33 @@ const unavailable = () => OwnerClaimError.make({ reason: "unavailable" });
 const conflict = () => OwnerClaimError.make({ reason: "conflict" });
 const denied = () => OwnerClaimError.make({ reason: "denied" });
 
+// Operator-owned, shared across processes for this installation. Atomically
+// retain and return the greatest observed Unix second, including after restart.
+// Missing or uncertain durable state must fail, never silently initialise.
+export class InvitationTime extends Context.Service<
+  InvitationTime,
+  { readonly advance: (observed: number) => unknown }
+>()("laranja/hosts/InvitationTime") {}
+
+const isSecond = Schema.is(seconds);
+function observe(time: typeof InvitationTime.Service, milliseconds: number) {
+  const now = Math.floor(milliseconds / 1000);
+  if (!isSecond(now)) return unavailable();
+  const maximum = time.advance(now);
+  if (!isSecond(maximum) || maximum < now) return unavailable();
+  return maximum > now ? denied() : now;
+}
+
+const trustedNow = Effect.gen(function* () {
+  const time = yield* InvitationTime;
+  const milliseconds = yield* Clock.currentTimeMillis;
+  const result = yield* Effect.try({
+    try: () => observe(time, milliseconds),
+    catch: unavailable,
+  });
+  return typeof result === "number" ? result : yield* result;
+});
+
 // The installer owns this dedicated store and the independent reservation.
 // The workload has no access to the store. Only the installer seeds pending.
 export class OwnerControl extends Context.Service<
@@ -136,12 +163,30 @@ const read = Effect.fnUntraced(function* (store: Store) {
   return { saved, etag: object.etag };
 });
 
-const inspect = Effect.fnUntraced(function* (
+const matching = Effect.fnUntraced(function* (
   store: Store,
   expected: typeof OwnerReservation.Type,
 ) {
   const record = yield* read(store);
   if (!matches(expected, record.saved.reservation)) return yield* conflict();
+  return record;
+});
+
+// Recovery reads only the stored record. Pending says nothing about eligibility.
+export const operatorInvitationRecord = Effect.gen(function* () {
+  const operator = yield* InvitationOperator;
+  const expected = yield* reservationOf(operator.reservation);
+  const { saved } = yield* matching(operator.store, expected);
+  return saved.state;
+});
+
+const inspect = Effect.fnUntraced(function* (
+  store: Store,
+  expected: typeof OwnerReservation.Type,
+) {
+  const record = yield* matching(store, expected);
+  // Preserve a trusted observation across a slow or interrupted inventory read.
+  if (record.saved.state === "pending") yield* trustedNow;
   const installed = yield* installedOwner(expected.target).pipe(
     Effect.mapError((error) =>
       error.reason === "conflict" ? conflict() : unavailable(),
@@ -158,7 +203,7 @@ export const firstOwnerStatus = Effect.gen(function* () {
   const expected = yield* reservationOf(control.reservation);
   const { saved } = yield* inspect(control.store, expected);
   if (saved.state === "pending") {
-    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const now = yield* trustedNow;
     if (now < saved.reservation.openedAt || now >= saved.reservation.expiresAt)
       return yield* denied();
   }
@@ -218,24 +263,25 @@ const commit = Effect.fnUntraced(function* (
   window: { readonly start: number; readonly end: number },
 ) {
   const clock = yield* Clock.Clock;
+  const time = yield* InvitationTime;
   const bytes = yield* Schema.encodeEffect(codec)(decision).pipe(
     Effect.mapError(unavailable),
   );
   if (new TextEncoder().encode(bytes).length > maxRecordBytes)
     return yield* unavailable();
-  const expired = Symbol();
   const result = yield* Effect.tryPromise({
     try: () => {
-      const dispatch = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
-      if (!(dispatch >= window.start && dispatch < window.end))
-        return Promise.resolve(expired);
+      const dispatch = observe(time, clock.currentTimeMillisUnsafe());
+      if (typeof dispatch !== "number") return Promise.resolve(dispatch);
+      if (dispatch < window.start || dispatch >= window.end)
+        return Promise.resolve(denied());
       return store.put(firstOwnerKey, bytes, {
         onlyIf: { etagMatches: etag },
       });
     },
     catch: unavailable,
   });
-  if (result === expired) return yield* denied();
+  if (Schema.is(OwnerClaimError)(result)) return yield* result;
   if (result === null) return yield* conflict();
   if (typeof result !== "object") return yield* unavailable();
   const confirmed = yield* read(store);
@@ -248,7 +294,7 @@ export const revokeFirstOwnerInvitation = Effect.gen(function* () {
   const reservation = yield* reservationOf(operator.reservation);
   const { saved, etag } = yield* inspect(operator.store, reservation);
   if (saved.state !== "pending") return yield* conflict();
-  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  const now = yield* trustedNow;
   if (!(now >= reservation.openedAt && now < reservation.expiresAt))
     return yield* denied();
   yield* commit(
@@ -267,10 +313,9 @@ export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
     const proof = yield* authenticate(request, reservation, control.verify);
     const { saved, etag } = yield* inspect(control.store, reservation);
     if (saved.state !== "pending") return yield* conflict();
-    const clock = yield* Clock.Clock;
-    const now = yield* Schema.decodeEffect(boundAt)(
-      Math.floor((yield* clock.currentTimeMillis) / 1000),
-    ).pipe(Effect.mapError(unavailable));
+    const now = yield* Schema.decodeEffect(boundAt)(yield* trustedNow).pipe(
+      Effect.mapError(unavailable),
+    );
     const notBefore = Math.max(proof.iat, proof.nbf ?? proof.iat);
     if (
       proof.exp <= now ||
@@ -289,7 +334,7 @@ export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
       validUntil(reservation, proof.auth_time),
     );
     yield* commit(control.store, etag, claimed, {
-      start: Math.max(now, notBefore),
+      start: now,
       end: deadline,
     });
     return claimed.state;

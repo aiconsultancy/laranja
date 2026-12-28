@@ -17,6 +17,8 @@ import {
   firstOwnerKey,
   firstOwnerStatus,
   InvitationOperator,
+  InvitationTime,
+  operatorInvitationRecord,
   revokeFirstOwnerInvitation,
   OwnerControl,
   OwnerRecord,
@@ -86,12 +88,27 @@ const bootstrap = Effect.fnUntraced(function* () {
         ...extra,
       }),
     );
+  // A new service on each restart, backed by the same synthetic durable state.
+  const journal = new Map([[firstOwnerKey, now - 3600]]);
+  const time = () =>
+    Layer.succeed(
+      InvitationTime,
+      InvitationTime.of({
+        advance(observed) {
+          const prior = journal.get(firstOwnerKey);
+          if (prior === undefined || prior >= observed) return prior;
+          journal.set(firstOwnerKey, observed);
+          return journal.get(firstOwnerKey);
+        },
+      }),
+    );
   const layer = (
     storage: Store = store,
     expected = reservation,
     read = () => Effect.succeed<unknown>(complete),
   ) =>
-    Layer.merge(
+    Layer.mergeAll(
+      time(),
       Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
       Layer.succeed(
         OwnerControl,
@@ -107,7 +124,8 @@ const bootstrap = Effect.fnUntraced(function* () {
     expected = reservation,
     read = () => Effect.succeed<unknown>(complete),
   ) =>
-    Layer.merge(
+    Layer.mergeAll(
+      time(),
       Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
       Layer.succeed(
         InvitationOperator,
@@ -117,6 +135,7 @@ const bootstrap = Effect.fnUntraced(function* () {
   return {
     store,
     values,
+    journal,
     pending,
     reservation,
     now,
@@ -336,7 +355,7 @@ test("a missing, malformed or mismatched reservation never seeds an owner", () =
 test("after a lost write response a restarted reader finds the binding and replay is refused", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { values, store, login, layer } = yield* bootstrap();
+      const { values, store, login, layer, operator } = yield* bootstrap();
       const interrupted: Store = {
         ...store,
         async put(key, value, options) {
@@ -352,6 +371,9 @@ test("after a lost write response a restarted reader finds the binding and repla
       );
       expect(attempt.reason).toBe("unavailable");
       const after = values.get(firstOwnerKey);
+      expect(
+        yield* operatorInvitationRecord.pipe(Effect.provide(operator())),
+      ).toBe("claimed");
       expect(yield* firstOwnerStatus.pipe(Effect.provide(layer()))).toBe(
         "claimed",
       );
@@ -534,7 +556,7 @@ test("operator revocation requires the matching open invitation and installed ta
 test("a failed revocation readback leaves the operator to confirm state", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { store, operator, layer } = yield* bootstrap();
+      const { store, operator, reservation } = yield* bootstrap();
       let reads = 0;
       const interrupted: Store = {
         ...store,
@@ -547,9 +569,18 @@ test("a failed revocation readback leaves the operator to confirm state", () =>
         revokeFirstOwnerInvitation.pipe(Effect.provide(operator(interrupted))),
       );
       expect(failure.reason).toBe("unavailable");
-      expect(yield* firstOwnerStatus.pipe(Effect.provide(layer()))).toBe(
-        "revoked",
-      );
+      const check = (expected = reservation) =>
+        operatorInvitationRecord.pipe(
+          Effect.provideService(InvitationOperator, {
+            store,
+            reservation: expected,
+          }),
+        );
+      expect(yield* check()).toBe("revoked");
+      expect(
+        (yield* Effect.flip(check({ ...reservation, provider: "unrelated" })))
+          .reason,
+      ).toBe("conflict");
       expect(
         (yield* Effect.flip(
           revokeFirstOwnerInvitation.pipe(Effect.provide(operator())),
@@ -558,7 +589,7 @@ test("a failed revocation readback leaves the operator to confirm state", () =>
     }),
   ));
 
-test("a backwards step during inspection cannot precede the signed not-before time", () =>
+test("a clock rewind during inspection is denied and the signed start is inclusive", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const {
@@ -576,8 +607,12 @@ test("a backwards step during inspection cannot precede the signed not-before ti
         iat: now - 20,
         nbf: now - 1,
       });
-      for (const offset of [-2, -1]) {
-        yield* TestClock.setTime(now * 1000);
+      for (const [initial, offset] of [
+        [-2, -2],
+        [-1, -2],
+        [-1, -1],
+      ] as const) {
+        yield* TestClock.setTime((now + initial) * 1000);
         const rewind = () =>
           TestClock.setTime((now + offset) * 1000).pipe(Effect.as(complete));
         const result = yield* Effect.result(
@@ -595,20 +630,25 @@ test("a backwards step during inspection cannot precede the signed not-before ti
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
+const at = (
+  clock: Clock.Clock,
+  verification: number,
+  dispatch = verification,
+) =>
+  Effect.provideService(Clock.Clock, {
+    currentTimeMillis: Effect.succeed(verification * 1000),
+    currentTimeMillisUnsafe: () => dispatch * 1000,
+    currentTimeNanos: clock.currentTimeNanos,
+    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: clock.monotonicTimeNanos,
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    sleep: (duration) => clock.sleep(duration),
+  });
+
 test("check the invitation, assertion and sign-in again at the exact dispatch boundary", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const clock = yield* Clock.Clock;
-      const at = (verification: number, dispatch = verification) =>
-        Effect.provideService(Clock.Clock, {
-          currentTimeMillis: Effect.succeed(verification * 1000),
-          currentTimeMillisUnsafe: () => dispatch * 1000,
-          currentTimeNanos: clock.currentTimeNanos,
-          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-          monotonicTimeNanos: clock.monotonicTimeNanos,
-          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-          sleep: (duration) => clock.sleep(duration),
-        });
       for (const [delay, assertion, invitation, accepted] of [
         [298, 600, 600, true],
         [299, 600, 600, false],
@@ -627,7 +667,7 @@ test("check the invitation, assertion and sign-in again at the exact dispatch bo
         const early = yield* Effect.flip(
           firstOwnerStatus.pipe(
             Effect.provide(setup),
-            at(expected.openedAt - 1),
+            at(clock, expected.openedAt - 1),
           ),
         );
         expect(early.reason).toBe("denied");
@@ -635,7 +675,7 @@ test("check the invitation, assertion and sign-in again at the exact dispatch bo
         const attempt = yield* Effect.result(
           claimFirstOwner(request(jwt)).pipe(
             Effect.provide(setup),
-            at(now, now + delay),
+            at(clock, now, now + delay),
           ),
         );
         expect(attempt._tag).toBe(accepted ? "Success" : "Failure");
@@ -643,6 +683,118 @@ test("check the invitation, assertion and sign-in again at the exact dispatch bo
           expect(attempt.failure.reason).toBe("denied");
           expect(values.get(firstOwnerKey)).toBe(pending);
         }
+      }
+    }),
+  ));
+
+test("expiry survives a clock rewind and a service restart with the same invitation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      for (const path of ["claim", "dispatch", "status", "revoke"] as const) {
+        const {
+          now,
+          login,
+          values,
+          store,
+          layer,
+          operator,
+          reservation,
+          journal,
+        } = yield* bootstrap();
+        const expected = { ...reservation, expiresAt: now + 60 };
+        const pending = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )({ reservation: expected, state: "pending" });
+        values.set(firstOwnerKey, pending);
+        const jwt = yield* login({ nbf: now - 1, exp: now + 3600 });
+        let writes = 0;
+        const counted: Store = {
+          ...store,
+          put: (...args) => {
+            writes++;
+            return store.put(...args);
+          },
+        };
+        const setup = layer(counted, expected);
+        const claim = claimFirstOwner(request(jwt)).pipe(Effect.provide(setup));
+        const observed = {
+          claim,
+          dispatch: claim,
+          status: firstOwnerStatus.pipe(Effect.provide(setup)),
+          revoke: revokeFirstOwnerInvitation.pipe(
+            Effect.provide(operator(counted, expected)),
+          ),
+        }[path];
+        const decision = path === "dispatch" ? now : expected.expiresAt;
+        const refusal = yield* Effect.flip(
+          observed.pipe(at(clock, decision, expected.expiresAt)),
+        );
+        expect(refusal.reason).toBe("denied");
+        expect(journal.get(firstOwnerKey)).toBe(expected.expiresAt);
+        const restarted = layer(counted, expected);
+        const replay = yield* Effect.flip(
+          claimFirstOwner(request(jwt)).pipe(
+            Effect.provide(restarted),
+            at(clock, now),
+          ),
+        );
+        expect(replay.reason).toBe("denied");
+        expect(journal.get(firstOwnerKey)).toBe(expected.expiresAt);
+        expect(writes).toBe(0);
+        expect(values.get(firstOwnerKey)).toBe(pending);
+      }
+    }),
+  ));
+
+test("only verified requests advance time and missing clock state fails closed", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { login, values, layer, journal, pending, reservation } =
+        yield* bootstrap();
+      const clock = yield* Clock.Clock;
+      const before = journal.get(firstOwnerKey);
+      const invalid = yield* Effect.flip(
+        claimFirstOwner(request("invalid")).pipe(
+          Effect.provide(layer()),
+          at(clock, reservation.expiresAt),
+        ),
+      );
+      expect(invalid.reason).toBe("denied");
+      expect(journal.get(firstOwnerKey)).toBe(before);
+      journal.clear();
+      const failure = yield* Effect.flip(
+        claimFirstOwner(request(yield* login())).pipe(Effect.provide(layer())),
+      );
+      expect(failure.reason).toBe("unavailable");
+      expect(journal.size).toBe(0);
+      expect(values.get(firstOwnerKey)).toBe(pending);
+    }),
+  ));
+
+test("revocation refuses expiry or rewind at dispatch without writing the invitation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      for (const delay of [600, -1]) {
+        const { store, operator, now, pending, values } = yield* bootstrap();
+        let writes = 0;
+        const counted: Store = {
+          ...store,
+          put: (...args) => {
+            writes++;
+            return store.put(...args);
+          },
+        };
+        const failure = yield* Effect.flip(
+          revokeFirstOwnerInvitation.pipe(
+            Effect.provide(operator(counted)),
+            at(clock, now, now + delay),
+          ),
+        );
+        expect(failure.reason).toBe("denied");
+        expect(writes).toBe(0);
+        expect(values.get(firstOwnerKey)).toBe(pending);
       }
     }),
   ));
