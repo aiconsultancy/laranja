@@ -6,6 +6,7 @@ import type {
 } from "@cloudflare/workers-types";
 import { Effect, Schema } from "effect";
 
+import { decodeFence, encodeFence } from "../../src/release/index.ts";
 import { HandoverApproval } from "./handover-approval.ts";
 import { TrustedHost as Host } from "./host.ts";
 import type { TrustedBindings } from "./migration.ts";
@@ -22,6 +23,7 @@ const Fault = Schema.fromJsonString(
     "fail-reopening",
     "lose-reopening",
     "beat-reopening",
+    "fence-reopening",
   ]),
 );
 
@@ -48,6 +50,7 @@ function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
 // - "fail-reopening" stops the write that reopens the pilot before R2 gets it.
 // - "lose-reopening" drops R2's confirmation of that write.
 // - "beat-reopening" writes the same bytes by hand just before it.
+// - "fence-reopening" closes the pilot with a new recovery fence just before it.
 // GET returns the object's whole storage so a test can prove what a command
 // left unchanged.
 export class TrustedHost extends Host {
@@ -97,6 +100,16 @@ export class TrustedHost extends Host {
         return yield* Effect.die("R2 write not sent");
       if (active === "beat-reopening")
         yield* Effect.promise(() => STORE.put(name, body));
+      if (active === "fence-reopening") {
+        const item = yield* Effect.promise(() => STORE.get(name));
+        if (!item) return yield* Effect.die("Missing fence");
+        const text = yield* Effect.promise(() => item.text());
+        const { pointer } = yield* decodeFence(text).pipe(Effect.orDie);
+        const recovery = yield* encodeFence("recovery-1", pointer).pipe(
+          Effect.orDie,
+        );
+        yield* Effect.promise(() => STORE.put(name, recovery));
+      }
       const saved = yield* Effect.promise(() => STORE.put(name, body, options));
       if (active === "lose-reopening")
         return yield* Effect.die("R2 confirmation lost");

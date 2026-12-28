@@ -193,14 +193,28 @@ started. A completed Pause or Activate also needs the fence intact.
 **Hold pilot releases until Restore returns 200.** Restore reopens the pilot
 once. The coordinator saves the approval and the fence version before it writes
 to R2, and stamps the R2 object with the approval. If the reply or confirmation
-is lost, compare R2 with SQLite, then repeat the order. The stamp shows which
-approval reopened the pilot.
+is lost, compare R2, SQLite and the provider’s observed target, then repeat the
+order. The stamp shows which approval reopened the pilot.
 
 Any other write removes the stamp, including a later pilot release. If the
 reopening was not confirmed first, the order then returns 409 and the outcome
-stays unknown. The same happens if somebody fenced the pilot again. Restore does
-not overwrite a fence that was replaced after its first attempt. Reconcile these
-cases by hand. Once a reopening is confirmed, no order can write another.
+stays unknown. The same happens if somebody fenced the pilot again. Once a
+reopening is confirmed, no order can write another.
+
+**To close the pilot again, write a new fence.** Stop the relay and wait for
+outstanding requests. Encode the same pointer with
+[`encodeFence`](../../src/release/index.ts) and a version that has never been
+used, such as `recovery-` and a random ID. The pilot keeps serving that release
+and accepts no new one. Never put the original fence back. R2 compares content,
+so a Restore already in flight could overwrite an identical copy. It cannot
+overwrite a new version.
+
+**If the outcome stays unknown, reconcile it by hand.** Keep the relay stopped.
+Save the R2 object with its metadata and the coordinator’s storage as evidence.
+A surviving `approval` value starts with the digest of the order that reopened
+the pilot. Compare the pointer, storage and provider’s target. No order can
+reopen a replaced fence. That needs a separately approved manual write of the
+pointer from the Restore receipt, as compact JSON followed by one newline.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that

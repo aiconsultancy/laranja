@@ -2,6 +2,10 @@ import { expect, test } from "bun:test";
 
 import { type Brand, Clock, Effect, Schema } from "effect";
 
+import {
+  readPilotRelease,
+  servingState,
+} from "../../src/hosts/production-release.ts";
 import { encodeFence, Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
@@ -822,7 +826,7 @@ test(
 const interruptReopening = Effect.fnUntraced(function* (
   site: Effect.Success<ReturnType<typeof setUp>>,
   host: CoordinatorRuntime,
-  fault: "fail-reopening" | "lose-reopening" | "beat-reopening",
+  fault: `${"fail" | "lose" | "beat" | "fence"}-reopening`,
 ) {
   yield* site.importPilot;
   yield* site.run(pause, site.paused);
@@ -957,6 +961,70 @@ test.each(["fail-reopening", "lose-reopening", "beat-reopening"] as const)(
         yield* refuseBoth;
         yield* publish(site, host);
         yield* refuseBoth;
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "R2 refuses a Restore that a new recovery fence overtakes",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { approve, first, readRelease, snapshot, stage, submit } = site;
+        const { pin } = yield* interruptReopening(
+          site,
+          host,
+          "fence-reopening",
+        );
+        // A new fence version changes the ETag, and the pilot still serves the
+        // same files without accepting a release.
+        const closed = yield* readRelease;
+        expect(closed.text).toBe(yield* encodeFence("recovery-1", first));
+        const store = yield* host.bucket;
+        expect(yield* servingState(store)).toEqual(first);
+        const refused = yield* Effect.flip(readPilotRelease(store));
+        expect(refused).toMatchObject({ status: 409 });
+        const other = yield* stage(restorePaused, covered);
+        expect((yield* approve(other, backup)).status).toBe(200);
+        const before = yield* snapshot;
+        expect((yield* submit(operator, other)).status).toBe(409);
+        expect(yield* stage(restorePaused)).toBe(pin);
+        expect((yield* submit(operator, pin)).status).toBe(409);
+        expect((yield* snapshot).storage).toEqual(before.storage);
+        expect(yield* readRelease).toEqual(closed);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "R2's stamp picks the approval that landed from several attempts",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { approve, first, put, snapshot, stage, submit } = site;
+        const { pin, admitted, fence } = yield* interruptReopening(
+          site,
+          host,
+          "fail-reopening",
+        );
+        const other = yield* stage(restorePaused, covered);
+        expect((yield* approve(other, backup)).status).toBe(200);
+        const fault = scope + "/approval-fault";
+        yield* put(fault, "lose-reopening");
+        expect((yield* submit(operator, other)).status).not.toBe(200);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(fault));
+        const uncertain = yield* snapshot;
+        const landed = uncertain.storage[approvalKey(OrderDigest.make(other))];
+        expect(attempts(uncertain)).toEqual({
+          fence: fence.version,
+          approvals: [admitted, landed],
+        });
+        const reopened = { epoch: 3, writer: "pilot", pointer: first };
+        expect(yield* site.run(restorePaused, reopened)).toBe(pin);
+        expect(reopening(yield* snapshot)).toEqual(landed);
       }),
     ),
   30_000,
