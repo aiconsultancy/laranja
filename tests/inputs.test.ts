@@ -330,3 +330,38 @@ test("accept 16 repositories with 64 distinct selected paths each", async () => 
   for (const entry of plan.contributions) expect(entry.files).toHaveLength(64);
   expect(plan.changed).toBe(false);
 });
+
+test("whole tree sees the replacing link while a descendant selector records deletion", async () => {
+  const link = "120000 blob " + "1".repeat(40);
+  const replace: Read = (input) =>
+    Effect.succeed({
+      source: input.source,
+      base: tree(input.base, { "shared/styles/a": blob }),
+      head: tree(input.revision, { shared: link }),
+    });
+  const forRoot = (root: string) =>
+    Effect.runPromise(
+      planInputs(
+        {
+          pin: { ...pin, root },
+          contributions: [{ ...primary, paths: [root] }],
+        },
+        replace,
+      ),
+    );
+  const all = await forRoot(".");
+  const child = await forRoot("shared/styles");
+  const parent = await forRoot("shared");
+  expect(all.changed).toBe(true);
+  expect(parent).toMatchObject({ changed: true });
+  expect(parent.contributions.at(0)?.files).toEqual(
+    all.contributions.at(0)?.files,
+  );
+  const deleted = { path: "shared/styles/a", before: blob, after: null };
+  expect<unknown>(all.contributions.at(0)?.files).toEqual([
+    { path: "shared", before: null, after: link },
+    deleted,
+  ]);
+  expect(child.changed).toBe(true);
+  expect<unknown>(child.contributions.at(0)?.files).toEqual([deleted]);
+});
