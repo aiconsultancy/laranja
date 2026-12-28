@@ -19,6 +19,7 @@ const Fault = Schema.fromJsonString(
     ...Damage.literals,
     "expire-late",
     "replace-rules",
+    "fail-reopening",
     "lose-reopening",
     "beat-reopening",
   ]),
@@ -44,8 +45,9 @@ function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
 // - "expire-late" expires them on the second order check after that read, which
 //   is the last check before a step's final write.
 // - "replace-rules" lands after the next check has read the old rules.
-// - "lose-reopening" drops R2's confirmation of the write that reopens the pilot.
-// - "beat-reopening" writes the same bytes by hand just before that write.
+// - "fail-reopening" stops the write that reopens the pilot before R2 gets it.
+// - "lose-reopening" drops R2's confirmation of that write.
+// - "beat-reopening" writes the same bytes by hand just before it.
 // GET returns the object's whole storage so a test can prove what a command
 // left unchanged.
 export class TrustedHost extends Host {
@@ -91,6 +93,8 @@ export class TrustedHost extends Host {
       options: R2PutOptions,
     ) {
       const active = yield* fault;
+      if (active === "fail-reopening")
+        return yield* Effect.die("R2 write not sent");
       if (active === "beat-reopening")
         yield* Effect.promise(() => STORE.put(name, body));
       const saved = yield* Effect.promise(() => STORE.put(name, body, options));

@@ -9,8 +9,9 @@ import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { HandoverApproval } from "./handover-approval.ts";
 
-// Restore's last write returns control to the pilot in R2. SQLite keeps each
-// attempt before the write and one final record of the attempt that landed.
+// Restore's last write returns control to the pilot in R2. SQLite keeps every
+// approval that attempted it and the exact fence version they could replace,
+// then one final record of the approval that R2 shows reopened the pilot.
 const confirmedKey = "handover:reopening";
 const attemptsKey = "handover:reopening-attempts";
 
@@ -19,6 +20,7 @@ type Pointer = typeof State.Type;
 interface Pilot {
   readonly text: string;
   readonly etag: string;
+  readonly version: string;
   readonly stamp: string | undefined;
 }
 
@@ -28,22 +30,30 @@ const PointerText = Schema.fromJsonString(State);
 const encodePointer = Schema.encodeEffect(PointerText);
 const decodePointer = Schema.decodeOption(PointerText, strict);
 const decodeConfirmed = Schema.decodeUnknownEffect(HandoverApproval, strict);
-const decodeAttempts = Schema.decodeUnknownEffect(
-  Schema.Array(HandoverApproval),
-  strict,
-);
+const Attempts = Schema.Struct({
+  fence: Schema.String,
+  approvals: Schema.Array(HandoverApproval),
+});
+const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
-const readAttempts = (kv: Pick<SyncKvStorage, "get">) =>
-  decodeAttempts(kv.get(attemptsKey) ?? []).pipe(Effect.mapError(conflict));
+const readAttempts = Effect.fnUntraced(function* (
+  kv: Pick<SyncKvStorage, "get">,
+) {
+  const saved = kv.get(attemptsKey);
+  return saved === undefined
+    ? undefined
+    : yield* decodeAttempts(saved).pipe(Effect.mapError(conflict));
+});
 
 // Import accepts canonical pilot bytes. A trailing newline on restoration also
 // fences delayed ETag writes when no promotion occurred.
 const reopenedText = (pointer: Pointer) =>
   encodePointer(pointer).pipe(Effect.map((text) => text + "\n"));
 
-// Finds the attempt that reopened the pilot and what the pilot has done since.
-// It changes nothing. Matching bytes without a known stamp prove nothing.
+// Finds the approval that reopened the pilot and what the pilot has done since.
+// It changes nothing. Until a reopening is confirmed, only R2's stamp proves it.
+// Matching bytes or a later release without that stamp prove nothing.
 export const findReopening = Effect.fnUntraced(function* (
   kv: Pick<SyncKvStorage, "get">,
   pilot: Pilot,
@@ -62,14 +72,10 @@ export const findReopening = Effect.fnUntraced(function* (
     return { approval, unchanged, published };
   }
   const attempts = yield* readAttempts(kv);
-  // A later pilot release drops the stamp. The pilot cannot publish over the
-  // fence, so a single attempt must have landed. Two cannot be told apart.
-  const approval = unchanged
-    ? attempts.find((attempt) => stampOf(attempt) === pilot.stamp)
-    : published && attempts.length === 1
-      ? attempts[0]
-      : undefined;
-  return approval && { approval, unchanged, published };
+  const approval = attempts?.approvals.find(
+    (attempt) => stampOf(attempt) === pilot.stamp,
+  );
+  return approval && unchanged ? { approval, unchanged, published } : undefined;
 });
 
 // The first confirmed reopening is final. No order can write another.
@@ -93,9 +99,20 @@ export const reopenPilot = Effect.fnUntraced(function* (
   const { kv } = storage;
   const body = yield* reopenedText(restored);
   const attempts = yield* readAttempts(kv);
+  // A new version of the fence means that somebody closed the pilot again after
+  // an attempt whose outcome is unknown.
+  if (attempts && attempts.fence !== fence.version)
+    return yield* Effect.fail(conflict());
+  const approvals = attempts?.approvals ?? [];
   const stamp = stampOf(approval);
-  const known = attempts.some((attempt) => stampOf(attempt) === stamp);
-  if (!known) kv.put(attemptsKey, [...attempts, approval]);
+  if (!approvals.some((attempt) => stampOf(attempt) === stamp))
+    kv.put(
+      attemptsKey,
+      Attempts.make({
+        fence: fence.version,
+        approvals: [...approvals, approval],
+      }),
+    );
   const saved = yield* Effect.tryPromise({
     try: () =>
       bucket.put("release", body, {
@@ -104,8 +121,7 @@ export const reopenPilot = Effect.fnUntraced(function* (
       }),
     catch: conflict,
   });
-  if (saved) return confirmReopening(storage, approval);
-  // R2 refused this write. An earlier one with this approval may have landed.
-  if (!known) kv.put(attemptsKey, attempts);
-  return yield* Effect.fail(conflict());
+  // An earlier attempt may have won. Repeating the order reads its stamp.
+  if (!saved) return yield* Effect.fail(conflict());
+  confirmReopening(storage, approval);
 });

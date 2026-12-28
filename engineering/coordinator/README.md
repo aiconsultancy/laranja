@@ -191,13 +191,16 @@ the same order returns its original receipt, even once a newer release has
 started. A completed Pause or Activate also needs the fence intact.
 
 **Hold pilot releases until Restore returns 200.** Restore reopens the pilot
-once. The coordinator saves each attempt before it writes to R2 and stamps the
-R2 object with the approval it used. If the confirmation is lost, repeat the
-order. The stamp shows which approval reopened the pilot. A later pilot release
-removes the stamp, and the coordinator can then identify the write only if there
-was a single attempt. It refuses matching bytes without a stamp, a pilot that
-was fenced again and an older pointer. Compare R2 with SQLite in those cases.
-Another order cannot reopen the pilot after a confirmed Restore.
+once. The coordinator saves the approval and the fence version before it writes
+to R2, and stamps the R2 object with the approval. If the reply or confirmation
+is lost, compare R2 with SQLite, then repeat the order. The stamp shows which
+approval reopened the pilot.
+
+Any other write removes the stamp, including a later pilot release. If the
+reopening was not confirmed first, the order then returns 409 and the outcome
+stays unknown. The same happens if somebody fenced the pilot again. Restore does
+not overwrite a fence that was replaced after its first attempt. Reconcile these
+cases by hand. Once a reopening is confirmed, no order can write another.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that

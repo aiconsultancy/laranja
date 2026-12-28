@@ -153,6 +153,10 @@ const attempts = ({ storage }: Snapshot) =>
   storage["handover:reopening-attempts"];
 const decodeRecord = Schema.decodeUnknownEffect(HandoverApproval);
 
+// Another order for the same step, with the backup approver.
+const covered = { requester, approver: backup };
+const restorePaused = { ...restore, epoch: 2 };
+
 const drill = <E>(
   use: (
     site: Effect.Success<ReturnType<typeof setUp>>,
@@ -708,7 +712,6 @@ test(
           staffed,
           submit,
         } = site;
-        const covered = { requester, approver: backup };
         const reopened = { epoch: 4, writer: "pilot", pointer: first };
         yield* site.importPilot;
         yield* site.run(pause, site.paused);
@@ -816,14 +819,14 @@ test(
   30_000,
 );
 
-const restorePaused = { ...restore, epoch: 2 };
 const interruptReopening = Effect.fnUntraced(function* (
   site: Effect.Success<ReturnType<typeof setUp>>,
   host: CoordinatorRuntime,
-  fault: "lose-reopening" | "beat-reopening",
+  fault: "fail-reopening" | "lose-reopening" | "beat-reopening",
 ) {
   yield* site.importPilot;
   yield* site.run(pause, site.paused);
+  const fence = yield* site.readRelease;
   const pin = yield* site.stage(restorePaused);
   expect((yield* site.approve(pin)).status).toBe(200);
   yield* site.put(scope + "/approval-fault", fault);
@@ -833,10 +836,13 @@ const interruptReopening = Effect.fnUntraced(function* (
   expect((yield* site.submit(operator, pin)).status).not.toBe(200);
   const control = yield* host.control;
   yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
-  expect((yield* site.readRelease).text).toBe(site.bytes + "\n");
   const after = yield* site.snapshot;
+  expect(attempts(after)).toEqual({
+    fence: fence.version,
+    approvals: [admitted],
+  });
   expect(reopening(after)).toBeUndefined();
-  return { pin, admitted, after };
+  return { pin, admitted, fence, after };
 });
 const publish = Effect.fnUntraced(function* (
   site: Effect.Success<ReturnType<typeof setUp>>,
@@ -849,24 +855,21 @@ const publish = Effect.fnUntraced(function* (
   yield* Effect.promise(() => store.put("release", next));
   yield* site.switchPilot(site.earlier, site.applied);
 });
-
-test.each(["same order", "backup order", "later pilot release"])(
+test.each(["same order", "backup order"])(
   "a lost R2 confirmation keeps its original approval: %s",
   (next) =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { pin, admitted, after } = yield* interruptReopening(
+        const { pin, admitted } = yield* interruptReopening(
           site,
           host,
           "lose-reopening",
         );
-        expect(attempts(after)).toEqual([admitted]);
         const reopened = { epoch: 3, writer: "pilot", pointer: site.first };
-        if (next === "later pilot release") yield* publish(site, host);
         const written = yield* site.readRelease;
+        expect(written.text).toBe(site.bytes + "\n");
         // Each repeat has a newer approval than the write that landed.
         if (next === "backup order") {
-          const covered = { requester, approver: backup };
           yield* site.run(restorePaused, reopened, covered);
           expect(reopening(yield* site.snapshot)).toEqual(admitted);
         }
@@ -883,71 +886,77 @@ test.each(["same order", "backup order", "later pilot release"])(
   30_000,
 );
 
-test(
-  "two unresolved reopenings cannot be told apart once the stamp is gone",
-  () =>
+test.each(["same approval", "backup order"])(
+  "a Restore write that never reached R2 can be repeated: %s",
+  (next) =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { approve, first, put, readRelease, snapshot, stage, submit } =
-          site;
-        const { pin, admitted } = yield* interruptReopening(
+        const { approve, first, readRelease, snapshot, stage, submit } = site;
+        const { pin, admitted, fence } = yield* interruptReopening(
           site,
           host,
-          "lose-reopening",
+          "fail-reopening",
         );
-        const store = yield* host.bucket;
-        const encoded = site.bytes + "\n";
-        // The same bytes without the stamp prove nothing, even after a loss.
-        yield* Effect.promise(() => store.put("release", encoded));
-        const unstamped = yield* snapshot;
-        expect((yield* submit(operator, pin)).status).toBe(409);
-        expect(yield* snapshot).toEqual(unstamped);
-
-        // Put the fence back, as if the first write had never landed.
-        const marker = yield* encodeFence(site.firstVersion, first);
-        yield* Effect.promise(() => store.put("release", marker));
-        const covered = { requester, approver: backup };
-        const other = yield* stage(restorePaused, covered);
-        expect((yield* approve(other, backup)).status).toBe(200);
-        const fault = scope + "/approval-fault";
-        yield* put(fault, "lose-reopening");
-        expect((yield* submit(operator, other)).status).not.toBe(200);
-        const control = yield* host.control;
-        yield* Effect.promise(() => control.delete(fault));
-        const uncertain = yield* snapshot;
-        expect((yield* readRelease).text).toBe(encoded);
-        expect(attempts(uncertain)).toEqual([
-          admitted,
-          uncertain.storage[approvalKey(OrderDigest.make(other))],
-        ]);
-        yield* publish(site, host);
-        const published = yield* snapshot;
-        expect((yield* submit(operator, other)).status).toBe(409);
-        expect(yield* stage(restorePaused)).toBe(pin);
-        expect((yield* submit(operator, pin)).status).toBe(409);
-        expect((yield* snapshot).storage).toEqual(published.storage);
+        expect(yield* readRelease).toEqual(fence);
+        const backedUp = next === "backup order";
+        const order = backedUp ? yield* stage(restorePaused, covered) : pin;
+        if (backedUp) expect((yield* approve(order, backup)).status).toBe(200);
+        const response = yield* submit(operator, order);
+        expect(response.status).toBe(200);
+        expect(yield* Effect.promise<unknown>(() => response.json())).toEqual({
+          epoch: 3,
+          writer: "pilot",
+          pointer: first,
+        });
+        expect((yield* readRelease).text).toBe(site.bytes + "\n");
+        const settled = yield* snapshot;
+        expect(reopening(settled)).toEqual(
+          backedUp
+            ? settled.storage[approvalKey(OrderDigest.make(order))]
+            : admitted,
+        );
+        expect(attempts(settled)).toBeUndefined();
       }),
     ),
   30_000,
 );
 
-test(
-  "matching bytes written by hand do not complete a Restore",
-  () =>
+test.each(["fail-reopening", "lose-reopening", "beat-reopening"] as const)(
+  "without R2's stamp an unconfirmed Restore stays unresolved: %s",
+  (fault) =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { pin, after } = yield* interruptReopening(
+        const { approve, readRelease, snapshot, stage, submit } = site;
+        const { pin, fence, after } = yield* interruptReopening(
           site,
           host,
-          "beat-reopening",
+          fault,
         );
-        expect(attempts(after)).toEqual([]);
-        expect((yield* site.submit(operator, pin)).status).toBe(409);
-        expect(yield* site.snapshot).toEqual(after);
+        const other = yield* stage(restorePaused, covered);
+        expect((yield* approve(other, backup)).status).toBe(200);
+        const store = yield* host.bucket;
+        const refuseBoth = Effect.gen(function* () {
+          const before = yield* readRelease;
+          for (const named of [covered, parties]) {
+            const order = yield* stage(restorePaused, named);
+            expect([pin, other]).toContain(order);
+            expect((yield* submit(operator, order)).status).toBe(409);
+          }
+          const { storage } = yield* snapshot;
+          expect(yield* readRelease).toEqual(before);
+          expect(attempts({ ...after, storage })).toEqual(attempts(after));
+          expect(reopening({ ...after, storage })).toBeUndefined();
+        });
+        // Somebody writes the same bytes by hand, closes the pilot again or
+        // publishes a later release. None of these shows which write landed.
+        if (fault !== "beat-reopening")
+          yield* Effect.promise(() => store.put("release", site.bytes + "\n"));
+        expect((yield* readRelease).text).toBe(site.bytes + "\n");
+        yield* refuseBoth;
+        yield* Effect.promise(() => store.put("release", fence.text));
+        yield* refuseBoth;
         yield* publish(site, host);
-        const published = yield* site.snapshot;
-        expect((yield* site.submit(operator, pin)).status).toBe(409);
-        expect(yield* site.snapshot).toEqual(published);
+        yield* refuseBoth;
       }),
     ),
   30_000,
