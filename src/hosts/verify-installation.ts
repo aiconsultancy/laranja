@@ -145,23 +145,29 @@ const readTime = Clock.currentTimeMillis.pipe(
   Effect.flatMap(Schema.decodeEffect(time)),
   Effect.mapError(unavailable),
 );
+const beforeDeadline = (elapsed: bigint) =>
+  elapsed >= 0n && elapsed < 30_000_000_000n;
 function withinProbeWindow(
   observed: typeof InstallationMeasurement.Type,
+  entered: typeof time.Type,
   start: typeof time.Type,
   end: typeof time.Type,
   now: typeof time.Type,
 ) {
   return (
+    entered <= start &&
+    now - entered < 30_000 &&
     start <= observed.startedAt &&
     observed.startedAt <= observed.finishedAt &&
     observed.finishedAt <= end &&
-    end <= now &&
-    now - start <= 30_000
+    end <= now
   );
 }
 
 export const verifyInstallation = Effect.fn("installation.verify")(
   function* (input: unknown) {
+    const began = yield* Clock.monotonicTimeNanos;
+    const entered = yield* readTime;
     const host = yield* InstallationVerifier;
     const pin = yield* current(host);
     const control = yield* OwnerControl;
@@ -197,9 +203,11 @@ export const verifyInstallation = Effect.fn("installation.verify")(
     if (claim === "revoked") return yield* unavailable();
     const latest = yield* current(host);
     const now = yield* readTime;
+    const elapsed = (yield* Clock.monotonicTimeNanos) - began;
     if (!samePin(pin, latest)) return yield* changed();
     if (
-      !withinProbeWindow(observed, start, end, now) ||
+      !beforeDeadline(elapsed) ||
+      !withinProbeWindow(observed, entered, start, end, now) ||
       (claim === "pending" &&
         (now < openedAt * 1000 || now >= expiresAt * 1000))
     )

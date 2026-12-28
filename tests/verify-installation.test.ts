@@ -85,11 +85,12 @@ const setup = Effect.fnUntraced(function* () {
     probe: typeof InstallationVerifier.Service.probe = () =>
       Effect.succeed(observed),
     services = layer(),
+    timer: Clock.Clock = clock,
   ) =>
     verifyInstallation(target).pipe(
       Effect.provideService(InstallationVerifier, { current, probe }),
       Effect.provide(services),
-      Effect.provideService(Clock.Clock, clock),
+      Effect.provideService(Clock.Clock, timer),
     );
   return { ...instance, at, clock, expected, measurement, run };
 });
@@ -247,14 +248,22 @@ test("a stale or incomplete operator pin, changing inventory and lost probe all 
             run(measurement, () => ({ ...expected, ...patch })),
           ))._tag,
         ).toBe("InstallationError");
-      let reads = 0;
+      let inspections = 0;
+      const changing = layer(undefined, undefined, () => {
+        inspections++;
+        return Effect.succeed(complete);
+      });
       expect(
         (yield* Effect.flip(
-          run(measurement, () =>
-            ++reads === 1 ? expected : { ...expected, epoch: 2 },
+          run(
+            measurement,
+            () => (inspections < 2 ? expected : { ...expected, epoch: 2 }),
+            undefined,
+            changing,
           ),
         )).reason,
       ).toBe("changed");
+      expect(inspections).toBe(2);
       let count = 0;
       const services = layer(undefined, undefined, () =>
         Effect.succeed(
@@ -362,5 +371,38 @@ test("even matching provider and project observations cannot substitute a foreig
           run(invalid, () => ({ ...expected, alternates: [origin] })),
         )).reason,
       ).toBe("changed");
+    }).pipe(Effect.scoped),
+  ));
+
+test("include initial inspection and synchronous final pin read even before a timeout can fire", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { run, at, layer, complete, expected, measurement, clock } =
+        yield* setup();
+      let elapsed = 0;
+      const timer: Clock.Clock = {
+        ...clock,
+        sleep: () => Effect.never,
+        currentTimeMillis: Effect.sync(() => at + elapsed),
+        monotonicTimeNanos: Effect.sync(() => BigInt(elapsed) * 1_000_000n),
+      };
+      const services = layer(undefined, undefined, () => {
+        elapsed = 29_990;
+        return Effect.succeed(complete);
+      });
+      const current = () => {
+        if (elapsed) elapsed += 11;
+        return expected;
+      };
+      const observed = {
+        ...measurement,
+        startedAt: at + 29_990,
+        finishedAt: at + 29_990,
+      };
+      expect(
+        (yield* Effect.flip(run(observed, current, undefined, services, timer)))
+          .reason,
+      ).toBe("evidence");
+      expect(elapsed).toBe(30_001);
     }).pipe(Effect.scoped),
   ));
