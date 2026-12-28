@@ -38,6 +38,12 @@ An agent reads one JSON line on stdout and keeps the child process alive. The re
 
 Start another process for another candidate. Compare the same proposal digest and examples, even if a contributor reused the version number. Existing previews remain pinned when HEAD moves. A successful response proves byte delivery at startup only. Reviewers still need to assess the outcome. This local receipt grants no selection, promotion or release authority.
 
+## Run the onboarding example offline
+
+Run `bun test tests/onboarding.test.ts tests/outcome-record.test.ts`. The [C-24 proposal](../tests/outcome-studio-fixture.ts) sets eight checks for [two synthetic candidates](../tests/onboarding.test.ts). One restores a draft at sign-in. The other also requires a fresh link that works once. Redemption consumes the link even if the response is lost. After another interruption the applicant must save the fields again to get a new link. Each has a separate in-memory store. Both use the gateway’s Access verifier with locally signed test identities.
+
+A new signed session stands in for another device. A test clock advances draft age without changing the verifier’s clock. These checks cover restored fields, expiry, account isolation and permission changes. They leave hosted sign-in, link delivery and database isolation for a deployment trial. The [measured outcome](outcome-evidence.md#c-24-acceptance-example) still misses its target even when both candidates pass.
+
 ## Compare candidates on Artifacts or GitHub
 
 [Open a native Change](native-changes.md) to compare separate forks of a verified base, record manual evidence and export the selected revision. For existing GitHub branches, [connect a GitHub App](github-changes.md) to compare the same proposal against those commits. The operator keeps a private local receipt. A refresh checks the current source before further work.

@@ -118,14 +118,13 @@ function fixture(releaseClock?: () => Date) {
     if (previews && history && path.split("?")[0] === "/p/change")
       headers.set("X-Laranja-History", "1");
     if (marker) headers.set("X-Laranja-Command", "1");
-    if (body)
-      headers.set("Content-Length", String(JSON.stringify(body).length));
+    const encoded = body ? JSON.stringify(body) : undefined;
+    if (encoded)
+      headers.set("Content-Length", String(Buffer.byteLength(encoded)));
     return worker.fetch(
       new Request(
         "https://example.com" + path,
-        body
-          ? { method: "POST", headers, body: JSON.stringify(body) }
-          : { headers },
+        encoded ? { method: "POST", headers, body: encoded } : { headers },
       ),
       env,
     );
