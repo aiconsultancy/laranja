@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { Clock, Effect, Schema } from "effect";
 
 import { Generation } from "../../src/release/index.ts";
+import type { Target } from "./delivery.ts";
 import { HandoverApproval } from "./handover-approval.ts";
 import { identities } from "./identity-fixture.ts";
 import type { Rules } from "./permissions.ts";
@@ -49,11 +50,8 @@ const setUp = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Keys,
 ) {
-  const { configure, put, rules } = yield* access(
-    host,
-    keys,
-    Generation.make(17),
-  );
+  const candidate = yield* access(host, keys, Generation.make(17));
+  const { configure, put, rules } = candidate;
   const site = yield* pilot(host, keys, scope);
   const staffed = staff(rules, (yield* Clock.currentTimeMillis) + 600_000);
   yield* configure(staffed);
@@ -73,8 +71,9 @@ const setUp = Effect.fnUntraced(function* (
     instruction: unknown,
     receipt: object,
     approval: typeof parties = parties,
+    target: typeof Target.Type = earlier,
   ) {
-    const pin = yield* stage(instruction, approval);
+    const pin = yield* stage(instruction, approval, target);
     expect((yield* approve(pin, approval.approver)).status).toBe(200);
     const response = yield* submit(operator, pin);
     expect(response.status).toBe(200);
@@ -107,6 +106,7 @@ const setUp = Effect.fnUntraced(function* (
   });
   return {
     ...site,
+    candidate,
     snapshot,
     expectRefused,
     configure,

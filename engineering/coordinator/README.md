@@ -201,16 +201,19 @@ reopening was not confirmed first, the order then returns 409 and the outcome
 stays unknown. The same happens if somebody fenced the pilot again. Once a
 reopening is confirmed, no order can write another.
 
-**To close the pilot again, write a new fence.** First confirm that SQLite has
-committed Restore. Until then the coordinator may still be the writer, so leave
-the original fence in place and repeat the order.
+**To close the pilot again, write a new fence.** Do this only while the pilot
+is open after Restore.
 
 1. Hold pilot releases, stop the relay and wait for outstanding requests.
 2. Read the R2 `release` object. Save it with its metadata and ETag.
-3. Encode the pointer you just read with
-   [`encodeFence`](../../src/release/index.ts) and a version that has never been
-   used, such as `recovery-` and a random ID.
-4. Write the fence with `If-Match` set to the saved ETag. If R2 refuses, start
+3. If it holds a fence, stop. The pilot is already closed. Never wrap that
+   pointer again, because the fence from Pause can hold an older release than
+   the one Restore returns. If that original fence is still there, repeat the
+   order. Otherwise reconcile by hand as described below.
+4. Confirm that SQLite has committed Restore. Encode the pointer you just read
+   with [`encodeFence`](../../src/release/index.ts) and a version that has never
+   been used, such as `recovery-` and a random ID.
+5. Write the fence with `If-Match` set to the saved ETag. If R2 refuses, start
    again from step 2. Never write it unconditionally.
 
 The pilot keeps serving that release and accepts no new one. Never put the
@@ -222,12 +225,21 @@ and pilot releases on hold. Save the R2 object with its metadata and the
 coordinator’s storage as evidence. A surviving `approval` value starts with the
 digest of the order that reopened the pilot.
 
-No order can reopen a replaced fence. That needs a manual write with its own
-approval. Before it, confirm that SQLite holds the Restore receipt, that the
-coordinator is no longer the writer, and that the pointer inside the current
-fence matches the provider and the latest verified release. Write that pointer
-as compact JSON followed by one newline, with `If-Match` set to the fence’s
-ETag. Stop on any mismatch.
+No order can reopen a replaced fence. That needs a manual write, approved by
+somebody other than the person who makes it.
+
+1. Confirm that SQLite holds the Restore receipt and that the coordinator is no
+   longer the writer.
+2. Account for every held, failed or timed-out pilot release. This write can
+   bring back an ETag that a delayed release still expects.
+3. Choose the pointer that matches both the provider and the latest verified
+   release. It is the one inside the current fence or, if the pilot never
+   reopened, the one in the Restore receipt. If neither matches, stop.
+4. Write that pointer as compact JSON followed by one newline, with `If-Match`
+   set to the current fence’s ETag. If R2 refuses, stop.
+
+Before a live Pause, choose the tool for these conditional writes and rehearse
+it. It must send `If-Match`.
 
 No route returns the saved receipt or attempts yet. Arrange reviewed, read-only
 access to the coordinator’s storage before a live Pause.
@@ -305,7 +317,8 @@ storage. It cannot establish the state of a hosted installation.
 Run `bun test handover-approval.test.ts` for refused, expired and withdrawn
 approvals. It also drops the Admin reply for Pause, Activate and Restore, then
 repeats each order and requires the same receipt with no further writes. Run
-`bun test reopening.test.ts` for interrupted Restores and new recovery fences.
+`bun test reopening.test.ts` for interrupted Restores, new recovery fences and
+the manual write.
 
 ### Check an uncertain Import
 

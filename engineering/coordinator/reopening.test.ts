@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import {
   readPilotRelease,
   servingState,
 } from "../../src/hosts/production-release.ts";
-import { encodeFence } from "../../src/release/index.ts";
+import { encodeFence, State } from "../../src/release/index.ts";
 import {
   activate,
   attempts,
@@ -22,10 +22,18 @@ import {
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
+import { Target } from "./delivery.ts";
 import { approvalKey } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
-import { human as operator, scope } from "./signed-fixture.ts";
+import {
+  agent,
+  human as operator,
+  observer,
+  reviewer as approver,
+  runner,
+  scope,
+} from "./signed-fixture.ts";
 
 test(
   "an interrupted Restore credits only the order that reopens the pilot",
@@ -357,6 +365,107 @@ test.each(["lose-reopening", "late-reopening"])(
           outcome === "late-reopening" ? admitted : newest,
         );
         expect(yield* readRelease).toEqual(written);
+      }),
+    ),
+  30_000,
+);
+
+test.each(["original", "replaced"])(
+  "a newer coordinator release interrupted before its Restore write returns to the pilot: %s fence",
+  (held) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { applied, approve, candidate, readRelease, run } = site;
+        const { snapshot, stage, state, submit } = site;
+        const { post, put, target } = candidate;
+        yield* publish(site, host);
+        const start = {
+          _tag: "Import",
+          scope,
+          original: state,
+          expected: state,
+        };
+        const at = (epoch: number, writer: string) => ({
+          epoch,
+          writer,
+          pointer: state,
+        });
+        yield* run(start, at(1, "pilot"), parties, applied);
+        yield* run(pause, at(2, "paused"), parties, applied);
+        yield* run(activate, at(3, "coordinator"), parties, applied);
+        const fence = yield* readRelease;
+
+        const live = yield* Schema.decodeEffect(Target)({
+          ...target,
+          generation: target.generation + 1,
+        });
+        const send = Effect.fnUntraced(function* (
+          who: string,
+          action: string,
+          subject: typeof Target.Type = target,
+        ) {
+          const body = { action, target: subject };
+          const response = yield* post(who, body, scope, "3");
+          expect(response.status).toBe(200);
+        });
+        yield* send(agent, "Request");
+        yield* send(approver, "Approve");
+        yield* send(runner, "Start");
+        yield* send(runner, "Deliver");
+        yield* put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", live);
+        const store = yield* host.bucket;
+        yield* site.stageBundle(target.plan.release, candidate.html);
+        yield* Effect.promise(() =>
+          store.put("verified/" + target.plan.evidence, candidate.bytes),
+        );
+
+        // SQLite commits Restore at the new generation. R2 never gets the write.
+        const pin = yield* stage(restore, parties, live);
+        expect((yield* approve(pin)).status).toBe(200);
+        yield* put(scope + "/approval-fault", "fail-reopening");
+        expect((yield* submit(operator, pin)).status).not.toBe(200);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
+        const { pointer } = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ epoch: Schema.Literal(4), pointer: State }),
+        )((yield* snapshot).storage["handover:fence"]);
+        expect(pointer).toMatchObject({
+          generation: live.generation,
+          current: target.plan.release,
+        });
+        // The fence from Pause still holds, and serves, the older release.
+        expect(yield* readRelease).toEqual(fence);
+        expect(yield* servingState(store)).toEqual(state);
+        const current =
+          (yield* Schema.encodeEffect(Schema.fromJsonString(State))(pointer)) +
+          "\n";
+
+        if (held === "original") {
+          expect((yield* submit(operator, pin)).status).toBe(200);
+        } else {
+          // Wrapping that older pointer again strands the order. The documented
+          // manual write returns the current release, not the wrapped one.
+          const stale = yield* encodeFence("recovery-1", state);
+          const { etag } = yield* Effect.promise(() =>
+            store.put("release", stale),
+          );
+          expect((yield* submit(operator, pin)).status).toBe(409);
+          const write = Effect.promise(() =>
+            store.put("release", current, { onlyIf: { etagMatches: etag } }),
+          );
+          expect(yield* write).not.toBeNull();
+          expect(yield* write).toBeNull();
+        }
+        expect((yield* readRelease).text).toBe(current);
+        expect(yield* readPilotRelease(store)).toMatchObject({
+          state: pointer,
+        });
       }),
     ),
   30_000,
