@@ -159,3 +159,11 @@ Upgrade the gateway before using these tools. A production Admin who can read pr
 4. Both commands return release state. Read the handover again and verify the actual served content. If the response is lost, read the state before taking further action. A stale generation cannot be reused. Never substitute a newer generation without reviewing its target.
 
 If access is denied, check the current grant and verifier identity. If the ticket or evidence is missing, verify the revision again. Discovery shows tools according to permissions. The handover describes which actions are available for this release.
+
+## Rehearse a direct static upload
+
+Run `bun test tests/direct-site.test.ts` from the repository root. The [offline check](../src/hosts/direct-site.ts) takes the bytes of `examples/welcome` without inspecting Git or running a build. It accepts a non-empty UTF-8 `index.html` and optional UTF-8 `styles.css`, up to 2 MiB together. The test supplies an already bounded flat file map. Reject duplicates, links and extra paths before constructing it. The check recomputes the existing static manifest digest and never executes the files.
+
+The trusted host resolves the project, one production service per origin, current policy, release state and observation store independently of the upload. A signed caller needs the existing promotion grant. A changed destination, policy or release requires a fresh check. The response shows **Tests · Not run** for the upload. Health describes the currently serving digest, even when it differs from the proposed one. A service requirement or a locked requirement holds the plan for test evidence.
+
+This is a read-only comparison. It creates no Git revision, receipt, upload endpoint or traffic change. Before delivery, capture the immutable bytes and recheck the caller, binding, generation, digest and effective gates at the release authority. Treat the displayed observation as a snapshot and obtain a fresh observation after any switch.
