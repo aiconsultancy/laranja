@@ -298,6 +298,22 @@ test("signed evidence has independent identity, capacity and strict attribution"
       expect(rebuildIncident(store, owner, subject)).toMatchObject({
         count: 64,
       });
+      const another = (i: number) => ({
+        ...report,
+        sample: { ...report.sample, id: hash("signed-" + i) },
+      });
+      for (let i = 1; i < 64; i++)
+        expect(yield* submit(store, undefined, another(i))).toBe("recorded");
+      const writes = store.writes();
+      expect(yield* submit(store, undefined, another(64))).toBe("full");
+      expect(yield* submit(store)).toBe("replay");
+      expect(
+        yield* submit(store, undefined, {
+          ...report,
+          sample: { ...report.sample, at: report.sample.at + 1 },
+        }),
+      ).toBe("conflict");
+      expect(store.writes()).toBe(writes);
       const key = "signed-incident:" + result.id;
       for (const sample of [
         report.sample,
@@ -311,5 +327,27 @@ test("signed evidence has independent identity, capacity and strict attribution"
         expect(rebuildSignedIncident(store, owner, subject)).toBe("corrupt");
         expect(yield* submit(store)).toBe("corrupt");
       }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a switch starting between authentication and commit prevents recording", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { store, submit, registration } = yield* signed(db);
+      const racing = {
+        ...store,
+        transactionSync: <T>(run: () => T) =>
+          store.transactionSync(() => {
+            store.kv.put("pending", registration.target);
+            return run();
+          }),
+      };
+      expect(yield* submit(racing)).toBe("denied");
+      expect(rebuildSignedIncident(store, owner, yield* decode(r42))).toBe(
+        "missing",
+      );
+      db.run("DELETE FROM kv WHERE key='pending'");
+      expect(yield* submit(store)).toBe("recorded");
     }).pipe(Effect.scoped),
   ));
