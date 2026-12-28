@@ -32,3 +32,11 @@ Changed files count towards every containing candidate, including a root package
 `unmatched` counts changed paths outside the detected roots and shared inputs. In a repository with no detected services, a root lockfile alone yields zero unmatched paths and no service rows. Check for cross-service dependencies even when the count is zero. This first planner cannot infer workspace imports, custom shared inputs or whether documentation feeds a build. Never use it to skip a required check or authorise a release.
 
 Each Git command has a 15-second timeout. The CLI expects complete local trees, valid UTF-8 paths without control, format or line separator characters or backslashes, and at most 16 MiB of tree output per revision. It uses the local Git executable and configuration. It is an inspection tool for trusted checkouts, separate from the bootstrap installer.
+
+## Plan registered inputs across repositories
+
+Run `bun test tests/inputs.test.ts` for the [offline example](../tests/inputs.test.ts). The [planner](../src/preview-plan/internal/inputs.ts) takes a candidate pin and a complete list of contributions from trusted project configuration. A host must check current grants, resolve authoritative refs and provide the complete immutable base and head trees for every source. This helper has no CLI binding yet.
+
+Each contribution names a scoped source alias, exact base and head revisions and one to 64 distinct files or directories. Use `.` for a whole tree. Supply up to 16 repositories, once each per provider and connection. The primary source must match the candidate including its ref, revisions and service root. An absent path in both trees stops the plan. A path present only in the base records a deletion. Every repository also contributes the root settings and lockfiles listed above.
+
+The advisory result keeps both entry identities for each selected path, including modes, and every contributing revision even if the selected entries stayed identical. `changed` compares selected entries only. A different registration, candidate or revision can still invalidate evidence. Paths cannot authorise a read, select a release or waive a check.

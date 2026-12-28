@@ -33,7 +33,7 @@ export class Snapshots extends Context.Service<
   }
 >()("laranja/preview-plan/Snapshots") {}
 
-const shared = [
+export const shared = [
   "bun.lock",
   "bun.lockb",
   "package.json",
