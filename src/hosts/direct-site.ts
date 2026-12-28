@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import { ChangeScope } from "../preview-plan/index.ts";
 import { Generation, Principal, Receipt, State } from "../release/index.ts";
@@ -171,6 +171,18 @@ const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
 const readFailure = (e: Response) =>
   e.status === 409 ? stale() : unavailable();
 
+function sameSession(
+  principal: typeof Principal.Type,
+  actor: Effect.Success<ReturnType<ReturnType<typeof verifier>>>,
+  clock: Clock.Clock,
+) {
+  return (
+    actor.principal === principal &&
+    actor.allowed("promote") &&
+    actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
+  );
+}
+
 // A read-only preparation check. Never issue a release receipt or make a
 // release decision. Health describes the current deployment only.
 export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
@@ -223,8 +235,6 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
   const confirmed = yield* host
     .verify(raw, request)
     .pipe(Effect.mapError(denied));
-  if (confirmed.principal !== actor.principal || !confirmed.allowed("promote"))
-    return yield* denied();
   const serving = yield* read().pipe(Effect.mapError(readFailure));
   const latest = yield* resolve(host, registered.origin);
   if (
@@ -236,6 +246,8 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
     serving.generation !== generation
   )
     return yield* stale();
+  const clock = yield* Clock.Clock;
+  if (!sameSession(actor.principal, confirmed, clock)) return yield* denied();
   return DirectSiteView.make({
     input: plan,
     revision: registered.revision,
