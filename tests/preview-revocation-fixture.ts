@@ -1,0 +1,243 @@
+import { Array } from "effect";
+
+import type {
+  RevocationTrace,
+  RevocationTrial,
+} from "../src/hosts/preview-revocation.ts";
+
+export const start = 1_700_000_000_000;
+const context = {
+  run: "f".repeat(64),
+  sessionRef: "3".repeat(64),
+  assertionRef: "4".repeat(64),
+  controlRef: "5".repeat(64),
+  scope: { organizationId: "example", projectId: "orders" },
+  account: "a".repeat(32),
+  changeId: "CH-24",
+  worker: "edge",
+  issuer: "https://preview-issuer.example.org",
+  audience: "api-a",
+  client: {
+    issuer: "https://test.cloudflareaccess.com",
+    principal: "user:tester",
+  },
+  control: "service:check.access",
+};
+const retired = {
+  candidateId: "a",
+  generation: 2,
+  previewId: "first",
+  backend: "api-first",
+  origin: "https://a.example.org",
+  dataDigest: "1".repeat(64),
+};
+const sibling = {
+  candidateId: "b",
+  generation: 1,
+  previewId: "second",
+  backend: "api-second",
+  origin: "https://b.example.org",
+  dataDigest: "2".repeat(64),
+};
+const apiOrigin = "https://private.example.org";
+const resource = "/records/test-a";
+const operations = {
+  read: { method: "GET", path: resource },
+  write: { method: "PUT", path: resource, bodyDigest: "7".repeat(64) },
+  health: { method: "GET", path: "/ready" },
+} as const;
+const binding = { previewId: retired.previewId, backend: retired.backend };
+const routes = [
+  { ...binding, origin: retired.origin, generation: 2, kind: "preview" },
+  {
+    ...binding,
+    origin: "https://v2-a.example.org",
+    generation: 2,
+    kind: "deployment",
+  },
+  {
+    ...binding,
+    origin: "https://v1-a.example.org",
+    generation: 1,
+    kind: "deployment",
+  },
+  {
+    ...binding,
+    origin: "https://v0-a.example.org",
+    generation: 0,
+    kind: "deployment",
+  },
+  {
+    ...binding,
+    origin: "https://alt-a.example.org",
+    generation: 2,
+    kind: "alternate",
+  },
+] as const;
+export const trial = {
+  apiOrigin,
+  operations,
+  context,
+  retired,
+  sibling,
+  routes,
+} satisfies typeof RevocationTrial.Encoded;
+const { run, sessionRef, assertionRef, controlRef } = context;
+const original = {
+  apiOrigin,
+  previewId: retired.previewId,
+  backend: retired.backend,
+  subject: "worker:edge:preview:first",
+  actor: assertionRef,
+  issuer: context.issuer,
+  audience: context.audience,
+  issuedAt: start - 1000,
+  expiresAt: start + 30000,
+};
+const allowed = <T>(probe: T, dataDigest: string) =>
+  ({
+    read: { ...probe, target: operations.read, dataDigest },
+    write: { ...probe, target: operations.write, mutationApplied: true },
+  }) as const;
+const baseline = <T>(probe: T) => {
+  const pair = allowed(probe, retired.dataDigest);
+  return {
+    ...pair,
+    read: { ...pair.read, startedAt: start, completedAt: start + 1 },
+  };
+};
+const window = (offset: number) => ({
+  startedAt: start + offset,
+  completedAt: start + offset + 8,
+});
+const sample = (offset: number) => ({ run, ...window(offset) });
+const service = (offset: number) =>
+  ({
+    ...sample(offset),
+    apiOrigin,
+    actor: controlRef,
+    verifiedThroughout: true,
+    backend: retired.backend,
+    status: 200,
+  }) as const;
+const served = (offset: number) =>
+  ({ ...sample(offset), actor: sessionRef, status: 200 }) as const;
+const denial = (offset: number) => {
+  const block = {
+    run,
+    startedAt: start + offset + 2,
+    completedAt: start + offset + 6,
+    status: 403,
+    protectedDataDisclosed: false,
+    mutationApplied: false,
+  } as const;
+  const denied = <T>(probe: T) => ({
+    read: { ...block, ...probe, target: operations.read },
+    write: { ...block, ...probe, target: operations.write },
+  });
+  return {
+    ...window(offset),
+    sibling: {
+      ...served(offset),
+      stack: sibling,
+      target: operations.read,
+      verifiedThroughout: true as const,
+    },
+    health: { ...service(offset), target: operations.health },
+    control: allowed(service(offset), operations.write.bodyDigest),
+    originalSubject: denied({
+      apiOrigin,
+      backend: retired.backend,
+      actor: assertionRef,
+      decision: "grant-revoked",
+    } as const),
+    routes: Array.map(routes, (route) => ({
+      anonymous: denied({ route, actor: null }),
+      formerClient: denied({ route, actor: sessionRef }),
+    })),
+  };
+};
+const replacement = {
+  origin: retired.origin,
+  previewId: "third",
+  backend: "api-third",
+  dataDigest: "6".repeat(64),
+};
+const event = { run, previewId: retired.previewId };
+const readback = (offset: number) => ({
+  ...served(offset),
+  ...replacement,
+  actor: controlRef,
+  target: operations.read,
+});
+export const trace = {
+  context,
+  original,
+  sessionStartedAt: start - 1000,
+  sessionExpiresAt: start + 60000,
+  before: {
+    ...window(0),
+    retired: {
+      stack: retired,
+      ...served(0),
+      completedAt: start + 1,
+      target: operations.read,
+    },
+    sibling: {
+      stack: sibling,
+      ...served(0),
+      completedAt: start + 1,
+      target: operations.read,
+    },
+    originalSubject: baseline({
+      ...served(0),
+      startedAt: start + 2,
+      apiOrigin,
+      actor: assertionRef,
+      backend: retired.backend,
+    }),
+    routes: Array.map(routes, (route) =>
+      baseline({ ...served(0), startedAt: start + 2, route }),
+    ),
+  },
+  revocation: {
+    run,
+    apiOrigin,
+    at: start + 10,
+    backend: original.backend,
+    subject: original.subject,
+  },
+  clientRevocation: {
+    ...event,
+    actor: sessionRef,
+    scope: "registered-origins",
+    at: start + 15,
+  },
+  beforeRemoval: denial(20),
+  removal: { ...event, at: start + 30, state: "requested" },
+  afterRemoval: denial(40),
+  propagation: {
+    ...event,
+    at: start + 50,
+    state: "still-removing",
+    independentlyPresent: true,
+  },
+  absence: { ...event, at: start + 60, independentlyAbsent: true },
+  replacement: {
+    ...replacement,
+    run,
+    at: start + 70,
+    subject: "worker:edge:preview:third",
+  },
+  reuse: readback(80),
+  afterReplacement: {
+    ...denial(90),
+    completedAt: start + 100,
+    replacementControl: {
+      ...readback(90),
+      startedAt: start + 99,
+      completedAt: start + 100,
+    },
+  },
+  surviving: { ...served(110), stack: sibling, target: operations.read },
+} as const satisfies typeof RevocationTrace.Encoded;

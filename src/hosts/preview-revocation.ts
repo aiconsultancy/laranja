@@ -137,29 +137,56 @@ export const RevocationTrial = Schema.Struct({
 const interval = Schema.Struct({ startedAt: at, completedAt: at });
 const sample = { run, ...interval.fields };
 const success = { ...sample, actor, status: Schema.Literal(200) };
-const blocked = { ...sample, status: Schema.Literal(403) };
-const pair = <F extends Schema.Struct.Fields>(fields: F) =>
+// A 403 alone says nothing about disclosure or a write that took effect.
+// The observer authenticates each response and its request-specific audit.
+const blocked = {
+  ...sample,
+  status: Schema.Literal(403),
+  protectedDataDisclosed: Schema.Literal(false),
+  mutationApplied: Schema.Literal(false),
+};
+const denied = <F extends Schema.Struct.Fields>(fields: F) =>
   Schema.Struct({
-    read: Schema.Struct({ ...fields, target: read }),
-    write: Schema.Struct({ ...fields, target: write }),
+    read: Schema.Struct({ ...blocked, ...fields, target: read }),
+    write: Schema.Struct({ ...blocked, ...fields, target: write }),
   });
-const api = pair({ ...success, ...apiTarget });
+const allowed = <F extends Schema.Struct.Fields>(fields: F) =>
+  Schema.Struct({
+    read: Schema.Struct({
+      ...success,
+      ...fields,
+      target: read,
+      dataDigest: Stack.fields.dataDigest,
+    }),
+    write: Schema.Struct({
+      ...success,
+      ...fields,
+      target: write,
+      mutationApplied: Schema.Literal(true),
+    }),
+  });
 const serving = Schema.Struct({ stack: Stack, ...success, target: read });
+// A control interval attests continuous availability, not one slow request.
+const continuous = { verifiedThroughout: Schema.Literal(true) };
 const denial = Schema.Struct({
   ...interval.fields,
-  health: Schema.Struct({ ...success, ...apiTarget, target: read }),
-  sibling: serving,
-  control: api,
-  originalSubject: pair({
-    ...blocked,
+  health: Schema.Struct({
+    ...success,
+    ...apiTarget,
+    ...continuous,
+    target: read,
+  }),
+  sibling: Schema.Struct({ ...serving.fields, ...continuous }),
+  control: allowed({ ...apiTarget, ...continuous }),
+  originalSubject: denied({
     ...apiTarget,
     actor,
     decision: Schema.Literal("grant-revoked"),
   }),
   routes: Schema.NonEmptyArray(
     Schema.Struct({
-      anonymous: pair({ ...blocked, actor: Schema.Null, route: Route }),
-      formerClient: pair({ ...blocked, actor, route: Route }),
+      anonymous: denied({ actor: Schema.Null, route: Route }),
+      formerClient: denied({ actor, route: Route }),
     }),
   ),
 });
@@ -192,8 +219,8 @@ export const RevocationTrace = Schema.Struct({
     ...interval.fields,
     retired: serving,
     sibling: serving,
-    originalSubject: api,
-    routes: Schema.NonEmptyArray(pair({ ...success, route: Route })),
+    originalSubject: allowed(apiTarget),
+    routes: Schema.NonEmptyArray(allowed({ route: Route })),
   }),
   revocation: Schema.Struct({ run, at, ...apiTarget, subject }),
   clientRevocation: Schema.Struct({
@@ -336,23 +363,29 @@ function contains(period: Interval, probe: Interval) {
     probe.completedAt <= period.completedAt
   );
 }
+
+function deniedPairs(round: Trace["beforeRemoval"]) {
+  return [
+    round.originalSubject,
+    ...round.routes.flatMap((entry) => [entry.anonymous, entry.formerClient]),
+  ];
+}
 function markerOrder({ before, afterReplacement: round }: Trace) {
-  // Read the original marker before writing it. Check reuse only after all
-  // final-round requests which could change that marker have completed.
-  const baseline = Math.max(
-    before.retired.completedAt,
-    before.sibling.completedAt,
+  // Finish all baseline reads before any PUT changes the resource.
+  const baseline = before.routes.reduce(
+    (last, pair) => Math.max(last, pair.read.completedAt),
+    Math.max(
+      before.retired.completedAt,
+      before.sibling.completedAt,
+      before.originalSubject.read.completedAt,
+    ),
   );
   const control = round.replacementControl;
   return (
     baseline < before.originalSubject.write.startedAt &&
     before.routes.every((pair) => baseline < pair.write.startedAt) &&
     contains(round, control) &&
-    [
-      round.control,
-      round.originalSubject,
-      ...round.routes.flatMap((entry) => [entry.anonymous, entry.formerClient]),
-    ].every(
+    [round.control, ...deniedPairs(round)].every(
       (pair) =>
         Math.max(pair.read.completedAt, pair.write.completedAt) <
         control.startedAt,
@@ -394,17 +427,22 @@ function ordered(trace: Trace) {
   );
 }
 
-function observed(
-  trial: Trial,
-  period: Interval,
-  probe: Sample,
-  expected: Sample["actor"],
-) {
-  return (
-    probe.run === trial.context.run &&
-    probe.actor === expected &&
-    contains(period, probe)
+function duringControls(round: Trace["beforeRemoval"]) {
+  const controls = [
+    round.health,
+    round.control.read,
+    round.control.write,
+    round.sibling,
+  ];
+  const covered = (probe: Interval) =>
+    controls.every((span) => contains(span, probe));
+  return deniedPairs(round).every(
+    (pair) => covered(pair.read) && covered(pair.write),
   );
+}
+
+function observed(trial: Trial, probe: Sample, expected: Sample["actor"]) {
+  return probe.run === trial.context.run && probe.actor === expected;
 }
 type Operation = { readonly target: typeof read.Type | typeof write.Type };
 function registered(trial: Trial, { target }: Operation) {
@@ -451,19 +489,25 @@ function apiError(trial: Trial, trace: Trace) {
   return undefined;
 }
 
-function sessionChecks(trial: Trial, trace: Trace) {
+function sessionError(trial: Trial, trace: Trace) {
   const { before, surviving } = trace;
-  const check = (period: Interval, probe: typeof serving.Type) =>
-    registered(trial, probe) &&
-    observed(trial, period, probe, trial.context.sessionRef);
-  return (
-    check(before, before.retired) &&
-    check(surviving, surviving) &&
-    phases.every((phase) => check(trace[phase], trace[phase].sibling))
-  );
+  const checks = [
+    [before, before.retired],
+    [surviving, surviving],
+    ...phases.map((phase) => [trace[phase], trace[phase].sibling] as const),
+  ] as const;
+  for (const [period, probe] of checks) {
+    if (!contains(period, probe)) return refuse("timing");
+    if (
+      !registered(trial, probe) ||
+      !observed(trial, probe, trial.context.sessionRef)
+    )
+      return refuse("identity");
+  }
+  return undefined;
 }
 
-function covered(
+function routeError(
   trial: Trial,
   round: Trace["before"] | Trace["beforeRemoval"],
 ) {
@@ -471,28 +515,52 @@ function covered(
   for (const entry of round.routes) {
     const client = "formerClient" in entry ? entry.formerClient : entry;
     const expected = remaining.get(client.read.route.origin);
-    if (!expected) return false;
+    if (!expected) return refuse("coverage");
     const check = (
       probe: Sample & Operation & { readonly route: typeof Route.Type },
       actor: Sample["actor"],
     ) =>
       sameRoute(expected, probe.route) &&
       registered(trial, probe) &&
-      observed(trial, round, probe, actor);
-    if (
-      ![client.read, client.write].every((probe) =>
-        check(probe, trial.context.sessionRef),
-      )
-    )
-      return false;
-    if (
-      "anonymous" in entry &&
-      !Object.values(entry.anonymous).every((probe) => check(probe, null))
-    )
-      return false;
+      observed(trial, probe, actor);
+    const clients =
+      "anonymous" in entry
+        ? ([
+            [client, trial.context.sessionRef],
+            [entry.anonymous, null],
+          ] as const)
+        : ([[client, trial.context.sessionRef]] as const);
+    for (const [pair, actor] of clients) {
+      if (!contains(round, pair.read) || !contains(round, pair.write))
+        return refuse("timing");
+      if (!check(pair.read, actor) || !check(pair.write, actor))
+        return refuse("coverage");
+    }
     remaining.delete(expected.origin);
   }
-  return remaining.size === 0;
+  return remaining.size === 0 ? undefined : refuse("coverage");
+}
+
+function roundError(trial: Trial, trace: Trace) {
+  for (const phase of phases) {
+    const round = trace[phase];
+    const invalid = routeError(trial, round);
+    if (invalid) return invalid;
+    if ("control" in round) {
+      if (!duringControls(round)) return refuse("timing");
+      if (
+        String(round.control.read.dataDigest) !==
+        trial.operations.write.bodyDigest
+      )
+        return refuse("evidence");
+    } else if (
+      ![round.originalSubject, ...round.routes].every(
+        (pair) => pair.read.dataDigest === trial.retired.dataDigest,
+      )
+    )
+      return refuse("evidence");
+  }
+  return undefined;
 }
 
 export const assessPreviewRevocation = Effect.fn("preview.assessRevocation")(
@@ -506,13 +574,12 @@ export const assessPreviewRevocation = Effect.fn("preview.assessRevocation")(
       strict,
     ).pipe(Effect.mapError(() => refuse("evidence")));
     const { surviving } = trace;
-    if (
-      !matchesIdentity(trial, trace) ||
-      !confirmedReuse(trial, trace) ||
-      !sessionChecks(trial, trace)
-    )
+    if (!matchesIdentity(trial, trace) || !confirmedReuse(trial, trace))
       return yield* refuse("identity");
-    const failure = apiError(trial, trace);
+    const failure =
+      apiError(trial, trace) ??
+      sessionError(trial, trace) ??
+      roundError(trial, trace);
     if (failure) return yield* failure;
     if (
       !sameStack(trial.sibling, surviving.stack) ||
@@ -526,8 +593,6 @@ export const assessPreviewRevocation = Effect.fn("preview.assessRevocation")(
       !(surviving.completedAt <= (yield* Clock.currentTimeMillis))
     )
       return yield* refuse("timing");
-    if (!phases.every((phase) => covered(trial, trace[phase])))
-      return yield* refuse("coverage");
     if (!markerOrder(trace)) return yield* refuse("timing");
     return {
       advisory: true,
