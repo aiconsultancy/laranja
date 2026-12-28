@@ -15,6 +15,14 @@ bash bootstrap.sh plan \
 
 The local plan validates the account ID, hostname, owner address and platform and reports the pinned version if available. It cannot verify DNS, permissions or existing cloud resources. Run `bash scripts/test-bootstrap.sh` to exercise the release handover offline with synthetic inputs. Tests require `jq` and either `shasum` or `sha256sum`.
 
+## Rehearse inspection offline
+
+Run `bun test tests/installation.test.ts` with the pinned dependencies. The [inspection code](../src/hosts/installation.ts) uses a synthetic read-only provider in these tests. It has no live CLI binding yet. The plan binds the requested account, hostname, owner and version to the verified CLI digest, active zone, Access issuer and policy digest. Retry with the same verified binary. A change to any of these inputs invalidates the plan.
+
+The trusted reader must independently establish permissions, eligibility through the configured human identity provider, and ownership of the hostname and every resource. Include the provider identity in the policy digest. Report a plan for a resource only after checking its identity and configuration against the independent installation journal. A label alone cannot establish ownership. Report `null` only for confirmed absence. Conflicts, ambiguous matches and failed checks stop inspection.
+
+A reservation can resume when every existing resource matches and any serving gateway has protected ingress. A completed journal needs the entire matching inventory. The launcher then skips provisioning and must still verify the site. Rechecking a plan confers no authority to write. The installer must reserve conditionally and recheck ownership as it provisions. These tests exercise neither live provisioning nor sign-in.
+
 ## First install when a release ships
 
 1. Check out the exact reviewed release commit. Inspect `bootstrap.sh` and `bootstrap.lock` together. Use a Cloudflare account with a managed DNS zone, a dedicated unused hostname and a configured Access identity provider. Confirm the intended owner can authenticate. Cloudflare-only hosting requires neither Kubernetes nor a running Laranja instance.
