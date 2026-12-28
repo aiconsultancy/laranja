@@ -183,9 +183,7 @@ test("an operator cannot skip, reuse or defer the submission guard", () =>
             return report;
           }),
         );
-        expect((yield* Effect.flip(repeated)).reason).toBe(
-          report === "applied" ? "evidence" : "conflict",
-        );
+        expect((yield* Effect.flip(repeated)).reason).toBe("evidence");
       }
       expect(reads).toBe(5);
       let leaked: () => boolean = () => true;

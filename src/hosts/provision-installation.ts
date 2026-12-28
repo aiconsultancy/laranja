@@ -1,10 +1,10 @@
 import { Clock, Context, Effect, Schema } from "effect";
 
 import {
+  InstallableOwnerRecord,
   invitationSubmissionFailure,
   InvitationWatermark,
   OwnerClaimError,
-  OwnerRecord,
   OwnerReservation,
 } from "./first-owner.ts";
 import {
@@ -44,7 +44,7 @@ export const ProvisioningState = Schema.Struct({
   invitation: Schema.NullOr(
     Schema.Struct({
       reservation: OwnerReservation,
-      record: OwnerRecord,
+      record: InstallableOwnerRecord,
       greatestSecond: InvitationWatermark,
     }),
   ),
@@ -126,7 +126,8 @@ function identityMatches(
       expiresAt,
     }) ||
     !sameReservation(reservation, record.reservation) ||
-    expiresAt - openedAt > maxInstallationInvitationSeconds ||
+    (record.state === "pending" &&
+      expiresAt - openedAt > maxInstallationInvitationSeconds) ||
     greatestSecond < openedAt
   )
     return false;
@@ -220,11 +221,9 @@ const submit = Effect.fnUntraced(function* (
       }),
     ),
   );
-  if (outcome === "applied") {
-    if (!approved || reused)
-      return yield* InstallationError.make({ reason: "evidence" });
-    return;
-  }
+  if (reused || (outcome === "applied" && !approved))
+    return yield* InstallationError.make({ reason: "evidence" });
+  if (outcome === "applied") return;
   if (refusal) return yield* refusal;
   return yield* conflict();
 });

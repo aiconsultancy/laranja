@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Schema } from "effect";
+import { Clock, Context, Effect, Option, Schema } from "effect";
 import { decodeJwt } from "jose";
 
 import { Policy, type verifier } from "./access.ts";
@@ -68,6 +68,31 @@ export const OwnerRecord = Schema.Union([
 ]);
 const codec = Schema.fromJsonString(OwnerRecord);
 const maxRecordBytes = 4096;
+const withinRecordLimit = (bytes: string) =>
+  new TextEncoder().encode(bytes).length <= maxRecordBytes;
+const encodeRecord = Schema.encodeOption(codec);
+
+// Pending and revoked have the same encoded size. A claim adds two
+// ten-digit Unix seconds. Reserve that space before accepting a new seed.
+export const InstallableOwnerRecord = OwnerRecord.check(
+  Schema.makeFilter((record) => {
+    if (!Option.exists(encodeRecord(record), withinRecordLimit)) return false;
+    if (record.state !== "pending") return true;
+    const { reservation } = record;
+    const last = reservation.expiresAt - 1;
+    if (last <= reservation.openedAt) return false;
+    return Option.exists(
+      encodeRecord({
+        state: "claimed",
+        reservation,
+        authenticatedAt: authenticatedAt.make(last),
+        boundAt: boundAt.make(last),
+      }),
+      withinRecordLimit,
+    );
+  }),
+);
+
 const strict = { onExcessProperty: "error" } as const;
 const matches = Schema.toEquivalence(OwnerReservation);
 
@@ -313,8 +338,7 @@ const commit = Effect.fnUntraced(function* (
   const bytes = yield* Schema.encodeEffect(codec)(decision).pipe(
     Effect.mapError(unavailable),
   );
-  if (new TextEncoder().encode(bytes).length > maxRecordBytes)
-    return yield* unavailable();
+  if (!withinRecordLimit(bytes)) return yield* unavailable();
   const result = yield* Effect.tryPromise({
     try: () =>
       time.exclusive<Promise<"applied" | "conflict" | OwnerClaimError>>(

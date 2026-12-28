@@ -56,19 +56,19 @@ export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
 // A committed seed mismatch requires reconciliation even if an apparently
 // valid pair reappears. Never clear this separate marker during provisioning.
 function quarantine(db: Database) {
-  try {
-    db.run("INSERT OR IGNORE INTO quarantine VALUES (1)");
-    db.run("UPDATE dispatch_ready SET ready = 0 WHERE ready = 1");
-    const stop = db
-      .query(`SELECT id FROM quarantine
-      UNION ALL SELECT id FROM dispatch_ready WHERE ready = 0`)
-      .get();
-    ok(stop);
-  } catch (error) {
-    // No confirmed durable stop: take this journal out of service.
-    db.close();
-    throw error;
-  }
+  // A local failure on one statement must not skip the other. Read both
+  // stops back after both attempts, including silently ignored updates.
+  const attempt = Option.liftThrowable((sql: string) => db.run(sql));
+  const confirm = Option.liftThrowable((sql: string) =>
+    ok(db.query(sql).get()),
+  );
+  attempt("INSERT OR IGNORE INTO quarantine VALUES (1)");
+  attempt("UPDATE dispatch_ready SET ready = 0 WHERE ready = 1");
+  const marker = confirm("SELECT id FROM quarantine WHERE id = 1");
+  const frozen = confirm(
+    "SELECT id FROM dispatch_ready WHERE id = 1 AND ready = 0",
+  );
+  if (Option.isNone(marker) && Option.isNone(frozen)) db.close();
 }
 
 export function load(db: Database) {
