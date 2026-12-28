@@ -190,7 +190,18 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     acceptExternal(source, server, request(assertion), submitted, upload).pipe(
       Effect.provideService(Clock.Clock, time),
     );
-  return { report, store, host, binding, accept, token, other, clock, now };
+  return {
+    report,
+    store,
+    host,
+    binding,
+    accept,
+    token,
+    other,
+    clock,
+    now,
+    keys,
+  };
 });
 
 test("verify an external build once, replay after restart and retain a failed attempt", () =>
@@ -451,8 +462,17 @@ test("an outage cannot count as a report and rotating producer credentials canno
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { report, host, token, other, store, accept, binding } =
-        yield* fixture(db);
+      const {
+        report,
+        host,
+        token,
+        other,
+        store,
+        accept,
+        binding,
+        keys,
+        clock,
+      } = yield* fixture(db);
       for (const request of [
         new Request("https://coordinator.example.org", {
           headers: { "Cf-Access-Jwt-Assertion": token },
@@ -481,6 +501,21 @@ test("an outage cannot count as a report and rotating producer credentials canno
         ).toBe("unavailable");
       expect(store.writes()).toBe(0);
       yield* accept();
+      const fresh = yield* keys
+        .token(report.producer, { jti: "fresh" })
+        .pipe(Effect.provideService(Clock.Clock, clock));
+      expect((yield* accept(report, host, bundle, fresh)).report.result).toBe(
+        "passed",
+      );
+      expect(
+        (yield* Effect.flip(
+          accept(report, {
+            ...host,
+            completed: () =>
+              Effect.fail(IntakeError.make({ reason: "unavailable" })),
+          }),
+        )).reason,
+      ).toBe("unavailable");
       const producer = "service:other.access";
       const rotated = { ...report, producer };
       const policy = {
@@ -493,8 +528,45 @@ test("an outage cannot count as a report and rotating producer credentials canno
         completed: () => Effect.succeed(rotated),
       };
       expect(
+        (yield* Effect.flip(accept(rotated, changed, bundle, token))).reason,
+      ).toBe("denied");
+      expect(
         (yield* Effect.flip(accept(rotated, changed, bundle, other))).reason,
       ).toBe("conflict");
       expect(store.writes()).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
+
+test("compare valid reports check by check against the provider", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { report, host, store, accept } = yield* fixture(db);
+      const [lint, unit] = report.checks;
+      const red = {
+        ...report,
+        result: "failed",
+        failed: 1,
+        checks: [lint, { ...unit, outcome: "failed" }],
+      };
+      for (const [upload, record] of [
+        [report, red],
+        [red, { ...red, checks: [{ ...lint, outcome: "failed" }, unit] }],
+        [report, { ...report, checks: [unit, lint] }],
+        [
+          { ...red, checks: [lint] },
+          { ...red, checks: [lint] },
+        ],
+      ] as const) {
+        expect(
+          (yield* Effect.flip(
+            accept(upload, {
+              ...host,
+              completed: () => Effect.succeed(record),
+            }),
+          )).reason,
+        ).toBe("mismatch");
+      }
+      expect(store.writes()).toBe(0);
     }).pipe(Effect.scoped),
   ));
