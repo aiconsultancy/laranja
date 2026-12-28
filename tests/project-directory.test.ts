@@ -737,6 +737,7 @@ test("the host projects current observation references and drops a revoked verif
                     {
                       ...privateProduction,
                       incidents: visible.incidents.map((i) => i.id),
+                      activity: [],
                     },
                   ],
                 },
@@ -786,6 +787,18 @@ test("the host projects current observation references and drops a revoked verif
         }
         previous = snapshot;
         expect(all.counts.incidents).toBe(active ? 1 : 0);
+        expect(all.counts.activity).toBe(active ? 1 : 0);
+        const rebuilt = yield* Schema.encodeEffect(DirectoryView)(all);
+        expect(
+          rebuilt.rows.map(({ serviceId, incidents, activity }) => [
+            serviceId,
+            incidents,
+            activity,
+          ]),
+        ).toEqual([
+          ["other", [], active ? ["second-operation"] : []],
+          ["web", active ? [id] : [], []],
+        ]);
         const found = yield* projectDirectory(who, snapshot, access, {
           search: id,
         });
