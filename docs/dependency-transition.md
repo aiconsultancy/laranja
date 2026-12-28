@@ -6,14 +6,25 @@ The protected watcher still builds the standard gateway and CLI with the three r
 
 Use a trusted Linux builder with Docker, the [pinned Bun version](../.bun-version) and a clean clone of the reviewed revision. Keep a separately reviewed CLI with these commands on the operator machine. Bootstrap that CLI under the existing root recipe before changing any pins. Never run candidate code as the recovery tool.
 
+The list of coordinator modules is compiled into the builder. When the coordinator has gained or lost a module since your trusted builder was made, `build-handover` stops with `Self-build failed`. Use the trusted builder to make its successor from the same reviewed revision first. Check the new CLI against the receipt before you run it.
+
+~~~bash
+head=$(git rev-parse HEAD)
+receipt=$(laranja build-self "$head" --json)
+builder=$(jq -r .cliPath <<< "$receipt")
+echo "$(jq -r .cliDigest <<< "$receipt")  $builder" | sha256sum --check
+~~~
+
+Then prepare the archive. Run `laranja` instead of `"$builder"` if you did not need a successor. With a successor, the pilot’s `moduleDigest` and `cliDigest` in the plan must match its receipt.
+
 ~~~bash
 head=$(git rev-parse HEAD)
 archive=$(mktemp -d)
-laranja build-handover "$archive" "$head" > "$archive/receipt"
+"$builder" build-handover "$archive" "$head" > "$archive/receipt"
 jq '.plan' "$archive/receipt"
 ~~~
 
-The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The builder rejects missing coordinator sources and any export other than `TrustedHost`. Its list of coordinator sources is compiled in. If the Worker gains a module, an older builder stops with `Self-build failed`. Use that trusted builder to run `build-self` on the reviewed revision, verify the pair, then run `build-handover` with the CLI it produced. Check that both report the same pilot digests. Keep both profiles under the private archive, separate from the watcher's live store.
+The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD. Both profiles pin the exact root package.json, bun.lock and bunfig.toml. The coordinator also pins the nested package.json, bun.lock and Domain patch. Missing or substituted dependency inputs stop the build before compilation. Only those reviewed bytes enter the networked install stage. Frozen installs ignore lifecycle scripts. An unprivileged offline container receives the selected source and builds a native CLI and one Worker. The builder rejects missing coordinator sources and any export other than `TrustedHost`. Keep both profiles under the private archive, separate from the watcher's live store.
 
 The [recovery plan](../src/hosts/recovery-pair.ts) binds the revision, build fingerprints, Linux architecture, image, Worker and CLI digests, exact manifest bytes and expected Worker binding contracts. Both profiles build the same revision. This pilot is a compatibility build. Compare its digest and binding contract with the installed version and retain the actual deployed backup separately. Inspect the files and plan independently. Retain the approved digest outside the archive along with the independent CLI, configuration and access to recovery credentials. A locally computed digest alone cannot authorise a switch.
 
@@ -63,7 +74,7 @@ A malformed marker or a missing or corrupt bundle still stops serving. Never fal
 
 ## Restart and projection loss
 
-Use a reviewed builder that includes the signed host, static origin, history and reconciliation modules in its coordinator source list. An earlier builder can bootstrap its CLI with `build-self` from the reviewed revision. Keep a separate trusted verifier for the resulting handover archive.
+Use a builder made from the reviewed revision, as described in [Prepare a retained pair and a candidate](#prepare-a-retained-pair-and-a-candidate). Keep a separate trusted verifier for the resulting handover archive.
 
 In the disposable installation, withhold the provider reply **after** confirming the switch. Restart the environment object and compare its stable identity, new instance identifier and persisted pending operation. Expire the original runner and observer grants. Follow the [signed recovery procedure](../engineering/coordinator/README.md#recovery-after-a-provider-switch) and verify that the provider object version stays unchanged.
 

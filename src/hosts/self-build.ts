@@ -54,7 +54,7 @@ const coordinatorPins = [
   ],
 ] as const;
 const coordinatorRoot = "engineering/coordinator";
-const coordinatorEntry = coordinatorRoot + "/trusted.ts";
+export const coordinatorEntry = coordinatorRoot + "/trusted.ts";
 const coordinatorSources = [
   "authority.ts",
   "delivery.ts",

@@ -10,6 +10,7 @@ import { sha } from "../src/hosts/build.ts";
 import { localGit } from "../src/hosts/git.ts";
 import {
   buildPair,
+  coordinatorEntry,
   dependencyPins,
   loadPair,
   SelfBuilder,
@@ -140,7 +141,7 @@ test("the builder stages a separate coordinator pair while retaining legacy reco
       // imports and the builder does not stage stops every coordinator build.
       const { metafile } = yield* Effect.promise(() =>
         Bun.build({
-          entrypoints: [trialPath("trusted.ts")],
+          entrypoints: [coordinatorEntry],
           target: "browser",
           packages: "external",
           metafile: true,
@@ -154,6 +155,12 @@ test("the builder stages a separate coordinator pair while retaining legacy reco
       );
       expect(
         imported.filter((name) => !isTrial(name) && !name.startsWith("src/")),
+      ).toEqual([]);
+      // Listing a synthetic module must not be enough to ship it.
+      expect(
+        names.filter((name = "") =>
+          /(?:fixture|\.test|\/trial-[^/]*)\.ts$/.test(name),
+        ),
       ).toEqual([]);
       expect(names).toContain("src/hosts/cli.ts");
       for (const name of trialPins) {
