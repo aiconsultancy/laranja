@@ -42,7 +42,17 @@ const sourceNames = [
   "events",
   "configuration",
 ] as const;
-type SourceName = (typeof sourceNames)[number];
+const additionalSources = [
+  "terminations",
+  "peaks",
+  "workerErrors",
+  "traces",
+] as const;
+export const collectionSources = [
+  ...sourceNames,
+  ...additionalSources,
+] as const;
+type SourceName = (typeof collectionSources)[number];
 
 const Envelope = Schema.Struct({
   scope: Scope,
@@ -59,7 +69,14 @@ const Source = Schema.Union([
     records: Schema.Array(Schema.Unknown),
   }),
   Schema.Struct({ state: Schema.Literal("pending"), startedAt: Timestamp }),
-  Schema.Struct({ state: Schema.Literal("unavailable") }),
+  Schema.Struct({
+    state: Schema.Literals([
+      "unavailable",
+      "too-large",
+      "timed-out",
+      "malformed",
+    ]),
+  }),
 ]);
 const recordFields = { scope: Scope, release: Release, at: Timestamp };
 const Role = Schema.Literals(["candidate", "serving"]);
@@ -68,15 +85,32 @@ const LogLevel = Schema.Literals(["info", "warn", "error", "fatal"]);
 const setting = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1_000_000 })),
 );
+const exitCode = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 255 }),
+);
+const status = Schema.Int.check(
+  Schema.isBetween({ minimum: 100, maximum: 599 }),
+);
+const measured = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 1_000_000_000 }),
+);
+export const Peak = Schema.Struct({
+  cpuMillicores: measured.pipe(Schema.brand("PeakCpuMillicores")),
+  memoryMiB: measured.pipe(Schema.brand("PeakMemoryMiB")),
+});
+export const TraceDuration = measured.pipe(Schema.brand("TraceDurationMs"));
+const traceFields = {
+  ...workloadFields,
+  durationMs: TraceDuration,
+  outcome: Schema.Literals(["success", "failure"]),
+};
 const RecordSchema = Schema.Union([
   Schema.Struct({
     source: Schema.Literal("routes"),
     record: Schema.Struct({
       ...recordFields,
       route: Role,
-      status: Schema.NullOr(
-        Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 599 })),
-      ),
+      status: Schema.NullOr(status),
       outcome: Schema.Literals([
         "success",
         "failure",
@@ -103,9 +137,7 @@ const RecordSchema = Schema.Union([
     record: Schema.Struct({
       ...workloadFields,
       reason: Schema.Literals(["OOMKilled", "Error", "BackOff", "Evicted"]),
-      exitCode: Schema.NullOr(
-        Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 255 })),
-      ),
+      exitCode: Schema.NullOr(exitCode),
     }),
   }),
   Schema.Struct({
@@ -116,6 +148,46 @@ const RecordSchema = Schema.Union([
       before: setting,
       after: setting,
     }),
+  }),
+  Schema.Struct({
+    source: Schema.Literal("terminations"),
+    record: Schema.Struct({
+      ...workloadFields,
+      reason: Schema.Literals(["OOMKilled", "Error", "Evicted", "Completed"]),
+      exitCode,
+      restarts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    }),
+  }),
+  Schema.Struct({
+    source: Schema.Literal("peaks"),
+    record: Schema.Struct({ ...workloadFields, ...Peak.fields }),
+  }),
+  Schema.Struct({
+    source: Schema.Literal("workerErrors"),
+    record: Schema.Struct({
+      ...workloadFields,
+      category: Schema.Literals([
+        "exception",
+        "cpu-limit",
+        "memory-limit",
+        "timeout",
+      ]),
+    }),
+  }),
+  Schema.Struct({
+    source: Schema.Literal("traces"),
+    record: Schema.Union([
+      Schema.Struct({
+        ...traceFields,
+        span: Schema.Literals(["startup", "dependency", "handler"]),
+      }),
+      Schema.Struct({
+        ...traceFields,
+        span: Schema.Literal("http"),
+        status,
+        excerpt: Schema.String,
+      }),
+    ]),
   }),
 ]);
 
@@ -139,6 +211,7 @@ type Gap =
   | "pending"
   | "timed-out"
   | "unavailable"
+  | "too-large"
   | "outside-window";
 
 const boundary = {
@@ -147,7 +220,7 @@ const boundary = {
   recoveryDecision: "not-made",
 } as const;
 
-const rejection = (reason: Rejection) =>
+export const rejection = (reason: Rejection) =>
   ({
     version: 1,
     capture: "rejected",
@@ -161,7 +234,8 @@ function sourceAt(value: unknown, capturedAt: number) {
   const decoded = decodeSource(value);
   if (Option.isNone(decoded)) return "malformed";
   const source = decoded.value;
-  if (source.state === "unavailable") return "unavailable";
+  if (source.state !== "pending" && source.state !== "captured")
+    return source.state;
   if (source.startedAt > capturedAt) return "malformed";
   if (source.state === "pending") {
     return capturedAt - source.startedAt >= limits.sourceMs
@@ -215,6 +289,48 @@ function project(entry: typeof RecordSchema.Type) {
       return {
         signal: { kind: "event", reason, exitCode },
         failed: true,
+      } as const;
+    }
+    case "terminations": {
+      const { reason, exitCode, restarts } = entry.record;
+      return {
+        signal: { kind: "termination", reason, exitCode, restarts },
+        failed: reason !== "Completed" || exitCode !== 0,
+      } as const;
+    }
+    case "peaks": {
+      const { cpuMillicores, memoryMiB } = entry.record;
+      return {
+        signal: { kind: "peak", cpuMillicores, memoryMiB },
+        failed: false,
+      } as const;
+    }
+    case "workerErrors": {
+      const { category } = entry.record;
+      return {
+        signal: { kind: "worker-error", category },
+        failed: true,
+      } as const;
+    }
+    case "traces": {
+      const { span, durationMs, outcome } = entry.record;
+      const failed = outcome === "failure";
+      if (span !== "http")
+        return {
+          signal: { kind: "trace", span, durationMs, outcome },
+          failed,
+        } as const;
+      const { status, excerpt } = entry.record;
+      return {
+        signal: {
+          kind: "trace",
+          span,
+          durationMs,
+          outcome,
+          status,
+          signature: classify(excerpt),
+        },
+        failed: failed || status >= 500,
       } as const;
     }
     case "configuration": {
@@ -282,6 +398,7 @@ function possibleCause(signal: Signal) {
     case "configuration":
       if (signal.before !== signal.after) return "configuration-change";
       return;
+    case "termination":
     case "event":
       if (signal.reason === "OOMKilled") return "memory-exhaustion";
       return;
@@ -291,6 +408,11 @@ function possibleCause(signal: Signal) {
       if (signal.signature === "connection-refused")
         return "dependency-unreachable";
       return;
+    case "worker-error":
+      if (signal.category === "memory-limit") return "memory-exhaustion";
+      return;
+    case "peak":
+    case "trace":
     case "route":
       return;
   }
@@ -314,10 +436,16 @@ function summarize(document: unknown) {
     scopeMismatch: 0,
     ambiguousRole: 0,
     oversizedLogs: 0,
+    oversizedExcerpts: 0,
   };
 
+  // Older documents request only the original five sources.
+  const requested = [
+    ...sourceNames,
+    ...additionalSources.filter((name) => Object.hasOwn(sources, name)),
+  ];
   let routeStartedAt: typeof Timestamp.Type | null = null;
-  for (const source of sourceNames) {
+  for (const source of requested) {
     const opened = sourceAt(sources[source], capturedAt);
     if (typeof opened === "string") {
       unavailableSources.push({ source, reason: opened });
@@ -360,6 +488,12 @@ function summarize(document: unknown) {
       if (signal.kind === "log" && signal.signature === "oversized") {
         omissions.oversizedLogs += 1;
       }
+      if (
+        signal.kind === "trace" &&
+        signal.span === "http" &&
+        signal.signature === "oversized"
+      )
+        omissions.oversizedExcerpts += 1;
       const key = JSON.stringify([source, role, signal]);
       const group = groups.get(key);
       groups.set(key, {
@@ -391,10 +525,25 @@ function summarize(document: unknown) {
   const servingRoute = routes.find(
     ({ signal }) => signal.kind === "route" && signal.route === "serving",
   );
+  const possibleCauses = new Map<
+    NonNullable<ReturnType<typeof possibleCause>>,
+    Observation
+  >();
+  if (firstFailure) {
+    for (const evidence of ordered) {
+      if (evidence.firstAt > firstFailure.firstAt) break;
+      if (evidence.role !== "candidate") continue;
+      const cause = possibleCause(evidence.signal);
+      if (cause && !possibleCauses.has(cause))
+        possibleCauses.set(cause, evidence);
+    }
+  }
+
   const priority = [
     candidateRoute,
     servingRoute,
     firstFailure,
+    ...(ordered.length > limits.observations ? possibleCauses.values() : []),
     ...failures,
     ...ordered,
   ];
@@ -411,19 +560,6 @@ function summarize(document: unknown) {
     missingRoutes.length === 0 &&
     omittedObservations === 0 &&
     Object.values(omissions).every((count) => count === 0);
-  const possibleCauses = new Set<
-    NonNullable<ReturnType<typeof possibleCause>>
-  >();
-  if (firstFailure) {
-    for (const evidence of ordered) {
-      if (evidence.firstAt > firstFailure.firstAt) break;
-      if (evidence.role !== "candidate" || !observations.includes(evidence))
-        continue;
-      const cause = possibleCause(evidence.signal);
-      if (cause) possibleCauses.add(cause);
-    }
-  }
-
   return {
     version: 1,
     capture: complete ? "complete" : "partial",
@@ -438,7 +574,7 @@ function summarize(document: unknown) {
       serving: serving ? summarizeRoute(samples.serving) : null,
     },
     observations,
-    possibleCauses: [...possibleCauses],
+    possibleCauses: [...possibleCauses.keys()],
     unavailableSources,
     missingRoutes,
     omissions,

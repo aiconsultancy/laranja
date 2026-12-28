@@ -744,7 +744,7 @@ test("the cap preserves both routes and the first failure", () => {
     routeHistory: {
       serving: { latest, lastReliable, count: routeSpam.length + 2 },
     },
-    possibleCauses: [],
+    possibleCauses: ["configuration-change"],
   });
   for (const { at } of [latest, lastReliable]) {
     expect(output).not.toHaveProperty(
@@ -758,6 +758,7 @@ test("the cap preserves both routes and the first failure", () => {
       expect.objectContaining({ source: "routes", release: candidate }),
       expect.objectContaining({ source: "routes", release: serving }),
       expect.objectContaining({ source: "events", release: candidate }),
+      expect.objectContaining({ source: "configuration", release: candidate }),
     ]),
   );
 });
