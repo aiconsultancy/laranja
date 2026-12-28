@@ -145,7 +145,7 @@ const setup = Effect.fnUntraced(function* (
       ),
       Effect.provideService(Clock.Clock, time),
     );
-  return { read, inbox, rules, team, store, now, clock };
+  return { read, inbox, rules, team, store, now, clock, verify };
 });
 
 test("signed human and agent hand off the same redacted incident through a restart", () =>
@@ -322,5 +322,58 @@ test("the signed session must still be valid inside the last read", () =>
       const failure = yield* Effect.flip(at(exp));
       if (!(failure instanceof Response)) return yield* failure;
       expect(failure.status).toBe(403);
+    }).pipe(Effect.scoped),
+  ));
+
+test("invalid identity, unavailable assignments and unreadable journals disclose the same refusal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { inbox, read, store, clock, now, verify } = yield* setup(db);
+      const writes = store.writes();
+      const fail = (): never => {
+        throw new Error("unavailable");
+      };
+      const current = () => inbox;
+      const { rules } = inbox.registration;
+      const { policy } = rules;
+      const privileged = {
+        ...policy,
+        members: [...policy.members, { team: inbox.team, principal: observer }],
+      };
+      for (const attempt of [
+        readIncidentNotice(
+          store,
+          owner,
+          current,
+          verify,
+          new Request("https://coordinator.example.org"),
+        ),
+        read(human, fail),
+        read(human, () => (db.inTransaction ? fail() : inbox)),
+        read(human, current, { ...store, kv: { ...store.kv, get: fail } }),
+        read(human, current, {
+          ...store,
+          kv: { ...store.kv, get: () => ({}) },
+        }),
+        read(human, current, store, {
+          ...clock,
+          currentTimeMillisUnsafe: () => now - 1,
+        }),
+        read(human, () => ({
+          ...inbox,
+          registration: {
+            ...inbox.registration,
+            rules: { ...rules, policy: privileged },
+          },
+        })),
+      ]) {
+        const failure = yield* Effect.flip(attempt);
+        if (!(failure instanceof Response)) return yield* failure;
+        expect(failure.status).toBe(403);
+        expect(failure.headers.get("Cache-Control")).toBe("no-store");
+        expect(failure.body).toBeNull();
+      }
+      expect(store.writes()).toBe(writes);
     }).pipe(Effect.scoped),
   ));
