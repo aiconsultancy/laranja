@@ -7,7 +7,13 @@ import { Clock, Effect, Option, Schema, Stream } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
-import { deny, inspectedObservation, unobserved } from "./authority.ts";
+import {
+  deny,
+  inspectedObservation,
+  openWindow,
+  reconciliation,
+  unobserved,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
   Environment,
@@ -34,6 +40,7 @@ import {
   savedHandover,
   transitionReceipts,
 } from "./handover.ts";
+import { reconcileKey } from "./journal.ts";
 import { verifyPilot } from "./proof.ts";
 import {
   confirmReopening,
@@ -234,10 +241,14 @@ function matchesImport(
 // atomically, even when a later operation has already been reserved.
 function switchTimes(
   kv: Pick<SyncKvStorage, "get">,
-  original: typeof Target.Type,
+  source: typeof Source.Type,
   applied: typeof Target.Type,
   now: number,
 ) {
+  const {
+    target: original,
+    instruction: { original: pointer },
+  } = source;
   const since = kv.get("appliedAt");
   const state = kv.get("state");
   if (
@@ -246,19 +257,51 @@ function switchTimes(
     applied.generation < original.generation
   )
     return undefined;
+  const acknowledged =
+    inFlight(state) && state.generation === applied.generation;
+  if (
+    state._tag !== "idle" &&
+    !acknowledged &&
+    kv.get(reconcileKey(state)) !== undefined
+  )
+    return undefined;
+  const through =
+    state._tag === "idle"
+      ? now
+      : openWindow(
+          kv,
+          state,
+          acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
+        );
+  if (through === undefined) return undefined;
   if (applied.generation === original.generation)
     return since === undefined &&
       exact(applied, original) &&
+      kv.get(reconcileKey(applied)) === undefined &&
       unobserved(kv, applied)
-      ? { activatedBy: now, restoreAfter: 0 }
+      ? { activatedBy: through, restoreAfter: 0 }
       : undefined;
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
-  if (inFlight(state) && state.generation === applied.generation)
-    return unobserved(kv, applied)
-      ? { activatedBy: since, restoreAfter: 0 }
-      : undefined;
-  const report = inspectedObservation(kv, applied, since, now);
-  if (!report || report.healthy !== !state.failed) return undefined;
+  const reconciled = reconciliation(kv, applied, since, now);
+  if (reconciled === undefined) return undefined;
+  if (acknowledged) return { activatedBy: through, restoreAfter: 0 };
+  const report = inspectedObservation(kv, applied, since, reconciled, now);
+  if (
+    !report ||
+    report.healthy !== !state.failed ||
+    report.settledAfter > through
+  )
+    return undefined;
+  if (
+    isRollback(applied.plan) &&
+    applied.generation === original.generation + 1 &&
+    (!pointer.currentEvidence ||
+      !pointer.previousEvidence ||
+      !pointer.previous ||
+      ReleaseId.make(pointer.previous) !== applied.plan.release ||
+      pointer.previousEvidence !== applied.plan.evidence)
+  )
+    return undefined;
   // A verified rollback consumes the recovery slot. A first successful
   // promotion retains the imported site only if it had evidence. Later
   // predecessors require a separate release history review.
@@ -266,7 +309,8 @@ function switchTimes(
   if (isRollback(applied.plan)) return state.previous ? undefined : report;
   if (applied.generation !== original.generation + 1) return report;
   if (!original.plan.evidence) return state.previous ? undefined : report;
-  return state.previous?.release === original.plan.release &&
+  return applied.plan.release !== original.plan.release &&
+    state.previous?.release === original.plan.release &&
     state.previous.evidence === original.plan.evidence
     ? report
     : undefined;
@@ -312,7 +356,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     !Schema.is(Target)(applied)
   )
     return conflict();
-  const times = switchTimes(kv, source.target, applied, now);
+  const times = switchTimes(kv, source, applied, now);
   if (!times) return conflict();
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used

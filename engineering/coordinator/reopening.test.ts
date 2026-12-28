@@ -9,6 +9,8 @@ import {
 import { encodeFence, State } from "../../src/release/index.ts";
 import {
   activate,
+  deliverAfterActivate,
+  publish,
   attempts,
   backup,
   covered,
@@ -18,6 +20,7 @@ import {
   parties,
   pause,
   reopening,
+  requester,
   restore,
   restorePaused,
   type Site,
@@ -191,17 +194,6 @@ const interruptReopening = Effect.fnUntraced(function* (
   });
   expect(reopening(after)).toBeUndefined();
   return { pin, admitted, fence, after };
-});
-const publish = Effect.fnUntraced(function* (
-  site: Site,
-  host: CoordinatorRuntime,
-) {
-  const store = yield* host.bucket;
-  const next = yield* Schema.encodeEffect(
-    Schema.fromJsonString(Schema.Unknown),
-  )(site.state);
-  yield* Effect.promise(() => store.put("release", next));
-  yield* site.switchPilot(site.earlier, site.applied);
 });
 test.each(["same order", "backup order"])(
   "a lost R2 confirmation keeps its original approval: %s",
@@ -444,50 +436,34 @@ test.each(["lose-reopening", "late-reopening"])(
   30_000,
 );
 
-const deliverAfterActivate = Effect.fnUntraced(function* (
-  site: Site,
-  host: CoordinatorRuntime,
+const changedProofs = Effect.fnUntraced(function* (
+  storage: Record<string, unknown>,
+  target: typeof Target.Type,
 ) {
-  const { applied, candidate, readRelease, run, state } = site;
-  const { post, target } = candidate;
-  yield* publish(site, host);
-  const start = {
-    _tag: "Import",
-    scope,
-    original: state,
-    expected: state,
-  };
-  const at = (epoch: number, writer: string) => ({
-    epoch,
-    writer,
-    pointer: state,
-  });
-  yield* run(start, at(1, "pilot"), parties, applied);
-  yield* run(pause, at(2, "paused"), parties, applied);
-  const active = yield* run(activate, at(3, "coordinator"), parties, applied);
-  yield* site.pinReceipt(activate, applied);
-  const fence = yield* readRelease;
-
-  const live = yield* Schema.decodeEffect(Target)({
-    ...target,
-    generation: target.generation + 1,
-  });
-  const send = Effect.fnUntraced(function* (
-    who: string,
-    action: string,
-    subject: typeof Target.Type = target,
-  ) {
-    const body = { action, target: subject };
-    const response = yield* post(who, body, scope, "3");
-    expect(response.status).toBe(200);
-    expect((yield* site.readReceipt(operator, active)).status).toBe(200);
-  });
-  yield* send(agent, "Request");
-  yield* send(approver, "Approve");
-  yield* send(runner, "Start");
-  yield* send(runner, "Deliver");
-
-  return { active, live, send, fence };
+  const key = "admit:" + target.operation;
+  const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(storage[key]);
+  const { input } = entry;
+  const { action } = input;
+  if (
+    (action._tag !== "Request" && action._tag !== "Rollback") ||
+    !action.proof
+  )
+    return yield* Effect.die("Missing signed artifact proof");
+  const proof = action.proof;
+  const other = "3".repeat(64);
+  const patches =
+    action._tag === "Request"
+      ? [{ generation: input.generation + 1 }, { promotionId: other }]
+      : [{ generation: input.generation }];
+  return [...patches, { release: other }, { id: other }].map((change) => ({
+    [key]: {
+      ...entry,
+      input: {
+        ...input,
+        action: { ...action, proof: { ...proof, ...change } },
+      },
+    },
+  }));
 });
 
 test(
@@ -495,7 +471,7 @@ test(
   () =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { live, send } = yield* deliverAfterActivate(site, host);
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
         const { applied, put } = site;
         yield* put(scope + "/observation", {
           observer,
@@ -513,11 +489,40 @@ test(
           plan: { ...applied.plan, id: applied.plan.evidence },
         });
         yield* send(operator, "Rollback", rollback);
-        yield* send(operator, "Deliver", rollback);
         const restored = yield* Schema.decodeEffect(Target)({
           ...rollback,
           generation: live.generation + 1,
         });
+        yield* site.configure({
+          ...site.staffed,
+          revoked: [operator],
+          rollbackRecovery: {
+            target: restored,
+            successor: requester,
+            expires: (yield* Clock.currentTimeMillis) + 60_000,
+          },
+        });
+        expect(
+          (yield* site.candidate.recovery(
+            requester,
+            "ResumeRollback",
+            restored,
+            "3",
+          )).status,
+        ).toBe(200);
+        yield* site.configure(site.staffed);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        for (const patch of [
+          { ["admit:" + restored.operation]: undefined },
+          ...(yield* changedProofs(storage, restored)),
+        ]) {
+          yield* site.loadSnapshot({ ...storage, ...patch });
+          const denied = yield* site.readReceipt(operator, active);
+          expect(denied.status).toBe(409);
+          expect(yield* Effect.promise(() => denied.text())).toBe("");
+        }
+        yield* site.loadSnapshot(storage);
         yield* put(scope + "/observation", {
           observer,
           target: restored,
@@ -542,6 +547,13 @@ test(
         );
         yield* site.pinReceipt(restore, restored);
         expect((yield* site.readReceipt(operator, order)).status).toBe(200);
+        const saved = (yield* site.snapshot).storage;
+        for (const patch of yield* changedProofs(saved, restored)) {
+          yield* site.loadSnapshot({ ...saved, ...patch });
+          const denied = yield* site.readReceipt(operator, order);
+          expect(denied.status).toBe(409);
+          expect(yield* Effect.promise(() => denied.text())).toBe("");
+        }
       }),
     ),
   30_000,
@@ -606,6 +618,7 @@ test.each(["original", "replaced"])(
         for (const patch of [
           { [key]: undefined },
           { [key]: failed },
+          ...(yield* changedProofs(settled, live)),
           { [start]: undefined },
           {
             [start]: {

@@ -6,6 +6,7 @@ import {
   activate,
   covered,
   decodeRecord,
+  deliverAfterActivate,
   drill,
   execution,
   pause,
@@ -13,12 +14,8 @@ import {
 } from "./approval-site-fixture.ts";
 import { Environment } from "./environment.ts";
 import { type HandoverApproval } from "./handover-approval.ts";
-import {
-  human as operator,
-  reviewer,
-  agent,
-  runner,
-} from "./signed-fixture.ts";
+import { JournalEntry, RecoveryReceipt } from "./journal.ts";
+import { human as operator, observer, scope } from "./signed-fixture.ts";
 
 type Approval = typeof HandoverApproval.Type;
 const at = (approval: Approval, approvedAt: number, expires: number) => ({
@@ -195,35 +192,18 @@ test(
 );
 
 test(
-  "the first pending or acknowledged switch cannot replace the verified import before observation",
+  "pending and acknowledged switches require independent admission before Observe",
   () =>
-    drill((site) =>
+    drill((site, host) =>
       Effect.gen(function* () {
-        yield* site.importPilot;
-        yield* site.run(pause, site.paused);
-        const active = yield* site.run(activate, {
-          epoch: 3,
-          writer: "coordinator",
-          pointer: site.first,
-        });
-        yield* site.pinReceipt(activate);
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
         const { storage } = yield* site.snapshot;
-        const first = yield* Schema.decodeUnknownEffect(
-          Environment.definition.state,
+        const executing = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.executing,
         )(storage["state"]);
-        const applied = site.applied;
-        const executing = {
-          ...first,
-          ...applied,
-          _tag: "executing",
-          requester: agent,
-          verifier: reviewer,
-          approver: operator,
-          executor: runner,
-        };
         const check = Effect.fnUntraced(function* (
           changes: Record<string, unknown>,
-          status: number,
+          status: 200 | 409 = 409,
         ) {
           yield* site.loadSnapshot({ ...storage, ...changes });
           const response = yield* site.readReceipt(operator, active);
@@ -231,49 +211,65 @@ test(
           if (status === 409)
             expect(yield* Effect.promise(() => response.text())).toBe("");
         });
-        const appliedAt = yield* Clock.currentTimeMillis;
-        yield* check({ state: executing, pending: applied }, 200);
-        yield* check({ state: executing, applied, appliedAt }, 200);
-        for (const invalid of [undefined, 0, "timestamp", appliedAt + 90_000])
-          yield* check({ state: executing, applied, appliedAt: invalid }, 409);
-        const recovery = {
-          ...site.earlier,
-          operation: "recover",
-          generation: applied.generation + 1,
+        const appliedAt = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          storage["appliedAt"],
+        );
+        const start = "Start:" + live.operation;
+        const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          storage[start],
+        );
+        const admission = yield* decodeRecord(
+          storage["handover:execution:" + active],
+        );
+        const expired = {
+          ...entry,
+          authority: { ...entry.authority, expires: admission.approvedAt },
         };
-        const recovering = {
-          ...first,
-          ...recovery,
-          _tag: "recovering",
-          failed: true,
-          verifier: reviewer,
-          executor: operator,
-        };
-        yield* check({ state: recovering, applied: recovery, appliedAt }, 200);
-        for (const change of [
-          { live: applied.plan.release },
-          { liveEvidence: applied.plan.evidence },
-          {
-            previous: {
-              release: applied.plan.release,
-              evidence: applied.plan.evidence,
-            },
-          },
-        ]) {
-          yield* check({ state: { ...first, ...change } }, 409);
-          yield* check(
-            { state: { ...executing, ...change }, applied, appliedAt },
-            409,
-          );
-          yield* check(
-            {
-              state: { ...recovering, ...change },
-              applied: recovery,
-              appliedAt,
-            },
-            409,
-          );
+        const before = { applied: site.applied, appliedAt: undefined };
+        for (const stage of [before, { ...before, pending: live }, {}]) {
+          yield* check(stage, 200);
+          for (const patch of [
+            { [start]: undefined },
+            { [start]: expired },
+            { ["Observe:" + live.operation]: {} },
+            { ["refresh:" + live.operation]: {} },
+            { state: { ...executing, executor: observer } },
+            { state: { ...executing, live: live.plan.release } },
+            { state: { ...executing, liveEvidence: live.plan.evidence } },
+            { state: { ...executing, previous: undefined } },
+          ])
+            yield* check({ ...stage, ...patch });
         }
+        for (const invalid of [undefined, 0, "timestamp", appliedAt + 90_000])
+          yield* check({ appliedAt: invalid });
+        yield* site.loadSnapshot(storage);
+        const reconciled = yield* site.candidate.recovery(
+          operator,
+          "Reconcile",
+          live,
+          "3",
+        );
+        expect(reconciled.status).toBe(200);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const key = "recovery:reconcile:" + live.operation;
+        const saved = (yield* site.snapshot).storage;
+        const receipt = yield* Schema.decodeUnknownEffect(RecoveryReceipt)(
+          saved[key],
+        );
+        for (const change of [
+          { target: site.applied },
+          { acknowledgedAt: appliedAt - 1 },
+        ])
+          yield* check({ [key]: { ...receipt, ...change } });
+        yield* check({ ...before, [key]: receipt });
+        yield* site.loadSnapshot(saved);
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", live);
       }),
     ),
   30_000,

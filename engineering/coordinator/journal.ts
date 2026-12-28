@@ -42,6 +42,15 @@ const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
 const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const sameTarget = Schema.toEquivalence(Target);
 
+export const RecoveryReceipt = Schema.Struct({
+  target: Target,
+  operator: Principal,
+  acknowledgedAt: Schema.Natural,
+  authority: Authority,
+});
+export const reconcileKey = (target: typeof Target.Type) =>
+  "recovery:reconcile:" + target.operation;
+
 export const RollbackRecoveryReceipt = Schema.Struct({
   target: Target,
   original: Principal,

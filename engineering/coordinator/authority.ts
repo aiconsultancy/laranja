@@ -4,13 +4,22 @@ import { Clock, Effect, Option, Schema } from "effect";
 import { changeAuthority } from "../../src/hosts/access.ts";
 import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Change } from "./environment.ts";
+import {
+  Change,
+  type Environment,
+  isRollback,
+  promotionProof,
+  rollbackPlan,
+  rollbackProof,
+} from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
 import {
   Authority,
   executionEntry,
   JournalEntry,
   journalKey,
+  reconcileKey,
+  RecoveryReceipt,
   rollbackRecovery,
 } from "./journal.ts";
 import { Delegation, Rules, active, grant } from "./permissions.ts";
@@ -323,17 +332,18 @@ export function unobserved(kv: Reader, target: typeof Target.Type) {
   );
 }
 
+type Open = Exclude<typeof Environment.definition.state.Type, { _tag: "idle" }>;
+type Phase = Open | { _tag: "settled"; observer: typeof Principal.Type };
+
 function participant(
   kv: Reader,
   target: typeof Target.Type,
   action: "Request" | "Approve",
-  policy: typeof Authority.Type.policyVersion,
 ) {
   const prior = savedEntry(kv, action, target);
   if (
     !prior ||
     !prior.input.allowed ||
-    prior.authority.policyVersion !== policy ||
     prior.receipt.operation !== target.operation ||
     prior.receipt.generation !== target.generation ||
     prior.receipt.result !== (action === "Request" ? "reserved" : "approved")
@@ -342,64 +352,180 @@ function participant(
   return prior;
 }
 
-// A settled target must have an independent observer. Start used the
-// request and approval together. Their authority could expire between
-// dispatch and acknowledgement, so bound activation, not acknowledgement.
-function observerWindow(
+// Check exactly the admission records that can exist at this phase. A
+// policy replacement may prevent progress without erasing a reservation.
+function promotionWindow(
+  kv: Reader,
+  base: typeof Target.Type,
+  phase: Exclude<Phase, { _tag: "recovering" }>,
+  executor?: typeof Principal.Type,
+) {
+  const request = participant(kv, base, "Request");
+  if (request?.input.action._tag !== "Request") return;
+  const { actor, action } = request.input;
+  const { delegation, policyVersion, expires } = request.authority;
+  const { proof } = action;
+  if (
+    !action.compatible ||
+    !proof ||
+    !promotionProof(base.plan, proof, base.generation) ||
+    actor === proof.verifier ||
+    executor === actor ||
+    executor === proof.verifier ||
+    (delegation &&
+      (delegation.agent !== actor ||
+        !actor.startsWith("service:") ||
+        !delegation.delegator.startsWith("user:") ||
+        delegation.delegator === proof.verifier ||
+        !sameTarget({ ...delegation, scope: base.scope }, base)))
+  )
+    return;
+  if (phase._tag === "settled") {
+    if (phase.observer === actor || phase.observer === proof.verifier) return;
+  } else if (
+    phase.requester !== actor ||
+    phase.verifier !== proof.verifier ||
+    (phase.liveEvidence && phase.live === base.plan.release)
+  )
+    return;
+  const through = Math.min(expires, delegation?.expires ?? expires) - 1;
+  if (phase._tag === "reserved")
+    return savedEntry(kv, "Approve", base) === undefined
+      ? { through, policyVersion }
+      : undefined;
+  const approval = participant(kv, base, "Approve");
+  if (
+    approval?.input.action._tag !== "Approve" ||
+    !approval.input.action.fresh ||
+    approval.authority.policyVersion !== policyVersion ||
+    approval.authority.delegation ||
+    approval.input.actor !== proof.verifier ||
+    (phase._tag !== "settled" && phase.approver !== proof.verifier)
+  )
+    return;
+  return {
+    through: Math.min(through, approval.authority.expires - 1),
+    policyVersion,
+  };
+}
+
+const samePlan = Schema.toEquivalence(Target.fields.plan);
+
+function rollbackWindow(
   kv: Reader,
   target: typeof Target.Type,
-  observer: typeof Principal.Type,
-  since: number,
+  phase: Extract<Phase, { _tag: "executing" | "recovering" | "settled" }>,
+  entry: NonNullable<ReturnType<typeof executionEntry>>,
+  through: number,
 ) {
-  const entry = executionEntry(kv, target);
-  if (!entry || entry.authority.delegation || observer === entry.input.actor)
-    return;
   const { action, actor, generation } = entry.input;
-  const through = Math.min(since, entry.authority.expires - 1);
   const recovery = rollbackRecovery(kv, target);
-  if (action._tag === "Rollback") {
+  if (
+    action._tag !== "Rollback" ||
+    phase._tag === "executing" ||
+    !actor.startsWith("user:") ||
+    !action.artifactVerified ||
+    !rollbackProof(target.plan, action.proof, generation) ||
+    kv.get(journalKey("Start", target.operation)) !== undefined ||
+    kv.get(journalKey("Approve", target.operation)) !== undefined ||
+    recovery === null ||
+    (recovery &&
+      (recovery.original !== actor ||
+        recovery.recordedAt > through ||
+        recovery.recordedAt >= recovery.authority.expires))
+  )
+    return;
+  if (phase._tag === "recovering") {
+    const retained = rollbackPlan({ ...phase, _tag: "idle" });
     if (
-      !actor.startsWith("user:") ||
-      !action.artifactVerified ||
-      observer === action.proof.verifier ||
-      recovery === null ||
-      (recovery &&
-        (recovery.original !== actor ||
-          recovery.recordedAt > since ||
-          recovery.recordedAt >= recovery.authority.expires))
+      !retained ||
+      !samePlan(retained, target.plan) ||
+      phase.verifier !== action.proof.verifier
     )
       return;
-    return Math.min(through, recovery?.recordedAt ?? since);
-  }
-  const base = { ...target, generation };
-  const { policyVersion } = entry.authority;
-  const request = participant(kv, base, "Request", policyVersion);
-  const approval = participant(kv, base, "Approve", policyVersion);
+  } else if (phase.observer === action.proof.verifier) return;
+  return Math.min(entry.authority.expires - 1, recovery?.recordedAt ?? through);
+}
+
+// The applied operation and any open successor share these admission
+// checks. Bound Activate by the earliest authority expiry, not by whether
+// a grant remains current at acknowledgement or inspection.
+function admissionWindow(
+  kv: Reader,
+  target: typeof Target.Type,
+  phase: Phase,
+  through: number,
+) {
   if (
+    target.plan.kind !== "static" ||
+    kv.get(journalKey("Cancel", target.operation)) !== undefined
+  )
+    return;
+  if (phase._tag === "reserved" || phase._tag === "approved") {
+    if (
+      rollbackRecovery(kv, target) !== undefined ||
+      isRollback(target.plan) ||
+      kv.get(journalKey("Start", target.operation)) !== undefined
+    )
+      return;
+    return promotionWindow(kv, target, phase)?.through;
+  }
+  const entry = executionEntry(kv, target);
+  if (!entry || entry.authority.delegation) return;
+  const { action, actor, generation } = entry.input;
+  if (
+    phase._tag === "settled"
+      ? phase.observer === actor
+      : phase.executor !== actor
+  )
+    return;
+  const latest = Math.min(through, entry.authority.expires - 1);
+  if (action._tag === "Rollback")
+    return rollbackWindow(kv, target, phase, entry, through);
+  if (
+    phase._tag === "recovering" ||
     !actor.startsWith("service:") ||
-    recovery !== undefined ||
+    rollbackRecovery(kv, target) !== undefined ||
     action._tag !== "Start" ||
     !action.fresh ||
     !action.compatible ||
     !action.requesterGranted ||
-    !action.approverGranted ||
-    request?.input.action._tag !== "Request" ||
-    !request.input.action.compatible ||
-    approval?.input.action._tag !== "Approve" ||
-    !approval.input.action.fresh ||
-    approval.authority.delegation ||
-    request.input.actor === approval.input.actor ||
-    request.input.action.proof?.verifier !== approval.input.actor ||
-    observer === request.input.actor ||
-    observer === approval.input.actor
+    !action.approverGranted
   )
     return;
-  return Math.min(
-    through,
-    request.authority.expires - 1,
-    approval.authority.expires - 1,
-    (request.authority.delegation?.expires ?? request.authority.expires) - 1,
-  );
+  const window = promotionWindow(kv, { ...target, generation }, phase, actor);
+  if (!window || window.policyVersion !== entry.authority.policyVersion) return;
+  return Math.min(latest, window.through);
+}
+
+export function openWindow(kv: Reader, state: Open, through: number) {
+  if (!unobserved(kv, state)) return;
+  return admissionWindow(kv, state, state, through);
+}
+
+const decodeRecovery = Schema.decodeUnknownOption(RecoveryReceipt, {
+  onExcessProperty: "error",
+});
+export function reconciliation(
+  kv: Reader,
+  target: typeof Target.Type,
+  since: number,
+  now: number,
+) {
+  const value = kv.get(reconcileKey(target));
+  if (value === undefined) return since;
+  const saved = Option.getOrUndefined(decodeRecovery(value));
+  if (
+    saved &&
+    sameTarget(saved.target, target) &&
+    saved.operator.startsWith("user:") &&
+    !saved.authority.delegation &&
+    saved.acknowledgedAt >= since &&
+    saved.acknowledgedAt <= now &&
+    saved.acknowledgedAt < saved.authority.expires
+  )
+    return saved.acknowledgedAt;
+  return undefined;
 }
 
 // A refresh can only extend an already valid observation. Check both
@@ -408,24 +534,33 @@ export function inspectedObservation(
   kv: Reader,
   target: typeof Target.Type,
   since: number,
+  reconciled: number,
   now: number,
 ) {
   const history = reportHistory(kv, target);
   if (!history) return;
   const { first, latest } = history;
+  const settledAfter = Math.max(first.observedAt, reconciled);
   if (
     !first.observer.startsWith("service:") ||
     first.observedAt < since ||
-    first.observedAt >= first.authority.expires ||
+    settledAfter >= first.authority.expires ||
+    settledAfter - first.observedAt > 30_000 ||
     latest.observedAt > now ||
-    latest.observedAt >= latest.authority.expires
+    Math.max(settledAfter, latest.observedAt) >= latest.authority.expires
   )
     return;
-  const activatedBy = observerWindow(kv, target, first.observer, since);
+  const activatedBy = admissionWindow(
+    kv,
+    target,
+    { _tag: "settled", observer: first.observer },
+    since,
+  );
   if (activatedBy === undefined) return;
   return {
     activatedBy,
-    restoreAfter: latest.observedAt,
+    settledAfter,
+    restoreAfter: Math.max(settledAfter, latest.observedAt),
     healthy: first.healthy,
   };
 }
