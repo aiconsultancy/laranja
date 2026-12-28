@@ -44,3 +44,10 @@ export {
   currentSelection,
 } from "./internal/change.ts";
 export { Inputs as InputRegistration, planInputs } from "./internal/inputs.ts";
+export {
+  DetectedPlan,
+  ManagedCatalog,
+  ManagedChoices,
+  ManagedRecipe,
+  planManaged,
+} from "./internal/managed.ts";

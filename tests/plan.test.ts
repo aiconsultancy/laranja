@@ -11,9 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
-import { DetectedPlan } from "../src/hosts/managed-discovery.ts";
+import { DetectedPlan, planManaged } from "../src/preview-plan/index.ts";
 
 const env = {
   PATH: process.env["PATH"],
@@ -350,6 +350,25 @@ test("opt-in discovery reports only known script names from committed regular fi
     expect(result.exitCode).toBe(0);
     const output = result.stdout.toString();
     expect(output).not.toContain("private-");
+    const recipe = Effect.runSync(
+      planManaged(
+        Schema.decodeSync(Schema.fromJsonString(DetectedPlan))(output),
+        {
+          head,
+          root: "web",
+          manager: "bun",
+          images: ["registry.example.org/web@sha256:" + "a".repeat(64)],
+          test: {
+            required: true,
+            approved: [{ command: "unit", report: null }],
+          },
+          previewSmoke: { required: false, approved: [] },
+          healthySeconds: 60,
+        },
+      ),
+    );
+    expect(recipe.status).toBe("planned");
+    expect(JSON.stringify(recipe)).not.toContain("private-");
     expect(result.stderr.toString()).toBe("");
     expect(JSON.parse(output)).toMatchObject({
       head,

@@ -41,6 +41,16 @@ For a package, look for a regular lockfile in the service or repository root. Th
 
 This opt-in check reads at most 16 current package manifests in service order from the same commit, including unchanged packages, using Git object IDs. The 16 MiB per-call Git limit applies. The parser accepts up to 64 KiB of UTF-8 JSON per manifest. An unreadable or malformed manifest, an unknown setup or a package outside this budget needs manual review. No dependency installation, configuration evaluation, script execution or provider lookup occurs. An empty review list gives no assurance of build success, secret availability, domain readiness or deployment permission.
 
+## Inspect a managed Vite pipeline offline
+
+Run `bun test tests/managed.test.ts tests/plan.test.ts` to compare the [generated sequence and overrides](../tests/managed.test.ts). The [planner](../src/preview-plan/internal/managed.ts) accepts `planManaged(discovery, catalog, choices?)`. Pass the result of `plan --json --detect` for one checkout. The host selects a managed service and supplies a trusted catalog for its exact commit and service root. Keep the catalog independent of candidate files. The host must check repository ownership, grants, the current revision and policy separately.
+
+Without a settings file, a detected Vite package with matching manager, build script and default output uses the first approved runner image. A detected test script suggests the first approved test. Preview smoke checks use their own list. The plan shows the test, one build, an isolated preview, smoke check, independent approval, identity, integrity, migration safety, readiness, traffic switch and live verification. Unchanged paths waive no checks.
+
+To override the defaults, supply the same head and root in `choices`. Select a listed registry image pinned by SHA-256, an exact approved command ID and report path pair for each changed check, or a longer healthy interval. The catalog defines compatible options for that service. Command IDs refer to trusted jobs. Reports use relative paths within each job, with `null` for exit status alone. The healthy interval is 1 to 3,600 seconds and cannot fall below the catalog minimum. Invalid shapes fail with `arguments`. Unapproved combinations, stale selections and missing or ambiguous roots fail with `mismatch`.
+
+A missing test script requires an explicit approved test when policy requires testing. A detected test without an approved job, missing required smoke check, absent image or unresolved setup returns `review` with reasons and no sequence. Unconfigured optional checks appear as `skipped`. Other service kinds need review. The library produces advice only. It never runs commands, reads reports, proves health, grants approval or changes traffic. The CLI still stops at discovery.
+
 ## Plan registered inputs across repositories
 
 Run `bun test tests/inputs.test.ts` for the [offline example](../tests/inputs.test.ts). The [planner](../src/preview-plan/internal/inputs.ts) takes a candidate pin and a complete list of contributions from trusted project configuration. A host must check availability, compare the pin with `currentCandidatePin`, check current grants, resolve authoritative refs and provide the complete immutable base and head trees for every source. This helper has no CLI binding yet.
