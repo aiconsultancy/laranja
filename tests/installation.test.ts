@@ -40,6 +40,7 @@ const zone = {
   id: "c".repeat(32),
   name: "example.org",
   active: true,
+  authoritativeForHost: true,
 } as const;
 const access = {
   account: target.account,
@@ -50,6 +51,7 @@ const access = {
   eligible: true,
 } as const;
 const resources = {
+  hostnameBinding: null,
   ingress: null,
   stores: null,
   coordinator: null,
@@ -67,6 +69,7 @@ const empty: typeof InstallationEvidence.Encoded = {
 };
 function inventory(plan: NonNullable<Evidence["journal"]>["plan"]) {
   return {
+    hostnameBinding: plan,
     ingress: {
       plan,
       state: "complete",
@@ -99,7 +102,15 @@ const encode = Schema.encodeEffect(InstallationInspection);
 test("new, interrupted and completed inspections match the launcher contract", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const first = yield* inspect(empty);
+      const first = yield* inspectInstallation(target).pipe(
+        Effect.provideService(InstallationReader, {
+          pin,
+          read: (request) => {
+            expect(request).toMatchObject(target);
+            return Effect.succeed(empty);
+          },
+        }),
+      );
       expect(first.state).toBe("new");
       if (first.state !== "new") return;
       const { plan } = first;
@@ -218,6 +229,9 @@ test("an unavailable or ambiguous inventory cannot establish absence", () =>
       expect(unavailable.reason).toBe("conflict");
       for (const bad of [
         { permissionsConfirmed: false },
+        { zone: { ...zone, authoritativeForHost: undefined } },
+        { zone: { ...zone, authoritativeForHost: false } },
+        { resources: { ...resources, hostnameBinding: undefined } },
         { zone: { ...zone, active: false } },
         { zone: { ...zone, id: "invalid" } },
         { zone: { ...zone, name: "-bad.org" } },
@@ -255,6 +269,16 @@ test("refuses cross-target, foreign, unprotected and incomplete installations", 
         { resources: { ...resources, ingress: inventory(plan).ingress } },
         { journal: { ...journal, plan: foreign } },
         { journal, resources: { ...resources, stores: foreign } },
+        { resources: { ...resources, hostnameBinding: foreign } },
+        { journal, resources: { ...resources, hostnameBinding: foreign } },
+        { journal, resources: { ...inventory(plan), hostnameBinding: null } },
+        {
+          journal,
+          resources: {
+            ...inventory(plan),
+            gateway: { ...inventory(plan).gateway, plan: foreign },
+          },
+        },
         { journal, access: { ...access, ownerPrincipal: "user:owner-2" } },
         { journal: { phase: "complete", plan } },
       ])

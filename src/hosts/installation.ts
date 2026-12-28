@@ -86,6 +86,7 @@ export const InstallationEvidence = Schema.Struct({
       Schema.brand("InstallationZone"),
     ),
     active: Schema.Literal(true),
+    authoritativeForHost: Schema.Literal(true),
   }),
   access: Schema.Struct({
     account,
@@ -104,6 +105,7 @@ export const InstallationEvidence = Schema.Struct({
     }),
   ),
   resources: Schema.Struct({
+    hostnameBinding: Schema.NullOr(Plan),
     ingress: Schema.NullOr(Ingress),
     stores: Schema.NullOr(Plan),
     coordinator: Schema.NullOr(Plan),
@@ -141,7 +143,8 @@ const refuse = (reason: InstallationError["reason"]) =>
   InstallationError.make({ reason });
 
 function safeIngress({ resources, access }: typeof InstallationEvidence.Type) {
-  const { gateway, ingress } = resources;
+  const { gateway, ingress, hostnameBinding } = resources;
+  if (gateway?.state === "serving" && !hostnameBinding) return false;
   if (ingress?.state === "complete")
     return ingress.policyDigest === access.intendedPolicyDigest;
   return gateway?.state !== "serving";
