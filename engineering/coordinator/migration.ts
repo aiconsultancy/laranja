@@ -5,15 +5,11 @@ import type {
 } from "@cloudflare/workers-types";
 import { Effect, Option, Schema, Stream } from "effect";
 
-import {
-  encodeFence,
-  fenceMaxSize,
-  Principal,
-  State,
-} from "../../src/release/index.ts";
-import { authorize, controlRecord, current, deny } from "./authority.ts";
+import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
+import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Scope, Generation, ReleaseId } from "./environment.ts";
+import { approvedOrder, checkedOrder } from "./handover-approval.ts";
 import {
   currentHandover,
   Epoch,
@@ -22,7 +18,7 @@ import {
   HandoverInstruction,
   permits,
 } from "./handover.ts";
-import { sha256, verifyPilot } from "./proof.ts";
+import { verifyPilot } from "./proof.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -30,20 +26,11 @@ export interface TrustedBindings extends Bindings {
   HANDOVER?: string;
 }
 
-const Order = Schema.Struct({
-  operator: Principal,
-  instruction: HandoverInstruction,
-  target: Target,
-});
-const OrderPin = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const conflict = () => deny(409);
 const exact = Schema.toEquivalence(Target);
 const samePointer = Schema.toEquivalence(State);
 export const hasImport = (kv: SyncKvStorage) => kv.get(backup) !== undefined;
 const encodePointer = Schema.encodeEffect(Schema.fromJsonString(State));
-const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), {
-  onExcessProperty: "error",
-});
 const key = "release";
 const backup = "migration:source";
 const maxPilotPointerSize = 64 * 1024;
@@ -127,46 +114,6 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
-const checkedOrder = Effect.fnUntraced(function* (
-  { id }: Pick<DurableObjectState, "id">,
-  bindings: TrustedBindings,
-  request: Request,
-) {
-  const scope = bindings.HANDOVER;
-  if (!Schema.is(Scope)(scope) || scope !== id.name)
-    return yield* Effect.fail(deny());
-  const pin = request.headers.get("X-Laranja-Order");
-  if (!Schema.is(OrderPin)(pin)) return yield* Effect.fail(deny());
-  const orderKey = scope + "/handover";
-  const record = yield* controlRecord(bindings.CONTROL, orderKey);
-  const { operator, instruction, target } = yield* decodeOrder(
-    record.text,
-  ).pipe(Effect.mapError(conflict));
-  if (
-    instruction.scope !== scope ||
-    target.scope !== scope ||
-    !operator.startsWith("user:")
-  )
-    return yield* Effect.fail(deny());
-  // Require the nominated human and the existing direct production admin grant.
-  const session = yield* authorize(bindings.CONTROL, request, {
-    action: "Cancel",
-    target,
-  });
-  if (session.principal !== operator) return yield* Effect.fail(deny());
-  const orderPin = yield* sha256(record.text).pipe(Effect.mapError(conflict));
-  if (pin !== orderPin) return yield* Effect.fail(conflict());
-  const recheck = Effect.gen(function* () {
-    if (
-      (yield* controlRecord(bindings.CONTROL, orderKey)).version !==
-      record.version
-    )
-      return yield* Effect.fail(conflict());
-    yield* current(bindings.CONTROL, session);
-  });
-  return { scope, instruction, target, recheck };
-});
-
 const verifiedSource = Effect.fnUntraced(function* (
   kv: Pick<SyncKvStorage, "get">,
   store: R2Bucket,
@@ -204,11 +151,10 @@ export const importStatus = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const { instruction, target, recheck } = yield* checkedOrder(
-    ctx,
-    bindings,
-    request,
-  );
+  const {
+    order: { instruction, target },
+    recheck,
+  } = yield* checkedOrder(ctx, bindings, request, "operator");
   if (instruction._tag !== "Import") return conflict();
   const { body } = request;
   if (body !== null) {
@@ -258,7 +204,7 @@ export const migrate = Effect.fnUntraced(function* (
 ) {
   const { storage } = ctx;
   const { kv } = storage;
-  const { scope, instruction, target, recheck } = yield* checkedOrder(
+  const { scope, instruction, target, recheck } = yield* approvedOrder(
     ctx,
     bindings,
     request,

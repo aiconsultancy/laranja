@@ -17,6 +17,7 @@ import {
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
+import { approveOrder } from "./handover-approval.ts";
 import { history } from "./history.ts";
 import { rollbackRecovery, started } from "./journal.ts";
 import {
@@ -236,6 +237,8 @@ const run = Effect.fnUntraced(function* (
 ) {
   const path = new URL(request.url).pathname;
   if (path === "/_handover") return yield* migrate(ctx, bindings, request);
+  if (path === "/_handover-approval")
+    return yield* approveOrder(ctx, bindings, request);
   if (path === "/_import-status")
     return yield* importStatus(ctx, bindings, request);
   const body = yield* Effect.tryPromise({

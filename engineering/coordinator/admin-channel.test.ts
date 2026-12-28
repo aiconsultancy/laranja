@@ -4,6 +4,7 @@ import { Effect } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import admin from "./admin-channel.ts";
+import approval from "./approval-channel.ts";
 import inspectImport from "./import-status-channel.ts";
 
 const origin = "https://site.example.org";
@@ -309,6 +310,104 @@ test("Import inspection refuses unauthorised input and keeps uncertain results d
         const probe = fixture(() => Promise.resolve(reply));
         yield* expectEmpty(
           yield* readStatus(request({}, {}, statusUrl), probe.env),
+          503,
+        );
+        expect(probe.calls).toHaveLength(1);
+      }
+    }),
+  ));
+
+const approvalUrl = origin + "/p/coordinator-approval";
+const approve = (...args: Parameters<typeof approval.fetch>) =>
+  Effect.promise(() => approval.fetch(...args));
+const approved = {
+  order: digest,
+  step: "Pause",
+  approver: "user:approver",
+  expires: 1_800_000_000_000,
+};
+
+test("an isolated approval relays only the caller's decision and cannot dispatch or inspect a handover", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const step of ["Import", "Pause", "Activate", "Restore"]) {
+        const { calls, env } = fixture(() =>
+          Promise.resolve(
+            Response.json(
+              { ...approved, step },
+              { headers: { "X-Private": "private" } },
+            ),
+          ),
+        );
+        const input = request({}, {}, approvalUrl);
+        yield* expectEmpty(yield* run(input, env), 404);
+        yield* expectEmpty(yield* readStatus(input, env), 404);
+        yield* expectEmpty(yield* approve(request(), env), 404);
+        yield* expectEmpty(
+          yield* approve(request({}, {}, statusUrl), env),
+          404,
+        );
+        expect(calls).toHaveLength(0);
+        const response = yield* approve(input, env);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("Cache-Control")).toBe("no-store");
+        expect(response.headers.has("X-Private")).toBe(false);
+        expect(
+          yield* Effect.promise((): Promise<unknown> => response.json()),
+        ).toEqual({ ...approved, step });
+        expect(calls).toHaveLength(1);
+        const call = calls.at(0);
+        expect(call?.name).toBe(scope);
+        expect(call?.input.url).toBe(
+          "https://coordinator.invalid/_handover-approval",
+        );
+        expect(call?.input.method).toBe("POST");
+        expect(call?.input.redirect).toBe("manual");
+        expect(call?.input.body).toBeNull();
+        expect(call && Object.fromEntries(call.input.headers)).toEqual({
+          [assertion.toLowerCase()]: token,
+          [orderHeader.toLowerCase()]: digest,
+        });
+      }
+    }),
+  ));
+
+test("an approval relay refuses unauthorised input and reports anything but an exact receipt as unknown", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { calls, env } = fixture(() =>
+        Promise.resolve(Response.json(approved)),
+      );
+      for (const [input, status] of [
+        [request({}, {}, approvalUrl + "?approver=user:other"), 404],
+        [request({}, { method: "GET" }, approvalUrl), 405],
+        [request({ Origin: origin }, {}, approvalUrl), 403],
+        [request({ "Sec-Fetch-Site": "none" }, {}, approvalUrl), 403],
+        [request({ [assertion]: "" }, {}, approvalUrl), 403],
+        [request({ [orderHeader]: "b".repeat(64) }, {}, approvalUrl), 403],
+        [request({}, { body: "Approve" }, approvalUrl), 400],
+      ] as const) {
+        yield* expectEmpty(yield* approve(input, env), status);
+      }
+      expect(calls).toHaveLength(0);
+      const { approver: _, ...anonymous } = approved;
+      for (const reply of [
+        Response.json(receipt),
+        Response.json({ staged: true }),
+        Response.json(anonymous),
+        Response.json({ ...approved, step: "Deliver" }),
+        Response.json({ ...approved, order: "a1" }),
+        Response.json({ ...approved, approver: "approver" }),
+        Response.json({ ...approved, expires: 0 }),
+        Response.json({ ...approved, extra: true }),
+        Response.json(approved, { status: 201 }),
+        new Response("private", { status: 403 }),
+        new Response("private", { status: 409 }),
+        new Response(""),
+      ]) {
+        const probe = fixture(() => Promise.resolve(reply));
+        yield* expectEmpty(
+          yield* approve(request({}, {}, approvalUrl), probe.env),
           503,
         );
         expect(probe.calls).toHaveLength(1);
