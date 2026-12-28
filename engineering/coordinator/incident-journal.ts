@@ -183,7 +183,25 @@ const rebuild =
   };
 
 export const rebuildIncident = rebuild("unsigned");
-export const rebuildSignedIncident = rebuild("signed");
+// An internal projection still needs the operator's historical receipt.
+// The incident key alone cannot distinguish restored deployment histories.
+export function rebuildSignedIncident(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  expected: unknown,
+) {
+  const resolved = decodeRegistration(expected);
+  if (Option.isNone(resolved)) return "corrupt";
+  const registration = resolved.value;
+  const subject = servingSubject(owner, registration);
+  if (!subject) return "wrong-environment";
+  const loaded = load("signed", storage, owner, subject);
+  if (typeof loaded === "string") return loaded;
+  if (!loaded.saved) return "missing";
+  return loaded.saved.receipt && sameReceipt(loaded.saved.receipt, registration)
+    ? project(loaded.id, loaded.saved)
+    : "corrupt";
+}
 
 // Unsigned rehearsal only. Sample IDs must be stable across retries.
 // Never evict an accepted ID or replace evidence on conflict or overflow.
@@ -234,6 +252,7 @@ function append(
     samples: saved ? [...saved.samples, sample] : [sample],
   };
   storage.kv.put(key, next);
+  if (receipt) confirmWrite(storage, owner, subject, next);
   return project(id, next);
 }
 
@@ -241,7 +260,7 @@ function append(
 // of the request. Its target is the applied generation, not a reservation.
 export const Registration = Schema.Struct({
   rules: Rules,
-  target: Target,
+  ...Receipt.fields,
   serviceId: Scope.fields.serviceId,
 });
 const decodeRegistration = Schema.decodeUnknownOption(Registration, strict);
@@ -352,29 +371,33 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     )
   )
     return "denied";
-  return storage.transactionSync(() => {
-    const latest = decodeRegistration(current());
-    // Read the injected clock inside the synchronous transaction.
-    const now = clock.currentTimeMillisUnsafe();
-    if (
-      Option.isNone(latest) ||
-      !sameRegistration(initial.value, latest.value) ||
-      now >= expires ||
-      !grant(rules, principal, "Observe", target, now)
-    )
-      return "denied";
-    const receipt = freshApplication(storage.kv, target, sample.at, now);
-    if (!receipt) return "denied";
-    const result = append(receipt, storage, owner, expected, {
-      ...sample,
-      reporter: {
-        principal,
-        issuer: rules.policy.issuer,
-        audience: rules.policy.audience,
-      },
-    });
-    return typeof result === "string" ? result : "recorded";
-  });
+  return yield* Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        const latest = decodeRegistration(current());
+        // Read the injected clock inside the synchronous transaction.
+        const now = clock.currentTimeMillisUnsafe();
+        if (
+          Option.isNone(latest) ||
+          !sameRegistration(initial.value, latest.value) ||
+          now >= expires ||
+          !grant(rules, principal, "Observe", target, now)
+        )
+          return "denied";
+        const receipt = freshApplication(storage.kv, target, sample.at, now);
+        if (!receipt || !sameReceipt(receipt, initial.value)) return "denied";
+        const result = append(receipt, storage, owner, expected, {
+          ...sample,
+          reporter: {
+            principal,
+            issuer: rules.policy.issuer,
+            audience: rules.policy.audience,
+          },
+        });
+        return typeof result === "string" ? result : ("recorded" as const);
+      }),
+    catch: () => "unavailable" as const,
+  }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
 });
 
 // A signed summary is visible only while every contributing observer
@@ -391,7 +414,7 @@ export function visibleSummary(
   if (
     typeof loaded === "string" ||
     !loaded.saved?.receipt ||
-    !sameTarget(registration.target, loaded.saved.receipt.target)
+    !sameReceipt(loaded.saved.receipt, registration)
   )
     return;
   const { rules, target } = registration;
@@ -439,8 +462,9 @@ export const IncidentRecovery = Schema.Struct({
   replacedAt: Schema.NullOr(Timestamp),
 }).check(
   Schema.makeFilter(
-    ({ appliedAt, replacedAt }) =>
-      replacedAt === null || replacedAt > appliedAt,
+    ({ appliedAt, replacedAt, registration }) =>
+      registration.appliedAt === appliedAt &&
+      (replacedAt === null || replacedAt > appliedAt),
   ),
 );
 type Recovery = typeof IncidentRecovery.Type;
@@ -463,6 +487,21 @@ function sameHistory(a: Journal, b: Journal) {
       );
     })
   );
+}
+
+function confirmWrite(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  subject: Subject,
+  next: Journal,
+) {
+  const saved = load("signed", storage, owner, subject);
+  if (
+    typeof saved === "string" ||
+    !saved.saved ||
+    !sameHistory(next, saved.saved)
+  )
+    throw new Error("unconfirmed incident write");
 }
 
 function admittedHistory(
@@ -597,13 +636,7 @@ export const reconcileIncident = Effect.fn("incident.reconcile")(function* (
         if (next === "full") return next;
         if (into.saved && sameHistory(into.saved, next)) return "replay";
         storage.kv.put(into.key, next);
-        const saved = load("signed", storage, owner, expected);
-        if (
-          typeof saved === "string" ||
-          !saved.saved ||
-          !sameHistory(next, saved.saved)
-        )
-          throw new Error("unconfirmed incident import");
+        confirmWrite(storage, owner, expected, next);
         return "recorded";
       }),
     catch: () => "unavailable" as const,

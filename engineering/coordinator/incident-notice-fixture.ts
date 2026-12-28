@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect } from "effect";
 
 import { hash } from "../../src/hosts/import-site.ts";
-import { owner, r42, signed } from "./incident-fixture.ts";
-import { rebuildSignedIncident, Subject } from "./incident-journal.ts";
+import { owner, signed } from "./incident-fixture.ts";
+import { rebuildSignedIncident } from "./incident-journal.ts";
 import { type Inbox, readIncidentNotice } from "./incident-notice.ts";
 import { agent, human, runner } from "./signed-fixture.ts";
 
@@ -83,11 +83,7 @@ export const setup = Effect.fnUntraced(function* (
     },
   };
   expect(yield* submit(store, undefined, restarted)).toBe("recorded");
-  const summary = rebuildSignedIncident(
-    store,
-    owner,
-    yield* Schema.decodeEffect(Subject)(r42),
-  );
+  const summary = rebuildSignedIncident(store, owner, registration);
   if (typeof summary === "string")
     return yield* Effect.die("expected authenticated incident");
   const { id } = summary;

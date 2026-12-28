@@ -151,11 +151,12 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
   const registration = {
     rules,
     target,
+    appliedAt: now - 30_000,
     serviceId,
   } satisfies typeof Registration.Encoded;
   const sample = {
     ...route,
-    at: now - 30_000,
+    at: registration.appliedAt,
     role: "serving",
     signal: { ...route.signal, route: "serving" },
   } satisfies typeof Sample.Encoded;
