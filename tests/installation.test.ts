@@ -269,6 +269,7 @@ test("refuses cross-target, foreign, unprotected and incomplete installations", 
         { resources: { ...resources, ingress: inventory(plan).ingress } },
         { journal: { ...journal, plan: foreign } },
         { journal, resources: { ...resources, stores: foreign } },
+        { resources: { ...resources, hostnameBinding: plan } },
         { resources: { ...resources, hostnameBinding: foreign } },
         { journal, resources: { ...resources, hostnameBinding: foreign } },
         { journal, resources: { ...inventory(plan), hostnameBinding: null } },
@@ -311,6 +312,12 @@ test("staged gateways have no routes and serving gateways need complete protecte
         });
         expect(current.state).toBe("partial");
       }
+      expect(
+        (yield* inspect({
+          ...reserved,
+          resources: { ...full, gateway: staged },
+        })).state,
+      ).toBe("partial");
       const completed = { ...empty, journal: { phase: "complete", plan } };
       expect(
         (yield* Effect.flip(
