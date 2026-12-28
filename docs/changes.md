@@ -54,6 +54,12 @@ Bind each candidate and its evidence to a version of the agreed proposal. Author
 
 Compare working previews against the same examples. Record the selected revision, alternatives, trade-offs and decision maker. A new push or combination needs review for the new revision. Reuse matching technical inputs where policy permits. Keep selection, integration, release approval and traffic changes separate.
 
+### Rehearse an amendment offline
+
+Run `bun test tests/proposal-amendment.test.ts`. The [offline decision](../src/hosts/proposal-amendment.ts) uses synthetic signed Access identities and the project’s existing Change approval check. The reviewer must be a human with current approval permission, distinct from the drafter and each candidate author. The review digest binds that reviewer to the complete Change, proposed replacement and authenticated attribution. The receipt records the prior proposal, replacement, reason, reviewer, newly stale evidence and any displaced selection. Keep the receipt private. Review the new candidate pins before selecting again.
+
+The trusted host must independently resolve the issuer, audience, draft author and one authenticated contributor per candidate. Reject ambiguous attribution, including unresolved combined authorship. Never accept these facts from a candidate. Re-read the current Change and verify the actor and grants at decision time. Serialise the decision with source updates and store the receipt and Change together. The replacement digest covers the new proposal’s schema-encoded JSON bytes. The local example exercises the decision only. Hosted persistence and client integration remain open. Source sync still cannot adopt an amendment.
+
 ## Follow one Change through production
 
 **Proposed → Exploring → Implementing → Evaluating → Selected → Released → Observing → Verified**
