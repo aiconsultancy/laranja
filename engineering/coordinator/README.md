@@ -306,7 +306,11 @@ somebody other than the person who makes it.
 
 **Before a live Pause**, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
 through a reviewed private binding. Keep the executable relay closed during
-inspection. Choose and rehearse a tool that sends `If-Match` for conditional
+inspection. Confirm each nominated operator can sign in as a direct Admin.
+Losing that login or grant removes access to that operator’s receipts.
+A backup approver cannot take over inspection.
+
+Choose and rehearse a tool that sends `If-Match` for conditional
 writes. Retain the exact bytes and digest of each order before replacing it,
 including any backup orders. Save the R2 `release` bytes, version, ETag and
 any approval stamp before Pause and immediately before and after each later
@@ -369,17 +373,23 @@ Executions do not record the R2 version or ETag. If identical bytes were
 staged twice, inspection cannot establish which approval staged a particular
 version. The reply does not verify the current serving target or R2 state.
 
-An execution embeds its original approval even if the separate approval
-record is missing. A different reopening stamp needs a retained approval
-for its order. A later renewal can corroborate that order but cannot prove
-the earlier approval time. Compare stamps with independent records.
+Approval windows must allow the steps and attempts to run in order.
+A stamp needs the exact decision in the SQLite execution or the separate
+retained approval. A later renewal alone cannot prove an earlier stamp.
 
-With no Import executions, a legacy staging and a lost record look alike. Only if all other checks pass,
-a 409 with `"importExecution": "unverified"` includes the checked **later**
-receipt and any Restore evidence. Keep writes on hold and reconcile those
-records with the retained pre-Pause evidence. This response cannot establish
-Import provenance. Other conflicts, including contradictory records or more
-than 64 executions including earlier Import stagings, return no receipt.
+Only if the remaining checks pass, a 409 can include the checked receipt
+with either or both of these warnings.
+
+- `"importExecution": "unverified"` means no Import execution survives.
+  A legacy staging and a lost record look alike. The later receipt cannot
+  establish Import provenance.
+- `"reopeningEvidence": "unverified"` means a renewal displaced an approval
+  needed to corroborate a reopening stamp. The reply omits all reopening
+  details, including any claim of confirmation.
+
+Keep writes on hold and reconcile those records with independent evidence.
+Other conflicts, including contradictory records or more than 64 executions
+including earlier Import stagings, return no receipt.
 
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the
@@ -396,7 +406,7 @@ milliseconds. A different approval may have reopened the pilot. A refusal,
 missing order or unexpected reply leaves the result unknown. Keep writes on
 hold. No receipt authorises a retry or a manual write.
 
-Run `bun test handover-receipt.test.ts reopening.test.ts` here to check signed
+Run `bun test handover-history.test.ts handover-receipt.test.ts reopening.test.ts` here to check signed
 local inspection across restart and recovery after lost replies.
 
 ## Nominated Admin channel

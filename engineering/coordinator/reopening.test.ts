@@ -277,6 +277,32 @@ test.each(["same approval", "backup order"])(
           },
         });
         expect(yield* snapshot).toEqual(beforeRead);
+        // Renewing the winning order replaces its approval. Only the exact
+        // SQLite execution can still corroborate the old decision.
+        expect(
+          (yield* approve(order, backedUp ? backup : approver)).status,
+        ).toBe(200);
+        const renewed = yield* snapshot;
+        const latest = yield* decodeRecord(
+          renewed.storage[approvalKey(OrderDigest.make(order))],
+        );
+        expect(latest.approvedAt).toBeGreaterThan(winner.approvedAt);
+        const checked = yield* site.readReceipt(operator, pin);
+        expect(checked.status).toBe(backedUp ? 409 : 200);
+        expect(yield* Effect.promise<unknown>(() => checked.json())).toEqual({
+          order: pin,
+          approvedAt: (yield* decodeRecord(admitted)).approvedAt,
+          receipt: settled.storage["handover:receipt:" + restorePaused.epoch],
+          ...(backedUp
+            ? { reopeningEvidence: "unverified" }
+            : {
+                reopening: {
+                  _tag: "Confirmed",
+                  stamp: order + ":" + winner.approvedAt,
+                },
+              }),
+        });
+        expect(yield* snapshot).toEqual(renewed);
       }),
     ),
   30_000,

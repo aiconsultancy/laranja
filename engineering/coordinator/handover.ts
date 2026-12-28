@@ -198,6 +198,24 @@ function activeState(
   )
     return false;
 
+  // Deliver acknowledges a switch but only a successful Observe can
+  // replace the imported verified release, evidence and recovery slot.
+  if (
+    state.generation <= pointer.generation ||
+    (state.generation === pointer.generation + 1 &&
+      (inFlight(state) || state.failed))
+  ) {
+    const { live, liveEvidence, previous } = state;
+    const retained = {
+      _tag: "idle",
+      staticScope: scope,
+      generation: pointer.generation,
+      live,
+      ...(liveEvidence ? { liveEvidence } : {}),
+      ...(previous ? { previous } : {}),
+    } as const;
+    if (!sameSnapshot(retained, snapshot(scope, pointer))) return false;
+  }
   if (inFlight(state)) {
     if (state.generation <= pointer.generation) return false;
     const target = execution(state);

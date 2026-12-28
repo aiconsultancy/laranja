@@ -330,10 +330,25 @@ test("inspection allows an active pending switch and a failed observation, but n
   expect(transitionReceipts(kv, scope)).toBeUndefined();
   kv.delete("pending");
   kv.put("applied", target);
-  kv.put("state", { ...state, failed: true });
-  expect(transitionReceipts(kv, scope)).toBeDefined();
   kv.put("state", state);
   expect(transitionReceipts(kv, scope)).toBeUndefined();
+  kv.put("state", { ...state, failed: true });
+  expect(transitionReceipts(kv, scope)).toBeDefined();
+  const recovery = { ...applied(legacy), generation: target.generation + 1 };
+  kv.put("state", {
+    ...state,
+    ...recovery,
+    failed: true,
+    _tag: "recovering",
+    executor: "user:operator",
+    verifier: "user:verifier",
+  });
+  expect(transitionReceipts(kv, scope)).toBeDefined();
+  kv.put("pending", recovery);
+  expect(transitionReceipts(kv, scope)).toBeDefined();
+  kv.delete("pending");
+  kv.put("applied", recovery);
+  expect(transitionReceipts(kv, scope)).toBeDefined();
 });
 
 test("restore before activation preserves the whole imported pointer", () => {

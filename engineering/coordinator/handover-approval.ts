@@ -110,32 +110,42 @@ export function validDecision(
   );
 }
 
-// Renewals can replace an approval, but cannot change its order. A retained
-// approval with the same timestamp must describe the very same decision.
+// A later renewal can corroborate an order, but cannot prove an earlier
+// stamp. Execution records preserve the exact approval that admitted them.
+// The old approval cannot have been used after its replacement.
 export const sameDecision = Schema.toEquivalence(HandoverApproval);
-export function consistentDecision(
+export function decisionWindow(
   kv: ReadStore,
-  evidence: typeof HandoverApproval.Type,
+  approval: typeof HandoverApproval.Type,
   now: number,
   execution: typeof HandoverApproval.Type,
 ) {
-  if (!validDecision(evidence, now)) return false;
-  const value = kv.get(approvalKey(evidence.digest));
-  // An execution already embeds its own admission. A backup or renewal
-  // needs the independently retained order under its own digest.
-  if (value === undefined) return sameDecision(evidence, execution);
+  if (!validDecision(approval, now)) return undefined;
+  const through = approval.authority.expires - 1;
+  const executed = sameDecision(approval, execution);
+  const value = kv.get(approvalKey(approval.digest));
+  if (value === undefined)
+    return executed ? { approval, through, exact: true } : undefined;
   const latest = Option.getOrUndefined(decodeApproval(value));
   if (
     !latest ||
-    latest.digest !== evidence.digest ||
-    !validDecision(latest, now)
+    latest.digest !== approval.digest ||
+    !validDecision(latest, now) ||
+    !sameOrder(latest.order, approval.order) ||
+    latest.approvedAt < approval.approvedAt
   )
-    return false;
-  return latest.approvedAt === evidence.approvedAt
-    ? sameDecision(latest, evidence)
-    : latest.approvedAt > evidence.approvedAt &&
-        sameOrder(latest.order, evidence.order);
+    return undefined;
+  if (latest.approvedAt === approval.approvedAt)
+    return sameDecision(latest, approval)
+      ? { approval, through, exact: true }
+      : undefined;
+  return {
+    approval,
+    through: Math.min(through, latest.approvedAt),
+    exact: executed,
+  };
 }
+type Decision = NonNullable<ReturnType<typeof decisionWindow>>;
 
 // Only one order can commit Restore. A different digest used for the R2
 // write must have no execution record of its own, even a malformed one.
@@ -152,11 +162,8 @@ export function committedApprovals(
   { digest, order }: Pick<CheckedOrder, "digest" | "order">,
   now: number,
 ) {
-  const transitions = new Map<
-    typeof HandoverInstruction.Type._tag,
-    typeof HandoverApproval.Type
-  >();
-  const imports: (typeof HandoverApproval.Type)[] = [];
+  const transitions = new Map<typeof HandoverInstruction.Type._tag, Decision>();
+  const imports: Decision[] = [];
   const entries = kv.list({
     prefix: executionPrefix,
     limit: inspectionLimit + 1,
@@ -165,12 +172,9 @@ export function committedApprovals(
   for (const [key, value] of entries) {
     if (++count > inspectionLimit) return undefined;
     const saved = Option.getOrUndefined(decodeApproval(value));
-    if (
-      !saved ||
-      key !== executionKey(saved.digest) ||
-      !consistentDecision(kv, saved, now, saved)
-    )
-      return undefined;
+    if (!saved || key !== executionKey(saved.digest)) return undefined;
+    const window = decisionWindow(kv, saved, now, saved);
+    if (!window) return undefined;
     const { instruction, target } = saved.order;
     if (
       instruction.scope !== order.instruction.scope ||
@@ -178,13 +182,13 @@ export function committedApprovals(
     )
       return undefined;
     if (instruction._tag === "Import") {
-      imports.push(saved);
+      imports.push(window);
       continue;
     }
     if (transitions.has(instruction._tag)) return undefined;
-    transitions.set(instruction._tag, saved);
+    transitions.set(instruction._tag, window);
   }
-  const execution = transitions.get(order.instruction._tag);
+  const execution = transitions.get(order.instruction._tag)?.approval;
   return execution?.digest === digest && sameOrder(execution.order, order)
     ? { execution, transitions, imports }
     : undefined;

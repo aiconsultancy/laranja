@@ -196,11 +196,15 @@ const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 function matchesImport(
   source: typeof Source.Type,
   imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
+  earliest: number,
 ) {
   // A replaced staging can leave older executions under other digests.
   let found = false;
   for (const {
-    order: { instruction, target },
+    approval: {
+      order: { instruction, target },
+    },
+    through,
   } of imports) {
     if (
       instruction._tag !== "Import" ||
@@ -209,6 +213,7 @@ function matchesImport(
     )
       return false;
     if (
+      through >= earliest &&
       sameInstruction(instruction, source.instruction) &&
       exact(target, source.target)
     )
@@ -242,12 +247,18 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     return conflict();
   const { execution, transitions, imports } = saved;
   const { receipts } = history;
+  // Approvals can be obtained early. Only their use must follow phase order.
+  // All Import stagings preceded Pause, with a matching staging last.
+  let earliest = Math.max(
+    0,
+    ...imports.map((entry) => entry.approval.approvedAt),
+  );
   const source = readSource(kv);
   const applied = kv.get("applied");
   if (
     !source ||
     !sameInstruction(source.instruction, history.instruction) ||
-    !matchesImport(source, imports) ||
+    !matchesImport(source, imports, earliest) ||
     !Schema.is(Target)(applied) ||
     applied.scope !== scope ||
     applied.generation < source.target.generation ||
@@ -260,9 +271,12 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     // the staged pilot target, even if the coordinator has since advanced.
     const expected =
       step.instruction._tag === "Restore" ? applied : source.target;
-    const admission = transitions.get(step.instruction._tag);
+    const window = transitions.get(step.instruction._tag);
+    if (!window) return conflict();
+    const admission = window.approval;
+    earliest = Math.max(earliest, admission.approvedAt);
     if (
-      !admission ||
+      earliest > window.through ||
       !sameInstruction(step.instruction, admission.order.instruction) ||
       !exact(expected, admission.order.target) ||
       !matchesTarget(step.fence.pointer, admission.order.target)
@@ -273,8 +287,15 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     sameInstruction(step.instruction, instruction),
   );
   if (!receipt) return conflict();
-  const result = yield* reopeningRecord(kv, transitions.get("Restore"), now);
-  const reopening = instruction._tag === "Restore" ? result : undefined;
+  const result = yield* reopeningRecord(
+    kv,
+    transitions.get("Restore")?.approval,
+    now,
+    earliest,
+  );
+  const superseded = result?._tag === "Superseded";
+  const reopening =
+    !superseded && instruction._tag === "Restore" ? result : undefined;
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.
   // Keep the independently checked later receipt available without claiming
@@ -287,9 +308,10 @@ export const handoverReceipt = Effect.fnUntraced(function* (
       receipt,
       reopening,
       ...(unverified ? { importExecution: "unverified" } : {}),
+      ...(superseded ? { reopeningEvidence: "unverified" } : {}),
     },
     {
-      status: unverified ? 409 : 200,
+      status: unverified || superseded ? 409 : 200,
       headers: { "Cache-Control": "no-store" },
     },
   );

@@ -7,7 +7,7 @@ import { Target } from "./delivery.ts";
 import {
   HandoverApproval,
   hasExecution,
-  consistentDecision,
+  decisionWindow,
   sameDecision,
   type ReadStore,
 } from "./handover-approval.ts";
@@ -57,6 +57,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
   execution: Approval | undefined,
   now: number,
+  earliest: number = execution?.approvedAt ?? 0,
 ) {
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
@@ -66,31 +67,38 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   }
   // A renewed approval can change time, and a backup can have a different
   // order. One digest must always identify the same complete order.
-  const orders = new Map([[execution.digest, execution.order]]);
+  const orders = new Map([[execution.digest, execution]]);
+  let superseded = false;
   const matches = (approval: Approval) => {
-    if (!consistentDecision(kv, approval, now, execution)) return false;
-    if (
-      approval.digest === execution.digest &&
-      approval.approvedAt < execution.approvedAt
+    const window = decisionWindow(kv, approval, now, execution);
+    earliest = Math.max(earliest, approval.approvedAt);
+    if (!window || earliest > window.through) return false;
+    if (!window.exact) superseded = true;
+    const { digest, order } = approval;
+    const previous = orders.get(digest);
+    if (previous) {
+      if (
+        !sameOrder(previous.order, order) ||
+        approval.approvedAt < previous.approvedAt ||
+        (approval.approvedAt === previous.approvedAt &&
+          !sameDecision(approval, previous))
+      )
+        return false;
+    } else if (
+      hasExecution(kv, digest) ||
+      !sameInstruction(order.instruction, execution.order.instruction) ||
+      !sameTarget(order.target, execution.order.target)
     )
       return false;
-    if (stampOf(approval) === stampOf(execution))
-      return sameDecision(approval, execution);
-    const { digest, order } = approval;
-    const known = orders.get(digest);
-    if (known) return sameOrder(known, order);
-    if (hasExecution(kv, digest)) return false;
-    orders.set(digest, order);
-    return (
-      sameInstruction(order.instruction, execution.order.instruction) &&
-      sameTarget(order.target, execution.order.target)
-    );
+    orders.set(digest, approval);
+    return true;
   };
   if (saved !== undefined) {
     const approval = yield* decodeConfirmed(saved).pipe(
       Effect.mapError(conflict),
     );
     if (attempts || !matches(approval)) return yield* Effect.fail(conflict());
+    if (superseded) return { _tag: "Superseded" } as const;
     return { _tag: "Confirmed", stamp: stampOf(approval) } as const;
   }
   if (!attempts) return { _tag: "NoRecord" } as const;
@@ -100,6 +108,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   const stamps = approvals.map(stampOf);
   if (new Set(stamps).size !== stamps.length)
     return yield* Effect.fail(conflict());
+  if (superseded) return { _tag: "Superseded" } as const;
   return { _tag: "Unconfirmed", fence, stamps } as const;
 });
 

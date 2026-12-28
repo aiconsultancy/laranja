@@ -229,7 +229,7 @@ test(
           approvals: [first, { ...first, approvedAt: first.approvedAt + 1 }],
         });
         expect((yield* reopeningRecord(records, approval, now))?._tag).toBe(
-          "Unconfirmed",
+          "Superseded",
         );
       }),
     ),
@@ -360,19 +360,6 @@ test(
           (yield* Effect.flip(reopeningRecord(records, undefined, now))).status,
         ).toBe(409);
         records.delete(attempts);
-        const historical = yield* decodeRecord({
-          ...committed,
-          approvedAt: 1,
-          authority: { ...committed.authority, expires: 2 },
-        });
-        records.set(key, historical);
-        expect(read()).toEqual(historical);
-        records.set(confirm, historical);
-        expect((yield* reopeningRecord(records, historical, now))?._tag).toBe(
-          "Confirmed",
-        );
-        records.delete(confirm);
-        records.set(key, committed);
         records.set(attempts, { fence: "v", approvals: [winning, winning] });
         yield* refused;
       }),
