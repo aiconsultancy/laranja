@@ -393,8 +393,14 @@ Observe once the operation settles. A pending observation stays readable.
 A refresh cannot replace a missing or invalid original report. After Restore,
 an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
-It checks whether the retained releases fit the number of completed switches.
-It cannot reconstruct older release history or confirm archived bytes.
+It checks whether the retained releases fit the number of completed switches
+and the generations in the retained rollback proofs. It cannot reconstruct
+older release history or confirm archived bytes.
+
+A rules version identifies one write to the scoped policy. The recorded
+approvals, retained release decisions, reopening attempts and inspection
+must fit an order in which no replaced version becomes current again.
+Inspection cannot tell when an unrecorded policy change happened.
 
 Approval windows must allow the steps and attempts to run in order.
 An execution proves its own decision even when the separate approval row is

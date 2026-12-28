@@ -763,6 +763,14 @@ test.each(["original", "replaced"])(
               authority: { ...refresh.authority, expires: observedAt },
             },
           },
+          // Restore used the original policy. A later refresh could not
+          // have used a replacement and then returned to that version.
+          {
+            [refreshKey]: {
+              ...refresh,
+              authority: { ...refresh.authority, policyVersion: "changed" },
+            },
+          },
           { [refreshKey]: { ...refresh, observer: runner } },
           { [refreshKey]: { ...refresh, observedAt: observedAt + 60_000 } },
           {

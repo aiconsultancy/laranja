@@ -11,7 +11,8 @@ import {
   deny,
   inspectedObservation,
   openWindow,
-  orderedPolicies,
+  type PolicyUse,
+  policyUse,
   reconciliation,
   unobserved,
 } from "./authority.ts";
@@ -23,6 +24,9 @@ import {
   committedApprovals,
   executedBy,
   recordExecution,
+  orderedPolicies,
+  decisionUse,
+  type Decision,
 } from "./handover-approval.ts";
 import {
   currentHandover,
@@ -201,33 +205,45 @@ const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
 
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 
+// verifyPilot requires a release for each evidence object. The same
+// immutable proof cannot name two different releases.
+function possibleImport(pointer: typeof State.Type) {
+  return (
+    !pointer.previousEvidence ||
+    (!!pointer.previous && pointer.previousEvidence !== pointer.currentEvidence)
+  );
+}
+
 function matchesImport(
   source: typeof Source.Type,
   imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
   earliest: number,
 ) {
   // A replaced staging can leave older executions under other digests.
-  let found = false;
+  if (!possibleImport(source.instruction.original)) return;
+  const found: PolicyUse[][] = [];
   for (const {
     approval: {
+      authority,
       order: { instruction, target },
     },
     through,
   } of imports) {
     if (
       instruction._tag !== "Import" ||
+      !possibleImport(instruction.original) ||
       !samePointer(instruction.original, instruction.expected) ||
       !matchesTarget(instruction.original, target)
     )
-      return false;
+      return;
     if (
       through >= earliest &&
       sameInstruction(instruction, source.instruction) &&
       exact(target, source.target)
     )
-      found = true;
+      found.push([policyUse(authority, earliest, through)]);
   }
-  return !imports.length || found;
+  return imports.length ? found : [[]];
 }
 
 // Pause clears the acknowledgement time. A later applied generation
@@ -264,21 +280,18 @@ function switchTimes(
     instruction.original,
   );
   if (!open) return undefined;
-  const { through } = open;
   if (applied.generation === original.generation)
     return since === undefined &&
       exact(applied, original) &&
       kv.get(reconcileKey(applied)) === undefined &&
       unobserved(kv, applied)
-      ? { activatedBy: through, restoreAfter: 0 }
+      ? { restoreAfter: 0, paths: [open] }
       : undefined;
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
   const reconciled = reconciliation(kv, applied, since, now);
   if (reconciled === undefined) return undefined;
   if (acknowledged)
-    return orderedPolicies([...open.versions, ...reconciled.versions])
-      ? { activatedBy: through, restoreAfter: 0 }
-      : undefined;
+    return { restoreAfter: 0, paths: [[...open, ...reconciled.steps]] };
   const report = inspectedObservation(
     kv,
     applied,
@@ -288,42 +301,21 @@ function switchTimes(
     state,
     instruction.original,
   );
-  if (
-    !report ||
-    report.healthy !== !state.failed ||
-    report.settledAfter > through
-  )
-    return undefined;
-  // A refresh may follow Start but cannot follow a pending dispatch.
-  // Promotion dispatch rechecks all three retained grants. Rollback
-  // dispatch can use fresh authority, including a nominated successor.
+  if (!report || report.healthy !== !state.failed) return;
+  // A refresh may precede or follow open reservations or rollback
+  // takeover. A pending promotion, however, rechecked all its original
+  // grants on dispatch and does not allow refresh afterwards.
   const pendingPromotion =
     state._tag === "executing" && kv.get("pending") !== undefined;
-  if (
-    report.restoreAfter <= through &&
-    orderedPolicies([...report.versions, ...report.refresh, ...open.versions])
-  )
-    return report;
-  if (pendingPromotion) return undefined;
-  // A rollback takeover is recorded once. A refresh can fall before
-  // or after that record when the delivery itself has not yet started.
-  if (
-    (open.resumedAt === undefined || open.resumedAt <= report.refreshThrough) &&
-    orderedPolicies([...report.versions, ...open.versions, ...report.refresh])
-  )
-    return report;
-  if (
-    open.resumedAt !== undefined &&
-    report.restoreAfter <= open.resumedAt &&
-    orderedPolicies([
-      ...report.versions,
-      ...open.versions.slice(0, 1),
-      ...report.refresh,
-      ...open.versions.slice(1),
-    ])
-  )
-    return report;
-  return undefined;
+  const paths: PolicyUse[][] = [];
+  const { steps, refresh, restoreAfter } = report;
+  if (!refresh) paths.push([...steps, ...open]);
+  else {
+    const last = pendingPromotion ? 0 : open.length;
+    for (let i = 0; i <= last; i++)
+      paths.push([...steps, ...open.slice(0, i), refresh, ...open.slice(i)]);
+  }
+  return { restoreAfter, paths };
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -358,14 +350,13 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     ...imports.map((entry) => entry.approval.approvedAt),
   );
   const source = readSource(kv);
-  if (
-    !source ||
-    !sameInstruction(source.instruction, history.instruction) ||
-    !matchesImport(source, imports, earliest)
-  )
+  if (!source || !sameInstruction(source.instruction, history.instruction))
     return conflict();
+  const staging = matchesImport(source, imports, earliest);
+  if (!staging?.length) return conflict();
   const times = switchTimes(kv, source.target, history, now);
-  if (!times) return conflict();
+  if (!times?.paths.length) return conflict();
+  const gates: Decision[] = [];
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used
     // the staged pilot target, even if the coordinator has since advanced.
@@ -373,6 +364,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
       step.instruction._tag === "Restore" ? applied : source.target;
     const window = transitions.get(step.instruction._tag);
     if (!window) return conflict();
+    gates.push(window);
     const admission = window.approval;
     earliest = Math.max(
       earliest,
@@ -380,7 +372,6 @@ export const handoverReceipt = Effect.fnUntraced(function* (
       step.instruction._tag === "Restore" ? times.restoreAfter : 0,
     );
     if (
-      (step.instruction._tag === "Activate" && earliest > times.activatedBy) ||
       earliest > window.through ||
       !sameInstruction(step.instruction, admission.order.instruction) ||
       !exact(expected, admission.order.target) ||
@@ -392,13 +383,31 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     sameInstruction(step.instruction, instruction),
   );
   if (!receipt) return conflict();
-  const result = yield* reopeningRecord(
+  const { record: result, decisions } = yield* reopeningRecord(
     kv,
     transitions.get("Restore")?.approval,
     source.version,
     now,
     earliest,
   );
+  const restore = transitions.get("Restore");
+  const prefix = gates.filter((step) => step !== restore).map(decisionUse);
+  const suffix = [
+    ...(restore ? [decisionUse(restore)] : []),
+    ...decisions.map(decisionUse),
+    policyUse(checked.session.authority, now),
+  ];
+  if (
+    !staging.some((start) =>
+      times.paths.some((path) =>
+        orderedPolicies([...start, ...prefix, ...path, ...suffix], imports, [
+          ...gates,
+          ...decisions,
+        ]),
+      ),
+    )
+  )
+    return conflict();
   const superseded = result?._tag === "Superseded";
   const reopening =
     !superseded && instruction._tag === "Restore" ? result : undefined;

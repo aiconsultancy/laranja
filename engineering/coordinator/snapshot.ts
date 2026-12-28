@@ -3,9 +3,11 @@ import { Schema } from "effect";
 import { State } from "../../src/release/index.ts";
 import type { Target } from "./delivery.ts";
 import {
+  type Change,
   type Environment,
   inFlight,
   isRollback,
+  ReleaseId,
   type Scope,
 } from "./environment.ts";
 
@@ -34,6 +36,65 @@ export function snapshot(
 type Model = typeof Environment.definition.state.Type;
 type Site = NonNullable<Model["previous"]>;
 const digest = Schema.is(State.fields.current);
+
+// A verified site can first be live at Import, after one switch, or
+// after switching away and back to the same bytes with fresh evidence.
+function available(
+  original: typeof State.Type,
+  { release, evidence }: Site,
+  steps: number,
+) {
+  const current = original.current && ReleaseId.make(original.current);
+  if (evidence === original.currentEvidence)
+    return steps >= 0 && release === current;
+  if (evidence === original.previousEvidence)
+    return (
+      steps >= 1 &&
+      !!original.currentEvidence &&
+      !!original.previous &&
+      release === ReleaseId.make(original.previous)
+    );
+  return steps >= (original.currentEvidence && release === current ? 2 : 1);
+}
+
+// A proof fixes the generation before its promotion. A fresh rollback
+// target needed that promotion and another switch to become eligible.
+export function possibleRollback(
+  original: typeof State.Type,
+  retained: Model,
+  generation: Model["generation"],
+  proof: typeof Change.fields.action.cases.Rollback.fields.proof.Type,
+) {
+  if (
+    proof.id === original.currentEvidence ||
+    proof.id === original.previousEvidence
+  )
+    return (
+      !!original.currentEvidence &&
+      proof.release ===
+        (proof.id === original.currentEvidence
+          ? original.current
+          : original.previous) &&
+      proof.generation < original.generation
+    );
+  const before = proof.generation - original.generation;
+  if (
+    before < 0 ||
+    proof.generation > generation - 2 ||
+    (original.currentEvidence &&
+      proof.release === original.current &&
+      before === 0)
+  )
+    return false;
+
+  // A failed observation leaves both slots intact. When recovering to
+  // live, its predecessor had to be available *before* that promotion.
+  if (!retained.failed || retained.liveEvidence !== proof.id) return true;
+  if (retained.previous) return available(original, retained.previous, before);
+  // Otherwise the slot was consumed by a rollback and another switch
+  // failed, unless Import had no verified site to retain.
+  return !original.currentEvidence || proof.generation <= generation - 4;
+}
 
 // A reservation leaves the generation alone. Start and Rollback advance it
 // before Observe settles. Only successful observations move the two slots.
@@ -66,21 +127,14 @@ export function possibleSnapshot(
     state.generation - original.generation - (inFlight(state) ? 1 : 0);
   if (completed <= 0) return completed === 0 && !state.failed && same;
 
-  // A verified site can first be live at Import, after one switch, or
-  // after switching away and back to the same bytes with fresh evidence.
-  const available = ({ release, evidence }: Site, steps: number) => {
-    if (evidence === original.currentEvidence)
-      return steps >= 0 && release === initial.live;
-    if (evidence === original.previousEvidence)
-      return steps >= 1 && release === initial.previous?.release;
-    return steps >= (initial.liveEvidence && release === initial.live ? 2 : 1);
-  };
   const promoted = (steps: number) =>
     steps >= 1 &&
     !!liveEvidence &&
     liveEvidence !== original.currentEvidence &&
     liveEvidence !== original.previousEvidence &&
-    (previous ? available(previous, steps - 1) : !initial.liveEvidence);
+    (previous
+      ? available(original, previous, steps - 1)
+      : !initial.liveEvidence);
   // A rollback consumes the slot. The first can restore the imported
   // predecessor. Otherwise a site had to be live before the failed or
   // successful switch that made it eligible for rollback.
@@ -90,7 +144,11 @@ export function possibleSnapshot(
     (steps === 1
       ? live === initial.previous?.release &&
         liveEvidence === initial.previous.evidence
-      : available({ release: live, evidence: liveEvidence }, steps - 2));
+      : available(
+          original,
+          { release: live, evidence: liveEvidence },
+          steps - 2,
+        ));
 
   // If a successor was already acknowledged, its target overwrote the
   // last settled target. Otherwise we still know the kind of operation.

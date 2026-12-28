@@ -10,6 +10,7 @@ import {
   decisionWindow,
   sameDecision,
   type ReadStore,
+  type Decision,
 } from "./handover-approval.ts";
 import { HandoverInstruction } from "./handover.ts";
 
@@ -60,11 +61,12 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   now: number,
   earliest: number = execution?.approvedAt ?? 0,
 ) {
+  const decisions: Decision[] = [];
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
   if (!execution) {
     if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
-    return undefined;
+    return { decisions, record: undefined };
   }
   // A renewed approval can change time, and a backup can have a different
   // order. One digest must always identify the same complete order.
@@ -96,6 +98,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
       !sameTarget(order.target, execution.order.target)
     )
       return false;
+    decisions.push(window);
     orders.set(digest, { approval, earliest });
     return true;
   };
@@ -104,10 +107,14 @@ export const reopeningRecord = Effect.fnUntraced(function* (
       Effect.mapError(conflict),
     );
     if (attempts || !matches(approval)) return yield* Effect.fail(conflict());
-    if (superseded) return { _tag: "Superseded" } as const;
-    return { _tag: "Confirmed", stamp: stampOf(approval) } as const;
+    return {
+      decisions,
+      record: superseded
+        ? ({ _tag: "Superseded" } as const)
+        : ({ _tag: "Confirmed", stamp: stampOf(approval) } as const),
+    };
   }
-  if (!attempts) return { _tag: "NoRecord" } as const;
+  if (!attempts) return { decisions, record: { _tag: "NoRecord" } as const };
   const { fence, approvals } = attempts;
   // The staged version still held the pilot pointer. Pause had to replace
   // that object before any Restore attempt could target its fence.
@@ -121,8 +128,12 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   const stamps = approvals.map(stampOf);
   if (new Set(stamps).size !== stamps.length)
     return yield* Effect.fail(conflict());
-  if (superseded) return { _tag: "Superseded" } as const;
-  return { _tag: "Unconfirmed", fence, stamps } as const;
+  return {
+    decisions,
+    record: superseded
+      ? ({ _tag: "Superseded" } as const)
+      : ({ _tag: "Unconfirmed", fence, stamps } as const),
+  };
 });
 
 // Import accepts canonical pilot bytes. A trailing newline on restoration also

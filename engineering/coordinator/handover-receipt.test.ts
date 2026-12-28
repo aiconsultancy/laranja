@@ -271,7 +271,7 @@ test(
         });
         expect(
           (yield* reopeningRecord(records, approval, site.firstVersion, now))
-            ?._tag,
+            .record?._tag,
         ).toBe("Superseded");
       }),
     ),
@@ -537,6 +537,55 @@ test(
             },
           });
         }
+        // A previous proof with no previous release would never have
+        // passed verifyPilot, even if all these saved copies agree.
+        const orphan = {
+          ...site.first,
+          previousEvidence: site.applied.plan.evidence,
+        };
+        const instruction = {
+          ...site.importOrder,
+          original: orphan,
+          expected: orphan,
+        };
+        const fence = (epoch: number, phase: string) => ({
+          scope,
+          epoch,
+          phase,
+          pointer: orphan,
+        });
+        const invalidImport = {
+          ...staged,
+          order: { ...staged.order, instruction },
+        };
+        for (const decision of [invalidImport, undefined]) {
+          yield* refused({
+            original: orphan,
+            "migration:source": { ...source, instruction },
+            [importKey]: decision,
+            ["handover:approval:" + imported]: decision,
+            "handover:receipt:import": {
+              instruction,
+              fence: fence(1, "imported"),
+            },
+            "handover:receipt:1": {
+              instruction: pause,
+              fence: fence(2, "paused"),
+            },
+            "handover:receipt:2": {
+              instruction: restorePaused,
+              fence: fence(3, "restored"),
+            },
+            "handover:fence": fence(3, "restored"),
+          });
+        }
+        const displaced = "b".repeat(64);
+        yield* refused({
+          ["handover:execution:" + displaced]: {
+            ...invalidImport,
+            digest: displaced,
+          },
+        });
         const noAttempt = yield* read({ [confirm]: undefined }, 200);
         expect(
           yield* Effect.promise<unknown>(() => noAttempt.json()),

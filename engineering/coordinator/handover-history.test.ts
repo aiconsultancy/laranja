@@ -17,7 +17,7 @@ import {
 import { Target } from "./delivery.ts";
 import { Environment } from "./environment.ts";
 import { type HandoverApproval } from "./handover-approval.ts";
-import { JournalEntry, RecoveryReceipt } from "./journal.ts";
+import { Authority, JournalEntry, RecoveryReceipt } from "./journal.ts";
 import {
   access,
   agent,
@@ -94,6 +94,38 @@ test(
           expect(yield* site.snapshot).toEqual(saved);
           return response;
         });
+        const replaced = (decision: Approval) => ({
+          ...decision,
+          authority: {
+            ...decision.authority,
+            policyVersion: Authority.fields.policyVersion.make("changed"),
+          },
+        });
+        // The same version cannot return after another execution or
+        // attempt used its replacement, even if the windows overlap.
+        for (const patch of [
+          admit(replaced(stopped), 30, 40),
+          admit(replaced(opened), 50, 60),
+          {
+            [confirm]: undefined,
+            [other]: at(replaced(alternate), 70, 80),
+            [attempts]: {
+              fence: "v",
+              approvals: [
+                at(closed, 70, 80),
+                at(replaced(alternate), 70, 80),
+                at(closed, 71, 80),
+              ],
+            },
+            [original]: at(closed, 71, 80),
+          },
+          { ["handover:approval:" + paused]: at(replaced(stopped), 45, 50) },
+        ]) {
+          const denied = yield* read(patch, 409);
+          expect(yield* Effect.promise(() => denied.text())).toBe("");
+        }
+        // A single replacement between Import and Pause is feasible.
+        yield* read(admit(replaced(initial), 10, 20), 200);
         const good = yield* read({}, 200);
         expect(yield* Effect.promise<unknown>(() => good.json())).toMatchObject(
           {
@@ -232,6 +264,16 @@ test(
         const admission = yield* decodeRecord(
           storage["handover:execution:" + active],
         );
+        const rotated = {
+          ...admission,
+          authority: { ...admission.authority, policyVersion: "rotated" },
+        };
+        // A prior policy cannot come back for Request or Start.
+        const activateRotated = {
+          ["handover:execution:" + active]: rotated,
+          ["handover:approval:" + active]: rotated,
+        };
+        yield* check(activateRotated);
         const expired = {
           ...entry,
           authority: { ...entry.authority, expires: admission.approvedAt },
@@ -260,6 +302,7 @@ test(
           [start]: undefined,
           state: { ...base, _tag: "approved", approver: executing.approver },
         };
+        yield* check({ ...reserved, ...activateRotated });
         yield* check({ ...reserved, [approveKey]: approval });
         yield* check({
           ...approved,
@@ -408,38 +451,6 @@ test.each(["failed promotion", "healthy promotion", "failed rollback"])(
 );
 
 test(
-  "a first rollback can consume the imported recovery slot",
-  () =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { send } = yield* activateSite(site, host);
-        const { plan } = site.earlier;
-        if (!plan.evidence) return yield* Effect.die("Missing retained site");
-        const reserved = yield* Schema.decodeEffect(Target)({
-          scope,
-          operation: "immediate-recovery",
-          generation: site.applied.generation,
-          plan: { ...plan, id: plan.evidence },
-        });
-        yield* send(operator, "Rollback", reserved);
-        yield* send(operator, "Deliver", reserved);
-        const target = yield* Schema.decodeEffect(Target)({
-          ...reserved,
-          generation: reserved.generation + 1,
-        });
-        yield* site.put(scope + "/observation", {
-          observer,
-          target,
-          healthy: true,
-          observedAt: yield* Clock.currentTimeMillis,
-        });
-        yield* send(observer, "Observe", target);
-      }),
-    ),
-  30_000,
-);
-
-test(
   "a refresh may follow Start but must precede dispatch, and a second failure preserves the first recovery slot",
   () =>
     drill((site, host, keys) =>
@@ -566,9 +577,9 @@ test(
   30_000,
 );
 
-test(
-  "replacing identical rules permits refresh but cannot revive Start for dispatch",
-  () =>
+test.each([false, true])(
+  "replacing identical rules permits refresh but cannot revive Start for dispatch (prior rotation %s)",
+  (rotated) =>
     drill((site, host, keys) =>
       Effect.gen(function* () {
         const { active, live, send } = yield* deliverAfterActivate(site, host);
@@ -591,6 +602,7 @@ test(
         });
         yield* healthy;
         yield* send(observer, "Observe", live);
+        if (rotated) yield* configure(rules);
         yield* send(agent, "Request", target);
         yield* send(reviewer, "Approve", target);
         yield* send(runner, "Start", target);
@@ -625,12 +637,17 @@ test(
   30_000,
 );
 
-test.each([false, true])(
-  "rollback evidence must have been promoted before the intervening switch (after failure %s)",
-  (failed) =>
+test.each(["healthy", "failed", "imported slot", "consumed slot"])(
+  "rollback proof generations agree with the retained slots after a switch (%s)",
+  (scenario) =>
     drill((site, host, keys) =>
       Effect.gen(function* () {
-        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const failed = scenario === "failed" || scenario === "imported slot";
+        const imported = scenario === "imported slot";
+        const consumed = scenario === "consumed slot";
+        const { active, live, send } = yield* imported
+          ? activateSite(site, host)
+          : deliverAfterActivate(site, host);
         const observe = Effect.fnUntraced(function* (
           target: typeof Target.Type,
           healthy: boolean,
@@ -685,12 +702,50 @@ test.each([false, true])(
           expect(yield* Effect.promise(() => response.text())).toBe("");
           expect(yield* site.snapshot).toEqual(initial);
         });
-        yield* archive(site.candidate);
-        yield* observe(live, true);
-        const second = yield* advance(live, "second", true);
-        const applied = failed
-          ? yield* advance(second, "third", false)
+        const recover = Effect.fnUntraced(function* (
+          base: typeof Target.Type,
+          target: typeof Target.Type,
+          operation: string,
+        ) {
+          const { plan } = target;
+          if (!plan.evidence) return yield* Effect.die("Missing predecessor");
+          const reserved = yield* Schema.decodeEffect(Target)({
+            scope,
+            operation,
+            generation: base.generation,
+            plan: { ...plan, id: plan.evidence },
+          });
+          yield* send(operator, "Rollback", reserved);
+          return reserved;
+        });
+        const deliver = Effect.fnUntraced(function* (
+          reserved: typeof Target.Type,
+          healthy: boolean,
+        ) {
+          yield* send(operator, "Deliver", reserved);
+          const target = yield* Schema.decodeEffect(Target)({
+            ...reserved,
+            generation: reserved.generation + 1,
+          });
+          yield* observe(target, healthy);
+          return target;
+        });
+        if (!imported) {
+          yield* archive(site.candidate);
+          yield* observe(live, true);
+        }
+        const first = imported
+          ? yield* deliver(
+              yield* recover(site.applied, site.earlier, "immediate-recovery"),
+              true,
+            )
+          : live;
+        const second = yield* advance(first, "second", true);
+        const base = consumed
+          ? yield* deliver(yield* recover(second, first, "return"), true)
           : second;
+        const applied =
+          failed || consumed ? yield* advance(base, "third", false) : base;
         if (failed) {
           const { storage } = yield* site.snapshot;
           const state = yield* Schema.decodeUnknownEffect(
@@ -707,15 +762,11 @@ test.each([false, true])(
           yield* reject;
           yield* site.loadSnapshot(storage);
         }
-        const { plan } = failed ? second : live;
-        if (!plan.evidence) return yield* Effect.die("Missing predecessor");
-        const reserved = yield* Schema.decodeEffect(Target)({
-          scope,
-          operation: "recover",
-          generation: applied.generation,
-          plan: { ...plan, id: plan.evidence },
-        });
-        yield* send(operator, "Rollback", reserved);
+        const reserved = yield* recover(
+          applied,
+          failed ? second : first,
+          "recover",
+        );
         const { storage } = yield* site.snapshot;
         const key = "admit:" + reserved.operation;
         const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
@@ -725,9 +776,15 @@ test.each([false, true])(
         const { action } = input;
         if (action._tag !== "Rollback")
           return yield* Effect.die("Missing rollback");
-        expect(action.proof.generation + 2).toBe(reserved.generation);
+        expect(action.proof.generation + (consumed ? 4 : 2)).toBe(
+          reserved.generation,
+        );
         for (const generation of [
           site.state.generation - 1,
+          ...(failed ? [site.state.generation] : []),
+          ...(consumed
+            ? [reserved.generation - 3, reserved.generation - 2]
+            : []),
           reserved.generation - 1,
         ]) {
           const proof = { ...action.proof, generation };
@@ -741,20 +798,8 @@ test.each([false, true])(
           yield* reject;
         }
         yield* site.loadSnapshot(storage);
-        yield* send(operator, "Deliver", reserved);
-        const attempted = yield* Schema.decodeEffect(Target)({
-          ...reserved,
-          generation: reserved.generation + 1,
-        });
-        yield* observe(attempted, false);
-        if (!second.plan.evidence)
-          return yield* Effect.die("Missing live evidence");
-        const retry = yield* Schema.decodeEffect(Target)({
-          ...attempted,
-          operation: "retry",
-          plan: { ...second.plan, id: second.plan.evidence },
-        });
-        yield* send(operator, "Rollback", retry);
+        const attempted = yield* deliver(reserved, false);
+        const retry = yield* recover(attempted, base, "retry");
         const repeated = (yield* site.snapshot).storage;
         const name = "admit:" + retry.operation;
         const latest = yield* Schema.decodeUnknownEffect(JournalEntry)(
@@ -763,8 +808,7 @@ test.each([false, true])(
         const again = latest.input.action;
         if (again._tag !== "Rollback")
           return yield* Effect.die("Missing second rollback");
-        // Both dates fit the rollback window in isolation. Together the
-        // admissions fix the generation of the second site's proof.
+        // A retry cannot use an earlier proof for the same live release.
         const earlier = {
           ...again.proof,
           generation: again.proof.generation - 1,

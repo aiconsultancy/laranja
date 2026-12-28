@@ -6,13 +6,15 @@ import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
   alreadyLive,
+  Change,
+  Generation,
   Environment,
   rollbackPlan,
   Scope,
 } from "./environment.ts";
 import { approve, observe, request, start } from "./fixture.ts";
 import { accept, type Model } from "./prediction.ts";
-import { possibleSnapshot, snapshot } from "./snapshot.ts";
+import { possibleRollback, possibleSnapshot, snapshot } from "./snapshot.ts";
 
 const digest = (id: number) => id.toString(16).padStart(64, "0");
 const releases = [digest(1), digest(2), digest(3)];
@@ -103,6 +105,26 @@ test.each(["no evidence", "current only", "both sites"])(
                   ...base,
                   action: { _tag: "Rollback", artifactVerified: true, proof },
                 });
+                const fact = yield* Schema.decodeEffect(
+                  Change.fields.action.cases.Rollback.fields.proof,
+                )(proof);
+                const fits = (at = fact.generation) =>
+                  possibleRollback(original, executing, generation, {
+                    ...fact,
+                    generation: at,
+                  });
+                expect(fits()).toBe(true);
+                if (state.failed && fact.generation >= original.generation) {
+                  if (
+                    state.previous &&
+                    state.previous.evidence !== original.currentEvidence
+                  )
+                    expect(fits(Generation.make(original.generation))).toBe(
+                      false,
+                    );
+                  if (!state.previous && original.currentEvidence)
+                    expect(fits(Generation.make(generation - 3))).toBe(false);
+                }
               } else {
                 const reserved = yield* accept(state, {
                   ...request,

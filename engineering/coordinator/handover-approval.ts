@@ -12,6 +12,8 @@ import {
   current,
   deny,
   type Session,
+  policyUse,
+  type PolicyUse,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Scope } from "./environment.ts";
@@ -143,9 +145,76 @@ export function decisionWindow(
     approval,
     through: Math.min(through, latest.approvedAt),
     exact: executed,
+    renewal: latest,
   };
 }
-type Decision = NonNullable<ReturnType<typeof decisionWindow>>;
+export type Decision = NonNullable<ReturnType<typeof decisionWindow>>;
+type Version = PolicyUse["policyVersion"];
+export const decisionUse = ({ approval, through }: Decision) =>
+  policyUse(approval.authority, approval.approvedAt, through);
+
+// Each policy version names a single write of the scoped rules object.
+// If two retained uses need the same version, that version must have
+// remained current between them. Earlier Import stagings may be unordered.
+export function orderedPolicies(
+  sequence: readonly PolicyUse[],
+  imports: readonly Decision[],
+  transitions: readonly Decision[],
+) {
+  const versions = new Set<Version>();
+  let earliest = 0;
+  let previous: Version | undefined;
+  for (const { policyVersion, from, through } of sequence) {
+    earliest = Math.max(earliest, from);
+    if (earliest > through) return false;
+    if (previous === policyVersion) continue;
+    if (versions.has(policyVersion)) return false;
+    versions.add(policyVersion);
+    previous = policyVersion;
+  }
+
+  // The earliest deadline and latest lower bound for each version
+  // delimit the period where no other version could have intervened.
+  const ranges = new Map<Version, { first: number; last: number }>();
+  const record = ({ policyVersion, from, through }: PolicyUse) => {
+    const prior = ranges.get(policyVersion);
+    ranges.set(policyVersion, {
+      first: Math.min(through, prior?.first ?? through),
+      last: Math.max(from, prior?.last ?? from),
+    });
+  };
+  for (const step of sequence) record(step);
+  // An order may be approved early. A later renewal can also establish
+  // when the policy changed, even if it did not admit another write.
+  for (const { approval, renewal } of [...imports, ...transitions]) {
+    record(policyUse(approval.authority, approval.approvedAt));
+    if (renewal) record(policyUse(renewal.authority, renewal.approvedAt));
+  }
+  const spans = [...ranges.values()]
+    .filter(({ first, last }) => first <= last)
+    .sort((a, b) => a.first - b.first || a.last - b.last);
+  let end = 0;
+  for (const span of spans) {
+    if (span.first < end) return false;
+    end = span.last;
+  }
+
+  // Every earlier staging preceded the matching final Import. Its rules
+  // can only overlap the ordered steps at the very first version.
+  let since = 0;
+  for (const { approval } of imports) {
+    const version = approval.authority.policyVersion;
+    if (version === sequence[0]?.policyVersion) continue;
+    if (versions.has(version)) return false;
+    since = Math.max(since, ranges.get(version)?.last ?? 0);
+  }
+  for (const version of versions) {
+    const span = ranges.get(version);
+    if (!span || since > span.first) return false;
+    since = Math.max(since, span.last);
+  }
+  return true;
+}
 
 // Only one order can commit Restore. A different digest used for the R2
 // write must have no execution record of its own, even a malformed one.

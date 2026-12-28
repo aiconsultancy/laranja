@@ -25,6 +25,7 @@ import {
 } from "./journal.ts";
 import { Delegation, Rules, active, grant } from "./permissions.ts";
 import { verifyCandidate, verifyRetained } from "./proof.ts";
+import { possibleRollback } from "./snapshot.ts";
 
 export const Intent = Schema.Struct({
   action: Schema.Literals([
@@ -334,12 +335,20 @@ export function unobserved(kv: Reader, target: typeof Target.Type) {
 }
 
 type State = typeof Environment.definition.state.Type;
-type Version = typeof Authority.Type.policyVersion;
-type Admission = {
-  through: number;
-  versions: readonly Version[];
-  resumedAt?: number;
+// A retained decision fixes either an exact use time or a window.
+// Unknown admission times still have to fit before the grant expires.
+export type PolicyUse = {
+  readonly policyVersion: typeof Authority.Type.policyVersion;
+  readonly from: number;
+  readonly through: number;
 };
+export function policyUse(
+  { policyVersion }: typeof Authority.Type,
+  from: number,
+  through = from,
+): PolicyUse {
+  return { policyVersion, from, through };
+}
 type Open = Exclude<State, { _tag: "idle" }>;
 type Phase =
   | Open
@@ -449,7 +458,7 @@ function rollbackWindow(
   entry: NonNullable<ReturnType<typeof executionEntry>>,
   through: number,
   original: typeof Pilot.Type,
-): Admission | undefined {
+): PolicyUse[] | undefined {
   const { action, actor, generation } = entry.input;
   const recovery = rollbackRecovery(kv, target);
   if (
@@ -467,37 +476,14 @@ function rollbackWindow(
         recovery.recordedAt >= recovery.authority.expires))
   )
     return;
-  // Import checked both immutable evidence objects before staging.
-  // A later proof needed a promotion and another switch to make the
-  // promoted site eligible for recovery.
   const { proof } = action;
-  if (
-    proof.id === original.currentEvidence ||
-    proof.id === original.previousEvidence
-  ) {
-    const release =
-      proof.id === original.currentEvidence
-        ? original.current
-        : original.previous;
-    if (
-      !original.currentEvidence ||
-      proof.release !== release ||
-      proof.generation >= original.generation
-    )
-      return;
-  } else if (
-    proof.generation < original.generation ||
-    proof.generation > generation - 2 ||
-    (original.currentEvidence &&
-      proof.release === original.current &&
-      proof.generation <= original.generation)
-  )
-    return;
+  const retained = phase._tag === "settled" ? phase.state : phase;
+  if (!possibleRollback(original, retained, generation, proof)) return;
   if (phase._tag === "recovering") {
-    const retained = rollbackPlan({ ...phase, _tag: "idle" });
+    const plan = rollbackPlan({ ...phase, _tag: "idle" });
     if (
-      !retained ||
-      !samePlan(retained, target.plan) ||
+      !plan ||
+      !samePlan(plan, target.plan) ||
       phase.verifier !== action.proof.verifier
     )
       return;
@@ -518,16 +504,15 @@ function rollbackWindow(
         return;
     }
   }
-  return {
-    through: Math.min(
-      entry.authority.expires - 1,
-      recovery?.recordedAt ?? through,
+  const steps = [
+    policyUse(
+      entry.authority,
+      0,
+      Math.min(entry.authority.expires - 1, through),
     ),
-    ...(recovery ? { resumedAt: recovery.recordedAt } : {}),
-    versions: recovery
-      ? [entry.authority.policyVersion, recovery.authority.policyVersion]
-      : [entry.authority.policyVersion],
-  };
+  ];
+  if (recovery) steps.push(policyUse(recovery.authority, recovery.recordedAt));
+  return steps;
 }
 
 // The applied operation and any open successor share these admission
@@ -539,7 +524,7 @@ function admissionWindow(
   phase: Phase,
   through: number,
   original: typeof Pilot.Type,
-): Admission | undefined {
+): PolicyUse[] | undefined {
   if (
     target.plan.kind !== "static" ||
     kv.get(journalKey("Cancel", target.operation)) !== undefined
@@ -553,9 +538,7 @@ function admissionWindow(
     )
       return;
     const window = promotionWindow(kv, target, phase, original);
-    return (
-      window && { through: window.through, versions: [window.policyVersion] }
-    );
+    return window && [{ ...window, from: 0 }];
   }
   const entry = executionEntry(kv, target);
   if (!entry || entry.authority.delegation) return;
@@ -588,10 +571,7 @@ function admissionWindow(
     actor,
   );
   if (!window || window.policyVersion !== entry.authority.policyVersion) return;
-  return {
-    through: Math.min(latest, window.through),
-    versions: [window.policyVersion],
-  };
+  return [policyUse(entry.authority, 0, Math.min(latest, window.through))];
 }
 
 export function openWindow(
@@ -599,22 +579,10 @@ export function openWindow(
   state: State,
   through: number,
   original: typeof Pilot.Type,
-): Admission | undefined {
-  if (state._tag === "idle") return { through, versions: [] };
+): PolicyUse[] | undefined {
+  if (state._tag === "idle") return [];
   if (!unobserved(kv, state)) return;
   return admissionWindow(kv, state, state, through, original);
-}
-
-// Each version names one write of the scoped rules object. Replacing
-// the rules, even with identical bytes, cannot restore an older version.
-export function orderedPolicies(versions: readonly Version[]) {
-  const seen = new Set<Version>();
-  for (const [i, version] of versions.entries()) {
-    if (versions[i - 1] === version) continue;
-    if (seen.has(version)) return false;
-    seen.add(version);
-  }
-  return true;
 }
 
 const decodeRecovery = Schema.decodeUnknownOption(RecoveryReceipt, {
@@ -627,7 +595,7 @@ export function reconciliation(
   now: number,
 ) {
   const value = kv.get(reconcileKey(target));
-  if (value === undefined) return { at: since, versions: [] };
+  if (value === undefined) return { at: since, steps: [] };
   const saved = Option.getOrUndefined(decodeRecovery(value));
   if (
     saved &&
@@ -640,7 +608,7 @@ export function reconciliation(
   )
     return {
       at: saved.acknowledgedAt,
-      versions: [saved.authority.policyVersion],
+      steps: [policyUse(saved.authority, saved.acknowledgedAt)],
     };
   return undefined;
 }
@@ -677,19 +645,15 @@ export function inspectedObservation(
     original,
   );
   if (!admission) return;
+  const observation = ({ authority, observedAt }: typeof first) =>
+    policyUse(
+      authority,
+      Math.max(observedAt, settledAfter),
+      Math.min(observedAt + 30_000, authority.expires - 1),
+    );
   return {
-    activatedBy: admission.through,
-    versions: [
-      ...admission.versions,
-      ...reconciled.versions,
-      first.authority.policyVersion,
-    ],
-    refresh: first === latest ? [] : [latest.authority.policyVersion],
-    refreshThrough: Math.min(
-      latest.observedAt + 30_000,
-      latest.authority.expires - 1,
-    ),
-    settledAfter,
+    steps: [...admission, ...reconciled.steps, observation(first)],
+    refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
     healthy: first.healthy,
   };
