@@ -11,7 +11,7 @@ const Contribution = Schema.Struct({
   revision: Revision,
   paths: Schema.NonEmptyArray(ServiceRoot).check(Schema.isMaxLength(64)),
 });
-const Inputs = Schema.Struct({
+export const Inputs = Schema.Struct({
   pin: CandidatePin,
   contributions: Schema.NonEmptyArray(Contribution).check(
     Schema.isMaxLength(16),

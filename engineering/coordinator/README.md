@@ -39,6 +39,14 @@ Both commands recheck the same current rights as the historical read. The coordi
 
 Before hosting, bind the command to the authenticated request body, require POST, enforce same-origin and request-forgery checks for browser requests, and keep the result private and uncached. This local exercise covers no outbound sender, retry scheduler or escalation.
 
+## External CI handover offline
+
+Run `bun test ./external-handover.test.ts` here. A signed service submits a static preview report and the original HTML and CSS bundle. The host fixes the project, service, workflow, run and attempt. It admits external delivery only with the previous trigger disabled. The configured service must be a current member with no team grants. Its registration permits only this handover. Runners and designated verifiers are ineligible. The rehearsal compares the report with a separate completed-run record, recomputes the tested inputs from pinned trees and checks the exact bundle digest. The report must include exactly one result per registered check, in the same order as the independent record. A pass requires every check to pass, at least one passing test, no failures and no skips. A failed report still requires a complete bundle and all check results. This trial cannot record a failure before a bundle exists.
+
+Each retry repeats the checks. The local SQLite transaction rechecks the current binding and session, records the report once and rejects conflicting reuse. Reserve run numbers per destination across producer changes. A different producer cannot reclaim the same run and attempt. No builder is invoked. The receipt grants no selection, integration or release authority. It does not archive the bundle.
+
+Before wiring a route, limit request sizes, isolate storage by destination and authenticate the provider independently. Independently attest the revision, tested inputs, artefact digest and check results under the approved workflow. Never fill gaps from the upload or binding. Version the receipt and input digest format before connecting producers. Confirm the previous trigger has actually stopped and verify fresh refs and authorised trees for every repository. Keep the active binding and grant changes serialised with intake. The fixtures simulate those provider and host responsibilities.
+
 ## Static restart rehearsal
 
 Run `bun test binding.test.ts restart.test.ts` here after both frozen installs. The [harness](runtime.ts) builds the Worker, addresses an object by its full environment name, disposes the runtime and opens a new one against the same directory. It only restarts between completed calls. The [binding test](binding.test.ts) checks the original pointer and refuses a different seed. The [histories](restart.test.ts) compare settled decisions with the shared static service, including a lost observation and a stale callback.
