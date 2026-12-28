@@ -55,7 +55,23 @@ export type OwnerContract = [
 const immediate = (store: Store): typeof OwnerControl.Service.store => ({
   get: (key) => store.get(key),
   submitNow: (key, value, etag) => ({
-    completion: store.put(key, value, { onlyIf: { etagMatches: etag } }),
+    completion: store
+      .put(key, value, { onlyIf: { etagMatches: etag } })
+      .then((result) => {
+        if (
+          result === null ||
+          (result instanceof Response && result.status === 412)
+        )
+          return "conflict";
+        if (
+          result &&
+          typeof result === "object" &&
+          Object.getPrototypeOf(result) === Object.prototype &&
+          Object.keys(result).length === 0
+        )
+          return "applied";
+        throw new Error("unknown outcome");
+      }),
   }),
 });
 const bootstrap = Effect.fnUntraced(function* () {
@@ -549,6 +565,10 @@ test("operator revocation requires the matching open invitation and installed ta
       const { store, values, reservation, operator, pending } =
         yield* TestClock.withLive(bootstrap());
       const revoke = revokeFirstOwnerInvitation;
+      yield* TestClock.setTime((reservation.openedAt - 1) * 1000);
+      expect(
+        (yield* Effect.flip(revoke.pipe(Effect.provide(operator())))).reason,
+      ).toBe("denied");
       yield* TestClock.setTime((reservation.openedAt + 1) * 1000);
       for (const setup of [
         operator(store, { ...reservation, ownerPrincipal: "user:another" }),
@@ -562,13 +582,11 @@ test("operator revocation requires the matching open invitation and installed ta
           (yield* Effect.flip(revoke.pipe(Effect.provide(setup)))).reason,
         ).toBe("conflict");
       }
-      for (const when of [reservation.openedAt - 1, reservation.expiresAt]) {
-        yield* TestClock.setTime(when * 1000);
-        expect(
-          (yield* Effect.flip(revoke.pipe(Effect.provide(operator())))).reason,
-        ).toBe("denied");
-        expect(values.get(firstOwnerKey)).toBe(pending);
-      }
+      yield* TestClock.setTime(reservation.expiresAt * 1000);
+      expect(
+        (yield* Effect.flip(revoke.pipe(Effect.provide(operator())))).reason,
+      ).toBe("denied");
+      expect(values.get(firstOwnerKey)).toBe(pending);
     }).pipe(Effect.provide(TestClock.layer())),
   ));
 
@@ -946,6 +964,37 @@ test("a second change within the window refuses dispatch and retains the greates
         expect(failure.reason).toBe("denied");
         expect(writes).toBe(0);
         expect(journal.get(firstOwnerKey)).toBe(now + 10 + Math.max(0, delta));
+      }
+    }),
+  ));
+
+test("an identical competing revocation cannot turn a failed or uncertain acknowledgement into success", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const [status, reason] of [
+        [412, "conflict"],
+        [500, "unavailable"],
+      ] as const) {
+        const { store, operator, reservation, complete } = yield* bootstrap();
+        const competing = () =>
+          revokeFirstOwnerInvitation.pipe(
+            Effect.provide(operator()),
+            Effect.orDie,
+            Effect.as(complete),
+          );
+        const losing: Store = {
+          ...store,
+          put: () => Promise.resolve(new Response(null, { status })),
+        };
+        const result = yield* Effect.flip(
+          revokeFirstOwnerInvitation.pipe(
+            Effect.provide(operator(losing, reservation, competing)),
+          ),
+        );
+        expect(result.reason).toBe(reason);
+        expect(
+          yield* operatorInvitationRecord.pipe(Effect.provide(operator())),
+        ).toBe("revoked");
       }
     }),
   ));

@@ -129,12 +129,14 @@ const trustedNow = Effect.gen(function* () {
 // Submit exactly once before returning. No deferred submission or internal
 // retry. Only the result can be asynchronous. A generic Store does not
 // guarantee this, so the operator must supply a dedicated adapter.
+// Resolve only on confirmed application or a failed ETag precondition.
+// Reject transport errors, unexpected responses and ambiguous outcomes.
 interface InvitationStore extends Pick<Store, "get"> {
   submitNow(
     key: string,
     value: string,
     etag: string,
-  ): { readonly completion: Promise<unknown> };
+  ): { readonly completion: Promise<"applied" | "conflict"> };
 }
 
 // The installer owns this dedicated store and the independent reservation.
@@ -291,27 +293,33 @@ const commit = Effect.fnUntraced(function* (
     return yield* unavailable();
   const result = yield* Effect.tryPromise({
     try: () =>
-      time.exclusive((advance) => {
-        const dispatch = observe(advance, clock.currentTimeMillisUnsafe());
-        if (typeof dispatch !== "number") return Promise.resolve(dispatch);
-        if (dispatch < window.start || dispatch >= window.end)
-          return Promise.resolve(denied());
-        // Durable advancement can be slow. A changed second needs a fresh
-        // attempt. Retain the later observation even when refusing dispatch.
-        const current = clock.currentTimeMillisUnsafe();
-        if (Math.floor(current / 1000) !== dispatch) {
-          const updated = observe(advance, current);
-          return Promise.resolve(
-            typeof updated === "number" ? denied() : updated,
-          );
-        }
-        return store.submitNow(firstOwnerKey, bytes, etag).completion;
-      }),
+      time.exclusive<Promise<"applied" | "conflict" | OwnerClaimError>>(
+        (advance) => {
+          const dispatch = observe(advance, clock.currentTimeMillisUnsafe());
+          if (typeof dispatch !== "number") return Promise.resolve(dispatch);
+          if (dispatch < window.start || dispatch >= window.end)
+            return Promise.resolve(denied());
+          // Durable advancement can be slow. A changed second needs a fresh
+          // attempt. Retain the later observation even when refusing dispatch.
+          const current = clock.currentTimeMillisUnsafe();
+          if (Math.floor(current / 1000) !== dispatch) {
+            const updated = observe(advance, current);
+            return Promise.resolve(
+              typeof updated === "number" ? denied() : updated,
+            );
+          }
+          // Observe late rejection even if releasing the lock throws.
+          return store
+            .submitNow(firstOwnerKey, bytes, etag)
+            .completion.catch(unavailable);
+        },
+      ),
     catch: unavailable,
   });
-  if (Schema.is(OwnerClaimError)(result)) return yield* result;
-  if (result === null) return yield* conflict();
-  if (typeof result !== "object") return yield* unavailable();
+  if (typeof result !== "string" && Schema.is(OwnerClaimError)(result))
+    return yield* result;
+  if (result === "conflict") return yield* conflict();
+  if (result !== "applied") return yield* unavailable();
   const confirmed = yield* read(store);
   if (!Schema.toEquivalence(OwnerRecord)(decision, confirmed.saved))
     return yield* unavailable();
