@@ -84,14 +84,42 @@ export const recordExecution = (
 export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
   Option.getOrUndefined(decodeApproval(kv.get(executionKey(digest))));
 
+// Inspect the grant at the recorded decision time. Expiry since then must
+// not erase valid historical evidence.
+export function validDecision({
+  order: {
+    operator,
+    approval: { requester, approver },
+  },
+  authority,
+  approvedAt,
+}: typeof HandoverApproval.Type) {
+  return (
+    approvedAt < authority.expires &&
+    !authority.delegation &&
+    human(operator) &&
+    human(requester) &&
+    human(approver) &&
+    approver !== requester &&
+    approver !== operator
+  );
+}
+
+// Only one order can commit Restore. A different digest used for the R2
+// write must have no execution record of its own, even a malformed one.
+export const hasExecution = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
+  kv.get(executionKey(digest)) !== undefined;
+
 // Readback requires the order that actually committed the SQLite transition.
 // Its historical approval need not still authorise writes.
 export function committedApproval(
   kv: ReadStore,
-  { digest, order }: CheckedOrder,
+  { digest, order }: Pick<CheckedOrder, "digest" | "order">,
 ) {
   const saved = executedBy(kv, digest);
-  return saved?.digest === digest && sameOrder(saved.order, order)
+  return saved?.digest === digest &&
+    sameOrder(saved.order, order) &&
+    validDecision(saved)
     ? saved
     : undefined;
 }

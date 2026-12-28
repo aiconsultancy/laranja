@@ -4,7 +4,12 @@ import { Effect, Option, Schema } from "effect";
 import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { HandoverApproval, type ReadStore } from "./handover-approval.ts";
+import {
+  HandoverApproval,
+  hasExecution,
+  validDecision,
+  type ReadStore,
+} from "./handover-approval.ts";
 import { HandoverInstruction } from "./handover.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
@@ -54,9 +59,12 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   // A renewed approval can change time, and a backup can have a different
   // order. One digest must always identify the same complete order.
   const orders = new Map([[execution.digest, execution.order]]);
-  const matches = ({ digest, order }: Approval) => {
+  const matches = (approval: Approval) => {
+    if (!validDecision(approval)) return false;
+    const { digest, order } = approval;
     const known = orders.get(digest);
     if (known) return sameOrder(known, order);
+    if (hasExecution(kv, digest)) return false;
     orders.set(digest, order);
     return (
       sameInstruction(order.instruction, execution.order.instruction) &&
@@ -76,11 +84,10 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   const { fence, approvals } = attempts;
   if (!fence || !approvals.length || !approvals.every(matches))
     return yield* Effect.fail(conflict());
-  return {
-    _tag: "Unconfirmed",
-    fence,
-    stamps: approvals.map(stampOf),
-  } as const;
+  const stamps = approvals.map(stampOf);
+  if (new Set(stamps).size !== stamps.length)
+    return yield* Effect.fail(conflict());
+  return { _tag: "Unconfirmed", fence, stamps } as const;
 });
 
 // Import accepts canonical pilot bytes. A trailing newline on restoration also

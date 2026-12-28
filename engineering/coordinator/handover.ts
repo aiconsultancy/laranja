@@ -172,7 +172,7 @@ function follows(
 }
 
 // A historical receipt needs an unbroken path to today's gate. Walk only
-// the four possible slots, even if a damaged record claims a later epoch.
+// the four possible slots plus a guard for a step after terminal epoch 4.
 export function transitionReceipt(
   kv: Pick<Store, "get">,
   instruction: Exclude<typeof HandoverInstruction.Type, { _tag: "Import" }>,
@@ -195,7 +195,7 @@ export function transitionReceipt(
   )
     return undefined;
   let match: typeof Receipt.Type | undefined;
-  for (const epoch of [1, 2, 3]) {
+  for (const epoch of [1, 2, 3, 4]) {
     const saved = kv.get(receiptKey(Epoch.make(epoch)));
     if (saved === undefined) continue;
     const receipt = Option.getOrUndefined(decodeReceipt(saved));

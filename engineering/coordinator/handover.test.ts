@@ -231,6 +231,31 @@ test("historical receipts require a continuous legal history through the current
   expect(transitionReceipt(kv, restore)).toBeUndefined();
 });
 
+test("inspection rejects impossible pointer changes and extra receipts after Restore", () => {
+  const kv = imported();
+  expect(handover(kv, pause).ok).toBe(true);
+  expect(handover(kv, activate).ok).toBe(true);
+  const inject = (
+    step: typeof activate | typeof restore,
+    phase: string,
+    pointer: typeof legacy,
+  ) => {
+    const fence = { scope, phase, pointer, epoch: step.epoch + 1 };
+    kv.put("handover:receipt:" + step.epoch, { instruction: step, fence });
+    kv.put("handover:fence", fence);
+  };
+  inject(activate, "active", verified);
+  expect(transitionReceipt(kv, activate)).toBeUndefined();
+  inject(activate, "active", legacy);
+  expect(handover(kv, restore).ok).toBe(true);
+  inject(restore, "restored", { ...legacy, previous: null });
+  expect(transitionReceipt(kv, restore)).toBeUndefined();
+  inject(restore, "restored", verified);
+  expect(transitionReceipt(kv, restore)).toBeDefined();
+  kv.put("handover:receipt:4", kv.get("handover:receipt:3"));
+  expect(transitionReceipt(kv, restore)).toBeUndefined();
+});
+
 test("pause and restore wait for idle state and a reconciled verified switch", () => {
   const kv = imported();
   const idle = snapshot(scope, legacy);
