@@ -144,8 +144,8 @@ function changePhase(
   return undefined;
 }
 
-const receiptKey = (slot: "import" | typeof Epoch.Type) =>
-  "handover:receipt:" + slot;
+const receiptPrefix = "handover:receipt:";
+const receiptKey = (slot: "import" | typeof Epoch.Type) => receiptPrefix + slot;
 const receiptSlot = (instruction: typeof HandoverInstruction.Type) =>
   receiptKey(instruction._tag === "Import" ? "import" : instruction.epoch);
 
@@ -171,15 +171,21 @@ function follows(
   );
 }
 
-// A historical receipt needs an unbroken path to today's gate. Walk only
-// the four possible slots plus a guard for a step after terminal epoch 4.
+export interface InspectionStore {
+  get(key: string): unknown;
+  list(options: { prefix: string; limit: number }): Iterable<[string, unknown]>;
+}
+
+// Four slots at most. Fetch a fifth to catch truncation and account for
+// every key, including gaps and orphan receipts outside the legal range.
 export function transitionReceipts(
-  kv: Pick<Store, "get">,
+  kv: InspectionStore,
   expectedScope: typeof Scope.Type,
 ) {
   const current = readFence(kv);
+  const slots = new Map(kv.list({ prefix: receiptPrefix, limit: 5 }));
   const start = Option.getOrUndefined(
-    decodeReceipt(kv.get(receiptKey("import"))),
+    decodeReceipt(slots.get(receiptKey("import"))),
   );
   if (!current || start?.instruction._tag !== "Import") return undefined;
   const { scope, original, expected } = start.instruction;
@@ -198,8 +204,8 @@ export function transitionReceipts(
   )
     return undefined;
   const receipts: (typeof Receipt.Type)[] = [];
-  for (const epoch of [1, 2, 3, 4]) {
-    const saved = kv.get(receiptKey(Epoch.make(epoch)));
+  for (const epoch of [1, 2, 3]) {
+    const saved = slots.get(receiptKey(Epoch.make(epoch)));
     if (saved === undefined) continue;
     const receipt = Option.getOrUndefined(decodeReceipt(saved));
     if (!receipt || previous.epoch !== epoch || !follows(previous, receipt))
@@ -207,14 +213,15 @@ export function transitionReceipts(
     receipts.push(receipt);
     previous = receipt.fence;
   }
-  if (!sameFence(previous, current)) return undefined;
+  if (slots.size !== receipts.length + 1 || !sameFence(previous, current))
+    return undefined;
   // A paused or restored gate freezes the coordinator. Compare even the
   // previous release and its evidence against the saved coordinator state.
   if (current.phase !== "active") {
     const pointer = idlePointer(kv, scope);
     if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
   }
-  return receipts;
+  return { instruction: start.instruction, receipts };
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.

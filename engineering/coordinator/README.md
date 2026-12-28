@@ -304,13 +304,20 @@ somebody other than the person who makes it.
 4. Write that pointer as compact JSON followed by one newline, with `If-Match`
    set to the current fence’s ETag. If R2 refuses, stop.
 
-Before a live Pause, retain the exact bytes and digest of each order before
-replacing it, including any backup orders. Choose and rehearse a tool that
-sends `If-Match` for these conditional writes.
-
-Before a live Pause, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
+**Before a live Pause**, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
 through a reviewed private binding. Keep the executable relay closed during
-inspection.
+inspection. Choose and rehearse a tool that sends `If-Match` for conditional
+writes. Retain the exact bytes and digest of each order before replacing it,
+including any backup orders. Save the R2 `release` bytes, version, ETag and
+any approval stamp before Pause and immediately before and after each later
+replacement. Recheck after a lost reply. Keep these records independently.
+
+An older Import may have staged the source before execution records existed.
+Retain the [Import status](#check-an-uncertain-import), the original order
+and the matching R2 and provider evidence before Pause. Status alone cannot
+prove who staged the source. If the history is uncertain, leave the pilot
+in control and escalate. Never repeat an uncertain Import or rewrite its
+record to fill the gap.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that
@@ -324,7 +331,8 @@ the first approver is unavailable, store a new order that names the backup.
 Without an approver, a paused installation cannot use this route to restore.
 
 An older order without `approval` can only be inspected with the Import check
-below. Nobody can approve or run it. Issue a new order to run that step.
+below. Nobody can approve or run it. Resolve its outcome before issuing
+any new order.
 
 The coordinator compares identities. Before granting roles, confirm that the
 operator, requester and approver accounts belong to the people you expect.
@@ -356,8 +364,14 @@ again before returning. It neither needs nor renews an approval.
 Compare the returned order digest, approval time, instruction, epoch, phase
 and pointer with your records. Pause and Activate receipts may be historical.
 The coordinator checks the chain of SQLite receipts up to the current gate.
-Inspection refuses ambiguous or incomplete histories and more than 64
-execution records, including earlier Import stagings.
+A 200 requires a matching Import execution. With no Import executions, a
+legacy staging and a lost record look alike. Only if all other checks pass,
+a 409 with `"importExecution": "unverified"` includes the checked **later**
+receipt and any Restore evidence. Keep writes on hold and reconcile those
+records with the retained pre-Pause evidence. This response cannot establish
+Import provenance. Other conflicts, including contradictory records or more
+than 64 executions including earlier Import stagings, return no receipt.
+
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the
 fence looks unchanged. Account for outstanding writes and check R2 separately.

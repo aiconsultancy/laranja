@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import {
   activate,
@@ -16,7 +16,7 @@ import {
   type Site,
 } from "./approval-site-fixture.ts";
 import { committedApprovals, validDecision } from "./handover-approval.ts";
-import { transitionReceipts } from "./handover.ts";
+import { transitionReceipts, type InspectionStore } from "./handover.ts";
 import { reopeningRecord } from "./reopening.ts";
 import {
   agent,
@@ -26,6 +26,14 @@ import {
   runner,
   scope,
 } from "./signed-fixture.ts";
+
+const stored = (values: Map<string, unknown>): InspectionStore => ({
+  get: (key) => values.get(key),
+  list: ({ prefix, limit }) =>
+    Array.from(values)
+      .filter(([key]) => key.startsWith(prefix))
+      .slice(0, limit),
+});
 
 const inspect = Effect.fnUntraced(function* (
   site: Site,
@@ -151,9 +159,13 @@ test(
         if (instruction._tag !== "Restore")
           return yield* Effect.die("Missing Restore");
         const values = new Map(Object.entries(after.storage));
-        expect(transitionReceipts(values, instruction.scope)).toBeDefined();
+        expect(
+          transitionReceipts(stored(values), instruction.scope),
+        ).toBeDefined();
         values.set("handover:fence", paused.storage["handover:fence"]);
-        expect(transitionReceipts(values, instruction.scope)).toBeUndefined();
+        expect(
+          transitionReceipts(stored(values), instruction.scope),
+        ).toBeUndefined();
         const records = new Map<string, unknown>();
         const now = approval.approvedAt + 1;
         const refused = Effect.gen(function* () {
@@ -225,7 +237,7 @@ test(
   () =>
     drill((site) =>
       Effect.gen(function* () {
-        const imported = yield* site.importPilot;
+        yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
         const active = yield* site.run(activate, {
           epoch: 3,
@@ -243,13 +255,7 @@ test(
         const records = new Map(Object.entries(snapshot.storage));
         const now = yield* Clock.currentTimeMillis;
         const read = () =>
-          committedApprovals(
-            Array.from(records).filter(([name]) =>
-              name.startsWith("handover:execution:"),
-            ),
-            committed,
-            now,
-          )?.execution;
+          committedApprovals(stored(records), committed, now)?.execution;
         const confirm = "handover:reopening";
         const attempts = "handover:reopening-attempts";
         const refused = Effect.gen(function* () {
@@ -364,15 +370,6 @@ test(
         records.set(key, committed);
         records.set(attempts, { fence: "v", approvals: [winning, winning] });
         yield* refused;
-
-        // Only Import can stage more than once. Reject a partial scan.
-        const staged = yield* decodeRecord(execution(snapshot, imported));
-        for (let i = 0; i < 61; i++) {
-          const digest = i.toString(16).padStart(64, "0");
-          records.set("handover:execution:" + digest, { ...staged, digest });
-          if (i === 59) expect(read()).toEqual(committed);
-        }
-        expect(read()).toBeUndefined();
       }),
     ),
   30_000,
@@ -398,6 +395,142 @@ test.each([
         expect(after.storage).toEqual(before.storage);
         expect(after.provider).toEqual(before.provider);
         expect(after.store).toEqual(before.store);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "signed inspection reconciles staged Import, all SQLite keys and retained renewals before returning evidence",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const imported = yield* site.importPilot;
+        const paused = yield* site.run(pause, site.paused);
+        const pin = yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
+        yield* site.pinReceipt(restorePaused);
+        const before = yield* site.snapshot;
+        const staged = yield* decodeRecord(execution(before, imported));
+        const committed = yield* decodeRecord(execution(before, pin));
+        const importKey = "handover:execution:" + imported;
+        const latestKey = "handover:approval:" + pin;
+        const confirm = "handover:reopening";
+        const source = {
+          instruction: site.importOrder,
+          target: site.earlier,
+          etag: site.firstEtag,
+          version: site.firstVersion,
+        };
+        expect(before.storage["migration:source"]).toEqual(source);
+        // Every read goes through the real signed route. The disposable fixture
+        // loads a copy of the snapshot before that read, outside the handler.
+        const read = Effect.fnUntraced(function* (
+          changes: Record<string, unknown>,
+          status: number,
+        ) {
+          const loaded = yield* host.request(
+            scope,
+            new Request("https://coordinator.test/fixture-snapshot", {
+              method: "PUT",
+              body: yield* Schema.encodeEffect(
+                Schema.fromJsonString(Schema.Unknown),
+              )({ ...before.storage, ...changes }),
+            }),
+          );
+          expect(loaded.status).toBe(200);
+          const initial = yield* site.snapshot;
+          const response = yield* site.readReceipt(operator, pin);
+          expect(response.status).toBe(status);
+          expect(response.headers.get("Cache-Control")).toBe("no-store");
+          expect(yield* site.snapshot).toEqual(initial);
+          return response;
+        });
+        const refused = Effect.fnUntraced(function* (
+          changes: Record<string, unknown>,
+        ) {
+          const response = yield* read(changes, 409);
+          expect(yield* Effect.promise(() => response.text())).toBe("");
+        });
+        const partial = yield* read(
+          {
+            [importKey]: undefined,
+            ["handover:approval:" + imported]: undefined,
+          },
+          409,
+        );
+        expect(yield* Effect.promise<unknown>(() => partial.json())).toEqual({
+          importExecution: "unverified",
+          order: pin,
+          approvedAt: committed.approvedAt,
+          receipt: before.storage["handover:receipt:2"],
+          reopening: {
+            _tag: "Confirmed",
+            stamp: pin + ":" + committed.approvedAt,
+          },
+        });
+        const noAttempt = yield* read({ [confirm]: undefined }, 200);
+        expect(
+          yield* Effect.promise<unknown>(() => noAttempt.json()),
+        ).toMatchObject({
+          reopening: { _tag: "NoRecord" },
+        });
+        const other = { ...site.earlier, operation: "other" };
+        const previous = { ...site.first, previous: site.applied.plan.release };
+        const changed = {
+          ...site.importOrder,
+          original: previous,
+          expected: previous,
+        };
+        const renewed = { ...committed, approvedAt: committed.approvedAt + 1 };
+        const contradictory = {
+          ...renewed,
+          authority: { ...renewed.authority, policyVersion: "other" },
+        };
+        yield* read({ [latestKey]: renewed, [confirm]: renewed }, 200);
+        for (const changes of [
+          { "migration:source": undefined },
+          { "migration:source": { ...source, instruction: changed } },
+          {
+            [importKey]: undefined,
+            "migration:source": { ...source, instruction: changed },
+          },
+          {
+            [importKey]: {
+              ...staged,
+              order: { ...staged.order, target: other },
+            },
+            ["handover:approval:" + imported]: undefined,
+          },
+          { ["handover:execution:" + paused]: undefined },
+          { "handover:receipt:5": before.storage["handover:receipt:2"] },
+          { "handover:receipt:garbage": {} },
+          { applied: other },
+          { [confirm]: { ...committed, approvedAt: committed.approvedAt - 1 } },
+          { [latestKey]: renewed, [confirm]: contradictory },
+          {
+            [latestKey]: renewed,
+            [confirm]: undefined,
+            "handover:reopening-attempts": {
+              fence: "v",
+              approvals: [contradictory],
+            },
+          },
+        ])
+          yield* refused(changes);
+
+        // Repeated Import stagings are allowed. A 65th execution must not be
+        // hidden by the Workerd prefix scan, even if all its keys decode.
+        const extra: Record<string, unknown> = {};
+        for (let i = 0; i < 62; i++) {
+          const digest = i.toString(16).padStart(64, "0");
+          extra["handover:execution:" + digest] = { ...staged, digest };
+          if (i === 60) yield* read(extra, 200);
+        }
+        yield* refused(extra);
       }),
     ),
   30_000,

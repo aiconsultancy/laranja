@@ -184,8 +184,22 @@ export class TrustedHost extends Host {
   }
 
   override fetch(request: Request) {
-    if (request.method !== "GET") return super.fetch(request);
     const { kv } = this.ctx.storage;
+    // Only the disposable Miniflare fixture can load a synthetic history.
+    if (
+      request.method === "PUT" &&
+      new URL(request.url).pathname === "/fixture-snapshot"
+    )
+      return request.json().then((value: unknown) => {
+        if (!Schema.is(Schema.Record(Schema.String, Schema.Unknown))(value))
+          return new Response(null, { status: 400 });
+        this.ctx.storage.transactionSync(() => {
+          for (const [key] of Array.from(kv.list())) kv.delete(key);
+          for (const [key, row] of Object.entries(value)) kv.put(key, row);
+        });
+        return new Response(null);
+      });
+    if (request.method !== "GET") return super.fetch(request);
     return Promise.resolve(Response.json(Object.fromEntries(kv.list())));
   }
 }

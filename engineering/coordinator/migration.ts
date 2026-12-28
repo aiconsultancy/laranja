@@ -14,7 +14,6 @@ import {
   approvedOrder,
   checkedOrder,
   committedApprovals,
-  executionRecords,
   executedBy,
   recordExecution,
 } from "./handover-approval.ts";
@@ -194,6 +193,30 @@ const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
 
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 
+function matchesImport(
+  source: typeof Source.Type,
+  imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
+) {
+  // A replaced staging can leave older executions under other digests.
+  let found = false;
+  for (const {
+    order: { instruction, target },
+  } of imports) {
+    if (
+      instruction._tag !== "Import" ||
+      !samePointer(instruction.original, instruction.expected) ||
+      !matchesTarget(instruction.original, target)
+    )
+      return false;
+    if (
+      sameInstruction(instruction, source.instruction) &&
+      exact(target, source.target)
+    )
+      found = true;
+  }
+  return !imports.length || found;
+}
+
 // A private inspection uses a separate CONTROL key. Supplying an old order
 // here cannot make it available to the approval or execution handlers.
 export const handoverReceipt = Effect.fnUntraced(function* (
@@ -213,17 +236,23 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   if (instruction._tag === "Import") return conflict();
   const { kv } = ctx.storage;
   const now = yield* Clock.currentTimeMillis;
-  const saved = committedApprovals(executionRecords(kv), checked, now);
-  const receipts = transitionReceipts(kv, scope);
-  if (!saved || !receipts || receipts.length !== saved.transitions.size)
+  const saved = committedApprovals(kv, checked, now);
+  const history = transitionReceipts(kv, scope);
+  if (!saved || !history || history.receipts.length !== saved.transitions.size)
     return conflict();
-  const { execution, transitions } = saved;
+  const { execution, transitions, imports } = saved;
+  const { receipts } = history;
   const source = readSource(kv);
   const applied = kv.get("applied");
   if (
     !source ||
-    source.instruction.scope !== scope ||
-    !Schema.is(Target)(applied)
+    !sameInstruction(source.instruction, history.instruction) ||
+    !matchesImport(source, imports) ||
+    !Schema.is(Target)(applied) ||
+    applied.scope !== scope ||
+    applied.generation < source.target.generation ||
+    (applied.generation === source.target.generation &&
+      !exact(applied, source.target))
   )
     return conflict();
   for (const step of receipts) {
@@ -247,9 +276,22 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const result = yield* reopeningRecord(kv, transitions.get("Restore"), now);
   const reopening = instruction._tag === "Restore" ? result : undefined;
   yield* recheck;
+  // A pre-approval staging is indistinguishable from a missing execution.
+  // Keep the independently checked later receipt available without claiming
+  // a complete history.
+  const unverified = imports.length === 0;
   return Response.json(
-    { order: digest, approvedAt: execution.approvedAt, receipt, reopening },
-    { headers: { "Cache-Control": "no-store" } },
+    {
+      order: digest,
+      approvedAt: execution.approvedAt,
+      receipt,
+      reopening,
+      ...(unverified ? { importExecution: "unverified" } : {}),
+    },
+    {
+      status: unverified ? 409 : 200,
+      headers: { "Cache-Control": "no-store" },
+    },
   );
 });
 

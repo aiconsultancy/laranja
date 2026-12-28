@@ -68,6 +68,10 @@ function store() {
   const values = new Map<string, unknown>();
   return {
     get: (key: string) => values.get(key),
+    list: ({ prefix, limit }: { prefix: string; limit: number }) =>
+      Array.from(values)
+        .filter(([key]) => key.startsWith(prefix))
+        .slice(0, limit),
     put: (key: string, value: unknown) =>
       values.set(key, structuredClone(value)),
     delete: (key: string) => values.delete(key),

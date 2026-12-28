@@ -7,7 +7,8 @@ import { Target } from "./delivery.ts";
 import {
   HandoverApproval,
   hasExecution,
-  validDecision,
+  consistentDecision,
+  sameDecision,
   type ReadStore,
 } from "./handover-approval.ts";
 import { HandoverInstruction } from "./handover.ts";
@@ -52,7 +53,6 @@ const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
 const sameTarget = Schema.toEquivalence(Target);
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
-const sameDecision = Schema.toEquivalence(HandoverApproval);
 export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
   execution: Approval | undefined,
@@ -68,7 +68,12 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   // order. One digest must always identify the same complete order.
   const orders = new Map([[execution.digest, execution.order]]);
   const matches = (approval: Approval) => {
-    if (!validDecision(approval, now)) return false;
+    if (!consistentDecision(kv, approval, now)) return false;
+    if (
+      approval.digest === execution.digest &&
+      approval.approvedAt < execution.approvedAt
+    )
+      return false;
     if (stampOf(approval) === stampOf(execution))
       return sameDecision(approval, execution);
     const { digest, order } = approval;

@@ -16,7 +16,7 @@ import {
 import { Target } from "./delivery.ts";
 import { Scope } from "./environment.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
-import { HandoverInstruction } from "./handover.ts";
+import { HandoverInstruction, type InspectionStore } from "./handover.ts";
 import { Authority } from "./journal.ts";
 import { grant, type Rules } from "./permissions.ts";
 import { sha256 } from "./proof.ts";
@@ -110,6 +110,30 @@ export function validDecision(
   );
 }
 
+// Renewals can replace an approval, but cannot change its order. A retained
+// approval with the same timestamp must describe the very same decision.
+export const sameDecision = Schema.toEquivalence(HandoverApproval);
+export function consistentDecision(
+  kv: ReadStore,
+  evidence: typeof HandoverApproval.Type,
+  now: number,
+) {
+  if (!validDecision(evidence, now)) return false;
+  const value = kv.get(approvalKey(evidence.digest));
+  if (value === undefined) return true;
+  const latest = Option.getOrUndefined(decodeApproval(value));
+  if (
+    !latest ||
+    latest.digest !== evidence.digest ||
+    !validDecision(latest, now)
+  )
+    return false;
+  return latest.approvedAt === evidence.approvedAt
+    ? sameDecision(latest, evidence)
+    : latest.approvedAt > evidence.approvedAt &&
+        sameOrder(latest.order, evidence.order);
+}
+
 // Only one order can commit Restore. A different digest used for the R2
 // write must have no execution record of its own, even a malformed one.
 export const hasExecution = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
@@ -119,11 +143,9 @@ export const hasExecution = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
 // execution prefix before attributing a transition to a particular order.
 // Only Import can stage more than once. Reject a truncated scan.
 const inspectionLimit = 64;
-export const executionRecords = (kv: Pick<SyncKvStorage, "list">) =>
-  kv.list({ prefix: executionPrefix, limit: inspectionLimit + 1 });
 
 export function committedApprovals(
-  entries: Iterable<[string, unknown]>,
+  kv: InspectionStore,
   { digest, order }: Pick<CheckedOrder, "digest" | "order">,
   now: number,
 ) {
@@ -131,6 +153,11 @@ export function committedApprovals(
     typeof HandoverInstruction.Type._tag,
     typeof HandoverApproval.Type
   >();
+  const imports: (typeof HandoverApproval.Type)[] = [];
+  const entries = kv.list({
+    prefix: executionPrefix,
+    limit: inspectionLimit + 1,
+  });
   let count = 0;
   for (const [key, value] of entries) {
     if (++count > inspectionLimit) return undefined;
@@ -138,7 +165,7 @@ export function committedApprovals(
     if (
       !saved ||
       key !== executionKey(saved.digest) ||
-      !validDecision(saved, now)
+      !consistentDecision(kv, saved, now)
     )
       return undefined;
     const { instruction, target } = saved.order;
@@ -147,13 +174,16 @@ export function committedApprovals(
       target.scope !== instruction.scope
     )
       return undefined;
-    if (instruction._tag === "Import") continue;
+    if (instruction._tag === "Import") {
+      imports.push(saved);
+      continue;
+    }
     if (transitions.has(instruction._tag)) return undefined;
     transitions.set(instruction._tag, saved);
   }
   const execution = transitions.get(order.instruction._tag);
   return execution?.digest === digest && sameOrder(execution.order, order)
-    ? { execution, transitions }
+    ? { execution, transitions, imports }
     : undefined;
 }
 

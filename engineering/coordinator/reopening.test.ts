@@ -89,13 +89,11 @@ test(
         const failed = yield* interrupt(covered);
         expect(execution(failed.after, failed.pin)).toBeUndefined();
         yield* site.pinReceipt(restore);
-        const noAttempt = yield* site.readReceipt(operator, closing.pin);
-        expect(noAttempt.status).toBe(200);
-        expect(
-          yield* Effect.promise<unknown>(() => noAttempt.json()),
-        ).toMatchObject({
-          reopening: { _tag: "NoRecord" },
-        });
+        // The expiry fault rewrote retained authorities under their original
+        // stamps. Inspection must refuse these contradictory decisions.
+        const damaged = yield* site.readReceipt(operator, closing.pin);
+        expect(damaged.status).toBe(409);
+        expect(yield* Effect.promise(() => damaged.text())).toBe("");
 
         // The first order finishes. Each write keeps the approval it used.
         expect(yield* site.run(restore, reopened)).toBe(closing.pin);
