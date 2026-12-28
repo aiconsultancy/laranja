@@ -230,11 +230,14 @@ somebody other than the person who makes it.
 
 1. Confirm that SQLite holds the Restore receipt and that the coordinator is no
    longer the writer.
-2. Account for every held, failed or timed-out pilot release. This write can
-   bring back an ETag that a delayed release still expects.
-3. Choose the pointer that matches both the provider and the latest verified
-   release. It is the one inside the current fence or, if the pilot never
-   reopened, the one in the Restore receipt. If neither matches, stop.
+2. Account for every held, failed or timed-out pilot release or fence write.
+   This write can bring back an ETag that a delayed one still expects.
+3. Choose the pointer whose generation, release digest and evidence match both
+   the provider and the latest verified release. It is the one inside the
+   current fence or, if the pilot has published nothing since Restore, the one
+   in the Restore receipt. Prove that from the saved R2 objects and write
+   history. A missing stamp proves nothing. If neither pointer matches or the
+   history is unclear, leave the pilot fenced and escalate.
 4. Write that pointer as compact JSON followed by one newline, with `If-Match`
    set to the current fence’s ETag. If R2 refuses, stop.
 

@@ -432,13 +432,18 @@ test.each(["original", "replaced"])(
         expect((yield* submit(operator, pin)).status).not.toBe(200);
         const control = yield* host.control;
         yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
-        const { pointer } = yield* Schema.decodeUnknownEffect(
-          Schema.Struct({ epoch: Schema.Literal(4), pointer: State }),
-        )((yield* snapshot).storage["handover:fence"]);
+        const { provider, storage } = yield* snapshot;
+        expect(storage["handover:fence"]).toMatchObject({ epoch: 4 });
+        const receipt = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ fence: Schema.Struct({ pointer: State }) }),
+        )(storage["handover:receipt:" + restore.epoch]);
+        const { pointer } = receipt.fence;
         expect(pointer).toMatchObject({
           generation: live.generation,
-          current: target.plan.release,
+          current: live.plan.release,
+          currentEvidence: live.plan.evidence,
         });
+        expect(provider).toMatchObject({ target: live });
         // The fence from Pause still holds, and serves, the older release.
         expect(yield* readRelease).toEqual(fence);
         expect(yield* servingState(store)).toEqual(state);
@@ -447,7 +452,15 @@ test.each(["original", "replaced"])(
           "\n";
 
         if (held === "original") {
-          expect((yield* submit(operator, pin)).status).toBe(200);
+          const response = yield* submit(operator, pin);
+          expect(response.status).toBe(200);
+          expect(yield* Effect.promise<unknown>(() => response.json())).toEqual(
+            {
+              epoch: 4,
+              writer: "pilot",
+              pointer,
+            },
+          );
         } else {
           // Wrapping that older pointer again strands the order. The documented
           // manual write returns the current release, not the wrapped one.
