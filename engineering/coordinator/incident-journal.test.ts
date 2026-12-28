@@ -114,11 +114,11 @@ test("R42 groups one 503 and four restarts through out-of-order delivery, replay
       expect(reportRestart(1, 90)).toMatchObject({ first: route, count: 3 });
       expect(send(route)).toBe("replay");
       expect(reportRestart(4, 104)).toMatchObject({ count: 4 });
-      const final = reportRestart(3, 103);
+      const final = reportRestart(3, 105);
       expect(final).toMatchObject({
         ...r42,
         first: route,
-        latest: restart(4, 104),
+        latest: restart(3, 105),
         count: 5,
         peakRestarts: 4,
       });
@@ -201,6 +201,9 @@ test("pins each report to one environment, operation, service and immutable rele
           sample: serving,
         }),
       ).toMatchObject({ first: route, latest: serving, count: 2 });
+      expect(recordFailure(store, owner, target, "candidate", payload)).toBe(
+        "replay",
+      );
     }),
   ));
 
@@ -218,6 +221,7 @@ test("rejects non-failures, malformed IDs and unredacted input before storage", 
         ...[
           { status: 200 },
           { status: 200, outcome: "success" },
+          { status: 302, outcome: "failure" },
           { status: null, outcome: "unreachable" },
           { response: "CANARY" },
         ].map((change) => ({
@@ -242,6 +246,7 @@ test("rejects non-failures, malformed IDs and unredacted input before storage", 
       // A route status of 4xx or 5xx overrides a contradictory outcome.
       for (const change of [
         { status: 200, outcome: "failure" },
+        { status: 400, outcome: "success" },
         { status: 503, outcome: "success" },
       ]) {
         const sample = {

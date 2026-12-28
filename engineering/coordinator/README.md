@@ -21,9 +21,9 @@ The [grant comparison](grants.test.ts) uses synthetic signed identities and the 
 
 ## Offline incident replay
 
-From this directory, run `bun test ./incident-journal.test.ts`. The [trial](incident-journal.ts) uses a disposable SQLite database to group individual HTTP failures and abnormal terminations by environment, service, operation, generation and artefact digest. The first accepted sample stays first. The latest uses measurement time, with the last arrival breaking ties. Restart counts are cumulative readings, so the view reports the highest observed count. The journal accepts 64 distinct samples per incident. It refuses additions at capacity and still recognises retries and conflicting IDs.
+From this directory, run `bun test ./incident-journal.test.ts`. The [trial](incident-journal.ts) uses a disposable SQLite database to group individual HTTP failures and abnormal terminations by environment, service, operation, generation and artefact digest. The first accepted sample stays first. The latest uses measurement time, with the last arrival breaking ties. Restart counts are cumulative readings, so the view reports the highest observed count. The journal accepts 64 distinct samples per incident. Once the count reaches 64, the latest reading and restart peak can go stale. The journal refuses additions at capacity and still recognises retries and conflicting IDs.
 
-The fixtures supply the trusted target, role and stable sample IDs. A hosted adapter must authenticate producers, verify grants, workspace status and measurement freshness, and bind IDs to the original evidence before intake. This trial has no hosted route, notification or release authority. It leaves [gateway observation history](../../docs/observation.md#read-retained-incidents) unchanged.
+The fixtures supply the trusted target, role at measurement time and stable sample IDs. A hosted adapter must authenticate producers, verify grants, workspace status and measurement freshness, and bind IDs to the original evidence before intake. This trial has no hosted route, notification or release authority. It leaves [gateway observation history](../../docs/observation.md#read-retained-incidents) unchanged.
 
 ## Static restart rehearsal
 
