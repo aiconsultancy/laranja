@@ -1,0 +1,146 @@
+import { Clock, Effect, Option, Schema } from "effect";
+
+import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
+import {
+  DirectSiteArchive,
+  DirectSiteBinding,
+  directArchiveReader,
+} from "../../src/hosts/direct-site.ts";
+import { hash } from "../../src/hosts/import-site.ts";
+import { load } from "../../src/hosts/preview-receipt.ts";
+import type { Store } from "../../src/hosts/store.ts";
+import { EvidenceId } from "../../src/release/index.ts";
+import { Target } from "./delivery.ts";
+import { Change, Scope } from "./environment.ts";
+import { authenticatedActor } from "./identity.ts";
+import { Authority } from "./journal.ts";
+import { grant, Rules } from "./permissions.ts";
+
+// Offline, one host-owned direct service per environment. Only an independently
+// retained successful archive result can enter this rehearsal. The upload
+// request supplies neither the registration nor the verifier nomination.
+export const DirectRegistration = Schema.Struct({
+  binding: DirectSiteBinding,
+  archive: DirectSiteArchive,
+  rules: Rules,
+  policyVersion: Authority.fields.policyVersion,
+  reviewer: Principal,
+  compatible: Schema.Literal(true),
+});
+type Registration = typeof DirectRegistration.Type;
+const strict = { onExcessProperty: "error" } as const;
+const read = Schema.decodeUnknownOption(DirectRegistration, strict);
+const same = Schema.toEquivalence(DirectRegistration);
+const samePolicy = Schema.toEquivalence(Policy);
+
+function matches({ binding, archive, rules, reviewer }: Registration) {
+  const { view } = archive;
+  const { input } = view;
+  return (
+    view.next === "review-plan" &&
+    !binding.testsRequired &&
+    !binding.lockedTestsRequired &&
+    binding.revision === view.revision &&
+    input.organizationId === binding.organizationId &&
+    input.projectId === binding.projectId &&
+    input.serviceId === binding.serviceId &&
+    input.origin === binding.origin &&
+    input.generation === view.serving.generation &&
+    samePolicy(binding.policy, rules.policy) &&
+    rules.scope ===
+      [binding.organizationId, binding.projectId, binding.environment].join(
+        "/",
+      ) &&
+    reviewer !== view.principal
+  );
+}
+
+const deny = () =>
+  new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+const encode = Schema.encodeEffect(Schema.fromJsonString(DirectSiteArchive));
+
+// Produce the existing Domain Request input for the isolated replay host.
+// This is neither an approval nor a dispatch capability.
+export const directReservation = Effect.fn("coordinator.directReservation")(
+  function* (
+    host: {
+      readonly current: () => unknown;
+      readonly store: Store;
+      readonly verify: ReturnType<typeof verifier>;
+      readonly scope: typeof Scope.Type;
+    },
+    request: Request,
+    operation: unknown,
+  ) {
+    const latest = () =>
+      Effect.try({ try: () => read(host.current()), catch: deny });
+    const initial = yield* latest();
+    if (Option.isNone(initial) || !matches(initial.value))
+      return yield* Effect.fail(deny());
+    const { rules, binding, archive, reviewer, policyVersion } = initial.value;
+    if (
+      host.scope !== rules.scope ||
+      new URL(request.url).origin !== binding.origin ||
+      request.method !== "POST"
+    )
+      return yield* Effect.fail(deny());
+    const actor = yield* authenticatedActor(
+      rules.policy,
+      request,
+      host.verify,
+    ).pipe(Effect.mapError(deny));
+    if (actor.principal !== archive.view.principal || !actor.allowed("promote"))
+      return yield* Effect.fail(deny());
+
+    const op = yield* Schema.decodeUnknownEffect(Target.fields.operation)(
+      operation,
+    ).pipe(Effect.mapError(deny));
+    const { artifactDigest, generation } = archive.view.input;
+    const receipt = yield* encode(archive).pipe(Effect.mapError(deny));
+    const evidence = EvidenceId.make(
+      hash(["direct-site-v1", receipt, reviewer, policyVersion].join("\0")),
+    );
+    const target = yield* Schema.decodeEffect(Target)({
+      scope: host.scope,
+      operation: op,
+      generation,
+      plan: {
+        kind: "static",
+        release: artifactDigest,
+        evidence,
+        id: hash(["direct-request-v1", op, evidence].join("\0")),
+      },
+    }).pipe(Effect.mapError(deny));
+    const bytes = yield* load(
+      directArchiveReader(host.store, binding),
+      artifactDigest,
+    ).pipe(Effect.mapError(deny));
+    const final = yield* latest();
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      !bytes ||
+      Option.isNone(final) ||
+      !same(initial.value, final.value) ||
+      now >= actor.expires ||
+      !grant(rules, actor.principal, "Request", target, now) ||
+      !grant(rules, reviewer, "Approve", target, now)
+    )
+      return yield* Effect.fail(deny());
+    return Change.make({
+      ...target,
+      actor: actor.principal,
+      allowed: true,
+      action: {
+        _tag: "Request",
+        compatible: true,
+        proof: {
+          id: evidence,
+          promotionId: target.plan.id,
+          release: artifactDigest,
+          generation: target.generation,
+          verifier: reviewer,
+        },
+      },
+    });
+  },
+);

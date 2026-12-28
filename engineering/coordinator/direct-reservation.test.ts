@@ -1,0 +1,208 @@
+import { expect, test } from "bun:test";
+
+import { Clock, Effect, Schema } from "effect";
+
+import {
+  archiveDirectSite,
+  reviewDirectSite,
+} from "../../src/hosts/direct-site.ts";
+import { bundleDigest } from "../../src/hosts/import-site.ts";
+import { initialState } from "../../src/release/index.ts";
+import {
+  authorize,
+  fixture,
+  owner,
+  policy,
+  sign,
+} from "../../tests/site-fixture.ts";
+import { coordinator } from "./client.ts";
+import { directReservation, DirectRegistration } from "./direct-reservation.ts";
+import { Scope } from "./environment.ts";
+import { withRuntime } from "./runtime.ts";
+
+const scope = Scope.make("studio/shop/production");
+const changeScope = { organizationId: "studio", projectId: "shop" };
+const destination = {
+  ...changeScope,
+  serviceId: "site",
+  origin: "https://site.example.org",
+  environment: "production",
+} as const;
+const request = (token = owner) =>
+  new Request(destination.origin, {
+    method: "POST",
+    headers: { "Cf-Access-Jwt-Assertion": token },
+  });
+const setup = Effect.fnUntraced(function* () {
+  const { env, values } = fixture();
+  const binding = {
+    ...destination,
+    revision: 1,
+    policy: { ...policy, changeScope },
+    testsRequired: false,
+    lockedTestsRequired: false,
+  };
+  const snapshot = { ...destination, revision: 1, release: initialState };
+  const site = {
+    binding,
+    store: env.STORE,
+    state: () => Effect.succeed(snapshot),
+    archiveStateNow: () => ({ ...snapshot, observationRevision: 1 }),
+  };
+  const directory = { current: () => [site], verify: authorize };
+  const html = new TextEncoder().encode("<p>Welcome</p>");
+  const css = new TextEncoder().encode("p{color:green}");
+  const upload = {
+    "index.html": new Blob([html]),
+    "styles.css": new Blob([css]),
+  };
+  const input = {
+    ...destination,
+    generation: 0,
+    artifactDigest: bundleDigest(html, css),
+  };
+  const view = yield* reviewDirectSite(directory, request(), input, upload);
+  const archive = yield* archiveDirectSite(directory, request(), view, upload);
+  const now = yield* Clock.currentTimeMillis;
+  const reviewer = "user:check";
+  const rules = {
+    scope,
+    policy: binding.policy,
+    observer: "service:observer.access",
+    revoked: [],
+    delegations: [],
+    expiries: [reviewer, view.principal].map((principal) => ({
+      principal,
+      expires: now + 60000,
+    })),
+  };
+  const registration = {
+    binding,
+    rules,
+    reviewer,
+    policyVersion: "v1",
+    archive,
+    compatible: true,
+  } satisfies typeof DirectRegistration.Encoded;
+  const run = (
+    current: () => unknown = () => registration,
+    token = owner,
+    operation: unknown = "ship",
+  ) =>
+    directReservation(
+      { store: env.STORE, scope, current, verify: authorize },
+      request(token),
+      operation,
+    );
+  return { run, values, registration, input, now };
+});
+
+test(
+  "reserve a signed folder on the environment journal without inventing a Git head or test result",
+  () =>
+    Effect.runPromise(
+      withRuntime((runtime) =>
+        Effect.gen(function* () {
+          const { run, registration, input } = yield* setup();
+          const client = coordinator(runtime, scope);
+          yield* client.seed(initialState);
+          const command = yield* run();
+          expect(command.plan.release.toString()).toBe(input.artifactDigest);
+          expect(registration.archive.view.tests).toBe("Not run");
+          expect(command.action).toMatchObject({
+            _tag: "Request",
+            proof: {
+              verifier: registration.reviewer,
+              release: input.artifactDigest,
+            },
+          });
+          const reserved = yield* client.decide(command);
+          expect(reserved).toEqual({
+            result: "reserved",
+            generation: 0,
+            operation: "ship",
+          });
+          yield* runtime.restart;
+          expect(yield* client.decide(yield* run())).toEqual(reserved);
+          expect(
+            yield* client.decide(yield* run(undefined, owner, "another")),
+          ).toEqual({ reason: "busy" });
+          const changed = yield* run(() => ({
+            ...registration,
+            policyVersion: "v2",
+          }));
+          expect((yield* client.send(changed)).status).toBe(409);
+          expect(
+            yield* client.decide({
+              ...command,
+              action: { _tag: "Approve", fresh: true },
+            }),
+          ).toEqual({ reason: "self" });
+          expect(yield* client.state).toMatchObject({
+            _tag: "reserved",
+            live: null,
+            requester: command.actor,
+            verifier: registration.reviewer,
+          });
+        }),
+      ),
+    ),
+  30000,
+);
+
+test("refuse substituted archives, changed scope and grants, locked gates and damaged bytes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { run, registration, values, now } = yield* setup();
+      const { binding, archive, rules } = registration;
+      const codec = Schema.fromJsonString(DirectRegistration);
+      const original =
+        yield* Schema.decodeEffect(DirectRegistration)(registration);
+      const restored = yield* Schema.decodeEffect(codec)(
+        yield* Schema.encodeEffect(codec)(original),
+      );
+      expect(yield* run(() => restored)).toEqual(yield* run());
+      for (const user of ["reader", "check", "prod", ""]) {
+        const token = yield* Effect.promise(() => sign(user));
+        expect((yield* Effect.flip(run(undefined, token))).status).toBe(403);
+      }
+      for (const patch of [
+        { reviewer: archive.view.principal },
+        { compatible: false },
+        { archive: { ...archive, archived: false } },
+        { rules: { ...rules, scope: "studio/shop/preview" } },
+        {
+          rules: {
+            ...rules,
+            expiries: rules.expiries.map((row) => ({ ...row, expires: now })),
+          },
+        },
+        ...[registration.reviewer, archive.view.principal].map((id) => ({
+          rules: { ...rules, revoked: [id] },
+        })),
+        ...[
+          { revision: 2 },
+          { origin: "https://else.example.org" },
+          { serviceId: "other" },
+          { testsRequired: true },
+          { lockedTestsRequired: true },
+        ].map((update) => ({ binding: { ...binding, ...update } })),
+      ]) {
+        const bad = { ...registration, ...patch };
+        let calls = 0;
+        for (const read of [
+          () => bad,
+          () => (++calls === 1 ? registration : bad),
+        ])
+          expect((yield* Effect.flip(run(read))).status).toBe(403);
+      }
+      expect((yield* Effect.flip(run(undefined, owner, "bad/op"))).status).toBe(
+        403,
+      );
+      for (const key of values.keys())
+        values.set(key, '{"html":"YQ==","css":null}');
+      expect((yield* Effect.flip(run())).status).toBe(403);
+      values.clear();
+      expect((yield* Effect.flip(run())).status).toBe(403);
+    }),
+  ));
