@@ -1,9 +1,17 @@
 import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import { provisionInstallation } from "../src/hosts/provision-installation.ts";
+import {
+  InstallationReader,
+  InstallationTarget,
+} from "../src/hosts/installation.ts";
+import {
+  InstallationOperator,
+  provisionInstallation,
+} from "../src/hosts/provision-installation.ts";
 import { target } from "./installation-fixture.ts";
 import {
   fresh,
@@ -57,18 +65,24 @@ for (const [missing, update] of [
 
 const abort = "RAISE(ABORT, 'synthetic write failure')";
 const ignore = "RAISE(IGNORE)";
-for (const [failure, markerFault, freezeFault] of [
+for (const [failure, markerFault, freezeFault, removalFault] of [
   ["ignored freeze", null, ignore],
   ["aborted freeze", null, abort],
   ["ignored quarantine", ignore, null],
   ["aborted quarantine", abort, null],
   ["ignored writes to both stops", ignore, ignore],
   ["aborted writes to both stops", abort, abort],
+  ["aborted stops and failed admission removal", abort, abort, true],
 ] as const)
   test(failure + " cannot permit automatic recovery", () =>
     Effect.runPromise(
       Effect.gen(function* () {
-        using db = fresh();
+        const removals: string[] = [];
+        const failRemoval = (path: string) => {
+          removals.push(path);
+          throw new Error("synthetic admission removal failure");
+        };
+        using db = fresh(removalFault ? failRemoval : undefined);
         const clock = yield* TestClock.make();
         yield* clock.setTime(1_800_000_000_000);
         const run = provisionInstallation(target, yield* initial).pipe(
@@ -101,6 +115,7 @@ for (const [failure, markerFault, freezeFault] of [
         expect(rejected.writes).toEqual([]);
         if (reason === "reconcile")
           expect(() => db.query("SELECT 1").get()).toThrow();
+        if (removalFault) expect(removals.map(existsSync)).toEqual([true]);
         using reopened = db.reopen();
         reopened.run("DROP TRIGGER IF EXISTS stop_freeze");
         reopened.run("DROP TRIGGER IF EXISTS stop_marker");
@@ -114,6 +129,20 @@ for (const [failure, markerFault, freezeFault] of [
         expect(load(reopened)).toEqual(original);
         using restored = reopened.reopen();
         const retry = operator(restored);
+        const checked = yield* Schema.decodeEffect(InstallationTarget)(target);
+        const readers = yield* Effect.all([
+          InstallationReader,
+          InstallationOperator,
+        ]).pipe(Effect.provide(retry.layer));
+        for (const reader of readers)
+          expect(
+            yield* reader.read(checked).pipe(
+              Effect.match({
+                onFailure: (error) => error.reason,
+                onSuccess: () => null,
+              }),
+            ),
+          ).toBe(reason);
         expect(
           (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
         ).toBe(reason);

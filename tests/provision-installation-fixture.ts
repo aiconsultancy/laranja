@@ -131,8 +131,8 @@ export function load(db: InstallationJournal) {
   }
   return result.value;
 }
-export function fresh() {
-  const db = InstallationJournal.fresh();
+export function fresh(removeAdmission?: (path: string) => void) {
+  const db = InstallationJournal.fresh(removeAdmission);
   db.run(
     `CREATE TABLE installation (id INTEGER PRIMARY KEY CHECK(id = 1),
       data TEXT NOT NULL CHECK(json_type(data, '${timePath}') IS NULL), greatest INTEGER)`,

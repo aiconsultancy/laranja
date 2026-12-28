@@ -75,9 +75,10 @@ type Write =
 // an unprotected route. Preserve the stop and any clock advances separately.
 // Keep a permanent seed marker outside the invitation and clock so joint
 // loss cannot reopen the window, including during operator reconciliation.
-// Quarantine confirmed seed loss until independent reconciliation. If a
-// durable stop cannot be verified, revoke independent startup admission
-// and return reconcile. Reopening the journal must not restore admission.
+// Issue startup admission only once per exact target. Quarantine confirmed
+// seed loss until independent reconciliation. If neither quarantine stop
+// can be verified, revoke admission and return reconcile, even if persisting
+// the refusal fails. Reopening the journal must not restore admission.
 // Both readers and InvitationTime.exclusive must refuse while frozen,
 // including after completion. Uncertain outcomes need reconciliation.
 export class InstallationOperator extends Context.Service<
