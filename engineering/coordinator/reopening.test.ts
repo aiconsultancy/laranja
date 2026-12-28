@@ -519,6 +519,39 @@ test.each(["original", "replaced"])(
         expect(answer).toMatchObject({
           receipt: storage["handover:receipt:" + restore.epoch],
         });
+        // Restoring an advanced target requires an acknowledgement and
+        // a healthy observation during coordinator ownership. An approval
+        // that ended before either event cannot have admitted Restore.
+        const since = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          storage["appliedAt"],
+        );
+        const admission = yield* decodeRecord(
+          storage["handover:execution:" + pin],
+        );
+        const expired = {
+          ...admission,
+          approvedAt: since - 1,
+          authority: { ...admission.authority, expires: since },
+        };
+        for (const patch of [
+          { appliedAt: undefined },
+          { appliedAt: since + 60_000 },
+          { appliedAt: 0 },
+          { ["Observe:" + live.operation]: undefined },
+          {
+            ["handover:execution:" + pin]: expired,
+            ["handover:approval:" + pin]: expired,
+            "handover:reopening-attempts": undefined,
+          },
+        ]) {
+          yield* site.loadSnapshot({ ...storage, ...patch });
+          const initial = yield* snapshot;
+          const refused = yield* site.readReceipt(operator, pin);
+          expect(refused.status).toBe(409);
+          expect(yield* Effect.promise(() => refused.text())).toBe("");
+          expect(yield* snapshot).toEqual(initial);
+        }
+        yield* site.loadSnapshot(storage);
         const { receipt } = yield* Schema.decodeUnknownEffect(
           Schema.Struct({
             receipt: Schema.Struct({

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import {
   activate,
@@ -100,7 +100,47 @@ test(
           200,
         );
         yield* read({ [original]: at(closed, 89, 99) }, 200);
+        // Renewals between interleaved attempts do not have to postdate
+        // another digest's most recent use, only their own predecessor.
+        const interleaved = yield* read(
+          {
+            [confirm]: undefined,
+            [other]: at(alternate, 92, 99),
+            [original]: at(closed, 84, 95),
+            [attempts]: {
+              fence: "v",
+              approvals: [
+                at(alternate, 62, 90),
+                at(closed, 84, 95),
+                at(alternate, 75, 97),
+              ],
+            },
+          },
+          409,
+        );
+        expect(
+          yield* Effect.promise<unknown>(() => interleaved.json()),
+        ).toMatchObject({ reopeningEvidence: "unverified" });
         for (const changes of [
+          {
+            ...admit(opened, 75, 90),
+            [confirm]: at(closed, 72, 81),
+            [original]: at(closed, 84, 91),
+          },
+          {
+            ...admit(closed, 10, 80),
+            [confirm]: at(closed, 30, 81),
+            [original]: at(closed, 90, 99),
+          },
+          {
+            [confirm]: undefined,
+            [other]: at(alternate, 90, 99),
+            [attempts]: {
+              fence: "v",
+              approvals: [at(alternate, 62, 99), at(alternate, 68, 99)],
+            },
+          },
+          { appliedAt: 35 },
           admit(stopped, 1, 10),
           admit(opened, 20, 30),
           { ...admit(stopped, 1, 11), ...admit(opened, 2, 10) },
@@ -191,8 +231,33 @@ test(
           if (status === 409)
             expect(yield* Effect.promise(() => response.text())).toBe("");
         });
+        const appliedAt = yield* Clock.currentTimeMillis;
         yield* check({ state: executing, pending: applied }, 200);
-        yield* check({ state: executing, applied }, 200);
+        yield* check({ state: executing, applied, appliedAt }, 200);
+        for (const invalid of [undefined, 0, "timestamp", appliedAt + 90_000])
+          yield* check({ state: executing, applied, appliedAt: invalid }, 409);
+        const recovery = {
+          ...site.earlier,
+          operation: "recover",
+          generation: applied.generation + 1,
+        };
+        const recovering = {
+          ...first,
+          ...recovery,
+          _tag: "recovering",
+          failed: true,
+          verifier: reviewer,
+          executor: operator,
+        };
+        const retry = {
+          ...executing,
+          operation: "retry",
+          generation: applied.generation + 1,
+          failed: true,
+        };
+        for (const state of [recovering, retry])
+          yield* check({ state, applied, appliedAt }, 200);
+        yield* check({ state: recovering, applied: recovery, appliedAt }, 200);
         for (const change of [
           { live: applied.plan.release },
           { liveEvidence: applied.plan.evidence },
@@ -204,7 +269,19 @@ test(
           },
         ]) {
           yield* check({ state: { ...first, ...change } }, 409);
-          yield* check({ state: { ...executing, ...change }, applied }, 409);
+          for (const state of [executing, recovering, retry])
+            yield* check(
+              { state: { ...state, ...change }, applied, appliedAt },
+              409,
+            );
+          yield* check(
+            {
+              state: { ...recovering, ...change },
+              applied: recovery,
+              appliedAt,
+            },
+            409,
+          );
         }
       }),
     ),

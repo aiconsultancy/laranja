@@ -7,7 +7,7 @@ import { Clock, Effect, Option, Schema, Stream } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
-import { deny } from "./authority.ts";
+import { acceptedReport, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Scope, Generation, ReleaseId } from "./environment.ts";
 import {
@@ -222,6 +222,39 @@ function matchesImport(
   return !imports.length || found;
 }
 
+// Pause clears the acknowledgement time. A later applied generation
+// requires an acknowledgement after Activate. Restore also needs an
+// accepted healthy observation of that exact target.
+function switchTimes(
+  kv: Pick<SyncKvStorage, "get">,
+  original: typeof Target.Type,
+  applied: typeof Target.Type,
+  restored: boolean,
+  now: number,
+) {
+  const since = kv.get("appliedAt");
+  if (
+    applied.scope !== original.scope ||
+    applied.generation < original.generation
+  )
+    return undefined;
+  if (applied.generation === original.generation)
+    return since === undefined && exact(applied, original)
+      ? { activatedBy: now, restoreAfter: 0 }
+      : undefined;
+  if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
+  if (!restored) return { activatedBy: since, restoreAfter: 0 };
+  const report = acceptedReport(kv, applied);
+  if (
+    !report?.healthy ||
+    report.observedAt < since ||
+    report.observedAt > now ||
+    report.observedAt >= report.authority.expires
+  )
+    return undefined;
+  return { activatedBy: since, restoreAfter: report.observedAt };
+}
+
 // A private inspection uses a separate CONTROL key. Supplying an old order
 // here cannot make it available to the approval or execution handlers.
 export const handoverReceipt = Effect.fnUntraced(function* (
@@ -259,13 +292,17 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     !source ||
     !sameInstruction(source.instruction, history.instruction) ||
     !matchesImport(source, imports, earliest) ||
-    !Schema.is(Target)(applied) ||
-    applied.scope !== scope ||
-    applied.generation < source.target.generation ||
-    (applied.generation === source.target.generation &&
-      !exact(applied, source.target))
+    !Schema.is(Target)(applied)
   )
     return conflict();
+  const times = switchTimes(
+    kv,
+    source.target,
+    applied,
+    transitions.has("Restore"),
+    now,
+  );
+  if (!times) return conflict();
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used
     // the staged pilot target, even if the coordinator has since advanced.
@@ -274,8 +311,13 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     const window = transitions.get(step.instruction._tag);
     if (!window) return conflict();
     const admission = window.approval;
-    earliest = Math.max(earliest, admission.approvedAt);
+    earliest = Math.max(
+      earliest,
+      admission.approvedAt,
+      step.instruction._tag === "Restore" ? times.restoreAfter : 0,
+    );
     if (
+      (step.instruction._tag === "Activate" && earliest > times.activatedBy) ||
       earliest > window.through ||
       !sameInstruction(step.instruction, admission.order.instruction) ||
       !exact(expected, admission.order.target) ||

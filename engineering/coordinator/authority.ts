@@ -112,7 +112,7 @@ export const current = Effect.fnUntraced(function* (
 });
 
 function savedEntry(
-  kv: SyncKvStorage,
+  kv: Pick<SyncKvStorage, "get">,
   action: Exclude<Intent["action"], "Deliver">,
   target: typeof Target.Type,
 ) {
@@ -272,7 +272,10 @@ const refreshKey = (target: typeof Target.Type) =>
 
 // Preserve the original Observe receipt. One replaceable timestamp per
 // operation can renew its freshness, never its target, actor or outcome.
-function acceptedReport(kv: SyncKvStorage, target: typeof Target.Type) {
+export function acceptedReport(
+  kv: Pick<SyncKvStorage, "get">,
+  target: typeof Target.Type,
+) {
   const prior = savedEntry(kv, "Observe", target);
   if (!prior) return;
   const { input, authority, receipt } = prior;

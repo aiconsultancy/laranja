@@ -316,6 +316,11 @@ including any backup orders. Save the R2 `release` bytes, version, ETag and
 any approval stamp before Pause and immediately before and after each later
 replacement. Recheck after a lost reply. Keep these records independently.
 
+While Restore is unresolved, inspect and save the receipt and reopening
+evidence **before each approval renewal**. The approval reply omits
+`approvedAt`. It cannot reconstruct a stamp. A renewal can displace the
+last evidence needed to return the stamps.
+
 An older Import may have staged the source before execution records existed.
 Retain the [Import status](#check-an-uncertain-import), the original order
 and the matching R2 and provider evidence before Pause. Status alone cannot

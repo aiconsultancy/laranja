@@ -67,7 +67,11 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   }
   // A renewed approval can change time, and a backup can have a different
   // order. One digest must always identify the same complete order.
-  const orders = new Map([[execution.digest, execution]]);
+  // Each known renewal ended its predecessor's window, even when both
+  // have since been replaced. Keep the earliest feasible use per digest.
+  const orders = new Map([
+    [execution.digest, { approval: execution, earliest }],
+  ]);
   let superseded = false;
   const matches = (approval: Approval) => {
     const window = decisionWindow(kv, approval, now, execution);
@@ -77,11 +81,12 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     const { digest, order } = approval;
     const previous = orders.get(digest);
     if (previous) {
+      const prior = previous.approval;
       if (
-        !sameOrder(previous.order, order) ||
-        approval.approvedAt < previous.approvedAt ||
-        (approval.approvedAt === previous.approvedAt &&
-          !sameDecision(approval, previous))
+        !sameOrder(prior.order, order) ||
+        (approval.approvedAt === prior.approvedAt
+          ? !sameDecision(approval, prior)
+          : approval.approvedAt < previous.earliest)
       )
         return false;
     } else if (
@@ -90,7 +95,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
       !sameTarget(order.target, execution.order.target)
     )
       return false;
-    orders.set(digest, approval);
+    orders.set(digest, { approval, earliest });
     return true;
   };
   if (saved !== undefined) {
