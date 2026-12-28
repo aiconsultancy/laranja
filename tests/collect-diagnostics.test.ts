@@ -467,3 +467,39 @@ test("the detail cap preserves configuration and memory evidence during a crash 
       expect(sources).toContain(name);
   }
 });
+
+test("route probes treat 404 as failure even on reported success and retain a failed dependency span", async () => {
+  const output = await run((_, source) => {
+    if (source === "routes")
+      return Effect.succeed(
+        JSON.stringify([
+          {
+            ...point,
+            at: now - 30,
+            route: "candidate",
+            status: 404,
+            outcome: "success",
+          },
+          evidence.routes[1],
+        ]),
+      );
+    if (source === "traces")
+      return Effect.succeed(
+        JSON.stringify([
+          { ...point, span: "dependency", outcome: "failure", durationMs: 42 },
+        ]),
+      );
+    return Effect.succeed("[]");
+  });
+  expect(output).toMatchObject({
+    capture: "complete",
+    firstFailure: { source: "routes", signal: { status: 404 } },
+  });
+  if (output.capture === "rejected") throw new Error("expected trace");
+  expect(
+    output.observations.find((row) => row.source === "traces"),
+  ).toMatchObject({
+    assessment: "failure",
+    signal: { span: "dependency", durationMs: 42 },
+  });
+});
