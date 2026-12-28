@@ -149,8 +149,9 @@ are refused. Naming an approver in the order is not approval.
    pinned binding, scope, origin and order digest as the Admin relay below.
    Expose only the exact `/p/coordinator-approval` route, with the same
    restrictions.
-4. The approver checks the step, environment, epoch, target, people and digest,
-   then approves from a private terminal.
+4. The approver checks the step, environment, epoch, target and people. They
+   calculate the SHA-256 digest from the exact text they reviewed and send that
+   value from a private terminal. Do not rely on a digest somebody else sent.
 5. Remove the approval route and relay. The operator then uses the Admin relay
    with the same order.
 
@@ -167,7 +168,8 @@ It checks the approval before a step starts and again before each write.
 **If the approval reply is lost**, the approval may or may not be stored. No
 step has run. The same approver repeats the same request. A repeat replaces the
 stored approval, so it also renews one that has expired. If repeats keep
-failing, check the approver’s login and grants, the rules and the order version.
+failing, check the approver’s login and grants, the rules, the order version and
+that the stored text is compact JSON with no trailing newline.
 
 **If an approval lapses during a step**, the step stops as it does when the
 operator loses access. The pilot may already be fenced with neither side able
@@ -178,15 +180,17 @@ same order, then restore the Admin relay and have the operator repeat it.
 **The last check admits each write.** The rules and the release pointer are
 separate R2 objects. A revocation that lands while an admitted write is in
 flight cannot cancel it. Pause can then leave the pilot fenced with no writer.
-It cannot leave two. Before an urgent revocation, stop the relay and let
-outstanding requests finish.
+It cannot leave two. For an urgent revocation replace the rules first, then stop
+the relay, wait for outstanding requests and compare R2 with SQLite. For a
+planned change let requests finish first.
 
-**While its approval is current, an order can be repeated.** Import compares
-the pilot again and can record a newer R2 version of the same pointer. That
-moves no writer, and Pause still needs its own approval. A completed step
-returns its original receipt while its target is still serving. Once the
-coordinator has settled a newer release, a repeated Activate is refused. That
-release needed the new writer epoch, so it already proves the step completed.
+**While its approval is current, an order can be repeated.** One approval of an
+Import stages one R2 version of the pilot. If that version changes, a repeat is
+refused until the approver approves again. After the latest completed Pause,
+Activate or Restore, the same order returns its original receipt, even once a
+newer release has started. A completed Pause or Activate also needs the fence
+intact. The coordinator keeps the approval that committed each step, and a
+renewal does not replace it.
 
 **Arrange a backup approver before Pause.** Restore also needs a second person.
 Give the backup a verifier grant and an expiry that covers the whole window. If

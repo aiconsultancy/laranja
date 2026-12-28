@@ -280,6 +280,8 @@ export const rehearse = Effect.fnUntraced(function* (
   expect(etag).toBe(old.etag);
   expect(version).not.toBe(staleVersion);
   expect((yield* readImport(operator, startPin)).status).toBe(409);
+  // The approval already staged one source, so it cannot stage another.
+  expect((yield* submit(operator, startPin)).status).toBe(409);
   expect((yield* move(pause)).status).toBe(409);
   yield* step(start, imported);
   const marker = yield* encodeFence(version, state);
@@ -390,6 +392,15 @@ export const rehearse = Effect.fnUntraced(function* (
     result: "verified",
   });
   expect((yield* readRelease).text).toBe(marker);
+  // The exact Activate order still answers after a newer release.
+  const activePin = yield* handover.stageOrder(activate, applied);
+  expect((yield* approve(activePin)).status).toBe(200);
+  const activated = yield* submit(operator, activePin);
+  expect(yield* Effect.promise<unknown>(() => activated.json())).toEqual({
+    writer: "coordinator",
+    epoch: 3,
+    pointer: state,
+  });
   const latest = {
     generation: 18,
     current: target.plan.release,

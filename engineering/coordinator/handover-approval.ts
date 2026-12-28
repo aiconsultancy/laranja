@@ -66,6 +66,17 @@ const canonical = (text: string) =>
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
   "handover:approval:" + digest;
+const executionKey = (digest: typeof OrderDigest.Type) =>
+  "handover:execution:" + digest;
+
+// The approval that authorised an order's effect. A renewed approval replaces
+// the current one but never this record of what was used.
+export const recordExecution = (
+  kv: Pick<SyncKvStorage, "put">,
+  approval: typeof HandoverApproval.Type,
+) => kv.put(executionKey(approval.digest), approval);
+export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
+  Option.getOrUndefined(decodeApproval(kv.get(executionKey(digest))));
 
 export const checkedOrder = Effect.fnUntraced(function* (
   { id }: Pick<DurableObjectState, "id">,
@@ -123,7 +134,8 @@ function partiesGranted(
   );
 }
 
-export function isApproved(
+// The stored approval, while it still covers this exact order and its people.
+export function currentApproval(
   kv: ReadStore,
   { digest, order, session: { rules, authority } }: CheckedOrder,
   now: number,
@@ -131,18 +143,19 @@ export function isApproved(
   const saved = Option.getOrUndefined(
     decodeApproval(kv.get(approvalKey(digest))),
   );
-  return (
-    saved?.digest === digest &&
+  return saved?.digest === digest &&
     sameOrder(saved.order, order) &&
     !saved.authority.delegation &&
     saved.authority.policyVersion === authority.policyVersion &&
     now < saved.authority.expires &&
     partiesGranted(rules, saved.order, now)
-  );
+    ? saved
+    : undefined;
 }
 
 // The operator's order with its approval already checked. Every later recheck
-// covers the order, the operator, the requester and the approver together.
+// covers the order, the operator, the requester and the approver together, and
+// returns the approval that admits the next write.
 export const approvedOrder = Effect.fnUntraced(function* (
   ctx: Pick<DurableObjectState, "id"> & {
     readonly storage: { readonly kv: ReadStore };
@@ -151,14 +164,15 @@ export const approvedOrder = Effect.fnUntraced(function* (
   request: Request,
 ) {
   const checked = yield* checkedOrder(ctx, bindings, request, "operator");
-  const requireApproval = (now: number) =>
-    isApproved(ctx.storage.kv, checked, now)
-      ? Effect.void
-      : Effect.fail(deny());
+  const requireApproval = (now: number) => {
+    const approval = currentApproval(ctx.storage.kv, checked, now);
+    return approval ? Effect.succeed(approval) : Effect.fail(deny());
+  };
   yield* requireApproval(yield* Clock.currentTimeMillis);
-  const { scope, order, recheck } = checked;
+  const { scope, digest, order, recheck } = checked;
   return {
     scope,
+    digest,
     instruction: order.instruction,
     target: order.target,
     recheck: recheck.pipe(Effect.flatMap(requireApproval)),

@@ -9,7 +9,12 @@ import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Scope, Generation, ReleaseId } from "./environment.ts";
-import { approvedOrder, checkedOrder } from "./handover-approval.ts";
+import {
+  approvedOrder,
+  checkedOrder,
+  executedBy,
+  recordExecution,
+} from "./handover-approval.ts";
 import {
   currentHandover,
   Epoch,
@@ -30,7 +35,9 @@ const conflict = () => deny(409);
 const exact = Schema.toEquivalence(Target);
 const samePointer = Schema.toEquivalence(State);
 export const hasImport = (kv: SyncKvStorage) => kv.get(backup) !== undefined;
-const encodePointer = Schema.encodeEffect(Schema.fromJsonString(State));
+const Pointer = Schema.fromJsonString(State);
+const encodePointer = Schema.encodeEffect(Pointer);
+const decodePointer = Schema.decodeOption(Pointer);
 const key = "release";
 const backup = "migration:source";
 const maxPilotPointerSize = 64 * 1024;
@@ -204,14 +211,14 @@ export const migrate = Effect.fnUntraced(function* (
 ) {
   const { storage } = ctx;
   const { kv } = storage;
-  const { scope, instruction, target, recheck } = yield* approvedOrder(
+  const { scope, digest, instruction, target, recheck } = yield* approvedOrder(
     ctx,
     bindings,
     request,
   );
   const pilot = yield* readPilot(bindings.STORE);
-  if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag === "Import") {
+    if (!(yield* confirmed(bindings, target))) return conflict();
     const source = yield* verifiedSource(
       kv,
       bindings.STORE,
@@ -219,10 +226,18 @@ export const migrate = Effect.fnUntraced(function* (
       instruction,
       target,
     );
-    yield* recheck;
-    // Import is a comparison, never a grant. A newer pilot snapshot can
-    // replace this staged input until its exact version has been fenced.
-    kv.put(backup, source);
+    const approval = yield* recheck;
+    // Import is a comparison, never a grant. One approval stages one source. A
+    // fresh approval can replace it until its exact version has been fenced.
+    const staged = readSource(kv);
+    if (!staged || !sameSource(staged, source)) {
+      if (executedBy(kv, digest)?.approvedAt === approval.approvedAt)
+        return conflict();
+      storage.transactionSync(() => {
+        kv.put(backup, source);
+        recordExecution(kv, approval);
+      });
+    }
     return Response.json(
       { writer: "pilot", epoch: 1, pointer: instruction.original },
       { headers: { "Cache-Control": "no-store" } },
@@ -234,6 +249,17 @@ export const migrate = Effect.fnUntraced(function* (
   if (!source) return conflict();
   const expectedMarker = yield* marker(source);
   const paused = pilot.text === expectedMarker;
+  // A completed order returns its receipt even after a newer release. Pause and
+  // Activate need the intact fence. Restore needs the reopened pilot.
+  const settled =
+    instruction._tag === "Restore"
+      ? Option.isSome(decodePointer(pilot.text))
+      : paused;
+  if (settled && executedBy(kv, digest)) {
+    yield* recheck;
+    return handover(kv, instruction);
+  }
+  if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag === "Pause" && before === null) {
     if (
       instruction.epoch !== 1 ||
@@ -259,7 +285,7 @@ export const migrate = Effect.fnUntraced(function* (
       });
       if (!saved) return conflict();
     }
-    yield* recheck;
+    const approval = yield* recheck;
     return yield* Effect.try({
       try: () =>
         storage.transactionSync(() => {
@@ -268,6 +294,7 @@ export const migrate = Effect.fnUntraced(function* (
           kv.delete("appliedAt");
           const result = handover(kv, instruction);
           if (!result.ok) throw conflict();
+          recordExecution(kv, approval);
           return result;
         }),
       catch: conflict,
@@ -284,7 +311,7 @@ export const migrate = Effect.fnUntraced(function* (
 
   // Close the SQLite gate first. On interruption the same instruction can
   // finish the conditional write, with both sides refusing new releases.
-  yield* recheck;
+  const approval = yield* recheck;
   const response = storage.transactionSync(() => {
     const latest = idlePointer(kv, scope);
     const serving = kv.get("applied");
@@ -295,7 +322,15 @@ export const migrate = Effect.fnUntraced(function* (
       !exact(serving, target)
     )
       return conflict();
-    return handover(kv, instruction);
+    const result = handover(kv, instruction);
+    // Another approved order can finish an interrupted Restore. A repeat that
+    // changes nothing is not an execution.
+    const acts =
+      currentHandover(kv)?.epoch !== before.epoch ||
+      (instruction._tag === "Restore" && paused);
+    if (result.ok && acts && !executedBy(kv, digest))
+      recordExecution(kv, approval);
+    return result;
   });
   if (!response.ok || instruction._tag !== "Restore") return response;
   const after = currentHandover(kv);

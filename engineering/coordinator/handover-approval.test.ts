@@ -7,7 +7,7 @@ import { Target } from "./delivery.ts";
 import {
   approvalKey,
   HandoverApproval,
-  isApproved,
+  currentApproval,
 } from "./handover-approval.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import { identities } from "./identity-fixture.ts";
@@ -146,6 +146,11 @@ const withoutApprovals = ({ storage, ...shared }: Snapshot) => ({
   ),
 });
 
+const execution = ({ storage }: Snapshot, pin: string) =>
+  Schema.decodeUnknownEffect(HandoverApproval)(
+    storage["handover:execution:" + pin],
+  );
+
 const drill = <E>(
   use: (
     site: Effect.Success<ReturnType<typeof setUp>>,
@@ -239,15 +244,17 @@ test("a stored approval holds only for its exact order, granted parties and unex
       const { order, authority } = approval;
       const checked = { digest, order, session: { rules, authority } };
       const holds = (
-        next: Partial<Parameters<typeof isApproved>[1]> = {},
+        next: Partial<Parameters<typeof currentApproval>[1]> = {},
         saved: unknown = approval,
         at = now,
       ) => {
         const values = new Map([[approvalKey(digest), saved]]);
-        return isApproved(
-          { get: (key: string) => values.get(key) },
-          { ...checked, ...next },
-          at,
+        return (
+          currentApproval(
+            { get: (key: string) => values.get(key) },
+            { ...checked, ...next },
+            at,
+          ) !== undefined
         );
       };
       expect(holds()).toBe(true);
@@ -610,8 +617,17 @@ test(
         yield* submitDuring(yield* stage(activate), "expire");
 
         const restorePaused = { ...restore, epoch: 2 };
-        yield* submitDuring(yield* stage(restorePaused), "corrupt");
+        const damaged = yield* stage(restorePaused);
+        yield* submitDuring(damaged, "corrupt");
         expect(yield* readRelease).toEqual(fence);
+        // The same approver can replace an unreadable approval.
+        expect((yield* approve(damaged)).status).toBe(200);
+        const repaired = yield* snapshot;
+        expect(
+          Schema.is(HandoverApproval)(
+            repaired.storage[approvalKey(OrderDigest.make(damaged))],
+          ),
+        ).toBe(true);
         // A new order can name the backup approver. Its approval lapses after
         // Restore commits to SQLite and before it reopens the pilot in R2.
         const covered = { requester, approver: backup };
@@ -628,10 +644,130 @@ test(
         });
         expect(yield* readRelease).toEqual(fence);
         expect((yield* submit(operator, reopening)).status).toBe(403);
+        const committing = yield* execution(committed, reopening);
         expect(yield* site.run(restorePaused, reopened, covered)).toBe(
           reopening,
         );
+        expect(yield* execution(yield* snapshot, reopening)).toEqual(
+          committing,
+        );
         expect((yield* readRelease).text).toBe(site.bytes + "\n");
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "rules replaced while Pause is being admitted leave the pilot fenced with no writer",
+  () =>
+    drill((site) =>
+      Effect.gen(function* () {
+        const { approve, first, put, readRelease, snapshot, stage, submit } =
+          site;
+        yield* site.importPilot;
+        const pin = yield* stage(pause);
+        expect((yield* approve(pin)).status).toBe(200);
+        yield* put(scope + "/approval-fault", "replace-rules");
+        const before = yield* snapshot;
+        expect((yield* submit(operator, pin)).status).toBe(403);
+        // R2 cannot make the pointer write depend on the rules. The admitted
+        // fence lands, and the next check stops the SQLite transition.
+        expect(yield* snapshot).toMatchObject({ storage: before.storage });
+        const marker = yield* encodeFence(site.firstVersion, first);
+        expect((yield* readRelease).text).toBe(marker);
+        expect((yield* submit(operator, pin)).status).toBe(403);
+        expect(yield* site.run(pause, site.paused)).toBe(pin);
+        expect((yield* readRelease).text).toBe(marker);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "one approval stages one source and a changed source needs a fresh approval",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { approve, readImport, snapshot, submit } = site;
+        const pin = yield* site.importPilot;
+        const staged = yield* snapshot;
+        const used = yield* execution(staged, pin);
+        expect((yield* submit(operator, pin)).status).toBe(200);
+        expect(yield* snapshot).toEqual(staged);
+        // The same bytes keep their ETag but become a new R2 version.
+        const store = yield* host.bucket;
+        const rewrite = yield* Effect.promise(() =>
+          store.put("release", site.bytes),
+        );
+        expect(rewrite.etag).toBe(site.firstEtag);
+        expect(rewrite.version).not.toBe(site.firstVersion);
+        const rewritten = yield* snapshot;
+        expect((yield* submit(operator, pin)).status).toBe(409);
+        expect((yield* readImport(operator, pin)).status).toBe(409);
+        expect(yield* snapshot).toEqual(rewritten);
+        expect((yield* approve(pin)).status).toBe(200);
+        expect((yield* submit(operator, pin)).status).toBe(200);
+        yield* expectStaged(yield* readImport(operator, pin), true);
+        const renewed = yield* execution(yield* snapshot, pin);
+        expect(renewed.approvedAt).toBeGreaterThan(used.approvedAt);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a completed Restore answers for its exact order after the pilot moves on",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { approve, configure, snapshot, stage, staffed, submit } = site;
+        const active = {
+          epoch: 3,
+          writer: "coordinator",
+          pointer: site.first,
+        };
+        const reopened = { epoch: 4, writer: "pilot", pointer: site.first };
+        const covered = { requester, approver: backup };
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        // A second order for a completed step reads its receipt. It did not
+        // cause that step, so it leaves no execution record.
+        const idle = yield* site.run(pause, site.paused, covered);
+        expect((yield* snapshot).storage).not.toHaveProperty([
+          "handover:execution:" + idle,
+        ]);
+        yield* site.run(activate, active);
+        const pin = yield* site.run(restore, reopened);
+        const used = yield* execution(yield* snapshot, pin);
+        const store = yield* host.bucket;
+        const next = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(site.state);
+        yield* Effect.promise(() => store.put("release", next));
+        yield* site.switchPilot(site.earlier, site.applied);
+        yield* configure(staffed);
+        expect((yield* submit(operator, pin)).status).toBe(403);
+        expect((yield* approve(pin)).status).toBe(200);
+        const moved = yield* snapshot;
+        const reply = yield* submit(operator, pin);
+        expect(reply.status).toBe(200);
+        expect(yield* Effect.promise<unknown>(() => reply.json())).toEqual(
+          reopened,
+        );
+        expect(yield* snapshot).toEqual(moved);
+        // The renewed approval does not replace the one that was used.
+        expect(yield* execution(moved, pin)).toEqual(used);
+
+        // An order that never ran, or a step without its fence, stays refused.
+        const other = yield* stage(restore, covered);
+        expect((yield* approve(other, backup)).status).toBe(200);
+        expect((yield* submit(operator, other)).status).toBe(409);
+        const earlierPin = yield* stage(activate);
+        expect((yield* approve(earlierPin)).status).toBe(200);
+        expect((yield* submit(operator, earlierPin)).status).toBe(409);
+        expect(yield* stage(restore)).toBe(pin);
+        yield* Effect.promise(() => store.put("release", "{}"));
+        expect((yield* submit(operator, pin)).status).toBe(409);
       }),
     ),
   30_000,
