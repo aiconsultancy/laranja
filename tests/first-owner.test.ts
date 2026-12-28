@@ -52,6 +52,12 @@ export type OwnerContract = [
   Has<"OwnerBindingTime", Bound["boundAt"]>,
 ];
 
+const immediate = (store: Store): typeof OwnerControl.Service.store => ({
+  get: (key) => store.get(key),
+  submitNow: (key, value, etag) => ({
+    completion: store.put(key, value, { onlyIf: { etagMatches: etag } }),
+  }),
+});
 const bootstrap = Effect.fnUntraced(function* () {
   const { env, values } = fixture();
   const store = env.STORE;
@@ -122,7 +128,7 @@ const bootstrap = Effect.fnUntraced(function* () {
       Layer.succeed(
         OwnerControl,
         OwnerControl.of({
-          store: storage,
+          store: immediate(storage),
           verify: authorize,
           reservation: expected,
         }),
@@ -138,7 +144,10 @@ const bootstrap = Effect.fnUntraced(function* () {
       Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
       Layer.succeed(
         InvitationOperator,
-        InvitationOperator.of({ store: storage, reservation: expected }),
+        InvitationOperator.of({
+          store: immediate(storage),
+          reservation: expected,
+        }),
       ),
     );
   return {
@@ -582,7 +591,7 @@ test("a failed revocation readback leaves the operator to confirm state", () =>
       const check = (expected = reservation) =>
         operatorInvitationRecord.pipe(
           Effect.provideService(InvitationOperator, {
-            store,
+            store: immediate(store),
             reservation: expected,
           }),
         );
@@ -644,17 +653,21 @@ const at = (
   clock: Clock.Clock,
   verification: number,
   dispatch: number | (() => number) = verification,
-) =>
-  Effect.provideService(Clock.Clock, {
+) => {
+  let sampled = 0;
+  return Effect.provideService(Clock.Clock, {
     currentTimeMillis: Effect.succeed(verification * 1000),
     currentTimeMillisUnsafe: () =>
-      (typeof dispatch === "number" ? dispatch : dispatch()) * 1000,
+      sampled++ < 2
+        ? verification * 1000
+        : (typeof dispatch === "number" ? dispatch : dispatch()) * 1000,
     currentTimeNanos: clock.currentTimeNanos,
     currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
     monotonicTimeNanos: clock.monotonicTimeNanos,
     monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
     sleep: (duration) => clock.sleep(duration),
   });
+};
 
 test("check the invitation, assertion and sign-in again at the exact dispatch boundary", () =>
   Effect.runPromise(
@@ -871,6 +884,68 @@ test("dispatch holds the shared installation lock only until the store call retu
           yield* revokeFirstOwnerInvitation.pipe(
             Effect.provide(operator(tracked)),
           );
+      }
+    }),
+  ));
+
+test("an interrupted submitted claim may settle after an operator reads pending", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { store, login, operator, layer } = yield* bootstrap();
+      const submitted: Parameters<Store["put"]>[] = [];
+      const provider: Store = {
+        ...store,
+        put: (...args) => {
+          submitted.push(args);
+          return Promise.reject(new Error("lost reply"));
+        },
+      };
+      const err = yield* Effect.flip(
+        claimFirstOwner(request(yield* login())).pipe(
+          Effect.provide(layer(provider)),
+        ),
+      );
+      expect(err.reason).toBe("unavailable");
+      expect(submitted).toHaveLength(1);
+      expect(
+        yield* operatorInvitationRecord.pipe(Effect.provide(operator())),
+      ).toBe("pending");
+      for (const args of submitted)
+        yield* Effect.promise(() => store.put(...args));
+      expect(
+        yield* operatorInvitationRecord.pipe(Effect.provide(operator())),
+      ).toBe("claimed");
+    }),
+  ));
+
+test("a second change within the window refuses dispatch and retains the greatest sample", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      for (const delta of [1, -1]) {
+        const { now, store, operator, journal, locked } = yield* bootstrap();
+        let samples = 0;
+        let writes = 0;
+        const failure = yield* Effect.flip(
+          revokeFirstOwnerInvitation.pipe(
+            Effect.provide(
+              operator({
+                ...store,
+                put: () => {
+                  writes++;
+                  return Promise.resolve(null);
+                },
+              }),
+            ),
+            at(clock, now, () => {
+              expect(locked()).toBe(true);
+              return samples++ === 0 ? now + 10 : now + 10 + delta;
+            }),
+          ),
+        );
+        expect(failure.reason).toBe("denied");
+        expect(writes).toBe(0);
+        expect(journal.get(firstOwnerKey)).toBe(now + 10 + Math.max(0, delta));
       }
     }),
   ));

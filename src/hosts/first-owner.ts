@@ -96,7 +96,9 @@ type Advance = (observed: number) => unknown;
 // Operator-owned, shared across processes for this installation. Atomically
 // retain and return the greatest observed Unix second, including after restart.
 // Hold the installation lock through synchronous dispatch, never through
-// remote completion. Missing or uncertain durable state must fail.
+// remote completion. Run once or fail before entry. Each advance is durable
+// before returning even on a later throw. Never retry the callback or reset
+// missing or uncertain state.
 export class InvitationTime extends Context.Service<
   InvitationTime,
   { readonly exclusive: <A>(run: (advance: Advance) => A) => A }
@@ -113,13 +115,27 @@ function observe(advance: Advance, milliseconds: number) {
 
 const trustedNow = Effect.gen(function* () {
   const time = yield* InvitationTime;
-  const milliseconds = yield* Clock.currentTimeMillis;
+  const clock = yield* Clock.Clock;
   const result = yield* Effect.try({
-    try: () => time.exclusive((advance) => observe(advance, milliseconds)),
+    try: () =>
+      time.exclusive((advance) =>
+        observe(advance, clock.currentTimeMillisUnsafe()),
+      ),
     catch: unavailable,
   });
   return typeof result === "number" ? result : yield* result;
 });
+
+// Submit exactly once before returning. No deferred submission or internal
+// retry. Only the result can be asynchronous. A generic Store does not
+// guarantee this, so the operator must supply a dedicated adapter.
+interface InvitationStore extends Pick<Store, "get"> {
+  submitNow(
+    key: string,
+    value: string,
+    etag: string,
+  ): { readonly completion: Promise<unknown> };
+}
 
 // The installer owns this dedicated store and the independent reservation.
 // The workload has no access to the store. Only the installer seeds pending.
@@ -127,7 +143,7 @@ export class OwnerControl extends Context.Service<
   OwnerControl,
   {
     readonly reservation: typeof OwnerReservation.Encoded;
-    readonly store: Store;
+    readonly store: InvitationStore;
     readonly verify: ReturnType<typeof verifier>;
   }
 >()("laranja/hosts/OwnerControl") {}
@@ -138,7 +154,7 @@ export class InvitationOperator extends Context.Service<
   InvitationOperator,
   {
     readonly reservation: typeof OwnerReservation.Encoded;
-    readonly store: Store;
+    readonly store: InvitationStore;
   }
 >()("laranja/hosts/InvitationOperator") {}
 
@@ -149,7 +165,7 @@ const reservationOf = (input: typeof OwnerReservation.Encoded) =>
     Effect.mapError(unavailable),
   );
 
-const read = Effect.fnUntraced(function* (store: Store) {
+const read = Effect.fnUntraced(function* (store: InvitationStore) {
   const object = yield* Effect.tryPromise({
     try: () => store.get(firstOwnerKey),
     catch: unavailable,
@@ -167,7 +183,7 @@ const read = Effect.fnUntraced(function* (store: Store) {
 });
 
 const matching = Effect.fnUntraced(function* (
-  store: Store,
+  store: InvitationStore,
   expected: typeof OwnerReservation.Type,
 ) {
   const record = yield* read(store);
@@ -184,7 +200,7 @@ export const operatorInvitationRecord = Effect.gen(function* () {
 });
 
 const inspect = Effect.fnUntraced(function* (
-  store: Store,
+  store: InvitationStore,
   expected: typeof OwnerReservation.Type,
 ) {
   const record = yield* matching(store, expected);
@@ -261,7 +277,7 @@ const authenticate = Effect.fnUntraced(function* (
 // Only terminal decisions can replace a pending record. The time check
 // and conditional write use a single synchronous dispatch boundary.
 const commit = Effect.fnUntraced(function* (
-  store: Store,
+  store: InvitationStore,
   etag: string,
   decision: Exclude<typeof OwnerRecord.Type, { state: "pending" }>,
   window: { readonly start: number; readonly end: number },
@@ -289,9 +305,7 @@ const commit = Effect.fnUntraced(function* (
             typeof updated === "number" ? denied() : updated,
           );
         }
-        return store.put(firstOwnerKey, bytes, {
-          onlyIf: { etagMatches: etag },
-        });
+        return store.submitNow(firstOwnerKey, bytes, etag).completion;
       }),
     catch: unavailable,
   });
