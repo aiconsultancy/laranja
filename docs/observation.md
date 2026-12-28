@@ -58,6 +58,14 @@ Run `bun tools/diagnostic-snapshot.ts < input.json` with a scoped [fixture](../t
 
 A 4xx or 5xx records an HTTP error even if the reported `outcome` says success. A 2xx needs an explicit success or failure to count as reliable. Redirects and informational responses never qualify. If either the status or outcome differs at one timestamp, that reading is `conflicting` even if both statuses indicate errors. An inconclusive or conflicting reading leaves earlier reliable evidence intact. The summary covers one input document and retains only timestamps, statuses and outcomes for each route. It cannot certify current health, establish customer impact or authorise recovery.
 
+### Compare windows against an independent heartbeat
+
+Run `bun test tests/monitor-routes.test.ts` to replay the [offline monitor](../tools/monitor-routes.ts). Pass `monitorRoutes` the operator’s watch, the independent receiver’s last heartbeat receipt (or `null`) and up to three raw diagnostic input streams in time order. The watch pins the scope, candidate, serving release (or `null`) and service principal. The receiver supplies the authenticated sender alongside each stream and timestamps the heartbeat for those same pins. The fixtures simulate that boundary. The monitor does no sign-in, polling, notification or deployment.
+
+Use one capture per attempt. Each stream has the snapshot’s 64 KiB and five-second limits. Captures must predate or match the start of the check. Each subsequent route sample must come after the preceding capture. Replayed, foreign or rejected windows stop the comparison and leave earlier evidence as history. Include route records only to avoid a malformed, out-of-scope or out-of-window record elsewhere invalidating a window.
+
+At the end of the check, both the heartbeat and the latest route sample must be less than 60 seconds old. An absent, invalid or expired heartbeat recommends `alert-observer-loss` and makes both statuses unknown even when the last probes passed. With a current heartbeat, each route can be healthy, unhealthy, unknown or unreachable. A missing or inconclusive sample leaves earlier reliable evidence available for investigation. The monitor recommends a hold on uncertainty or failure. A healthy comparison leaves progression unassessed. The environment’s release controls still decide whether to proceed.
+
 ## Production release evidence
 
 A [coordinator observer](../engineering/coordinator/README.md#independent-production-observation) uses a separate service identity with no team grants, verifier role or runner role. The gateway returns `X-Laranja-Generation` on production HTML and stylesheet responses, including an absent optional stylesheet. The external probe checks this value on both responses before comparing the bundle digest. This distinguishes a rollback from an older route serving the same content. Preview URLs omit the header. The dashboard’s project check remains separate and cannot settle a release.
