@@ -413,6 +413,13 @@ function history(
   };
 }
 
+export function currentMeasurement(report: Report, now: DateTime.Utc) {
+  return (
+    report.receivedAt <= now.epochMilliseconds &&
+    now.epochMilliseconds - report.measuredAt < lifetime
+  );
+}
+
 function visible(
   actor: Actor,
   snapshot: TargetSnapshot,
@@ -422,21 +429,17 @@ function visible(
   if (!report || !sameTarget(snapshot, report))
     return { reason: "missing" } as const;
   if (!actor.canObserve(report.verifier)) return { reason: "revoked" } as const;
-  if (
-    report.receivedAt > now.epochMilliseconds ||
-    now.epochMilliseconds - report.measuredAt >= lifetime
-  )
-    return { reason: "expired" } as const;
+  if (!currentMeasurement(report, now)) return { reason: "expired" } as const;
   return { reason: interpret(report), report } as const;
 }
 
-// Observations are short-lived reports from an independent verifier. They
-// neither change release state nor authorise a promotion or automatic recovery.
 // Optional per-registration isolation. Existing gateway callers keep the
 // original namespace and target hashes, including all retained history.
 export const ObservationRegistration = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{64}$/),
 ).pipe(Schema.brand("ObservationRegistration"));
+// Observations are short-lived reports from an independent verifier. They
+// neither change release state nor authorise a promotion or automatic recovery.
 export function observation(
   store: Store,
   actor: Actor,

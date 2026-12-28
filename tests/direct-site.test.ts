@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { type Brand, Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
 
 import {
   directRegistration,
@@ -453,5 +454,78 @@ test("a failing reader cannot confirm a binding, and a new handle or revision re
         { "index.html": upload["index.html"], "styles.css": new Blob([exact]) },
       );
       expect(review.next).toBe("review-plan");
+    }),
+  ));
+
+test("recheck the report window and signed session at the end of the last read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const start = yield* Clock.currentTimeMillis;
+      for (const [elapsed, expiry, expected] of [
+        [59_999, 3600, "healthy"],
+        [60_000, 3600, "stale"],
+        [30_000, 30, "denied"],
+      ] as const) {
+        const jwt = yield* Effect.promise(() =>
+          sign("owner", {
+            iat: Math.floor(start / 1000),
+            exp: Math.floor(start / 1000) + expiry,
+          }),
+        );
+        const { host, site, state } = yield* setup();
+        const reporter = yield* authorize(
+          yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
+            access,
+          ),
+          request(yield* Effect.promise(() => sign("check"))),
+        );
+        const registration = directRegistration(
+          yield* Schema.decodeEffect(DirectSiteBinding)(binding),
+        );
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(start);
+          const observer = observation(
+            site.store,
+            reporter,
+            () => Effect.succeed(state),
+            registration,
+          );
+          const before = yield* observer.get({});
+          yield* observer.report(
+            yield* Schema.decodeEffect(ObservationInput)({
+              target: before.target,
+              current: live,
+              generation: 3,
+              measuredAt: start,
+              result: { kind: "served", digest: live },
+            }),
+          );
+          const legacy = yield* observation(site.store, reporter, () =>
+            Effect.succeed(state),
+          ).get({});
+          expect(legacy.status).toBe("unknown");
+          expect(legacy.target).not.toBe(before.target);
+          let reads = 0;
+          const slow = () =>
+            Effect.gen(function* () {
+              if (++reads === 3) yield* TestClock.adjust(elapsed);
+              return yield* site.state();
+            });
+          const result = yield* Effect.result(
+            reviewDirectSite(
+              { ...host, current: () => [{ ...site, state: slow }] },
+              request(jwt),
+              plan,
+              upload,
+            ),
+          );
+          expect(reads).toBe(3);
+          expect(
+            result._tag === "Failure"
+              ? result.failure.reason
+              : result.success.serving.status,
+          ).toBe(expected);
+        }).pipe(Effect.provide(TestClock.layer()));
+      }
     }),
   ));

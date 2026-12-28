@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema } from "effect";
+import { DateTime, Effect, Schema } from "effect";
 
 import { ChangeScope } from "../preview-plan/index.ts";
 import { Generation, Principal, Receipt, State } from "../release/index.ts";
@@ -7,6 +7,7 @@ import { Scope } from "./diagnostic-contract.ts";
 import { bundleDigest, hash } from "./import-site.ts";
 import {
   observation,
+  currentMeasurement,
   ObservationView,
   ObservationInput,
   ObservationRegistration,
@@ -44,6 +45,8 @@ export const DirectSiteBinding = Schema.Struct({
 }).check(
   Schema.makeFilter(
     (b) =>
+      URL.canParse(b.origin) &&
+      new URL(b.origin).origin === b.origin &&
       b.policy.changeScope?.organizationId === b.organizationId &&
       b.policy.changeScope.projectId === b.projectId,
   ),
@@ -171,15 +174,21 @@ const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
 const readFailure = (e: Response) =>
   e.status === 409 ? stale() : unavailable();
 
+function sameResources(
+  a: Pick<Site, "store" | "state">,
+  b: Pick<Site, "store" | "state">,
+) {
+  return a.store === b.store && a.state === b.state;
+}
 function sameSession(
   principal: typeof Principal.Type,
   actor: Effect.Success<ReturnType<ReturnType<typeof verifier>>>,
-  clock: Clock.Clock,
+  now: DateTime.Utc,
 ) {
   return (
     actor.principal === principal &&
     actor.allowed("promote") &&
-    actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
+    actor.sessionActiveAt(now.epochMilliseconds)
   );
 }
 
@@ -209,7 +218,7 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
   if (digest !== plan.artifactDigest) return yield* invalid();
   const read = () =>
     Effect.try({
-      try: () => site.state(),
+      try: () => state.call(site),
       catch: () => new Response(null, { status: 503 }),
     }).pipe(
       Effect.flatten,
@@ -237,17 +246,17 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
     .pipe(Effect.mapError(denied));
   const serving = yield* read().pipe(Effect.mapError(readFailure));
   const latest = yield* resolve(host, registered.origin);
+  const now = yield* DateTime.now;
+  if (!sameSession(actor.principal, confirmed, now)) return yield* denied();
   if (
     !sameBinding(registered, latest.registered) ||
-    store !== latest.store ||
-    state !== latest.state ||
+    !sameResources({ store, state }, latest) ||
     generation !== plan.generation ||
     serving.current !== current ||
-    serving.generation !== generation
+    serving.generation !== generation ||
+    (report && !currentMeasurement(report, now))
   )
     return yield* stale();
-  const clock = yield* Clock.Clock;
-  if (!sameSession(actor.principal, confirmed, clock)) return yield* denied();
   return DirectSiteView.make({
     input: plan,
     revision: registered.revision,
