@@ -155,7 +155,17 @@ test(
         const item = yield* Effect.promise(() => control.get(key));
         if (!item) return yield* Effect.die("Missing inspection order");
         const text = yield* Effect.promise(() => item.text());
+        // The signed reader must reject a BOM even under the original
+        // digest. Hashing a decoder's stripped string would accept it.
+        const prefixed = "\uFEFF" + text;
+        yield* Effect.promise(() => control.put(key, prefixed));
+        const untouched = yield* site.snapshot;
+        const denied = yield* site.readReceipt(operator, pin);
+        expect(denied.status).toBe(409);
+        expect(yield* Effect.promise(() => denied.text())).toBe("");
+        expect(yield* site.snapshot).toEqual(untouched);
         for (const raw of [
+          prefixed,
           text + "\n",
           '{"operator":"user:other",' + text.slice(1),
         ]) {
@@ -638,6 +648,13 @@ test(
           original: previous,
           expected: previous,
         };
+        yield* refused({
+          ["handover:execution:" + displaced]: {
+            ...staged,
+            digest: displaced,
+            order: { ...staged.order, instruction: changed },
+          },
+        });
         const renewed = { ...committed, approvedAt: committed.approvedAt + 1 };
         const contradictory = {
           ...renewed,

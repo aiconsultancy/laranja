@@ -180,9 +180,62 @@ export const decisionUse = ({ approval, through }: Decision) =>
 
 type PolicySpan = { first: number; last: number; grants: GrantFact[] };
 
+// A policy version can occupy just one uninterrupted block of stagings.
+// Order blocks by generation, breaking ties by the known approval times.
+// At an exact tie only the version that continued into Pause must go last.
+function stagedUses(
+  imports: readonly Decision[],
+  ranges: ReadonlyMap<Version, PolicySpan>,
+  pause: Version | undefined,
+) {
+  const groups = new Map<Version, Decision[]>();
+  for (const step of imports) {
+    const { policyVersion } = step.approval.authority;
+    const orders = groups.get(policyVersion) ?? [];
+    orders.push(step);
+    groups.set(policyVersion, orders);
+  }
+  const blocks = [];
+  for (const [version, orders] of groups) {
+    const span = ranges.get(version);
+    if (!span) return;
+    const generations = orders.map(
+      ({ approval }) => approval.order.target.generation,
+    );
+    blocks.push({
+      orders,
+      first: Math.min(...generations),
+      last: Math.max(...generations),
+      span,
+      continues: version === pause,
+    });
+  }
+  blocks.sort(
+    (a, b) =>
+      a.first - b.first ||
+      a.last - b.last ||
+      a.span.first - b.span.first ||
+      a.span.last - b.span.last ||
+      Number(a.continues) - Number(b.continues),
+  );
+  const result: PolicyUse[] = [];
+  let previous = 0;
+  for (const { first, last, orders } of blocks) {
+    if (first < previous) return;
+    previous = last;
+    orders.sort(
+      ({ approval: a }, { approval: b }) =>
+        a.order.target.generation - b.order.target.generation ||
+        a.approvedAt - b.approvedAt,
+    );
+    result.push(...orders.map(decisionUse));
+  }
+  return result;
+}
+
 // Each policy version names a single write of the scoped rules object.
 // If two retained uses need the same version, that version must have
-// remained current between them. Earlier Import stagings may be unordered.
+// remained current between them.
 export function orderedPolicies(
   sequence: readonly PolicyUse[],
   imports: readonly Decision[],
@@ -207,10 +260,19 @@ export function orderedPolicies(
     ranges.set(policyVersion, span);
     return true;
   };
+  // An order may be approved early. A later renewal can also establish
+  // when the policy changed, even if it did not admit another write.
+  for (const { approval, renewal } of [...imports, ...transitions]) {
+    if (!record(approvalUse(approval))) return false;
+    if (renewal && !record(approvalUse(renewal, { executed: false })))
+      return false;
+  }
+  const stages = stagedUses(imports, ranges, sequence[0]?.policyVersion);
+  if (!stages) return false;
   const versions = new Set<Version>();
   let earliest = 0;
   let previous: Version | undefined;
-  for (const step of sequence) {
+  for (const step of [...stages, ...sequence]) {
     earliest = Math.max(earliest, step.from);
     if (!record(step, earliest)) return false;
     if (previous === step.policyVersion) continue;
@@ -219,13 +281,6 @@ export function orderedPolicies(
     previous = step.policyVersion;
   }
 
-  // An order may be approved early. A later renewal can also establish
-  // when the policy changed, even if it did not admit another write.
-  for (const { approval, renewal } of [...imports, ...transitions]) {
-    if (!record(approvalUse(approval))) return false;
-    if (renewal && !record(approvalUse(renewal, { executed: false })))
-      return false;
-  }
   // Versions outside the ordered steps are known from exact approval
   // times only. Each of those versions occupied one uninterrupted span.
   const others: PolicySpan[] = [];
@@ -241,18 +296,10 @@ export function orderedPolicies(
     end = span.last;
   }
 
-  // Every earlier staging preceded the matching final Import. Its rules
-  // can only overlap the ordered steps at the very first version.
-  let since = 0;
-  for (const { approval } of imports) {
-    const version = approval.authority.policyVersion;
-    if (version === sequence[0]?.policyVersion) continue;
-    if (versions.has(version)) return false;
-    since = Math.max(since, ranges.get(version)?.last ?? 0);
-  }
   // Fit each version as early as possible. If even one use cannot
   // precede the next outside span, every use must follow it. Carry all
   // lower bounds forward before checking grants, including at inspection.
+  let since = 0;
   const current = session.authority.policyVersion;
   let index = 0;
   let next = others[index];

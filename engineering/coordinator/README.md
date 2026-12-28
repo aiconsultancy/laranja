@@ -386,10 +386,12 @@ The coordinator checks the chain of SQLite receipts up to the current gate.
 A 200 requires an Import execution with the same instruction and target.
 Executions do not record the R2 version or ETag. If identical bytes were
 staged twice, inspection cannot establish which approval staged a particular
-version. Each retained manifest generation must name one target. Evidence
-IDs must agree on release and proof, and a promotion command digest must
-name one evidence ID. The reply does not verify the current serving target
-or R2 state.
+version. A staged generation cannot exceed the final Import generation.
+Each generation must name one manifest target and one pilot pointer across
+stagings. Evidence IDs must agree on release and proof. Among retained
+coordinator proofs, a promotion command digest must name one evidence ID.
+Import does not verify the pilot manifest’s plan ID against that digest.
+The reply does not verify the current serving target or R2 state.
 
 After a coordinator delivery, inspection needs `appliedAt` and the matching
 Observe once the operation settles. A pending observation stays readable.

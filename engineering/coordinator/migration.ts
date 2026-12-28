@@ -209,7 +209,6 @@ const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 function matchesImport(
   source: typeof Source.Type,
   imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
-  earliest: number,
   applied: typeof Target.Type,
   pending: unknown,
 ) {
@@ -228,27 +227,32 @@ function matchesImport(
     (pending !== undefined && (!Schema.is(Target)(pending) || !agrees(pending)))
   )
     return;
-  // A replaced staging can leave older executions under other digests.
-  const stages: (typeof State.Type)[] = [];
-  const found: PolicyUse[][] = [];
+  // Every staging needed confirmed() before Pause. advance() cannot
+  // rewind desired.json, and a pilot release always increments generation.
+  const original = source.instruction.original;
+  const pointers = new Map([[original.generation, original]]);
+  let found = false;
   for (const step of imports) {
     const { instruction, target } = step.approval.order;
+    if (instruction._tag !== "Import") return;
+    const pointer = instruction.original;
+    const prior = pointers.get(pointer.generation);
     if (
-      instruction._tag !== "Import" ||
-      !samePointer(instruction.original, instruction.expected) ||
-      !matchesTarget(instruction.original, target) ||
+      pointer.generation > original.generation ||
+      (prior && !samePointer(prior, pointer)) ||
+      !samePointer(pointer, instruction.expected) ||
+      !matchesTarget(pointer, target) ||
       !agrees(target)
     )
       return;
-    stages.push(instruction.original);
+    pointers.set(pointer.generation, pointer);
     if (
-      step.through >= earliest &&
       sameInstruction(instruction, source.instruction) &&
       exact(target, source.target)
     )
-      found.push([{ ...decisionUse(step), from: earliest }]);
+      found = true;
   }
-  return { stages, starts: imports.length ? found : [[]] };
+  return found || !imports.length ? pointers.values() : undefined;
 }
 
 // Pause clears the acknowledgement time. A later applied generation
@@ -377,14 +381,8 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const source = readSource(kv);
   if (!source || !sameInstruction(source.instruction, history.instruction))
     return conflict();
-  const staging = matchesImport(
-    source,
-    imports,
-    earliest,
-    applied,
-    kv.get("pending"),
-  );
-  if (!staging?.starts.length) return conflict();
+  const staging = matchesImport(source, imports, applied, kv.get("pending"));
+  if (!staging) return conflict();
   const times = switchTimes(
     kv,
     source.target,
@@ -396,7 +394,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     !times?.paths.length ||
     !consistentEvidence(
       history.instruction.original,
-      staging.stages,
+      staging,
       history.state,
       times.proofs,
     )
@@ -444,14 +442,12 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     policyUse(checked.session.authority, now),
   ];
   if (
-    !staging.starts.some((start) =>
-      times.paths.some((path) =>
-        orderedPolicies(
-          [...start, ...prefix, ...path, ...suffix],
-          imports,
-          [...gates, ...decisions],
-          checked.session,
-        ),
+    !times.paths.some((path) =>
+      orderedPolicies(
+        [...prefix, ...path, ...suffix],
+        imports,
+        [...gates, ...decisions],
+        checked.session,
       ),
     )
   )

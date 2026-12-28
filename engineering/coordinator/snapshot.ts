@@ -48,7 +48,7 @@ const sameProof = Schema.toEquivalence(
 // command digest also pins the evidence ID, even on a later rollback.
 export function consistentEvidence(
   original: typeof State.Type,
-  stages: readonly (typeof State.Type)[],
+  stages: Iterable<typeof State.Type>,
   retained: Model,
   proofs: readonly Proof[],
 ) {
@@ -56,7 +56,7 @@ export function consistentEvidence(
     Proof["id"],
     { release: Proof["release"]; before: number }
   >();
-  for (const stage of [original, ...stages]) {
+  for (const stage of stages) {
     for (const [id, release] of [
       [stage.currentEvidence, stage.current],
       [stage.previousEvidence, stage.previous],
@@ -76,17 +76,12 @@ export function consistentEvidence(
     if (!id) continue;
     const prior = imported.get(id);
     if (!prior) continue;
-    if (!release || release !== ReleaseId.make(prior.release)) return false;
-    if (id === original.currentEvidence || id === original.previousEvidence)
-      continue;
     // A site outside the imported slots needed a coordinator promotion.
-    // Its proof had to be ready before every staging that used it.
-    const steps = prior.before - original.generation;
-    if (!available(original, { release, evidence: id }, steps)) return false;
+    // That proof cannot predate any of the pilot stagings.
     if (
-      id === retained.liveEvidence &&
-      retained.previous &&
-      !available(original, retained.previous, steps - 1)
+      !release ||
+      release !== ReleaseId.make(prior.release) ||
+      (id !== original.currentEvidence && id !== original.previousEvidence)
     )
       return false;
   }

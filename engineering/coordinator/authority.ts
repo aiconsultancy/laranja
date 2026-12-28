@@ -657,6 +657,8 @@ export function reconciliation(
   return undefined;
 }
 
+const observationWindowMs = 30_000;
+
 // A refresh can only extend an already valid observation. Check both
 // decisions at their own timestamps, without reapplying today's policy.
 export function inspectedObservation(
@@ -676,7 +678,7 @@ export function inspectedObservation(
     !first.observer.startsWith("service:") ||
     first.observedAt < since ||
     settledAfter >= first.authority.expires ||
-    settledAfter - first.observedAt > 30_000 ||
+    settledAfter - first.observedAt > observationWindowMs ||
     latest.observedAt > now ||
     Math.max(settledAfter, latest.observedAt) >= latest.authority.expires
   )
@@ -693,7 +695,7 @@ export function inspectedObservation(
     policyUse(
       authority,
       Math.max(observedAt, settledAfter),
-      Math.min(observedAt + 30_000, authority.expires - 1),
+      Math.min(observedAt + observationWindowMs, authority.expires - 1),
       [{ action: "Observe", principal: first.observer, target }],
     );
   return {
@@ -746,7 +748,7 @@ export function signedObservation(
     !Schema.is(Schema.Natural)(since) ||
     report.observedAt < since ||
     report.observedAt > now ||
-    now - report.observedAt > 30_000 ||
+    now - report.observedAt > observationWindowMs ||
     !grant(rules, report.observer, "Observe", target, now)
   )
     return;
@@ -784,7 +786,7 @@ export const observation = Effect.fnUntraced(function* (
     !sameTarget(report.target, target) ||
     report.observedAt < since ||
     report.observedAt > now ||
-    now - report.observedAt > 30_000
+    now - report.observedAt > observationWindowMs
   )
     return yield* Effect.fail(deny(409));
   return { ...report, now };

@@ -79,38 +79,83 @@ test(
         // cannot already have held this operation's newly verified proof.
         const digest = "d".repeat(64);
         const earlier = site.first;
-        for (const [pointer, status] of [
-          [earlier, 200],
+        const later = {
+          generation: live.generation,
+          current: live.plan.release,
+          currentEvidence: live.plan.evidence,
+          previous: site.state.current,
+          previousEvidence: site.state.currentEvidence,
+        };
+        // A pre-Pause staging cannot come from a later generation,
+        // even if its manifest exactly matches the new applied target.
+        for (const [pointer, target, status] of [
+          [earlier, site.earlier, 200],
           [
             {
               ...earlier,
               previous: live.plan.release,
               previousEvidence: live.plan.evidence,
             },
+            site.earlier,
+            409,
+          ],
+          [later, live, 409],
+          [
+            { ...earlier, generation: live.generation + 1 },
+            { ...site.earlier, generation: live.generation + 1 },
             409,
           ],
         ] as const) {
-          yield* check(
-            waiting,
-            {
-              ["handover:execution:" + digest]: {
-                ...imported,
-                digest,
-                approvedAt: 1,
-                order: {
-                  ...imported.order,
-                  target: site.earlier,
-                  instruction: {
-                    ...imported.order.instruction,
-                    original: pointer,
-                    expected: pointer,
-                  },
+          const patch = {
+            ["handover:execution:" + digest]: {
+              ...imported,
+              digest,
+              approvedAt: 1,
+              order: {
+                ...imported.order,
+                target,
+                instruction: {
+                  ...imported.order.instruction,
+                  original: pointer,
+                  expected: pointer,
                 },
               },
             },
-            status,
-          );
+          };
+          yield* check(waiting, patch, status);
+          yield* check(settled, patch, status);
         }
+        // A second order for the final generation can be approved
+        // earlier, but must remain usable until the lower generation ran.
+        const repeated = "c".repeat(64);
+        const versions = (expires: number, version: string) => ({
+          ["handover:execution:" + digest]: {
+            ...imported,
+            digest,
+            approvedAt: 8,
+            order: {
+              ...imported.order,
+              target: site.earlier,
+              instruction: site.importOrder,
+            },
+          },
+          ["handover:execution:" + repeated]: {
+            ...imported,
+            digest: repeated,
+            approvedAt: 1,
+            authority: {
+              ...imported.authority,
+              expires,
+              policyVersion: version,
+            },
+          },
+        });
+        const version = imported.authority.policyVersion;
+        yield* check(waiting, versions(9, version), 200);
+        yield* check(waiting, versions(8, version), 409);
+        // The earlier generation cannot run under the policy that
+        // replaced one used to stage the final generation.
+        yield* check(waiting, versions(9, "old"), 409);
         const decode = Schema.decodeUnknownEffect(JournalEntry);
         const pending: Record<string, unknown> = {
           applied: site.applied,
