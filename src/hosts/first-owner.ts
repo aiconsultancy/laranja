@@ -3,6 +3,8 @@ import { decodeJwt } from "jose";
 
 import { Policy, type verifier } from "./access.ts";
 import {
+  installedOwner,
+  InstallationApplication,
   InstallationEvidence,
   InstallationPlan,
   InstallationTarget,
@@ -13,9 +15,7 @@ import type { Store } from "./store.ts";
 const seconds = Schema.Int.check(
   Schema.isBetween({ minimum: 1_000_000_000, maximum: 9_999_999_999 }),
 );
-const provider = Schema.String.check(
-  Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/),
-).pipe(Schema.brand("OwnerIdentityProviderId"));
+const { provider } = InstallationApplication.fields;
 const { issuer, ownerPrincipal } = InstallationEvidence.fields.access.fields;
 export const OwnerReservation = Schema.Struct({
   target: InstallationTarget,
@@ -30,6 +30,10 @@ export const OwnerReservation = Schema.Struct({
 
 const authenticatedAt = seconds.pipe(Schema.brand("OwnerAuthenticationTime"));
 const boundAt = seconds.pipe(Schema.brand("OwnerBindingTime"));
+const validUntil = (
+  reservation: typeof OwnerReservation.Type,
+  signIn: typeof authenticatedAt.Type,
+) => Math.min(reservation.expiresAt, signIn + 300);
 const fresh = (
   reservation: typeof OwnerReservation.Type,
   signIn: typeof authenticatedAt.Type,
@@ -37,13 +41,12 @@ const fresh = (
 ) =>
   signIn > reservation.openedAt &&
   signIn <= now &&
-  now - signIn < 300 &&
-  now < reservation.expiresAt;
+  now < validUntil(reservation, signIn);
 
 export const OwnerRecord = Schema.Union([
   Schema.Struct({
     reservation: OwnerReservation,
-    state: Schema.Literal("pending"),
+    state: Schema.Literals(["pending", "revoked"]),
   }),
   Schema.Struct({
     reservation: OwnerReservation,
@@ -95,14 +98,18 @@ export class OwnerControl extends Context.Service<
 >()("laranja/hosts/OwnerControl") {}
 export const firstOwnerKey = "installation/first-owner/v1";
 
-const read = Effect.fnUntraced(function* () {
+const context = Effect.gen(function* () {
   const control = yield* OwnerControl;
   const expected = yield* Schema.decodeEffect(OwnerReservation)(
     control.reservation,
     strict,
   ).pipe(Effect.mapError(unavailable));
+  return { expected, control };
+});
+
+const read = Effect.fnUntraced(function* (store: Store) {
   const object = yield* Effect.tryPromise({
-    try: () => control.store.get(firstOwnerKey),
+    try: () => store.get(firstOwnerKey),
     catch: unavailable,
   });
   if (!object?.etag || object.size > maxRecordBytes)
@@ -114,12 +121,29 @@ const read = Effect.fnUntraced(function* () {
   const saved = yield* Schema.decodeEffect(codec)(bytes, strict).pipe(
     Effect.mapError(unavailable),
   );
-  if (!matches(expected, saved.reservation)) return yield* conflict();
-  return { saved, etag: object.etag, control };
+  return { saved, etag: object.etag };
+});
+
+const inspect = Effect.fnUntraced(function* (
+  store: Store,
+  expected: typeof OwnerReservation.Type,
+) {
+  const record = yield* read(store);
+  if (!matches(expected, record.saved.reservation)) return yield* conflict();
+  const installed = yield* installedOwner(expected.target).pipe(
+    Effect.mapError((error) =>
+      error.reason === "conflict" ? conflict() : unavailable(),
+    ),
+  );
+  const { openedAt, expiresAt } = expected;
+  if (!matches(expected, { ...installed, openedAt, expiresAt }))
+    return yield* conflict();
+  return record;
 });
 
 export const firstOwnerStatus = Effect.gen(function* () {
-  const { saved } = yield* read();
+  const { expected, control } = yield* context;
+  const { saved } = yield* inspect(control.store, expected);
   if (saved.state === "pending") {
     const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
     if (now < saved.reservation.openedAt || now >= saved.reservation.expiresAt)
@@ -135,10 +159,13 @@ const authenticate = Effect.fnUntraced(function* (
 ) {
   const header = "Cf-Access-Jwt-Assertion";
   const token = request.headers.get(header);
+  const origin = "https://" + reservation.target.host;
   if (
     !token ||
     token.includes(",") ||
-    !request.url.startsWith("https://" + reservation.target.host + "/")
+    request.method !== "POST" ||
+    request.url !== origin + "/_claim" ||
+    request.headers.get("Origin") !== origin
   )
     return yield* denied();
   const policy = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))({
@@ -171,12 +198,13 @@ const authenticate = Effect.fnUntraced(function* (
 
 export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
   function* (request: Request) {
-    const { saved, etag, control } = yield* read();
-    if (saved.state !== "pending") return yield* conflict();
-    const { reservation } = saved;
+    const { expected: reservation, control } = yield* context;
     const proof = yield* authenticate(request, reservation, control.verify);
+    const { saved, etag } = yield* inspect(control.store, reservation);
+    if (saved.state !== "pending") return yield* conflict();
+    const clock = yield* Clock.Clock;
     const now = yield* Schema.decodeEffect(boundAt)(
-      Math.floor((yield* Clock.currentTimeMillis) / 1000),
+      Math.floor((yield* clock.currentTimeMillis) / 1000),
     ).pipe(Effect.mapError(unavailable));
     if (
       proof.exp <= now ||
@@ -195,16 +223,27 @@ export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
     );
     if (new TextEncoder().encode(bytes).length > maxRecordBytes)
       return yield* unavailable();
+    const deadline = Math.min(
+      proof.exp,
+      validUntil(reservation, proof.auth_time),
+    );
+    const expired = Symbol();
     const result = yield* Effect.tryPromise({
-      try: () =>
-        control.store.put(firstOwnerKey, bytes, {
+      try: () => {
+        // No scheduling boundary between the last check and the conditional write.
+        const dispatch = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
+        if (!(dispatch >= now && dispatch < deadline))
+          return Promise.resolve(expired);
+        return control.store.put(firstOwnerKey, bytes, {
           onlyIf: { etagMatches: etag },
-        }),
+        });
+      },
       catch: unavailable,
     });
+    if (result === expired) return yield* denied();
     if (result === null) return yield* conflict();
     if (typeof result !== "object") return yield* unavailable();
-    const confirmed = yield* read();
+    const confirmed = yield* read(control.store);
     if (!Schema.toEquivalence(OwnerRecord)(claimed, confirmed.saved))
       return yield* unavailable();
     return confirmed.saved.state;

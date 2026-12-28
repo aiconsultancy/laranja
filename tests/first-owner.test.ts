@@ -9,7 +9,7 @@ import {
   Ref,
   Schema,
 } from "effect";
-import type { JWTPayload } from "jose";
+import { generateKeyPair, SignJWT, decodeJwt, type JWTPayload } from "jose";
 
 import {
   claimFirstOwner,
@@ -19,8 +19,20 @@ import {
   OwnerRecord,
   OwnerReservation,
 } from "../src/hosts/first-owner.ts";
+import {
+  inspectInstallation,
+  installedOwner,
+  InstallationReader,
+} from "../src/hosts/installation.ts";
 import type { Store } from "../src/hosts/store.ts";
-import { audience, authorize, fixture, issuer, sign } from "./site-fixture.ts";
+import {
+  target,
+  empty,
+  inventory,
+  reader,
+  pin,
+} from "./installation-fixture.ts";
+import { audience, authorize, fixture, sign } from "./site-fixture.ts";
 
 type Has<T extends string, Value extends Brand.Brand<T>> = Value;
 type Reservation = typeof OwnerReservation.Type;
@@ -35,23 +47,26 @@ export type OwnerContract = [
   Has<"OwnerBindingTime", Bound["boundAt"]>,
 ];
 
-const target = {
-  account: "a".repeat(32),
-  host: "deploy.example.org",
-  owner: "owner@example.org",
-  version: "v1.2.3",
-};
 const bootstrap = Effect.fnUntraced(function* () {
   const { env, values } = fixture();
   const store = env.STORE;
   const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  const first = yield* inspectInstallation(target).pipe(
+    Effect.provide(reader(empty)),
+  );
+  if (first.state !== "new")
+    return yield* Effect.die("expected a fresh installation");
+  const { plan } = first;
+  const complete = {
+    ...empty,
+    journal: { plan, phase: "complete" },
+    resources: inventory(plan),
+  } as const;
+  const installed = yield* installedOwner(target).pipe(
+    Effect.provide(reader(complete)),
+  );
   const reservation: typeof OwnerReservation.Encoded = {
-    target,
-    plan: "b".repeat(64),
-    issuer,
-    audience,
-    provider: "example-idp",
-    ownerPrincipal: "user:owner",
+    ...installed,
     openedAt: now - 60,
     expiresAt: now + 600,
   };
@@ -70,22 +85,27 @@ const bootstrap = Effect.fnUntraced(function* () {
     );
   const layer = (
     storage: Store = store,
-    verify = authorize,
     expected = reservation,
+    read = () => Effect.succeed<unknown>(complete),
   ) =>
-    Layer.succeed(
-      OwnerControl,
-      OwnerControl.of({
-        store: storage,
-        verify,
-        reservation: expected,
-      }),
+    Layer.merge(
+      Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
+      Layer.succeed(
+        OwnerControl,
+        OwnerControl.of({
+          store: storage,
+          verify: authorize,
+          reservation: expected,
+        }),
+      ),
     );
-  return { store, values, pending, reservation, now, login, layer };
+  return { store, values, pending, reservation, now, login, layer, complete };
 });
 const request = (jwt: string, host = target.host) =>
-  new Request("https://" + host + "/", {
+  new Request("https://" + host + "/_claim", {
+    method: "POST",
     headers: {
+      Origin: "https://" + host,
       "Cf-Access-Jwt-Assertion": jwt,
       "Cf-Access-Authenticated-User-Email": target.owner,
     },
@@ -94,26 +114,29 @@ const request = (jwt: string, host = target.host) =>
 test("two verified sign-ins read pending together and only one binds the owner", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { store, values, login, layer, reservation } = yield* bootstrap();
+      const { store, values, login, layer, reservation, complete } =
+        yield* bootstrap();
       const arrived = yield* Ref.make(0);
       const gate = yield* Deferred.make<void>();
-      const verify: typeof authorize = (raw, req) =>
-        authorize(raw, req).pipe(
-          Effect.tap(() =>
-            Effect.gen(function* () {
-              if ((yield* Ref.updateAndGet(arrived, (n) => n + 1)) === 2)
-                yield* Deferred.succeed(gate, undefined);
-              yield* Deferred.await(gate);
-            }),
-          ),
-        );
+      const barrier = () =>
+        Effect.gen(function* () {
+          if ((yield* Ref.updateAndGet(arrived, (n) => n + 1)) === 2)
+            yield* Deferred.succeed(gate, undefined);
+          yield* Deferred.await(gate);
+          return complete;
+        });
+      const stale = yield* Effect.promise(() => store.head(firstOwnerKey));
+      if (!stale) return yield* Effect.die("expected a pending record");
       const first = yield* login({ jti: "one" });
       const second = yield* login({ jti: "two" });
       const race = yield* Effect.forEach(
         [first, second],
         (token) => Effect.result(claimFirstOwner(request(token))),
         { concurrency: 2 },
-      ).pipe(Effect.provide(layer(store, verify)), Effect.timeout("3 seconds"));
+      ).pipe(
+        Effect.provide(layer(store, reservation, barrier)),
+        Effect.timeout("3 seconds"),
+      );
       expect(race.map((r) => r._tag).sort()).toEqual(["Failure", "Success"]);
       for (const result of race) {
         if (result._tag === "Failure")
@@ -152,6 +175,16 @@ test("two verified sign-ins read pending together and only one binds the owner",
         );
         expect(replay.reason).toBe("conflict");
       }
+      const lateRevocation = yield* Effect.promise(() =>
+        store.put(firstOwnerKey, "revoked", {
+          onlyIf: { etagMatches: stale.etag },
+        }),
+      );
+      expect(lateRevocation).toBeNull();
+      const unauthenticated = yield* Effect.flip(
+        claimFirstOwner(request("invalid")).pipe(Effect.provide(layer())),
+      );
+      expect(unauthenticated.reason).toBe("denied");
       expect(values.size).toBe(1);
       expect(values.get(firstOwnerKey)).toBe(bytes);
     }),
@@ -163,9 +196,21 @@ test("only the reserved person can claim with a fresh verified human sign-in", (
       const { values, login, layer, pending, now, reservation } =
         yield* bootstrap();
       const valid = yield* login();
+      const forged = yield* Effect.promise(async () => {
+        const { privateKey } = await generateKeyPair("RS256");
+        return new SignJWT(decodeJwt(valid))
+          .setProtectedHeader({ alg: "RS256", kid: "test" })
+          .sign(privateKey);
+      });
+      const crossSite = request(valid);
+      crossSite.headers.set("Origin", "https://other.example.org");
       for (const req of [
         request(""),
         request("invalid"),
+        request(forged),
+        crossSite,
+        new Request(request(valid), { method: "GET" }),
+        new Request("https://" + target.host + "/", request(valid)),
         request(valid + "," + valid),
         request(valid, "other.example.org"),
         request(yield* login({}, "other")),
@@ -217,15 +262,13 @@ test("a refreshed assertion cannot freshen an old sign-in or reopen a lapsed inv
         const expired = yield* Effect.flip(
           claimFirstOwner(
             request(yield* login({ auth_time: authenticated })),
-          ).pipe(Effect.provide(layer(store, authorize, invite))),
+          ).pipe(Effect.provide(layer(store, invite))),
         );
         expect(expired.reason).toBe("denied");
         expect(values.get(firstOwnerKey)).toBe(bytes);
         if (invite.expiresAt === now) {
           const status = yield* Effect.flip(
-            firstOwnerStatus.pipe(
-              Effect.provide(layer(store, authorize, invite)),
-            ),
+            firstOwnerStatus.pipe(Effect.provide(layer(store, invite))),
           );
           expect(status.reason).toBe("denied");
         }
@@ -233,7 +276,7 @@ test("a refreshed assertion cannot freshen an old sign-in or reopen a lapsed inv
     }),
   ));
 
-test("a missing, malformed, replaced or mismatched reservation never seeds an owner", () =>
+test("a missing, malformed or mismatched reservation never seeds an owner", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const { values, store, reservation, login, layer, pending } =
@@ -255,27 +298,12 @@ test("a missing, malformed, replaced or mismatched reservation never seeds an ow
         { provider: "other" },
       ]) {
         const stale = yield* Effect.flip(
-          claimFirstOwner(request(jwt)).pipe(
-            Effect.provide(
-              layer(store, authorize, { ...reservation, ...changed }),
-            ),
+          firstOwnerStatus.pipe(
+            Effect.provide(layer(store, { ...reservation, ...changed })),
           ),
         );
         expect(stale.reason).toBe("conflict");
       }
-      const replaced: typeof authorize = (raw, req) =>
-        authorize(raw, req).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => values.set(firstOwnerKey, "retired")),
-          ),
-        );
-      const race = yield* Effect.flip(
-        claimFirstOwner(request(jwt)).pipe(
-          Effect.provide(layer(store, replaced)),
-        ),
-      );
-      expect(race.reason).toBe("conflict");
-      expect(values.get(firstOwnerKey)).toBe("retired");
       for (const value of ["retired", pending + "!", "x".repeat(4097), null]) {
         if (value) values.set(firstOwnerKey, value);
         else values.clear();
@@ -330,5 +358,146 @@ test("a write acknowledgement needs matching readback", () =>
       );
       expect(err.reason).toBe("unavailable");
       expect(values.get(firstOwnerKey)).toBe(pending);
+      expect(
+        yield* claimFirstOwner(request(yield* login())).pipe(
+          Effect.provide(layer()),
+        ),
+      ).toBe("claimed");
+    }),
+  ));
+
+test("agreeing reservations cannot replace independent installed application evidence", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { values, store, reservation, login, layer, complete, pending } =
+        yield* bootstrap();
+      const { ingress } = complete.resources;
+      const jwt = yield* login();
+      const withApplication = (application: unknown) => ({
+        ...complete,
+        resources: {
+          ...complete.resources,
+          ingress: { ...ingress, application },
+        },
+      });
+      for (const evidence of [
+        empty,
+        { ...complete, journal: { ...complete.journal, phase: "reserved" } },
+        { ...complete, resources: { ...complete.resources, gateway: null } },
+        {
+          ...complete,
+          access: { ...complete.access, ownerPrincipal: "user:replacement" },
+        },
+        withApplication(undefined),
+        withApplication({ ...ingress.application, host: "other.example.org" }),
+        withApplication({ ...ingress.application, audience: "b".repeat(64) }),
+        withApplication({
+          ...ingress.application,
+          issuer: "https://other.cloudflareaccess.com",
+        }),
+        withApplication({ ...ingress.application, provider: "unrelated" }),
+      ]) {
+        const refused = yield* Effect.flip(
+          claimFirstOwner(request(jwt)).pipe(
+            Effect.provide(
+              layer(store, reservation, () => Effect.succeed(evidence)),
+            ),
+          ),
+        );
+        expect(["unavailable", "conflict"]).toContain(refused.reason);
+        expect(values.get(firstOwnerKey)).toBe(pending);
+      }
+      const unrelated = { ...reservation, plan: "e".repeat(64) };
+      const bytes = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )({ reservation: unrelated, state: "pending" });
+      values.set(firstOwnerKey, bytes);
+      const refused = yield* Effect.flip(
+        claimFirstOwner(request(jwt)).pipe(
+          Effect.provide(layer(store, unrelated)),
+        ),
+      );
+      expect(refused.reason).toBe("conflict");
+      expect(values.get(firstOwnerKey)).toBe(bytes);
+    }),
+  ));
+
+test("a conditional revocation winning the race leaves a revoked invitation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { store, login, layer, reservation, complete } = yield* bootstrap();
+      const pending = yield* Effect.promise(() => store.head(firstOwnerKey));
+      if (!pending) return yield* Effect.die("expected a pending record");
+      const revoked = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )({ reservation, state: "revoked" });
+      const revoke = () =>
+        Effect.promise(async () => {
+          await store.put(firstOwnerKey, revoked, {
+            onlyIf: { etagMatches: pending.etag },
+          });
+          return complete;
+        });
+      for (const setup of [layer(store, reservation, revoke), layer()]) {
+        const refused = yield* Effect.flip(
+          claimFirstOwner(request(yield* login())).pipe(Effect.provide(setup)),
+        );
+        expect(refused.reason).toBe("conflict");
+        expect(yield* firstOwnerStatus.pipe(Effect.provide(layer()))).toBe(
+          "revoked",
+        );
+      }
+    }),
+  ));
+
+test("check the invitation, assertion and sign-in again at the exact dispatch boundary", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      const at = (verification: number, dispatch = verification) =>
+        Effect.provideService(Clock.Clock, {
+          currentTimeMillis: Effect.succeed(verification * 1000),
+          currentTimeMillisUnsafe: () => dispatch * 1000,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          monotonicTimeNanos: clock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+          sleep: (duration) => clock.sleep(duration),
+        });
+      for (const [delay, assertion, invitation, accepted] of [
+        [298, 600, 600, true],
+        [299, 600, 600, false],
+        [120, 120, 600, false],
+        [120, 600, 120, false],
+        [-1, 600, 600, false],
+      ] as const) {
+        const { now, store, values, login, layer, reservation } =
+          yield* bootstrap();
+        const expected = { ...reservation, expiresAt: now + invitation };
+        const pending = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )({ reservation: expected, state: "pending" });
+        values.set(firstOwnerKey, pending);
+        const setup = layer(store, expected);
+        const early = yield* Effect.flip(
+          firstOwnerStatus.pipe(
+            Effect.provide(setup),
+            at(expected.openedAt - 1),
+          ),
+        );
+        expect(early.reason).toBe("denied");
+        const jwt = yield* login({ exp: now + assertion });
+        const attempt = yield* Effect.result(
+          claimFirstOwner(request(jwt)).pipe(
+            Effect.provide(setup),
+            at(now, now + delay),
+          ),
+        );
+        expect(attempt._tag).toBe(accepted ? "Success" : "Failure");
+        if (attempt._tag === "Failure") {
+          expect(attempt.failure.reason).toBe("denied");
+          expect(values.get(firstOwnerKey)).toBe(pending);
+        }
+      }
     }),
   ));

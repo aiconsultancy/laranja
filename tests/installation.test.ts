@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type Brand, Effect, Layer, Schema } from "effect";
+import { type Brand, Effect, Schema } from "effect";
 
 import {
   confirmInstallation,
@@ -9,8 +9,17 @@ import {
   InstallationEvidence,
   InstallationInspection,
   InstallationReader,
-  InstallationTarget,
 } from "../src/hosts/installation.ts";
+import {
+  target,
+  pin,
+  zone,
+  access,
+  resources,
+  empty,
+  inventory,
+  reader,
+} from "./installation-fixture.ts";
 
 type Has<T extends string, Value extends Brand.Brand<T>> = Value;
 type Inspection = typeof InstallationInspection.Type;
@@ -28,73 +37,6 @@ export type InstallationContract = [
   Has<"InstallationAccessDigest", Evidence["access"]["intendedPolicyDigest"]>,
 ];
 
-const target: typeof InstallationTarget.Encoded = {
-  account: "a".repeat(32),
-  host: "deploy.example.org",
-  owner: "owner@example.org",
-  version: "v1.2.3",
-};
-const pin = { version: target.version, cliDigest: "b".repeat(64) };
-const zone = {
-  account: target.account,
-  id: "c".repeat(32),
-  name: "example.org",
-  active: true,
-  authoritativeForHost: true,
-} as const;
-const access = {
-  account: target.account,
-  owner: target.owner,
-  issuer: "https://example.cloudflareaccess.com",
-  ownerPrincipal: "user:owner-1",
-  intendedPolicyDigest: "d".repeat(64),
-  eligible: true,
-} as const;
-const resources = {
-  hostnameBinding: null,
-  ingress: null,
-  stores: null,
-  coordinator: null,
-  workflows: null,
-  gateway: null,
-  project: null,
-};
-const empty: typeof InstallationEvidence.Encoded = {
-  host: target.host,
-  zone,
-  access,
-  permissionsConfirmed: true,
-  journal: null,
-  resources,
-};
-function inventory(plan: NonNullable<Evidence["journal"]>["plan"]) {
-  return {
-    hostnameBinding: plan,
-    ingress: {
-      plan,
-      state: "complete",
-      policyDigest: access.intendedPolicyDigest,
-    },
-    stores: plan,
-    coordinator: plan,
-    workflows: plan,
-    gateway: {
-      plan,
-      state: "serving",
-      allRoutesProtected: true,
-      alternateUrlsDenied: true,
-    },
-    project: plan,
-  } as const;
-}
-const reader = (evidence: unknown, release = pin) =>
-  Layer.succeed(
-    InstallationReader,
-    InstallationReader.of({
-      pin: release,
-      read: () => Effect.succeed(evidence),
-    }),
-  );
 const inspect = (evidence: unknown) =>
   inspectInstallation(target).pipe(Effect.provide(reader(evidence)));
 const encode = Schema.encodeEffect(InstallationInspection);
@@ -330,6 +272,20 @@ test("staged gateways have no routes and serving gateways need complete protecte
           pending,
           { ...full.ingress, plan: "f".repeat(64) },
           { ...full.ingress, policyDigest: "e".repeat(64) },
+          {
+            ...full.ingress,
+            application: {
+              ...full.ingress.application,
+              host: "other.example.org",
+            },
+          },
+          {
+            ...full.ingress,
+            application: {
+              ...full.ingress.application,
+              issuer: "https://other.cloudflareaccess.com",
+            },
+          },
         ]) {
           const invalid = { ...base, resources: { ...full, ingress } };
           expect((yield* Effect.flip(inspect(invalid))).reason).toBe(
