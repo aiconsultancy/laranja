@@ -38,7 +38,7 @@ test("the independent probe binds its configured site and service to the applied
           expect(String(origin)).toBe(input[0]);
           expect(Number(generation)).toBe(3);
           expect(expected).toBe(digest);
-          return Effect.succeed(measuredAt);
+          return Effect.succeed({ observedAt: measuredAt, healthy: true });
         },
       );
       expect(yield* Schema.encodeEffect(Report)(result)).toEqual({
@@ -79,6 +79,9 @@ test("a foreign, unverified or malformed target cannot direct the observer", () 
         [...input.slice(0, 2), "user:admin"],
         input.slice(1),
         [...input, "extra"],
+        [...input, "--confirm-mismatch"],
+        [...input, "--confirm-mismatch", "invalid"],
+        [...input, "--confirm-mismatch", digest, "extra"],
       ]) {
         yield* Effect.flip(measureApplied(config, yield* json(target), denied));
       }

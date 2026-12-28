@@ -3,11 +3,13 @@ import { expect, test } from "bun:test";
 import { Clock, Effect, Schema } from "effect";
 
 import gateway from "../../src/hosts/gateway.ts";
+import { bundleDigest } from "../../src/hosts/import-site.ts";
 import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance, manifestKey, matchesDesired, pointerKey } from "./desired.ts";
 import { identities } from "./identity-fixture.ts";
 import { HistoryRow } from "./journal.ts";
+import { probeWindow } from "./observation-fixture.ts";
 import { activeCandidateKey } from "./proof.ts";
 import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
 import { namespace } from "./selected-fixture.ts";
@@ -50,11 +52,10 @@ const rehearse = Effect.fnUntraced(function* (
   const observe = Effect.fnUntraced(function* (
     client: Effect.Success<ReturnType<typeof access>>,
     target: typeof Target.Type,
-    healthy: boolean,
   ) {
     yield* client.put(scope + "/observation", {
       target,
-      healthy,
+      healthy: true,
       observer,
       observedAt: yield* Clock.currentTimeMillis,
     });
@@ -62,11 +63,11 @@ const rehearse = Effect.fnUntraced(function* (
       yield* client.post(observer, { action: "Observe", target }),
     );
     expect(receipt).toMatchObject({
-      result: healthy ? "verified" : "failed",
+      result: "verified",
       generation: target.generation,
     });
   });
-  const promote = Effect.fnUntraced(function* (base: number, healthy: boolean) {
+  const promote = Effect.fnUntraced(function* (base: number) {
     const client = yield* access(
       host,
       keys,
@@ -81,11 +82,13 @@ const rehearse = Effect.fnUntraced(function* (
     });
     if (lost) expect(yield* client.status(runner, "Deliver")).toBe(503);
     expect(yield* result(yield* client.run(runner, "Deliver"))).toEqual(live);
-    yield* observe(client, live, healthy);
+
     return { client, live };
   });
-  const first = yield* promote(0, true);
-  const { client, live } = yield* promote(1, scenario !== "failed promotion");
+  const first = yield* promote(0);
+  yield* observe(first.client, first.live);
+  const { client, live } = yield* promote(1);
+  if (scenario !== "failed promotion") yield* observe(client, live);
   const { post, configure, rules } = client;
   const retained = first.live.plan;
   if (!retained.evidence) return yield* Effect.die("Missing retained proof");
@@ -132,6 +135,31 @@ const rehearse = Effect.fnUntraced(function* (
     yield* put(assets, bundle);
   });
   yield* archive;
+  if (scenario === "failed promotion") {
+    expect((yield* start).status).toBe(409);
+    const page = new TextEncoder().encode("unexpected release");
+    expect(yield* Effect.flip(probeWindow(live, () => page, 15))).toMatchObject(
+      { phase: "release" },
+    );
+    const report = yield* probeWindow(
+      live,
+      () => page,
+      15,
+      "--confirm-mismatch",
+      bundleDigest(page, null),
+    );
+    expect(report).toMatchObject({ target: live, observer, healthy: false });
+    yield* client.put(scope + "/observation", report);
+    expect((yield* run(human, "Observe", live)).status).toBe(403);
+    expect(yield* result(yield* run(observer, "Observe", live))).toMatchObject({
+      result: "failed",
+      actor: observer,
+      generation: 2,
+    });
+    yield* host.restart;
+    expect((yield* run(observer, "Rollback")).status).toBe(403);
+    expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
+  }
   if (scenario === "restored") {
     for (const who of [agent, reviewer, runner, observer])
       expect((yield* run(who, "Rollback")).status).toBe(403);
@@ -288,7 +316,7 @@ const rehearse = Effect.fnUntraced(function* (
     ).toBe(409);
     yield* configure(admins);
     expect((yield* deliver).status).toBe(409);
-    yield* observe(client, restored, true);
+    yield* observe(client, restored);
     expect(yield* result(yield* start)).toEqual(receipt);
     const rows = yield* Schema.decodeUnknownEffect(Schema.Array(HistoryRow))(
       yield* result(yield* client.recovery(successor, "Rebuild", restored)),
@@ -405,7 +433,7 @@ const rehearse = Effect.fnUntraced(function* (
   expect(page.status).toBe(200);
   const bytes = yield* Effect.promise(() => page.arrayBuffer());
   expect(new Uint8Array(bytes)).toEqual(first.client.html);
-  yield* observe(client, restored, true);
+  yield* observe(client, restored);
   expect(yield* result(yield* start)).toEqual(receipt);
   expect((yield* deliver).status).toBe(409);
   expect(

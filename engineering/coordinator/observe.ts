@@ -7,7 +7,15 @@ import { Generation, Principal, Ticket } from "../../src/release/index.ts";
 import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
 
-const configuration = Schema.Tuple([Origin, ProductionEnvironment, Principal]);
+const site = [Origin, ProductionEnvironment, Principal] as const;
+const configuration = Schema.Union([
+  Schema.Tuple(site),
+  Schema.Tuple([
+    ...site,
+    Schema.Literal("--confirm-mismatch"),
+    Ticket.fields.artifactDigest,
+  ]),
+]);
 const decode = Schema.decodeEffect(Schema.fromJsonString(Target), {
   onExcessProperty: "error",
 });
@@ -20,7 +28,7 @@ export const measureApplied = Effect.fn("observer.measureApplied")(function* (
   body: string,
   inspect: typeof inspectProduction = inspectProduction,
 ) {
-  const [origin, scope, observer] =
+  const [origin, scope, observer, , mismatch] =
     yield* Schema.decodeUnknownEffect(configuration)(args);
   const target = yield* decode(body);
   if (
@@ -35,12 +43,11 @@ export const measureApplied = Effect.fn("observer.measureApplied")(function* (
   const expected = yield* Schema.decodeEffect(Ticket.fields.artifactDigest)(
     target.plan.release,
   );
-  const observedAt = yield* inspect(origin, generation, expected);
+  const observation = yield* inspect(origin, generation, expected, mismatch);
   return yield* Schema.decodeEffect(Report)({
     observer,
     target,
-    healthy: true,
-    observedAt,
+    ...observation,
   });
 });
 
@@ -65,7 +72,7 @@ if (import.meta.main) {
         Effect.gen(function* () {
           process.exitCode = 1;
           yield* Console.error(
-            "No observation. The site never settled on the expected files and generation, or the input is invalid. Check the target, public route and served files.",
+            "No observation. The requested observation was inconclusive or the input is invalid. Check the target, public route and served files.",
           );
         }),
       ),

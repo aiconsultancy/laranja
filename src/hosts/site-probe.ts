@@ -158,21 +158,23 @@ export const probeSite = Effect.fn("probe.site")(function* <E, F>(
   }).pipe(Effect.mapError(unavailable));
 });
 
-// A negative report would settle the release for good, so a coordinator
-// observation exists only once the generation and the bytes agree. An absent
-// stylesheet counts only when the gateway confirms its generation.
+// A negative report is final. Only a separate confirmation of an exact
+// mismatch can use the full window's unanimous wrong digest.
 export const inspectGeneration = Effect.fn("probe.production")(function* <E, F>(
   client: Client<E, F>,
   origin: typeof Origin.Type,
   generation: typeof Generation.Type,
   expected: typeof ObservationInput.Type.current,
+  mismatch?: typeof ObservationInput.Type.current,
 ) {
-  if (generation === 0) return yield* unavailable();
-  const { agreed, measuredAt } = yield* sampleWindow(
+  if (generation === 0 || mismatch === expected) return yield* unavailable();
+  const { agreed, measuredAt, result } = yield* sampleWindow(
     client,
     origin,
     generation,
     expected,
   );
-  return agreed ? measuredAt : yield* unavailable();
+  if (result.kind !== "served" || result.digest !== (mismatch ?? expected))
+    return yield* unavailable();
+  return { observedAt: measuredAt, healthy: agreed };
 });

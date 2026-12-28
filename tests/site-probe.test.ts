@@ -244,6 +244,25 @@ test.each([
         ).pipe(Effect.flip, finish);
         expect(refused.phase).toBe("release");
         expect(samples).toBe(16);
+        samples = 0;
+        const confirm = inspectGeneration(
+          client,
+          origin,
+          view.generation,
+          expected,
+          bundleDigest(previous, css),
+        );
+        if (digest) {
+          expect(yield* finish(confirm)).toMatchObject({
+            observedAt: startedAt + 15 * 1250,
+            healthy: false,
+          });
+        } else {
+          expect((yield* confirm.pipe(Effect.flip, finish)).phase).toBe(
+            "release",
+          );
+        }
+        expect(samples).toBe(16);
       }),
     ),
 );
@@ -405,5 +424,28 @@ test("an unauthorised probe refuses before network access", () =>
         }),
       );
       expect(denied.phase).toBe("release");
+    }),
+  ));
+
+test("a mismatch confirmation requires the exact wrong bundle and a complete, consistent window", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const wrong = bundleDigest(previous, css);
+      for (const page of [
+        response(200, html),
+        response(200, other),
+        response(503, previous),
+        response(200, previous, "2"),
+        Effect.never,
+      ]) {
+        const probe = inspectGeneration(
+          { get: (url) => (url.endsWith("/") ? page : response(200, css)) },
+          origin,
+          view.generation,
+          expected,
+          wrong,
+        );
+        expect((yield* probe.pipe(Effect.flip, finish)).phase).toBe("release");
+      }
     }),
   ));
