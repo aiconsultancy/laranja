@@ -740,6 +740,46 @@ test.each([false, true])(
           });
           yield* reject;
         }
+        yield* site.loadSnapshot(storage);
+        yield* send(operator, "Deliver", reserved);
+        const attempted = yield* Schema.decodeEffect(Target)({
+          ...reserved,
+          generation: reserved.generation + 1,
+        });
+        yield* observe(attempted, false);
+        if (!second.plan.evidence)
+          return yield* Effect.die("Missing live evidence");
+        const retry = yield* Schema.decodeEffect(Target)({
+          ...attempted,
+          operation: "retry",
+          plan: { ...second.plan, id: second.plan.evidence },
+        });
+        yield* send(operator, "Rollback", retry);
+        const repeated = (yield* site.snapshot).storage;
+        const name = "admit:" + retry.operation;
+        const latest = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          repeated[name],
+        );
+        const again = latest.input.action;
+        if (again._tag !== "Rollback")
+          return yield* Effect.die("Missing second rollback");
+        // Both dates fit the rollback window in isolation. Together the
+        // admissions fix the generation of the second site's proof.
+        const earlier = {
+          ...again.proof,
+          generation: again.proof.generation - 1,
+        };
+        yield* site.loadSnapshot({
+          ...repeated,
+          [name]: {
+            ...latest,
+            input: {
+              ...latest.input,
+              action: { ...again, proof: earlier },
+            },
+          },
+        });
+        yield* reject;
       }),
     ),
   30_000,

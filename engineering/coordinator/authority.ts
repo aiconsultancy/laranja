@@ -438,6 +438,9 @@ function promotionWindow(
 }
 
 const samePlan = Schema.toEquivalence(Target.fields.plan);
+const sameProof = Schema.toEquivalence(
+  Change.fields.action.cases.Rollback.fields.proof,
+);
 
 function rollbackWindow(
   kv: Reader,
@@ -498,7 +501,23 @@ function rollbackWindow(
       phase.verifier !== action.proof.verifier
     )
       return;
-  } else if (phase.observer === action.proof.verifier) return;
+  } else {
+    if (phase.observer === proof.verifier) return;
+    if (phase.state._tag === "recovering") {
+      // A failed rollback is followed by recovery to live. A retry of
+      // the same evidence must agree exactly. If we had two slots,
+      // only Import or the immediately preceding promotion made them.
+      const next = executionEntry(kv, phase.state)?.input.action;
+      if (
+        next?._tag !== "Rollback" ||
+        (proof.id === next.proof.id
+          ? !sameProof(proof, next.proof)
+          : generation > original.generation &&
+            next.proof.generation !== generation - 1)
+      )
+        return;
+    }
+  }
   return {
     through: Math.min(
       entry.authority.expires - 1,
