@@ -238,7 +238,7 @@ const inspect = Effect.fnUntraced(function* (input: unknown) {
   );
   const state = stateOf(evidence, plan);
   if (!state) return yield* refuse("conflict");
-  return { target, plan, state, evidence } as const;
+  return { target, plan, state, evidence, pin } as const;
 });
 
 export const installedOwner = Effect.fn("installation.installedOwner")(
@@ -272,15 +272,24 @@ export const inspectInstallation = Effect.fn("installation.inspect")(function* (
   return InstallationInspection.make({ ...target, state, plan });
 });
 
-export const confirmInstallation = Effect.fn("installation.confirm")(function* (
+// A completed repeat still has to match the original immutable inputs.
+export const confirmedInventory = Effect.fnUntraced(function* (
   input: unknown,
   expected: unknown,
 ) {
   const plan = yield* Schema.decodeUnknownEffect(Plan)(expected).pipe(
     Effect.mapError(() => refuse("changed")),
   );
-  const current = yield* inspectInstallation(input);
-  if (current.state === "installed" || current.plan !== plan)
-    return yield* refuse("changed");
+  const current = yield* inspect(input);
+  if (current.plan !== plan) return yield* refuse("changed");
   return current;
+});
+
+export const confirmInstallation = Effect.fn("installation.confirm")(function* (
+  input: unknown,
+  expected: unknown,
+) {
+  const { target, state, plan } = yield* confirmedInventory(input, expected);
+  if (state === "installed") return yield* refuse("changed");
+  return InstallationInspection.make({ ...target, state, plan });
 });

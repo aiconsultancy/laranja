@@ -15,6 +15,9 @@ import type { Store } from "./store.ts";
 const seconds = Schema.Int.check(
   Schema.isBetween({ minimum: 1_000_000_000, maximum: 9_999_999_999 }),
 );
+export const InvitationWatermark = seconds.pipe(
+  Schema.brand("InvitationWatermark"),
+);
 const { provider } = InstallationApplication.fields;
 const { issuer, ownerPrincipal } = InstallationEvidence.fields.access.fields;
 export const OwnerReservation = Schema.Struct({
@@ -294,6 +297,8 @@ function submissionFailure(
   const updated = observe(advance, current);
   return typeof updated === "number" ? denied() : updated;
 }
+
+export { submissionFailure as invitationSubmissionFailure };
 
 // Only terminal decisions can replace a pending record. The time check
 // and conditional write use a single synchronous dispatch boundary.

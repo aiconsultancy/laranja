@@ -1,0 +1,228 @@
+import { Clock, Context, Effect, Schema } from "effect";
+
+import {
+  invitationSubmissionFailure,
+  InvitationWatermark,
+  OwnerRecord,
+  OwnerReservation,
+} from "./first-owner.ts";
+import {
+  confirmedInventory,
+  InstallationApplication,
+  InstallationError,
+  InstallationInspection,
+  InstallationPlan,
+  type InstallationTarget,
+} from "./installation.ts";
+
+const resources = [
+  "protect",
+  "stores",
+  "coordinator",
+  "workflows",
+  "stage",
+  "bind",
+  "project",
+  "invite",
+  "serve",
+] as const;
+const steps = ["reserve", ...resources, "complete"] as const;
+const Checkpoint = Schema.Struct({
+  plan: InstallationPlan,
+  through: Schema.Literals(steps),
+});
+
+// Stored outside the workload. The Access receipt and original invitation
+// come from the operator, independently of the observed resource inventory.
+export const ProvisioningState = Schema.Struct({
+  checkpoint: Schema.NullOr(Checkpoint),
+  application: Schema.NullOr(InstallationApplication),
+  invitation: Schema.NullOr(
+    Schema.Struct({
+      reservation: OwnerReservation,
+      record: OwnerRecord,
+      greatestSecond: InvitationWatermark,
+    }),
+  ),
+});
+type Inventory = Effect.Success<ReturnType<typeof confirmedInventory>>;
+type State = typeof ProvisioningState.Type;
+type Write =
+  | { readonly kind: "checkpoint"; readonly next: typeof Checkpoint.Type }
+  | { readonly kind: "create"; readonly resource: (typeof resources)[number] };
+
+// Compare all preconditions at submission, including the measured pin and
+// independent inventory. A create is conditional on absence for this plan.
+// Call ready once at conditional submission under the installation lock.
+// Its advance must retain observed time even on refusal, as in InvitationTime.
+// Stop on refusal and never retry an uncertain reply.
+export class InstallationOperator extends Context.Service<
+  InstallationOperator,
+  {
+    readonly read: (
+      target: typeof InstallationTarget.Type,
+    ) => Effect.Effect<unknown, InstallationError>;
+    readonly apply: (
+      before: Inventory,
+      operator: State,
+      write: Write,
+      ready: (
+        advance: Parameters<typeof invitationSubmissionFailure>[1],
+      ) => boolean,
+    ) => Effect.Effect<"applied" | "conflict", InstallationError>;
+  }
+>()("laranja/hosts/InstallationOperator") {}
+
+const sameApplication = Schema.toEquivalence(InstallationApplication);
+const sameReservation = Schema.toEquivalence(OwnerReservation);
+const conflict = () => InstallationError.make({ reason: "conflict" });
+
+function identityMatches(
+  { evidence, target, plan, state }: Inventory,
+  { application, invitation }: State,
+) {
+  const ingress = evidence.resources.ingress;
+  if (ingress?.state !== "complete") return !application && !invitation;
+  if (
+    !application ||
+    !ingress.application ||
+    !sameApplication(application, ingress.application)
+  )
+    return false;
+  if (!invitation) return true;
+  const { reservation, record, greatestSecond } = invitation;
+  const { issuer, provider, audience } = application;
+  const { openedAt, expiresAt } = reservation;
+  if (
+    !sameReservation(reservation, {
+      target,
+      plan,
+      issuer,
+      provider,
+      audience,
+      ownerPrincipal: evidence.access.ownerPrincipal,
+      openedAt,
+      expiresAt,
+    }) ||
+    !sameReservation(reservation, record.reservation) ||
+    greatestSecond < openedAt
+  )
+    return false;
+  if (record.state === "claimed")
+    return state === "installed" && greatestSecond >= record.boundAt;
+  return record.state === "pending" && greatestSecond < expiresAt;
+}
+
+function observedResources(
+  live: Inventory["evidence"]["resources"],
+  operator: State,
+) {
+  const present = {
+    protect: live.ingress?.state === "complete",
+    stores: !!live.stores,
+    coordinator: !!live.coordinator,
+    workflows: !!live.workflows,
+    stage: !!live.gateway,
+    bind: !!live.hostnameBinding,
+    project: !!live.project,
+    invite: !!operator.invitation,
+    serve: live.gateway?.state === "serving",
+  };
+  const count = resources.filter((name) => present[name]).length;
+  return resources.slice(0, count).every((name) => present[name])
+    ? count
+    : undefined;
+}
+
+// A confirmed remote creation may be one step ahead of its checkpoint
+// after interruption. Never fill holes, rewind or adopt unrelated progress.
+function progress(current: Inventory, operator: State) {
+  const { resources: live, journal } = current.evidence;
+  const point = operator.checkpoint;
+  const created = observedResources(live, operator);
+  if (created === undefined) return;
+  if (!point)
+    return !journal && created === 0
+      ? { rank: 0, step: "reserve" as const }
+      : undefined;
+  if (point.plan !== journal?.plan) return;
+  const saved = steps.indexOf(point.through);
+  // One unit for each creation and each persisted checkpoint.
+  const rank = saved + created + 1;
+  if (point.through === "complete")
+    return current.state === "installed" && created === resources.length
+      ? { rank, step: null }
+      : undefined;
+  if (current.state !== "partial" || created < saved || created > saved + 1)
+    return;
+  const resource = resources[saved];
+  if (!resource) return { rank, step: "complete" as const };
+  return created === saved ? { rank, resource } : { rank, step: resource };
+}
+
+// A delayed adapter cannot reuse a guard after refusal or cancellation.
+const submit = Effect.fnUntraced(function* (
+  operator: typeof InstallationOperator.Service,
+  clock: Clock.Clock,
+  current: Inventory,
+  state: State,
+  write: Write,
+) {
+  let open = true;
+  let approved = false;
+  const outcome = yield* operator
+    .apply(current, state, write, (advance) => {
+      if (!open) return false;
+      open = false;
+      const pending = state.invitation?.reservation;
+      approved =
+        !pending ||
+        !invitationSubmissionFailure(clock, advance, {
+          start: pending.openedAt,
+          end: pending.expiresAt,
+        });
+      return approved;
+    })
+    .pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          open = false;
+        }),
+      ),
+    );
+  if (!approved || outcome !== "applied") return yield* conflict();
+});
+
+export const provisionInstallation = Effect.fn("installation.provision")(
+  function* (input: unknown, expected: unknown) {
+    const operator = yield* InstallationOperator;
+    const clock = yield* Clock.Clock;
+    let previous = -1;
+    while (true) {
+      const current = yield* confirmedInventory(input, expected);
+      const raw = yield* operator.read(current.target);
+      const state = yield* Schema.decodeUnknownEffect(ProvisioningState)(raw, {
+        onExcessProperty: "error",
+      }).pipe(
+        Effect.mapError(() => InstallationError.make({ reason: "evidence" })),
+      );
+      if (!identityMatches(current, state)) return yield* conflict();
+      const next = progress(current, state);
+      if (!next || next.rank <= previous) return yield* conflict();
+      if (next.step === null)
+        return InstallationInspection.make({
+          ...current.target,
+          state: "installed",
+        });
+
+      const write: Write = next.resource
+        ? { kind: "create", resource: next.resource }
+        : {
+            kind: "checkpoint",
+            next: { plan: current.plan, through: next.step },
+          };
+      yield* submit(operator, clock, current, state, write);
+      previous = next.rank;
+    }
+  },
+);
