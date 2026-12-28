@@ -126,7 +126,7 @@ test("concurrent failures spend one attempt per interval and stop after the thir
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { store, transfer, clock, now } = yield* fixture(db);
+      const { store, transfer, clock, now, inboxCommand } = yield* fixture(db);
       const start = store.writes();
       for (const wait of [0, 5000, 10000]) {
         yield* clock.setTime(now + wait);
@@ -149,6 +149,15 @@ test("concurrent failures spend one attempt per interval and stop after the thir
         state: "exhausted",
       });
       expect(reopened.writes()).toBe(0);
+      const { delivery } = yield* inboxCommand({ action: "poll" });
+      const late = yield* transfer({ action: "received", delivery }, reopened);
+      expect(late).toMatchObject({
+        state: "received",
+        delivery,
+        at: now + 15000,
+      });
+      expect(yield* transfer(attempt, reopened)).toEqual(late);
+      expect(reopened.writes()).toBe(1);
     }).pipe(Effect.scoped),
   ));
 
@@ -202,5 +211,81 @@ test("never offer or confirm for a revoked, swapped or unassigned receiver", () 
       expect((yield* Effect.flip(transfer())).status).toBe(403);
       expect((yield* Effect.flip(transfer(received))).status).toBe(403);
       expect(store.writes()).toBe(Number(count) + 1);
+    }).pipe(Effect.scoped),
+  ));
+
+test("an unconfirmed transport write rolls back and work acknowledgement suppresses further offers", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { store, transfer, clock, now, inboxCommand } = yield* fixture(db);
+      const start = store.writes();
+      const ignore = { ...store, kv: { ...store.kv, put: () => undefined } };
+      expect((yield* Effect.flip(transfer(attempt, ignore))).status).toBe(403);
+      expect(store.writes()).toBe(start);
+      const offer = yield* transfer();
+      if (offer.state !== "offer") return yield* Effect.die("expected offer");
+      const received = { action: "received", delivery: offer.delivery };
+      const corrupt = {
+        ...store,
+        kv: { ...store.kv, put: (key: string) => store.kv.put(key, {}) },
+      };
+      expect((yield* Effect.flip(transfer(received, corrupt))).status).toBe(
+        403,
+      );
+      expect((yield* transfer()).state).toBe("waiting");
+      const ack = yield* inboxCommand({
+        action: "acknowledge",
+        delivery: offer.delivery,
+      });
+      if (ack.state !== "acknowledged")
+        return yield* Effect.die("expected acknowledgement");
+      yield* clock.setTime(now + 5000);
+      expect(yield* transfer()).toEqual(ack);
+    }).pipe(Effect.scoped),
+  ));
+
+test("a second eligible service or another application cannot confirm the original offer", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { store, transfer, request, target, rules, recipientToken } =
+        yield* fixture(db);
+      const offer = yield* transfer();
+      if (offer.state !== "offer") return yield* Effect.die("expected offer");
+      const received = { action: "received", delivery: offer.delivery };
+      const principal = "service:team.access";
+      const policy = {
+        ...rules.policy,
+        members: [...rules.policy.members, { principal, team: target.team }],
+      };
+      const expiry = rules.expiries.find((e) => e.principal === agent);
+      if (!expiry) return yield* Effect.die("missing grant");
+      const next = {
+        ...rules,
+        policy,
+        expiries: [...rules.expiries, { ...expiry, principal }],
+      };
+      const other = () => ({
+        ...target,
+        recipient: principal,
+        registration: { ...target.registration, rules: next },
+      });
+      const signed = request(yield* recipientToken(principal));
+      const second = yield* transfer(attempt, store, other, signed);
+      if (second.state !== "offer")
+        return yield* Effect.die("expected independent offer");
+      expect(second.delivery).not.toBe(offer.delivery);
+      expect(
+        (yield* Effect.flip(transfer(received, store, other, signed))).status,
+      ).toBe(403);
+      const elsewhere = request(
+        yield* recipientToken(agent, { aud: ["b".repeat(64)] }),
+      );
+      expect(
+        (yield* Effect.flip(transfer(received, store, undefined, elsewhere)))
+          .status,
+      ).toBe(403);
+      expect((yield* transfer(received)).state).toBe("received");
     }).pipe(Effect.scoped),
   ));
