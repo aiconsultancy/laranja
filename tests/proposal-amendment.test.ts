@@ -76,13 +76,16 @@ const replacement = {
   examples: [...draft.examples, "Resume after the response is lost"],
 };
 const authors = [
-  { candidateId: candidate.candidateId, principal: "user:author" },
+  {
+    candidateId: candidate.candidateId,
+    contributors: [{ principal: "user:author" }],
+  },
 ];
 const context = {
   change,
   issuer,
   audience,
-  draftedBy: "service:bot.access",
+  draftedBy: { principal: "service:bot.access", responsible: "user:writer" },
   authors,
   replacement,
 };
@@ -101,6 +104,18 @@ test("a separate decision preserves the selected version and records newly stale
       const amended = yield* Schema.decodeEffect(Change)(
         yield* Schema.encodeEffect(Change)(result.change),
       );
+      expect(
+        (yield* decideAmendment(
+          { ...context, change: amended },
+          yield* actor(owner),
+          { review: impact.review, reason },
+        ).pipe(Effect.flip)).phase,
+      ).toBe("proposal");
+      const replay = yield* reviewAmendment(
+        result.receipt.reviewed,
+        yield* actor(owner),
+      );
+      expect(replay.review).toBe(impact.review);
       expect(amended.changeId).toBe(change.changeId);
       expect(amended.selections).toEqual(change.selections);
       expect(amended.evidence).toEqual([...change.evidence]);
@@ -120,6 +135,7 @@ test("a separate decision preserves the selected version and records newly stale
       const bytes = yield* Schema.encodeEffect(Schema.fromJsonString(Proposal))(
         impact.proposal.proposal,
       );
+      expect(result.receipt.proposalBytes).toBe(bytes);
       expect(String(impact.proposal.proposalDigest)).toBe(hash(bytes));
       expect(
         currentCandidatePin(amended, selected.pin.candidateId)?.proposalDigest,
@@ -153,7 +169,7 @@ test("the decision rechecks current approval authority and trusted independent i
       expect(service.canApproveChange(service.principal)).toBe(true);
       expect(
         (yield* reviewAmendment(
-          { ...context, draftedBy: "user:author" },
+          { ...context, draftedBy: { principal: "user:author" } },
           service,
         ).pipe(Effect.flip)).phase,
       ).toBe("grant");
@@ -171,10 +187,13 @@ test("the decision rechecks current approval authority and trusted independent i
         ).toBe("grant");
       }
       for (const patch of [
-        { draftedBy: "user:owner" },
+        { draftedBy: { principal: "user:owner" } },
         {
           authors: [
-            { candidateId: candidate.candidateId, principal: "user:owner" },
+            {
+              candidateId: candidate.candidateId,
+              contributors: [{ principal: "user:owner" }],
+            },
           ],
         },
         { audience: "b".repeat(64) },
@@ -189,9 +208,17 @@ test("the decision rechecks current approval authority and trusted independent i
         ).toBe("grant");
       }
       for (const patch of [
+        { draftedBy: { principal: "service:bot.access" } },
         { authors: [] },
         { authors: [...authors, ...authors] },
-        { authors: [{ candidateId: "unknown", principal: "user:author" }] },
+        {
+          authors: [
+            {
+              candidateId: "unknown",
+              contributors: [{ principal: "user:author" }],
+            },
+          ],
+        },
         { replacement: draft },
         { selfApprove: true },
       ]) {
@@ -213,10 +240,28 @@ test("a changed proposal, contributor, head, evidence, selection or reviewer req
       const impact = yield* reviewAmendment(context, admin);
       const decision = { review: impact.review, reason };
       for (const patch of [
+        { draftedBy: { ...context.draftedBy, responsible: "user:another" } },
+        {
+          change: {
+            ...change,
+            candidates: [
+              { ...candidate, generation: candidate.generation + 1 },
+            ],
+          },
+        },
+        {
+          change: {
+            ...change,
+            candidates: [{ ...candidate, available: false }],
+          },
+        },
         { replacement: { ...replacement, examples: ["Skip recovery"] } },
         {
           authors: [
-            { candidateId: candidate.candidateId, principal: "user:second" },
+            {
+              candidateId: candidate.candidateId,
+              contributors: [{ principal: "user:second" }],
+            },
           ],
         },
         {
@@ -246,5 +291,62 @@ test("a changed proposal, contributor, head, evidence, selection or reviewer req
           adoptedBy: "user:second",
         }).pipe(Effect.flip)).phase,
       ).toBe("proposal");
+    }),
+  ));
+
+test("every author of a combined candidate and every responsible human must be independent", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const admin = yield* actor(owner);
+      const combined = { ...candidate, candidateId: "combined" };
+      const input = {
+        ...context,
+        change: { ...change, candidates: [candidate, combined] },
+      };
+      const withAuthor = (entry: unknown) => ({
+        ...input,
+        authors: [
+          ...authors,
+          {
+            candidateId: "combined",
+            contributors: [{ principal: "user:first" }, entry],
+          },
+        ],
+      });
+      const valid = withAuthor({ principal: "user:coauthor" });
+      const review = yield* reviewAmendment(valid, admin);
+      const decision = { review: review.review, reason };
+      for (const changed of [
+        withAuthor({ principal: "user:owner" }),
+        withAuthor({
+          principal: "service:bot.access",
+          responsible: "user:owner",
+        }),
+        {
+          ...valid,
+          draftedBy: { ...context.draftedBy, responsible: "user:owner" },
+        },
+      ])
+        expect(
+          (yield* decideAmendment(changed, admin, decision).pipe(Effect.flip))
+            .phase,
+        ).toBe("grant");
+      expect(
+        (yield* decideAmendment(
+          withAuthor({ principal: "user:another" }),
+          admin,
+          decision,
+        ).pipe(Effect.flip)).phase,
+      ).toBe("changed");
+      expect(
+        (yield* decideAmendment(
+          withAuthor({ principal: "user:first" }),
+          admin,
+          decision,
+        ).pipe(Effect.flip)).phase,
+      ).toBe("proposal");
+      expect(
+        (yield* decideAmendment(valid, admin, decision)).receipt.authors,
+      ).toHaveLength(2);
     }),
   ));

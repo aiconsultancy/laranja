@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import {
   adoptProposal,
@@ -21,24 +21,45 @@ type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 
 // Trusted host input only. Identity comes from authenticated draft provenance
 // and registered source ownership, never from candidate display names.
+const human = Principal.check(Schema.isStartingWith("user:"));
+const Attribution = Schema.Union([
+  Schema.Struct({ principal: human }),
+  Schema.Struct({
+    principal: Principal.check(Schema.isStartingWith("service:")),
+    responsible: human,
+  }),
+]);
+function contributedBy(
+  entry: typeof Attribution.Type,
+  person: typeof Principal.Type,
+) {
+  return (
+    entry.principal === person ||
+    ("responsible" in entry && entry.responsible === person)
+  );
+}
 const Context = Schema.Struct({
   issuer: Policy.fields.issuer,
   audience: Policy.fields.audience,
   change: Change,
-  draftedBy: Principal,
+  draftedBy: Attribution,
   authors: Schema.Array(
     Schema.Struct({
       candidateId: CandidateId,
-      principal: Principal,
+      contributors: Schema.NonEmptyArray(Attribution).check(
+        Schema.makeFilter(
+          (rows) => new Set(rows.map((r) => r.principal)).size === rows.length,
+        ),
+      ),
     }),
   ),
   replacement: Proposal,
 });
-const review = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
-  Schema.brand("AmendmentDigest"),
-);
+const AmendmentDigest = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("AmendmentDigest"));
 const Decision = Schema.Struct({
-  review,
+  review: AmendmentDigest,
   reason: ProposalAdoption.fields.reason,
 });
 const strict = { onExcessProperty: "error" } as const;
@@ -59,9 +80,13 @@ const prepare = Effect.fnUntraced(function* (input: unknown, actor: Actor) {
     issuer !== actor.issuer ||
     audience !== actor.audience ||
     !actor.principal.startsWith("user:") ||
-    actor.principal === draftedBy ||
+    contributedBy(draftedBy, actor.principal) ||
     !actor.canApproveChange(actor.principal) ||
-    authors.some((entry) => entry.principal === actor.principal)
+    authors.some((entry) =>
+      entry.contributors.some((author) =>
+        contributedBy(author, actor.principal),
+      ),
+    )
   )
     return yield* PlanError.make({ phase: "grant" });
   const attributed = new Set(authors.map((entry) => entry.candidateId));
@@ -88,8 +113,10 @@ const prepare = Effect.fnUntraced(function* (input: unknown, actor: Actor) {
   return {
     change,
     proposal,
+    context,
+    bytes,
     impact: {
-      review: review.make(hash(actor.principal + "\u0000" + encoded)),
+      review: AmendmentDigest.make(hash(actor.principal + "\u0000" + encoded)),
       draftedBy,
       authors,
       prior,
@@ -119,7 +146,10 @@ export const decideAmendment = Effect.fn("change.decideAmendment")(function* (
     decision,
     strict,
   ).pipe(Effect.mapError(invalid));
-  const { change, proposal, impact } = yield* prepare(input, actor);
+  const { change, proposal, impact, context, bytes } = yield* prepare(
+    input,
+    actor,
+  );
   if (review !== impact.review)
     return yield* PlanError.make({ phase: "changed" });
   const next = yield* adoptProposal(change, proposal, {
@@ -133,6 +163,9 @@ export const decideAmendment = Effect.fn("change.decideAmendment")(function* (
     change: next,
     receipt: {
       ...impact,
+      reviewed: context,
+      proposalBytes: bytes,
+      decidedAt: yield* Clock.currentTimeMillis,
       issuer: actor.issuer,
       audience: actor.audience,
       scope: change.scope,
