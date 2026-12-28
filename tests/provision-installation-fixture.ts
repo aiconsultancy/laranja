@@ -310,30 +310,19 @@ function verifyState(
   );
 }
 
+export function readReady(db: InstallationJournal) {
+  strictEqual(db.inTransaction, false);
+  checkReady(db, true);
+  return load(db);
+}
+
 // A single connection and synchronous dispatch model one installation lock.
 // Commit each advance separately so even a failed mutation cannot undo it.
-function dispatch(
+export function beginDispatch(
   db: InstallationJournal,
-  args: Apply,
-  clock: Clock.Clock,
-  measured: typeof pin,
-  prepared: ReturnType<typeof prepare>,
+  latest: typeof Snapshot.Type,
 ) {
-  const [current, control, write, ready] = args;
-  if (db.inTransaction) return false;
-  checkReady(db, true);
-  const latest = load(db);
-  if (
-    !sameInventory(latest.inventory, current.evidence) ||
-    !sameControl(latest.control, control) ||
-    current.pin.cliDigest !== measured.cliDigest ||
-    current.pin.version !== measured.version ||
-    (write.kind === "create" &&
-      write.resource === "protect" &&
-      latest.inventory.resources.ingress !== null)
-  )
-    return false;
-  let greatest = control.invitation?.greatestSecond;
+  let greatest = latest.control.invitation?.greatestSecond;
   db.transaction(() => {
     strictEqual(
       db.run("UPDATE dispatch_ready SET ready = 0 WHERE id = 1 AND ready = 1")
@@ -346,29 +335,58 @@ function dispatch(
 
   // Prepare the transaction before the final clock check. No workload change
   // is visible unless the complete result and journal are verified together.
-  const commit = db.transaction((eligible: boolean) => {
-    if (eligible) prepared.submit();
-    const expected = eligible ? prepared.expected : latest;
-    const seeded = Number(expected.control.invitation !== null);
-    strictEqual(
-      db.run(
-        "UPDATE dispatch_ready SET ready = 1, seeded = max(seeded, ?) WHERE id = 1 AND ready = 0",
-        [seeded],
-      ).changes,
-      1,
-    );
-    checkReady(db, true);
-    verifyState(db, expected, greatest);
-  });
-  const eligible =
-    ready((second) => {
+  const commit = db.transaction(
+    (mutation?: { submit: () => void; expected: typeof Snapshot.Type }) => {
+      mutation?.submit();
+      const expected = mutation?.expected ?? latest;
+      const seeded = Number(expected.control.invitation !== null);
+      strictEqual(
+        db.run(
+          "UPDATE dispatch_ready SET ready = 1, seeded = max(seeded, ?) WHERE id = 1 AND ready = 0",
+          [seeded],
+        ).changes,
+        1,
+      );
+      checkReady(db, true);
+      verifyState(db, expected, greatest);
+    },
+  );
+  return {
+    commit,
+    advance: (second: number) => {
       if (greatest === undefined) return undefined;
       greatest = advance(db, latest, greatest, second);
       return greatest;
-    }) &&
+    },
+  };
+}
+
+function dispatch(
+  db: InstallationJournal,
+  args: Apply,
+  clock: Clock.Clock,
+  measured: typeof pin,
+  prepared: ReturnType<typeof prepare>,
+) {
+  const [current, control, write, ready] = args;
+  if (db.inTransaction) return false;
+  const latest = readReady(db);
+  if (
+    !sameInventory(latest.inventory, current.evidence) ||
+    !sameControl(latest.control, control) ||
+    current.pin.cliDigest !== measured.cliDigest ||
+    current.pin.version !== measured.version ||
+    (write.kind === "create" &&
+      write.resource === "protect" &&
+      latest.inventory.resources.ingress !== null)
+  )
+    return false;
+  const boundary = beginDispatch(db, latest);
+  const eligible =
+    ready(boundary.advance) &&
     (prepared.seedAt === undefined ||
       prepared.seedAt === Math.floor(clock.currentTimeMillisUnsafe() / 1000));
-  commit(eligible);
+  boundary.commit(eligible ? prepared : undefined);
   return eligible;
 }
 
@@ -388,11 +406,7 @@ export function operator(
   const writes: string[] = [];
   const release = options.release ?? { ...pin };
   const read = Effect.try({
-    try: () => {
-      strictEqual(db.inTransaction, false);
-      checkReady(db, true);
-      return load(db);
-    },
+    try: () => readReady(db),
     catch: failure,
   });
   const layer = Layer.merge(
