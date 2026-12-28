@@ -308,6 +308,34 @@ test("pause and restore wait for idle state and a reconciled verified switch", (
   expect(handover(kv, restore).ok).toBe(true);
 });
 
+test("inspection allows an active pending switch and a failed observation, but no unrelated pending target", () => {
+  const kv = imported();
+  expect(handover(kv, pause).ok).toBe(true);
+  expect(handover(kv, activate).ok).toBe(true);
+  const target = applied(verified);
+  const state = { ...snapshot(scope, legacy), generation: target.generation };
+  kv.put("state", {
+    ...state,
+    _tag: "executing",
+    scope,
+    operation: target.operation,
+    plan: target.plan,
+    requester: "user:requester",
+    approver: "user:approver",
+    executor: "service:runner.access",
+  });
+  kv.put("pending", target);
+  expect(transitionReceipts(kv, scope)).toBeDefined();
+  kv.put("pending", { ...target, scope: sibling });
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
+  kv.delete("pending");
+  kv.put("applied", target);
+  kv.put("state", { ...state, failed: true });
+  expect(transitionReceipts(kv, scope)).toBeDefined();
+  kv.put("state", state);
+  expect(transitionReceipts(kv, scope)).toBeUndefined();
+});
+
 test("restore before activation preserves the whole imported pointer", () => {
   const kv = imported();
   expect(handover(kv, pause).ok).toBe(true);

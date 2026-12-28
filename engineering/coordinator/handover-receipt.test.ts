@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect } from "effect";
 
 import {
   activate,
@@ -215,6 +215,10 @@ test(
             approval: { ...covered, requester: operator },
           },
         };
+        records.set("handover:approval:" + other, {
+          ...first,
+          approvedAt: first.approvedAt + 1,
+        });
         records.set("handover:reopening-attempts", {
           fence: "v",
           approvals: [first, second],
@@ -279,6 +283,7 @@ test(
           digest: backupPin,
           order: { ...committed.order, approval: covered },
         };
+        records.set("handover:approval:" + backupPin, winning);
         records.set(confirm, winning);
         const otherKey = "handover:execution:" + backupPin;
         for (const saved of [{}, committed, winning]) {
@@ -383,8 +388,13 @@ test.each([
   (fault, status) =>
     drill((site) =>
       Effect.gen(function* () {
-        yield* site.importPilot;
+        const imported = yield* site.importPilot;
         const pin = yield* site.run(pause, site.paused);
+        if (fault === "replace-receipt-rules")
+          yield* site.loadSnapshot({
+            ...(yield* site.snapshot).storage,
+            ["handover:execution:" + imported]: undefined,
+          });
         yield* site.pinReceipt(pause);
         yield* site.put(scope + "/approval-fault", fault);
         const before = yield* site.snapshot;
@@ -403,7 +413,7 @@ test.each([
 test(
   "signed inspection reconciles staged Import, all SQLite keys and retained renewals before returning evidence",
   () =>
-    drill((site, host) =>
+    drill((site) =>
       Effect.gen(function* () {
         const imported = yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
@@ -432,16 +442,7 @@ test(
           changes: Record<string, unknown>,
           status: number,
         ) {
-          const loaded = yield* host.request(
-            scope,
-            new Request("https://coordinator.test/fixture-snapshot", {
-              method: "PUT",
-              body: yield* Schema.encodeEffect(
-                Schema.fromJsonString(Schema.Unknown),
-              )({ ...before.storage, ...changes }),
-            }),
-          );
-          expect(loaded.status).toBe(200);
+          yield* site.loadSnapshot({ ...before.storage, ...changes });
           const initial = yield* site.snapshot;
           const response = yield* site.readReceipt(operator, pin);
           expect(response.status).toBe(status);
@@ -472,6 +473,27 @@ test(
             stamp: pin + ":" + committed.approvedAt,
           },
         });
+        const legacyAttempts = yield* read(
+          {
+            [importKey]: undefined,
+            [confirm]: undefined,
+            "handover:reopening-attempts": {
+              fence: "v",
+              approvals: [committed],
+            },
+          },
+          409,
+        );
+        expect(
+          yield* Effect.promise<unknown>(() => legacyAttempts.json()),
+        ).toMatchObject({
+          importExecution: "unverified",
+          reopening: {
+            _tag: "Unconfirmed",
+            fence: "v",
+            stamps: [pin + ":" + committed.approvedAt],
+          },
+        });
         const noAttempt = yield* read({ [confirm]: undefined }, 200);
         expect(
           yield* Effect.promise<unknown>(() => noAttempt.json()),
@@ -491,7 +513,19 @@ test(
           authority: { ...renewed.authority, policyVersion: "other" },
         };
         yield* read({ [latestKey]: renewed, [confirm]: renewed }, 200);
+        const unused = { ...committed, digest: "a".repeat(64) };
         for (const changes of [
+          { [confirm]: unused },
+          {
+            [confirm]: undefined,
+            "handover:reopening-attempts": { fence: "v", approvals: [unused] },
+          },
+          { [latestKey]: undefined, [confirm]: renewed },
+          { [importKey]: undefined, [confirm]: unused },
+          {
+            [importKey]: undefined,
+            ["handover:execution:" + paused]: undefined,
+          },
           { "migration:source": undefined },
           { "migration:source": { ...source, instruction: changed } },
           {
@@ -531,6 +565,70 @@ test(
           if (i === 60) yield* read(extra, 200);
         }
         yield* refused(extra);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "signed active inspection requires a scoped coordinator and retains later legacy receipts",
+  () =>
+    drill((site) =>
+      Effect.gen(function* () {
+        const imported = yield* site.importPilot;
+        const paused = yield* site.run(pause, site.paused);
+        const active = yield* site.run(activate, {
+          epoch: 3,
+          writer: "coordinator",
+          pointer: site.first,
+        });
+        const { storage } = yield* site.snapshot;
+        const legacy = {
+          ...storage,
+          ["handover:execution:" + imported]: undefined,
+        };
+        yield* site.loadSnapshot(legacy);
+        for (const [step, pin] of [
+          [pause, paused],
+          [activate, active],
+        ] as const) {
+          yield* site.pinReceipt(step);
+          const response = yield* site.readReceipt(operator, pin);
+          expect(response.status).toBe(409);
+          expect(
+            yield* Effect.promise<unknown>(() => response.json()),
+          ).toMatchObject({
+            importExecution: "unverified",
+            order: pin,
+            receipt: storage["handover:receipt:" + step.epoch],
+          });
+        }
+        const idle = {
+          _tag: "idle",
+          staticScope: scope,
+          generation: site.first.generation,
+          live: site.first.current,
+          liveEvidence: site.first.currentEvidence,
+        };
+        for (const state of [
+          undefined,
+          { ...idle, staticScope: "example/elsewhere/production" },
+          { ...idle, generation: site.first.generation + 1 },
+          { ...idle, live: site.applied.plan.release },
+          {
+            ...idle,
+            _tag: "reserved",
+            scope: "example/elsewhere/production",
+            operation: site.applied.operation,
+            plan: site.applied.plan,
+            requester,
+          },
+        ]) {
+          yield* site.loadSnapshot({ ...storage, state });
+          const response = yield* site.readReceipt(operator, active);
+          expect(response.status).toBe(409);
+          expect(yield* Effect.promise(() => response.text())).toBe("");
+        }
       }),
     ),
   30_000,

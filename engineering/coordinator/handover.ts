@@ -2,9 +2,9 @@ import { Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Environment, Scope } from "./environment.ts";
+import { Environment, inFlight, Scope } from "./environment.ts";
 import { snapshot } from "./snapshot.ts";
-import { seed } from "./worker.ts";
+import { execution, seed } from "./worker.ts";
 
 export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
   Schema.brand("TrialWriterEpoch"),
@@ -176,6 +176,48 @@ export interface InspectionStore {
   list(options: { prefix: string; limit: number }): Iterable<[string, unknown]>;
 }
 
+const sameTarget = Schema.toEquivalence(Target);
+
+// An active gate can have a reservation, an unacknowledged switch or a
+// failed observation. Its imported fence need not be the serving target.
+function activeState(
+  kv: InspectionStore,
+  { scope, pointer }: typeof Fence.Type,
+) {
+  const state = kv.get("state");
+  const applied = kv.get("applied");
+  const pending = kv.get("pending");
+  if (
+    !Schema.is(model)(state) ||
+    state.staticScope !== scope ||
+    (state._tag !== "idle" && state.scope !== scope) ||
+    !Schema.is(Target)(applied) ||
+    applied.scope !== scope ||
+    applied.generation < pointer.generation ||
+    !state.live
+  )
+    return false;
+
+  if (inFlight(state)) {
+    if (state.generation <= pointer.generation) return false;
+    const target = execution(state);
+    if (sameTarget(target, applied)) return pending === undefined;
+    if (
+      state.generation !== applied.generation + 1 ||
+      (pending !== undefined &&
+        (!Schema.is(Target)(pending) || !sameTarget(target, pending)))
+    )
+      return false;
+  } else if (pending !== undefined || state.generation !== applied.generation)
+    return false;
+
+  // A failed observation keeps the previous verified release in state.
+  return state.failed
+    ? applied.generation > pointer.generation
+    : state.live === applied.plan.release &&
+        state.liveEvidence === applied.plan.evidence;
+}
+
 // Four slots at most. Fetch a fifth to catch truncation and account for
 // every key, including gaps and orphan receipts outside the legal range.
 export function transitionReceipts(
@@ -187,7 +229,12 @@ export function transitionReceipts(
   const start = Option.getOrUndefined(
     decodeReceipt(slots.get(receiptKey("import"))),
   );
-  if (!current || start?.instruction._tag !== "Import") return undefined;
+  if (
+    !current ||
+    start?.instruction._tag !== "Import" ||
+    kv.get("dispatch") !== true
+  )
+    return undefined;
   const { scope, original, expected } = start.instruction;
   let previous = start.fence;
   const imported = Option.getOrUndefined(decodePointer(kv.get("original")));
@@ -217,7 +264,9 @@ export function transitionReceipts(
     return undefined;
   // A paused or restored gate freezes the coordinator. Compare even the
   // previous release and its evidence against the saved coordinator state.
-  if (current.phase !== "active") {
+  if (current.phase === "active") {
+    if (!activeState(kv, current)) return undefined;
+  } else {
     const pointer = idlePointer(kv, scope);
     if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
   }

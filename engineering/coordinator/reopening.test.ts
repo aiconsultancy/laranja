@@ -437,7 +437,13 @@ test.each(["original", "replaced"])(
         });
         yield* run(start, at(1, "pilot"), parties, applied);
         yield* run(pause, at(2, "paused"), parties, applied);
-        yield* run(activate, at(3, "coordinator"), parties, applied);
+        const active = yield* run(
+          activate,
+          at(3, "coordinator"),
+          parties,
+          applied,
+        );
+        yield* site.pinReceipt(activate, applied);
         const fence = yield* readRelease;
 
         const live = yield* Schema.decodeEffect(Target)({
@@ -452,6 +458,7 @@ test.each(["original", "replaced"])(
           const body = { action, target: subject };
           const response = yield* post(who, body, scope, "3");
           expect(response.status).toBe(200);
+          expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         });
         yield* send(agent, "Request");
         yield* send(approver, "Approve");

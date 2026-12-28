@@ -68,7 +68,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   // order. One digest must always identify the same complete order.
   const orders = new Map([[execution.digest, execution.order]]);
   const matches = (approval: Approval) => {
-    if (!consistentDecision(kv, approval, now)) return false;
+    if (!consistentDecision(kv, approval, now, execution)) return false;
     if (
       approval.digest === execution.digest &&
       approval.approvedAt < execution.approvedAt

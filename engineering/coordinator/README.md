@@ -364,8 +364,17 @@ again before returning. It neither needs nor renews an approval.
 Compare the returned order digest, approval time, instruction, epoch, phase
 and pointer with your records. Pause and Activate receipts may be historical.
 The coordinator checks the chain of SQLite receipts up to the current gate.
-A 200 requires a matching Import execution. With no Import executions, a
-legacy staging and a lost record look alike. Only if all other checks pass,
+A 200 requires an Import execution with the same instruction and target.
+Executions do not record the R2 version or ETag. If identical bytes were
+staged twice, inspection cannot establish which approval staged a particular
+version. The reply does not verify the current serving target or R2 state.
+
+An execution embeds its original approval even if the separate approval
+record is missing. A different reopening stamp needs a retained approval
+for its order. A later renewal can corroborate that order but cannot prove
+the earlier approval time. Compare stamps with independent records.
+
+With no Import executions, a legacy staging and a lost record look alike. Only if all other checks pass,
 a 409 with `"importExecution": "unverified"` includes the checked **later**
 receipt and any Restore evidence. Keep writes on hold and reconcile those
 records with the retained pre-Pause evidence. This response cannot establish

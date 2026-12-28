@@ -108,6 +108,20 @@ const setUp = Effect.fnUntraced(function* (
     ...site,
     candidate,
     snapshot,
+    loadSnapshot: Effect.fnUntraced(function* (
+      storage: Record<string, unknown>,
+    ) {
+      const loaded = yield* host.request(
+        scope,
+        new Request("https://coordinator.test/fixture-snapshot", {
+          method: "PUT",
+          body: yield* Schema.encodeEffect(
+            Schema.fromJsonString(Schema.Unknown),
+          )(storage),
+        }),
+      );
+      expect(loaded.status).toBe(200);
+    }),
     expectRefused,
     pinReceipt: (instruction: object, target = earlier, approval = parties) =>
       put(scope + "/handover-receipt", {

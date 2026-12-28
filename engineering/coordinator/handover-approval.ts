@@ -117,10 +117,13 @@ export function consistentDecision(
   kv: ReadStore,
   evidence: typeof HandoverApproval.Type,
   now: number,
+  execution: typeof HandoverApproval.Type,
 ) {
   if (!validDecision(evidence, now)) return false;
   const value = kv.get(approvalKey(evidence.digest));
-  if (value === undefined) return true;
+  // An execution already embeds its own admission. A backup or renewal
+  // needs the independently retained order under its own digest.
+  if (value === undefined) return sameDecision(evidence, execution);
   const latest = Option.getOrUndefined(decodeApproval(value));
   if (
     !latest ||
@@ -165,7 +168,7 @@ export function committedApprovals(
     if (
       !saved ||
       key !== executionKey(saved.digest) ||
-      !consistentDecision(kv, saved, now)
+      !consistentDecision(kv, saved, now, saved)
     )
       return undefined;
     const { instruction, target } = saved.order;
