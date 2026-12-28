@@ -198,7 +198,17 @@ test("refuse substituted archives, changed scope and grants, locked gates and da
             view: { ...archive.view, application: "b".repeat(64) },
           },
         },
-        { rules: { ...rules, policy: { ...rules.policy, members: [] } } },
+        {
+          rules: {
+            ...rules,
+            policy: {
+              ...rules.policy,
+              members: rules.policy.members.filter(
+                (m) => m.principal !== "user:reader",
+              ),
+            },
+          },
+        },
         { reviewer: archive.view.principal },
         { compatible: false },
         { archive: { ...archive, archived: false } },
@@ -293,4 +303,69 @@ test("bound the canonical envelope before loading it and recheck expiry after th
       for (const [key, body] of values) values.set(key, body + " ");
       expect((yield* Effect.flip(run())).status).toBe(403);
     }).pipe(Effect.scoped),
+  ));
+
+test("check both grants before archive I/O and withhold outages after revocation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { store, registration } = yield* setup();
+      const { rules, reviewer, archive } = registration;
+      for (const principal of [reviewer, archive.view.principal]) {
+        const revoked = {
+          ...registration,
+          rules: { ...rules, revoked: [principal] },
+        };
+        for (const phase of ["before", "during", "never"]) {
+          let reads = 0;
+          const host = {
+            scope,
+            verify: authorize,
+            current: () =>
+              phase === "before" || (phase === "during" && reads > 0)
+                ? revoked
+                : registration,
+            store: {
+              ...store,
+              get: () => {
+                reads++;
+                return Promise.reject(new Error("storage offline"));
+              },
+            },
+          };
+          const failure = yield* Effect.flip(
+            directReservation(host, request(), "ship"),
+          );
+          expect(failure.status).toBe(phase === "never" ? 503 : 403);
+          expect(reads).toBe(phase === "before" ? 0 : 1);
+        }
+      }
+      let reads = 0;
+      let bodies = 0;
+      const host = {
+        scope,
+        verify: authorize,
+        current: () => (reads > 0 ? undefined : registration),
+        store: {
+          ...store,
+          get: (key: string) =>
+            store.get(key).then((item) => {
+              reads++;
+              return (
+                item && {
+                  ...item,
+                  arrayBuffer() {
+                    bodies++;
+                    return item.arrayBuffer();
+                  },
+                }
+              );
+            }),
+        },
+      };
+      expect(
+        (yield* Effect.flip(directReservation(host, request(), "ship"))).status,
+      ).toBe(403);
+      expect(reads).toBe(1);
+      expect(bodies).toBe(0);
+    }),
   ));

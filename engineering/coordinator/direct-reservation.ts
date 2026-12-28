@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Result, Schema } from "effect";
 
 import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
 import {
@@ -70,8 +70,10 @@ const unavailable = () =>
 const confirm = Effect.fnUntraced(function* (
   store: Store,
   { binding, archive }: Registration,
+  check: Effect.Effect<void, Response>,
 ) {
   const { artifactDigest } = archive.view.input;
+  yield* check;
   const object = yield* Effect.tryPromise({
     try: () =>
       directArchiveReader(store, binding).get("assets/" + artifactDigest),
@@ -84,6 +86,7 @@ const confirm = Effect.fnUntraced(function* (
     object.size > maxEncoded
   )
     return yield* Effect.fail(deny());
+  yield* check;
   const raw = yield* Effect.tryPromise({
     try: () => object.arrayBuffer(),
     catch: unavailable,
@@ -158,19 +161,26 @@ export const directReservation = Effect.fn("coordinator.directReservation")(
         id: hash(["direct-request-v1", op, evidence].join("\0")),
       },
     }).pipe(Effect.mapError(deny));
-    yield* confirm(host.store, initial.value);
-    const final = yield* latest();
-    const now = yield* Clock.currentTimeMillis;
-    const requester = grant(rules, actor.principal, "Request", target, now);
-    if (
-      Option.isNone(final) ||
-      !same(initial.value, final.value) ||
-      now >= actor.expires ||
-      !requester ||
-      requester.delegation ||
-      !grant(rules, reviewer, "Approve", target, now)
-    )
-      return yield* Effect.fail(deny());
+    const registered = initial.value;
+    const began = yield* Clock.currentTimeMillis;
+    const check = Effect.gen(function* () {
+      const current = yield* latest();
+      const now = yield* Clock.currentTimeMillis;
+      const requester = grant(rules, actor.principal, "Request", target, now);
+      if (
+        Option.isNone(current) ||
+        !same(registered, current.value) ||
+        now < began ||
+        now >= actor.expires ||
+        !requester ||
+        requester.delegation ||
+        !grant(rules, reviewer, "Approve", target, now)
+      )
+        return yield* Effect.fail(deny());
+    });
+    const result = yield* Effect.result(confirm(host.store, registered, check));
+    yield* check;
+    if (Result.isFailure(result)) return yield* Effect.fail(result.failure);
     return Change.make({
       ...target,
       actor: actor.principal,
