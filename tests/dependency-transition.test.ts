@@ -10,6 +10,7 @@ import { sha } from "../src/hosts/build.ts";
 import { localGit } from "../src/hosts/git.ts";
 import {
   buildPair,
+  coordinatorEntry,
   dependencyPins,
   loadPair,
   SelfBuilder,
@@ -23,8 +24,8 @@ import {
 } from "../src/preview-plan/index.ts";
 
 const trialPins = ["package.json", "bun.lock", "patches/domain-beta-88.patch"];
-const trialPath = (name: string) =>
-  RepositoryPath.make("engineering/coordinator/" + name);
+const trialRoot = "engineering/coordinator/";
+const trialPath = (name: string) => RepositoryPath.make(trialRoot + name);
 
 function entry(files: Snapshot["files"], name: string) {
   const file = files.get(RepositoryPath.make(name));
@@ -42,7 +43,7 @@ const snapshots = Effect.gen(function* () {
   );
   const overlap = new Map(files);
   for (const [path, file] of committed.files) {
-    if (path.startsWith("engineering/coordinator/")) overlap.set(path, file);
+    if (path.startsWith(trialRoot)) overlap.set(path, file);
   }
   return {
     original: { revision: Revision.make("a".repeat(40)), files },
@@ -136,21 +137,32 @@ test("the builder stages a separate coordinator pair while retaining legacy reco
         .trimEnd()
         .split("\n")
         .map((line) => line.split(" ")[0]);
-      expect(names).toContain(trialPath("trusted.ts"));
-      expect(names).toContain(trialPath("host.ts"));
-      expect(names).toContain(trialPath("static-origin.ts"));
-      expect(names).not.toContain(trialPath("trial-provider.ts"));
-      expect(names).not.toContain(trialPath("trusted-fixture.ts"));
-      expect(names).not.toContain(trialPath("unsigned-fixture.ts"));
-      expect(names).toContain(trialPath("reconcile.ts"));
-      expect(names).toContain(trialPath("rollback-recovery.ts"));
-      expect(names).toContain(trialPath("history.ts"));
-      expect(names).not.toContain(trialPath("lost-reply-fixture.ts"));
-      expect(names).not.toContain(trialPath("serving-fixture.ts"));
-      expect(names).not.toContain(trialPath("signed-fixture.ts"));
+      // The build container receives only these files. A module that the Worker
+      // imports and the builder does not stage stops every coordinator build.
+      const { metafile } = yield* Effect.promise(() =>
+        Bun.build({
+          entrypoints: [coordinatorEntry],
+          target: "browser",
+          packages: "external",
+          metafile: true,
+        }),
+      );
+      ok(metafile);
+      const imported = Object.keys(metafile.inputs);
+      const isTrial = (name = "") => name.startsWith(trialRoot);
+      expect(new Set(names.filter(isTrial))).toEqual(
+        new Set([...imported.filter(isTrial), trialPath("tsconfig.json")]),
+      );
+      expect(
+        imported.filter((name) => !isTrial(name) && !name.startsWith("src/")),
+      ).toEqual([]);
+      // Listing a synthetic module must not be enough to ship it.
+      expect(
+        names.filter((name = "") =>
+          /(?:fixture|\.test|\/trial-[^/]*)\.ts$/.test(name),
+        ),
+      ).toEqual([]);
       expect(names).toContain("src/hosts/cli.ts");
-      expect(names).not.toContain(trialPath("trusted.test.ts"));
-      expect(names).not.toContain(trialPath("fixture.ts"));
       for (const name of trialPins) {
         expect(coordinator.dependencies).toContain(
           " > " + trialPath(name) + "\n",
