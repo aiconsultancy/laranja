@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { strictEqual } from "node:assert";
+import { ok, strictEqual } from "node:assert";
 
 import { Clock, Effect, Layer, Option, Schema } from "effect";
 
@@ -107,7 +107,8 @@ function change(
     case "bind":
       return { inventory: update({ hostnameBinding: plan }), control };
     case "invite": {
-      const { issuer, audience, provider } = expected.ingress.application;
+      ok(control.application);
+      const { issuer, audience, provider } = control.application;
       const reservation = {
         target,
         plan,
@@ -131,7 +132,10 @@ function change(
       };
     }
     case "serve":
-      expect(resources.ingress).toMatchObject(expected.ingress);
+      expect(resources.ingress).toMatchObject({
+        state: "complete",
+        application: control.application,
+      });
       expect(resources.gateway?.state).toBe("staged");
       expect(resources.hostnameBinding).toBe(plan);
       expect(control.invitation?.record.state).toBe("pending");
@@ -144,17 +148,59 @@ function change(
   }
 }
 
+// A single connection and synchronous dispatch model one installation lock.
+// Commit each advance separately so even a failed mutation cannot undo it.
+function dispatch(
+  db: Database,
+  args: Apply,
+  clock: Clock.Clock,
+  measured: typeof pin,
+  noOp: boolean,
+) {
+  const [current, control, write, ready] = args;
+  const latest = load(db);
+  if (
+    db.inTransaction ||
+    !sameInventory(latest.inventory, current.evidence) ||
+    !sameControl(latest.control, control) ||
+    current.pin.cliDigest !== measured.cliDigest ||
+    current.pin.version !== measured.version ||
+    (write.kind === "create" &&
+      write.resource === "protect" &&
+      latest.inventory.resources.ingress !== null)
+  )
+    return false;
+  const now = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
+  let observed = control;
+  const eligible = ready((second) => {
+    const prior = observed.invitation;
+    if (!prior) return undefined;
+    const greatestSecond = InvitationWatermark.make(
+      Math.max(second, prior.greatestSecond),
+    );
+    if (greatestSecond !== prior.greatestSecond) {
+      observed = { ...control, invitation: { ...prior, greatestSecond } };
+      save(db, { ...latest, control: observed });
+    }
+    return greatestSecond;
+  });
+  if (!eligible) return false;
+  if (!noOp) save(db, change([current, observed, write, ready], now));
+  return true;
+}
+
 export function operator(
   db: Database,
   options: {
     readonly stopAfter?: string;
     readonly beforeWrite?: Effect.Effect<void>;
     readonly release?: typeof pin;
+    readonly measure?: () => typeof pin;
     readonly noOp?: boolean;
   } = {},
 ) {
   const writes: string[] = [];
-  const release = options.release ?? pin;
+  const release = options.release ?? { ...pin };
   const layer = Layer.merge(
     Layer.succeed(
       InstallationReader,
@@ -169,48 +215,26 @@ export function operator(
         read: () => Effect.sync(() => load(db).control),
         apply: (...args) =>
           Effect.gen(function* () {
-            const [current, control, write, ready] = args;
+            const write = args[2];
             const clock = yield* Clock.Clock;
             const label =
               write.kind === "checkpoint"
                 ? "record-" + write.next.through
                 : write.resource;
             if (options.beforeWrite) yield* options.beforeWrite;
-            const applied = db.transaction(() => {
-              const latest = load(db);
-              if (
-                !sameInventory(latest.inventory, current.evidence) ||
-                !sameControl(latest.control, control) ||
-                current.pin.cliDigest !== release.cliDigest ||
-                current.pin.version !== release.version
-              )
-                return false;
-              let observed = control;
-              if (
-                !ready((second) => {
-                  const prior = observed.invitation;
-                  if (!prior) return undefined;
-                  const greatestSecond = InvitationWatermark.make(
-                    Math.max(second, prior.greatestSecond),
-                  );
-                  if (greatestSecond !== prior.greatestSecond) {
-                    observed = {
-                      ...control,
-                      invitation: { ...prior, greatestSecond },
-                    };
-                    save(db, { ...latest, control: observed });
-                  }
-                  return greatestSecond;
-                })
-              )
-                return false;
-              const now = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
-              if (!options.noOp)
-                save(db, change([current, observed, write, ready], now));
-              writes.push(label);
-              return true;
-            })();
+            const applied = yield* Effect.try({
+              try: () =>
+                dispatch(
+                  db,
+                  args,
+                  clock,
+                  options.measure?.() ?? pin,
+                  options.noOp ?? false,
+                ),
+              catch: () => InstallationError.make({ reason: "evidence" }),
+            });
             if (!applied) return "conflict" as const;
+            writes.push(label);
             if (label === options.stopAfter)
               return yield* InstallationError.make({ reason: "evidence" });
             return "applied" as const;

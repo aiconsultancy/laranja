@@ -3,6 +3,7 @@ import { Clock, Context, Effect, Schema } from "effect";
 import {
   invitationSubmissionFailure,
   InvitationWatermark,
+  OwnerClaimError,
   OwnerRecord,
   OwnerReservation,
 } from "./first-owner.ts";
@@ -52,7 +53,11 @@ type Write =
   | { readonly kind: "create"; readonly resource: (typeof resources)[number] };
 
 // Compare all preconditions at submission, including the measured pin and
-// independent inventory. A create is conditional on absence for this plan.
+// independent inventory. Create only on confirmed absence. An existing
+// resource needs independent identity and ownership evidence beyond its label.
+// Persist each checkpoint with its reader-visible journal phase, protection
+// with its application receipt, and the invitation with its initial clock.
+// If atomicity is uncertain, freeze the installation for reconciliation.
 // Call ready once at conditional submission under the installation lock.
 // Its advance must retain observed time even on refusal, as in InvitationTime.
 // Stop on refusal and never retry an uncertain reply.
@@ -110,13 +115,15 @@ function identityMatches(
     return false;
   if (record.state === "claimed")
     return state === "installed" && greatestSecond >= record.boundAt;
-  return record.state === "pending" && greatestSecond < expiresAt;
+  return true;
 }
 
 function observedResources(
   live: Inventory["evidence"]["resources"],
   operator: State,
 ) {
+  // An incomplete Access change is neither absent nor safe to replace.
+  if (live.ingress?.state === "partial") return;
   const present = {
     protect: live.ingress?.state === "complete",
     stores: !!live.stores,
@@ -169,18 +176,19 @@ const submit = Effect.fnUntraced(function* (
   write: Write,
 ) {
   let open = true;
+  let refusal: OwnerClaimError | undefined;
   let approved = false;
   const outcome = yield* operator
     .apply(current, state, write, (advance) => {
       if (!open) return false;
       open = false;
       const pending = state.invitation?.reservation;
-      approved =
-        !pending ||
-        !invitationSubmissionFailure(clock, advance, {
+      if (pending)
+        refusal = invitationSubmissionFailure(clock, advance, {
           start: pending.openedAt,
           end: pending.expiresAt,
         });
+      approved = !refusal;
       return approved;
     })
     .pipe(
@@ -190,6 +198,7 @@ const submit = Effect.fnUntraced(function* (
         }),
       ),
     );
+  if (refusal) return yield* refusal;
   if (!approved || outcome !== "applied") return yield* conflict();
 });
 
@@ -207,6 +216,14 @@ export const provisionInstallation = Effect.fn("installation.provision")(
         Effect.mapError(() => InstallationError.make({ reason: "evidence" })),
       );
       if (!identityMatches(current, state)) return yield* conflict();
+      const invitation = state.invitation;
+      if (
+        invitation &&
+        (invitation.record.state === "revoked" ||
+          (invitation.record.state === "pending" &&
+            invitation.greatestSecond >= invitation.reservation.expiresAt))
+      )
+        return yield* OwnerClaimError.make({ reason: "denied" });
       const next = progress(current, state);
       if (!next || next.rank <= previous) return yield* conflict();
       if (next.step === null)
