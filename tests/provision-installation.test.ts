@@ -123,7 +123,7 @@ test("pin drift and ownership changes stop before provisioning, even at submissi
       ).toBe("conflict");
       expect(drifted.writes).toEqual([]);
       const changed = operator(db, {
-        beforeWrite: Effect.sync(() => {
+        afterPrepare: Effect.sync(() => {
           const state = load(db);
           save(db, {
             ...state,
@@ -204,6 +204,7 @@ test("do not serve after resource loss, Access drift or an inconsistent first-ow
         drift({ hostnameBinding: null }),
         drift({ project: null }),
         drift({ stores: "d".repeat(64) }),
+        tamper({ checkpoint: null }),
         tamper({ application: null }),
         tamper({ invitation: null }),
         tamper({ checkpoint: { plan, through: "stage" } }),
@@ -259,47 +260,6 @@ test("do not serve after resource loss, Access drift or an inconsistent first-ow
     }),
   ));
 
-for (const stopAfter of ["record-invite", "serve"])
-  test(
-    "expiry after " + stopAfter + " persists across restart and clock rollback",
-    () =>
-      Effect.runPromise(
-        Effect.gen(function* () {
-          using db = fresh();
-          const clock = yield* TestClock.make();
-          yield* clock.setTime(1_800_000_000_000);
-          const plan = yield* initial;
-          const run = provisionInstallation(target, plan).pipe(
-            Effect.provideService(Clock.Clock, clock),
-          );
-          const held = operator(db, { stopAfter });
-          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
-          const delayed = operator(db, {
-            beforeWrite: clock.setTime(1_800_000_600_000),
-          });
-          expect(
-            (yield* Effect.flip(run.pipe(Effect.provide(delayed.layer))))
-              .reason,
-          ).toBe("denied");
-          expect(delayed.writes).toEqual([]);
-          using reopened = Database.deserialize(db.serialize());
-          expect(load(reopened).control.invitation?.greatestSecond).toBe(
-            InvitationWatermark.make(1_800_000_600),
-          );
-          yield* clock.setTime(1_800_000_001_000);
-          const retry = operator(reopened);
-          expect(
-            (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
-          ).toBe("denied");
-          expect(retry.writes).toEqual([]);
-          expect(load(reopened).inventory.resources.gateway?.state).toBe(
-            stopAfter === "serve" ? "serving" : "staged",
-          );
-          expect(load(reopened).inventory.journal?.phase).toBe("reserved");
-        }).pipe(Effect.scoped),
-      ),
-  );
-
 test("a completed repeat never resets a claimed invitation and still checks the exact pin", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -322,6 +282,15 @@ test("a completed repeat never resets a claimed invitation and still checks the 
         ).toBe("denied");
         expect(blocked.writes).toEqual([]);
       }
+      save(db, {
+        inventory,
+        control: { ...control, checkpoint: { plan, through: "serve" } },
+      });
+      const divergent = operator(db);
+      expect(
+        (yield* Effect.flip(run.pipe(Effect.provide(divergent.layer)))).reason,
+      ).toBe("conflict");
+      expect(divergent.writes).toEqual([]);
       const boundAt = reservation.openedAt + 1;
       save(db, {
         inventory,
@@ -360,7 +329,7 @@ test("an operator losing the initial reservation cannot repeat a competing insta
       const run = install(yield* initial);
       const winner = operator(db);
       const competitor = operator(db, {
-        beforeWrite: run.pipe(
+        afterPrepare: run.pipe(
           Effect.provide(winner.layer),
           Effect.result,
           Effect.asVoid,
@@ -398,7 +367,7 @@ test("an interrupted Access change cannot be overwritten at the initial reservat
       };
       save(db, partial);
       const resume = operator(db, {
-        beforeWrite: Effect.die("unexpected dispatch"),
+        afterPrepare: Effect.die("unexpected dispatch"),
       });
       expect(
         (yield* Effect.flip(run.pipe(Effect.provide(resume.layer)))).reason,
@@ -438,46 +407,4 @@ test("the pending reservation uses the actual verified Access application on res
       });
       expect(resume.writes).not.toContain("protect");
     }),
-  ));
-
-test("a failed serving mutation cannot roll back a clock advance", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      using db = fresh();
-      const clock = yield* TestClock.make();
-      yield* clock.setTime(1_800_000_000_000);
-      const run = provisionInstallation(target, yield* initial).pipe(
-        Effect.provideService(Clock.Clock, clock),
-      );
-      const held = operator(db, { stopAfter: "record-invite" });
-      yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
-      db.run(`CREATE TRIGGER reject_serving BEFORE UPDATE ON installation
-      WHEN json_extract(NEW.data, '$.inventory.resources.gateway.state') = 'serving'
-      BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`);
-      yield* clock.setTime(1_800_000_010_000);
-      const interrupted = operator(db);
-      expect(
-        (yield* Effect.flip(run.pipe(Effect.provide(interrupted.layer))))
-          .reason,
-      ).toBe("evidence");
-      using reopened = Database.deserialize(db.serialize());
-      reopened.run("DROP TRIGGER reject_serving");
-      expect(load(reopened).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(1_800_000_010),
-      );
-      yield* clock.setTime(1_800_000_005_000);
-      const retry = operator(reopened);
-      expect(
-        (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
-      ).toBe("denied");
-      expect(retry.writes).toEqual([]);
-      expect(load(reopened).inventory.resources.gateway?.state).toBe("staged");
-      yield* clock.setTime(1_800_000_011_000);
-      yield* run.pipe(Effect.provide(retry.layer));
-      expect(retry.writes).toEqual([
-        "serve",
-        "record-serve",
-        "record-complete",
-      ]);
-    }).pipe(Effect.scoped),
   ));

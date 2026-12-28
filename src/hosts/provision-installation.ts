@@ -58,9 +58,12 @@ type Write =
 // Persist each checkpoint with its reader-visible journal phase, protection
 // with its application receipt, and the invitation with its initial clock.
 // If atomicity is uncertain, freeze the installation for reconciliation.
-// Call ready once at conditional submission under the installation lock.
-// Its advance must retain observed time even on refusal, as in InvitationTime.
-// Stop on refusal and never retry an uncertain reply.
+// Read the invitation record at firstOwnerKey. Use the same durable clock
+// as InvitationTime for greatestSecond. A concurrent advance conflicts.
+// Validate the whole seed, prepare the mutation and recheck all pins before
+// calling ready once at submission under the installation lock. Preserve
+// clock advances even on a later failure. Submit synchronously on success
+// without further preparation. Stop on refusal or an uncertain reply.
 export class InstallationOperator extends Context.Service<
   InstallationOperator,
   {

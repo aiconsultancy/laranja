@@ -148,6 +148,33 @@ function change(
   }
 }
 
+const checked = Schema.decodeOption(Snapshot, { onExcessProperty: "error" });
+const encodeChecked = Schema.encodeOption(Schema.fromJsonString(Snapshot));
+
+// Prepare and validate every byte before the last clock check. Once a clock
+// exists, the prepared update preserves its live value inside SQLite.
+function prepare(db: Database, args: Apply, clock: Clock.Clock, noOp: boolean) {
+  const [, control, write] = args;
+  const second = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
+  const updated = checked(change(args, second));
+  strictEqual(updated._tag, "Some");
+  const encoded = encodeChecked(updated.value);
+  strictEqual(encoded._tag, "Some");
+  const statement = db.query<never, [string]>(
+    control.invitation
+      ? `UPDATE installation SET data = json_set(?, '$.control.invitation.greatestSecond',
+       json_extract(data, '$.control.invitation.greatestSecond'))`
+      : "UPDATE installation SET data = ?",
+  );
+  return {
+    seedAt:
+      write.kind === "create" && write.resource === "invite"
+        ? second
+        : undefined,
+    submit: noOp ? () => undefined : () => statement.run(encoded.value),
+  };
+}
+
 // A single connection and synchronous dispatch model one installation lock.
 // Commit each advance separately so even a failed mutation cannot undo it.
 function dispatch(
@@ -155,7 +182,7 @@ function dispatch(
   args: Apply,
   clock: Clock.Clock,
   measured: typeof pin,
-  noOp: boolean,
+  prepared: ReturnType<typeof prepare>,
 ) {
   const [current, control, write, ready] = args;
   const latest = load(db);
@@ -170,7 +197,11 @@ function dispatch(
       latest.inventory.resources.ingress !== null)
   )
     return false;
-  const now = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
+  if (
+    prepared.seedAt !== undefined &&
+    prepared.seedAt !== Math.floor(clock.currentTimeMillisUnsafe() / 1000)
+  )
+    return false;
   let observed = control;
   const eligible = ready((second) => {
     const prior = observed.invitation;
@@ -185,7 +216,7 @@ function dispatch(
     return greatestSecond;
   });
   if (!eligible) return false;
-  if (!noOp) save(db, change([current, observed, write, ready], now));
+  prepared.submit();
   return true;
 }
 
@@ -193,7 +224,7 @@ export function operator(
   db: Database,
   options: {
     readonly stopAfter?: string;
-    readonly beforeWrite?: Effect.Effect<void>;
+    readonly afterPrepare?: Effect.Effect<void>;
     readonly release?: typeof pin;
     readonly measure?: () => typeof pin;
     readonly noOp?: boolean;
@@ -221,16 +252,14 @@ export function operator(
               write.kind === "checkpoint"
                 ? "record-" + write.next.through
                 : write.resource;
-            if (options.beforeWrite) yield* options.beforeWrite;
+            const prepared = yield* Effect.try({
+              try: () => prepare(db, args, clock, options.noOp ?? false),
+              catch: () => InstallationError.make({ reason: "evidence" }),
+            });
+            if (options.afterPrepare) yield* options.afterPrepare;
             const applied = yield* Effect.try({
               try: () =>
-                dispatch(
-                  db,
-                  args,
-                  clock,
-                  options.measure?.() ?? pin,
-                  options.noOp ?? false,
-                ),
+                dispatch(db, args, clock, options.measure?.() ?? pin, prepared),
               catch: () => InstallationError.make({ reason: "evidence" }),
             });
             if (!applied) return "conflict" as const;
