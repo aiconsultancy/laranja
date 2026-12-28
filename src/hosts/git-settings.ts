@@ -1,32 +1,34 @@
-import { Clock, Effect, Result, Schema, Struct } from "effect";
+import { Clock, Effect, Result, Schema } from "effect";
 
 import {
   CandidatePin,
   ChangeScope,
   PlanError,
-  Revision,
   SourceAlias,
 } from "../preview-plan/index.ts";
 import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
 import {
+  GitSettings,
+  GitSettingsReceipt,
+  GitSettingsSnapshot,
+  SettingsPatch,
+} from "./git-settings-record.ts";
+import {
   GithubConnectedBranch,
   GithubRepositoryId,
 } from "./github-connection.ts";
-import {
-  ChangeSequence,
-  ChangeStreamId,
-  Comparison,
-  DecisionRecord,
-} from "./hosted-change.ts";
+import { type Comparison, DecisionRecord } from "./hosted-change.ts";
 import { hash } from "./import-site.ts";
 import { planPreferences, readPreferences } from "./project-config-file.ts";
-import {
-  ConfigApplyInput,
-  ConfigPlanInput,
-  prepareConfigPlan,
-  ProjectConfig,
-} from "./project-config.ts";
+import { prepareConfigPlan, ProjectConfig } from "./project-config.ts";
+export {
+  GitSettings,
+  GitSettingsReceipt,
+  GitSettingsSnapshot,
+  SettingsPatch,
+  GitSettingsObservation,
+} from "./git-settings-record.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const access = () => PlanError.make({ phase: "access" });
@@ -37,77 +39,7 @@ const sameSource = Schema.toEquivalence(SourceAlias);
 const samePin = Schema.toEquivalence(CandidatePin);
 const sameDecision = Schema.toEquivalence(DecisionRecord);
 const evidence = () => PlanError.make({ phase: "evidence" });
-const path = Schema.Literal("laranja.yaml");
-const yaml = Schema.String.check(
-  Schema.isMaxLength(65536),
-  Schema.makeFilter(
-    (s) => !/\p{Cs}/u.test(s) && new TextEncoder().encode(s).length <= 65536,
-  ),
-);
-
-const values = ProjectConfig.mapFields(Struct.omit(["canEdit"]));
-
-// A whole-file patch against a pinned parent. Never expose a gateway apply command.
-export const SettingsPatch = Schema.Struct({
-  source: SourceAlias,
-  base: Revision,
-  acceptedHead: Schema.NullOr(Revision),
-  afterRejection: Schema.NullOr(Revision),
-  path,
-  yaml,
-  author: Principal,
-  current: values,
-  next: ConfigPlanInput,
-  digest: ConfigApplyInput.fields.digest,
-});
-const locks = Schema.Struct({
-  guidance: Schema.Boolean,
-  warningHours: Schema.Boolean,
-});
-// Only bind a single-parent move from the previous protected tip after a
-// complete tree comparison shows that only the regular settings file changed.
-export const GitSettingsObservation = Schema.Struct({
-  source: SourceAlias,
-  base: Revision,
-  head: Revision,
-  path,
-  mode: Schema.Literal("100644"),
-  yaml,
-  streamId: ChangeStreamId,
-  sequenceAtMove: ChangeSequence,
-});
-const incoming = Schema.Struct({
-  ...GitSettingsObservation.fields,
-  // Retain the authenticated proposal independently of the Change reporter.
-  proposal: SettingsPatch,
-  pin: CandidatePin,
-  approvalSequence: ChangeSequence,
-  review: Comparison,
-});
-
-// Retain the immutable Change comparison and field locks from acceptance.
-// Never refresh this evidence from a branch that can be deleted or reused.
-export const GitSettingsReceipt = Schema.Struct({
-  ...incoming.fields,
-  version: Schema.Literal(1),
-  lockedAtAcceptance: locks,
-});
-
-// Only the trusted host supplies the owner, effective values at base, current
-// protected ref and independently verified approval. Never parse these from Git.
-export const GitSettingsSnapshot = Schema.Struct({
-  owner: Schema.Literal("git"),
-  policy: Policy,
-  source: SourceAlias,
-  base: Revision,
-  prior: values,
-  locked: locks,
-  head: Revision,
-  acceptedHead: Schema.NullOr(Revision),
-  accepted: Schema.NullOr(GitSettingsReceipt),
-  rejected: Schema.Array(Revision),
-  incoming: Schema.optionalKey(incoming),
-});
+const { current: values, yaml } = SettingsPatch.fields;
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 interface Host {
@@ -176,7 +108,7 @@ type ReviewBase = Pick<
   Snapshot,
   "source" | "base" | "policy" | "prior" | "locked" | "acceptedHead"
 > &
-  Pick<typeof SettingsPatch.Type, "afterRejection">;
+  Pick<typeof SettingsPatch.Type, "afterRejection" | "parentGeneration">;
 
 const inspect = Effect.fnUntraced(function* (
   review: ReviewBase,
@@ -184,7 +116,7 @@ const inspect = Effect.fnUntraced(function* (
   text: string,
 ) {
   const { source, base, policy, prior, locked } = review;
-  const { acceptedHead, afterRejection } = review;
+  const { acceptedHead, afterRejection, parentGeneration } = review;
   const file = yield* readPreferences(text);
   if (
     (locked.guidance && prior.guidance !== file.guidance) ||
@@ -202,6 +134,7 @@ const inspect = Effect.fnUntraced(function* (
         policy.audience,
         encoded,
         base,
+        parentGeneration,
         acceptedHead,
         afterRejection,
         locked.guidance,
@@ -222,6 +155,7 @@ const inspect = Effect.fnUntraced(function* (
   return SettingsPatch.make({
     source,
     base,
+    parentGeneration,
     acceptedHead,
     afterRejection,
     path: "laranja.yaml",
@@ -233,7 +167,7 @@ const inspect = Effect.fnUntraced(function* (
   });
 });
 
-type Tip = typeof incoming.Type;
+type Tip = NonNullable<Snapshot["incoming"]>;
 type Session = Effect.Success<ReturnType<typeof open>>;
 
 function matchesChange(tip: Tip, snapshot: ReviewBase) {
@@ -295,6 +229,7 @@ const verifyDecision = Effect.fnUntraced(function* (
   if (
     !matchesChange(tip, snapshot) ||
     tip.base !== snapshot.base ||
+    tip.refGeneration !== snapshot.parentGeneration + 1 ||
     tip.base !== tip.pin.base ||
     tip.head === tip.base ||
     tip.head !== tip.pin.revision
@@ -327,7 +262,12 @@ const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
   const tip = snapshot.accepted;
   if (
     snapshot.acceptedHead !== (tip?.head ?? null) ||
-    (tip && snapshot.rejected.includes(tip.head))
+    snapshot.settledThrough > snapshot.refGeneration ||
+    (!snapshot.incoming &&
+      snapshot.settledThrough !== snapshot.refGeneration) ||
+    (tip &&
+      (tip.refGeneration > snapshot.settledThrough ||
+        snapshot.rejected.includes(tip.head)))
   )
     return yield* unavailable();
   // Git supplies the actual parent of the next patch. Only an accepted
@@ -337,6 +277,7 @@ const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
         {
           ...snapshot,
           locked: tip.lockedAtAcceptance,
+          parentGeneration: tip.proposal.parentGeneration,
           acceptedHead: tip.proposal.acceptedHead,
           afterRejection: tip.proposal.afterRejection,
         },
@@ -346,6 +287,7 @@ const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
   return {
     ...snapshot,
     base: snapshot.head,
+    parentGeneration: snapshot.refGeneration,
     prior,
     afterRejection: snapshot.rejected.at(-1) ?? null,
   };
@@ -364,7 +306,11 @@ const assess = Effect.fnUntraced(function* (
   // The independently observed Git parent must match the authenticated
   // proposal, reviewed candidate and digest, including during recovery.
   const { by } = yield* verifyDecision(
-    { ...current, base: tip.proposal.base },
+    {
+      ...current,
+      base: tip.proposal.base,
+      parentGeneration: tip.proposal.parentGeneration,
+    },
     tip,
   );
   if (
@@ -379,6 +325,16 @@ const assess = Effect.fnUntraced(function* (
   });
 });
 
+function pending(snapshot: Snapshot, tip: Tip) {
+  return (
+    tip.head === snapshot.head &&
+    tip.refGeneration === snapshot.refGeneration &&
+    tip.refGeneration === snapshot.settledThrough + 1 &&
+    tip.head !== snapshot.acceptedHead &&
+    !snapshot.rejected.includes(tip.head)
+  );
+}
+
 // An authorised decision on an observed protected tip is final. A stale
 // snapshot, expired caller or unavailable store cannot decide that tip.
 export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
@@ -387,13 +343,7 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     const { actor, snapshot } = session;
     const { incoming: tip, ...previous } = snapshot;
     if (!actor.canApproveChange(actor.principal)) return yield* access();
-    if (
-      !tip ||
-      tip.head !== snapshot.head ||
-      tip.head === snapshot.acceptedHead ||
-      snapshot.rejected.includes(tip.head)
-    )
-      return yield* conflict();
+    if (!tip || !pending(snapshot, tip)) return yield* conflict();
     const current = yield* proposalBase(session);
     const result = yield* Effect.result(assess(session, current, tip));
     if (
@@ -403,10 +353,11 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     )
       return yield* result.failure;
 
+    const settled = { ...previous, settledThrough: tip.refGeneration };
     const next = Result.isFailure(result)
-      ? { ...previous, rejected: [...snapshot.rejected, tip.head] }
+      ? { ...settled, rejected: [...snapshot.rejected, tip.head] }
       : {
-          ...previous,
+          ...settled,
           accepted: result.success,
           acceptedHead: tip.head,
           base: tip.base,
@@ -472,13 +423,6 @@ export const reviewSettingsPatch = Effect.fn("config.reviewGit")(function* (
   return checked;
 });
 
-export const GitSettings = Schema.Struct({
-  owner: Schema.Literal("git"),
-  source: SourceAlias,
-  head: Revision,
-  effective: ProjectConfig,
-});
-
 // Read-only projection. Git alone accepts the patch. A branch move or a
 // different merge commit requires a new review, even with identical YAML.
 export const acceptedSettings = Effect.fn("config.acceptedGit")(function* (
@@ -486,8 +430,13 @@ export const acceptedSettings = Effect.fn("config.acceptedGit")(function* (
   request: Request,
 ) {
   const session = yield* open(host, request);
-  const tip = session.snapshot.accepted;
-  if (!tip || session.snapshot.incoming || session.snapshot.head !== tip.head)
+  const { accepted: tip, incoming, head, refGeneration } = session.snapshot;
+  if (
+    !tip ||
+    incoming ||
+    head !== tip.head ||
+    refGeneration !== tip.refGeneration
+  )
     return yield* conflict();
   const { prior: current } = yield* proposalBase(session);
   yield* session.confirm;

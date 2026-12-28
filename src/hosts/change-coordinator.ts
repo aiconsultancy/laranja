@@ -208,7 +208,10 @@ export function changeStreamId(
   return ChangeStreamId.make(hash(journalKey(actor, scope, changeId)));
 }
 
-export const changeReviewDigest = (actor: Actor, bytes: string) =>
+export const changeReviewDigest = (
+  actor: Pick<ChangeAuthority, "issuer" | "audience">,
+  bytes: string,
+) =>
   ReviewDigest.make(hash(actor.issuer + "\0" + actor.audience + "\0" + bytes));
 
 function compare(state: Journal, actor: Actor, bytes: string) {

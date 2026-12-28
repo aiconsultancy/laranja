@@ -27,7 +27,6 @@ import {
   PlanError,
   RepositoryPath,
   Revision,
-  type Snapshot as GitSnapshot,
 } from "../src/preview-plan/index.ts";
 import { candidate } from "./hosted-client-fixture.ts";
 import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
@@ -63,6 +62,8 @@ const state = {
   source,
   base,
   head: base,
+  refGeneration: 0,
+  settledThrough: 0,
   policy: access,
   prior,
   locked: { guidance: false, warningHours: false },
@@ -70,7 +71,16 @@ const state = {
   acceptedHead: null,
   rejected: [],
 };
-const initialized = { ...state, head, acceptedHead: head };
+const advance = (previous: { refGeneration: number }, head: string) => ({
+  head,
+  refGeneration: previous.refGeneration + 1,
+});
+const firstMove = { ...state, ...advance(state, head) };
+const initialized = {
+  ...firstMove,
+  acceptedHead: head,
+  settledThrough: firstMove.refGeneration,
+};
 const request = (jwt = owner) =>
   new Request("https://example.com", {
     headers: { "Cf-Access-Jwt-Assertion": jwt },
@@ -84,6 +94,15 @@ type Snapshot = typeof GitSettingsSnapshot.Type;
 const host = (snapshot: unknown) => ({
   current: () => snapshot,
   verify: authorize,
+});
+const loseReply = (
+  durable: Parameters<typeof verifySettingsAcceptance>[0],
+) => ({
+  ...durable,
+  recordIfCurrent: (...args: Parameters<typeof durable.recordIfCurrent>) => {
+    durable.recordIfCurrent(...args);
+    throw new Error("Lost response");
+  },
 });
 const restart = Effect.fnUntraced(function* (from: ReturnType<typeof host>) {
   const snapshot = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(
@@ -113,7 +132,7 @@ function target(current: Fixture) {
     if (current.head === base) return { changeId: "settings", revision: head };
     return { changeId: "repair", revision: "c".repeat(40) };
   }
-  if (current.head === current.accepted.head)
+  if (current.refGeneration === current.accepted.refGeneration)
     return { changeId: "restore", revision: "c".repeat(40) };
   return { changeId: "recover", revision: "d".repeat(40) };
 }
@@ -127,15 +146,24 @@ type Scenario =
   | "orphan"
   | "addition"
   | "deletion"
+  | "empty-add"
+  | "empty-remove"
   | "mode"
   | "unchanged"
   | "other-intake";
 const config = RepositoryPath.make("laranja.yaml");
 const readme = RepositoryPath.make("README.md");
-const blob = (text: string, mode = "100644") => ({
-  regular: true,
-  entryIdentity: EntryIdentity.make(mode + " blob " + hash(text)),
-});
+// Compare immediate root entries. Subtree identities cover every descendant
+// and preserve empty directories that a recursive file listing would omit.
+type RootEntry = typeof EntryIdentity.Type | `040000 tree ${string}`;
+interface GitTree {
+  readonly revision: typeof Revision.Type;
+  readonly entries: ReadonlyMap<typeof RepositoryPath.Type, RootEntry>;
+}
+const emptyPath = RepositoryPath.make("empty");
+const emptyTree: RootEntry = `040000 tree ${hash("tree 0\0")}`;
+const blob = (text: string, mode = "100644") =>
+  EntryIdentity.make(mode + " blob " + hash(text));
 
 // Model complete synthetic Git trees independently of the Change report.
 function gitMove(
@@ -143,7 +171,7 @@ function gitMove(
   revision: string,
   text: string,
   scenario: Scenario,
-  priorTree?: GitSnapshot,
+  priorTree?: GitTree,
 ) {
   const unrelated = Revision.make("f".repeat(40));
   const parent =
@@ -155,11 +183,19 @@ function gitMove(
   const parents = [parent];
   if (scenario === "merge") parents.push(unrelated);
   if (scenario === "orphan") parents.pop();
-  const before = new Map(priorTree?.files ?? [[readme, blob("Studio")]]);
+  const before = new Map<typeof RepositoryPath.Type, RootEntry>(
+    priorTree?.entries ?? [
+      [readme, blob("Studio")],
+      [emptyPath, emptyTree],
+    ],
+  );
   if (!priorTree && current.accepted)
     before.set(config, blob(current.accepted.yaml));
   if (scenario === "unchanged") before.set(config, blob(text));
   const after = new Map(before);
+  if (scenario === "empty-remove") after.delete(emptyPath);
+  if (scenario === "empty-add")
+    after.set(RepositoryPath.make("extra"), emptyTree);
   const file = scenario === "wrong-file" ? text + "\n" : text;
   after.set(config, blob(file));
   if (scenario === "deletion") after.delete(readme);
@@ -167,19 +203,17 @@ function gitMove(
   if (scenario === "addition")
     after.set(RepositoryPath.make("other.txt"), blob("Other"));
   return {
-    previous: { revision: previous, files: before },
-    next: { revision: Revision.make(revision), files: after },
+    previous: { revision: previous, entries: before },
+    next: { revision: Revision.make(revision), entries: after },
     file,
     parents,
   };
 }
 
-function onlySettings(previous: GitSnapshot, next: GitSnapshot) {
-  const paths = new Set([...previous.files.keys(), ...next.files.keys()]);
+function onlySettings(previous: GitTree, next: GitTree) {
+  const paths = new Set([...previous.entries.keys(), ...next.entries.keys()]);
   const changed = [...paths].filter(
-    (path) =>
-      previous.files.get(path)?.entryIdentity !==
-      next.files.get(path)?.entryIdentity,
+    (path) => previous.entries.get(path) !== next.entries.get(path),
   );
   return changed.length === 1 && changed[0] === config;
 }
@@ -188,7 +222,7 @@ const submitted = Effect.fnUntraced(function* (
   text: string = yaml,
   current: Fixture = state,
   scenario: Scenario = "normal",
-  priorTree?: GitSnapshot,
+  priorTree?: GitTree,
 ) {
   const second = current.accepted !== null;
   const { changeId, revision } = target(current);
@@ -281,7 +315,7 @@ const submitted = Effect.fnUntraced(function* (
     return (
       view.streamId === pending.streamId &&
       bytes !== undefined &&
-      changeReviewDigest(author, bytes) === view.review
+      changeReviewDigest(originPolicy, bytes) === view.review
     );
   };
   const move = (view: typeof Comparison.Type) => {
@@ -293,13 +327,13 @@ const submitted = Effect.fnUntraced(function* (
       parents[0] !== previous.revision ||
       previous.revision === next.revision ||
       !onlySettings(previous, next) ||
-      next.files.get(config)?.entryIdentity !== blob(file).entryIdentity
+      next.entries.get(config) !== blob(file)
     )
       return Effect.fail(PlanError.make({ phase: "tree" }));
     return Schema.decodeUnknownEffect(GitSettingsObservation)({
       source: current.source,
       base: previous.revision,
-      head: next.revision,
+      ...advance(current, next.revision),
       path: config,
       mode: "100644",
       yaml: file,
@@ -433,7 +467,7 @@ const reviewed = Effect.fnUntraced(function* (
     current,
   );
   const accepted = yield* verifySettingsAcceptance(
-    writer({ ...current, head: incoming.head, incoming }),
+    writer({ ...current, ...advance(current, incoming.head), incoming }),
     request(authorToken),
   );
   yield* cleanup;
@@ -445,9 +479,12 @@ const reviewed = Effect.fnUntraced(function* (
 
 export {
   access,
+  advance,
+  firstMove,
   head,
   host,
   initialized,
+  loseReply,
   prior,
   request,
   restart,
