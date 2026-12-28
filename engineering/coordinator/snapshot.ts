@@ -3,7 +3,7 @@ import { Schema } from "effect";
 import { State } from "../../src/release/index.ts";
 import type { Target } from "./delivery.ts";
 import {
-  type Change,
+  Change,
   type Environment,
   inFlight,
   isDigest,
@@ -38,6 +38,79 @@ type Model = typeof Environment.definition.state.Type;
 type Site = NonNullable<Model["previous"]>;
 const digest = Schema.is(State.fields.current);
 
+type Proof = typeof Change.fields.action.cases.Rollback.fields.proof.Type;
+const sameProof = Schema.toEquivalence(
+  Change.fields.action.cases.Rollback.fields.proof,
+);
+
+// One content-addressed evidence object names one release. Import
+// checked that object's proof predated the pointer. The promotion
+// command digest also pins the evidence ID, even on a later rollback.
+export function consistentEvidence(
+  original: typeof State.Type,
+  stages: readonly (typeof State.Type)[],
+  retained: Model,
+  proofs: readonly Proof[],
+) {
+  const imported = new Map<
+    Proof["id"],
+    { release: Proof["release"]; before: number }
+  >();
+  for (const stage of [original, ...stages]) {
+    for (const [id, release] of [
+      [stage.currentEvidence, stage.current],
+      [stage.previousEvidence, stage.previous],
+    ] as const) {
+      if (!id) continue;
+      const prior = imported.get(id);
+      if (!release || (prior && prior.release !== release)) return false;
+      if (!prior || stage.generation < prior.before)
+        imported.set(id, { release, before: stage.generation });
+    }
+  }
+
+  for (const [id, release] of [
+    [retained.liveEvidence, retained.live],
+    [retained.previous?.evidence, retained.previous?.release],
+  ] as const) {
+    if (!id) continue;
+    const prior = imported.get(id);
+    if (!prior) continue;
+    if (!release || release !== ReleaseId.make(prior.release)) return false;
+    if (id === original.currentEvidence || id === original.previousEvidence)
+      continue;
+    // A site outside the imported slots needed a coordinator promotion.
+    // Its proof had to be ready before every staging that used it.
+    const steps = prior.before - original.generation;
+    if (!available(original, { release, evidence: id }, steps)) return false;
+    if (
+      id === retained.liveEvidence &&
+      retained.previous &&
+      !available(original, retained.previous, steps - 1)
+    )
+      return false;
+  }
+
+  const evidence = new Map<Proof["id"], Proof>();
+  const commands = new Map<Proof["promotionId"], Proof["id"]>();
+  for (const proof of proofs) {
+    const prior = imported.get(proof.id);
+    const known = evidence.get(proof.id);
+    const command = commands.get(proof.promotionId);
+    if (
+      (prior &&
+        (prior.release !== proof.release ||
+          proof.generation >= prior.before)) ||
+      (known && !sameProof(known, proof)) ||
+      (command && command !== proof.id)
+    )
+      return false;
+    evidence.set(proof.id, proof);
+    commands.set(proof.promotionId, proof.id);
+  }
+  return true;
+}
+
 // A verified site can first be live at Import, after one switch, or
 // after switching away and back to the same bytes with fresh evidence.
 function available(
@@ -64,7 +137,7 @@ export function possibleRollback(
   original: typeof State.Type,
   retained: Model,
   generation: Model["generation"],
-  proof: typeof Change.fields.action.cases.Rollback.fields.proof.Type,
+  proof: Proof,
 ) {
   if (!isDigest(proof.promotionId)) return false;
   if (

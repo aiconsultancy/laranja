@@ -553,6 +553,43 @@ test(
           },
         };
         yield* check(retained, 200);
+        const nextAdmission = yield* decode(retained[requestKey]);
+        const proposed = nextAdmission.input.action;
+        if (proposed._tag !== "Request" || !proposed.proof)
+          return yield* Effect.die("Missing open promotion proof");
+        // Even when all the other copies agree, an open command cannot
+        // reuse the applied promotion's digest for different evidence.
+        const changedPlan = { ...next.plan, id: live.plan.id };
+        const collided: Record<string, unknown> = {
+          ...retained,
+          state: { ...executing, plan: changedPlan },
+        };
+        for (const phase of ["admit", "Approve", "Start"]) {
+          const key = phase + ":" + next.operation;
+          const row = yield* decode(retained[key]);
+          const delegation = row.authority?.delegation;
+          collided[key] = {
+            ...row,
+            authority: delegation
+              ? {
+                  ...row.authority,
+                  delegation: { ...delegation, plan: changedPlan },
+                }
+              : row.authority,
+            input: {
+              ...row.input,
+              plan: changedPlan,
+              action:
+                phase === "admit"
+                  ? {
+                      ...proposed,
+                      proof: { ...proposed.proof, promotionId: live.plan.id },
+                    }
+                  : row.input.action,
+            },
+          };
+        }
+        yield* check(collided, 409);
         const start = "Start:" + next.operation;
         for (const saved of [retained, waiting]) {
           const row = yield* decode(saved[start]);
@@ -859,22 +896,29 @@ test.each(["healthy", "failed", "imported slot", "consumed slot"])(
         const again = latest.input.action;
         if (again._tag !== "Rollback")
           return yield* Effect.die("Missing second rollback");
-        // A retry cannot use an earlier proof for the same live release.
-        const earlier = {
-          ...again.proof,
-          generation: again.proof.generation - 1,
-        };
-        yield* site.loadSnapshot({
-          ...repeated,
-          [name]: {
-            ...latest,
-            input: {
-              ...latest.input,
-              action: { ...again, proof: earlier },
+        // A retry needs identical evidence. Different rollback targets
+        // cannot share the same promotion command digest.
+        const conflict =
+          again.proof.id === action.proof.id
+            ? "e".repeat(64)
+            : action.proof.promotionId;
+        for (const change of [
+          { generation: again.proof.generation - 1 },
+          { promotionId: conflict },
+        ]) {
+          const proof = { ...again.proof, ...change };
+          yield* site.loadSnapshot({
+            ...repeated,
+            [name]: {
+              ...latest,
+              input: {
+                ...latest.input,
+                action: { ...again, proof },
+              },
             },
-          },
-        });
-        yield* reject;
+          });
+          yield* reject;
+        }
       }),
     ),
   30_000,

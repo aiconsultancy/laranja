@@ -46,6 +46,7 @@ import {
   reopenPilot,
   reopeningRecord,
 } from "./reopening.ts";
+import { consistentEvidence } from "./snapshot.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -205,32 +206,41 @@ const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
 
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 
-// verifyPilot requires a release for each evidence object. The same
-// immutable proof cannot name two different releases.
-function possibleImport(pointer: typeof State.Type) {
-  return (
-    !pointer.previousEvidence ||
-    (!!pointer.previous && pointer.previousEvidence !== pointer.currentEvidence)
-  );
-}
-
 function matchesImport(
   source: typeof Source.Type,
   imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
   earliest: number,
+  applied: typeof Target.Type,
+  pending: unknown,
 ) {
+  // confirmed() and dispatch both require a create-only manifest for
+  // this scope and generation. Operation labels alone are not unique
+  // across pilot stagings and the coordinator's own journal.
+  const manifests = new Map([[applied.generation, applied]]);
+  const agrees = (target: typeof Target.Type) => {
+    const prior = manifests.get(target.generation);
+    if (prior) return exact(prior, target);
+    manifests.set(target.generation, target);
+    return true;
+  };
+  if (
+    !agrees(source.target) ||
+    (pending !== undefined && (!Schema.is(Target)(pending) || !agrees(pending)))
+  )
+    return;
   // A replaced staging can leave older executions under other digests.
-  if (!possibleImport(source.instruction.original)) return;
+  const stages: (typeof State.Type)[] = [];
   const found: PolicyUse[][] = [];
   for (const step of imports) {
     const { instruction, target } = step.approval.order;
     if (
       instruction._tag !== "Import" ||
-      !possibleImport(instruction.original) ||
       !samePointer(instruction.original, instruction.expected) ||
-      !matchesTarget(instruction.original, target)
+      !matchesTarget(instruction.original, target) ||
+      !agrees(target)
     )
       return;
+    stages.push(instruction.original);
     if (
       step.through >= earliest &&
       sameInstruction(instruction, source.instruction) &&
@@ -238,7 +248,7 @@ function matchesImport(
     )
       found.push([{ ...decisionUse(step), from: earliest }]);
   }
-  return imports.length ? found : [[]];
+  return { stages, starts: imports.length ? found : [[]] };
 }
 
 // Pause clears the acknowledgement time. A later applied generation
@@ -269,25 +279,27 @@ function switchTimes(
     kv.get(reconcileKey(state)) !== undefined
   )
     return undefined;
-  const open = openWindow(
+  const admission = openWindow(
     kv,
     state,
     acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
     instruction.original,
   );
-  if (!open) return undefined;
+  if (!admission) return undefined;
+  const open = admission.steps;
+  const proofs = admission.proof ? [admission.proof] : [];
   if (applied.generation === original.generation)
     return since === undefined &&
       exact(applied, original) &&
       kv.get(reconcileKey(applied)) === undefined &&
       unobserved(kv, applied)
-      ? { restoreAfter: 0, paths: [open] }
+      ? { restoreAfter: 0, paths: [open], proofs }
       : undefined;
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
   const reconciled = reconciliation(kv, applied, since, now);
   if (reconciled === undefined) return undefined;
   if (acknowledged)
-    return { restoreAfter: 0, paths: [[...open, ...reconciled.steps]] };
+    return { restoreAfter: 0, paths: [[...open, ...reconciled.steps]], proofs };
   const report = inspectedObservation(
     kv,
     applied,
@@ -328,7 +340,7 @@ function switchTimes(
           through: now,
           grants: dispatcher.grants,
         });
-  return { restoreAfter, paths };
+  return { restoreAfter, paths, proofs: [report.proof, ...proofs] };
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -365,8 +377,14 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const source = readSource(kv);
   if (!source || !sameInstruction(source.instruction, history.instruction))
     return conflict();
-  const staging = matchesImport(source, imports, earliest);
-  if (!staging?.length) return conflict();
+  const staging = matchesImport(
+    source,
+    imports,
+    earliest,
+    applied,
+    kv.get("pending"),
+  );
+  if (!staging?.starts.length) return conflict();
   const times = switchTimes(
     kv,
     source.target,
@@ -374,7 +392,16 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     now,
     checked.session.authority.policyVersion,
   );
-  if (!times?.paths.length) return conflict();
+  if (
+    !times?.paths.length ||
+    !consistentEvidence(
+      history.instruction.original,
+      staging.stages,
+      history.state,
+      times.proofs,
+    )
+  )
+    return conflict();
   const gates: Decision[] = [];
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used
@@ -417,7 +444,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     policyUse(checked.session.authority, now),
   ];
   if (
-    !staging.some((start) =>
+    !staging.starts.some((start) =>
       times.paths.some((path) =>
         orderedPolicies(
           [...start, ...prefix, ...path, ...suffix],

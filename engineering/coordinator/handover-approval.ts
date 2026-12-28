@@ -202,14 +202,8 @@ export function orderedPolicies(
     };
     span.first = Math.min(through, span.first);
     span.last = Math.max(from, span.last);
-    for (const required of grants) {
-      if (
-        policyVersion === session.authority.policyVersion &&
-        !possibleGrant(session.rules, required, from, through)
-      )
-        return false;
+    for (const required of grants)
       span.grants.push({ required, from, through });
-    }
     ranges.set(policyVersion, span);
     return true;
   };
@@ -232,13 +226,17 @@ export function orderedPolicies(
     if (renewal && !record(approvalUse(renewal, { executed: false })))
       return false;
   }
-  for (const span of ranges.values())
+  // Versions outside the ordered steps are known from exact approval
+  // times only. Each of those versions occupied one uninterrupted span.
+  const others: PolicySpan[] = [];
+  for (const [version, span] of ranges) {
+    if (versions.has(version)) continue;
     if (!compatibleGrants(span.grants)) return false;
-  const spans = [...ranges.values()]
-    .filter(({ first, last }) => first <= last)
-    .sort((a, b) => a.first - b.first || a.last - b.last);
+    others.push(span);
+  }
+  others.sort((a, b) => a.first - b.first || a.last - b.last);
   let end = 0;
-  for (const span of spans) {
+  for (const span of others) {
     if (span.first < end) return false;
     end = span.last;
   }
@@ -252,9 +250,33 @@ export function orderedPolicies(
     if (versions.has(version)) return false;
     since = Math.max(since, ranges.get(version)?.last ?? 0);
   }
+  // Fit each version as early as possible. If even one use cannot
+  // precede the next outside span, every use must follow it. Carry all
+  // lower bounds forward before checking grants, including at inspection.
+  const current = session.authority.policyVersion;
+  let index = 0;
+  let next = others[index];
   for (const version of versions) {
     const span = ranges.get(version);
-    if (!span || since > span.first) return false;
+    if (!span) return false;
+    if (version === current) since = Math.max(since, end);
+    while (next && Math.max(since, span.last) > next.first) {
+      since = Math.max(since, next.last);
+      next = others[++index];
+    }
+    if (since > span.first) return false;
+    const grants = span.grants.map((fact) => ({
+      ...fact,
+      from: Math.max(fact.from, since),
+    }));
+    if (!compatibleGrants(grants)) return false;
+    if (
+      version === current &&
+      !grants.every(({ required, from, through }) =>
+        possibleGrant(session.rules, required, from, through),
+      )
+    )
+      return false;
     since = Math.max(since, span.last);
   }
   return true;

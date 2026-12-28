@@ -586,6 +586,45 @@ test(
             digest: displaced,
           },
         });
+        const earlier = (generation: number, release: string) => {
+          const pointer = { ...site.first, generation, current: release };
+          const target = {
+            ...site.earlier,
+            generation,
+            plan: { ...site.earlier.plan, release },
+          };
+          const instruction = {
+            ...site.importOrder,
+            original: pointer,
+            expected: pointer,
+          };
+          return {
+            ["handover:execution:" + displaced]: {
+              ...staged,
+              digest: displaced,
+              order: { ...staged.order, target, instruction },
+            },
+          };
+        };
+        // Reusing a pilot operation label alone is legitimate. A single
+        // evidence ID cannot name two releases across earlier stagings.
+        yield* read(
+          earlier(site.first.generation - 1, site.earlier.plan.release),
+          200,
+        );
+        yield* refused(
+          earlier(site.first.generation - 1, site.applied.plan.release),
+        );
+        yield* refused({
+          ["handover:execution:" + displaced]: {
+            ...staged,
+            digest: displaced,
+            order: {
+              ...staged.order,
+              target: { ...site.earlier, operation: "another" },
+            },
+          },
+        });
         const noAttempt = yield* read({ [confirm]: undefined }, 200);
         expect(
           yield* Effect.promise<unknown>(() => noAttempt.json()),

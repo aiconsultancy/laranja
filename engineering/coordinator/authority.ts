@@ -357,6 +357,10 @@ export function policyUse(
 ): PolicyUse {
   return { policyVersion, from, through, grants };
 }
+type Admission = {
+  readonly steps: PolicyUse[];
+  readonly proof: typeof Change.fields.action.cases.Rollback.fields.proof.Type;
+};
 type Open = Exclude<State, { _tag: "idle" }>;
 type Phase =
   | Open
@@ -442,7 +446,7 @@ function promotionWindow(
   const through = Math.min(expires, delegation?.expires ?? expires) - 1;
   if (phase._tag === "reserved")
     return savedEntry(kv, "Approve", base) === undefined
-      ? { through, policyVersion, grants }
+      ? { through, policyVersion, grants, proof }
       : undefined;
   const approval = participant(kv, base, "Approve");
   if (
@@ -458,13 +462,11 @@ function promotionWindow(
     through: Math.min(through, approval.authority.expires - 1),
     policyVersion,
     grants,
+    proof,
   };
 }
 
 const samePlan = Schema.toEquivalence(Target.fields.plan);
-const sameProof = Schema.toEquivalence(
-  Change.fields.action.cases.Rollback.fields.proof,
-);
 
 function rollbackWindow(
   kv: Reader,
@@ -473,7 +475,7 @@ function rollbackWindow(
   entry: NonNullable<ReturnType<typeof executionEntry>>,
   through: number,
   original: typeof Pilot.Type,
-): PolicyUse[] | undefined {
+): Admission | undefined {
   const { action, actor, generation } = entry.input;
   const recovery = rollbackRecovery(kv, target);
   if (
@@ -511,10 +513,9 @@ function rollbackWindow(
       const next = executionEntry(kv, phase.state)?.input.action;
       if (
         next?._tag !== "Rollback" ||
-        (proof.id === next.proof.id
-          ? !sameProof(proof, next.proof)
-          : generation > original.generation &&
-            next.proof.generation !== generation - 1)
+        (proof.id !== next.proof.id &&
+          generation > original.generation &&
+          next.proof.generation !== generation - 1)
       )
         return;
     }
@@ -539,7 +540,7 @@ function rollbackWindow(
         },
       ]),
     );
-  return steps;
+  return { steps, proof };
 }
 
 // The applied operation and any open successor share these admission
@@ -551,7 +552,7 @@ function admissionWindow(
   phase: Phase,
   through: number,
   original: typeof Pilot.Type,
-): PolicyUse[] | undefined {
+): Admission | undefined {
   if (
     target.plan.kind !== "static" ||
     kv.get(journalKey("Cancel", target.operation)) !== undefined
@@ -565,7 +566,9 @@ function admissionWindow(
     )
       return;
     const window = promotionWindow(kv, target, phase, original);
-    return window && [{ ...window, from: 0 }];
+    if (!window) return;
+    const { proof, ...step } = window;
+    return { steps: [{ ...step, from: 0 }], proof };
   }
   const entry = executionEntry(kv, target);
   if (!entry || entry.authority.delegation) return;
@@ -598,14 +601,17 @@ function admissionWindow(
     actor,
   );
   if (!window || window.policyVersion !== entry.authority.policyVersion) return;
-  return [
-    policyUse(
-      entry.authority,
-      0,
-      Math.min(latest, window.through),
-      window.grants,
-    ),
-  ];
+  return {
+    proof: window.proof,
+    steps: [
+      policyUse(
+        entry.authority,
+        0,
+        Math.min(latest, window.through),
+        window.grants,
+      ),
+    ],
+  };
 }
 
 export function openWindow(
@@ -613,8 +619,8 @@ export function openWindow(
   state: State,
   through: number,
   original: typeof Pilot.Type,
-): PolicyUse[] | undefined {
-  if (state._tag === "idle") return [];
+) {
+  if (state._tag === "idle") return { steps: [], proof: undefined };
   if (!unobserved(kv, state)) return;
   return admissionWindow(kv, state, state, through, original);
 }
@@ -691,7 +697,8 @@ export function inspectedObservation(
       [{ action: "Observe", principal: first.observer, target }],
     );
   return {
-    steps: [...admission, ...reconciled.steps, observation(first)],
+    steps: [...admission.steps, ...reconciled.steps, observation(first)],
+    proof: admission.proof,
     refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
     healthy: first.healthy,
