@@ -11,7 +11,7 @@ import {
   IncidentNotice,
   readIncidentNotice,
 } from "./incident-notice.ts";
-import { agent, human, observer } from "./signed-fixture.ts";
+import { agent, human, observer, runner } from "./signed-fixture.ts";
 
 type Has<Name extends string, T extends Brand.Brand<Name>> = T;
 export type Contract = [
@@ -20,7 +20,10 @@ export type Contract = [
   Has<"TeamId", typeof Inbox.Type.team>,
   Has<"PrincipalId", typeof Inbox.Type.recipient>,
 ];
-const setup = Effect.fnUntraced(function* (db: Database) {
+const setup = Effect.fnUntraced(function* (
+  db: Database,
+  middle?: "observer" | "issuer" | "audience" | "original",
+) {
   const {
     store,
     submit,
@@ -30,8 +33,52 @@ const setup = Effect.fnUntraced(function* (db: Database) {
     clock,
     now,
     report,
+    replacement,
+    successor,
+    transfers,
   } = yield* signed(db);
-  expect(yield* submit(store)).toBe("recorded");
+  expect(
+    yield* submit(store, undefined, {
+      ...report,
+      sample: { ...report.sample, at: now - 10_000 },
+    }),
+  ).toBe("recorded");
+  if (middle) {
+    const { rules } = registration;
+    const changed =
+      middle === "observer"
+        ? {
+            rules: {
+              ...rules,
+              observer: replacement,
+              expiries: [
+                ...rules.expiries,
+                { principal: replacement, expires: now + 60_000 },
+              ],
+            },
+            token: successor,
+          }
+        : undefined;
+    const transfer =
+      middle === "issuer"
+        ? transfers[0]
+        : middle === "audience"
+          ? transfers[1]
+          : undefined;
+    const updated = changed?.rules ?? {
+      ...rules,
+      policy: { ...rules.policy, ...transfer?.policy },
+    };
+    const sample = { ...report.sample, id: hash("middle") };
+    expect(
+      yield* submit(
+        store,
+        () => ({ ...registration, rules: updated }),
+        { ...report, sample },
+        changed?.token ?? transfer?.token,
+      ),
+    ).toBe("recorded");
+  }
   const restarted = {
     ...report,
     sample: {
@@ -67,6 +114,7 @@ const setup = Effect.fnUntraced(function* (db: Database) {
       members: [
         { team, principal: human },
         { team, principal: agent },
+        { team, principal: runner },
       ],
       grants: [{ team, production: "Viewer", preview: null }],
     },
@@ -77,7 +125,12 @@ const setup = Effect.fnUntraced(function* (db: Database) {
     recipient: human,
     registration: { ...registration, rules },
   };
-  const read = (recipient: string, resolve: () => unknown, source = store) =>
+  const read = (
+    recipient: string,
+    resolve: () => unknown,
+    source = store,
+    time: Clock.Clock = clock,
+  ) =>
     recipientToken(recipient).pipe(
       Effect.flatMap((token) =>
         readIncidentNotice(
@@ -88,17 +141,18 @@ const setup = Effect.fnUntraced(function* (db: Database) {
           new Request("https://coordinator.example.org", {
             headers: { "Cf-Access-Jwt-Assertion": token },
           }),
-        ).pipe(Effect.provideService(Clock.Clock, clock)),
+        ),
       ),
+      Effect.provideService(Clock.Clock, time),
     );
-  return { read, inbox, rules, team, store, now };
+  return { read, inbox, rules, team, store, now, clock };
 });
 
 test("signed human and agent hand off the same redacted incident through a restart", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { read, inbox, store } = yield* setup(db);
+      const { read, inbox, store, now } = yield* setup(db);
       const writes = store.writes();
       const notice = yield* read(human, () => inbox);
       expect(notice.count).toBe(2);
@@ -118,13 +172,24 @@ test("signed human and agent hand off the same redacted incident through a resta
         "team",
       ])
         expect(encoded).not.toContain(hidden);
+      expect(
+        yield* read(runner, () => ({ ...inbox, recipient: runner })),
+      ).toEqual(notice);
+      expect(store.writes()).toBe(writes);
+      store.transactionSync(() => {
+        store.kv.put("applied", {
+          ...inbox.registration.target,
+          operation: "deploy-r43",
+          generation: 43,
+        });
+        store.kv.put("appliedAt", now);
+      });
       using restarted = Database.deserialize(db.serialize());
       const reopened = storage(restarted);
       expect(
         yield* read(agent, () => ({ ...inbox, recipient: agent }), reopened),
       ).toEqual(notice);
       expect(yield* read(human, () => inbox, reopened)).toEqual(notice);
-      expect(store.writes()).toBe(writes);
       expect(reopened.writes()).toBe(0);
     }).pipe(Effect.scoped),
   ));
@@ -160,6 +225,25 @@ test("fail closed before returning evidence when grants, attribution or the priv
         },
         ...[
           { revoked: [human] },
+          {
+            expiries: rules.expiries.map((x) =>
+              x.principal === human ? { ...x, expires: now } : x,
+            ),
+          },
+          {
+            delegations: [
+              {
+                id: "nominated",
+                agent: observer,
+                delegator: human,
+                team,
+                operation: registration.target.operation,
+                generation: 41,
+                plan: registration.target.plan,
+                expires: now + 60_000,
+              },
+            ],
+          },
           { revoked: [observer] },
           { expiries: rules.expiries.map((x) => ({ ...x, expires: now })) },
           {
@@ -191,5 +275,52 @@ test("fail closed before returning evidence when grants, attribution or the priv
         expect(reads).toBe(2);
       }
       expect(store.writes()).toBe(writes);
+    }).pipe(Effect.scoped),
+  ));
+
+test("check the signed source of the middle measurement after restart even when samples arrive out of order", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const kind of [
+        "original",
+        "observer",
+        "issuer",
+        "audience",
+      ] as const) {
+        using db = new Database();
+        const { inbox, now, read } = yield* setup(db, kind);
+        using restarted = Database.deserialize(db.serialize());
+        const reopened = storage(restarted);
+        const result = read(human, () => inbox, reopened);
+        if (kind === "original") {
+          const notice = yield* result;
+          expect(notice.count).toBe(3);
+          expect(Number(notice.firstAt)).toBe(now - 30_000);
+          expect(Number(notice.latestAt)).toBe(now);
+        } else {
+          const failure = yield* Effect.flip(result);
+          if (!(failure instanceof Response)) return yield* failure;
+          expect(failure.status).toBe(403);
+        }
+        expect(reopened.writes()).toBe(0);
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("the signed session must still be valid inside the last read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { inbox, read, store, clock, now } = yield* setup(db);
+      const exp = (Math.floor(now / 1000) + 3600) * 1000;
+      const at = (ms: number) =>
+        read(human, () => inbox, store, {
+          ...clock,
+          currentTimeMillisUnsafe: () => (db.inTransaction ? ms : now),
+        });
+      expect((yield* at(exp - 1)).count).toBe(2);
+      const failure = yield* Effect.flip(at(exp));
+      if (!(failure instanceof Response)) return yield* failure;
+      expect(failure.status).toBe(403);
     }).pipe(Effect.scoped),
   ));

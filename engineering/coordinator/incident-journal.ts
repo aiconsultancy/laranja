@@ -21,7 +21,7 @@ export const Subject = Schema.Struct({ scope: Scope, release: Release });
 type Subject = typeof Subject.Type;
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 export const IncidentId = digest.pipe(Schema.brand("CoordinatorIncidentId"));
-const maxSamples = 64;
+export const maxSamples = 64;
 
 // The redacted subset of diagnostic signals that proves a failure.
 // An unreachable observer alone cannot establish a workload incident.
@@ -376,6 +376,14 @@ export function visibleSummary(
     )
   )
     return;
-  const { id, first, latest, count } = project(loaded.id, loaded.saved);
-  return { id, ...subject, firstAt: first.at, latestAt: latest.at, count };
+  const { samples } = loaded.saved;
+  const first = samples.reduce((a, b) => (a.at < b.at ? a : b));
+  const latest = samples.reduce((a, b) => (a.at > b.at ? a : b));
+  return {
+    id: loaded.id,
+    ...subject,
+    firstAt: first.at,
+    latestAt: latest.at,
+    count: samples.length,
+  };
 }

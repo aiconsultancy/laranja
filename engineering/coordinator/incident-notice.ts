@@ -10,6 +10,7 @@ import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import type { Scope } from "./environment.ts";
 import {
   IncidentId,
+  maxSamples,
   Registration,
   Subject,
   visibleSummary,
@@ -31,7 +32,9 @@ export const IncidentNotice = Schema.Struct({
   id: IncidentId,
   firstAt: Timestamp,
   latestAt: Timestamp,
-  count: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 64 })),
+  count: Schema.Int.check(
+    Schema.isBetween({ minimum: 1, maximum: maxSamples }),
+  ),
 });
 const decode = Schema.decodeUnknownOption(Inbox, { onExcessProperty: "error" });
 const same = Schema.toEquivalence(Inbox);
@@ -64,8 +67,6 @@ export const readIncidentNotice = Effect.fn("incident.readNotice")(function* (
   if (
     actor.principal !== recipient ||
     !actor.allowed("status") ||
-    recipient === rules.observer ||
-    recipient === policy.runner ||
     !grantsFor(policy, recipient).some(
       (g) => g.team === team && g.production !== null,
     )
