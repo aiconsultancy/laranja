@@ -39,6 +39,14 @@ export const route = {
     outcome: "unknown",
   },
 } satisfies typeof Sample.Encoded;
+export const restart = (restarts: number, at: number) =>
+  ({
+    id: hash("restart-" + restarts),
+    role: "candidate",
+    at,
+    signal: { kind: "termination", reason: "Error", exitCode: 1, restarts },
+  }) satisfies typeof Sample.Encoded;
+
 const json = Schema.fromJsonString(Schema.Unknown);
 const parse = Schema.decodeOption(json);
 const encode = Schema.encodeOption(json);
@@ -75,19 +83,37 @@ export function storage(db: Database) {
 
 export const signed = Effect.fnUntraced(function* (db: Database) {
   const keys = yield* identities();
-  const token = yield* keys.token(observer);
+  const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 3600;
+  const token = yield* keys.token(observer, { exp });
   const replacement = "service:replacement.access";
   const successor = yield* keys.token(replacement);
   const impostor = yield* identities();
+  const issuer = "https://second.cloudflareaccess.com";
+  const audience = "b".repeat(64);
+  const transfers = [
+    {
+      policy: { issuer },
+      token: yield* impostor.token(observer, { iss: issuer }),
+    },
+    {
+      policy: { audience },
+      token: yield* keys.token(observer, { aud: [audience] }),
+    },
+  ] as const;
   const refused = [
     "",
     yield* impostor.token(observer),
     yield* keys.token(human),
     yield* keys.token(runner),
-    yield* keys.token(observer, { aud: ["b".repeat(64)] }),
+    transfers[1].token,
   ];
   const verify = verifier({
-    [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
+    [customFetch]: (url) =>
+      Promise.resolve(
+        new Response(
+          url === issuer + "/cdn-cgi/access/certs" ? impostor.jwks : keys.jwks,
+        ),
+      ),
   });
   const now = yield* Clock.currentTimeMillis;
   const clock = yield* TestClock.make();
@@ -144,6 +170,7 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
     read: () => unknown = () => registration,
     input: unknown = report,
     assertion = token,
+    time: Clock.Clock = clock,
   ) =>
     ingestFailure(
       dbStore,
@@ -154,11 +181,18 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
         headers: { "Cf-Access-Jwt-Assertion": assertion },
       }),
       input,
-    ).pipe(Effect.provideService(Clock.Clock, clock));
+    ).pipe(Effect.provideService(Clock.Clock, time));
   return {
     registration,
     replacement,
     successor,
+    transfers,
+    expires: exp * 1000,
+    reporter: {
+      principal: observer,
+      issuer: keys.issuer,
+      audience: keys.audience,
+    },
     refused,
     now,
     clock,

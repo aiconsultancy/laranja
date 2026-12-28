@@ -1,7 +1,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema, type SchemaAST } from "effect";
 
-import { Principal, type verifier } from "../../src/hosts/access.ts";
+import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
 import {
   abnormalTermination,
   Release,
@@ -54,13 +54,19 @@ const matchesRole = Schema.makeFilter(
     signal.kind !== "route" || signal.route === role,
 );
 export const Sample = RawSample.check(matchesRole);
-// Keep the original unsigned rehearsal readable. Reporters are never
-// accepted from the wire, only attached after Access verification.
-const SavedSample = Schema.Struct({
+const Reporter = Schema.Struct({
+  principal: Principal.check(Schema.isPattern(/^service:/)),
+  issuer: Policy.fields.issuer,
+  audience: Policy.fields.audience,
+});
+const SignedSample = Schema.Struct({
   ...RawSample.fields,
-  reporter: Schema.optionalKey(Principal.check(Schema.isPattern(/^service:/))),
-}).check(matchesRole);
-
+  reporter: Reporter,
+}).check(
+  matchesRole,
+  Schema.makeFilter(({ role }) => role === "serving"),
+);
+const SavedSample = Schema.Union([SignedSample, Sample]);
 const Journal = Schema.Struct({
   subject: Subject,
   samples: Schema.NonEmptyArray(SavedSample).check(
@@ -82,7 +88,8 @@ const decodeReport = Schema.decodeUnknownOption(
 );
 const decodeJournal = Schema.decodeUnknownOption(Journal, strict);
 const sameSubject = Schema.toEquivalence(Subject);
-const sameSample = Schema.toEquivalence(SavedSample);
+const sameSample = Schema.toEquivalence(Sample);
+const sameSignedSample = Schema.toEquivalence(SignedSample);
 
 interface Storage {
   readonly transactionSync: DurableObjectStorage["transactionSync"];
@@ -92,7 +99,11 @@ interface Storage {
   };
 }
 
+type Source = "unsigned" | "signed";
+const sourceOf = (sample: typeof SavedSample.Type): Source =>
+  "reporter" in sample ? "signed" : "unsigned";
 function load(
+  source: Source,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
@@ -105,22 +116,26 @@ function load(
   ].join("/");
   if (owner !== environment) return "wrong-environment";
   // A role can change after cutover. It belongs on the sample, not the key.
-  const id = IncidentId.make(
-    hash(
-      [
-        owner,
-        scope.serviceId,
-        scope.operation,
-        release.generation,
-        release.artifactDigest,
-      ].join("/"),
-    ),
-  );
-  const key = "incident:" + id;
+  const target = [
+    owner,
+    scope.serviceId,
+    scope.operation,
+    release.generation,
+    release.artifactDigest,
+  ].join("/");
+  // Preserve the original rehearsal IDs and keys. Signed reports have
+  // their own first sample, deduplication index and retention budget.
+  const signed = source === "signed";
+  const id = IncidentId.make(hash(signed ? "signed/" + target : target));
+  const key = (signed ? "signed-incident:" : "incident:") + id;
   const value = storage.kv.get(key);
   if (value === undefined) return { id, key, saved: undefined };
   const saved = decodeJournal(value);
-  if (Option.isNone(saved) || !sameSubject(subject, saved.value.subject))
+  if (
+    Option.isNone(saved) ||
+    !sameSubject(subject, saved.value.subject) ||
+    saved.value.samples.some((sample) => sourceOf(sample) !== source)
+  )
     return "corrupt";
   return { id, key, saved: saved.value };
 }
@@ -141,17 +156,18 @@ function project(id: typeof IncidentId.Type, { subject, samples }: Journal) {
   return { id, ...subject, first, latest, count: samples.length, peakRestarts };
 }
 
-export function rebuildIncident(
-  storage: Storage,
-  owner: typeof Environment.Type,
-  subject: Subject,
-) {
-  const loaded = load(storage, owner, subject);
-  if (typeof loaded === "string") return loaded;
-  return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
-}
+const rebuild =
+  (source: Source) =>
+  (storage: Storage, owner: typeof Environment.Type, subject: Subject) => {
+    const loaded = load(source, storage, owner, subject);
+    if (typeof loaded === "string") return loaded;
+    return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
+  };
 
-// Unsigned rehearsal only. Sample IDs must be stable across retries and producers for this subject.
+export const rebuildIncident = rebuild("unsigned");
+export const rebuildSignedIncident = rebuild("signed");
+
+// Unsigned rehearsal only. Sample IDs must be stable across retries.
 // Never evict an accepted ID or replace evidence on conflict or overflow.
 export function recordFailure(
   storage: Storage,
@@ -166,20 +182,30 @@ export function recordFailure(
   const subject = { scope, release };
   if (!sameSubject(expected, subject) || role !== sample.role)
     return "mismatch";
-  return storage.transactionSync(() => append(storage, owner, subject, sample));
+  return storage.transactionSync(() =>
+    append("unsigned", storage, owner, subject, sample),
+  );
 }
 
 function append(
+  source: Source,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
   sample: typeof SavedSample.Type,
 ) {
-  const loaded = load(storage, owner, subject);
+  if (sourceOf(sample) !== source) return "invalid";
+  const loaded = load(source, storage, owner, subject);
   if (typeof loaded === "string") return loaded;
   const { saved, key, id } = loaded;
   const previous = saved?.samples.find((entry) => entry.id === sample.id);
-  if (previous) return sameSample(previous, sample) ? "replay" : "conflict";
+  if (previous) {
+    const identical =
+      "reporter" in previous && "reporter" in sample
+        ? sameSignedSample(previous, sample)
+        : sameSample(previous, sample);
+    return identical ? "replay" : "conflict";
+  }
   if (saved && saved.samples.length >= maxSamples) return "full";
   const next: Journal = {
     subject,
@@ -281,6 +307,16 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     return "denied";
   const { sample } = decoded.value;
   const clock = yield* Clock.Clock;
+  // An operation nomination refers to its base generation. Exclude its
+  // participants even though the observer reports the applied generation.
+  if (
+    rules.delegations.some(
+      ({ operation, agent, delegator }) =>
+        operation === target.operation &&
+        (agent === principal || delegator === principal),
+    )
+  )
+    return "denied";
   return storage.transactionSync(() => {
     const latest = decodeRegistration(current());
     // Read the injected clock inside the synchronous transaction.
@@ -293,9 +329,13 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     )
       return "denied";
     if (!freshApplication(storage.kv, target, sample.at, now)) return "denied";
-    const result = append(storage, owner, expected, {
+    const result = append("signed", storage, owner, expected, {
       ...sample,
-      reporter: principal,
+      reporter: {
+        principal,
+        issuer: rules.policy.issuer,
+        audience: rules.policy.audience,
+      },
     });
     return typeof result === "string" ? result : "recorded";
   });
