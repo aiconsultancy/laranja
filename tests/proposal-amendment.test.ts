@@ -81,7 +81,18 @@ const authors = [
     contributors: [{ principal: "user:author" }],
   },
 ];
+const people = [
+  "owner",
+  "approver",
+  "first",
+  "coauthor",
+  "second",
+  "writer",
+  "another",
+  "author",
+].map((id) => ({ principal: "user:" + id, person: "person-" + id }));
 const context = {
+  people,
   change,
   issuer,
   audience,
@@ -116,6 +127,11 @@ test("a separate decision preserves the selected version and records newly stale
         yield* actor(owner),
       );
       expect(replay.review).toBe(impact.review);
+      expect(amended.proposals[0]).toEqual(change.proposals[0]);
+      expect(amended.proposals.at(-1)?.adoption).toMatchObject({
+        adoptedBy: "person-owner",
+        reason,
+      });
       expect(amended.changeId).toBe(change.changeId);
       expect(amended.selections).toEqual(change.selections);
       expect(amended.evidence).toEqual([...change.evidence]);
@@ -348,5 +364,84 @@ test("every author of a combined candidate and every responsible human must be i
       expect(
         (yield* decideAmendment(valid, admin, decision)).receipt.authors,
       ).toHaveLength(2);
+    }),
+  ));
+
+test("two signed subjects for one person cannot supply an independent decision", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const primary = yield* actor(owner);
+      const alias = yield* actor(approved);
+      expect(primary.principal).not.toBe(alias.principal);
+      const samePerson = people.map((row) =>
+        row.principal === alias.principal
+          ? { ...row, person: "person-owner" }
+          : row,
+      );
+      for (const changed of [
+        {
+          ...context,
+          people: samePerson,
+          draftedBy: { principal: primary.principal },
+        },
+        {
+          ...context,
+          people: samePerson,
+          authors: [
+            {
+              candidateId: candidate.candidateId,
+              contributors: [{ principal: primary.principal }],
+            },
+          ],
+        },
+        {
+          ...context,
+          people: samePerson,
+          draftedBy: { ...context.draftedBy, responsible: primary.principal },
+        },
+        {
+          ...context,
+          people: people.filter((row) => row.principal !== alias.principal),
+        },
+        {
+          ...context,
+          people: people.filter((row) => row.principal !== "user:author"),
+        },
+        { ...context, people: [...people, ...people] },
+        {
+          ...context,
+          authors: [
+            {
+              candidateId: candidate.candidateId,
+              contributors: [
+                { ...context.draftedBy, responsible: "user:author" },
+              ],
+            },
+          ],
+        },
+      ])
+        expect(
+          (yield* reviewAmendment(changed, alias).pipe(Effect.flip)).phase,
+        ).toBe("grant");
+      const contributors = [
+        { principal: "user:first" },
+        { principal: "user:coauthor" },
+      ];
+      const authors = [{ candidateId: candidate.candidateId, contributors }];
+      const initial = yield* reviewAmendment({ ...context, authors }, alias);
+      const reordered = yield* reviewAmendment(
+        {
+          ...context,
+          people: people.toReversed(),
+          authors: [
+            {
+              candidateId: candidate.candidateId,
+              contributors: contributors.toReversed(),
+            },
+          ],
+        },
+        alias,
+      );
+      expect(reordered.review).toBe(initial.review);
     }),
   ));

@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema } from "effect";
+import { Array, Clock, Effect, Schema } from "effect";
 
 import {
   adoptProposal,
@@ -23,25 +23,22 @@ type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 // and registered source ownership, never from candidate display names.
 const human = Principal.check(Schema.isStartingWith("user:"));
 const Attribution = Schema.Union([
-  Schema.Struct({ principal: human }),
+  Schema.Struct({
+    principal: human,
+    responsible: Schema.optionalKey(Schema.Never),
+  }),
   Schema.Struct({
     principal: Principal.check(Schema.isStartingWith("service:")),
     responsible: human,
   }),
 ]);
-function contributedBy(
-  entry: typeof Attribution.Type,
-  person: typeof Principal.Type,
-) {
-  return (
-    entry.principal === person ||
-    ("responsible" in entry && entry.responsible === person)
-  );
-}
 const Context = Schema.Struct({
   issuer: Policy.fields.issuer,
   audience: Policy.fields.audience,
   change: Change,
+  people: Schema.Array(
+    Schema.Struct({ principal: human, person: ChangeActorId }),
+  ),
   draftedBy: Attribution,
   authors: Schema.Array(
     Schema.Struct({
@@ -68,27 +65,80 @@ const encode = Schema.encodeEffect(Schema.fromJsonString(Context));
 const encodeProposal = Schema.encodeEffect(Schema.fromJsonString(Proposal));
 const invalid = () => PlanError.make({ phase: "proposal" });
 
+function compare(left: string, right: string) {
+  return left === right ? 0 : left < right ? -1 : 1;
+}
+
+// Resolve only the identities used in this review. A service has exactly one
+// accountable person in this snapshot, including across candidate boundaries.
+function resolvePeople(
+  input: typeof Context.Type,
+  reviewer: typeof Principal.Type,
+) {
+  const mapping = new Map(
+    input.people.map(({ principal, person }) => [principal, person]),
+  );
+  const person = mapping.get(reviewer);
+  if (!person || mapping.size !== input.people.length) return;
+  const principals = new Set([reviewer]);
+  const responsible = new Map<
+    typeof Principal.Type,
+    typeof ChangeActorId.Type
+  >();
+  for (const author of [
+    input.draftedBy,
+    ...input.authors.flatMap((row) => row.contributors),
+  ]) {
+    const principal = author.responsible ?? author.principal;
+    const contributor = mapping.get(principal);
+    const previous = responsible.get(author.principal);
+    if (
+      !contributor ||
+      contributor === person ||
+      (previous && previous !== contributor)
+    )
+      return;
+    responsible.set(author.principal, contributor);
+    principals.add(principal);
+  }
+  const people = input.people
+    .filter((row) => principals.has(row.principal))
+    .sort((a, b) => compare(a.principal, b.principal));
+  return { people, person };
+}
+
 const prepare = Effect.fnUntraced(function* (input: unknown, actor: Actor) {
-  const context = yield* Schema.decodeUnknownEffect(Context)(
+  const decoded = yield* Schema.decodeUnknownEffect(Context)(
     input,
     strict,
   ).pipe(Effect.mapError(invalid));
-  const { issuer, audience, change, draftedBy, authors, replacement } = context;
+  const resolved = resolvePeople(decoded, actor.principal);
+  const { issuer, audience, change, draftedBy, replacement } = decoded;
   if (
     !actor.changeScope ||
     !sameScope(actor.changeScope, change.scope) ||
     issuer !== actor.issuer ||
     audience !== actor.audience ||
     !actor.principal.startsWith("user:") ||
-    contributedBy(draftedBy, actor.principal) ||
-    !actor.canApproveChange(actor.principal) ||
-    authors.some((entry) =>
-      entry.contributors.some((author) =>
-        contributedBy(author, actor.principal),
-      ),
-    )
+    !resolved ||
+    !actor.canApproveChange(actor.principal)
   )
     return yield* PlanError.make({ phase: "grant" });
+  const authors = decoded.authors
+    .map((row) => ({
+      ...row,
+      contributors: Array.sort(
+        row.contributors,
+        (a: typeof Attribution.Type, b: typeof Attribution.Type) =>
+          compare(a.principal, b.principal),
+      ),
+    }))
+    .sort((a, b) => compare(a.candidateId, b.candidateId));
+  const context = Context.make({
+    ...decoded,
+    people: resolved.people,
+    authors,
+  });
   const attributed = new Set(authors.map((entry) => entry.candidateId));
   if (
     authors.length !== attributed.size ||
@@ -114,6 +164,7 @@ const prepare = Effect.fnUntraced(function* (input: unknown, actor: Actor) {
     change,
     proposal,
     context,
+    reviewer: resolved.person,
     bytes,
     impact: {
       review: AmendmentDigest.make(hash(actor.principal + "\u0000" + encoded)),
@@ -146,7 +197,7 @@ export const decideAmendment = Effect.fn("change.decideAmendment")(function* (
     decision,
     strict,
   ).pipe(Effect.mapError(invalid));
-  const { change, proposal, impact, context, bytes } = yield* prepare(
+  const { change, proposal, impact, context, reviewer, bytes } = yield* prepare(
     input,
     actor,
   );
@@ -154,9 +205,7 @@ export const decideAmendment = Effect.fn("change.decideAmendment")(function* (
     return yield* PlanError.make({ phase: "changed" });
   const next = yield* adoptProposal(change, proposal, {
     previousDigest: impact.prior.proposalDigest,
-    adoptedBy: ChangeActorId.make(
-      hash(actor.issuer + "\u0000" + actor.principal),
-    ),
+    adoptedBy: reviewer,
     reason,
   }).pipe(Effect.mapError(invalid));
   return {
