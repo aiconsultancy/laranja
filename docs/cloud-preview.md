@@ -39,6 +39,16 @@ The local store is `~/.laranja-builds-v1` under the operating system user's home
 
 The cache persists until the operator removes it. Stop builds before cache maintenance. After an interrupted build, remove only the empty directory named `<fingerprint>.ref.lock` once you know its builder has stopped. To prune builds or investigate corruption, preserve receipts and move the cache directory aside. Rebuild from trusted inputs. Keep any bytes you still need. There is no remote store, replicated backup or promotion step in this command.
 
+## Rehearse private preview revocation offline
+
+Run `bun test tests/preview-revocation.test.ts` with the pinned dependencies. The [advisory assessment](../src/hosts/preview-revocation.ts) checks synthetic evidence for the [private stack trial](architecture.md#delivery-and-operations). It makes no requests, changes no access and cannot approve cleanup or deployment.
+
+Supply two independently verified inputs. The operator registers the Change, a fresh run ID, the two distinct preview and backend identities, distinct data markers and the complete hostname history. Include the moving Preview URL, current and older Deployment URLs and every alternate origin. An independent observer supplies a single trace bound to that run. Before summarising it, verify the issuer, audience, signature, validity and exact subject of the original assertion, the prior client session and the independent control. Keep credentials out of evidence. All times are Unix milliseconds.
+
+1. Establish successful reads of both candidates and a successful API read and write as the original subject. Revoke that subject’s backend grant first.
+2. Check denial before removing the preview by recorded ID, again during removal and again after verifying absence and creating a distinct preview under the same name. Keep the original API healthy throughout. Each round must include a successful authorised control read and write, explicit grant denial for the still-valid original subject and anonymous and previously authorised probes of every registered origin. The fixture requires HTTP 403 for denied reads and writes. A deletion receipt, missing observation or server failure cannot demonstrate denial.
+3. Read back the sibling’s original identity and data marker after replacement. The trace covers the recorded checks only. An operator must still prove revocation, isolation and cleanup on real infrastructure before automating this lifecycle.
+
 ## Persistent previews and releases
 
 Use [team access](team-access.md) for private previews and a public live site. Only promote content approved for public access. Both paths share a dedicated origin. Continue to restrict inputs to trusted static content.
