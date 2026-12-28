@@ -5,6 +5,7 @@ import { TestClock } from "effect/testing";
 
 import {
   archiveDirectSite,
+  directApplication,
   reviewDirectSite,
 } from "../../src/hosts/direct-site.ts";
 import { bundleDigest } from "../../src/hosts/import-site.ts";
@@ -167,6 +168,18 @@ test("refuse substituted archives, changed scope and grants, locked gates and da
         const token = yield* Effect.promise(() => sign(user));
         expect((yield* Effect.flip(run(undefined, token))).status).toBe(403);
       }
+      for (const update of [
+        { issuer: "https://other.cloudflareaccess.com" },
+        { audience: "c".repeat(64) },
+      ]) {
+        const changed = yield* Schema.decodeEffect(DirectRegistration)({
+          ...registration,
+          binding: { ...binding, policy: { ...binding.policy, ...update } },
+        });
+        expect(directApplication(changed.binding.policy)).not.toBe(
+          archive.view.application,
+        );
+      }
       expect(archive.view.application).toMatch(/^[a-f0-9]{64}$/);
       for (const patch of [
         ...[
@@ -185,6 +198,7 @@ test("refuse substituted archives, changed scope and grants, locked gates and da
             view: { ...archive.view, application: "b".repeat(64) },
           },
         },
+        { rules: { ...rules, policy: { ...rules.policy, members: [] } } },
         { reviewer: archive.view.principal },
         { compatible: false },
         { archive: { ...archive, archived: false } },
@@ -233,7 +247,10 @@ test("bound the canonical envelope before loading it and recheck expiry after th
       yield* clock.setTime(now);
       let reads = 0;
       const token = yield* Effect.promise(() =>
-        sign("owner", { exp: Math.floor(now / 1000) + 30 }),
+        sign("owner", {
+          iat: Math.floor(now / 1000),
+          exp: Math.floor(now / 1000) + 30,
+        }),
       );
       const check = (huge: boolean) =>
         directReservation(
