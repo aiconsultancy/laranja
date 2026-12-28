@@ -83,6 +83,8 @@ export class DirectSiteError extends Schema.TaggedError<DirectSiteError>()(
       "denied",
       "stale",
       "invalid-upload",
+      "archive-conflict",
+      "archive-missing",
       "unavailable",
     ]),
   },
@@ -144,7 +146,7 @@ interface Site {
   readonly state: () => Effect.Effect<unknown, Response>;
   // Required only for archive submission. The directory supplies an atomic
   // snapshot of this binding and its current authoritative release state.
-  readonly archiveState?: unknown;
+  readonly archiveStateNow?: () => unknown;
 }
 interface Host {
   readonly current: () => readonly Site[];
@@ -327,7 +329,8 @@ function archivePrefix(binding: typeof DirectSiteBinding.Type) {
   return "direct/" + namespace + "/";
 }
 
-// Hand only this scoped reader to the existing static bundle loader.
+// A read can include bytes left by a failed confirmation. Loading bytes
+// proves neither an archive confirmation nor permission to release them.
 export function directArchiveReader(
   store: Store,
   binding: typeof DirectSiteBinding.Type,
@@ -349,7 +352,7 @@ function dispatchFailure(host: Host, checked: Checked, clock: Clock.Clock) {
   const snapshot = Schema.decodeUnknownOption(
     BoundState,
     strict,
-  )(current.site.archiveState);
+  )(current.site.archiveStateNow?.());
   if (Option.isNone(snapshot)) return unavailable();
   const bound = snapshot.value;
   if (
@@ -383,16 +386,16 @@ const compareArchive = Effect.fnUntraced(function* (
   if (saved === null) return false;
   // Canonical Bundle JSON contains only ASCII. Bound the read, then compare
   // every byte to the already verified encoding, including null vs empty CSS.
-  if (!saved || saved.size !== body.length) return yield* unavailable();
+  if (!saved) return yield* unavailable();
+  if (saved.size !== body.length)
+    return yield* DirectSiteError.make({ reason: "archive-conflict" });
   const bytes = yield* Effect.tryPromise({
     try: () => saved.arrayBuffer(),
     catch: unavailable,
   });
-  if (
-    !(bytes instanceof ArrayBuffer) ||
-    !Buffer.from(body).equals(Buffer.from(bytes))
-  )
-    return yield* unavailable();
+  if (!(bytes instanceof ArrayBuffer)) return yield* unavailable();
+  if (!Buffer.from(body).equals(Buffer.from(bytes)))
+    return yield* DirectSiteError.make({ reason: "archive-conflict" });
   return true;
 });
 
@@ -440,13 +443,16 @@ export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
       try: () => {
         const failure = dispatchFailure(host, first, clock);
         if (failure) return Promise.resolve(failure);
-        // A conflict or a lost response needs exactly the same fresh readback.
-        return first.store
-          .put(key, body, { onlyIf: { etagDoesNotMatch: "*" } })
-          .then(
-            () => undefined,
-            () => undefined,
+        // The executor runs synchronously. A throw after committing is as
+        // ambiguous as a rejected promise. Both require fresh readback.
+        return new Promise<unknown>((resolve) => {
+          resolve(
+            first.store.put(key, body, { onlyIf: { etagDoesNotMatch: "*" } }),
           );
+        }).then(
+          () => undefined,
+          () => undefined,
+        );
       },
       catch: unavailable,
     });
@@ -460,7 +466,8 @@ export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
     !sameRelease(first.serving, fresh.serving)
   )
     return yield* stale();
-  if (!(yield* compareArchive(fresh, key, body))) return yield* unavailable();
+  if (!(yield* compareArchive(fresh, key, body)))
+    return yield* DirectSiteError.make({ reason: "archive-missing" });
   const failure = yield* Effect.try({
     try: () => dispatchFailure(host, fresh, clock),
     catch: unavailable,

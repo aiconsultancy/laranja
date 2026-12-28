@@ -62,7 +62,7 @@ const setup = () => {
     binding,
     store,
     state: () => Effect.succeed(snapshot),
-    archiveState: snapshot,
+    archiveStateNow: () => snapshot,
   };
   const host = { current: () => [site], verify: authorize };
   const review = reviewDirectSite(host, request(), plan, upload);
@@ -127,6 +127,48 @@ test("archive the public folder once and read the original bytes with the existi
     }),
   ));
 
+test("pin the bundle encoding for absent and empty CSS", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { host, store, values } = setup();
+      const reader = directArchiveReader(
+        store,
+        yield* Schema.decodeEffect(DirectSiteBinding)(binding),
+      );
+      for (const [style, expected, body] of [
+        [
+          null,
+          "9904f2f298d213a9fa062078f50962ea91be228936844ffb5885efcd056f4ced",
+          '{"html":"PGgxPldlbGNvbWU8L2gxPg==","css":null}',
+        ],
+        [
+          bytes(""),
+          "0d8d6ee49d4a891209cee82f5374b7f5b428d77a58931549a2937becbf430af8",
+          '{"html":"PGgxPldlbGNvbWU8L2gxPg==","css":""}',
+        ],
+      ] as const) {
+        const files = {
+          "index.html": upload["index.html"],
+          ...(style === null ? {} : { "styles.css": new Blob([style]) }),
+        };
+        const view = yield* reviewDirectSite(
+          host,
+          request(),
+          { ...plan, artifactDigest: expected },
+          files,
+        );
+        yield* archiveDirectSite(host, request(), view, files);
+        expect([...values.values()]).toContain(body);
+        const saved = yield* load(reader, view.input.artifactDigest);
+        expect(saved?.html.equals(html)).toBe(true);
+        expect(saved?.css === null ? null : saved?.css?.length).toBe(
+          style === null ? null : 0,
+        );
+      }
+      expect(values.size).toBe(2);
+    }),
+  ));
+
 test("separate service registrations share no assets even on the same store", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -157,7 +199,7 @@ test("separate service registrations share no assets even on the same store", ()
           {
             ...site,
             binding: registration,
-            archiveState: bound,
+            archiveStateNow: () => bound,
             state,
           },
         ],
@@ -201,14 +243,18 @@ test("reject a changed review, signed caller, bytes or effective test gate", () 
           )).reason,
         ).toBe("denied");
       }
-      for (const invalid of [
-        { ...view, tests: "passed" },
-        { ...view, approval: true },
-        { ...view, input: { ...plan, generation: 1 } },
-        { ...view, revision: 2 },
-        { ...view, serving: { ...view.serving, status: "healthy" } },
-      ]) {
-        yield* Effect.flip(archiveDirectSite(host, request(), invalid, upload));
+      for (const [invalid, reason] of [
+        [{ ...view, tests: "passed" }, "denied"],
+        [{ ...view, approval: true }, "denied"],
+        [{ ...view, input: { ...plan, generation: 1 } }, "stale"],
+        [{ ...view, revision: 2 }, "stale"],
+        [{ ...view, serving: { ...view.serving, status: "healthy" } }, "stale"],
+      ] as const) {
+        expect(
+          (yield* Effect.flip(
+            archiveDirectSite(host, request(), invalid, upload),
+          )).reason,
+        ).toBe(reason);
       }
       expect(
         (yield* Effect.flip(
@@ -250,11 +296,12 @@ test("compare current resources, policy, scope and release again at create dispa
           previous: null,
         },
       };
+      const absent = { archiveStateNow: () => null };
       for (const patch of [
-        { archiveState: null },
-        { archiveState: { ...snapshot, revision: 2 } },
-        { archiveState: { ...snapshot, serviceId: "other" } },
-        { archiveState: changed },
+        absent,
+        { archiveStateNow: () => ({ ...snapshot, revision: 2 }) },
+        { archiveStateNow: () => ({ ...snapshot, serviceId: "other" }) },
+        { archiveStateNow: () => changed },
         { state: () => Effect.succeed(changed) },
         { binding: { ...binding, revision: 2 } },
         { binding: { ...binding, lockedTestsRequired: true } },
@@ -262,20 +309,20 @@ test("compare current resources, policy, scope and release again at create dispa
         { store: fixture().env.STORE },
       ]) {
         const { site, store, env, host, values, review } = setup();
-        let switched = false;
+        let reads = 0;
         store.get = (key) => {
-          if (key.startsWith("direct/")) switched = true;
+          if (key.startsWith("direct/")) reads++;
           return env.STORE.get(key);
         };
         const racing = {
           ...host,
-          current: () => (switched ? [{ ...site, ...patch }] : [site]),
+          current: () => (reads ? [{ ...site, ...patch }] : [site]),
         };
         const failure = yield* Effect.flip(
           archiveDirectSite(racing, request(), yield* review, upload),
         );
-        expect(["unavailable", "stale"]).toContain(failure.reason);
-        expect(switched).toBe(true);
+        expect(failure.reason).toBe(patch === absent ? "unavailable" : "stale");
+        expect(reads).toBe(1);
         expect(values.size).toBe(0);
       }
     }),
@@ -332,7 +379,7 @@ test("observation expiry at dispatch or final readback requires a fresh review",
         const state = () => Effect.succeed(bound);
         const deployed = {
           ...host,
-          current: () => [{ ...site, state, archiveState: bound }],
+          current: () => [{ ...site, state, archiveStateNow: () => bound }],
         };
         const view = yield* reviewDirectSite(
           deployed,
@@ -428,10 +475,60 @@ test("recover a lost acknowledgement with fresh checks and independent readback"
     }),
   ));
 
+test("a throw after a synchronous commit requires fresh access and byte readback", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const rebind of [false, true]) {
+        const { host, site, store, env, values, review } = setup();
+        let reads = 0;
+        let verified = 0;
+        let committed = false;
+        const verify: typeof authorize = (policy, req) => {
+          if (committed) verified++;
+          return authorize(policy, req);
+        };
+        store.get = (key) => {
+          if (committed && key.startsWith("direct/")) reads++;
+          return env.STORE.get(key);
+        };
+        store.put = (key, body) => {
+          values.set(key, body);
+          committed = true;
+          throw new Error("reply lost");
+        };
+        const changed = { ...snapshot, revision: 2 };
+        const rebound = {
+          ...site,
+          binding: { ...binding, revision: 2 },
+          state: () => Effect.succeed(changed),
+          archiveStateNow: () => changed,
+        };
+        const current = () => (committed && rebind ? [rebound] : [site]);
+        const archive = archiveDirectSite(
+          { ...host, verify, current },
+          request(),
+          yield* review,
+          upload,
+        );
+        if (rebind) expect((yield* Effect.flip(archive)).reason).toBe("stale");
+        else expect((yield* archive).archived).toBe(true);
+        expect(verified).toBe(2);
+        expect(reads).toBe(rebind ? 0 : 1);
+        expect(values.size).toBe(1);
+      }
+    }),
+  ));
+
 test("a missing, corrupt or unconfirmed object never earns success or an overwrite", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const fault of ["get", "lost", "partial", "malformed", "absent"]) {
+      for (const [fault, reason] of [
+        ["get", "unavailable"],
+        ["lost", "archive-missing"],
+        ["partial", "archive-conflict"],
+        ["malformed", "archive-conflict"],
+        ["absent", "archive-missing"],
+      ] as const) {
         const { host, values, store, env, review } = setup();
         let creates = 0;
         store.get = (key) =>
@@ -451,11 +548,11 @@ test("a missing, corrupt or unconfirmed object never earns success or an overwri
           yield* review,
           upload,
         );
-        expect((yield* Effect.flip(archive)).reason).toBe("unavailable");
+        expect((yield* Effect.flip(archive)).reason).toBe(reason);
         expect(creates).toBe(fault === "get" ? 0 : 1);
         if (values.size) {
           const prior = [...values.entries()];
-          expect((yield* Effect.flip(archive)).reason).toBe("unavailable");
+          expect((yield* Effect.flip(archive)).reason).toBe(reason);
           expect(creates).toBe(1);
           expect([...values.entries()]).toEqual(prior);
         }
