@@ -166,11 +166,12 @@ for (const mode of ["sign-in", "link"] as const) {
     Effect.runPromise(
       Effect.gen(function* () {
         const site = yield* preview(mode);
-        const { link } = yield* site.save(initial, fields);
+        const { link, finish } = yield* site.save(initial, fields);
         yield* TestClock.adjust("24 hours");
         const second = yield* anotherSession();
         expect(second).not.toBe(initial);
         const restored = yield* site.resume(second, link);
+        expect(yield* refused(finish)).toBe(403);
         expect(restored.step).toBe(3);
         expect(yield* restored.finish).toBe("complete");
       }).pipe(Effect.provide(TestClock.layer())),
@@ -198,12 +199,20 @@ for (const mode of ["sign-in", "link"] as const) {
         // The second account has the same email claim and stronger permissions.
         expect((yield* site.authenticate(owner)).allowed("promote")).toBe(true);
         expect(yield* refused(site.resume(owner, link))).toBe(403);
-        const other = yield* site.save(owner, {
-          ...fields,
+        const secondFields = {
           stepOne: { displayName: "Second" },
-        });
-        expect(yield* other.finish).toBe("complete");
+          stepTwo: { locale: "es", reminders: true },
+        };
+        const other = yield* site.save(owner, secondFields);
+        if (mode === "link") {
+          expect(yield* refused(site.resume(owner, link))).toBe(403);
+          expect(yield* refused(site.resume(initial, other.link))).toBe(403);
+        }
+        const second = yield* site.resume(owner, other.link);
+        expect(second.fields).toEqual(secondFields);
         expect(yield* refused(other.finish)).toBe(403);
+        expect(yield* second.finish).toBe("complete");
+        expect(yield* refused(second.finish)).toBe(403);
         expect((yield* site.resume(initial, link)).fields).toEqual(fields);
       }).pipe(Effect.provide(TestClock.layer())),
     ),
