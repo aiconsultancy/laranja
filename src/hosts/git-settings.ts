@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema, Struct } from "effect";
+import { Clock, Effect, Result, Schema, Struct } from "effect";
 
 import {
   CandidatePin,
@@ -52,6 +52,7 @@ export const SettingsPatch = Schema.Struct({
   source: SourceAlias,
   base: Revision,
   acceptedHead: Schema.NullOr(Revision),
+  afterRejection: Schema.NullOr(Revision),
   path,
   yaml,
   author: Principal,
@@ -97,7 +98,9 @@ export const GitSettingsSnapshot = Schema.Struct({
   prior: values,
   locked: locks,
   head: Revision,
+  acceptedHead: Schema.NullOr(Revision),
   accepted: Schema.NullOr(GitSettingsReceipt),
+  rejected: Schema.Array(Revision),
   incoming: Schema.optionalKey(incoming),
 });
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
@@ -105,6 +108,11 @@ type Snapshot = typeof GitSettingsSnapshot.Type;
 interface Host {
   readonly current: () => unknown;
   readonly verify: ReturnType<typeof verifier>;
+}
+interface AcceptanceHost extends Host {
+  // Compare the entire authoritative snapshot and commit one outcome in the
+  // same synchronous operation. A failed comparison must change nothing.
+  readonly recordIfCurrent: (expected: Snapshot, next: Snapshot) => boolean;
 }
 const read = (host: Host) =>
   Effect.try({ try: () => host.current(), catch: unavailable }).pipe(
@@ -157,16 +165,17 @@ const open = Effect.fnUntraced(function* (host: Host, request: Request) {
 
 type ReviewBase = Pick<
   Snapshot,
-  "source" | "base" | "policy" | "prior" | "locked"
-> & {
-  acceptedHead: typeof SettingsPatch.Type.acceptedHead;
-};
+  "source" | "base" | "policy" | "prior" | "locked" | "acceptedHead"
+> &
+  Pick<typeof SettingsPatch.Type, "afterRejection">;
 
 const inspect = Effect.fnUntraced(function* (
-  { source, base, policy, prior, locked, acceptedHead }: ReviewBase,
+  review: ReviewBase,
   author: typeof Principal.Type,
   text: string,
 ) {
+  const { source, base, policy, prior, locked } = review;
+  const { acceptedHead, afterRejection } = review;
   const file = yield* readPreferences(text);
   if (
     (locked.guidance && prior.guidance !== file.guidance) ||
@@ -185,6 +194,7 @@ const inspect = Effect.fnUntraced(function* (
         encoded,
         base,
         acceptedHead,
+        afterRejection,
         locked.guidance,
         locked.warningHours,
         text,
@@ -204,6 +214,7 @@ const inspect = Effect.fnUntraced(function* (
     source,
     base,
     acceptedHead,
+    afterRejection,
     path: "laranja.yaml",
     yaml: text,
     author,
@@ -304,6 +315,11 @@ const verifyDecision = Effect.fnUntraced(function* (
 
 const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
   const tip = snapshot.accepted;
+  if (
+    snapshot.acceptedHead !== (tip?.head ?? null) ||
+    (tip && snapshot.rejected.includes(tip.head))
+  )
+    return yield* unavailable();
   // Git supplies the actual parent of the next patch. Only an accepted
   // receipt supplies effective preferences, even after an unapproved move.
   const prior = tip
@@ -312,6 +328,7 @@ const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
           ...snapshot,
           locked: tip.lockedAtAcceptance,
           acceptedHead: tip.proposal.acceptedHead,
+          afterRejection: tip.proposal.afterRejection,
         },
         tip,
       )).current
@@ -320,43 +337,84 @@ const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
     ...snapshot,
     base: snapshot.head,
     prior,
-    acceptedHead: tip?.head ?? null,
+    afterRejection: snapshot.rejected.at(-1) ?? null,
   };
 });
 
-// Verify once at protected-ref acceptance. The trusted host retains this
-// result with the parent values. No upload or client supplies a receipt.
+const assess = Effect.fnUntraced(function* (
+  { actor, snapshot }: Session,
+  current: ReviewBase,
+  tip: Tip,
+) {
+  if (
+    tip.streamId === snapshot.accepted?.streamId ||
+    tip.pin.source?.ref === snapshot.accepted?.pin.source?.ref
+  )
+    return yield* conflict();
+  // The independently observed Git parent must match the authenticated
+  // proposal, reviewed candidate and digest, including during recovery.
+  const { by } = yield* verifyDecision(
+    { ...current, base: tip.proposal.base },
+    tip,
+  );
+  if (
+    !actor.canApproveChange(by) ||
+    !actor.canApproveChange(tip.proposal.author)
+  )
+    return yield* evidence();
+  return GitSettingsReceipt.make({
+    ...tip,
+    version: 1,
+    lockedAtAcceptance: snapshot.locked,
+  });
+});
+
+// An authorised decision on an observed protected tip is final. A stale
+// snapshot, expired caller or unavailable store cannot decide that tip.
 export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
-  function* (host: Host, request: Request) {
+  function* (host: AcceptanceHost, request: Request) {
     const session = yield* open(host, request);
     const { actor, snapshot } = session;
-    const tip = snapshot.incoming;
+    const { incoming: tip, ...previous } = snapshot;
     if (!actor.canApproveChange(actor.principal)) return yield* access();
     if (
       !tip ||
       tip.head !== snapshot.head ||
-      tip.streamId === snapshot.accepted?.streamId ||
-      tip.pin.source?.ref === snapshot.accepted?.pin.source?.ref
+      tip.head === snapshot.acceptedHead ||
+      snapshot.rejected.includes(tip.head)
     )
       return yield* conflict();
     const current = yield* proposalBase(session);
-    // The independently observed Git parent must match the authenticated
-    // proposal, reviewed candidate and digest, including during recovery.
-    const { by } = yield* verifyDecision(
-      { ...current, base: tip.proposal.base },
-      tip,
-    );
+    const result = yield* Effect.result(assess(session, current, tip));
     if (
-      !actor.canApproveChange(by) ||
-      !actor.canApproveChange(tip.proposal.author)
+      Result.isFailure(result) &&
+      result.failure.phase !== "conflict" &&
+      result.failure.phase !== "evidence"
     )
-      return yield* evidence();
-    yield* session.confirm;
-    return GitSettingsReceipt.make({
-      ...tip,
-      version: 1,
-      lockedAtAcceptance: snapshot.locked,
+      return yield* result.failure;
+
+    const next = Result.isFailure(result)
+      ? { ...previous, rejected: [...snapshot.rejected, tip.head] }
+      : {
+          ...previous,
+          accepted: result.success,
+          acceptedHead: tip.head,
+          base: tip.base,
+          prior: tip.proposal.current,
+        };
+    const clock = yield* Clock.Clock;
+    const refusal = yield* Effect.try({
+      try: () => {
+        if (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
+          return access();
+        if (host.recordIfCurrent(snapshot, next) !== true) return conflict();
+        return undefined;
+      },
+      catch: unavailable,
     });
+    if (refusal) return yield* refusal;
+    if (Result.isFailure(result)) return yield* result.failure;
+    return result.success;
   },
 );
 
