@@ -109,6 +109,13 @@ const setUp = Effect.fnUntraced(function* (
     candidate,
     snapshot,
     expectRefused,
+    pinReceipt: (instruction: object, target = earlier, approval = parties) =>
+      put(scope + "/handover-receipt", {
+        operator,
+        instruction,
+        target,
+        approval,
+      }),
     configure,
     put,
     staffed,

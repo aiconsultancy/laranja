@@ -148,6 +148,45 @@ const receiptSlot = (instruction: typeof HandoverInstruction.Type) =>
   "handover:receipt:" +
   (instruction._tag === "Import" ? "import" : instruction.epoch);
 
+// A historical receipt can describe an earlier phase. Restore is terminal,
+// so its receipt must still match the gate before a manual recovery.
+const sameFence = Schema.toEquivalence(Fence);
+const phaseAfter = {
+  Pause: "paused",
+  Activate: "active",
+  Restore: "restored",
+} as const;
+export function transitionReceipt(
+  kv: Pick<Store, "get">,
+  instruction: Exclude<typeof HandoverInstruction.Type, { _tag: "Import" }>,
+) {
+  const current = readFence(kv);
+  const receipt = Option.getOrUndefined(
+    decodeReceipt(kv.get(receiptSlot(instruction))),
+  );
+  if (
+    !receipt ||
+    !current ||
+    !sameInstruction(instruction, receipt.instruction)
+  )
+    return undefined;
+  const { fence } = receipt;
+  if (
+    fence.scope !== instruction.scope ||
+    current.scope !== instruction.scope ||
+    fence.epoch !== instruction.epoch + 1 ||
+    fence.phase !== phaseAfter[instruction._tag] ||
+    current.epoch < fence.epoch
+  )
+    return undefined;
+  if (
+    (instruction._tag === "Restore" || current.epoch === fence.epoch) &&
+    !sameFence(current, fence)
+  )
+    return undefined;
+  return receipt;
+}
+
 // Reads the receipt of an accepted instruction. It cannot start a transition.
 export function savedHandover(
   kv: Pick<Store, "get">,

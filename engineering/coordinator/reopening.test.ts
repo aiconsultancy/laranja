@@ -88,6 +88,14 @@ test(
         );
         const failed = yield* interrupt(covered);
         expect(execution(failed.after, failed.pin)).toBeUndefined();
+        yield* site.pinReceipt(restore);
+        const noAttempt = yield* site.readReceipt(operator, closing.pin);
+        expect(noAttempt.status).toBe(200);
+        expect(
+          yield* Effect.promise<unknown>(() => noAttempt.json()),
+        ).toMatchObject({
+          reopening: { _tag: "NoRecord" },
+        });
 
         // The first order finishes. Each write keeps the approval it used.
         expect(yield* site.run(restore, reopened)).toBe(closing.pin);
@@ -360,6 +368,29 @@ test.each(["lose-reopening", "late-reopening"])(
         });
         const reopened = { epoch: 3, writer: "pilot", pointer: first };
         const written = yield* readRelease;
+        // The second order tried the write too. Reading through the first
+        // order must not confirm either one, even with a stamp visible in R2.
+        yield* site.pinReceipt(restorePaused);
+        yield* host.restart;
+        const beforeRead = yield* snapshot;
+        const read = yield* site.readReceipt(operator, pin);
+        expect(read.status).toBe(200);
+        const firstAttempt = yield* decodeRecord(admitted);
+        const secondAttempt = yield* decodeRecord(newest);
+        expect(yield* Effect.promise<unknown>(() => read.json())).toEqual({
+          order: pin,
+          approvedAt: firstAttempt.approvedAt,
+          receipt: uncertain.storage["handover:receipt:" + restorePaused.epoch],
+          reopening: {
+            _tag: "Unconfirmed",
+            fence: fence.version,
+            stamps: [
+              pin + ":" + firstAttempt.approvedAt,
+              other + ":" + secondAttempt.approvedAt,
+            ],
+          },
+        });
+        expect(yield* snapshot).toEqual(beforeRead);
         expect(yield* site.run(restorePaused, reopened)).toBe(pin);
         expect(reopening(yield* snapshot)).toEqual(
           outcome === "late-reopening" ? admitted : newest,
@@ -434,9 +465,20 @@ test.each(["original", "replaced"])(
         yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
         const { provider, storage } = yield* snapshot;
         expect(storage["handover:fence"]).toMatchObject({ epoch: 4 });
-        const receipt = yield* Schema.decodeUnknownEffect(
-          Schema.Struct({ fence: Schema.Struct({ pointer: State }) }),
-        )(storage["handover:receipt:" + restore.epoch]);
+        yield* site.pinReceipt(restore, live);
+        const read = yield* site.readReceipt(operator, pin);
+        expect(read.status).toBe(200);
+        const answer = yield* Effect.promise<unknown>(() => read.json());
+        expect(answer).toMatchObject({
+          receipt: storage["handover:receipt:" + restore.epoch],
+        });
+        const { receipt } = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            receipt: Schema.Struct({
+              fence: Schema.Struct({ pointer: State }),
+            }),
+          }),
+        )(answer);
         const { pointer } = receipt.fence;
         expect(pointer).toMatchObject({
           generation: live.generation,

@@ -44,13 +44,19 @@ interface OrderBindings {
   readonly CONTROL: R2Bucket;
   readonly HANDOVER?: string;
 }
-type Party = "operator" | "approver";
+// Inspect with the existing direct Admin grant that also checks the bound
+// production project. No release command is issued.
+const channels = {
+  operator: { key: "/handover", action: "Cancel" },
+  approver: { key: "/handover", action: "Approve" },
+  reader: { key: "/handover-receipt", action: "Rollback" },
+} as const;
 type CheckedOrder = {
   readonly digest: typeof OrderDigest.Type;
   readonly order: typeof Order.Type;
   readonly session: Pick<Session, "rules" | "authority">;
 };
-type ReadStore = { readonly get: (key: string) => unknown };
+export type ReadStore = { readonly get: (key: string) => unknown };
 
 const conflict = () => deny(409);
 const strict = { onExcessProperty: "error" } as const;
@@ -78,18 +84,30 @@ export const recordExecution = (
 export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
   Option.getOrUndefined(decodeApproval(kv.get(executionKey(digest))));
 
+// Readback requires the order that actually committed the SQLite transition.
+// Its historical approval need not still authorise writes.
+export function committedApproval(
+  kv: ReadStore,
+  { digest, order }: CheckedOrder,
+) {
+  const saved = executedBy(kv, digest);
+  return saved?.digest === digest && sameOrder(saved.order, order)
+    ? saved
+    : undefined;
+}
+
 export const checkedOrder = Effect.fnUntraced(function* (
   { id }: Pick<DurableObjectState, "id">,
   bindings: OrderBindings,
   request: Request,
-  party: Party,
+  party: keyof typeof channels,
 ) {
   const scope = bindings.HANDOVER;
   if (!Schema.is(Scope)(scope) || scope !== id.name)
     return yield* Effect.fail(deny());
   const digest = request.headers.get("X-Laranja-Order");
   if (!Schema.is(OrderDigest)(digest)) return yield* Effect.fail(deny());
-  const orderKey = scope + "/handover";
+  const orderKey = scope + channels[party].key;
   const record = yield* controlRecord(bindings.CONTROL, orderKey);
   const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
   const { operator, instruction, target, approval } = order;
@@ -98,10 +116,10 @@ export const checkedOrder = Effect.fnUntraced(function* (
   // Require the nominated human and an existing direct grant: the operator's
   // production Admin role or the approver's independent verifier role.
   const session = yield* authorize(bindings.CONTROL, request, {
-    action: party === "operator" ? "Cancel" : "Approve",
+    action: channels[party].action,
     target,
   });
-  const nominee = party === "operator" ? operator : approval?.approver;
+  const nominee = party === "approver" ? approval?.approver : operator;
   if (session.principal !== nominee) return yield* Effect.fail(deny());
   if (digest !== (yield* sha256(record.text).pipe(Effect.mapError(conflict))))
     return yield* Effect.fail(conflict());

@@ -306,8 +306,9 @@ somebody other than the person who makes it.
 Before a live Pause, choose the tool for these conditional writes and rehearse
 it. It must send `If-Match`.
 
-No route returns the saved receipt or attempts yet. Arrange reviewed, read-only
-access to the coordinator’s storage before a live Pause.
+Before a live Pause, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
+through a reviewed private binding. Keep the executable relay closed during
+inspection.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that
@@ -325,6 +326,43 @@ below. Nobody can approve or run it. Issue a new order to run that step.
 
 The coordinator compares identities. Before granting roles, confirm that the
 operator, requester and approver accounts belong to the people you expect.
+
+### Inspect a saved handover receipt
+
+Hold releases, close the approval and execution relays and drain outstanding
+requests. Retain every original order and its digest, including orders naming a
+backup approver. To inspect Pause, Activate or Restore, copy the exact order
+that committed the SQLite transition to `<scope>/handover-receipt` in CONTROL.
+Record the object version and remove only that version afterwards. Never
+restore an executable order to `<scope>/handover` just to read a receipt.
+For Import use the [separate check](#check-an-uncertain-import).
+
+The original nominated operator needs a current direct production Admin grant
+and their own Access login. Through the private TrustedHost binding for that
+scope, send an empty `POST /_handover-receipt` with the signed
+`Cf-Access-Jwt-Assertion` and the original digest in `X-Laranja-Order`.
+This build provides no public route or relay for that request. Keep the
+assertion out of logs. Inspection checks the current order copy and rules
+again before returning. It neither needs nor renews an approval.
+
+Compare the returned order digest, approval time, instruction, epoch, phase
+and pointer with your records. Pause and Activate receipts may be historical.
+A Restore receipt must match the current SQLite gate in phase `restored`.
+This proves that the coordinator stopped writing. Check R2 separately.
+
+| Restore `reopening` | What SQLite recorded |
+| --- | --- |
+| `NoRecord` | No saved attempt or confirmation. The R2 outcome is unknown. |
+| `Unconfirmed` | The original fence version and every attempted approval stamp. Compare them with R2 metadata and write history. Reading never confirms a write. |
+| `Confirmed` | The stamp that reopened the pilot. Confirmation removes the attempts. Later writes may have changed R2. |
+
+Each stamp is the order digest, a colon and the approval time in Unix
+milliseconds. A different approval may have reopened the pilot. A refusal,
+missing order or unexpected reply leaves the result unknown. Keep writes on
+hold. No receipt authorises a retry or a manual write.
+
+Run `bun test handover-receipt.test.ts reopening.test.ts` here to check signed
+local inspection across restart and recovery after lost replies.
 
 ## Nominated Admin channel
 

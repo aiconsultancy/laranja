@@ -1,13 +1,11 @@
-import type {
-  DurableObjectStorage,
-  R2Bucket,
-  SyncKvStorage,
-} from "@cloudflare/workers-types";
+import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
 import { Effect, Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
-import { HandoverApproval } from "./handover-approval.ts";
+import { Target } from "./delivery.ts";
+import { HandoverApproval, type ReadStore } from "./handover-approval.ts";
+import { HandoverInstruction } from "./handover.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
@@ -37,13 +35,42 @@ const Attempts = Schema.Struct({
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
-const readAttempts = Effect.fnUntraced(function* (
-  kv: Pick<SyncKvStorage, "get">,
-) {
+const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
   const saved = kv.get(attemptsKey);
   return saved === undefined
     ? undefined
     : yield* decodeAttempts(saved).pipe(Effect.mapError(conflict));
+});
+
+// Project only the evidence needed to compare with R2. Never try to confirm
+// a write here, even if a stamp is visible on the live object.
+const sameTarget = Schema.toEquivalence(Target);
+const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+export const reopeningRecord = Effect.fnUntraced(function* (
+  kv: ReadStore,
+  { instruction, target }: Approval["order"],
+) {
+  const matches = ({ order }: Approval) =>
+    sameInstruction(order.instruction, instruction) &&
+    sameTarget(order.target, target);
+  const attempts = yield* readAttempts(kv);
+  const saved = kv.get(confirmedKey);
+  if (saved !== undefined) {
+    const approval = yield* decodeConfirmed(saved).pipe(
+      Effect.mapError(conflict),
+    );
+    if (attempts || !matches(approval)) return yield* Effect.fail(conflict());
+    return { _tag: "Confirmed", stamp: stampOf(approval) } as const;
+  }
+  if (!attempts) return { _tag: "NoRecord" } as const;
+  const { fence, approvals } = attempts;
+  if (!fence || !approvals.length || !approvals.every(matches))
+    return yield* Effect.fail(conflict());
+  return {
+    _tag: "Unconfirmed",
+    fence,
+    stamps: approvals.map(stampOf),
+  } as const;
 });
 
 // Import accepts canonical pilot bytes. A trailing newline on restoration also
@@ -55,7 +82,7 @@ const reopenedText = (pointer: Pointer) =>
 // It changes nothing. Until a reopening is confirmed, only R2's stamp proves it.
 // Matching bytes or a later release without that stamp prove nothing.
 export const findReopening = Effect.fnUntraced(function* (
-  kv: Pick<SyncKvStorage, "get">,
+  kv: ReadStore,
   pilot: Pilot,
   restored: Pointer,
 ) {

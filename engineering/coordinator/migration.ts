@@ -5,6 +5,7 @@ import type {
 } from "@cloudflare/workers-types";
 import { Effect, Option, Schema, Stream } from "effect";
 
+import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
@@ -12,6 +13,7 @@ import { Scope, Generation, ReleaseId } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
+  committedApproval,
   executedBy,
   recordExecution,
 } from "./handover-approval.ts";
@@ -23,9 +25,15 @@ import {
   HandoverInstruction,
   permits,
   savedHandover,
+  transitionReceipt,
 } from "./handover.ts";
 import { verifyPilot } from "./proof.ts";
-import { confirmReopening, findReopening, reopenPilot } from "./reopening.ts";
+import {
+  confirmReopening,
+  findReopening,
+  reopenPilot,
+  reopeningRecord,
+} from "./reopening.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -126,6 +134,15 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
+function matchesTarget(pointer: typeof State.Type, target: typeof Target.Type) {
+  return (
+    pointer.current !== null &&
+    Generation.make(pointer.generation) === target.generation &&
+    ReleaseId.make(pointer.current) === target.plan.release &&
+    pointer.currentEvidence === target.plan.evidence
+  );
+}
+
 const verifiedSource = Effect.fnUntraced(function* (
   kv: Pick<SyncKvStorage, "get">,
   store: R2Bucket,
@@ -138,10 +155,7 @@ const verifiedSource = Effect.fnUntraced(function* (
     currentHandover(kv) !== null ||
     kv.get("state") !== undefined ||
     !samePointer(original, instruction.expected) ||
-    original.current === null ||
-    target.generation !== Generation.make(original.generation) ||
-    target.plan.release !== ReleaseId.make(original.current) ||
-    target.plan.evidence !== original.currentEvidence ||
+    !matchesTarget(original, target) ||
     pilot.text !== (yield* encodePointer(original))
   )
     return yield* Effect.fail(conflict());
@@ -156,18 +170,10 @@ const verifiedSource = Effect.fnUntraced(function* (
   return source;
 });
 
-export const importStatus = Effect.fnUntraced(function* (
-  ctx: Pick<DurableObjectState, "id"> & {
-    readonly storage: { readonly kv: Pick<SyncKvStorage, "get"> };
-  },
-  bindings: TrustedBindings,
-  request: Request,
-) {
-  const {
-    order: { instruction, target },
-    recheck,
-  } = yield* checkedOrder(ctx, bindings, request, "operator");
-  if (instruction._tag !== "Import") return conflict();
+type ReadHost = Pick<DurableObjectState, "id"> & {
+  readonly storage: { readonly kv: Pick<SyncKvStorage, "get"> };
+};
+const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
   const { body } = request;
   if (body !== null) {
     // Workerd can expose an empty POST as a stream. Read at most one data
@@ -181,8 +187,54 @@ export const importStatus = Effect.fnUntraced(function* (
       Effect.timeout("1 second"),
       Effect.mapError(() => deny(400)),
     );
-    if (Option.isSome(first)) return deny(400);
+    if (Option.isSome(first)) return yield* Effect.fail(deny(400));
   }
+});
+
+// A private inspection uses a separate CONTROL key. Supplying an old order
+// here cannot make it available to the approval or execution handlers.
+export const handoverReceipt = Effect.fnUntraced(function* (
+  ctx: ReadHost,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const checked = yield* checkedOrder(ctx, bindings, request, "reader");
+  yield* requireEmptyBody(request);
+  const {
+    order: { instruction, target },
+    digest,
+    recheck,
+    scope,
+  } = checked;
+  if (!Schema.is(ProductionEnvironment)(scope)) return deny();
+  if (instruction._tag === "Import") return conflict();
+  const { kv } = ctx.storage;
+  const execution = committedApproval(kv, checked);
+  const receipt = transitionReceipt(kv, instruction);
+  if (!execution || !receipt || !matchesTarget(receipt.fence.pointer, target))
+    return conflict();
+  const reopening =
+    instruction._tag === "Restore"
+      ? yield* reopeningRecord(kv, execution.order)
+      : undefined;
+  yield* recheck;
+  return Response.json(
+    { order: digest, approvedAt: execution.approvedAt, receipt, reopening },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+});
+
+export const importStatus = Effect.fnUntraced(function* (
+  ctx: ReadHost,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const {
+    order: { instruction, target },
+    recheck,
+  } = yield* checkedOrder(ctx, bindings, request, "operator");
+  if (instruction._tag !== "Import") return conflict();
+  yield* requireEmptyBody(request);
   const { kv } = ctx.storage;
   const pilot = yield* readPilot(bindings.STORE);
   if (!(yield* confirmed(bindings, target))) return conflict();
