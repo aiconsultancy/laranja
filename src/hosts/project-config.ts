@@ -116,6 +116,27 @@ const read = Effect.fn("config.read")(function* (store: Store, key: string) {
   return { saved, etag: object?.etag };
 });
 
+// Canonicalise both plans from explicitly named fields. Each owner supplies
+// a distinct key. The digest confirms a reviewed plan, never an access grant.
+export const prepareConfigPlan = Effect.fnUntraced(function* (
+  key: string,
+  by: typeof Principal.Type,
+  current: typeof ProjectConfig.Type,
+  { expected, guidance, warningHours }: typeof ConfigPlanInput.Type,
+) {
+  if (current.revision !== expected || expected === Number.MAX_SAFE_INTEGER)
+    return yield* conflict();
+  const next = { expected, guidance, warningHours };
+  const encoded = yield* Schema.encodeEffect(binding)({
+    key,
+    by,
+    current,
+    next,
+  }).pipe(Effect.mapError(unavailable));
+  const apply = { ...next, digest: Digest.make(hash(encoded)) };
+  return { current, apply };
+});
+
 // Only advisory preview preferences live here. Access grants, approval rules
 // and release settings are outside this object's authority.
 export function projectConfig(store: Store, actor: Actor) {
@@ -143,25 +164,18 @@ export function projectConfig(store: Store, actor: Actor) {
     return { current, key, etag };
   });
 
-  // Canonicalise both requests from explicitly named fields. The digest is
-  // a confirmation of the reviewed plan, never an access grant.
   const prepare = Effect.fn("config.prepare")(function* ({
     expected,
     guidance,
     warningHours,
   }: typeof ConfigPlanInput.Type) {
     const { current, key, etag } = yield* load(true);
-    if (current.revision !== expected || expected === Number.MAX_SAFE_INTEGER)
-      return yield* conflict();
-    const next = { expected, guidance, warningHours };
-    const encoded = yield* Schema.encodeEffect(binding)({
-      key,
-      by: actor.principal,
-      current,
-      next,
-    }).pipe(Effect.mapError(unavailable));
-    const apply = { ...next, digest: Digest.make(hash(encoded)) };
-    return { plan: { current, apply }, key, etag };
+    const plan = yield* prepareConfigPlan(key, actor.principal, current, {
+      expected,
+      guidance,
+      warningHours,
+    });
+    return { plan, key, etag };
   });
   return {
     get: (_input: typeof ConfigQuery.Type) =>
