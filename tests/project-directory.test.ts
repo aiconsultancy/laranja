@@ -679,8 +679,12 @@ test("the host projects current observation references and drops a revoked verif
       const id = failed.incidents[0]?.id;
       if (!id) return yield* Effect.die("expected incident");
       let previous: typeof DirectoryRegistry.Type | undefined;
-      for (const active of [true, false]) {
-        const current = { ...app, verifiers: active ? ["user:check"] : [] };
+      const reporterId = failed.report?.verifier;
+      if (!reporterId) return yield* Effect.die("expected signed reporter");
+      let revision = 1;
+      let current = app;
+      for (const phase of ["before", "during", "after"] as const) {
+        const active = phase === "before";
         const who = yield* actor();
         const expires = (yield* Clock.currentTimeMillis) + 60_000;
         const capture = () =>
@@ -688,7 +692,7 @@ test("the host projects current observation references and drops a revoked verif
             organizationId,
             principal: who.principal,
             expires,
-            revision: active ? 1 : 2,
+            revision,
             policies: [current],
           });
         const preparedFor = yield* capture();
@@ -699,11 +703,15 @@ test("the host projects current observation references and drops a revoked verif
           yield* actor(owner, scoped),
           read,
         ).get({});
-        const other = yield* observation(
-          env.STORE,
-          yield* actor(owner, scoped, "https://other.example.com"),
-          read,
-        ).get({});
+        const otherActor = yield* actor(
+          owner,
+          scoped,
+          "https://other.example.com",
+        );
+        const other = yield* observation(env.STORE, otherActor, read).get({});
+        const activity = otherActor.canObserve(reporterId)
+          ? ["second-operation"]
+          : [];
         const snapshot = yield* Schema.decodeUnknownEffect(DirectoryRegistry)({
           ...registry,
           preparedFor,
@@ -719,7 +727,7 @@ test("the host projects current observation references and drops a revoked verif
                     {
                       ...privateProduction,
                       incidents: other.incidents.map((i) => i.id),
-                      activity: active ? ["second-operation"] : [],
+                      activity,
                     },
                   ],
                 },
@@ -736,8 +744,23 @@ test("the host projects current observation references and drops a revoked verif
             },
           ],
         });
+        if (phase === "during") {
+          expect(visible.incidents.map((i) => i.id)).toContain(id);
+          expect(activity).toEqual(["second-operation"]);
+          current = { ...app, verifiers: [] };
+          revision++;
+        }
         const access = yield* capture();
         const all = yield* projectDirectory(who, snapshot, access, {});
+        if (phase === "during") {
+          expect(access.revision).toBeGreaterThan(preparedFor.revision);
+          expect(all).toEqual(empty);
+          for (const search of [id, "second-operation"])
+            expect(
+              yield* projectDirectory(who, snapshot, access, { search }),
+            ).toEqual(empty);
+          continue;
+        }
         expect(all.counts.services).toBe(2);
         expect(
           (yield* projectDirectory(who, snapshot, access, {
