@@ -185,10 +185,14 @@ const registry = {
   },
   projects: [product, docs, tools, restricted],
 };
-const actor = (token = owner, app: typeof policy = policy) =>
+const actor = (
+  token = owner,
+  app: typeof policy = policy,
+  origin = "https://example.com",
+) =>
   authorize(
     JSON.stringify(app),
-    new Request("https://example.com", {
+    new Request(origin, {
       headers: { "Cf-Access-Jwt-Assertion": token },
     }),
   );
@@ -379,7 +383,12 @@ test("an expired, revoked or mismatched snapshot cannot enlarge a verified ident
           strict,
         )(input).pipe(
           Effect.flatMap((snapshot) =>
-            projectDirectory(who, registered, snapshot, {}),
+            projectDirectory(
+              who,
+              { ...registered, preparedFor: snapshot },
+              snapshot,
+              {},
+            ),
           ),
         );
       expect(
@@ -461,6 +470,7 @@ test("the first import suggests a team without conferring membership or acceptin
       expect(String(firstImportTeam)).toBe("default");
       const initial = {
         ...registered,
+        preparedFor: { ...access, policies: [] },
         projects: registered.projects.map((p) => ({
           ...p,
           team: firstImportTeam,
@@ -495,6 +505,17 @@ test("the first import suggests a team without conferring membership or acceptin
 
 test("registration and grant snapshots refuse ambiguous or malformed scope", () => {
   const valid = Schema.decodeUnknownOption(DirectoryRegistry, strict);
+  expect(
+    Option.isSome(
+      valid({
+        ...registry,
+        projects: [
+          { ...product, services: [{ ...web, root: "." }] },
+          { ...docs, services: [{ ...web, root: ".", repositoryId: "MONO" }] },
+        ],
+      }),
+    ),
+  ).toBe(true);
   for (const projects of [
     [
       {
@@ -513,7 +534,9 @@ test("registration and grant snapshots refuse ambiguous or malformed scope", () 
       product,
       {
         ...docs,
-        services: [{ ...web, connectionId: "other", repositoryId: "MONO" }],
+        services: [
+          { ...web, connectionId: "other", repositoryId: web.repositoryId },
+        ],
       },
     ],
     [product, { ...docs, services: [{ ...web, root: "apps" }] }],
@@ -658,18 +681,32 @@ test("the host projects current observation references and drops a revoked verif
       let previous: typeof DirectoryRegistry.Type | undefined;
       for (const active of [true, false]) {
         const current = { ...app, verifiers: active ? ["user:check"] : [] };
-        const who = yield* actor(owner, current);
-        const visible = yield* observation(env.STORE, who, read).get({});
-        const access = yield* Schema.decodeEffect(DirectoryAccess)({
-          organizationId,
-          principal: who.principal,
-          expires: (yield* Clock.currentTimeMillis) + 60_000,
-          revision: active ? 1 : 2,
-          policies: [current],
-        });
+        const who = yield* actor();
+        const expires = (yield* Clock.currentTimeMillis) + 60_000;
+        const capture = () =>
+          Schema.decodeEffect(DirectoryAccess)({
+            organizationId,
+            principal: who.principal,
+            expires,
+            revision: active ? 1 : 2,
+            policies: [current],
+          });
+        const preparedFor = yield* capture();
+        const [scoped] = preparedFor.policies;
+        if (!scoped) return yield* Effect.die("expected policy");
+        const visible = yield* observation(
+          env.STORE,
+          yield* actor(owner, scoped),
+          read,
+        ).get({});
+        const other = yield* observation(
+          env.STORE,
+          yield* actor(owner, scoped, "https://other.example.com"),
+          read,
+        ).get({});
         const snapshot = yield* Schema.decodeUnknownEffect(DirectoryRegistry)({
           ...registry,
-          preparedFor: access,
+          preparedFor,
           projects: [
             {
               ...tools,
@@ -681,8 +718,8 @@ test("the host projects current observation references and drops a revoked verif
                   environments: [
                     {
                       ...privateProduction,
-                      incidents: [],
-                      activity: ["second-operation"],
+                      incidents: other.incidents.map((i) => i.id),
+                      activity: active ? ["second-operation"] : [],
                     },
                   ],
                 },
@@ -699,13 +736,14 @@ test("the host projects current observation references and drops a revoked verif
             },
           ],
         });
+        const access = yield* capture();
         const all = yield* projectDirectory(who, snapshot, access, {});
         expect(all.counts.services).toBe(2);
         expect(
           (yield* projectDirectory(who, snapshot, access, {
             search: "second-operation",
           })).rows.map((r) => String(r.serviceId)),
-        ).toEqual(["other"]);
+        ).toEqual(active ? ["other"] : []);
         if (previous) {
           expect(
             yield* projectDirectory(who, previous, access, { search: id }),

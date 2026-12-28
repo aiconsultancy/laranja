@@ -95,12 +95,7 @@ export const DirectoryRegistry = Schema.Struct({
     const roots = projects
       .flatMap((p) =>
         p.services.map((s) => {
-          const repository = [
-            s.provider,
-            s.provider === "github"
-              ? s.repositoryId.toLowerCase()
-              : s.repositoryId,
-          ].join("\0");
+          const repository = [s.provider, s.repositoryId].join("\0");
           return {
             projectId: p.projectId,
             path: repository + "\0" + (s.root === "." ? "" : s.root + "/"),
