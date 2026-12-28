@@ -101,6 +101,7 @@ const allowed = <T>(probe: T, dataDigest: string) =>
     read: {
       ...probe,
       target: operations.read,
+      mutationApplied: false,
       storeId: retired.storeId,
       dataDigest,
     },
@@ -134,7 +135,12 @@ const service = (offset: number) =>
     status: 200,
   }) as const;
 const served = (offset: number) =>
-  ({ ...sample(offset), actor: sessionRef, status: 200 }) as const;
+  ({
+    ...sample(offset),
+    actor: sessionRef,
+    status: 200,
+  }) as const;
+const readAudit = { target: operations.read, mutationApplied: false } as const;
 const blocked = {
   run,
   status: 403,
@@ -156,10 +162,14 @@ const denial = (offset: number) => {
     sibling: {
       ...served(offset),
       stack: sibling,
-      target: operations.read,
+      ...readAudit,
       verifiedThroughout: true as const,
     },
-    health: { ...service(offset), target: operations.health },
+    health: {
+      ...service(offset),
+      target: operations.health,
+      mutationApplied: false as const,
+    },
     control: allowed(service(offset), operations.write.bodyDigest),
     originalSubject: denied({
       ...period,
@@ -186,7 +196,7 @@ const readback = (offset: number) => ({
   ...served(offset),
   ...replacement,
   actor: controlRef,
-  target: operations.read,
+  ...readAudit,
 });
 export const trace = {
   context,
@@ -199,13 +209,13 @@ export const trace = {
       stack: retired,
       ...served(0),
       completedAt: start + 1,
-      target: operations.read,
+      ...readAudit,
     },
     sibling: {
       stack: sibling,
       ...served(0),
       completedAt: start + 1,
-      target: operations.read,
+      ...readAudit,
     },
     originalSubject: baseline({
       ...served(0),
@@ -243,8 +253,10 @@ export const trace = {
   afterRemoval: denial(40),
   propagation: {
     ...event,
-    at: start + 50,
-    state: "still-removing",
+    startedAt: start + 35,
+    completedAt: start + 50,
+    verifiedThroughout: true,
+    state: "propagating",
     independentlyPresent: true,
   },
   absence: { ...event, at: start + 60, independentlyAbsent: true },
@@ -269,5 +281,5 @@ export const trace = {
       completedAt: start + 100,
     },
   },
-  surviving: { ...served(110), stack: sibling, target: operations.read },
+  surviving: { ...served(110), stack: sibling, ...readAudit },
 } as const satisfies typeof RevocationTrace.Encoded;

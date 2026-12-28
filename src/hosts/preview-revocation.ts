@@ -140,6 +140,11 @@ export const RevocationTrial = Schema.Struct({
 const interval = Schema.Struct({ startedAt: at, completedAt: at });
 const sample = { run, ...interval.fields };
 const success = { ...sample, actor, status: Schema.Literal(200) };
+const successfulRead = {
+  ...success,
+  target: read,
+  mutationApplied: Schema.Literal(false),
+};
 // A 403 alone says nothing about disclosure or a write that took effect.
 // The observer authenticates each response and its request-specific audit.
 const blocked = {
@@ -156,9 +161,8 @@ const denied = <F extends Schema.Struct.Fields>(fields: F) =>
 const allowed = <F extends Schema.Struct.Fields>(fields: F) =>
   Schema.Struct({
     read: Schema.Struct({
-      ...success,
+      ...successfulRead,
       ...fields,
-      target: read,
       storeId,
       dataDigest: Stack.fields.dataDigest,
     }),
@@ -176,16 +180,15 @@ const accessDenial = {
   decision: Schema.Literal("access-denied"),
 };
 const anonymous = denied({ ...accessDenial, actor: Schema.Null });
-const serving = Schema.Struct({ stack: Stack, ...success, target: read });
+const serving = Schema.Struct({ stack: Stack, ...successfulRead });
 // A control interval attests continuous availability, not one slow request.
 const continuous = { verifiedThroughout: Schema.Literal(true) };
 const denial = Schema.Struct({
   ...interval.fields,
   health: Schema.Struct({
-    ...success,
+    ...successfulRead,
     ...apiTarget,
     ...continuous,
-    target: read,
   }),
   sibling: Schema.Struct({ ...serving.fields, ...continuous }),
   control: allowed({ ...apiTarget, ...continuous }),
@@ -209,7 +212,7 @@ const replacement = {
   storeId,
   dataDigest: Stack.fields.dataDigest,
 };
-const readback = Schema.Struct({ ...success, ...replacement, target: read });
+const readback = Schema.Struct({ ...successfulRead, ...replacement });
 const event = { run, at, previewId };
 // Externally verified observations. The same still-valid assertion and client
 // session cover the baseline and all denial rounds. Never submit credentials.
@@ -246,8 +249,10 @@ export const RevocationTrace = Schema.Struct({
   removal: Schema.Struct({ ...event, state: Schema.Literal("requested") }),
   afterRemoval: denial,
   propagation: Schema.Struct({
-    ...event,
-    state: Schema.Literal("still-removing"),
+    ...sample,
+    ...continuous,
+    previewId,
+    state: Schema.Literal("propagating"),
     independentlyPresent: Schema.Literal(true),
   }),
   absence: Schema.Struct({
@@ -426,6 +431,22 @@ function markerOrder({ before, afterReplacement: round }: Trace) {
   );
 }
 
+// An accepted removal request can remain queued. Only the authenticated
+// active propagation window can establish when the second round ran.
+function duringPropagation({
+  removal,
+  propagation,
+  afterRemoval,
+  absence,
+}: Trace) {
+  return (
+    removal.at < propagation.startedAt &&
+    propagation.startedAt < afterRemoval.startedAt &&
+    afterRemoval.completedAt < propagation.completedAt &&
+    propagation.completedAt < absence.at
+  );
+}
+
 function ordered(trace: Trace) {
   const {
     original,
@@ -433,8 +454,6 @@ function ordered(trace: Trace) {
     revocation,
     beforeRemoval,
     removal,
-    afterRemoval,
-    propagation,
     absence,
     replacement,
     reuse,
@@ -447,9 +466,7 @@ function ordered(trace: Trace) {
     revocation.at < trace.clientRevocation.at &&
     trace.clientRevocation.at < beforeRemoval.startedAt &&
     beforeRemoval.completedAt < removal.at &&
-    removal.at < afterRemoval.startedAt &&
-    afterRemoval.completedAt < propagation.at &&
-    propagation.at < absence.at &&
+    duringPropagation(trace) &&
     absence.at < replacement.at &&
     replacement.at < reuse.startedAt &&
     reuse.startedAt < reuse.completedAt &&

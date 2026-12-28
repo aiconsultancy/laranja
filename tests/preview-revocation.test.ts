@@ -213,6 +213,7 @@ test("confirm baseline reads return the retiring marker and authorised writes ta
       const { before } = trace;
       for (const [method, patch, reason] of [
         ["read", { dataDigest: sibling.dataDigest }, "evidence"],
+        ["read", { mutationApplied: true }, "evidence"],
         [
           "read",
           { completedAt: before.originalSubject.write.startedAt },
@@ -362,6 +363,10 @@ test("bind health and every API read and write to the original backend and exact
         const check = (patch: unknown, reason: RevocationError["reason"]) =>
           refuse(reason, { ...trace, [stage]: patch });
         yield* check(
+          { ...round, health: { ...round.health, mutationApplied: true } },
+          "evidence",
+        );
+        yield* check(
           { ...round, health: { ...round.health, apiOrigin: otherApi } },
           "identity",
         );
@@ -426,6 +431,8 @@ test("bind health and every API read and write to the original backend and exact
                 yield* check(alter(patch), "evidence");
             } else {
               yield* check(alter({ storeId: sibling.storeId }), "evidence");
+              if (method === "read")
+                yield* check(alter({ mutationApplied: true }), "evidence");
               if (method === "write") {
                 yield* check(alter({ outOfScopeMutations: true }), "evidence");
                 yield* check(
@@ -614,35 +621,38 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
       ])
         yield* refuse("identity", { ...trace, ...bad });
       yield* refuse("identity", trace, { ...trial, apiOrigin: otherApi });
-      for (const stack of [retired, sibling]) {
-        const { backend, previewId, dataDigest } = stack;
-        for (const patch of [
+      const collisions = [retired, sibling].flatMap(
+        ({ backend, storeId, dataDigest, previewId }) => [
           { backend },
-          { storeId: stack.storeId },
+          { storeId },
           { dataDigest },
           { previewId, subject: "worker:edge:preview:" + previewId },
-        ]) {
-          const { subject, ...readback } = {
-            subject: trace.replacement.subject,
-            ...patch,
-          };
-          yield* refuse("identity", {
-            ...trace,
-            replacement: { ...trace.replacement, ...readback, subject },
-            reuse: { ...trace.reuse, ...readback },
-            afterReplacement: {
-              ...trace.afterReplacement,
-              replacementServing: {
-                ...trace.afterReplacement.replacementServing,
-                ...readback,
-              },
-              replacementControl: {
-                ...trace.afterReplacement.replacementControl,
-                ...readback,
-              },
+        ],
+      );
+      for (const patch of [
+        ...collisions,
+        { dataDigest: operations.write.bodyDigest },
+      ]) {
+        const { subject, ...readback } = {
+          subject: trace.replacement.subject,
+          ...patch,
+        };
+        yield* refuse("identity", {
+          ...trace,
+          replacement: { ...trace.replacement, ...readback, subject },
+          reuse: { ...trace.reuse, ...readback },
+          afterReplacement: {
+            ...trace.afterReplacement,
+            replacementServing: {
+              ...trace.afterReplacement.replacementServing,
+              ...readback,
             },
-          });
-        }
+            replacementControl: {
+              ...trace.afterReplacement.replacementControl,
+              ...readback,
+            },
+          },
+        });
       }
       for (const bad of [
         { original: { ...original, subject: "worker:edge" } },
@@ -653,11 +663,18 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
         { afterRemoval: undefined },
         { afterReplacement: undefined },
         { propagation: undefined },
+        { propagation: { ...trace.propagation, verifiedThroughout: false } },
+        { propagation: { ...trace.propagation, state: "queued" } },
+        { propagation: { ...trace.propagation, startedAt: undefined } },
+        { propagation: { ...trace.propagation, completedAt: undefined } },
         { propagation: { ...trace.propagation, independentlyPresent: false } },
         { propagation: { ...trace.propagation, state: "removed" } },
         { absence: { ...trace.absence, independentlyAbsent: false } },
         { absence: { ...trace.removal, providerDeleted: true } },
         { reuse: undefined },
+        { reuse: { ...trace.reuse, mutationApplied: true } },
+        { surviving: { ...trace.surviving, mutationApplied: true } },
+        { surviving: { ...trace.surviving, mutationApplied: undefined } },
         { reuse: { ...trace.reuse, status: 403 } },
         { surviving: { ...trace.surviving, status: 502 } },
         { extra: "unexpected" },
@@ -696,34 +713,12 @@ test("check the same session and sibling marker during every denial round", () =
           });
         yield* check({ actor: controlRef }, "identity");
         yield* check({ status: 503 }, "evidence");
+        yield* check({ mutationApplied: true }, "evidence");
         yield* check(
           { stack: { ...sibling, dataDigest: operations.write.bodyDigest } },
           "sibling",
         );
       }
-    }),
-  ));
-
-test("a replacement serving the retired write body fails even with new identities", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const dataDigest = operations.write.bodyDigest;
-      yield* refuse("identity", {
-        ...trace,
-        replacement: { ...trace.replacement, dataDigest },
-        reuse: { ...trace.reuse, dataDigest },
-        afterReplacement: {
-          ...trace.afterReplacement,
-          replacementServing: {
-            ...trace.afterReplacement.replacementServing,
-            dataDigest,
-          },
-          replacementControl: {
-            ...trace.afterReplacement.replacementControl,
-            dataDigest,
-          },
-        },
-      });
     }),
   ));
 
@@ -740,6 +735,51 @@ test("complete each round within the observed phase and session lifetimes", () =
         replacement,
         reuse,
       } = trace;
+      const [first, ...rest] = before.routes;
+      const completedAt = before.originalSubject.write.startedAt;
+      const startedAt = before.retired.completedAt;
+      const { originalSubject } = before;
+      for (const key of ["retired", "sibling"] as const) {
+        yield* refuse("evidence", {
+          ...trace,
+          before: {
+            ...before,
+            [key]: { ...before[key], mutationApplied: true },
+          },
+        });
+        yield* refuse("timing", {
+          ...trace,
+          before: { ...before, [key]: { ...before[key], completedAt } },
+        });
+      }
+      for (const [method, patch] of [
+        ["read", { completedAt }],
+        ["write", { startedAt }],
+      ] as const) {
+        const anonymous = {
+          ...first.anonymous,
+          [method]: { ...first.anonymous[method], ...patch },
+        };
+        for (const change of [
+          { routes: [{ ...first, anonymous }, ...rest] },
+          {
+            routes: [
+              { ...first, [method]: { ...first[method], ...patch } },
+              ...rest,
+            ],
+          },
+          {
+            originalSubject: {
+              ...originalSubject,
+              [method]: { ...originalSubject[method], ...patch },
+            },
+          },
+        ])
+          yield* refuse("timing", {
+            ...trace,
+            before: { ...before, ...change },
+          });
+      }
       for (const bad of [
         { original: { ...original, issuedAt: start } },
         { sessionStartedAt: start },
@@ -755,51 +795,6 @@ test("complete each round within the observed phase and session lifetimes", () =
             at: beforeRemoval.startedAt,
           },
         },
-        {
-          before: {
-            ...before,
-            retired: {
-              ...before.retired,
-              completedAt: before.originalSubject.write.startedAt,
-            },
-          },
-        },
-        {
-          before: {
-            ...before,
-            sibling: {
-              ...before.sibling,
-              completedAt: before.routes[0].write.startedAt,
-            },
-          },
-        },
-        {
-          before: {
-            ...before,
-            originalSubject: {
-              ...before.originalSubject,
-              write: {
-                ...before.originalSubject.write,
-                startedAt: before.retired.completedAt,
-              },
-            },
-          },
-        },
-        {
-          before: {
-            ...before,
-            routes: [
-              {
-                ...before.routes[0],
-                write: {
-                  ...before.routes[0].write,
-                  startedAt: before.retired.completedAt,
-                },
-              },
-              ...before.routes.slice(1),
-            ],
-          },
-        },
         { reuse: { ...reuse, startedAt: reuse.completedAt } },
         { sessionStartedAt: start + 1 },
         { original: { ...original, expiresAt: afterReplacement.completedAt } },
@@ -808,8 +803,27 @@ test("complete each round within the observed phase and session lifetimes", () =
         { beforeRemoval: { ...beforeRemoval, startedAt: trace.revocation.at } },
         { beforeRemoval: { ...beforeRemoval, completedAt: trace.removal.at } },
         { afterRemoval: { ...afterRemoval, startedAt: trace.removal.at } },
-        { afterRemoval: { ...afterRemoval, completedAt: propagation.at } },
-        { propagation: { ...propagation, at: absence.at } },
+        { propagation: { ...propagation, startedAt: trace.removal.at } },
+        { propagation: { ...propagation, startedAt: afterRemoval.startedAt } },
+        {
+          propagation: {
+            ...propagation,
+            startedAt: afterRemoval.completedAt + 1,
+          },
+        },
+        {
+          propagation: {
+            ...propagation,
+            completedAt: afterRemoval.completedAt,
+          },
+        },
+        {
+          propagation: {
+            ...propagation,
+            completedAt: afterRemoval.startedAt + 1,
+          },
+        },
+        { propagation: { ...propagation, completedAt: absence.at } },
         { absence: { ...absence, at: replacement.at } },
         { reuse: { ...reuse, startedAt: replacement.at } },
         {
@@ -907,6 +921,7 @@ test("a hostname outage between successful replacement reads cannot establish de
       yield* check(undefined, "evidence");
       yield* check({ ...span, verifiedThroughout: false }, "evidence");
       yield* check({ ...span, status: 403 }, "evidence");
+      yield* check({ ...span, mutationApplied: true }, "evidence");
       yield* check(
         { ...span, completedAt: round.originalSubject.read.startedAt },
         "timing",
@@ -944,6 +959,7 @@ test("the authorised control must still read the replacement at the stable URL i
         });
       yield* check(undefined, "evidence");
       yield* check({ ...final, status: 403 }, "evidence");
+      yield* check({ ...final, mutationApplied: true }, "evidence");
       yield* check(trace.reuse, "timing");
       yield* check(
         { ...final, startedAt: round.routes[0].formerClient.read.completedAt },
