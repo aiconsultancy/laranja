@@ -118,7 +118,7 @@ function boundToReceipt(owner: typeof Environment.Type, journal: Journal) {
 }
 
 function load(
-  source: Source,
+  receipt: typeof Receipt.Type | undefined,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
@@ -138,10 +138,28 @@ function load(
     release.generation,
     release.artifactDigest,
   ].join("/");
-  // Preserve the original rehearsal IDs and keys. Signed reports have
-  // their own first sample, deduplication index and retention budget.
-  const signed = source === "signed";
-  const id = IncidentId.make(hash(signed ? "signed/" + target : target));
+  // Keep unsigned rehearsal keys stable. Different applications must never
+  // consume each other's incident, deduplication or acknowledgement slots.
+  const signed = receipt !== undefined;
+  const source = signed ? "signed" : "unsigned";
+  if (
+    signed &&
+    storage.kv.get("signed-incident:" + hash("signed/" + target)) !== undefined
+  )
+    return "corrupt";
+  const id = IncidentId.make(
+    hash(
+      receipt
+        ? [
+            "applied-v1",
+            target,
+            receipt.target.plan.id,
+            receipt.target.plan.evidence,
+            receipt.appliedAt,
+          ].join("/")
+        : target,
+    ),
+  );
   const key = (signed ? "signed-incident:" : "incident:") + id;
   const value = storage.kv.get(key);
   if (value === undefined) return { id, key, saved: undefined };
@@ -150,7 +168,9 @@ function load(
     Option.isNone(saved) ||
     !sameSubject(subject, saved.value.subject) ||
     (signed
-      ? !boundToReceipt(owner, saved.value)
+      ? !saved.value.receipt ||
+        !sameReceipt(saved.value.receipt, receipt) ||
+        !boundToReceipt(owner, saved.value)
       : saved.value.receipt !== undefined) ||
     saved.value.samples.some((sample) => sourceOf(sample) !== source)
   )
@@ -174,15 +194,16 @@ function project(id: typeof IncidentId.Type, { subject, samples }: Journal) {
   return { id, ...subject, first, latest, count: samples.length, peakRestarts };
 }
 
-const rebuild =
-  (source: Source) =>
-  (storage: Storage, owner: typeof Environment.Type, subject: Subject) => {
-    const loaded = load(source, storage, owner, subject);
-    if (typeof loaded === "string") return loaded;
-    return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
-  };
+export function rebuildIncident(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  subject: Subject,
+) {
+  const loaded = load(undefined, storage, owner, subject);
+  if (typeof loaded === "string") return loaded;
+  return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
+}
 
-export const rebuildIncident = rebuild("unsigned");
 // An internal projection still needs the operator's historical receipt.
 // The incident key alone cannot distinguish restored deployment histories.
 export function rebuildSignedIncident(
@@ -195,12 +216,10 @@ export function rebuildSignedIncident(
   const registration = resolved.value;
   const subject = servingSubject(owner, registration);
   if (!subject) return "wrong-environment";
-  const loaded = load("signed", storage, owner, subject);
+  const loaded = load(registration, storage, owner, subject);
   if (typeof loaded === "string") return loaded;
   if (!loaded.saved) return "missing";
-  return loaded.saved.receipt && sameReceipt(loaded.saved.receipt, registration)
-    ? project(loaded.id, loaded.saved)
-    : "corrupt";
+  return project(loaded.id, loaded.saved);
 }
 
 // Unsigned rehearsal only. Sample IDs must be stable across retries.
@@ -232,11 +251,9 @@ function append(
 ) {
   const source = receipt ? "signed" : "unsigned";
   if (sourceOf(sample) !== source) return "invalid";
-  const loaded = load(source, storage, owner, subject);
+  const loaded = load(receipt, storage, owner, subject);
   if (typeof loaded === "string") return loaded;
   const { saved, key, id } = loaded;
-  if (receipt && saved?.receipt && !sameReceipt(receipt, saved.receipt))
-    return "conflict";
   const previous = saved?.samples.find((entry) => entry.id === sample.id);
   if (previous) {
     const identical =
@@ -410,13 +427,8 @@ export function visibleSummary(
 ) {
   const subject = servingSubject(owner, registration);
   if (!subject) return;
-  const loaded = load("signed", storage, owner, subject);
-  if (
-    typeof loaded === "string" ||
-    !loaded.saved?.receipt ||
-    !sameReceipt(loaded.saved.receipt, registration)
-  )
-    return;
+  const loaded = load(registration, storage, owner, subject);
+  if (typeof loaded === "string" || !loaded.saved) return;
   const { rules, target } = registration;
   const { issuer, audience } = rules.policy;
   const now = clock.currentTimeMillisUnsafe();
@@ -495,7 +507,7 @@ function confirmWrite(
   subject: Subject,
   next: Journal,
 ) {
-  const saved = load("signed", storage, owner, subject);
+  const saved = load(next.receipt, storage, owner, subject);
   if (
     typeof saved === "string" ||
     !saved.saved ||
@@ -512,7 +524,7 @@ function admittedHistory(
   clock: Clock.Clock,
 ) {
   const { registration, appliedAt, replacedAt } = recovery;
-  const retained = load("signed", storage, owner, subject);
+  const retained = load(registration, storage, owner, subject);
   if (typeof retained === "string") return;
   if (retained.saved) {
     const summary = visibleSummary(storage, owner, registration, clock);

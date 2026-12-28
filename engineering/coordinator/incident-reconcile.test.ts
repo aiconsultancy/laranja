@@ -163,6 +163,9 @@ test("reconcile a signed outage journal after replacement without reopening an a
       using archived = Database.deserialize(external.serialize());
       const reopened = storage(reboot);
       expect(yield* run(undefined, reopened, storage(archived))).toBe("replay");
+      expect(yield* inbox(initial.id, { action: "poll" }, reopened)).toEqual(
+        ack,
+      );
       expect(reopened.writes()).toBe(0);
       expect(
         rebuildSignedIncident(reopened, owner, recovery.registration),
@@ -339,20 +342,51 @@ test("restored targets cannot reuse a signed incident across different applied r
         if (typeof otherHistory === "string")
           return yield* Effect.die("expected original incident");
         expect(rebuildSignedIncident(into, owner, registration)).toBe(
-          "corrupt",
+          "missing",
         );
         expect(
           (yield* Effect.flip(inbox(otherHistory.id, { action: "poll" }, into)))
             .status,
         ).toBe(403);
-        const before = into.writes();
-        expect(yield* submit(into, undefined, sample("another"))).toBe(
-          "conflict",
-        );
-        expect(yield* run(current, into)).toBe("denied");
         expect(yield* run(current, local, into)).toBe("denied");
         expect(local.writes()).toBe(0);
-        expect(into.writes()).toBe(before);
+        expect(yield* run(current, into)).toBe("recorded");
+        expect(yield* submit(into, undefined, sample("another"))).toBe(
+          "recorded",
+        );
+        expect(rebuildSignedIncident(into, owner, registration)).toMatchObject({
+          count: 2,
+        });
+        expect(
+          rebuildSignedIncident(into, owner, {
+            ...registration,
+            target: other,
+            appliedAt: Object.keys(patch).length ? appliedAt : appliedAt - 1,
+          }),
+        ).toEqual(otherHistory);
+        using empty = new Database();
+        const restoredFirst = storage(empty);
+        const previousAt = appliedAt - 1;
+        restoredFirst.transactionSync(() => {
+          restoredFirst.kv.put("applied", other);
+          restoredFirst.kv.put("appliedAt", previousAt);
+        });
+        expect(yield* run(current, restoredFirst)).toBe("recorded");
+        const earlier = {
+          ...registration,
+          target: other,
+          appliedAt: previousAt,
+        };
+        expect(
+          yield* submit(restoredFirst, () => earlier, sample("offline")),
+        ).toBe("recorded");
+        const left = rebuildSignedIncident(restoredFirst, owner, registration);
+        const right = rebuildSignedIncident(restoredFirst, owner, earlier);
+        if (typeof left === "string" || typeof right === "string")
+          return yield* Effect.die("expected both receipts");
+        expect(left.id).not.toBe(right.id);
+        expect(left.count).toBe(1);
+        expect(right.count).toBe(1);
       }
       expect(yield* run(current)).toBe("recorded");
       const imported = rebuildSignedIncident(
