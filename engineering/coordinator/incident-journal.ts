@@ -1,6 +1,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import { Option, Schema, type SchemaAST } from "effect";
+import { Clock, Effect, Option, Schema, type SchemaAST } from "effect";
 
+import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
 import {
   abnormalTermination,
   Release,
@@ -10,10 +11,12 @@ import {
   Timestamp,
 } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
+import { Target } from "./delivery.ts";
 import type { Scope as Environment } from "./environment.ts";
+import { authenticatedActor } from "./identity.ts";
+import { grant, Rules } from "./permissions.ts";
 
-// Offline only. A future host must authenticate the producer and pin the
-// operation, release, service and role independently of the supplied report.
+// Offline only. A report never supplies its own registration or identity.
 export const Subject = Schema.Struct({ scope: Scope, release: Release });
 type Subject = typeof Subject.Type;
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
@@ -22,7 +25,7 @@ const maxSamples = 64;
 
 // The redacted subset of diagnostic signals that proves a failure.
 // An unreachable observer alone cannot establish a workload incident.
-export const Sample = Schema.Struct({
+const RawSample = Schema.Struct({
   id: digest.pipe(Schema.brand("IncidentSampleId")),
   at: Timestamp,
   role: Role,
@@ -45,15 +48,28 @@ export const Sample = Schema.Struct({
       ...Termination.fields,
     }).check(Schema.makeFilter(abnormalTermination)),
   ]),
-}).check(
-  Schema.makeFilter(
-    ({ signal, role }) => signal.kind !== "route" || signal.route === role,
-  ),
+});
+const matchesRole = Schema.makeFilter(
+  ({ signal, role }: typeof RawSample.Type) =>
+    signal.kind !== "route" || signal.route === role,
 );
-
+export const Sample = RawSample.check(matchesRole);
+const Reporter = Schema.Struct({
+  principal: Principal.check(Schema.isPattern(/^service:/)),
+  issuer: Policy.fields.issuer,
+  audience: Policy.fields.audience,
+});
+const SignedSample = Schema.Struct({
+  ...RawSample.fields,
+  reporter: Reporter,
+}).check(
+  matchesRole,
+  Schema.makeFilter(({ role }) => role === "serving"),
+);
+const SavedSample = Schema.Union([SignedSample, Sample]);
 const Journal = Schema.Struct({
   subject: Subject,
-  samples: Schema.NonEmptyArray(Sample).check(
+  samples: Schema.NonEmptyArray(SavedSample).check(
     Schema.isMaxLength(maxSamples),
     Schema.makeFilter(
       (samples) =>
@@ -73,6 +89,7 @@ const decodeReport = Schema.decodeUnknownOption(
 const decodeJournal = Schema.decodeUnknownOption(Journal, strict);
 const sameSubject = Schema.toEquivalence(Subject);
 const sameSample = Schema.toEquivalence(Sample);
+const sameSignedSample = Schema.toEquivalence(SignedSample);
 
 interface Storage {
   readonly transactionSync: DurableObjectStorage["transactionSync"];
@@ -82,7 +99,11 @@ interface Storage {
   };
 }
 
+type Source = "unsigned" | "signed";
+const sourceOf = (sample: typeof SavedSample.Type): Source =>
+  "reporter" in sample ? "signed" : "unsigned";
 function load(
+  source: Source,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
@@ -95,22 +116,26 @@ function load(
   ].join("/");
   if (owner !== environment) return "wrong-environment";
   // A role can change after cutover. It belongs on the sample, not the key.
-  const id = IncidentId.make(
-    hash(
-      [
-        owner,
-        scope.serviceId,
-        scope.operation,
-        release.generation,
-        release.artifactDigest,
-      ].join("/"),
-    ),
-  );
-  const key = "incident:" + id;
+  const target = [
+    owner,
+    scope.serviceId,
+    scope.operation,
+    release.generation,
+    release.artifactDigest,
+  ].join("/");
+  // Preserve the original rehearsal IDs and keys. Signed reports have
+  // their own first sample, deduplication index and retention budget.
+  const signed = source === "signed";
+  const id = IncidentId.make(hash(signed ? "signed/" + target : target));
+  const key = (signed ? "signed-incident:" : "incident:") + id;
   const value = storage.kv.get(key);
   if (value === undefined) return { id, key, saved: undefined };
   const saved = decodeJournal(value);
-  if (Option.isNone(saved) || !sameSubject(subject, saved.value.subject))
+  if (
+    Option.isNone(saved) ||
+    !sameSubject(subject, saved.value.subject) ||
+    saved.value.samples.some((sample) => sourceOf(sample) !== source)
+  )
     return "corrupt";
   return { id, key, saved: saved.value };
 }
@@ -131,17 +156,18 @@ function project(id: typeof IncidentId.Type, { subject, samples }: Journal) {
   return { id, ...subject, first, latest, count: samples.length, peakRestarts };
 }
 
-export function rebuildIncident(
-  storage: Storage,
-  owner: typeof Environment.Type,
-  subject: Subject,
-) {
-  const loaded = load(storage, owner, subject);
-  if (typeof loaded === "string") return loaded;
-  return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
-}
+const rebuild =
+  (source: Source) =>
+  (storage: Storage, owner: typeof Environment.Type, subject: Subject) => {
+    const loaded = load(source, storage, owner, subject);
+    if (typeof loaded === "string") return loaded;
+    return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
+  };
 
-// Sample IDs must be stable across retries and producers for this subject.
+export const rebuildIncident = rebuild("unsigned");
+export const rebuildSignedIncident = rebuild("signed");
+
+// Unsigned rehearsal only. Sample IDs must be stable across retries.
 // Never evict an accepted ID or replace evidence on conflict or overflow.
 export function recordFailure(
   storage: Storage,
@@ -156,18 +182,161 @@ export function recordFailure(
   const subject = { scope, release };
   if (!sameSubject(expected, subject) || role !== sample.role)
     return "mismatch";
-  return storage.transactionSync(() => {
-    const loaded = load(storage, owner, subject);
-    if (typeof loaded === "string") return loaded;
-    const { saved, key, id } = loaded;
-    const previous = saved?.samples.find((entry) => entry.id === sample.id);
-    if (previous) return sameSample(previous, sample) ? "replay" : "conflict";
-    if (saved && saved.samples.length >= maxSamples) return "full";
-    const next: Journal = {
-      subject,
-      samples: saved ? [...saved.samples, sample] : [sample],
-    };
-    storage.kv.put(key, next);
-    return project(id, next);
-  });
+  return storage.transactionSync(() =>
+    append("unsigned", storage, owner, subject, sample),
+  );
 }
+
+function append(
+  source: Source,
+  storage: Storage,
+  owner: typeof Environment.Type,
+  subject: Subject,
+  sample: typeof SavedSample.Type,
+) {
+  if (sourceOf(sample) !== source) return "invalid";
+  const loaded = load(source, storage, owner, subject);
+  if (typeof loaded === "string") return loaded;
+  const { saved, key, id } = loaded;
+  const previous = saved?.samples.find((entry) => entry.id === sample.id);
+  if (previous) {
+    const identical =
+      "reporter" in previous && "reporter" in sample
+        ? sameSignedSample(previous, sample)
+        : sameSample(previous, sample);
+    return identical ? "replay" : "conflict";
+  }
+  if (saved && saved.samples.length >= maxSamples) return "full";
+  const next: Journal = {
+    subject,
+    samples: saved ? [...saved.samples, sample] : [sample],
+  };
+  storage.kv.put(key, next);
+  return project(id, next);
+}
+
+// An offline installation supplies one current registration independently
+// of the request. Its target is the applied generation, not a reservation.
+export const Registration = Schema.Struct({
+  rules: Rules,
+  target: Target,
+  serviceId: Scope.fields.serviceId,
+});
+const decodeRegistration = Schema.decodeUnknownOption(Registration, strict);
+const sameRegistration = Schema.toEquivalence(Registration);
+const decodeTarget = Schema.decodeUnknownOption(Target, strict);
+const sameTarget = Schema.toEquivalence(Target);
+
+function servingSubject(
+  owner: typeof Environment.Type,
+  { rules, target, serviceId }: typeof Registration.Type,
+) {
+  const project = rules.policy.changeScope;
+  if (
+    !project ||
+    [project.organizationId, project.projectId, "production"].join("/") !==
+      owner ||
+    rules.scope !== owner ||
+    target.scope !== owner ||
+    target.plan.kind !== "static" ||
+    !target.plan.evidence
+  )
+    return;
+  return Option.getOrUndefined(
+    Schema.decodeOption(Subject)({
+      scope: {
+        ...project,
+        environment: "production",
+        serviceId,
+        operation: target.operation,
+      },
+      release: {
+        artifactDigest: target.plan.release,
+        generation: target.generation,
+      },
+    }),
+  );
+}
+
+// Match the signed production observer's 30-second freshness window.
+function freshApplication(
+  kv: Storage["kv"],
+  target: typeof Target.Type,
+  at: typeof Timestamp.Type,
+  now: number,
+) {
+  const applied = decodeTarget(kv.get("applied"));
+  const since = kv.get("appliedAt");
+  return (
+    Option.isSome(applied) &&
+    sameTarget(target, applied.value) &&
+    kv.get("pending") === undefined &&
+    Schema.is(Timestamp)(since) &&
+    since <= at &&
+    at <= now &&
+    now - at <= 30_000
+  );
+}
+
+// Only the registered observer can submit evidence for an acknowledged
+// serving release. Never return incident history or make an Observe decision.
+export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
+  storage: Storage,
+  owner: typeof Environment.Type,
+  current: () => unknown,
+  verify: ReturnType<typeof verifier>,
+  request: Request,
+  input: unknown,
+) {
+  const initial = decodeRegistration(current());
+  if (Option.isNone(initial)) return "denied";
+  const expected = servingSubject(owner, initial.value);
+  if (!expected) return "denied";
+  const { rules, target } = initial.value;
+  const actor = yield* authenticatedActor(rules.policy, request, verify).pipe(
+    Effect.option,
+  );
+  if (Option.isNone(actor)) return "denied";
+  const { principal, expires } = actor.value;
+  const decoded = decodeReport(input);
+  if (
+    Option.isNone(decoded) ||
+    !sameSubject(expected, decoded.value) ||
+    decoded.value.sample.role !== "serving"
+  )
+    return "denied";
+  const { sample } = decoded.value;
+  const clock = yield* Clock.Clock;
+  // An operation nomination refers to its base generation. Exclude its
+  // participants even though the observer reports the applied generation.
+  if (
+    rules.delegations.some(
+      ({ operation, agent, delegator }) =>
+        operation === target.operation &&
+        (agent === principal || delegator === principal),
+    )
+  )
+    return "denied";
+  return storage.transactionSync(() => {
+    const latest = decodeRegistration(current());
+    // Read the injected clock inside the synchronous transaction.
+    const now = clock.currentTimeMillisUnsafe();
+    if (
+      Option.isNone(latest) ||
+      !sameRegistration(initial.value, latest.value) ||
+      now >= expires ||
+      !grant(rules, principal, "Observe", target, now)
+    )
+      return "denied";
+    if (!freshApplication(storage.kv, target, sample.at, now)) return "denied";
+    const result = append("signed", storage, owner, expected, {
+      ...sample,
+      reporter: {
+        principal,
+        issuer: rules.policy.issuer,
+        audience: rules.policy.audience,
+      },
+    });
+    return typeof result === "string" ? result : "recorded";
+  });
+});

@@ -2,10 +2,11 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import { type Brand, Effect, Option, Schema } from "effect";
+import { type Brand, Effect, Schema } from "effect";
 
 import { hash } from "../../src/hosts/import-site.ts";
 import { Scope } from "./environment.ts";
+import { owner, r42, restart, route, storage } from "./incident-fixture.ts";
 import {
   rebuildIncident,
   recordFailure,
@@ -24,69 +25,7 @@ export type Contract = [
   >,
 ];
 
-const owner = Scope.make("studio/shop/production");
-const r42 = {
-  scope: {
-    organizationId: "studio",
-    projectId: "shop",
-    environment: "production",
-    serviceId: "storefront",
-    operation: "deploy-r42",
-  },
-  release: { generation: 42, artifactDigest: hash("R42") },
-} satisfies typeof Subject.Encoded;
-const route = {
-  id: hash("probe-1"),
-  role: "candidate",
-  at: 100,
-  signal: {
-    kind: "route",
-    route: "candidate",
-    status: 503,
-    outcome: "unknown",
-  },
-} satisfies typeof Sample.Encoded;
-const restart = (restarts: number, at: number) =>
-  ({
-    id: hash("restart-" + restarts),
-    role: "candidate",
-    at,
-    signal: { kind: "termination", reason: "Error", exitCode: 1, restarts },
-  }) satisfies typeof Sample.Encoded;
 const decode = Schema.decodeEffect(Subject);
-const json = Schema.fromJsonString(Schema.Unknown);
-const parse = Schema.decodeOption(json);
-const encode = Schema.encodeOption(json);
-
-// Match the coordinator's synchronous SQLite KV boundary, with a second
-// database instance for restart and a write counter to detect replay writes.
-function storage(db: Database) {
-  db.run(
-    "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-  );
-  const read = db.query<{ value: string }, [string]>(
-    "SELECT value FROM kv WHERE key=?",
-  );
-  return {
-    kv: {
-      get(key: string) {
-        const row = read.get(key);
-        return row ? Option.getOrNull(parse(row.value)) : undefined;
-      },
-      put(key: string, value: unknown) {
-        expect(db.inTransaction).toBe(true);
-        db.run("INSERT OR REPLACE INTO kv VALUES (?, ?)", [
-          key,
-          Option.getOrNull(encode(value)),
-        ]);
-      },
-    },
-    transactionSync: <T>(run: () => T) => db.transaction(run)(),
-    writes: () =>
-      db.query<{ count: number }, []>("SELECT total_changes() AS count").get()
-        ?.count,
-  };
-}
 
 test("R42 groups one 503 and four restarts through out-of-order delivery, replay and restart", () =>
   Effect.runPromise(
