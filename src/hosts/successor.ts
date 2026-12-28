@@ -33,7 +33,7 @@ import {
   Probe,
 } from "./cloud.ts";
 import { Branch, fetchRevision, remoteTip } from "./git.ts";
-import { Lease, zone } from "./platform-receipts.ts";
+import { Lease, zone, ZoneId } from "./platform-receipts.ts";
 import { agreement, waitForStop } from "./preview.ts";
 import { Ticket } from "./release.ts";
 import { archiveSelf } from "./self-archive.ts";
@@ -42,9 +42,7 @@ import { selfBuild, selfDocker } from "./self-build.ts";
 export { Lease } from "./platform-receipts.ts";
 export const Site = Schema.Struct({
   account_id: account,
-  zone_id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
-    Schema.brand("ZoneId"),
-  ),
+  zone_id: ZoneId,
   zone,
   team: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/)),
   reviewer_email: Schema.String.check(

@@ -15,9 +15,21 @@ bash bootstrap.sh plan \
 
 The local plan validates the account ID, hostname, owner address and platform and reports the pinned version if available. It cannot verify DNS, permissions or existing cloud resources. Run `bash scripts/test-bootstrap.sh` to exercise the release handover offline with synthetic inputs. Tests require `jq` and either `shasum` or `sha256sum`.
 
+## Rehearse inspection offline
+
+Run `bun test tests/installation.test.ts` with the pinned dependencies. The [inspection code](../src/hosts/installation.ts) uses a synthetic read-only provider in these tests. It has no live CLI binding yet. The plan binds the requested account, hostname, owner and version to the verified CLI digest, active zone, Access issuer, human subject and intended policy digest. Retry on the same platform with the same verified binary. A change to any of these inputs invalidates the plan.
+
+Every inspection and confirmation needs fresh reads. Do not reuse cached evidence. The live adapter must obtain the verified CLI digest from an independent handover or by measuring the running executable.
+
+The trusted reader must independently establish permissions and resolve the owner email to one eligible human in the configured provider. Bind that stable issuer and `user:<subject>` pair before provisioning. An unresolved subject or reassignment of the same address stops the retry. Only a fresh sign-in matching the reserved identity can claim ownership later. The intended policy digest covers the configured human identity provider and the desired Access rules. It stays fixed as provisioning progresses.
+
+The reader must confirm that the selected zone is authoritative for the exact hostname, including any child delegation. Check existing DNS records and route bindings independently. Report a null hostname binding only for an available name. An existing binding needs a matching installation journal and plan. Confirm the coordinator and workflows have no public entry points. Create the staged gateway with alternate URLs disabled. If that cannot be confirmed, stop and reconcile outside the workload. Report a plan for a resource only after checking its identity and configuration against the independent installation journal. A label alone cannot establish ownership. Report `null` only for confirmed absence. Conflicts, ambiguous matches and failed checks stop inspection.
+
+A reservation can resume with a staged gateway only after the reader confirms it serves no route. Any owned binding at this stage must be DNS only or inactive. Report a gateway with any active route as serving. A serving gateway requires complete ingress matching the plan and the intended policy digest, protection on every serving route and independent denial on alternate URLs, including preview and workers.dev addresses. A completed journal needs a serving gateway and the entire matching inventory. The launcher then skips provisioning and must still verify the site. Rechecking a plan confers no authority to write. The installer must reserve conditionally and recheck ownership as it provisions. These tests exercise neither live provisioning nor sign-in.
+
 ## First install when a release ships
 
-1. Check out the exact reviewed release commit. Inspect `bootstrap.sh` and `bootstrap.lock` together. Use a Cloudflare account with a managed DNS zone, a dedicated unused hostname and a configured Access identity provider. Confirm the intended owner can authenticate. Cloudflare-only hosting requires neither Kubernetes nor a running Laranja instance.
+1. Check out the exact reviewed release commit. Inspect `bootstrap.sh` and `bootstrap.lock` together. Use a Cloudflare account with a managed DNS zone, a dedicated unused hostname and a configured Access identity provider. Confirm the intended owner can authenticate and has an independently resolvable subject. If needed, have them sign in with the intended provider first. Cloudflare-only hosting requires neither Kubernetes nor a running Laranja instance.
 2. Run the local plan with the real account ID, bare lowercase hostname and one lowercase owner email. Review the destination. Use the same values for `install`. The command can provision billable resources.
 3. Supply a short-lived, account-scoped `CLOUDFLARE_API_TOKEN` from a secret manager in the operator environment. The release must list the minimum permissions for its plan. Keep the token out of command arguments, configuration, logs and chat. The installer needs Bash 3.2+, curl, jq and a SHA-256 tool.
 

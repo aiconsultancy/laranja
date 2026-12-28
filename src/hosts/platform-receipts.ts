@@ -26,6 +26,9 @@ export const SelfManifest = Schema.Struct({
 export const account = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{32}$/),
 ).pipe(Schema.brand("CloudflareAccountId"));
+export const ZoneId = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{32}$/),
+).pipe(Schema.brand("ZoneId"));
 export const Bucket = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
 ).pipe(Schema.brand("ArchiveBucket"));
