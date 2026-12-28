@@ -358,6 +358,23 @@ test("bind every state read to the resolved service, origin and revision", () =>
           )).reason,
         ).toBe("unavailable");
       }
+      for (const changeScope of [
+        undefined,
+        { ...scope, organizationId: "other" },
+        { ...scope, projectId: "another" },
+      ]) {
+        const current = () => [
+          {
+            ...site,
+            binding: { ...binding, policy: { ...access, changeScope } },
+          },
+        ];
+        expect(
+          (yield* Effect.flip(
+            reviewDirectSite({ ...host, current }, request(), plan, upload),
+          )).reason,
+        ).toBe("unavailable");
+      }
       for (const when of [2, 3]) {
         let reads = 0;
         const state = () =>
@@ -461,10 +478,11 @@ test("recheck the report window and signed session at the end of the last read",
   Effect.runPromise(
     Effect.gen(function* () {
       const start = yield* Clock.currentTimeMillis;
-      for (const [elapsed, expiry, expected] of [
-        [59_999, 3600, "healthy"],
-        [60_000, 3600, "stale"],
-        [30_000, 30, "denied"],
+      for (const [elapsed, expiry, expected, delayRead] of [
+        [59_999, 3600, "healthy", 3],
+        [60_000, 3600, "unknown", 2],
+        [60_000, 3600, "stale", 3],
+        [30_000, 30, "denied", 3],
       ] as const) {
         const jwt = yield* Effect.promise(() =>
           sign("owner", {
@@ -508,7 +526,7 @@ test("recheck the report window and signed session at the end of the last read",
           let reads = 0;
           const slow = () =>
             Effect.gen(function* () {
-              if (++reads === 3) yield* TestClock.adjust(elapsed);
+              if (++reads === delayRead) yield* TestClock.adjust(elapsed);
               return yield* site.state();
             });
           const result = yield* Effect.result(
