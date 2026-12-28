@@ -24,6 +24,7 @@ import {
   DecisionEvent,
   type DecisionRecord,
   type PreviewFailure,
+  ReviewDigest,
   SyncChange,
   type VerifyCandidate,
 } from "./hosted-change.ts";
@@ -207,8 +208,8 @@ export function changeStreamId(
   return ChangeStreamId.make(hash(journalKey(actor, scope, changeId)));
 }
 
-const reviewDigest = (actor: Actor, bytes: string) =>
-  hash(actor.issuer + "\0" + actor.audience + "\0" + bytes);
+export const changeReviewDigest = (actor: Actor, bytes: string) =>
+  ReviewDigest.make(hash(actor.issuer + "\0" + actor.audience + "\0" + bytes));
 
 function compare(state: Journal, actor: Actor, bytes: string) {
   const {
@@ -228,7 +229,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     proposalDigest,
     reportedBy,
     sequence,
-    review: reviewDigest(actor, bytes),
+    review: changeReviewDigest(actor, bytes),
     streamId: changeStreamId(actor, change.scope, change.changeId),
     settings: {
       origin: "site-policy",
@@ -341,7 +342,7 @@ const verifyPreview = Effect.fn("change.verifyPreview")(function* (
 ) {
   const { change } = state.snapshot;
   const { candidateId, receipt } = input;
-  if (input.review !== reviewDigest(actor, bytes))
+  if (input.review !== changeReviewDigest(actor, bytes))
     return yield* Effect.fail(reject(409));
   const pin = currentCandidatePin(change, candidateId);
   const candidate = change.candidates.find(

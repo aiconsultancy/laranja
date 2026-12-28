@@ -56,14 +56,16 @@ A signed preview Admin calls `proposeSettings` to replace the root `laranja.yaml
 
 A different Admin runs `reviewSettingsPatch` to reproduce the diff and digest. The check cannot record an approval. The fixture records the digest as the Change candidate specification and obtains a signed approval through the existing Change coordinator. A source operator can report the candidate without becoming its author.
 
-Git acceptance is a separate synthetic observation. A signed Admin calls `verifySettingsAcceptance` with a trusted host. The host supplies the independently observed protected `head` and `incoming` evidence. The tip must match the authenticated proposal, exact parent, Change stream, candidate pin, approval sequence and fresh decision history. Both author and reviewer must still have Admin grants, and all current locks must hold.
+When the protected ref moves, the trusted host records the observed source, parent, commit and file independently of the proposal. It captures the current Change stream and `sequenceAtMove` at that same point. An approval recorded later cannot qualify.
 
-The host’s synchronous `recordIfCurrent` compares the entire settings snapshot and the latest authoritative Change comparison, including its stream, sequence, journal digest and contents. Compare both sources and commit one outcome in the same transaction. A saved approval alone cannot establish freshness. If either source changed, leave the record untouched and return false. After any failure or interruption, reread both sources. A conflict can mean either a recorded rejection or a lost race.
+A signed Admin calls `verifySettingsAcceptance` with that observation and fresh coordinator evidence supplied by the host. The tip must match the authenticated proposal, exact parent, Change stream, candidate pin and approval event. Both author and reviewer must still have Admin grants, and all current locks must hold.
+
+The host’s synchronous `recordIfCurrent` compares the settings snapshot, protected move and authenticated Change comparison. In the same transaction, recompute the comparison’s review digest from the current journal bytes before recording either outcome. If anything changed, leave the record untouched and return false. After any failure or interruption, reread the authoritative records. A conflict can mean either a recorded rejection or a lost race.
 
 - On acceptance, retain the authenticated version 1 receipt privately as `accepted`, with its `base` and `proposal.current` as `base` and `prior`. Record the commit separately as `acceptedHead`. Only a new project starts with both receipt and marker null. A missing receipt with a populated marker stops planning.
 - On a verified policy or evidence rejection, append the protected commit to `rejected` and retain the prior values and acceptance. Keep rejected revisions across subsequent decisions and restarts. Restoring a lock or grant cannot revive a rejected commit.
 
-Both outcomes clear `incoming`. Omit it for decided heads. Preserve the original evidence separately before removing a candidate branch. Cleanup before acceptance invalidates the approval. Cleanup afterward leaves the receipt intact. Never refresh the frozen approval or locks from a later comparison.
+Both outcomes clear `incoming`. Omit it for decided heads. Archive superseded receipts and preserve the original evidence privately before removing a candidate branch. Cleanup before acceptance invalidates the approval. Cleanup afterward leaves the receipt intact. Never refresh the frozen approval or locks from a later comparison.
 
 ### Recover after the protected branch moves
 
@@ -74,6 +76,8 @@ If the last accepted commit was A and the branch moved to B without a valid acce
 ### Before hosting
 
 Fence the gateway editor and writer for the scope, including in-flight writes. Supply fresh, consistent ownership, policy, locks, parent preferences and repository evidence through the synchronous `current()` snapshot. Keep settings Change journals separate from release journals so neither approval can serve the other purpose.
+
+The existing asynchronous Change store alone cannot provide this transaction. Use one transactional store or fence journal writes across the comparison and commit. Preserve journal order without resetting sequence numbers. Retain the exact authenticated coordinator response used for the comparison. A different viewer can see different actions for identical journal bytes. Always recheck current grants separately.
 
 Verify that approval preceded the protected ref move. Require a fast-forward to the exact approved SHA. Verify the protected ref, author and single parent. Only the regular root file `laranja.yaml` with Git mode `100644` may change. Merge, squash or rebase operations that create a different SHA leave an unaccepted tip. Recover with a reviewed child. Decode its bytes as UTF-8 with fatal errors and preserve any byte order mark for rejection. Never accept approval evidence from an upload or commit metadata.
 

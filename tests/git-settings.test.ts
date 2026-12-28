@@ -3,299 +3,32 @@ import { expect, test } from "bun:test";
 import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import { coordinateChange } from "../src/hosts/change-coordinator.ts";
 import {
   acceptedSettings,
   GitSettings,
-  GitSettingsReceipt,
-  GitSettingsSnapshot,
   verifySettingsAcceptance,
   proposeSettings,
   reviewSettingsPatch,
   SettingsPatch,
 } from "../src/hosts/git-settings.ts";
-import {
-  ChangeDecision,
-  Comparison,
-  SyncChange,
-} from "../src/hosts/hosted-change.ts";
-import { hash } from "../src/hosts/import-site.ts";
 import { exportPreferences } from "../src/hosts/project-config-file.ts";
 import { projectConfig } from "../src/hosts/project-config.ts";
-import { candidate } from "./hosted-client-fixture.ts";
-import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
-
-const scope = { organizationId: "studio", projectId: "shop" };
-const source = {
-  scope,
-  provider: "github",
-  connectionId: "e".repeat(64),
-  repositoryId: "1234",
-  ref: "refs/heads/main",
-};
-const access = {
-  ...policy,
-  changeScope: scope,
-  members: [
-    ...policy.members,
-    { principal: "user:reviewer", team: "ops" },
-    { principal: "user:reporter", team: "ops" },
-  ],
-};
-const base = "a".repeat(40);
-const head = "b".repeat(40);
-const prior = {
-  scope,
-  origin: "default",
-  revision: 0,
-  guidance: "",
-  warningHours: 2,
-};
-const state = {
-  owner: "git",
-  source,
-  base,
-  head: base,
-  policy: access,
+import {
+  access,
+  head,
+  host,
+  initialized,
   prior,
-  locked: { guidance: false, warningHours: false },
-  accepted: null,
-  acceptedHead: null,
-  rejected: [],
-};
-const initialized = { ...state, head, acceptedHead: head };
-const request = (jwt = owner) =>
-  new Request("https://example.com", {
-    headers: { "Cf-Access-Jwt-Assertion": jwt },
-  });
-const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
-const sameReview = Schema.toEquivalence(Comparison);
-type Snapshot = typeof GitSettingsSnapshot.Type;
-const host = (snapshot: unknown) => ({
-  current: () => snapshot,
-  verify: authorize,
-});
-const restart = Effect.fnUntraced(function* (from: ReturnType<typeof host>) {
-  const snapshot = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(
-    from.current(),
-  );
-  const codec = Schema.fromJsonString(GitSettingsSnapshot);
-  return yield* Schema.decodeEffect(codec)(
-    yield* Schema.encodeEffect(codec)(snapshot),
-  );
-});
-const yaml = `version: 1
-organizationId: "studio"
-projectId: "shop"
-expected: 0
-guidance: "Check navigation."
-warningHours: 4`;
-
-const signed = (jwt: string, policy: typeof access = access) =>
-  authorize(JSON.stringify(policy), request(jwt));
-type Fixture = Omit<typeof state, "accepted" | "acceptedHead" | "rejected"> & {
-  acceptedHead: string | null;
-  rejected: readonly string[];
-  accepted: typeof GitSettingsReceipt.Type | null;
-};
-function target(current: Fixture) {
-  if (!current.accepted) return { changeId: "settings", revision: head };
-  if (current.head === current.accepted.head)
-    return { changeId: "restore", revision: "c".repeat(40) };
-  return { changeId: "recover", revision: "d".repeat(40) };
-}
-const submitted = Effect.fnUntraced(function* (
-  text: string = yaml,
-  current: Fixture = state,
-) {
-  const second = current.accepted !== null;
-  const { changeId, revision } = target(current);
-  const authorToken = second
-    ? yield* Effect.promise(() => sign("new-owner"))
-    : owner;
-  const author = yield* signed(authorToken, current.policy);
-  const token = yield* Effect.promise(() =>
-    sign(second ? "new-reviewer" : "reviewer"),
-  );
-  const reviewer = yield* signed(token, current.policy);
-  const proposed = yield* proposeSettings(
-    host(current),
-    request(authorToken),
-    text,
-  );
-  const patch = yield* reviewSettingsPatch(
-    host(current),
-    request(token),
-    proposed,
-  );
-  const proposal = {
-    changeId,
-    version: 1,
-    owner: "Studio",
-    intent: "Review the preview earlier",
-    outcome: "Reviewers see the warning in time",
-    constraints: ["Keep expiry unchanged"],
-    examples: ["Warn four hours before expiry"],
-    evidence: ["Check the project plan"],
-  };
-  const proposalDigest = hash(
-    yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(proposal),
-  );
-  const sync = yield* Schema.decodeUnknownEffect(SyncChange)({
-    action: "sync",
-    expected: 0,
-    change: {
-      scope,
-      changeId: proposal.changeId,
-      proposals: [{ proposal, proposalDigest }],
-      candidates: [
-        {
-          ...candidate,
-          base: patch.base,
-          revision,
-          source: { ...source, ref: "refs/heads/" + proposal.changeId },
-          specification: patch.digest,
-        },
-        {
-          ...candidate,
-          candidateId: "other",
-          base: patch.base,
-          revision,
-          source: { ...source, ref: "refs/heads/alternative" },
-          specification: "d".repeat(64),
-        },
-      ],
-      legacyImports: [],
-      evidence: [],
-      selections: [],
-    },
-  });
-  const { env, values } = fixture();
-  const validate = () => Effect.die("No preview receipt");
-  // The source operator can report a patch proposed by another Admin.
-  const reporter = second
-    ? author
-    : yield* signed(
-        yield* Effect.promise(() => sign("reporter")),
-        current.policy,
-      );
-  const pending = yield* coordinateChange(env.STORE, reporter, sync, validate);
-  const decision = yield* Schema.decodeEffect(ChangeDecision)({
-    action: "approve",
-    expected: pending.sequence,
-    review: pending.review,
-    changeId: proposal.changeId,
-    candidateId: candidate.candidateId,
-    reason: "Checked the warning and guidance.",
-  });
-  const approved = yield* coordinateChange(
-    env.STORE,
-    reviewer,
-    decision,
-    validate,
-  );
-  const { approval, approvalStatus, pin } = approved.candidates[0];
-  if (
-    !approval ||
-    approvalStatus !== "current" ||
-    pin.specification !== patch.digest
-  )
-    return yield* Effect.die("Missing signed approval for the patch");
-  // The protected branch accepting these bytes is synthetic and separate
-  // from approval. A Change decision cannot move a Git ref.
-  const incoming = {
-    source,
-    base: patch.base,
-    head: revision,
-    path: "laranja.yaml",
-    yaml: text,
-    proposal: proposed,
-    mode: "100644",
-    streamId: approved.streamId,
-    approvalSequence: approved.sequence,
-    pin,
-    review: approved,
-  };
-  // Capture the authenticated coordinator view alongside the exact bytes
-  // in its independent store. Even a change before a refreshed view arrives
-  // prevents the synchronous compare-and-record from publishing either outcome.
-  const key = [...values.keys()].find((key) => hash(key) === approved.streamId);
-  if (!key) return yield* Effect.die("Missing Change journal");
-  let journal = { view: structuredClone(approved), bytes: values.get(key) };
-  const writer = (snapshot: unknown) => {
-    const { view, bytes } = journal;
-    return {
-      current: () => snapshot,
-      verify: authorize,
-      recordIfCurrent: (
-        review: typeof Comparison.Type,
-        expected: Snapshot,
-        next: Snapshot,
-      ) => {
-        if (
-          !Schema.is(GitSettingsSnapshot)(snapshot) ||
-          !sameSnapshot(expected, snapshot) ||
-          !sameReview(review, view) ||
-          bytes === undefined ||
-          values.get(key) !== bytes
-        )
-          return false;
-        snapshot = next;
-        return true;
-      },
-    };
-  };
-  const cleanup = Effect.gen(function* () {
-    // Report source cleanup to the same coordinator before reading the receipt.
-    const deleted = yield* Schema.decodeEffect(SyncChange)({
-      ...sync,
-      expected: approved.sequence,
-      change: {
-        ...sync.change,
-        candidates: sync.change.candidates.map((c) => ({
-          ...c,
-          available: false,
-          generation: c.generation + 1,
-        })),
-      },
-    });
-    const latest = yield* coordinateChange(
-      env.STORE,
-      author,
-      deleted,
-      validate,
-    );
-    expect(latest.candidates[0].available).toBe(false);
-    expect(latest.candidates[0].approvalStatus).toBe("stale");
-    journal = { view: latest, bytes: values.get(key) };
-  });
-  return {
-    incoming,
-    authorToken,
-    cleanup,
-    writer,
-    currentReview: () => structuredClone(journal.view),
-  };
-});
-
-const reviewed = Effect.fnUntraced(function* (
-  text: string = yaml,
-  current: Fixture = state,
-) {
-  const { incoming, authorToken, cleanup, writer } = yield* submitted(
-    text,
-    current,
-  );
-  const accepted = yield* verifySettingsAcceptance(
-    writer({ ...current, head: incoming.head, incoming }),
-    request(authorToken),
-  );
-  yield* cleanup;
-  const codec = Schema.fromJsonString(GitSettingsReceipt);
-  return yield* Schema.decodeEffect(codec)(
-    yield* Schema.encodeEffect(codec)(accepted),
-  );
-});
+  request,
+  restart,
+  reviewed,
+  signed,
+  source,
+  state,
+  submitted,
+  yaml,
+} from "./git-settings-fixture.ts";
+import { authorize, fixture, owner, sign } from "./site-fixture.ts";
 
 test("a signed Git proposal shares the project plan but only the accepted revision is effective", () =>
   Effect.runPromise(
@@ -552,7 +285,6 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
       ).toBe("access");
       for (const change of [
         { incoming: { ...incoming, proposal: { ...proposal, author: by } } },
-        { incoming: { ...incoming, yaml: "malformed" } },
         { policy: { ...access, runner: by } },
         { locked: { ...state.locked, warningHours: true } },
         {
@@ -584,18 +316,15 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
         source.ref,
       ]) {
         const updated = { ...pin, source: { ...pin.source, ref } };
-        const candidate = {
-          ...incoming,
-          pin: updated,
-          review: {
-            ...review,
-            candidates: [{ ...review.candidates[0], pin: updated }],
-          },
-        };
+        const pending = writer({
+          ...current,
+          incoming: { ...incoming, pin: updated },
+        });
         expect(
-          (yield* Effect.flip(verify({ ...current, incoming: candidate })))
+          (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
             .phase,
         ).toBe("conflict");
+        expect((yield* restart(pending)).rejected.map(String)).toEqual([head]);
       }
       for (const alias of [
         { ref: "HEAD" },
@@ -811,14 +540,12 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
       const actor = request(authorToken);
       for (const change of [
         { locked: state.locked },
-        { incoming: { ...incoming, streamId: accepted.streamId } },
         {
           incoming: {
             ...incoming,
             pin: { ...incoming.pin, source: accepted.pin.source },
           },
         },
-        { incoming: { ...incoming, base: state.base } },
         {
           incoming: {
             ...incoming,
@@ -958,37 +685,127 @@ test("an expired caller cannot publish either acceptance or rejection", () =>
     }),
   ));
 
-test("cleanup before acceptance invalidates a retained approval even during verification", () =>
+test("a journal write between approval and binding cannot authorise acceptance or rejection", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const during of [false, true]) {
-        const { incoming, cleanup, writer, currentReview } = yield* submitted();
-        const initial = { ...state, head, incoming };
-        if (!during) yield* cleanup;
+      const { incoming, cleanup, writer } = yield* submitted();
+      const latest = yield* cleanup;
+      expect(latest.review.review).not.toBe(incoming.review.review);
+      for (const warningHours of [true, false]) {
+        const initial = {
+          ...state,
+          head,
+          incoming,
+          locked: { ...state.locked, warningHours },
+        };
         const pending = writer(initial);
-        const verify: typeof authorize = (raw, req) =>
-          authorize(raw, req).pipe(
-            Effect.tap(() =>
-              during ? cleanup.pipe(Effect.orDie) : Effect.void,
-            ),
-          );
         expect(
-          (yield* Effect.flip(
-            verifySettingsAcceptance({ ...pending, verify }, request()),
-          )).phase,
+          (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+            .phase,
         ).toBe("conflict");
         expect(pending.current()).toBe(initial);
-        const refreshed = writer({
-          ...initial,
-          incoming: { ...incoming, review: currentReview() },
-        });
-        expect(
-          (yield* Effect.flip(verifySettingsAcceptance(refreshed, request())))
-            .phase,
-        ).toBe("evidence");
-        expect((yield* restart(refreshed)).rejected.map(String)).toEqual([
-          head,
-        ]);
       }
+      const refreshed = latest.writer({
+        ...state,
+        head,
+        incoming: { ...incoming, review: latest.review },
+      });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(refreshed, request())))
+          .phase,
+      ).toBe("evidence");
+      expect((yield* restart(refreshed)).rejected.map(String)).toEqual([head]);
+    }),
+  ));
+
+test("cleanup during verification invalidates a retained approval", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { incoming, cleanup, writer } = yield* submitted();
+      const initial = { ...state, head, incoming };
+      const pending = writer(initial);
+      const verify: typeof authorize = (raw, req) =>
+        authorize(raw, req).pipe(Effect.tap(() => cleanup.pipe(Effect.orDie)));
+      expect(
+        (yield* Effect.flip(
+          verifySettingsAcceptance({ ...pending, verify }, request()),
+        )).phase,
+      ).toBe("conflict");
+      expect(pending.current()).toBe(initial);
+    }),
+  ));
+
+test("the observed Git parent and file must match, with approval already recorded when the ref moves", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const scenario of [
+        "late-approval",
+        "wrong-parent",
+        "wrong-file",
+      ] as const) {
+        const { incoming, writer } = yield* submitted(yaml, state, scenario);
+        const pending = writer({ ...state, head, incoming });
+        const failure = yield* Effect.flip(
+          verifySettingsAcceptance(pending, request()),
+        );
+        if (scenario === "late-approval") {
+          expect(incoming.sequenceAtMove).toBeLessThan(
+            incoming.approvalSequence,
+          );
+          expect(failure.phase).toBe("evidence");
+        } else {
+          expect(failure.phase).toBe("conflict");
+        }
+        const saved = yield* restart(pending);
+        expect(saved.rejected.map(String)).toEqual([head]);
+        expect(saved.accepted).toBeNull();
+        const forged = {
+          ...state,
+          head,
+          incoming: {
+            ...incoming,
+            sequenceAtMove: incoming.approvalSequence,
+            base: incoming.proposal.base,
+            yaml: incoming.proposal.yaml,
+          },
+        };
+        const retry = writer(forged);
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(retry, request())))
+            .phase,
+        ).toBe("conflict");
+        expect(retry.current()).toBe(forged);
+      }
+    }),
+  ));
+
+test("a lost acceptance acknowledgement leaves one readable receipt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { incoming, writer, cleanup } = yield* submitted();
+      const durable = writer({ ...state, head, incoming });
+      const lost = {
+        ...durable,
+        recordIfCurrent: (
+          ...args: Parameters<typeof durable.recordIfCurrent>
+        ) => {
+          durable.recordIfCurrent(...args);
+          throw new Error("Lost response");
+        },
+      };
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(lost, request()))).phase,
+      ).toBe("store");
+      const saved = yield* restart(durable);
+      expect(saved.acceptedHead).toBe(incoming.head);
+      const pending = writer({ ...saved, incoming });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+          .phase,
+      ).toBe("conflict");
+      expect((yield* restart(pending)).accepted).toEqual(saved.accepted);
+      yield* cleanup;
+      const result = yield* acceptedSettings(host(saved), request());
+      expect(Number(result.effective.revision)).toBe(1);
     }),
   ));

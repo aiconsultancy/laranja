@@ -64,17 +64,21 @@ const locks = Schema.Struct({
   guidance: Schema.Boolean,
   warningHours: Schema.Boolean,
 });
-const incoming = Schema.Struct({
+// Observe Git and the authoritative journal together at the protected ref move.
+export const GitSettingsObservation = Schema.Struct({
   source: SourceAlias,
   base: Revision,
   head: Revision,
-  // Retained by the trusted host at proposal time. A Change reporter
-  // can refresh a source without becoming the author of the patch.
-  proposal: SettingsPatch,
   path,
   mode: Schema.Literal("100644"),
   yaml,
   streamId: ChangeStreamId,
+  sequenceAtMove: ChangeSequence,
+});
+const incoming = Schema.Struct({
+  ...GitSettingsObservation.fields,
+  // Retain the authenticated proposal independently of the Change reporter.
+  proposal: SettingsPatch,
   pin: CandidatePin,
   approvalSequence: ChangeSequence,
   review: Comparison,
@@ -110,8 +114,8 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
-  // Compare the authoritative settings AND the latest coordinator view
-  // (stream, journal digest, sequence and contents) in one synchronous commit.
+  // Atomically compare settings, the protected move and the current journal
+  // bytes behind this authenticated comparison before recording either result.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,
@@ -250,7 +254,7 @@ function matchesChange(tip: Tip, snapshot: ReviewBase) {
   );
 }
 
-function approvedBy({ pin, review, approvalSequence }: Tip) {
+function approvedBy({ pin, review, approvalSequence, sequenceAtMove }: Tip) {
   const rows = review.candidates.filter(
     (row) => row.pin.candidateId === pin.candidateId,
   );
@@ -269,7 +273,8 @@ function approvedBy({ pin, review, approvalSequence }: Tip) {
   );
   if (
     event?.sequence === approvalSequence &&
-    event.sequence <= review.sequence &&
+    event.sequence <= sequenceAtMove &&
+    sequenceAtMove <= review.sequence &&
     event.generation === pin.generation &&
     event.revision === pin.revision &&
     sameDecision(event, row.approval)
@@ -434,11 +439,8 @@ export const proposeSettings = Effect.fn("config.proposeGit")(function* (
   const text = yield* Schema.decodeUnknownEffect(yaml)(input).pipe(
     Effect.mapError(() => PlanError.make({ phase: "arguments" })),
   );
-  const patch = yield* inspect(
-    yield* proposalBase(session),
-    actor.principal,
-    text,
-  );
+  const current = yield* proposalBase(session);
+  const patch = yield* inspect(current, actor.principal, text);
   yield* confirm;
   return patch;
 });
@@ -462,11 +464,8 @@ export const reviewSettingsPatch = Effect.fn("config.reviewGit")(function* (
     !actor.canApproveChange(patch.author)
   )
     return yield* access();
-  const checked = yield* inspect(
-    yield* proposalBase(session),
-    patch.author,
-    patch.yaml,
-  );
+  const current = yield* proposalBase(session);
+  const checked = yield* inspect(current, patch.author, patch.yaml);
   if (!samePatch(checked, patch)) return yield* conflict();
   yield* session.confirm;
   return checked;
