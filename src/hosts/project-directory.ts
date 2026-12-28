@@ -59,7 +59,9 @@ const Project = Schema.Struct({
 );
 
 // One trusted organisation registry. A service name is local to a project,
-// and roots in one connection cannot overlap across projects.
+// and canonical repository roots cannot overlap across projects even via
+// another connection. Supply only current caller-visible incident references
+// from the observation view and activity from the authorised project history.
 export const DirectoryRegistry = Schema.Struct({
   organizationId,
   issuer,
@@ -72,9 +74,12 @@ export const DirectoryRegistry = Schema.Struct({
     const roots = projects
       .flatMap((p) =>
         p.services.map((s) => {
-          const repository = [s.provider, s.connectionId, s.repositoryId].join(
-            "\0",
-          );
+          const repository = [
+            s.provider,
+            s.provider === "github"
+              ? s.repositoryId.toLowerCase()
+              : s.repositoryId,
+          ].join("\0");
           return {
             projectId: p.projectId,
             path: repository + "\0" + (s.root === "." ? "" : s.root + "/"),
@@ -240,7 +245,6 @@ export const projectDirectory = Effect.fn("project.directory")(function* (
   access: typeof DirectoryAccess.Type,
   query: typeof DirectoryQuery.Type,
 ) {
-  const { organizationId } = registry;
   const now = yield* Clock.currentTimeMillis;
   if (
     !Schema.is(DirectoryRegistry)(registry) ||
@@ -249,7 +253,7 @@ export const projectDirectory = Effect.fn("project.directory")(function* (
     actor.issuer !== registry.issuer ||
     actor.audience !== registry.audience ||
     actor.principal !== access.principal ||
-    access.organizationId !== organizationId ||
+    access.organizationId !== registry.organizationId ||
     !actor.sessionActiveAt(now) ||
     !(now < access.expires)
   )
@@ -259,7 +263,7 @@ export const projectDirectory = Effect.fn("project.directory")(function* (
     const grants = projectGrants(actor, access, project.projectId);
     if (!grants.length || (query.team && project.team !== query.team))
       return [];
-    return visibleRows(organizationId, project, grants);
+    return visibleRows(registry.organizationId, project, grants);
   });
   const search = query.search?.trim().toLowerCase();
   return overview(search ? rows.filter((row) => matches(row, search)) : rows);

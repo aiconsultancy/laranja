@@ -4,6 +4,7 @@ import { type Brand, Clock, Effect, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import { type Policy } from "../src/hosts/access.ts";
+import { observation, ObservationInput } from "../src/hosts/observation.ts";
 import {
   DirectoryAccess,
   DirectoryQuery,
@@ -12,9 +13,11 @@ import {
   firstImportTeam,
   projectDirectory,
 } from "../src/hosts/project-directory.ts";
+import { State } from "../src/release/index.ts";
 import {
   audience,
   authorize,
+  fixture,
   issuer,
   owner,
   policy,
@@ -390,6 +393,31 @@ test("an expired, revoked or mismatched snapshot cannot enlarge a verified ident
         });
         expect(yield* projectDirectory(who, other, access, {})).toEqual(empty);
       }
+      expect(
+        yield* read({
+          ...access,
+          organizationId: "other",
+          policies: [
+            grants("shop", [
+              { team: "ops", preview: "Admin", production: "Admin" },
+            ]),
+          ].map((p) => ({
+            ...p,
+            changeScope: { organizationId: "other", projectId: "shop" },
+          })),
+        }),
+      ).toEqual(empty);
+      expect(
+        yield* projectDirectory(
+          who,
+          {
+            ...registered,
+            projects: [...registered.projects, ...registered.projects],
+          },
+          access,
+          {},
+        ),
+      ).toEqual(empty);
       const scoped = yield* session(owner, {
         ...policy,
         changeScope: { organizationId, projectId: "guides" },
@@ -460,6 +488,13 @@ test("registration and grant snapshots refuse ambiguous or malformed scope", () 
     ],
     [product, { ...docs, projectId: "shop" }],
     [product, { ...docs, services: [web] }],
+    [
+      product,
+      {
+        ...docs,
+        services: [{ ...web, connectionId: "other", repositoryId: "MONO" }],
+      },
+    ],
     [product, { ...docs, services: [{ ...web, root: "apps" }] }],
     [product, { ...docs, services: [{ ...web, root: "." }] }],
     [{ ...product, services: [web, { ...web, root: "docs" }] }],
@@ -500,9 +535,11 @@ test("signed session expiry stops listings before a longer policy snapshot expir
       yield* Effect.gen(function* () {
         yield* TestClock.setTime(start * 1000);
         const token = yield* Effect.promise(() =>
-          sign("owner", { iat: start, exp: start + 30 }),
+          sign("owner", { iat: start - 10, nbf: start, exp: start + 30 }),
         );
-        const { view, access } = yield* session(token);
+        const { view, access, who } = yield* session(token);
+        expect(who.sessionActiveAt(start * 1000 - 1)).toBe(false);
+        expect(who.sessionActiveAt(start * 1000)).toBe(true);
         expect((yield* view()).rows.length).toBeGreaterThan(0);
         yield* TestClock.adjust("30 seconds");
         expect(access.expires).toBeGreaterThan(yield* Clock.currentTimeMillis);
@@ -552,5 +589,80 @@ test("same-project shared roots preserve each grant and allow disjoint sibling p
           { team: "ops", role: "Developer" },
           { team: "review", role: "Viewer" },
         ]);
+    }),
+  ));
+
+test("the host projects current observation references and drops a revoked verifier before search", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { env } = fixture();
+      const app = {
+        ...policy,
+        changeScope: { organizationId, projectId: "tools" },
+        members: [
+          ...policy.members,
+          { principal: "user:check", team: "build" },
+        ],
+      };
+      const state = yield* Schema.decodeEffect(State)({
+        generation: privateProduction.generation,
+        current: "d".repeat(64),
+        previous: null,
+      });
+      const read = () => Effect.succeed(state);
+      const reporter = observation(
+        env.STORE,
+        yield* actor(yield* Effect.promise(() => sign("check")), app),
+        read,
+      );
+      const initial = yield* reporter.get({});
+      const failed = yield* reporter.report(
+        yield* Schema.decodeEffect(ObservationInput)({
+          target: initial.target,
+          current: "d".repeat(64),
+          generation: initial.generation,
+          measuredAt: yield* Clock.currentTimeMillis,
+          result: { kind: "failed", status: 503 },
+        }),
+      );
+      const id = failed.incidents[0]?.id;
+      if (!id) return yield* Effect.die("expected incident");
+      for (const active of [true, false]) {
+        const current = { ...app, verifiers: active ? ["user:check"] : [] };
+        const who = yield* actor(owner, current);
+        const visible = yield* observation(env.STORE, who, read).get({});
+        const access = yield* Schema.decodeEffect(DirectoryAccess)({
+          organizationId,
+          principal: who.principal,
+          expires: (yield* Clock.currentTimeMillis) + 60_000,
+          policies: [current],
+        });
+        const snapshot = yield* Schema.decodeUnknownEffect(DirectoryRegistry)({
+          ...registry,
+          projects: [
+            {
+              ...tools,
+              services: [
+                {
+                  ...web,
+                  environments: [
+                    {
+                      ...privateProduction,
+                      incidents: visible.incidents.map((i) => i.id),
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        const all = yield* projectDirectory(who, snapshot, access, {});
+        expect(all.counts.services).toBe(1);
+        expect(all.counts.incidents).toBe(active ? 1 : 0);
+        const found = yield* projectDirectory(who, snapshot, access, {
+          search: id,
+        });
+        expect(found.counts.services).toBe(active ? 1 : 0);
+      }
     }),
   ));
