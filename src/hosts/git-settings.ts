@@ -9,7 +9,10 @@ import {
 } from "../preview-plan/index.ts";
 import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
-import { GithubConnectedBranch } from "./github-connection.ts";
+import {
+  GithubConnectedBranch,
+  GithubRepositoryId,
+} from "./github-connection.ts";
 import {
   ChangeSequence,
   ChangeStreamId,
@@ -48,6 +51,7 @@ const values = ProjectConfig.mapFields(Struct.omit(["canEdit"]));
 export const SettingsPatch = Schema.Struct({
   source: SourceAlias,
   base: Revision,
+  acceptedHead: Schema.NullOr(Revision),
   path,
   yaml,
   author: Principal,
@@ -63,7 +67,9 @@ const incoming = Schema.Struct({
   source: SourceAlias,
   base: Revision,
   head: Revision,
-  author: Principal,
+  // Retained by the trusted host at proposal time. A Change reporter
+  // can refresh a source without becoming the author of the patch.
+  proposal: SettingsPatch,
   path,
   mode: Schema.Literal("100644"),
   yaml,
@@ -77,6 +83,7 @@ const incoming = Schema.Struct({
 // Never refresh this evidence from a branch that can be deleted or reused.
 export const GitSettingsReceipt = Schema.Struct({
   ...incoming.fields,
+  version: Schema.Literal(1),
   lockedAtAcceptance: locks,
 });
 
@@ -112,6 +119,19 @@ function canonicalRef(ref: typeof SourceAlias.Type.ref) {
   );
 }
 
+// This rehearsal uses the hosted GitHub Change adapter. Its connection
+// alias is a SHA-256 digest and its repository alias is a decimal GitHub ID.
+function gitSource(source: typeof SourceAlias.Type) {
+  const repository = Number(source.repositoryId);
+  return (
+    source.provider === "github" &&
+    canonicalRef(source.ref) &&
+    /^[a-f0-9]{64}$/.test(source.connectionId) &&
+    Schema.is(GithubRepositoryId)(repository) &&
+    String(repository) === source.repositoryId
+  );
+}
+
 const open = Effect.fnUntraced(function* (host: Host, request: Request) {
   const snapshot = yield* read(host);
   const { policy, prior, source } = snapshot;
@@ -126,12 +146,7 @@ const open = Effect.fnUntraced(function* (host: Host, request: Request) {
     !sameScope(prior.scope, source.scope)
   )
     return yield* access();
-  if (
-    !canonicalRef(source.ref) ||
-    snapshot.head !==
-      (snapshot.incoming?.head ?? snapshot.accepted?.head ?? snapshot.base)
-  )
-    return yield* conflict();
+  if (!gitSource(source)) return yield* conflict();
   const confirm = Effect.gen(function* () {
     if (!sameSnapshot(snapshot, yield* read(host))) return yield* conflict();
     if (!actor.sessionActiveAt(yield* Clock.currentTimeMillis))
@@ -140,8 +155,15 @@ const open = Effect.fnUntraced(function* (host: Host, request: Request) {
   return { actor, snapshot, confirm };
 });
 
+type ReviewBase = Pick<
+  Snapshot,
+  "source" | "base" | "policy" | "prior" | "locked"
+> & {
+  acceptedHead: typeof SettingsPatch.Type.acceptedHead;
+};
+
 const inspect = Effect.fnUntraced(function* (
-  { source, base, policy, prior, locked }: Snapshot,
+  { source, base, policy, prior, locked, acceptedHead }: ReviewBase,
   author: typeof Principal.Type,
   text: string,
 ) {
@@ -162,6 +184,7 @@ const inspect = Effect.fnUntraced(function* (
         policy.audience,
         encoded,
         base,
+        acceptedHead,
         locked.guidance,
         locked.warningHours,
         text,
@@ -180,6 +203,7 @@ const inspect = Effect.fnUntraced(function* (
   return SettingsPatch.make({
     source,
     base,
+    acceptedHead,
     path: "laranja.yaml",
     yaml: text,
     author,
@@ -192,7 +216,7 @@ const inspect = Effect.fnUntraced(function* (
 type Tip = typeof incoming.Type;
 type Session = Effect.Success<ReturnType<typeof open>>;
 
-function matchesChange(tip: Tip, snapshot: Snapshot) {
+function matchesChange(tip: Tip, snapshot: ReviewBase) {
   const { pin, review, source } = tip;
   return (
     sameSource(source, snapshot.source) &&
@@ -211,7 +235,7 @@ function matchesChange(tip: Tip, snapshot: Snapshot) {
   );
 }
 
-function approvedBy({ pin, review, approvalSequence, author }: Tip) {
+function approvedBy({ pin, review, approvalSequence }: Tip) {
   const rows = review.candidates.filter(
     (row) => row.pin.candidateId === pin.candidateId,
   );
@@ -230,7 +254,6 @@ function approvedBy({ pin, review, approvalSequence, author }: Tip) {
   );
   if (
     event?.sequence === approvalSequence &&
-    event.reportedBy === author &&
     event.sequence <= review.sequence &&
     event.generation === pin.generation &&
     event.revision === pin.revision &&
@@ -240,10 +263,12 @@ function approvedBy({ pin, review, approvalSequence, author }: Tip) {
   return undefined;
 }
 
+const samePatch = Schema.toEquivalence(SettingsPatch);
+
 // Verify one complete decision, including the exact candidate and event.
 // Live grants are checked when accepting. Historical decisions carry no grant.
 const verifyDecision = Effect.fnUntraced(function* (
-  snapshot: Snapshot,
+  snapshot: ReviewBase,
   tip: Tip,
 ) {
   if (
@@ -255,13 +280,17 @@ const verifyDecision = Effect.fnUntraced(function* (
   )
     return yield* conflict();
   const by = approvedBy(tip);
-  if (!by || by === tip.author) return yield* evidence();
-  const checked = yield* inspect(snapshot, tip.author, tip.yaml).pipe(
+  if (!by || by === tip.proposal.author) return yield* evidence();
+  const checked = yield* inspect(snapshot, tip.proposal.author, tip.yaml).pipe(
     Effect.mapError((e) =>
       e.phase === "arguments" || e.phase === "access" ? evidence() : e,
     ),
   );
-  if (checked.digest !== tip.pin.specification) return yield* conflict();
+  if (
+    !samePatch(checked, tip.proposal) ||
+    checked.digest !== tip.pin.specification
+  )
+    return yield* conflict();
   const { expected, guidance, warningHours } = checked.next;
   const current = values.make({
     scope: tip.source.scope,
@@ -275,12 +304,24 @@ const verifyDecision = Effect.fnUntraced(function* (
 
 const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
   const tip = snapshot.accepted;
-  if (!tip) return snapshot;
-  const { current } = yield* verifyDecision(
-    { ...snapshot, locked: tip.lockedAtAcceptance },
-    tip,
-  );
-  return { ...snapshot, base: tip.head, prior: current };
+  // Git supplies the actual parent of the next patch. Only an accepted
+  // receipt supplies effective preferences, even after an unapproved move.
+  const prior = tip
+    ? (yield* verifyDecision(
+        {
+          ...snapshot,
+          locked: tip.lockedAtAcceptance,
+          acceptedHead: tip.proposal.acceptedHead,
+        },
+        tip,
+      )).current
+    : snapshot.prior;
+  return {
+    ...snapshot,
+    base: snapshot.head,
+    prior,
+    acceptedHead: tip?.head ?? null,
+  };
 });
 
 // Verify once at protected-ref acceptance. The trusted host retains this
@@ -293,17 +334,27 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     if (!actor.canApproveChange(actor.principal)) return yield* access();
     if (
       !tip ||
+      tip.head !== snapshot.head ||
       tip.streamId === snapshot.accepted?.streamId ||
       tip.pin.source?.ref === snapshot.accepted?.pin.source?.ref
     )
       return yield* conflict();
     const current = yield* proposalBase(session);
-    const { by } = yield* verifyDecision(current, tip);
-    if (!actor.canApproveChange(by) || !actor.canApproveChange(tip.author))
+    // The independently observed Git parent must match the authenticated
+    // proposal, reviewed candidate and digest, including during recovery.
+    const { by } = yield* verifyDecision(
+      { ...current, base: tip.proposal.base },
+      tip,
+    );
+    if (
+      !actor.canApproveChange(by) ||
+      !actor.canApproveChange(tip.proposal.author)
+    )
       return yield* evidence();
     yield* session.confirm;
     return GitSettingsReceipt.make({
       ...tip,
+      version: 1,
       lockedAtAcceptance: snapshot.locked,
     });
   },
@@ -315,7 +366,6 @@ export const proposeSettings = Effect.fn("config.proposeGit")(function* (
   input: unknown,
 ) {
   const session = yield* open(host, request);
-  if (session.snapshot.incoming) return yield* conflict();
   const { actor, confirm } = session;
   if (!actor.canApproveChange(actor.principal)) return yield* access();
   const text = yield* Schema.decodeUnknownEffect(yaml)(input).pipe(
@@ -332,14 +382,12 @@ export const proposeSettings = Effect.fn("config.proposeGit")(function* (
 
 // Reproduce a proposed diff under the reviewer's grant. This check neither
 // authenticates the proposed attribution nor records an approval.
-const samePatch = Schema.toEquivalence(SettingsPatch);
 export const reviewSettingsPatch = Effect.fn("config.reviewGit")(function* (
   host: Host,
   request: Request,
   input: unknown,
 ) {
   const session = yield* open(host, request);
-  if (session.snapshot.incoming) return yield* conflict();
   const { actor } = session;
   const patch = yield* Schema.decodeUnknownEffect(
     SettingsPatch,
@@ -376,7 +424,8 @@ export const acceptedSettings = Effect.fn("config.acceptedGit")(function* (
 ) {
   const session = yield* open(host, request);
   const tip = session.snapshot.accepted;
-  if (!tip || session.snapshot.incoming) return yield* conflict();
+  if (!tip || session.snapshot.incoming || session.snapshot.head !== tip.head)
+    return yield* conflict();
   const { prior: current } = yield* proposalBase(session);
   yield* session.confirm;
   return GitSettings.make({
