@@ -160,53 +160,61 @@ function withinProbeWindow(
   );
 }
 
-export const verifyInstallation = Effect.fn("installation.verify")(function* (
-  input: unknown,
-) {
-  const host = yield* InstallationVerifier;
-  const pin = yield* current(host);
-  const control = yield* OwnerControl;
-  const reservation = yield* Schema.decodeEffect(OwnerReservation)(
-    control.reservation,
-    strict,
-  ).pipe(Effect.mapError(unavailable));
-  const installed = yield* installedOwner(input);
-  const { target, plan } = installed;
-  const { openedAt, expiresAt } = reservation;
-  const reader = yield* InstallationReader;
-  const { release } = pin;
-  if (
-    !sameReservation(reservation, { ...installed, openedAt, expiresAt }) ||
-    release.host !== target.host ||
-    release.account !== target.account ||
-    release.version !== target.version ||
-    release.cliDigest !== reader.pin.cliDigest ||
-    release.plan !== plan
-  )
-    return yield* changed();
-  const start = yield* readTime;
-  const observed = yield* Schema.decodeUnknownEffect(InstallationMeasurement)(
-    yield* host.probe(target),
-    strict,
-  ).pipe(Effect.mapError(unavailable));
-  const end = yield* readTime;
-  if (!confirmed(pin, observed, reservation)) return yield* changed();
-  // Re-inspect the inventory and the durable owner binding after probing.
-  const claim = yield* firstOwnerStatus;
-  if (claim === "revoked") return yield* unavailable();
-  const latest = yield* current(host);
-  const now = yield* readTime;
-  if (!samePin(pin, latest)) return yield* changed();
-  if (
-    !withinProbeWindow(observed, start, end, now) ||
-    (claim === "pending" && (now < openedAt * 1000 || now >= expiresAt * 1000))
-  )
-    return yield* unavailable();
-  return InstallationVerification.make({
-    ...target,
-    healthy: true,
-    protected: true,
-    selfManaged: true,
-    claim,
-  });
-});
+export const verifyInstallation = Effect.fn("installation.verify")(
+  function* (input: unknown) {
+    const host = yield* InstallationVerifier;
+    const pin = yield* current(host);
+    const control = yield* OwnerControl;
+    const reservation = yield* Schema.decodeEffect(OwnerReservation)(
+      control.reservation,
+      strict,
+    ).pipe(Effect.mapError(unavailable));
+    const installed = yield* installedOwner(input);
+    const { target, plan } = installed;
+    const { openedAt, expiresAt } = reservation;
+    const reader = yield* InstallationReader;
+    const { release } = pin;
+    if (
+      !sameReservation(reservation, { ...installed, openedAt, expiresAt }) ||
+      release.host !== target.host ||
+      release.account !== target.account ||
+      release.version !== target.version ||
+      release.cliDigest !== reader.pin.cliDigest ||
+      release.plan !== plan
+    )
+      return yield* changed();
+    const start = yield* readTime;
+    const observed = yield* Schema.decodeUnknownEffect(InstallationMeasurement)(
+      yield* Effect.suspend(() => host.probe(target)).pipe(
+        Effect.mapError(unavailable),
+      ),
+      strict,
+    ).pipe(Effect.mapError(unavailable));
+    const end = yield* readTime;
+    if (!confirmed(pin, observed, reservation)) return yield* changed();
+    // Re-inspect the inventory and the durable owner binding after probing.
+    const claim = yield* firstOwnerStatus;
+    if (claim === "revoked") return yield* unavailable();
+    const latest = yield* current(host);
+    const now = yield* readTime;
+    if (!samePin(pin, latest)) return yield* changed();
+    if (
+      !withinProbeWindow(observed, start, end, now) ||
+      (claim === "pending" &&
+        (now < openedAt * 1000 || now >= expiresAt * 1000))
+    )
+      return yield* unavailable();
+    return InstallationVerification.make({
+      ...target,
+      healthy: true,
+      protected: true,
+      selfManaged: true,
+      claim,
+    });
+  },
+  Effect.timeoutOrElse({
+    duration: "30 seconds",
+    orElse: () => Effect.fail(unavailable()),
+  }),
+  Effect.catchDefect(() => Effect.fail(unavailable())),
+);

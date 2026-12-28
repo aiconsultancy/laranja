@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type Brand, Clock, Effect, Schema } from "effect";
+import { type Brand, Clock, Effect, Fiber, Deferred, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import {
@@ -97,7 +97,7 @@ const setup = Effect.fnUntraced(function* () {
 test("verify the protected install before and after the signed owner binds, returning only launcher fields", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { run, values, layer, login, measurement, expected } =
+      const { run, values, layer, login, measurement, expected, clock, at } =
         yield* setup();
       const original = [...values.entries()];
       const verified = yield* run();
@@ -139,7 +139,16 @@ test("verify the protected install before and after the signed owner binds, retu
         Effect.provide(layer()),
       );
       const saved = [...values.entries()];
-      const result = yield* run();
+      yield* clock.setTime(at + 1000);
+      const result = yield* run(
+        {
+          ...measurement,
+          epoch: 2,
+          startedAt: at + 1000,
+          finishedAt: at + 1000,
+        },
+        () => ({ ...expected, epoch: 2 }),
+      );
       expect(result.claim).toBe("claimed");
       const codec = Schema.fromJsonString(InstallationVerification);
       expect(
@@ -287,5 +296,71 @@ test("revoked and expired pending invitations do not permit a link", () =>
           second.run({ ...second.measurement, startedAt: at, finishedAt: at }),
         )).reason,
       ).toBe("denied");
+    }).pipe(Effect.scoped),
+  ));
+
+test("sanitize probe defects, pin failures and a stalled provider", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { run, clock, expected } = yield* setup();
+      const failure = () => {
+        throw new Error("private provider detail");
+      };
+      let reads = 0;
+      for (const result of [
+        run(undefined, failure),
+        run(undefined, () => (++reads === 1 ? expected : failure())),
+        run(undefined, undefined, failure),
+        run(undefined, undefined, () => Effect.die("private provider detail")),
+      ]) {
+        const error = yield* Effect.flip(result);
+        expect(error.reason).toBe("evidence");
+        expect(String(error)).not.toContain("private provider detail");
+      }
+      const started = yield* Deferred.make<void>();
+      const slow = yield* run(undefined, undefined, () =>
+        Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+      ).pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* clock.adjust("31 seconds");
+      expect((yield* Fiber.join(slow)).reason).toBe("evidence");
+    }).pipe(Effect.scoped),
+  ));
+
+test("even matching provider and project observations cannot substitute a foreign pin", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { expected, run, measurement } = yield* setup();
+      let calls = 0;
+      for (const patch of [
+        { plan: "d".repeat(64) },
+        { cliDigest: "f".repeat(64) },
+        { host: "another.example.org" },
+      ]) {
+        const release = { ...expected.release, ...patch };
+        const read = () => ({ ...expected, release });
+        const probe = () => {
+          calls++;
+          return Effect.succeed({
+            ...measurement,
+            serving: release,
+            project: { ...measurement.project, release },
+          });
+        };
+        expect((yield* Effect.flip(run(undefined, read, probe))).reason).toBe(
+          "changed",
+        );
+      }
+      expect(calls).toBe(0);
+      const origin = "https://" + target.host;
+      const invalid = {
+        ...measurement,
+        denied: [{ ...measurement.denied[0], origin }],
+      };
+      expect(
+        (yield* Effect.flip(
+          run(invalid, () => ({ ...expected, alternates: [origin] })),
+        )).reason,
+      ).toBe("changed");
     }).pipe(Effect.scoped),
   ));
