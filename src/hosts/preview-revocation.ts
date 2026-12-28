@@ -180,10 +180,18 @@ const accessDenial = {
   decision: Schema.Literal("access-denied"),
 };
 const anonymous = denied({ ...accessDenial, actor: Schema.Null });
+// Only Worker identities reach the protected resource. A client session
+// does not become an API grant even when its preview is still open.
+const apiAccess = { ...apiTarget, decision: Schema.Literal("access-denied") };
+const clientProbes = {
+  anonymousApi: denied({ ...apiAccess, actor: Schema.Null }),
+  clientApi: denied({ ...apiAccess, actor }),
+};
 const serving = Schema.Struct({ stack: Stack, ...successfulRead });
 // A control interval attests continuous availability, not one slow request.
 const continuous = { verifiedThroughout: Schema.Literal(true) };
 const denial = Schema.Struct({
+  ...clientProbes,
   ...interval.fields,
   health: Schema.Struct({
     ...successfulRead,
@@ -231,6 +239,7 @@ export const RevocationTrace = Schema.Struct({
   sessionStartedAt: at,
   sessionExpiresAt: at,
   before: Schema.Struct({
+    ...clientProbes,
     ...interval.fields,
     retired: serving,
     sibling: serving,
@@ -288,7 +297,13 @@ export class RevocationError extends Schema.TaggedError<RevocationError>()(
     apiProbe: Schema.optionalKey(
       Schema.Struct({
         phase: Schema.Literals(phases),
-        role: Schema.Literals(["health", "control", "originalSubject"]),
+        role: Schema.Literals([
+          "health",
+          "control",
+          "originalSubject",
+          "anonymousApi",
+          "clientApi",
+        ]),
         method: Schema.Literals(["GET", "PUT"]),
       }),
     ),
@@ -398,6 +413,8 @@ function contains(period: Interval, probe: Interval) {
 function deniedPairs(round: Trace["beforeRemoval"]) {
   return [
     round.originalSubject,
+    round.anonymousApi,
+    round.clientApi,
     ...round.routes.flatMap((entry) => [entry.anonymous, entry.formerClient]),
   ];
 }
@@ -410,11 +427,15 @@ function markerOrder({ before, afterReplacement: round }: Trace) {
       before.retired.completedAt,
       before.sibling.completedAt,
       before.originalSubject.read.completedAt,
+      before.anonymousApi.read.completedAt,
+      before.clientApi.read.completedAt,
     ),
   );
   const control = round.replacementControl;
   return (
     baseline < before.originalSubject.write.startedAt &&
+    baseline < before.anonymousApi.write.startedAt &&
+    baseline < before.clientApi.write.startedAt &&
     before.routes.every(
       (pair) =>
         baseline < pair.write.startedAt &&
@@ -503,10 +524,21 @@ function registered(trial: Trial, { target }: Operation) {
 }
 
 function apiError(trial: Trial, trace: Trace) {
-  const { controlRef, assertionRef, run } = trial.context;
+  const { controlRef, assertionRef, sessionRef, run } = trial.context;
+  const actors = {
+    originalSubject: assertionRef,
+    control: controlRef,
+    health: controlRef,
+    anonymousApi: null,
+    clientApi: sessionRef,
+  };
   for (const phase of phases) {
     const period = trace[phase];
     const probes = [
+      ["anonymousApi", period.anonymousApi.read],
+      ["anonymousApi", period.anonymousApi.write],
+      ["clientApi", period.clientApi.read],
+      ["clientApi", period.clientApi.write],
       ["originalSubject", period.originalSubject.read],
       ["originalSubject", period.originalSubject.write],
       ...("control" in period
@@ -521,7 +553,7 @@ function apiError(trial: Trial, trace: Trace) {
       const apiProbe = { phase, role, method: probe.target.method };
       if (!contains(period, probe))
         return RevocationError.make({ reason: "timing", apiProbe });
-      const actor = role === "originalSubject" ? assertionRef : controlRef;
+      const actor = actors[role];
       const target =
         role === "health"
           ? probe.target.path === trial.operations.health.path

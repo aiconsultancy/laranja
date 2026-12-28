@@ -152,6 +152,25 @@ const denied = <T>(probe: T) => ({
   write: { ...blocked, ...probe, target: operations.write },
 });
 const access = { decision: "access-denied" } as const;
+const apiClient = <T extends string | null>(actor: T, offset: number) => {
+  const pair = denied({
+    ...access,
+    actor,
+    apiOrigin,
+    backend: retired.backend,
+  });
+  const time = {
+    startedAt: start + offset + 2,
+    completedAt: start + offset + 6,
+  };
+  return {
+    read: {
+      ...pair.read,
+      ...(offset === 0 ? { startedAt: start, completedAt: start + 1 } : time),
+    },
+    write: { ...pair.write, ...time },
+  };
+};
 const denial = (offset: number) => {
   const period = {
     startedAt: start + offset + 2,
@@ -159,6 +178,8 @@ const denial = (offset: number) => {
   };
   return {
     ...window(offset),
+    anonymousApi: apiClient(null, offset),
+    clientApi: apiClient(sessionRef, offset),
     sibling: {
       ...served(offset),
       stack: sibling,
@@ -205,6 +226,8 @@ export const trace = {
   sessionExpiresAt: start + 60000,
   before: {
     ...window(0),
+    anonymousApi: apiClient(null, 0),
+    clientApi: apiClient(sessionRef, 0),
     retired: {
       stack: retired,
       ...served(0),
