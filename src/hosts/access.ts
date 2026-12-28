@@ -15,7 +15,7 @@ export { Principal } from "../release/index.ts";
 const Team = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
 ).pipe(Schema.brand("TeamId"));
-const Role = Schema.Literals(["Viewer", "Developer", "Admin"]);
+export const Role = Schema.Literals(["Viewer", "Developer", "Admin"]);
 const Grant = Schema.Struct({
   team: Team,
   preview: Schema.NullOr(Role),
@@ -75,7 +75,10 @@ function identity(p: JWTPayload) {
   return;
 }
 
-function grantsFor(policy: typeof Policy.Type, id: typeof Principal.Type) {
+export function grantsFor(
+  policy: typeof Policy.Type,
+  id: typeof Principal.Type,
+) {
   return policy.grants.filter((g) =>
     policy.members.some((m) => m.principal === id && m.team === g.team),
   );

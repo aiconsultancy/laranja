@@ -45,6 +45,12 @@ Omitting `verifiers` disables registration and promotion. The default Terraform 
 
 For [hosted Changes](hosted-changes.md), explicitly bind one project with `changeScope`. All preview readers can compare. Preview Admin can report and approve. A different preview Developer or Admin can select. Keep source authority away from build jobs. This setting also requires a [verified selection for production promotion](hosted-changes.md#promote-the-selected-site). Plan the upgrade first.
 
+## Rehearse a team directory offline
+
+Run `bun test tests/project-directory.test.ts` to exercise the [directory projection](../src/hosts/project-directory.ts) with signed synthetic people and agents. A first import can suggest the team `default`. The suggestion grants no membership. Each registered project belongs to one team. Its services can use several repositories. Projects sharing a repository must use disjoint folders within the same connection.
+
+The host supplies a verified Access identity, a trusted organisation registry and current project policies for that application. Refresh them for each read and expire the snapshot at the earliest session or grant expiry. Only the team filter and search text come from the client. Omitting the filter shows all accessible teams. The view keeps grants separate by team and environment and searches only visible rows. Counts cover matching owners, projects, services, deployed environments, incident references and operation references. This offline contract adds no gateway route or release permissions.
+
 ## Use it
 
 Open a preview link in the browser and sign in through Access. For the compiled CLI set `LARANJA_ORIGIN` to the exact trusted HTTPS origin without a path or trailing slash. Check it before supplying credentials. Never source the origin or secrets from candidate code.
