@@ -304,7 +304,8 @@ storage. It cannot establish the state of a hosted installation.
 
 Run `bun test handover-approval.test.ts` for refused, expired and withdrawn
 approvals. It also drops the Admin reply for Pause, Activate and Restore, then
-repeats each order and requires the same receipt with no further writes.
+repeats each order and requires the same receipt with no further writes. Run
+`bun test reopening.test.ts` for interrupted Restores and new recovery fences.
 
 ### Check an uncertain Import
 
@@ -341,7 +342,7 @@ replacing the staged comparison. Never infer absence from an error.
 
 ## Writer handover
 
-Run `bun test handover.test.ts handover-approval.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
+Run `bun test handover.test.ts handover-approval.test.ts reopening.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
 
 1. An operator places a [scoped instruction](migration.ts), target, nominated human, requester and independent approver in CONTROL. The approver [approves that exact order](#handover-approval). The nominated human must then authenticate with a current direct production admin grant. The private handover call does not accept a replacement snapshot in the request body. Import compares the expected and actual canonical pilot pointer, archived data and confirmed target.
 2. The pilot advances to generation 17 after the first comparison. A stale pause fails and the pilot keeps control. Repeat Import with the newly confirmed target. Pause fences the R2 key before committing the imported SQLite state. If the reply is lost, the stored comparison identifies the same fence after restart. A conditional replacement of the pilot release key prevents a delayed write using the former ETag. The [fence](../../src/release/internal/serving.ts) binds the R2 source version to a nested snapshot of the verified site. Only the gateway’s static serving path can use that snapshot. It checks the bundle digest on each read. A release command requires an ordinary top-level pointer and cannot use the fence as write authority.
