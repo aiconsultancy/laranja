@@ -3,9 +3,13 @@ import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Effect, Schema } from "effect";
+import { ConfigProvider, Console, Effect, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
 
-import { prepareProjectCommand } from "../src/hosts/project-cli.ts";
+import {
+  prepareProjectCommand,
+  projectCommand,
+} from "../src/hosts/project-cli.ts";
 import {
   exportPreferences,
   planPreferences,
@@ -17,7 +21,7 @@ import {
   projectConfig,
 } from "../src/hosts/project-config.ts";
 import { PlanError } from "../src/preview-plan/index.ts";
-import { authorize, fixture, policy, owner } from "./site-fixture.ts";
+import { authorize, fixture, policy, owner, worker } from "./site-fixture.ts";
 
 const scope = { organizationId: "studio", projectId: "shop" };
 const initial = {
@@ -198,3 +202,109 @@ test("plan a bounded YAML file with the shared CLI operation, never use it as an
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("CLI exports through the signed gateway and sends a plan only for the matching scope", async () => {
+  const { env, values } = fixture();
+  const origin = "https://example.com";
+  const root = mkdtempSync(join(tmpdir(), "laranja-config-cli-"));
+  const file = join(root, "laranja.yaml");
+  const calls: unknown[] = [];
+  const output: unknown[] = [];
+  const capture = new Proxy(await Effect.runPromise(Console.Console), {
+    get(target, key, receiver): unknown {
+      return key === "log"
+        ? (...values: unknown[]) => output.push(...values)
+        : Reflect.get(target, key, receiver);
+    },
+  });
+  const endpoint = Object.assign(
+    async (url: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(url, init);
+      expect(request.url).toBe(origin + "/p/project");
+      expect(request.method).toBe("POST");
+      expect(
+        request.headers.get("Cookie") === "CF_Authorization=" + owner,
+      ).toBe(true);
+      calls.push(await request.clone().json());
+      request.headers.set("Cf-Access-Jwt-Assertion", owner);
+      request.headers.set(
+        "Content-Length",
+        String((await request.clone().arrayBuffer()).byteLength),
+      );
+      return worker.fetch(request, env);
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const run = (...args: string[]) =>
+    projectCommand(["config", ...args]).pipe(
+      Effect.provideService(Console.Console, capture),
+      // Effect 4.2.1 marks the HTTP transport stub unstable. Recheck on upgrade.
+      // oxlint-disable-next-line effecttsgo/unstable-api-usage
+      Effect.provideService(FetchHttpClient.Fetch, endpoint),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            LARANJA_ACCESS_JWT: owner,
+            LARANJA_ORIGIN: origin,
+          }),
+        ),
+      ),
+      Effect.result,
+      Effect.runPromise,
+    );
+  try {
+    env.ACCESS_POLICY = JSON.stringify({ ...policy, changeScope: scope });
+    const before = [...values.entries()];
+    expect((await run("export"))._tag).toBe("Success");
+    expect(output).toEqual([yaml]);
+    writeFileSync(file, yaml.replace("warningHours: 2", "warningHours: 6"));
+    expect((await run("plan", file, "--json"))._tag).toBe("Success");
+    const plan = Schema.decodeUnknownSync(Schema.fromJsonString(ConfigPlan))(
+      output[1],
+    );
+    expect(Number(plan.apply.warningHours)).toBe(6);
+    env.ACCESS_POLICY = JSON.stringify({
+      ...policy,
+      changeScope: { ...scope, projectId: "other" },
+    });
+    expect(await run("plan", file)).toMatchObject({
+      _tag: "Failure",
+      failure: { phase: "conflict" },
+    });
+    const get = { name: "get_project_config", arguments: {} };
+    expect(calls).toEqual([
+      get,
+      get,
+      {
+        name: "plan_project_config",
+        arguments: { expected: 0, guidance: "", warningHours: 6 },
+      },
+      get,
+    ]);
+    expect(output).toHaveLength(2);
+    expect([...values.entries()]).toEqual(before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("export non-printable YAML characters as escapes and preserve literal backslashes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const guidance = "x\ufffe\uffff\\ufffe";
+      const current = yield* Schema.decodeUnknownEffect(ProjectConfig)({
+        ...initial,
+        guidance,
+      });
+      const encoded = yield* exportPreferences(current);
+      expect(encoded).toContain('guidance: "x\\ufffe\\uffff\\\\ufffe"');
+      expect((yield* readPreferences(encoded)).guidance).toBe(current.guidance);
+      for (const literal of ["\ufffe", "\uffff"]) {
+        expect(
+          (yield* Effect.flip(
+            readPreferences(yaml.replace('""', '"' + literal + '"')),
+          )).phase,
+        ).toBe("arguments");
+      }
+    }),
+  ));

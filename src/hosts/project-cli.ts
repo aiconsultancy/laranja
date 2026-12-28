@@ -20,7 +20,7 @@ export function projectRecovery(
   if (phase !== "release" && phase !== "conflict") return;
   switch (name ?? "") {
     case "config":
-      return "Cannot confirm the settings. Run laranja config get and review a fresh plan before applying.";
+      return "Cannot confirm the settings. Run laranja config get and check the project. For YAML, run laranja config export again. Review a fresh plan before applying.";
     case "observation":
       return "Cannot confirm the measurement. Run laranja observation get and check the target before probing again.";
     case "outcome":

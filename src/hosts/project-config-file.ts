@@ -25,6 +25,8 @@ export const readPreferences = Effect.fn("config.parseFile")(function* (
   const values = new Map<string, string | number>();
   for (const row of source.split(/\r?\n/)) {
     if (row === "") continue;
+    if (row.includes("\ufffe") || row.includes("\uffff"))
+      return yield* invalid();
     const match = line.exec(row);
     const name = match?.[1];
     const raw = match?.[2];
@@ -62,7 +64,11 @@ export const exportPreferences = Effect.fn("config.exportFile")(function* (
     const raw = yield* Schema.encodeEffect(scalar)(value).pipe(
       Effect.mapError(invalid),
     );
-    rows.push(key + ": " + raw);
+    // JSON permits two literal code points excluded from YAML's printable set.
+    const escaped = raw
+      .replaceAll("\ufffe", "\\ufffe")
+      .replaceAll("\uffff", "\\uffff");
+    rows.push(key + ": " + escaped);
   }
   return rows.join("\n");
 });
