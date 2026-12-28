@@ -9,12 +9,15 @@ import {
   Ref,
   Schema,
 } from "effect";
+import { TestClock } from "effect/testing";
 import { generateKeyPair, SignJWT, decodeJwt, type JWTPayload } from "jose";
 
 import {
   claimFirstOwner,
   firstOwnerKey,
   firstOwnerStatus,
+  InvitationOperator,
+  revokeFirstOwnerInvitation,
   OwnerControl,
   OwnerRecord,
   OwnerReservation,
@@ -99,7 +102,29 @@ const bootstrap = Effect.fnUntraced(function* () {
         }),
       ),
     );
-  return { store, values, pending, reservation, now, login, layer, complete };
+  const operator = (
+    storage: Store = store,
+    expected = reservation,
+    read = () => Effect.succeed<unknown>(complete),
+  ) =>
+    Layer.merge(
+      Layer.succeed(InstallationReader, InstallationReader.of({ pin, read })),
+      Layer.succeed(
+        InvitationOperator,
+        InvitationOperator.of({ store: storage, reservation: expected }),
+      ),
+    );
+  return {
+    store,
+    values,
+    pending,
+    reservation,
+    now,
+    login,
+    layer,
+    operator,
+    complete,
+  };
 });
 const request = (jwt: string, host = target.host) =>
   new Request("https://" + host + "/_claim", {
@@ -125,8 +150,6 @@ test("two verified sign-ins read pending together and only one binds the owner",
           yield* Deferred.await(gate);
           return complete;
         });
-      const stale = yield* Effect.promise(() => store.head(firstOwnerKey));
-      if (!stale) return yield* Effect.die("expected a pending record");
       const first = yield* login({ jti: "one" });
       const second = yield* login({ jti: "two" });
       const race = yield* Effect.forEach(
@@ -175,12 +198,6 @@ test("two verified sign-ins read pending together and only one binds the owner",
         );
         expect(replay.reason).toBe("conflict");
       }
-      const lateRevocation = yield* Effect.promise(() =>
-        store.put(firstOwnerKey, "revoked", {
-          onlyIf: { etagMatches: stale.etag },
-        }),
-      );
-      expect(lateRevocation).toBeNull();
       const unauthenticated = yield* Effect.flip(
         claimFirstOwner(request("invalid")).pipe(Effect.provide(layer())),
       );
@@ -380,6 +397,7 @@ test("agreeing reservations cannot replace independent installed application evi
           ingress: { ...ingress, application },
         },
       });
+      const malformed = withApplication(undefined);
       for (const evidence of [
         empty,
         { ...complete, journal: { ...complete.journal, phase: "reserved" } },
@@ -388,7 +406,18 @@ test("agreeing reservations cannot replace independent installed application evi
           ...complete,
           access: { ...complete.access, ownerPrincipal: "user:replacement" },
         },
-        withApplication(undefined),
+        malformed,
+        {
+          ...complete,
+          resources: {
+            ...complete.resources,
+            ingress: {
+              plan: ingress.plan,
+              state: "complete",
+              policyDigest: ingress.policyDigest,
+            },
+          },
+        },
         withApplication({ ...ingress.application, host: "other.example.org" }),
         withApplication({ ...ingress.application, audience: "b".repeat(64) }),
         withApplication({
@@ -404,7 +433,9 @@ test("agreeing reservations cannot replace independent installed application evi
             ),
           ),
         );
-        expect(["unavailable", "conflict"]).toContain(refused.reason);
+        expect(refused.reason).toBe(
+          evidence === malformed ? "unavailable" : "conflict",
+        );
         expect(values.get(firstOwnerKey)).toBe(pending);
       }
       const unrelated = { ...reservation, plan: "e".repeat(64) };
@@ -422,32 +453,146 @@ test("agreeing reservations cannot replace independent installed application evi
     }),
   ));
 
-test("a conditional revocation winning the race leaves a revoked invitation", () =>
+test("only the first conditional transition wins when both read pending", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { store, login, layer, reservation, complete } = yield* bootstrap();
-      const pending = yield* Effect.promise(() => store.head(firstOwnerKey));
-      if (!pending) return yield* Effect.die("expected a pending record");
-      const revoked = yield* Schema.encodeEffect(
-        Schema.fromJsonString(Schema.Unknown),
-      )({ reservation, state: "revoked" });
-      const revoke = () =>
-        Effect.promise(async () => {
-          await store.put(firstOwnerKey, revoked, {
-            onlyIf: { etagMatches: pending.etag },
-          });
-          return complete;
-        });
-      for (const setup of [layer(store, reservation, revoke), layer()]) {
-        const refused = yield* Effect.flip(
-          claimFirstOwner(request(yield* login())).pipe(Effect.provide(setup)),
-        );
-        expect(refused.reason).toBe("conflict");
+      for (const winner of ["claimed", "revoked"] as const) {
+        const { store, values, login, layer, operator, reservation, complete } =
+          yield* bootstrap();
+        const claim = claimFirstOwner(request(yield* login()));
+        const revoke = revokeFirstOwnerInvitation;
+        // The loser is inspecting the installation after reading pending.
+        // Let the competitor commit before the loser can dispatch its write.
+        const inspectDuringRace = () =>
+          Effect.gen(function* () {
+            const outcome =
+              winner === "claimed"
+                ? yield* claim.pipe(Effect.provide(layer()))
+                : yield* revoke.pipe(Effect.provide(operator()));
+            expect(outcome).toBe(winner);
+            return complete;
+          }).pipe(Effect.orDie);
+        const loser =
+          winner === "claimed"
+            ? revoke.pipe(
+                Effect.provide(operator(store, reservation, inspectDuringRace)),
+              )
+            : claim.pipe(
+                Effect.provide(layer(store, reservation, inspectDuringRace)),
+              );
+        expect((yield* Effect.flip(loser)).reason).toBe("conflict");
         expect(yield* firstOwnerStatus.pipe(Effect.provide(layer()))).toBe(
-          "revoked",
+          winner,
         );
+        const bytes = values.get(firstOwnerKey);
+        const readOnly: Store = {
+          ...store,
+          put: () => Promise.reject(new Error("unexpected rewrite")),
+        };
+        expect(
+          (yield* Effect.flip(revoke.pipe(Effect.provide(operator(readOnly)))))
+            .reason,
+        ).toBe("conflict");
+        expect(
+          (yield* Effect.flip(claim.pipe(Effect.provide(layer(readOnly)))))
+            .reason,
+        ).toBe("conflict");
+        expect(values.get(firstOwnerKey)).toBe(bytes);
       }
     }),
+  ));
+
+test("operator revocation requires the matching open invitation and installed target", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { store, values, reservation, operator, pending } =
+        yield* TestClock.withLive(bootstrap());
+      const revoke = revokeFirstOwnerInvitation;
+      yield* TestClock.setTime((reservation.openedAt + 1) * 1000);
+      for (const setup of [
+        operator(store, { ...reservation, ownerPrincipal: "user:another" }),
+        operator(store, {
+          ...reservation,
+          expiresAt: reservation.expiresAt + 10,
+        }),
+        operator(store, reservation, () => Effect.succeed(empty)),
+      ]) {
+        expect(
+          (yield* Effect.flip(revoke.pipe(Effect.provide(setup)))).reason,
+        ).toBe("conflict");
+      }
+      for (const when of [reservation.openedAt - 1, reservation.expiresAt]) {
+        yield* TestClock.setTime(when * 1000);
+        expect(
+          (yield* Effect.flip(revoke.pipe(Effect.provide(operator())))).reason,
+        ).toBe("denied");
+        expect(values.get(firstOwnerKey)).toBe(pending);
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("a failed revocation readback leaves the operator to confirm state", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { store, operator, layer } = yield* bootstrap();
+      let reads = 0;
+      const interrupted: Store = {
+        ...store,
+        get: (key) =>
+          ++reads === 2
+            ? Promise.reject(new Error("lost readback"))
+            : store.get(key),
+      };
+      const failure = yield* Effect.flip(
+        revokeFirstOwnerInvitation.pipe(Effect.provide(operator(interrupted))),
+      );
+      expect(failure.reason).toBe("unavailable");
+      expect(yield* firstOwnerStatus.pipe(Effect.provide(layer()))).toBe(
+        "revoked",
+      );
+      expect(
+        (yield* Effect.flip(
+          revokeFirstOwnerInvitation.pipe(Effect.provide(operator())),
+        )).reason,
+      ).toBe("conflict");
+    }),
+  ));
+
+test("a backwards step during inspection cannot precede the signed not-before time", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const {
+        now,
+        login,
+        reservation,
+        values,
+        pending,
+        layer,
+        store,
+        complete,
+      } = yield* TestClock.withLive(bootstrap());
+      const jwt = yield* login({
+        auth_time: now - 30,
+        iat: now - 20,
+        nbf: now - 1,
+      });
+      for (const offset of [-2, -1]) {
+        yield* TestClock.setTime(now * 1000);
+        const rewind = () =>
+          TestClock.setTime((now + offset) * 1000).pipe(Effect.as(complete));
+        const result = yield* Effect.result(
+          claimFirstOwner(request(jwt)).pipe(
+            Effect.provide(layer(store, reservation, rewind)),
+          ),
+        );
+        if (offset === -2) {
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure")
+            expect(result.failure.reason).toBe("denied");
+          expect(values.get(firstOwnerKey)).toBe(pending);
+        } else expect(result._tag).toBe("Success");
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 test("check the invitation, assertion and sign-in again at the exact dispatch boundary", () =>

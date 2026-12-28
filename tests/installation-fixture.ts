@@ -1,5 +1,6 @@
 import { Effect, Layer } from "effect";
 
+import { hash } from "../src/hosts/import-site.ts";
 import {
   type InstallationPlan,
   type InstallationEvidence,
@@ -20,12 +21,15 @@ const zone = {
   active: true,
   authoritativeForHost: true,
 } as const;
+const provider = "example-idp";
+export const policyDigest = (id: string) =>
+  hash("allow verified human via " + id);
 const access = {
   account: target.account,
   owner: target.owner,
   issuer: "https://test.cloudflareaccess.com",
   ownerPrincipal: "user:owner",
-  intendedPolicyDigest: "d".repeat(64),
+  intendedPolicyDigest: policyDigest(provider),
   eligible: true,
 } as const;
 const resources = {
@@ -55,7 +59,7 @@ function inventory(plan: typeof InstallationPlan.Type) {
       application: {
         host: target.host,
         issuer: access.issuer,
-        provider: "example-idp",
+        provider,
         audience: "a".repeat(64),
       },
     },

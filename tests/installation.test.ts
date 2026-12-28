@@ -18,6 +18,7 @@ import {
   resources,
   empty,
   inventory,
+  policyDigest,
   reader,
 } from "./installation-fixture.ts";
 
@@ -95,6 +96,17 @@ test("new, interrupted and completed inspections match the launcher contract", (
         access: { ...access, ownerPrincipal: "user:owner-2" },
       };
       expect((yield* Effect.flip(inspect(reassigned))).reason).toBe("conflict");
+      const legacy = {
+        plan,
+        state: "complete",
+        policyDigest: access.intendedPolicyDigest,
+      };
+      expect(
+        (yield* inspect({
+          ...complete,
+          resources: { ...complete.resources, ingress: legacy },
+        })).state,
+      ).toBe("installed");
       const installed = yield* inspect(complete);
       expect(yield* encode(installed)).toEqual({
         ...target,
@@ -351,7 +363,10 @@ test("confirmation rechecks each immutable input and rejects stale plans", () =>
           target,
           {
             ...empty,
-            access: { ...access, intendedPolicyDigest: "f".repeat(64) },
+            access: {
+              ...access,
+              intendedPolicyDigest: policyDigest("other-provider"),
+            },
           },
           pin,
         ],

@@ -46,7 +46,11 @@ const fresh = (
 export const OwnerRecord = Schema.Union([
   Schema.Struct({
     reservation: OwnerReservation,
-    state: Schema.Literals(["pending", "revoked"]),
+    state: Schema.Literal("pending"),
+  }),
+  Schema.Struct({
+    reservation: OwnerReservation,
+    state: Schema.Literal("revoked"),
   }),
   Schema.Struct({
     reservation: OwnerReservation,
@@ -73,6 +77,7 @@ const claims = Schema.Struct({
   auth_time: authenticatedAt,
   iat: seconds,
   exp: seconds,
+  nbf: Schema.optionalKey(seconds),
   aud: Schema.Tuple([Policy.fields.audience]),
   common_name: Schema.optionalKey(Schema.Never),
   service_token_status: Schema.optionalKey(Schema.Never),
@@ -96,16 +101,23 @@ export class OwnerControl extends Context.Service<
     readonly verify: ReturnType<typeof verifier>;
   }
 >()("laranja/hosts/OwnerControl") {}
+
+// Supplied only in the operator process. Never install this service in the
+// claim handler or derive it from a visitor's request.
+export class InvitationOperator extends Context.Service<
+  InvitationOperator,
+  {
+    readonly reservation: typeof OwnerReservation.Encoded;
+    readonly store: Store;
+  }
+>()("laranja/hosts/InvitationOperator") {}
+
 export const firstOwnerKey = "installation/first-owner/v1";
 
-const context = Effect.gen(function* () {
-  const control = yield* OwnerControl;
-  const expected = yield* Schema.decodeEffect(OwnerReservation)(
-    control.reservation,
-    strict,
-  ).pipe(Effect.mapError(unavailable));
-  return { expected, control };
-});
+const reservationOf = (input: typeof OwnerReservation.Encoded) =>
+  Schema.decodeEffect(OwnerReservation)(input, strict).pipe(
+    Effect.mapError(unavailable),
+  );
 
 const read = Effect.fnUntraced(function* (store: Store) {
   const object = yield* Effect.tryPromise({
@@ -142,7 +154,8 @@ const inspect = Effect.fnUntraced(function* (
 });
 
 export const firstOwnerStatus = Effect.gen(function* () {
-  const { expected, control } = yield* context;
+  const control = yield* OwnerControl;
+  const expected = yield* reservationOf(control.reservation);
   const { saved } = yield* inspect(control.store, expected);
   if (saved.state === "pending") {
     const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
@@ -196,9 +209,61 @@ const authenticate = Effect.fnUntraced(function* (
   return proof;
 });
 
+// Only terminal decisions can replace a pending record. The time check
+// and conditional write use a single synchronous dispatch boundary.
+const commit = Effect.fnUntraced(function* (
+  store: Store,
+  etag: string,
+  decision: Exclude<typeof OwnerRecord.Type, { state: "pending" }>,
+  window: { readonly start: number; readonly end: number },
+) {
+  const clock = yield* Clock.Clock;
+  const bytes = yield* Schema.encodeEffect(codec)(decision).pipe(
+    Effect.mapError(unavailable),
+  );
+  if (new TextEncoder().encode(bytes).length > maxRecordBytes)
+    return yield* unavailable();
+  const expired = Symbol();
+  const result = yield* Effect.tryPromise({
+    try: () => {
+      const dispatch = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
+      if (!(dispatch >= window.start && dispatch < window.end))
+        return Promise.resolve(expired);
+      return store.put(firstOwnerKey, bytes, {
+        onlyIf: { etagMatches: etag },
+      });
+    },
+    catch: unavailable,
+  });
+  if (result === expired) return yield* denied();
+  if (result === null) return yield* conflict();
+  if (typeof result !== "object") return yield* unavailable();
+  const confirmed = yield* read(store);
+  if (!Schema.toEquivalence(OwnerRecord)(decision, confirmed.saved))
+    return yield* unavailable();
+});
+
+export const revokeFirstOwnerInvitation = Effect.gen(function* () {
+  const operator = yield* InvitationOperator;
+  const reservation = yield* reservationOf(operator.reservation);
+  const { saved, etag } = yield* inspect(operator.store, reservation);
+  if (saved.state !== "pending") return yield* conflict();
+  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  if (!(now >= reservation.openedAt && now < reservation.expiresAt))
+    return yield* denied();
+  yield* commit(
+    operator.store,
+    etag,
+    { reservation, state: "revoked" },
+    { start: now, end: reservation.expiresAt },
+  );
+  return "revoked" as const;
+});
+
 export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
   function* (request: Request) {
-    const { expected: reservation, control } = yield* context;
+    const control = yield* OwnerControl;
+    const reservation = yield* reservationOf(control.reservation);
     const proof = yield* authenticate(request, reservation, control.verify);
     const { saved, etag } = yield* inspect(control.store, reservation);
     if (saved.state !== "pending") return yield* conflict();
@@ -206,9 +271,10 @@ export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
     const now = yield* Schema.decodeEffect(boundAt)(
       Math.floor((yield* clock.currentTimeMillis) / 1000),
     ).pipe(Effect.mapError(unavailable));
+    const notBefore = Math.max(proof.iat, proof.nbf ?? proof.iat);
     if (
       proof.exp <= now ||
-      proof.iat > now ||
+      notBefore > now ||
       !fresh(reservation, proof.auth_time, now)
     )
       return yield* denied();
@@ -218,34 +284,14 @@ export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
       authenticatedAt: proof.auth_time,
       boundAt: now,
     } as const;
-    const bytes = yield* Schema.encodeEffect(codec)(claimed).pipe(
-      Effect.mapError(unavailable),
-    );
-    if (new TextEncoder().encode(bytes).length > maxRecordBytes)
-      return yield* unavailable();
     const deadline = Math.min(
       proof.exp,
       validUntil(reservation, proof.auth_time),
     );
-    const expired = Symbol();
-    const result = yield* Effect.tryPromise({
-      try: () => {
-        // No scheduling boundary between the last check and the conditional write.
-        const dispatch = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
-        if (!(dispatch >= now && dispatch < deadline))
-          return Promise.resolve(expired);
-        return control.store.put(firstOwnerKey, bytes, {
-          onlyIf: { etagMatches: etag },
-        });
-      },
-      catch: unavailable,
+    yield* commit(control.store, etag, claimed, {
+      start: Math.max(now, notBefore),
+      end: deadline,
     });
-    if (result === expired) return yield* denied();
-    if (result === null) return yield* conflict();
-    if (typeof result !== "object") return yield* unavailable();
-    const confirmed = yield* read(control.store);
-    if (!Schema.toEquivalence(OwnerRecord)(claimed, confirmed.saved))
-      return yield* unavailable();
-    return confirmed.saved.state;
+    return claimed.state;
   },
 );

@@ -71,7 +71,7 @@ const Ingress = Schema.Union([
     plan: Plan,
     state: Schema.Literal("complete"),
     policyDigest: AccessDigest,
-    application: InstallationApplication,
+    application: Schema.optionalKey(InstallationApplication),
   }),
 ]);
 const Gateway = Schema.Union([
@@ -163,8 +163,9 @@ function safeIngress({
   if (ingress?.state === "complete")
     return (
       ingress.policyDigest === access.intendedPolicyDigest &&
-      ingress.application.host === expected &&
-      ingress.application.issuer === access.issuer
+      (!ingress.application ||
+        (ingress.application.host === expected &&
+          ingress.application.issuer === access.issuer))
     );
   return gateway?.state !== "serving";
 }
@@ -244,7 +245,11 @@ export const installedOwner = Effect.fn("installation.installedOwner")(
   function* (input: unknown) {
     const { target, plan, state, evidence } = yield* inspect(input);
     const { ingress } = evidence.resources;
-    if (state !== "installed" || ingress?.state !== "complete")
+    if (
+      state !== "installed" ||
+      ingress?.state !== "complete" ||
+      !ingress.application
+    )
       return yield* refuse("conflict");
     const { issuer, provider, audience } = ingress.application;
     return {
