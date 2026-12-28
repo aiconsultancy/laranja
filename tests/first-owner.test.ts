@@ -90,15 +90,24 @@ const bootstrap = Effect.fnUntraced(function* () {
     );
   // A new service on each restart, backed by the same synthetic durable state.
   const journal = new Map([[firstOwnerKey, now - 3600]]);
+  let locked = false;
   const time = () =>
     Layer.succeed(
       InvitationTime,
       InvitationTime.of({
-        advance(observed) {
-          const prior = journal.get(firstOwnerKey);
-          if (prior === undefined || prior >= observed) return prior;
-          journal.set(firstOwnerKey, observed);
-          return journal.get(firstOwnerKey);
+        exclusive(run) {
+          if (locked) throw new Error("installation busy");
+          locked = true;
+          try {
+            return run((observed) => {
+              const prior = journal.get(firstOwnerKey);
+              if (prior === undefined || prior >= observed) return prior;
+              journal.set(firstOwnerKey, observed);
+              return journal.get(firstOwnerKey);
+            });
+          } finally {
+            locked = false;
+          }
         },
       }),
     );
@@ -136,6 +145,7 @@ const bootstrap = Effect.fnUntraced(function* () {
     store,
     values,
     journal,
+    locked: () => locked,
     pending,
     reservation,
     now,
@@ -633,11 +643,12 @@ test("a clock rewind during inspection is denied and the signed start is inclusi
 const at = (
   clock: Clock.Clock,
   verification: number,
-  dispatch = verification,
+  dispatch: number | (() => number) = verification,
 ) =>
   Effect.provideService(Clock.Clock, {
     currentTimeMillis: Effect.succeed(verification * 1000),
-    currentTimeMillisUnsafe: () => dispatch * 1000,
+    currentTimeMillisUnsafe: () =>
+      (typeof dispatch === "number" ? dispatch : dispatch()) * 1000,
     currentTimeNanos: clock.currentTimeNanos,
     currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
     monotonicTimeNanos: clock.monotonicTimeNanos,
@@ -691,7 +702,16 @@ test("expiry survives a clock rewind and a service restart with the same invitat
   Effect.runPromise(
     Effect.gen(function* () {
       const clock = yield* Clock.Clock;
-      for (const path of ["claim", "dispatch", "status", "revoke"] as const) {
+      for (const path of [
+        "claim",
+        "dispatch",
+        "status",
+        "revoke",
+        "revokeDispatch",
+        "slowClaim",
+        "slowRevoke",
+        "inventory",
+      ] as const) {
         const {
           now,
           login,
@@ -718,19 +738,41 @@ test("expiry survives a clock rewind and a service restart with the same invitat
         };
         const setup = layer(counted, expected);
         const claim = claimFirstOwner(request(jwt)).pipe(Effect.provide(setup));
+        const revoke = revokeFirstOwnerInvitation.pipe(
+          Effect.provide(operator(counted, expected)),
+        );
         const observed = {
           claim,
+          slowClaim: claim,
+          slowRevoke: revoke,
+          revokeDispatch: revoke,
+          inventory: firstOwnerStatus.pipe(
+            Effect.provide(
+              layer(counted, expected, () => Effect.succeed<unknown>(null)),
+            ),
+          ),
           dispatch: claim,
           status: firstOwnerStatus.pipe(Effect.provide(setup)),
-          revoke: revokeFirstOwnerInvitation.pipe(
-            Effect.provide(operator(counted, expected)),
-          ),
+          revoke,
         }[path];
-        const decision = path === "dispatch" ? now : expected.expiresAt;
+        const slow = path === "slowClaim" || path === "slowRevoke";
+        const decision =
+          path === "dispatch" || path === "revokeDispatch" || slow
+            ? now
+            : expected.expiresAt;
+        let samples = 0;
         const refusal = yield* Effect.flip(
-          observed.pipe(at(clock, decision, expected.expiresAt)),
+          observed.pipe(
+            at(clock, decision, () =>
+              slow && samples++ === 0
+                ? expected.expiresAt - 1
+                : expected.expiresAt,
+            ),
+          ),
         );
-        expect(refusal.reason).toBe("denied");
+        expect(refusal.reason).toBe(
+          path === "inventory" ? "unavailable" : "denied",
+        );
         expect(journal.get(firstOwnerKey)).toBe(expected.expiresAt);
         const restarted = layer(counted, expected);
         const replay = yield* Effect.flip(
@@ -740,6 +782,13 @@ test("expiry survives a clock rewind and a service restart with the same invitat
           ),
         );
         expect(replay.reason).toBe("denied");
+        const retried = yield* Effect.flip(
+          revokeFirstOwnerInvitation.pipe(
+            Effect.provide(operator(counted, expected)),
+            at(clock, now),
+          ),
+        );
+        expect(retried.reason).toBe("denied");
         expect(journal.get(firstOwnerKey)).toBe(expected.expiresAt);
         expect(writes).toBe(0);
         expect(values.get(firstOwnerKey)).toBe(pending);
@@ -795,6 +844,33 @@ test("revocation refuses expiry or rewind at dispatch without writing the invita
         expect(failure.reason).toBe("denied");
         expect(writes).toBe(0);
         expect(values.get(firstOwnerKey)).toBe(pending);
+      }
+    }),
+  ));
+
+test("dispatch holds the shared installation lock only until the store call returns", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const action of ["claim", "revoke"] as const) {
+        const { login, store, layer, operator, locked } = yield* bootstrap();
+        const tracked: Store = {
+          ...store,
+          put: (...args) => {
+            expect(locked()).toBe(true);
+            return store.put(...args).then((value) => {
+              expect(locked()).toBe(false);
+              return value;
+            });
+          },
+        };
+        if (action === "claim")
+          yield* claimFirstOwner(request(yield* login())).pipe(
+            Effect.provide(layer(tracked)),
+          );
+        else
+          yield* revokeFirstOwnerInvitation.pipe(
+            Effect.provide(operator(tracked)),
+          );
       }
     }),
   ));

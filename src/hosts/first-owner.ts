@@ -91,19 +91,22 @@ const unavailable = () => OwnerClaimError.make({ reason: "unavailable" });
 const conflict = () => OwnerClaimError.make({ reason: "conflict" });
 const denied = () => OwnerClaimError.make({ reason: "denied" });
 
+type Advance = (observed: number) => unknown;
+
 // Operator-owned, shared across processes for this installation. Atomically
 // retain and return the greatest observed Unix second, including after restart.
-// Missing or uncertain durable state must fail, never silently initialise.
+// Hold the installation lock through synchronous dispatch, never through
+// remote completion. Missing or uncertain durable state must fail.
 export class InvitationTime extends Context.Service<
   InvitationTime,
-  { readonly advance: (observed: number) => unknown }
+  { readonly exclusive: <A>(run: (advance: Advance) => A) => A }
 >()("laranja/hosts/InvitationTime") {}
 
 const isSecond = Schema.is(seconds);
-function observe(time: typeof InvitationTime.Service, milliseconds: number) {
+function observe(advance: Advance, milliseconds: number) {
   const now = Math.floor(milliseconds / 1000);
   if (!isSecond(now)) return unavailable();
-  const maximum = time.advance(now);
+  const maximum = advance(now);
   if (!isSecond(maximum) || maximum < now) return unavailable();
   return maximum > now ? denied() : now;
 }
@@ -112,7 +115,7 @@ const trustedNow = Effect.gen(function* () {
   const time = yield* InvitationTime;
   const milliseconds = yield* Clock.currentTimeMillis;
   const result = yield* Effect.try({
-    try: () => observe(time, milliseconds),
+    try: () => time.exclusive((advance) => observe(advance, milliseconds)),
     catch: unavailable,
   });
   return typeof result === "number" ? result : yield* result;
@@ -198,6 +201,7 @@ const inspect = Effect.fnUntraced(function* (
   return record;
 });
 
+// Trusted installer check only. This advances time even without a visitor.
 export const firstOwnerStatus = Effect.gen(function* () {
   const control = yield* OwnerControl;
   const expected = yield* reservationOf(control.reservation);
@@ -270,15 +274,25 @@ const commit = Effect.fnUntraced(function* (
   if (new TextEncoder().encode(bytes).length > maxRecordBytes)
     return yield* unavailable();
   const result = yield* Effect.tryPromise({
-    try: () => {
-      const dispatch = observe(time, clock.currentTimeMillisUnsafe());
-      if (typeof dispatch !== "number") return Promise.resolve(dispatch);
-      if (dispatch < window.start || dispatch >= window.end)
-        return Promise.resolve(denied());
-      return store.put(firstOwnerKey, bytes, {
-        onlyIf: { etagMatches: etag },
-      });
-    },
+    try: () =>
+      time.exclusive((advance) => {
+        const dispatch = observe(advance, clock.currentTimeMillisUnsafe());
+        if (typeof dispatch !== "number") return Promise.resolve(dispatch);
+        if (dispatch < window.start || dispatch >= window.end)
+          return Promise.resolve(denied());
+        // Durable advancement can be slow. A changed second needs a fresh
+        // attempt. Retain the later observation even when refusing dispatch.
+        const current = clock.currentTimeMillisUnsafe();
+        if (Math.floor(current / 1000) !== dispatch) {
+          const updated = observe(advance, current);
+          return Promise.resolve(
+            typeof updated === "number" ? denied() : updated,
+          );
+        }
+        return store.put(firstOwnerKey, bytes, {
+          onlyIf: { etagMatches: etag },
+        });
+      }),
     catch: unavailable,
   });
   if (Schema.is(OwnerClaimError)(result)) return yield* result;
