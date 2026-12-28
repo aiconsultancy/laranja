@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { Clock, Deferred, Effect, Fiber } from "effect";
@@ -43,7 +42,7 @@ for (const stopAfter of ["record-invite", "serve", "record-serve"])
               .reason,
           ).toBe("denied");
           expect(delayed.writes).toEqual([]);
-          using reopened = Database.deserialize(db.serialize());
+          using reopened = db.reopen();
           expect(load(reopened).control.invitation?.greatestSecond).toBe(
             InvitationWatermark.make(1_800_000_600),
           );
@@ -131,7 +130,7 @@ test("invalid seed seconds and overflowing expiry leave the reservation retryabl
       ).toBe("conflict");
       expect(stale.writes).toEqual([]);
       expect(load(db)).toEqual(prior);
-      using reopened = Database.deserialize(db.serialize());
+      using reopened = db.reopen();
       yield* clock.setTime(1_800_000_001_000);
       const resumed = operator(reopened);
       yield* run.pipe(Effect.provide(resumed.layer));
@@ -318,7 +317,7 @@ for (const [mode, trigger] of [
           ).toBe("evidence");
           expect(failed.writes).toEqual([]);
           expect(load(db)).toEqual(prior);
-          using restarted = Database.deserialize(db.serialize());
+          using restarted = db.reopen();
           restarted.run("DROP TRIGGER lose_time");
           yield* clock.setTime(1_800_000_001_000);
           const retry = operator(restarted);
@@ -444,7 +443,7 @@ for (const { failure, trigger, stopAfter = "record-invite", elapsed = 10 } of [
         expect(
           db.query("SELECT ready,seeded FROM dispatch_ready").get(),
         ).toEqual({ ready: 0, seeded: 1 });
-        using reopened = Database.deserialize(db.serialize());
+        using reopened = db.reopen();
         reopened.run("DROP TRIGGER lose_confirmation");
         yield* clock.setTime(1_800_000_001_000);
         const retry = operator(reopened);

@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { type Brand, Clock, Effect, Option, Schema } from "effect";
@@ -82,7 +81,7 @@ test("every lost reply resumes from a reopened operator journal without repeatin
         expect(
           (yield* Effect.flip(run.pipe(Effect.provide(first.layer)))).reason,
         ).toBe("evidence");
-        using reopened = Database.deserialize(db.serialize());
+        using reopened = db.reopen();
         const restart = operator(reopened);
         expect(yield* run.pipe(Effect.provide(restart.layer))).toMatchObject({
           ...target,
@@ -482,7 +481,7 @@ for (const [failure, checkpoint, trigger] of [
         expect(
           db.query("SELECT ready,seeded FROM dispatch_ready").get(),
         ).toEqual({ ready: 0, seeded: 0 });
-        using reopened = Database.deserialize(db.serialize());
+        using reopened = db.reopen();
         reopened.run("DROP TRIGGER alter_result");
         const retry = operator(reopened);
         expect(

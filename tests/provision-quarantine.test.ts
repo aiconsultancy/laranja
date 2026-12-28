@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { Clock, Effect } from "effect";
@@ -38,7 +37,7 @@ for (const [missing, update] of [
           db.run("UPDATE installation SET " + update);
           const prior = db.query("SELECT * FROM installation").get();
           yield* clock.setTime(1_799_999_900_000);
-          using restarted = Database.deserialize(db.serialize());
+          using restarted = db.reopen();
           const rejected = operator(restarted);
           expect(
             (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer))))
@@ -48,7 +47,7 @@ for (const [missing, update] of [
           expect(restarted.query("SELECT * FROM installation").get()).toEqual(
             prior,
           );
-          using frozen = Database.deserialize(restarted.serialize());
+          using frozen = restarted.reopen();
           expect(
             frozen.query("SELECT ready,seeded FROM dispatch_ready").get(),
           ).toEqual({ ready: 0, seeded: 1 });
@@ -95,15 +94,14 @@ for (const [failure, markerFault, freezeFault] of [
         const late = markerFault === abort || freezeFault === abort;
         if (!late) yield* losePair;
         const rejected = operator(db, late ? { afterPrepare: losePair } : {});
+        const reason = markerFault && freezeFault ? "reconcile" : "evidence";
         expect(
           (yield* Effect.flip(run.pipe(Effect.provide(rejected.layer)))).reason,
-        ).toBe("evidence");
+        ).toBe(reason);
         expect(rejected.writes).toEqual([]);
-        if (markerFault && freezeFault) {
+        if (reason === "reconcile")
           expect(() => db.query("SELECT 1").get()).toThrow();
-          return;
-        }
-        using reopened = Database.deserialize(db.serialize());
+        using reopened = db.reopen();
         reopened.run("DROP TRIGGER IF EXISTS stop_freeze");
         reopened.run("DROP TRIGGER IF EXISTS stop_marker");
         expect(
@@ -114,12 +112,13 @@ for (const [failure, markerFault, freezeFault] of [
         );
         save(reopened, original);
         expect(load(reopened)).toEqual(original);
-        const retry = operator(reopened);
+        using restored = reopened.reopen();
+        const retry = operator(restored);
         expect(
           (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
-        ).toBe("evidence");
+        ).toBe(reason);
         expect(retry.writes).toEqual([]);
-        expect(load(reopened)).toEqual(original);
+        expect(load(restored)).toEqual(original);
       }).pipe(Effect.scoped),
     ),
   );
@@ -137,3 +136,52 @@ test("a missing readiness row never authorises a fresh installation", () =>
       expect(writes).toEqual([]);
     }),
   ));
+
+for (const corrupt of ["truncated", "duplicate key"] as const)
+  test(
+    "raw " +
+      corrupt +
+      " JSON with a stored clock is quarantined before normalisation",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const clock = yield* TestClock.make();
+          yield* clock.setTime(1_800_000_000_000);
+          const run = provisionInstallation(target, yield* initial).pipe(
+            Effect.provideService(Clock.Clock, clock),
+          );
+          const held = operator(db, { stopAfter: "invite" });
+          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+          const original = load(db);
+          expect(original.control.invitation).not.toBeNull();
+          // Simulate out-of-band corruption that ordinary writes cannot commit.
+          db.run("PRAGMA ignore_check_constraints = ON");
+          db.run(
+            corrupt === "truncated"
+              ? "UPDATE installation SET data = substr(data,1,length(data)-1)"
+              : `UPDATE installation SET data = '{"control":null,' || substr(data,2)`,
+          );
+          db.run("PRAGMA ignore_check_constraints = OFF");
+          const refused = operator(db);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(refused.layer))))
+              .reason,
+          ).toBe("evidence");
+          expect(refused.writes).toEqual([]);
+          using reopened = db.reopen();
+          expect(reopened.query("SELECT id FROM quarantine").get()).toEqual({
+            id: 1,
+          });
+          expect(
+            reopened.query("SELECT ready,seeded FROM dispatch_ready").get(),
+          ).toEqual({ ready: 0, seeded: 1 });
+          save(reopened, original);
+          const retry = operator(reopened);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
+          ).toBe("evidence");
+          expect(retry.writes).toEqual([]);
+        }).pipe(Effect.scoped),
+      ),
+  );

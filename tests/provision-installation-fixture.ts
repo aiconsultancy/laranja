@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { ok, strictEqual } from "node:assert";
 
@@ -23,6 +22,7 @@ import {
   target,
   reader,
 } from "./installation-fixture.ts";
+import { InstallationJournal } from "./provision-journal.ts";
 
 export const initial = Effect.gen(function* () {
   const inspected = yield* inspectInstallation(target).pipe(
@@ -36,7 +36,25 @@ const Snapshot = Schema.Struct({
   inventory: InstallationEvidence,
   control: ProvisioningState,
 });
-const decode = Schema.decodeOption(Schema.fromJsonString(Snapshot), {
+const decode = Schema.decodeOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      inventory: Schema.Unknown,
+      control: Schema.Struct({
+        checkpoint: Schema.Unknown,
+        application: Schema.Unknown,
+        invitation: Schema.NullOr(
+          Schema.Struct({
+            reservation: Schema.Unknown,
+            record: Schema.Unknown,
+          }),
+        ),
+      }),
+    }),
+  ),
+  { onExcessProperty: "error" },
+);
+const checked = Schema.decodeUnknownOption(Snapshot, {
   onExcessProperty: "error",
 });
 const encode = Schema.encodeOption(Schema.fromJsonString(Schema.Unknown));
@@ -47,7 +65,10 @@ const timePath = "$.control.invitation.greatestSecond";
 // Seed or tamper in tests only. A prepared installation update cannot replace
 // the clock after seeding. Both fields share the same SQLite commit at seed.
 const seed = `UPDATE installation SET data = json_remove(?, '${timePath}'), greatest = ?`;
-export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
+export function save(
+  db: InstallationJournal,
+  snapshot: typeof Snapshot.Encoded,
+) {
   db.run(seed, [
     Option.getOrNull(encode(snapshot)),
     snapshot.control.invitation?.greatestSecond ?? null,
@@ -55,7 +76,7 @@ export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
 }
 // A committed seed mismatch requires reconciliation even if an apparently
 // valid pair reappears. Never clear this separate marker during provisioning.
-function quarantine(db: Database) {
+function quarantine(db: InstallationJournal) {
   // A local failure on one statement must not skip the other. Read both
   // stops back after both attempts, including silently ignored updates.
   const attempt = Option.liftThrowable((sql: string) => db.run(sql));
@@ -68,37 +89,50 @@ function quarantine(db: Database) {
   const frozen = confirm(
     "SELECT id FROM dispatch_ready WHERE id = 1 AND ready = 0",
   );
-  if (Option.isNone(marker) && Option.isNone(frozen)) db.close();
+  if (Option.isNone(marker) && Option.isNone(frozen)) db.retire();
 }
 
-export function load(db: Database) {
+// Read raw bytes before applying any SQLite JSON functions. Requiring the
+// compact encoded form also refuses duplicate keys and malformed numbers.
+function decodeStored(row: {
+  data: string;
+  greatest: number | null;
+  seeded: number | null;
+}) {
+  const raw = decode(row.data);
+  if (Option.isNone(raw) || Option.getOrNull(encode(raw.value)) !== row.data)
+    return Option.none();
+  const { inventory, control } = raw.value;
+  const { invitation } = control;
+  const seeded = invitation !== null;
+  if (row.seeded !== Number(seeded) || seeded !== (row.greatest !== null))
+    return Option.none();
+  return checked({
+    inventory,
+    control: {
+      ...control,
+      invitation: invitation && { ...invitation, greatestSecond: row.greatest },
+    },
+  });
+}
+export function load(db: InstallationJournal) {
   const row = db
     .query<
       { data: string; greatest: number | null; seeded: number | null },
       []
     >(
-      `SELECT greatest, (SELECT seeded FROM dispatch_ready WHERE id = 1) AS seeded,
-      CASE WHEN greatest IS NULL THEN data
-      ELSE json_set(data, '${timePath}', greatest) END AS data FROM installation`,
+      `SELECT data,greatest,(SELECT seeded FROM dispatch_ready WHERE id=1) AS seeded FROM installation`,
     )
     .get();
-  const result = decode(row?.data ?? "");
-  // A null invitation cannot absorb a nested clock. The independent journal
-  // also records whether the pair must exist, even before its checkpoint.
-  if (
-    Option.isNone(result) ||
-    (result.value.control.invitation?.greatestSecond ?? null) !==
-      row?.greatest ||
-    row.seeded !== Number(result.value.control.invitation !== null)
-  ) {
-    // A mismatch within a transaction rolls back with that write.
+  const result = row && decodeStored(row);
+  if (!result || Option.isNone(result)) {
     if (!db.inTransaction) quarantine(db);
     throw new Error("unconfirmed installation state");
   }
   return result.value;
 }
 export function fresh() {
-  const db = new Database();
+  const db = InstallationJournal.fresh();
   db.run(
     `CREATE TABLE installation (id INTEGER PRIMARY KEY CHECK(id = 1),
       data TEXT NOT NULL CHECK(json_type(data, '${timePath}') IS NULL), greatest INTEGER)`,
@@ -195,12 +229,11 @@ function change(
   }
 }
 
-const checked = Schema.decodeOption(Snapshot, { onExcessProperty: "error" });
 const encodeChecked = Schema.encodeOption(Schema.fromJsonString(Snapshot));
 
 // Prepare and validate every byte before the last clock check. Once a clock
 // exists, the prepared update preserves its live value inside SQLite.
-function prepare(db: Database, args: Apply, clock: Clock.Clock) {
+function prepare(db: InstallationJournal, args: Apply, clock: Clock.Clock) {
   const [, control] = args;
   const updated = checked(change(args, clock));
   strictEqual(updated._tag, "Some");
@@ -225,7 +258,8 @@ function prepare(db: Database, args: Apply, clock: Clock.Clock) {
 }
 
 // Keep the evidence of prior seeding even when a failure freezes dispatch.
-function checkReady(db: Database, expected: boolean) {
+function checkReady(db: InstallationJournal, expected: boolean) {
+  ok(db.admitted());
   const marker = db
     .query<{ ready: number }, []>(
       "SELECT ready FROM dispatch_ready WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM quarantine)",
@@ -234,7 +268,7 @@ function checkReady(db: Database, expected: boolean) {
   strictEqual(marker?.ready, Number(expected));
 }
 function advance(
-  db: Database,
+  db: InstallationJournal,
   expected: typeof Snapshot.Type,
   prior: typeof InvitationWatermark.Type,
   second: number,
@@ -256,7 +290,7 @@ function advance(
 }
 
 function verifyState(
-  db: Database,
+  db: InstallationJournal,
   expected: typeof Snapshot.Type,
   greatestSecond: typeof InvitationWatermark.Type | undefined,
 ) {
@@ -279,7 +313,7 @@ function verifyState(
 // A single connection and synchronous dispatch model one installation lock.
 // Commit each advance separately so even a failed mutation cannot undo it.
 function dispatch(
-  db: Database,
+  db: InstallationJournal,
   args: Apply,
   clock: Clock.Clock,
   measured: typeof pin,
@@ -339,7 +373,7 @@ function dispatch(
 }
 
 export function operator(
-  db: Database,
+  db: InstallationJournal,
   options: {
     readonly stopAfter?: string;
     readonly afterPrepare?: Effect.Effect<void>;
@@ -347,6 +381,10 @@ export function operator(
     readonly measure?: () => typeof pin;
   } = {},
 ) {
+  const failure = () =>
+    InstallationError.make({
+      reason: db.admitted() ? "evidence" : "reconcile",
+    });
   const writes: string[] = [];
   const release = options.release ?? { ...pin };
   const read = Effect.try({
@@ -355,7 +393,7 @@ export function operator(
       checkReady(db, true);
       return load(db);
     },
-    catch: () => InstallationError.make({ reason: "evidence" }),
+    catch: failure,
   });
   const layer = Layer.merge(
     Layer.succeed(
@@ -389,13 +427,13 @@ export function operator(
                 : write.resource;
             const prepared = yield* Effect.try({
               try: () => prepare(db, args, clock),
-              catch: () => InstallationError.make({ reason: "evidence" }),
+              catch: failure,
             });
             if (options.afterPrepare) yield* options.afterPrepare;
             const applied = yield* Effect.try({
               try: () =>
                 dispatch(db, args, clock, options.measure?.() ?? pin, prepared),
-              catch: () => InstallationError.make({ reason: "evidence" }),
+              catch: failure,
             });
             if (!applied) return "conflict" as const;
             writes.push(label);

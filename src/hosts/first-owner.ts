@@ -124,7 +124,9 @@ type Advance = (observed: number) => unknown;
 // Operator-owned, shared across processes for this installation. Atomically
 // retain and return the greatest observed Unix second, including after restart.
 // Hold the installation lock through synchronous dispatch, never through
-// remote completion. Run once or fail before entry. Each advance is durable
+// remote completion. Refuse entry during an installation freeze, quarantine
+// or loss of operator admission, even after the journal reports completion.
+// Run once or fail before entry. Each advance is durable
 // before returning even on a later throw. Never retry the callback or reset
 // missing or uncertain state.
 export class InvitationTime extends Context.Service<

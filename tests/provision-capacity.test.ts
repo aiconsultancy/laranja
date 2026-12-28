@@ -1,4 +1,3 @@
-import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
 
@@ -6,10 +5,14 @@ import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import {
+  InstallableOwnerRecord,
   OwnerRecord,
   type OwnerReservation,
 } from "../src/hosts/first-owner.ts";
-import { inspectInstallation } from "../src/hosts/installation.ts";
+import {
+  inspectInstallation,
+  maxOwnerProviderLength,
+} from "../src/hosts/installation.ts";
 import { provisionInstallation } from "../src/hosts/provision-installation.ts";
 import { empty, pin, reader, target } from "./installation-fixture.ts";
 import {
@@ -33,7 +36,10 @@ const claimed = (reservation: typeof OwnerReservation.Encoded) => ({
   boundAt: reservation.openedAt + 1,
 });
 
-const plan = Effect.fnUntraced(function* (db: Database, version: string) {
+const plan = Effect.fnUntraced(function* (
+  db: ReturnType<typeof fresh>,
+  version: string,
+) {
   const input = { ...target, version };
   const release = { ...pin, version };
   const inspection = yield* inspectInstallation(input).pipe(
@@ -61,24 +67,39 @@ test("seeding reserves space for the pending and claimed owner records at the 40
       yield* standard.run.pipe(at);
       const example = load(baseline).control.invitation;
       ok(example);
-      const room = 4096 - (yield* bytes(claimed(example.reservation)));
+      const largest = {
+        ...example.reservation,
+        provider: "x".repeat(maxOwnerProviderLength),
+      };
+      const room = 4096 - (yield* bytes(claimed(largest)));
       for (const extra of [0, 1, 100]) {
         using db = fresh();
         const version = target.version + "0".repeat(room + extra);
         const { run, writes } = yield* plan(db, version);
         const reservation = {
-          ...example.reservation,
+          ...largest,
           target: { ...target, version },
         };
         expect(yield* bytes(claimed(reservation))).toBe(4096 + extra);
         expect((yield* bytes({ reservation, state: "pending" })) <= 4096).toBe(
           extra !== 100,
         );
+        expect(
+          Schema.decodeOption(InstallableOwnerRecord)(claimed(reservation))
+            ._tag,
+        ).toBe(extra === 0 ? "Some" : "None");
+        expect(
+          Schema.decodeOption(InstallableOwnerRecord)({
+            state: "pending",
+            reservation,
+          })._tag,
+        ).toBe(extra === 0 ? "Some" : "None");
         if (extra > 0) {
-          expect((yield* Effect.flip(run.pipe(at))).reason).toBe("evidence");
-          expect(writes).not.toContain("invite");
+          expect((yield* Effect.flip(run.pipe(at))).reason).toBe("target");
+          expect(writes).toEqual([]);
           expect(load(db).control.invitation).toBeNull();
-          expect(load(db).inventory.resources.gateway?.state).toBe("staged");
+          expect(load(db).inventory.journal).toBeNull();
+          expect(load(db).inventory.resources.gateway).toBeNull();
           continue;
         }
         yield* run.pipe(at);
@@ -90,7 +111,7 @@ test("seeding reserves space for the pending and claimed owner records at the 40
           expiresAt: control.invitation.reservation.openedAt + 601,
         };
         const record = claimed(earlierPolicy);
-        expect(yield* bytes(record)).toBe(4096);
+        expect(yield* bytes(record)).toBeLessThanOrEqual(4096);
         save(db, {
           inventory,
           control: {

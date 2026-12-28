@@ -57,12 +57,14 @@ const Pin = Schema.Struct({ version, cliDigest: CliDigest });
 const AccessDigest = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{64}$/),
 ).pipe(Schema.brand("InstallationAccessDigest"));
+export const maxOwnerProviderLength = 128;
 export const InstallationApplication = Schema.Struct({
   host,
   issuer: Policy.fields.issuer,
   audience: Policy.fields.audience,
   provider: Schema.String.check(
-    Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/),
+    Schema.isMaxLength(maxOwnerProviderLength),
+    Schema.isPattern(/^[a-zA-Z0-9_-]+$/),
   ).pipe(Schema.brand("OwnerIdentityProviderId")),
 });
 const Ingress = Schema.Union([
@@ -133,6 +135,7 @@ export class InstallationError extends Schema.TaggedError<InstallationError>()(
       "target",
       "release",
       "evidence",
+      "reconcile",
       "conflict",
       "changed",
     ]),

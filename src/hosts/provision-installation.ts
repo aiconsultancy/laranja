@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Schema } from "effect";
+import { Clock, Context, Effect, Option, Schema } from "effect";
 
 import {
   InstallableOwnerRecord,
@@ -14,6 +14,7 @@ import {
   InstallationInspection,
   InstallationPlan,
   type InstallationTarget,
+  maxOwnerProviderLength,
 } from "./installation.ts";
 
 const resources = [
@@ -66,15 +67,17 @@ type Write =
 // as InvitationTime for greatestSecond. A concurrent advance conflicts.
 // Prepare the mutation and recheck all pins before calling ready once at
 // submission under the installation lock. Validate the seed against the
-// 600-second ceiling and recheck its opening second at dispatch. Submit
-// immediately on success. Preserve clock advances even on failure.
+// 600-second and 4,096-byte ceilings, including the claimed form. Recheck
+// the opening second at dispatch and submit immediately on success.
+// Preserve clock advances even on failure.
 // Establish a durable stop before every mutation and guarded clock sample.
 // A mutation and its verified result must commit together. Never expose
 // an unprotected route. Preserve the stop and any clock advances separately.
 // Keep a permanent seed marker outside the invitation and clock so joint
 // loss cannot reopen the window, including during operator reconciliation.
 // Quarantine confirmed seed loss until independent reconciliation. If a
-// durable stop cannot be verified, take the journal out of service.
+// durable stop cannot be verified, revoke independent startup admission
+// and return reconcile. Reopening the journal must not restore admission.
 // Both readers and InvitationTime.exclusive must refuse while frozen,
 // including after completion. Uncertain outcomes need reconciliation.
 export class InstallationOperator extends Context.Service<
@@ -93,6 +96,29 @@ export class InstallationOperator extends Context.Service<
     ) => Effect.Effect<"applied" | "conflict", InstallationError>;
   }
 >()("laranja/hosts/InstallationOperator") {}
+
+// Size only. The Access audience and provider are unknown until protection.
+// Allow the entire provider field and fixed-width audience and timestamps.
+// Never persist these placeholders or treat them as application evidence.
+const sizeRecord = Schema.decodeOption(InstallableOwnerRecord);
+function hasOwnerCapacity({ target, plan, evidence }: Inventory) {
+  const { issuer, ownerPrincipal } = evidence.access;
+  return Option.isSome(
+    sizeRecord({
+      state: "pending",
+      reservation: {
+        target,
+        plan,
+        issuer,
+        ownerPrincipal,
+        provider: "x".repeat(maxOwnerProviderLength),
+        audience: "0".repeat(64),
+        openedAt: 1_000_000_000,
+        expiresAt: 1_000_000_000 + maxInstallationInvitationSeconds,
+      },
+    }),
+  );
+}
 
 const sameApplication = Schema.toEquivalence(InstallationApplication);
 const sameReservation = Schema.toEquivalence(OwnerReservation);
@@ -244,6 +270,8 @@ export const provisionInstallation = Effect.fn("installation.provision")(
       if (!identityMatches(current, state)) return yield* conflict();
       const next = progress(current, state);
       if (!next || next.rank <= previous) return yield* conflict();
+      if (next.step === "reserve" && !hasOwnerCapacity(current))
+        return yield* InstallationError.make({ reason: "target" });
       const invitation = state.invitation;
       if (
         invitation &&
