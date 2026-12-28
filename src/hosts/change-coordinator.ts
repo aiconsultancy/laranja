@@ -199,6 +199,14 @@ function journalKey(
   ].join("/");
 }
 
+export function changeStreamId(
+  actor: Pick<ChangeAuthority, "issuer" | "audience">,
+  scope: typeof ChangeScope.Type,
+  changeId: typeof ChangeQuery.Type.changeId,
+) {
+  return ChangeStreamId.make(hash(journalKey(actor, scope, changeId)));
+}
+
 const reviewDigest = (actor: Actor, bytes: string) =>
   hash(actor.issuer + "\0" + actor.audience + "\0" + bytes);
 
@@ -221,7 +229,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     reportedBy,
     sequence,
     review: reviewDigest(actor, bytes),
-    streamId: hash(journalKey(actor, change.scope, change.changeId)),
+    streamId: changeStreamId(actor, change.scope, change.changeId),
     settings: {
       origin: "site-policy",
       environment: "preview",

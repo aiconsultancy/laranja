@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
 
 import { coordinateChange } from "../src/hosts/change-coordinator.ts";
 import {
   acceptedSettings,
   GitSettings,
   proposeSettings,
+  reviewSettingsPatch,
   SettingsPatch,
 } from "../src/hosts/git-settings.ts";
 import { ChangeDecision, SyncChange } from "../src/hosts/hosted-change.ts";
@@ -63,10 +65,16 @@ guidance: "Check navigation."
 warningHours: 4`;
 
 const signed = (jwt: string) => authorize(JSON.stringify(access), request(jwt));
-const reviewed = Effect.gen(function* () {
+const reviewed = Effect.fnUntraced(function* (text: string = yaml) {
   const author = yield* signed(owner);
-  const reviewer = yield* signed(yield* Effect.promise(() => sign("reviewer")));
-  const patch = yield* proposeSettings(host(state), request(), yaml);
+  const token = yield* Effect.promise(() => sign("reviewer"));
+  const reviewer = yield* signed(token);
+  const proposed = yield* proposeSettings(host(state), request(), text);
+  const patch = yield* reviewSettingsPatch(
+    host(state),
+    request(token),
+    proposed,
+  );
   const proposal = {
     changeId: "settings",
     version: 1,
@@ -94,6 +102,14 @@ const reviewed = Effect.gen(function* () {
           revision: head,
           source: { ...source, ref: "refs/heads/settings" },
           specification: patch.digest,
+        },
+        {
+          ...candidate,
+          candidateId: "other",
+          base,
+          revision: head,
+          source: { ...source, ref: "refs/heads/alternative" },
+          specification: "d".repeat(64),
         },
       ],
       legacyImports: [],
@@ -132,15 +148,13 @@ const reviewed = Effect.gen(function* () {
     base,
     head,
     path: "laranja.yaml",
-    yaml,
+    yaml: text,
     author: author.principal,
-    generation: pin.generation,
-    review: {
-      ...approval,
-      action: decision.action,
-      approvalStatus,
-      digest: pin.specification,
-    },
+    mode: "100644",
+    streamId: approved.streamId,
+    approvalSequence: approved.sequence,
+    pin,
+    review: approved,
   };
 });
 
@@ -148,7 +162,7 @@ test("a signed Git proposal shares the project plan but only the accepted revisi
   Effect.runPromise(
     Effect.gen(function* () {
       const { env, values } = fixture();
-      const accepted = yield* reviewed;
+      const accepted = yield* reviewed();
       const patch = yield* proposeSettings(host(state), request(), yaml);
       const wire = Schema.fromJsonString(SettingsPatch);
       expect(
@@ -171,7 +185,8 @@ test("a signed Git proposal shares the project plan but only the accepted revisi
         (yield* Effect.flip(acceptedSettings(host(state), request()))).phase,
       ).toBe("conflict");
       const reader = request(yield* Effect.promise(() => sign("reader")));
-      const get = acceptedSettings(host({ ...state, accepted }), reader);
+      const current = host({ ...state, accepted });
+      const get = acceptedSettings(current, reader);
       const result = yield* get;
       const codec = Schema.fromJsonString(GitSettings);
       expect(
@@ -186,13 +201,11 @@ test("a signed Git proposal shares the project plan but only the accepted revisi
       expect(yield* exportPreferences(result.effective)).toBe(
         yaml.replace("expected: 0", "expected: 1"),
       );
-      const { canEdit: _canEdit, ...prior } = result.effective;
-      const next = host({ ...state, base: result.head, prior });
       expect(
-        (yield* Effect.flip(proposeSettings(next, request(), yaml))).phase,
+        (yield* Effect.flip(proposeSettings(current, request(), yaml))).phase,
       ).toBe("conflict");
       const restore = yield* proposeSettings(
-        next,
+        current,
         request(),
         yaml
           .replace("expected: 0", "expected: 1")
@@ -200,7 +213,24 @@ test("a signed Git proposal shares the project plan but only the accepted revisi
           .replace("warningHours: 4", "warningHours: 2"),
       );
       expect(restore.base).toBe(result.head);
-      expect(restore.next.expected).toBe(prior.revision);
+      expect(restore.next.expected).toBe(result.effective.revision);
+      expect(yield* get).toEqual(result);
+      const review = request(yield* Effect.promise(() => sign("reviewer")));
+      expect(yield* reviewSettingsPatch(current, review, restore)).toEqual(
+        restore,
+      );
+      expect(
+        (yield* Effect.flip(reviewSettingsPatch(current, request(), restore)))
+          .phase,
+      ).toBe("access");
+      expect(
+        (yield* Effect.flip(
+          reviewSettingsPatch(current, review, {
+            ...restore,
+            digest: "c".repeat(64),
+          }),
+        )).phase,
+      ).toBe("conflict");
       expect(values.size).toBe(0);
     }),
   ));
@@ -213,7 +243,7 @@ test("a file cannot supply authority, bypass locks or target another revision", 
         yaml + "\nlocked: 0",
         yaml + "\nwarningHours: 0",
         yaml + "\n".repeat(65536),
-        { yaml, accepted: yield* reviewed },
+        { yaml, accepted: yield* reviewed() },
       ])
         expect(
           (yield* Effect.flip(proposeSettings(host(state), request(), input)))
@@ -268,7 +298,7 @@ test("a file cannot supply authority, bypass locks or target another revision", 
 test("reject a moved ref, changed file, altered plan or inconsistent protected-source evidence", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const accepted = yield* reviewed;
+      const accepted = yield* reviewed();
       const { review } = accepted;
       const changed = "c".repeat(40);
       for (const patch of [
@@ -278,9 +308,15 @@ test("reject a moved ref, changed file, altered plan or inconsistent protected-s
         { source: { ...source, ref: "refs/heads/other" } },
         { yaml: yaml + "\n" },
         { yaml: yaml.replace("Check", "Test") },
-        { generation: accepted.generation + 1 },
-        { review: { ...review, revision: changed } },
-        { review: { ...review, digest: "a".repeat(64) } },
+        { streamId: "e".repeat(64) },
+        { review: { ...review, streamId: "f".repeat(64) } },
+        {
+          review: {
+            ...review,
+            proposal: { ...review.proposal, changeId: "other" },
+          },
+        },
+        { review: { ...review, proposalDigest: "a".repeat(64) } },
       ]) {
         const current = host({ ...state, accepted: { ...accepted, ...patch } });
         expect(
@@ -304,22 +340,69 @@ test("reject a moved ref, changed file, altered plan or inconsistent protected-s
     }),
   ));
 
-test("recheck independent approval, both grants and the trusted snapshot at activation", () =>
+test("the approval event must match the exact Change stream and candidate even for a shared commit", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const accepted = yield* reviewed;
+      const accepted = yield* reviewed();
+      const { review, pin } = accepted;
+      const [row, sibling] = review.candidates;
+      const event = review.history?.[0];
+      if (!event || !sibling)
+        return yield* Effect.die("Missing comparison history");
+      expect(sibling.pin.revision).toBe(pin.revision);
+      expect(sibling.pin.generation).toBe(pin.generation);
+      const swapped = {
+        ...sibling,
+        approval: row.approval,
+        approvalStatus: row.approvalStatus,
+      };
+      for (const patch of [
+        { pin: sibling.pin, review: { ...review, candidates: [row, swapped] } },
+        { pin: { ...pin, specification: sibling.pin.specification } },
+        { approvalSequence: accepted.approvalSequence + 1 },
+        { review: { ...review, history: [] } },
+        { review: { ...review, candidates: [row, row] } },
+        ...[
+          { action: "select" },
+          { candidateId: sibling.pin.candidateId },
+          { generation: event.generation + 1 },
+          { reportedBy: event.by },
+          { by: accepted.author },
+        ].map((change) => ({
+          review: { ...review, history: [{ ...event, ...change }] },
+        })),
+        ...[
+          { approval: null },
+          { approvalStatus: "stale" },
+          { available: false },
+          { pin: { ...pin, root: "other" } },
+        ].map((change) => ({
+          review: { ...review, candidates: [{ ...row, ...change }] },
+        })),
+      ]) {
+        const current = host({ ...state, accepted: { ...accepted, ...patch } });
+        expect(
+          (yield* Effect.flip(acceptedSettings(current, request()))).phase,
+        ).toBe("evidence");
+      }
+    }),
+  ));
+
+test("recheck independent approval and grants without blaming a reader for invalid evidence", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const accepted = yield* reviewed();
       const { review, author } = accepted;
+      const by = review.candidates[0].approval?.by;
+      if (!by) return yield* Effect.die("Missing reviewer");
       const reader = request(yield* Effect.promise(() => sign("reader")));
       for (const change of [
-        { accepted: { ...accepted, review: { ...review, by: author } } },
-        { accepted: { ...accepted, author: review.by } },
-        { policy: { ...access, runner: review.by } },
+        { accepted: { ...accepted, author: by } },
+        { accepted: { ...accepted, yaml: "malformed" } },
+        { policy: { ...access, runner: by } },
         { policy: { ...access, verifiers: [author] } },
-        {
-          policy: { ...access, changeScope: { ...scope, projectId: "other" } },
-        },
         { locked: { ...state.locked, warningHours: true } },
-        ...[author, review.by].map((id) => ({
+        ...[author, by].map((id) => ({
           policy: {
             ...access,
             members: access.members.filter((m) => m.principal !== id),
@@ -330,28 +413,75 @@ test("recheck independent approval, both grants and the trusted snapshot at acti
           (yield* Effect.flip(
             acceptedSettings(host({ ...state, accepted, ...change }), reader),
           )).phase,
-        ).toBe("access");
-      for (const invalid of [
-        { ...review, action: "select" },
-        { ...review, approvalStatus: "stale" },
-        null,
+        ).toBe("evidence");
+      const unchanged = yield* reviewed(
+        yaml.replace("warningHours: 4", "warningHours: 2"),
+      );
+      const relocked = host({
+        ...state,
+        accepted: unchanged,
+        locked: { ...state.locked, warningHours: true },
+      });
+      expect(
+        (yield* Effect.flip(acceptedSettings(relocked, reader))).phase,
+      ).toBe("conflict");
+      const invalid = host({
+        ...state,
+        accepted,
+        policy: { ...access, changeScope: { ...scope, projectId: "other" } },
+      });
+      expect(
+        (yield* Effect.flip(acceptedSettings(invalid, reader))).phase,
+      ).toBe("access");
+      for (const change of [
+        { mode: "120000" },
+        { path: "settings/laranja.yaml" },
+        { unexpected: true },
+        { review: null },
       ]) {
-        const source = host({
+        const current = host({
           ...state,
-          accepted: { ...accepted, review: invalid },
+          accepted: { ...accepted, ...change },
         });
         expect(
-          (yield* Effect.flip(acceptedSettings(source, reader))).phase,
+          (yield* Effect.flip(acceptedSettings(current, reader))).phase,
         ).toBe("store");
       }
-      let reads = 0;
-      const race = {
-        current: () => (++reads === 1 ? { ...state, accepted } : state),
-        verify: authorize,
-      };
-      expect((yield* Effect.flip(acceptedSettings(race, reader))).phase).toBe(
-        "conflict",
-      );
-      expect(reads).toBe(2);
+    }),
+  ));
+
+test("a session or snapshot can expire during either read or proposal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const accepted = yield* reviewed();
+      for (const mode of ["read", "proposal"]) {
+        let reads = 0;
+        const race = {
+          current: () => (++reads === 1 ? { ...state, accepted } : state),
+          verify: authorize,
+        };
+        const run = (h: Parameters<typeof proposeSettings>[0]) =>
+          mode === "read"
+            ? acceptedSettings(h, request()).pipe(Effect.asVoid)
+            : proposeSettings(
+                h,
+                request(),
+                yaml.replace("expected: 0", "expected: 1"),
+              ).pipe(Effect.asVoid);
+        expect((yield* Effect.flip(run(race))).phase).toBe("conflict");
+        expect(reads).toBe(2);
+        const now = yield* Clock.currentTimeMillis;
+        const verify: typeof authorize = (raw, req) =>
+          authorize(raw, req).pipe(
+            Effect.tap(() => TestClock.adjust("2 hours")),
+          );
+        const expired = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          return yield* Effect.flip(
+            run({ ...host({ ...state, accepted }), verify }),
+          );
+        }).pipe(Effect.provide(TestClock.layer()));
+        expect(expired.phase).toBe("access");
+      }
     }),
   ));
