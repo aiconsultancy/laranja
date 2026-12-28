@@ -5,6 +5,7 @@ import { changeAuthority } from "../../src/hosts/access.ts";
 import { Principal } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
+  alreadyLive,
   Change,
   type Environment,
   isRollback,
@@ -332,8 +333,11 @@ export function unobserved(kv: Reader, target: typeof Target.Type) {
   );
 }
 
-type Open = Exclude<typeof Environment.definition.state.Type, { _tag: "idle" }>;
-type Phase = Open | { _tag: "settled"; observer: typeof Principal.Type };
+type State = typeof Environment.definition.state.Type;
+type Open = Exclude<State, { _tag: "idle" }>;
+type Phase =
+  | Open
+  | { _tag: "settled"; observer: typeof Principal.Type; state: State };
 
 function participant(
   kv: Reader,
@@ -382,10 +386,12 @@ function promotionWindow(
     return;
   if (phase._tag === "settled") {
     if (phase.observer === actor || phase.observer === proof.verifier) return;
+    // Failure leaves the previous verified site in place.
+    if (phase.state.failed && alreadyLive(phase.state, base.plan)) return;
   } else if (
     phase.requester !== actor ||
     phase.verifier !== proof.verifier ||
-    (phase.liveEvidence && phase.live === base.plan.release)
+    alreadyLive(phase, base.plan)
   )
     return;
   const through = Math.min(expires, delegation?.expires ?? expires) - 1;
@@ -443,7 +449,21 @@ function rollbackWindow(
       phase.verifier !== action.proof.verifier
     )
       return;
-  } else if (phase.observer === action.proof.verifier) return;
+  } else {
+    if (phase.observer === action.proof.verifier) return;
+    // A failed rollback preserves both candidates but overwrites the
+    // prior failure flag. Either legal predecessor must admit this plan.
+    const { failed, ...retained } = phase.state;
+    if (failed) {
+      const idle = { ...retained, _tag: "idle" } as const;
+      const candidates = [
+        rollbackPlan(idle),
+        rollbackPlan({ ...idle, failed: true }),
+      ];
+      if (!candidates.some((plan) => plan && samePlan(plan, target.plan)))
+        return;
+    }
+  }
   return Math.min(entry.authority.expires - 1, recovery?.recordedAt ?? through);
 }
 
@@ -536,6 +556,7 @@ export function inspectedObservation(
   since: number,
   reconciled: number,
   now: number,
+  state: State,
 ) {
   const history = reportHistory(kv, target);
   if (!history) return;
@@ -553,7 +574,7 @@ export function inspectedObservation(
   const activatedBy = admissionWindow(
     kv,
     target,
-    { _tag: "settled", observer: first.observer },
+    { _tag: "settled", observer: first.observer, state },
     since,
   );
   if (activatedBy === undefined) return;

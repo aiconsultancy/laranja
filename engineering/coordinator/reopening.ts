@@ -56,6 +56,7 @@ const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
 export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
   execution: Approval | undefined,
+  sourceVersion: string,
   now: number,
   earliest: number = execution?.approvedAt ?? 0,
 ) {
@@ -108,7 +109,14 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   }
   if (!attempts) return { _tag: "NoRecord" } as const;
   const { fence, approvals } = attempts;
-  if (!fence || !approvals.length || !approvals.every(matches))
+  // The staged version still held the pilot pointer. Pause had to replace
+  // that object before any Restore attempt could target its fence.
+  if (
+    !fence ||
+    fence === sourceVersion ||
+    !approvals.length ||
+    !approvals.every(matches)
+  )
     return yield* Effect.fail(conflict());
   const stamps = approvals.map(stampOf);
   if (new Set(stamps).size !== stamps.length)

@@ -310,6 +310,11 @@ inspection. Confirm each nominated operator can sign in as a direct Admin.
 Losing that login or grant removes access to that operator’s receipts.
 A backup approver cannot take over inspection.
 
+Count distinct executed Import orders before Pause. Inspection can check
+64 executions and the coordinator keeps them permanently. At most 61 Import
+digests leave room for Pause, Activate and Restore. If the count is higher
+or uncertain, keep the pilot in control and escalate without deleting records.
+
 Choose and rehearse a tool that sends `If-Match` for conditional
 writes. Retain the exact bytes and digest of each order before replacing it,
 including any backup orders. Save the R2 `release` bytes, version, ETag and

@@ -17,6 +17,7 @@ import {
 } from "./approval-site-fixture.ts";
 import { committedApprovals, validDecision } from "./handover-approval.ts";
 import { transitionReceipts, type InspectionStore } from "./handover.ts";
+import { sha256 } from "./proof.ts";
 import { reopeningRecord } from "./reopening.ts";
 import {
   agent,
@@ -140,6 +141,46 @@ test(
 );
 
 test(
+  "the signed inspection copy must have been eligible for approval even when its digest agrees",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        const pin = yield* site.run(pause, site.paused);
+        yield* site.pinReceipt(pause);
+        const before = yield* site.snapshot;
+        const saved = yield* decodeRecord(execution(before, pin));
+        const key = scope + "/handover-receipt";
+        const control = yield* host.control;
+        const item = yield* Effect.promise(() => control.get(key));
+        if (!item) return yield* Effect.die("Missing inspection order");
+        const text = yield* Effect.promise(() => item.text());
+        for (const raw of [
+          text + "\n",
+          '{"operator":"user:other",' + text.slice(1),
+        ]) {
+          const digest = yield* sha256(raw);
+          const changed = { ...saved, digest };
+          yield* Effect.promise(() => control.put(key, raw));
+          yield* site.loadSnapshot({
+            ...before.storage,
+            ["handover:approval:" + pin]: undefined,
+            ["handover:execution:" + pin]: undefined,
+            ["handover:approval:" + digest]: changed,
+            ["handover:execution:" + digest]: changed,
+          });
+          const initial = yield* site.snapshot;
+          const response = yield* site.readReceipt(operator, digest);
+          expect(response.status).toBe(409);
+          expect(yield* Effect.promise(() => response.text())).toBe("");
+          expect(yield* site.snapshot).toEqual(initial);
+        }
+      }),
+    ),
+  30_000,
+);
+
+test(
   "a contradictory gate, malformed attempt or unrelated confirmation cannot prove Restore",
   () =>
     drill((site) =>
@@ -170,7 +211,7 @@ test(
         const now = approval.approvedAt + 1;
         const refused = Effect.gen(function* () {
           const error = yield* Effect.flip(
-            reopeningRecord(records, approval, now),
+            reopeningRecord(records, approval, site.firstVersion, now),
           );
           expect(error.status).toBe(409);
         });
@@ -228,9 +269,10 @@ test(
           fence: "v",
           approvals: [first, { ...first, approvedAt: first.approvedAt + 1 }],
         });
-        expect((yield* reopeningRecord(records, approval, now))?._tag).toBe(
-          "Superseded",
-        );
+        expect(
+          (yield* reopeningRecord(records, approval, site.firstVersion, now))
+            ?._tag,
+        ).toBe("Superseded");
       }),
     ),
   30_000,
@@ -264,7 +306,7 @@ test(
         const attempts = "handover:reopening-attempts";
         const refused = Effect.gen(function* () {
           const error = yield* Effect.flip(
-            reopeningRecord(records, committed, now),
+            reopeningRecord(records, committed, site.firstVersion, now),
           );
           expect(error.status).toBe(409);
         });
@@ -352,12 +394,16 @@ test(
         }
         records.set(confirm, committed);
         expect(
-          (yield* Effect.flip(reopeningRecord(records, undefined, now))).status,
+          (yield* Effect.flip(
+            reopeningRecord(records, undefined, site.firstVersion, now),
+          )).status,
         ).toBe(409);
         records.delete(confirm);
         records.set(attempts, { fence: "v", approvals: [committed] });
         expect(
-          (yield* Effect.flip(reopeningRecord(records, undefined, now))).status,
+          (yield* Effect.flip(
+            reopeningRecord(records, undefined, site.firstVersion, now),
+          )).status,
         ).toBe(409);
         records.delete(attempts);
         records.set(attempts, { fence: "v", approvals: [winning, winning] });
@@ -481,6 +527,16 @@ test(
             stamps: [pin + ":" + committed.approvedAt],
           },
         });
+        for (const history of [{}, { [importKey]: undefined }]) {
+          yield* refused({
+            ...history,
+            [confirm]: undefined,
+            "handover:reopening-attempts": {
+              fence: source.version,
+              approvals: [committed],
+            },
+          });
+        }
         const noAttempt = yield* read({ [confirm]: undefined }, 200);
         expect(
           yield* Effect.promise<unknown>(() => noAttempt.json()),

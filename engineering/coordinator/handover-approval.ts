@@ -221,6 +221,10 @@ export const checkedOrder = Effect.fnUntraced(function* (
   if (session.principal !== nominee) return yield* Effect.fail(deny());
   if (digest !== (yield* sha256(record.text).pipe(Effect.mapError(conflict))))
     return yield* Effect.fail(conflict());
+  // An inspection copy must have been eligible for the original approval.
+  // Import status still accepts orders from before approvals existed.
+  if (party === "reader" && record.text !== (yield* canonical(record.text)))
+    return yield* Effect.fail(conflict());
   const recheck = Effect.gen(function* () {
     if (
       (yield* controlRecord(bindings.CONTROL, orderKey)).version !==

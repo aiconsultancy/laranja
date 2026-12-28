@@ -253,6 +253,9 @@ function switchTimes(
   const state = kv.get("state");
   if (
     !Schema.is(Environment.definition.state)(state) ||
+    (original.plan.evidence && !state.liveEvidence) ||
+    (state.previous &&
+      (!state.liveEvidence || state.previous.release === state.live)) ||
     applied.scope !== original.scope ||
     applied.generation < original.generation
   )
@@ -285,7 +288,14 @@ function switchTimes(
   const reconciled = reconciliation(kv, applied, since, now);
   if (reconciled === undefined) return undefined;
   if (acknowledged) return { activatedBy: through, restoreAfter: 0 };
-  const report = inspectedObservation(kv, applied, since, reconciled, now);
+  const report = inspectedObservation(
+    kv,
+    applied,
+    since,
+    reconciled,
+    now,
+    state,
+  );
   if (
     !report ||
     report.healthy !== !state.failed ||
@@ -307,10 +317,10 @@ function switchTimes(
   // predecessors require a separate release history review.
   if (!report.healthy) return report;
   if (isRollback(applied.plan)) return state.previous ? undefined : report;
-  if (applied.generation !== original.generation + 1) return report;
+  if (applied.generation !== original.generation + 1)
+    return original.plan.evidence && !state.previous ? undefined : report;
   if (!original.plan.evidence) return state.previous ? undefined : report;
-  return applied.plan.release !== original.plan.release &&
-    state.previous?.release === original.plan.release &&
+  return state.previous?.release === original.plan.release &&
     state.previous.evidence === original.plan.evidence
     ? report
     : undefined;
@@ -387,6 +397,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const result = yield* reopeningRecord(
     kv,
     transitions.get("Restore")?.approval,
+    source.version,
     now,
     earliest,
   );

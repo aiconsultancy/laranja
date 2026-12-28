@@ -30,7 +30,12 @@ import { Target } from "./delivery.ts";
 import { Environment } from "./environment.ts";
 import { approvalKey } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
-import { Authority, JournalEntry } from "./journal.ts";
+import {
+  Authority,
+  JournalEntry,
+  RollbackRecoveryReceipt,
+  rollbackRecoveryKey,
+} from "./journal.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
 import {
   agent,
@@ -489,6 +494,15 @@ test(
           plan: { ...applied.plan, id: applied.plan.evidence },
         });
         yield* send(operator, "Rollback", rollback);
+        const waiting = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...waiting,
+          ["admit:" + rollback.operation]: undefined,
+        });
+        const invalid = yield* site.readReceipt(operator, active);
+        expect(invalid.status).toBe(409);
+        expect(yield* Effect.promise(() => invalid.text())).toBe("");
+        yield* site.loadSnapshot(waiting);
         const restored = yield* Schema.decodeEffect(Target)({
           ...rollback,
           generation: live.generation + 1,
@@ -513,7 +527,15 @@ test(
         yield* site.configure(site.staffed);
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const { storage } = yield* site.snapshot;
+        const recoveryKey = rollbackRecoveryKey(restored);
+        const recovery = yield* Schema.decodeUnknownEffect(
+          RollbackRecoveryReceipt,
+        )(storage[recoveryKey]);
+        const acknowledged = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          storage["appliedAt"],
+        );
         for (const patch of [
+          { [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 } },
           { ["admit:" + restored.operation]: undefined },
           ...(yield* changedProofs(storage, restored)),
         ]) {

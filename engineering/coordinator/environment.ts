@@ -156,6 +156,10 @@ export class Change extends Command("Change", {
   },
 }) {}
 
+export function alreadyLive(state: typeof State.Type, plan: typeof Plan.Type) {
+  return state.liveEvidence !== undefined && state.live === plan.release;
+}
+
 function reserve(
   state: typeof State.Type,
   command: Change,
@@ -174,7 +178,7 @@ function reserve(
     if (!promotionProof(plan, proof, state.generation))
       return Denied.make({ reason: "drift" });
     if (proof.verifier === actor) return Denied.make({ reason: "self" });
-    if (state.liveEvidence && state.live === plan.release)
+    if (alreadyLive(state, plan))
       return Denied.make({ reason: "already-current" });
   } else if (plan.kind === "static" || proof)
     return Denied.make({ reason: "denied" });

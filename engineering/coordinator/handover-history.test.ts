@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
+import { Generation } from "../../src/release/index.ts";
 import {
   activate,
   covered,
@@ -12,10 +13,19 @@ import {
   pause,
   restore,
 } from "./approval-site-fixture.ts";
+import { Target } from "./delivery.ts";
 import { Environment } from "./environment.ts";
 import { type HandoverApproval } from "./handover-approval.ts";
 import { JournalEntry, RecoveryReceipt } from "./journal.ts";
-import { human as operator, observer, scope } from "./signed-fixture.ts";
+import {
+  access,
+  agent,
+  reviewer,
+  runner,
+  human as operator,
+  observer,
+  scope,
+} from "./signed-fixture.ts";
 
 type Approval = typeof HandoverApproval.Type;
 const at = (approval: Approval, approvedAt: number, expires: number) => ({
@@ -226,6 +236,51 @@ test(
           authority: { ...entry.authority, expires: admission.approvedAt },
         };
         const before = { applied: site.applied, appliedAt: undefined };
+        const requestKey = "admit:" + live.operation;
+        const approveKey = "Approve:" + live.operation;
+        const decode = Schema.decodeUnknownEffect(JournalEntry);
+        const request = yield* decode(storage[requestKey]);
+        const approval = yield* decode(storage[approveKey]);
+        const base = yield* Schema.decodeEffect(
+          Environment.definition.state.cases.reserved,
+        )({
+          ...executing,
+          _tag: "reserved",
+          generation: site.applied.generation,
+        });
+        const reserved = {
+          ...before,
+          [start]: undefined,
+          [approveKey]: undefined,
+          state: base,
+        };
+        const approved = {
+          ...before,
+          [start]: undefined,
+          state: { ...base, _tag: "approved", approver: executing.approver },
+        };
+        yield* check({ ...reserved, [approveKey]: approval });
+        yield* check({
+          ...approved,
+          [approveKey]: {
+            ...approval,
+            authority: { ...approval.authority, policyVersion: "other" },
+          },
+        });
+        for (const phase of [reserved, approved]) {
+          yield* check(phase, 200);
+          yield* check({
+            ...phase,
+            [requestKey]: {
+              ...request,
+              authority: {
+                ...request.authority,
+                expires: admission.approvedAt,
+              },
+            },
+          });
+          yield* check({ ...phase, ["Cancel:" + live.operation]: {} });
+        }
         for (const stage of [before, { ...before, pending: live }, {}]) {
           yield* check(stage, 200);
           for (const patch of [
@@ -270,6 +325,82 @@ test(
           healthy: true,
         });
         yield* send(observer, "Observe", live);
+      }),
+    ),
+  30_000,
+);
+
+test.each(["failed promotion", "healthy promotion", "failed rollback"])(
+  "after a failed cutover, a %s must agree with the retained site",
+  (scenario) =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const observe = Effect.fnUntraced(function* (
+          target: typeof Target.Type,
+          healthy: boolean,
+        ) {
+          yield* site.put(scope + "/observation", {
+            observer,
+            target,
+            healthy,
+            observedAt: yield* Clock.currentTimeMillis,
+          });
+          yield* send(observer, "Observe", target);
+        });
+        yield* observe(live, false);
+        const rollback = scenario === "failed rollback";
+        const { plan } = site.applied;
+        if (!plan.evidence)
+          return yield* Effect.die("Missing imported evidence");
+        const next = rollback
+          ? yield* Schema.decodeEffect(Target)({
+              scope,
+              operation: "recover",
+              generation: live.generation,
+              plan: { ...plan, id: plan.evidence },
+            })
+          : (yield* access(
+              host,
+              keys,
+              Generation.make(live.generation),
+              Target.fields.operation.make("retry"),
+            )).target;
+        if (rollback) {
+          yield* send(operator, "Rollback", next);
+        } else {
+          yield* send(agent, "Request", next);
+          yield* send(reviewer, "Approve", next);
+          yield* send(runner, "Start", next);
+        }
+        yield* send(rollback ? operator : runner, "Deliver", next);
+        const applied = yield* Schema.decodeEffect(Target)({
+          ...next,
+          generation: next.generation + 1,
+        });
+        const healthy = scenario === "healthy promotion";
+        yield* observe(applied, healthy);
+        const { storage } = yield* site.snapshot;
+        const state = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.idle,
+        )(storage["state"]);
+        const changed = healthy
+          ? {
+              previous: {
+                release: applied.plan.release,
+                evidence: applied.plan.evidence,
+              },
+            }
+          : { live: rollback ? live.plan.release : applied.plan.release };
+        yield* site.loadSnapshot({
+          ...storage,
+          state: { ...state, ...changed },
+        });
+        const initial = yield* site.snapshot;
+        const denied = yield* site.readReceipt(operator, active);
+        expect(denied.status).toBe(409);
+        expect(yield* Effect.promise(() => denied.text())).toBe("");
+        expect(yield* site.snapshot).toEqual(initial);
       }),
     ),
   30_000,
