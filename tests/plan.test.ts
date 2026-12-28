@@ -357,6 +357,7 @@ test("opt-in discovery reports only known script names from committed regular fi
           head,
           root: "web",
           manager: "bun",
+          confirmedOutput: "dist",
           images: ["registry.example.org/web@sha256:" + "a".repeat(64)],
           test: {
             required: true,
@@ -537,5 +538,51 @@ test("an adjacent package cannot override Worker discovery or a conflicting mana
         },
       ],
     });
+  });
+});
+
+test("a Vite script alone cannot confirm dist when committed configuration changes the output", () => {
+  checkout((cwd, commit) => {
+    writeFileSync(
+      join(cwd, "web/package.json"),
+      JSON.stringify({
+        scripts: { build: "vite build", test: "unit" },
+        devDependencies: { vite: "1.0.0" },
+        packageManager: "bun@1.5.0",
+      }),
+    );
+    writeFileSync(
+      join(cwd, "web/vite.config.ts"),
+      'export default { build: { outDir: "custom" } }',
+    );
+    writeFileSync(join(cwd, "bun.lock"), "");
+    const head = commit();
+    const result = cli(cwd, "plan", "--detect", "--json");
+    expect(result.exitCode).toBe(0);
+    const discovery = Schema.decodeSync(Schema.fromJsonString(DetectedPlan))(
+      result.stdout.toString(),
+    );
+    const catalog = {
+      head,
+      root: "web",
+      manager: "bun",
+      images: ["registry.example.org/web@sha256:" + "a".repeat(64)],
+      test: { required: true, approved: [{ command: "unit", report: null }] },
+      previewSmoke: { required: false, approved: [] },
+      healthySeconds: 30,
+    };
+    expect(Effect.runSync(planManaged(discovery, catalog))).toMatchObject({
+      status: "review",
+      reasons: ["output"],
+    });
+    expect(
+      Effect.runSync(
+        planManaged(discovery, catalog, {
+          head,
+          root: "web",
+          confirmedOutput: "dist",
+        }).pipe(Effect.flip),
+      ).phase,
+    ).toBe("arguments");
   });
 });

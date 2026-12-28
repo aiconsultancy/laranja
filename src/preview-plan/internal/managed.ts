@@ -66,6 +66,7 @@ const target = { head: Revision, root: ServiceRoot };
 export const ManagedCatalog = Schema.Struct({
   ...target,
   manager: Manager,
+  confirmedOutput: Schema.optionalKey(Schema.Literal("dist")),
   images: Schema.Array(image).check(Schema.isMaxLength(32)),
   test: Policy,
   previewSmoke: Policy,
@@ -87,7 +88,7 @@ const plannedCheck = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("skipped"),
     required: Schema.Literal(false),
-    reason: Schema.Literal("optional-unconfigured"),
+    reason: Schema.Literals(["optional-unconfigured", "optional-unselected"]),
   }),
 ]);
 const common = { advisory: Schema.Literal(true), ...target };
@@ -168,7 +169,9 @@ function planCheck(
   return {
     status: "skipped",
     required: false,
-    reason: "optional-unconfigured",
+    reason: policy.approved.length
+      ? "optional-unselected"
+      : "optional-unconfigured",
   };
 }
 
@@ -178,8 +181,7 @@ function setupIssues(
 ) {
   const { setup } = row;
   const reasons = new Set<(typeof Review.Type.reasons)[number]>(setup.review);
-  if (row.action === "review") return reasons.add("root-changed");
-  if (row.kind !== "package") return reasons.add("package-only");
+
   if (setup.framework !== "vite") reasons.add("framework");
   if (setup.manager !== manager) reasons.add("package-manager");
   if (!setup.build) reasons.add("build-script");
@@ -226,6 +228,21 @@ export const planManaged = Effect.fn("preview-plan.managed")(function* (
   return recipe(row, catalog, selected);
 });
 
+function discoveryHold(
+  row: (typeof DetectedPlan.Type.services)[number],
+): typeof Review.Type.reasons | undefined {
+  if (row.action === "review") return ["root-changed"];
+  if (row.kind !== "package") return ["package-only"];
+  return row.setup.review.some(
+    (reason) =>
+      reason === "package-limit" ||
+      reason === "package-unreadable" ||
+      reason === "package-invalid",
+  )
+    ? row.setup.review
+    : undefined;
+}
+
 function recipe(
   row: (typeof DetectedPlan.Type.services)[number],
   catalog: typeof ManagedCatalog.Type,
@@ -236,6 +253,8 @@ function recipe(
     root: catalog.root,
     head: catalog.head,
   } as const;
+  const held = discoveryHold(row);
+  if (held) return Review.make({ ...context, status: "review", reasons: held });
   const runner = selected.image ?? catalog.images[0];
   const test = planCheck(
     catalog.test,
@@ -249,6 +268,7 @@ function recipe(
   );
   const reasons = setupIssues(row, catalog.manager);
   if (!row.setup.test && test) reasons.delete("test-script");
+  if (!catalog.confirmedOutput) reasons.add("output");
   if (!runner) reasons.add("runner-image");
   if (!test) reasons.add("test");
   if (!smoke) reasons.add("preview-smoke");

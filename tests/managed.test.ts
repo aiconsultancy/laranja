@@ -53,6 +53,7 @@ const browser = { command: "browser", report: "playwright-report/index.html" };
 const catalog = {
   ...target,
   manager: "bun",
+  confirmedOutput: "dist",
   images: [image, alternate],
   test: { required: true, approved: [unit, coverage] },
   previewSmoke: { required: true, approved: [smoke, browser] },
@@ -161,6 +162,28 @@ test("missing required inputs hold the plan while optional checks can be skipped
             reason: "optional-unconfigured",
           });
       }
+      const available = yield* planManaged(
+        plan,
+        {
+          ...catalog,
+          test: { required: false, approved: [unit] },
+          previewSmoke: { required: false, approved: [smoke] },
+        },
+        { ...target, healthySeconds: 30 },
+      );
+      expect(available.status).toBe("planned");
+      if (available.status === "planned") {
+        expect(available.steps[0].check).toEqual({
+          status: "skipped",
+          required: false,
+          reason: "optional-unselected",
+        });
+        expect(available.steps[3].check).toMatchObject({
+          status: "planned",
+          required: false,
+          ...smoke,
+        });
+      }
       expect(yield* planManaged(plan, catalog, choices)).toMatchObject({
         status: "planned",
       });
@@ -193,6 +216,27 @@ test("discovery cannot hide missing setup, waive tests on unchanged rows or rein
         );
         expect(result.status).toBe("review");
         expect(result).not.toHaveProperty("steps");
+      }
+      for (const reason of [
+        "package-limit",
+        "package-unreadable",
+        "package-invalid",
+      ]) {
+        const uninspected = {
+          ...setup,
+          manager: null,
+          build: null,
+          test: null,
+          framework: null,
+          defaultOutput: null,
+          review: [reason],
+        };
+        expect(
+          yield* planManaged(
+            { ...detection, services: [{ ...service, setup: uninspected }] },
+            catalog,
+          ),
+        ).toMatchObject({ status: "review", reasons: [reason] });
       }
       const unchanged = {
         ...detection,
