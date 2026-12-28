@@ -43,3 +43,4 @@ export {
   selectCandidate,
   currentSelection,
 } from "./internal/change.ts";
+export { planInputs } from "./internal/inputs.ts";
