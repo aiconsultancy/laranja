@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 import { Clock, Context, Effect, Option, Schema } from "effect";
 
 import { Revision } from "../preview-plan/index.ts";
@@ -46,7 +48,11 @@ export const VerificationPin = Schema.Struct({
   release: Release,
   alternates,
 });
+const ProbeId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
+  Schema.brand("InstallationProbeId"),
+);
 export const InstallationMeasurement = Schema.Struct({
+  probeId: ProbeId,
   epoch,
   startedAt: time,
   finishedAt: time,
@@ -93,6 +99,7 @@ export class InstallationVerifier extends Context.Service<
     readonly current: () => unknown;
     readonly probe: (
       target: typeof InstallationTarget.Type,
+      probeId: typeof ProbeId.Type,
     ) => Effect.Effect<unknown, InstallationError>;
   }
 >()("laranja/hosts/InstallationVerifier") {}
@@ -115,6 +122,7 @@ const current = (host: typeof InstallationVerifier.Service) =>
   );
 
 function confirmed(
+  probeId: typeof ProbeId.Type,
   pin: typeof VerificationPin.Type,
   observed: typeof InstallationMeasurement.Type,
   reservation: typeof OwnerReservation.Type,
@@ -124,6 +132,7 @@ function confirmed(
   const { issuer, provider, audience } = reservation;
   const denied = new Set(observed.denied.map((row) => row.origin));
   return (
+    observed.probeId === probeId &&
     observed.epoch === pin.epoch &&
     sameRelease(release, observed.serving) &&
     sameRelease(release, observed.project.release) &&
@@ -195,15 +204,17 @@ export const verifyInstallation = Effect.fn("installation.verify")(
       release.plan !== plan
     )
       return yield* changed();
+    const probeId = ProbeId.make(randomBytes(16).toString("hex"));
     const start = yield* readTime;
     const observed = yield* Schema.decodeUnknownEffect(InstallationMeasurement)(
-      yield* Effect.suspend(() => host.probe(target)).pipe(
+      yield* Effect.suspend(() => host.probe(target, probeId)).pipe(
         Effect.mapError(unavailable),
       ),
       strict,
     ).pipe(Effect.mapError(unavailable));
     const end = yield* readTime;
-    if (!confirmed(pin, observed, reservation)) return yield* changed();
+    if (!confirmed(probeId, pin, observed, reservation))
+      return yield* changed();
     // Re-inspect the inventory and the durable owner binding after probing.
     const claim = yield* firstOwnerStatus;
     if (claim === "revoked") return yield* unavailable();

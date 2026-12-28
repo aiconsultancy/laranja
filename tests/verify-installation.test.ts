@@ -21,6 +21,7 @@ import { target, pin } from "./installation-fixture.ts";
 type Has<T extends string, V extends Brand.Brand<T>> = V;
 type Probe = typeof InstallationMeasurement.Type;
 export type Contract = [
+  Has<"InstallationProbeId", Probe["probeId"]>,
   Has<"InstallationVerificationEpoch", Probe["epoch"]>,
   Has<"InstallationCoordinatorDigest", Probe["serving"]["coordinatorDigest"]>,
   Has<"InstallationProbeTime", Probe["startedAt"]>,
@@ -49,6 +50,7 @@ const setup = Effect.fnUntraced(function* () {
   } satisfies typeof VerificationPin.Encoded;
   const { issuer, audience, provider } = reservation;
   const measurement = {
+    probeId: "a".repeat(32),
     epoch: 1,
     startedAt: at,
     finishedAt: at,
@@ -80,10 +82,10 @@ const setup = Effect.fnUntraced(function* () {
     project: { release, selfManaged: true, protected: true },
   } satisfies typeof InstallationMeasurement.Encoded;
   const run = (
-    observed: unknown = measurement,
+    observed: object = measurement,
     current: () => unknown = () => expected,
-    probe: typeof InstallationVerifier.Service.probe = () =>
-      Effect.succeed(observed),
+    probe: typeof InstallationVerifier.Service.probe = (_, probeId) =>
+      Effect.succeed({ ...observed, probeId }),
     services = layer(),
     timer: Clock.Clock = clock,
   ) =>
@@ -433,5 +435,39 @@ test("include initial inspection and synchronous final pin read even before a ti
           .reason,
       ).toBe("evidence");
       expect(elapsed).toBe(30_001);
+    }).pipe(Effect.scoped),
+  ));
+
+test("two verifications in one tick cannot reuse a measurement", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { measurement, run } = yield* setup();
+      let cached: typeof InstallationMeasurement.Encoded | undefined;
+      const once: typeof InstallationVerifier.Service.probe = (_, probeId) => {
+        cached ??= { ...measurement, probeId };
+        return Effect.succeed(cached);
+      };
+      expect((yield* run(undefined, undefined, once)).healthy).toBe(true);
+      expect((yield* Effect.flip(run(undefined, undefined, once))).reason).toBe(
+        "changed",
+      );
+    }).pipe(Effect.scoped),
+  ));
+test("interruptions during probing or reinspection produce no launcher result", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { run, layer, complete } = yield* setup();
+      let count = 0;
+      const readers = layer(undefined, undefined, () =>
+        ++count === 2 ? Effect.interrupt : Effect.succeed(complete),
+      );
+      for (const request of [
+        run(undefined, undefined, () => Effect.interrupt),
+        run(undefined, undefined, undefined, readers),
+      ]) {
+        const result = yield* Effect.exit(request);
+        expect(result._tag).toBe("Failure");
+      }
+      expect(count).toBe(2);
     }).pipe(Effect.scoped),
   ));
