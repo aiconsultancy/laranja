@@ -298,7 +298,9 @@ somebody other than the person who makes it.
    the provider and the latest verified release. It is the one inside the
    current fence or, if the pilot has published nothing since Restore, the one
    in the Restore receipt. Prove that from independently saved object copies,
-   metadata and operator records. Do not assume R2 retains earlier versions.
+   metadata and operator records. Check `previous` and `previousEvidence`
+   against those independent records too, including when either is absent.
+   Do not assume R2 retains earlier versions.
    A missing stamp proves nothing. If neither pointer matches or the history
    is unclear, leave the pilot fenced and escalate.
 4. Write that pointer as compact JSON followed by one newline, with `If-Match`
@@ -391,6 +393,7 @@ Observe once the operation settles. A pending observation stays readable.
 A refresh cannot replace a missing or invalid original report. After Restore,
 an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
+It checks whether the retained releases fit the number of completed switches.
 It cannot reconstruct older release history or confirm archived bytes.
 
 Approval windows must allow the steps and attempts to run in order.
@@ -409,7 +412,9 @@ with either or both of these warnings.
 
 Keep writes on hold and reconcile those records with independent evidence.
 Other conflicts, including contradictory records or more than 64 executions
-including earlier Import stagings, return no receipt.
+including earlier Import stagings, return no receipt. A clock moving backwards
+can also cause an empty 409 if a renewal predates its recorded decision.
+Preserve the records and reconcile the timing independently.
 
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the

@@ -15,14 +15,7 @@ import {
   unobserved,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import {
-  Environment,
-  Generation,
-  inFlight,
-  isRollback,
-  ReleaseId,
-  Scope,
-} from "./environment.ts";
+import { Generation, inFlight, ReleaseId, Scope } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
@@ -241,21 +234,12 @@ function matchesImport(
 // atomically, even when a later operation has already been reserved.
 function switchTimes(
   kv: Pick<SyncKvStorage, "get">,
-  source: typeof Source.Type,
-  applied: typeof Target.Type,
+  original: typeof Target.Type,
+  { state, applied }: NonNullable<ReturnType<typeof transitionReceipts>>,
   now: number,
 ) {
-  const {
-    target: original,
-    instruction: { original: pointer },
-  } = source;
   const since = kv.get("appliedAt");
-  const state = kv.get("state");
   if (
-    !Schema.is(Environment.definition.state)(state) ||
-    (original.plan.evidence && !state.liveEvidence) ||
-    (state.previous &&
-      (!state.liveEvidence || state.previous.release === state.live)) ||
     applied.scope !== original.scope ||
     applied.generation < original.generation
   )
@@ -296,34 +280,14 @@ function switchTimes(
     now,
     state,
   );
-  if (
-    !report ||
-    report.healthy !== !state.failed ||
-    report.settledAfter > through
-  )
-    return undefined;
-  if (
-    isRollback(applied.plan) &&
-    applied.generation === original.generation + 1 &&
-    (!pointer.currentEvidence ||
-      !pointer.previousEvidence ||
-      !pointer.previous ||
-      ReleaseId.make(pointer.previous) !== applied.plan.release ||
-      pointer.previousEvidence !== applied.plan.evidence)
-  )
-    return undefined;
-  // A verified rollback consumes the recovery slot. A first successful
-  // promotion retains the imported site only if it had evidence. Later
-  // predecessors require a separate release history review.
-  if (!report.healthy) return report;
-  if (isRollback(applied.plan)) return state.previous ? undefined : report;
-  if (applied.generation !== original.generation + 1)
-    return original.plan.evidence && !state.previous ? undefined : report;
-  if (!original.plan.evidence) return state.previous ? undefined : report;
-  return state.previous?.release === original.plan.release &&
-    state.previous.evidence === original.plan.evidence
-    ? report
-    : undefined;
+  if (!report || report.healthy !== !state.failed) return undefined;
+  // A refresh may follow Start but cannot follow a pending dispatch.
+  // Promotion dispatch rechecks all three retained grants. Rollback
+  // dispatch can use fresh authority, including a nominated successor.
+  const pendingPromotion =
+    state._tag === "executing" && kv.get("pending") !== undefined;
+  const earliest = pendingPromotion ? report.restoreAfter : report.settledAfter;
+  return earliest <= through ? report : undefined;
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -350,7 +314,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   if (!saved || !history || history.receipts.length !== saved.transitions.size)
     return conflict();
   const { execution, transitions, imports } = saved;
-  const { receipts } = history;
+  const { receipts, applied } = history;
   // Approvals can be obtained early. Only their use must follow phase order.
   // All Import stagings preceded Pause, with a matching staging last.
   let earliest = Math.max(
@@ -358,15 +322,13 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     ...imports.map((entry) => entry.approval.approvedAt),
   );
   const source = readSource(kv);
-  const applied = kv.get("applied");
   if (
     !source ||
     !sameInstruction(source.instruction, history.instruction) ||
-    !matchesImport(source, imports, earliest) ||
-    !Schema.is(Target)(applied)
+    !matchesImport(source, imports, earliest)
   )
     return conflict();
-  const times = switchTimes(kv, source, applied, now);
+  const times = switchTimes(kv, source.target, history, now);
   if (!times) return conflict();
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used

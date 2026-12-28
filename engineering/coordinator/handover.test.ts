@@ -206,6 +206,18 @@ test("each epoch enables at most one writer and historical receipts never reopen
     }),
   ));
 
+test("an imported pilot cannot name the current release as its own predecessor", () => {
+  const impossible = { ...legacy, previous: legacy.current };
+  expect(Schema.is(State)(impossible)).toBe(false);
+  expect(
+    Schema.is(HandoverInstruction)({
+      ...instruction,
+      original: impossible,
+      expected: impossible,
+    }),
+  ).toBe(false);
+});
+
 test("historical receipts require a continuous legal history through the current gate", () => {
   const kv = imported();
   expect(handover(kv, pause).ok).toBe(true);

@@ -192,22 +192,24 @@ export const drill = <E>(
 export const publish = Effect.fnUntraced(function* (
   site: Site,
   host: CoordinatorRuntime,
+  pointer: Site["state"] = site.state,
 ) {
   const store = yield* host.bucket;
   const next = yield* Schema.encodeEffect(
     Schema.fromJsonString(Schema.Unknown),
-  )(site.state);
+  )(pointer);
   yield* Effect.promise(() => store.put("release", next));
   yield* site.switchPilot(site.earlier, site.applied);
 });
 
-export const deliverAfterActivate = Effect.fnUntraced(function* (
+export const activateSite = Effect.fnUntraced(function* (
   site: Site,
   host: CoordinatorRuntime,
+  state: Site["state"] = site.state,
 ) {
-  const { applied, candidate, readRelease, run, state } = site;
+  const { applied, candidate, readRelease, run } = site;
   const { post, target } = candidate;
-  yield* publish(site, host);
+  yield* publish(site, host, state);
   const start = {
     _tag: "Import",
     scope,
@@ -239,10 +241,19 @@ export const deliverAfterActivate = Effect.fnUntraced(function* (
     expect(response.status).toBe(200);
     expect((yield* site.readReceipt(operator, active)).status).toBe(200);
   });
+  return { active, live, send, fence };
+});
+
+export const deliverAfterActivate = Effect.fnUntraced(function* (
+  site: Site,
+  host: CoordinatorRuntime,
+  state: Site["state"] = site.state,
+) {
+  const activated = yield* activateSite(site, host, state);
+  const { send } = activated;
   yield* send(agent, "Request");
   yield* send(approver, "Approve");
   yield* send(runner, "Start");
   yield* send(runner, "Deliver");
-
-  return { active, live, send, fence };
+  return activated;
 });

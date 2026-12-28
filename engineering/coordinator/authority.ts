@@ -449,21 +449,7 @@ function rollbackWindow(
       phase.verifier !== action.proof.verifier
     )
       return;
-  } else {
-    if (phase.observer === action.proof.verifier) return;
-    // A failed rollback preserves both candidates but overwrites the
-    // prior failure flag. Either legal predecessor must admit this plan.
-    const { failed, ...retained } = phase.state;
-    if (failed) {
-      const idle = { ...retained, _tag: "idle" } as const;
-      const candidates = [
-        rollbackPlan(idle),
-        rollbackPlan({ ...idle, failed: true }),
-      ];
-      if (!candidates.some((plan) => plan && samePlan(plan, target.plan)))
-        return;
-    }
-  }
+  } else if (phase.observer === action.proof.verifier) return;
   return Math.min(entry.authority.expires - 1, recovery?.recordedAt ?? through);
 }
 

@@ -3,7 +3,7 @@ import { Option, Schema } from "effect";
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight, Scope } from "./environment.ts";
-import { snapshot } from "./snapshot.ts";
+import { possibleSnapshot, snapshot } from "./snapshot.ts";
 import { execution, seed } from "./worker.ts";
 
 export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
@@ -183,38 +183,18 @@ const sameTarget = Schema.toEquivalence(Target);
 function activeState(
   kv: InspectionStore,
   { scope, pointer }: typeof Fence.Type,
+  state: typeof model.Type,
+  applied: typeof Target.Type,
 ) {
-  const state = kv.get("state");
-  const applied = kv.get("applied");
   const pending = kv.get("pending");
   if (
-    !Schema.is(model)(state) ||
     state.staticScope !== scope ||
     (state._tag !== "idle" && state.scope !== scope) ||
-    !Schema.is(Target)(applied) ||
     applied.scope !== scope ||
-    applied.generation < pointer.generation ||
-    !state.live
+    applied.generation < pointer.generation
   )
     return false;
 
-  // An operation increments generation before delivery. Only a successful
-  // Observe can replace the imported release, evidence and recovery slot.
-  const observed =
-    state.generation - pointer.generation - (inFlight(state) ? 1 : 0);
-  if (observed < 0 || (observed === 0 && state.failed)) return false;
-  if (observed === 0 || (observed === 1 && state.failed)) {
-    const { live, liveEvidence, previous } = state;
-    const retained = {
-      _tag: "idle",
-      staticScope: scope,
-      generation: pointer.generation,
-      live,
-      ...(liveEvidence ? { liveEvidence } : {}),
-      ...(previous ? { previous } : {}),
-    } as const;
-    if (!sameSnapshot(retained, snapshot(scope, pointer))) return false;
-  }
   if (inFlight(state)) {
     const target = execution(state);
     if (sameTarget(target, applied)) return pending === undefined;
@@ -278,15 +258,23 @@ export function transitionReceipts(
   }
   if (slots.size !== receipts.length + 1 || !sameFence(previous, current))
     return undefined;
+  const state = kv.get("state");
+  const applied = kv.get("applied");
+  if (
+    !Schema.is(model)(state) ||
+    !Schema.is(Target)(applied) ||
+    !possibleSnapshot(original, state, applied)
+  )
+    return undefined;
   // A paused or restored gate freezes the coordinator. Compare even the
   // previous release and its evidence against the saved coordinator state.
   if (current.phase === "active") {
-    if (!activeState(kv, current)) return undefined;
+    if (!activeState(kv, current, state, applied)) return undefined;
   } else {
     const pointer = idlePointer(kv, scope);
     if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
   }
-  return { instruction: start.instruction, receipts };
+  return { instruction: start.instruction, receipts, state, applied };
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.

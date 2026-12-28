@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
-import { Generation } from "../../src/release/index.ts";
+import { Generation, State } from "../../src/release/index.ts";
 import {
   activate,
+  activateSite,
   covered,
   decodeRecord,
   deliverAfterActivate,
@@ -401,6 +402,165 @@ test.each(["failed promotion", "healthy promotion", "failed rollback"])(
         expect(denied.status).toBe(409);
         expect(yield* Effect.promise(() => denied.text())).toBe("");
         expect(yield* site.snapshot).toEqual(initial);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a first rollback can consume the imported recovery slot",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { send } = yield* activateSite(site, host);
+        const { plan } = site.earlier;
+        if (!plan.evidence) return yield* Effect.die("Missing retained site");
+        const reserved = yield* Schema.decodeEffect(Target)({
+          scope,
+          operation: "immediate-recovery",
+          generation: site.applied.generation,
+          plan: { ...plan, id: plan.evidence },
+        });
+        yield* send(operator, "Rollback", reserved);
+        yield* send(operator, "Deliver", reserved);
+        const target = yield* Schema.decodeEffect(Target)({
+          ...reserved,
+          generation: reserved.generation + 1,
+        });
+        yield* site.put(scope + "/observation", {
+          observer,
+          target,
+          healthy: true,
+          observedAt: yield* Clock.currentTimeMillis,
+        });
+        yield* send(observer, "Observe", target);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a refresh may follow Start but must precede dispatch, and a second failure preserves the first recovery slot",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { generation, current, currentEvidence } = site.state;
+        if (!currentEvidence)
+          return yield* Effect.die("Missing imported evidence");
+        const initial = State.make({
+          generation,
+          current,
+          currentEvidence,
+          previous: null,
+        });
+        const { active, live, send } = yield* deliverAfterActivate(
+          site,
+          host,
+          initial,
+        );
+        const report = Effect.fnUntraced(function* (
+          target: typeof Target.Type,
+          healthy: boolean,
+        ) {
+          const observedAt = yield* Clock.currentTimeMillis;
+          yield* site.put(scope + "/observation", {
+            observer,
+            target,
+            healthy,
+            observedAt,
+          });
+          return observedAt;
+        });
+        yield* report(live, true);
+        yield* send(observer, "Observe", live);
+        const { target: next, post } = yield* access(
+          host,
+          keys,
+          Generation.make(live.generation),
+          Target.fields.operation.make("next"),
+        );
+        yield* send(agent, "Request", next);
+        yield* send(reviewer, "Approve", next);
+        yield* send(runner, "Start", next);
+        const observedAt = yield* report(live, true);
+        expect(
+          (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
+
+        const check = Effect.fnUntraced(function* (
+          storage: Record<string, unknown>,
+          status: 200 | 409,
+        ) {
+          yield* site.loadSnapshot(storage);
+          const before = yield* site.snapshot;
+          const response = yield* site.readReceipt(operator, active);
+          expect(response.status).toBe(status);
+          if (status === 409)
+            expect(yield* Effect.promise(() => response.text())).toBe("");
+          expect(yield* site.snapshot).toEqual(before);
+        });
+        const waiting = (yield* site.snapshot).storage;
+        const pending = yield* Schema.decodeEffect(Target)({
+          ...next,
+          generation: next.generation + 1,
+        });
+        yield* check({ ...waiting, pending }, 200);
+        for (const action of ["Start", "Approve", "admit"]) {
+          const key = action + ":" + next.operation;
+          const decision = yield* Schema.decodeUnknownEffect(JournalEntry)(
+            waiting[key],
+          );
+          const authority = decision.authority;
+          if (!authority) return yield* Effect.die("Missing signed admission");
+          const expired =
+            action === "admit"
+              ? {
+                  ...authority,
+                  delegation: { ...authority.delegation, expires: observedAt },
+                }
+              : { ...authority, expires: observedAt };
+          const started = {
+            ...waiting,
+            [key]: { ...decision, authority: expired },
+          };
+          yield* check(started, 200);
+          yield* check({ ...started, pending }, 409);
+        }
+        yield* site.loadSnapshot(waiting);
+        yield* send(runner, "Deliver", next);
+        yield* report(pending, false);
+        yield* send(observer, "Observe", pending);
+        const { storage } = yield* site.snapshot;
+        const state = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.idle,
+        )(storage["state"]);
+        expect(state.previous).toEqual({
+          release: site.applied.plan.release,
+          evidence: currentEvidence,
+        });
+        yield* check(
+          { ...storage, state: { ...state, previous: undefined } },
+          409,
+        );
+        yield* check(
+          {
+            ...storage,
+            state: {
+              ...state,
+              previous: {
+                release: site.earlier.plan.release,
+                evidence: site.earlier.plan.evidence,
+              },
+            },
+          },
+          409,
+        );
       }),
     ),
   30_000,
