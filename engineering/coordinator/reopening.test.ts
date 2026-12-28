@@ -22,9 +22,12 @@ import {
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
+import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { Environment } from "./environment.ts";
 import { approvalKey } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
+import { Authority, JournalEntry } from "./journal.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
 import {
   agent,
@@ -441,55 +444,129 @@ test.each(["lose-reopening", "late-reopening"])(
   30_000,
 );
 
+const deliverAfterActivate = Effect.fnUntraced(function* (
+  site: Site,
+  host: CoordinatorRuntime,
+) {
+  const { applied, candidate, readRelease, run, state } = site;
+  const { post, target } = candidate;
+  yield* publish(site, host);
+  const start = {
+    _tag: "Import",
+    scope,
+    original: state,
+    expected: state,
+  };
+  const at = (epoch: number, writer: string) => ({
+    epoch,
+    writer,
+    pointer: state,
+  });
+  yield* run(start, at(1, "pilot"), parties, applied);
+  yield* run(pause, at(2, "paused"), parties, applied);
+  const active = yield* run(activate, at(3, "coordinator"), parties, applied);
+  yield* site.pinReceipt(activate, applied);
+  const fence = yield* readRelease;
+
+  const live = yield* Schema.decodeEffect(Target)({
+    ...target,
+    generation: target.generation + 1,
+  });
+  const send = Effect.fnUntraced(function* (
+    who: string,
+    action: string,
+    subject: typeof Target.Type = target,
+  ) {
+    const body = { action, target: subject };
+    const response = yield* post(who, body, scope, "3");
+    expect(response.status).toBe(200);
+    expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+  });
+  yield* send(agent, "Request");
+  yield* send(approver, "Approve");
+  yield* send(runner, "Start");
+  yield* send(runner, "Deliver");
+
+  return { active, live, send, fence };
+});
+
+test(
+  "a failed observation stays readable through rollback and Restore",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { live, send } = yield* deliverAfterActivate(site, host);
+        const { applied, put } = site;
+        yield* put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: false,
+        });
+        yield* send(observer, "Observe", live);
+        if (!applied.plan.evidence)
+          return yield* Effect.die("Missing imported evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...applied,
+          operation: "recover",
+          generation: live.generation,
+          plan: { ...applied.plan, id: applied.plan.evidence },
+        });
+        yield* send(operator, "Rollback", rollback);
+        yield* send(operator, "Deliver", rollback);
+        const restored = yield* Schema.decodeEffect(Target)({
+          ...rollback,
+          generation: live.generation + 1,
+        });
+        yield* put(scope + "/observation", {
+          observer,
+          target: restored,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", restored);
+        const order = yield* site.run(
+          restore,
+          {
+            epoch: 4,
+            writer: "pilot",
+            pointer: {
+              generation: restored.generation,
+              current: restored.plan.release,
+              currentEvidence: restored.plan.evidence,
+              previous: null,
+            },
+          },
+          parties,
+          restored,
+        );
+        yield* site.pinReceipt(restore, restored);
+        expect((yield* site.readReceipt(operator, order)).status).toBe(200);
+      }),
+    ),
+  30_000,
+);
+
 test.each(["original", "replaced"])(
   "a newer coordinator release interrupted before its Restore write returns to the pilot: %s fence",
   (held) =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { applied, approve, candidate, readRelease, run } = site;
-        const { snapshot, stage, state, submit } = site;
+        const {
+          approve,
+          candidate,
+          readRelease,
+          snapshot,
+          stage,
+          state,
+          submit,
+        } = site;
         const { post, put, target } = candidate;
-        yield* publish(site, host);
-        const start = {
-          _tag: "Import",
-          scope,
-          original: state,
-          expected: state,
-        };
-        const at = (epoch: number, writer: string) => ({
-          epoch,
-          writer,
-          pointer: state,
-        });
-        yield* run(start, at(1, "pilot"), parties, applied);
-        yield* run(pause, at(2, "paused"), parties, applied);
-        const active = yield* run(
-          activate,
-          at(3, "coordinator"),
-          parties,
-          applied,
+        const { active, live, send, fence } = yield* deliverAfterActivate(
+          site,
+          host,
         );
-        yield* site.pinReceipt(activate, applied);
-        const fence = yield* readRelease;
-
-        const live = yield* Schema.decodeEffect(Target)({
-          ...target,
-          generation: target.generation + 1,
-        });
-        const send = Effect.fnUntraced(function* (
-          who: string,
-          action: string,
-          subject: typeof Target.Type = target,
-        ) {
-          const body = { action, target: subject };
-          const response = yield* post(who, body, scope, "3");
-          expect(response.status).toBe(200);
-          expect((yield* site.readReceipt(operator, active)).status).toBe(200);
-        });
-        yield* send(agent, "Request");
-        yield* send(approver, "Approve");
-        yield* send(runner, "Start");
-        yield* send(runner, "Deliver");
+        const waiting = (yield* snapshot).storage;
         yield* put(scope + "/observation", {
           observer,
           target: live,
@@ -497,6 +574,75 @@ test.each(["original", "replaced"])(
           healthy: true,
         });
         yield* send(observer, "Observe", live);
+        const settled = (yield* snapshot).storage;
+        const key = "Observe:" + live.operation;
+        const refreshKey = "refresh:" + live.operation;
+        const observed = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          settled[key],
+        );
+        const { input, authority, receipt: outcome } = observed;
+        const { action } = input;
+        if (
+          !authority ||
+          action._tag !== "Observe" ||
+          action.observedAt === undefined
+        )
+          return yield* Effect.die("Missing signed Observe");
+        const idle = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.idle,
+        )(settled["state"]);
+        const start = "Start:" + live.operation;
+        const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          settled[start],
+        );
+        const activation = yield* decodeRecord(
+          settled["handover:execution:" + active],
+        );
+        const failed = {
+          ...observed,
+          input: { ...input, action: { ...action, healthy: false } },
+          receipt: { ...outcome, result: "failed" },
+        };
+        for (const patch of [
+          { [key]: undefined },
+          { [key]: failed },
+          { [start]: undefined },
+          {
+            [start]: {
+              ...entry,
+              authority: { ...entry.authority, expires: activation.approvedAt },
+            },
+          },
+          { state: waiting["state"] },
+          { state: { ...idle, previous: undefined } },
+          { state: { ...idle, failed: true } },
+          ...[runner, agent, approver, operator].map((actor) => ({
+            [key]: { ...observed, input: { ...input, actor } },
+          })),
+        ]) {
+          yield* site.loadSnapshot({ ...settled, ...patch });
+          const refused = yield* site.readReceipt(operator, active);
+          expect(refused.status).toBe(409);
+          expect(yield* Effect.promise(() => refused.text())).toBe("");
+        }
+        yield* site.loadSnapshot(settled);
+        const observedAt = yield* Clock.currentTimeMillis;
+        yield* put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt,
+          healthy: true,
+        });
+        expect(
+          (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const store = yield* host.bucket;
         yield* site.stageBundle(target.plan.release, candidate.html);
         yield* Effect.promise(() =>
@@ -533,11 +679,37 @@ test.each(["original", "replaced"])(
           approvedAt: since - 1,
           authority: { ...admission.authority, expires: since },
         };
+        const refresh = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            ...Report.fields,
+            authority: Authority,
+          }),
+        )(storage[refreshKey]);
         for (const patch of [
           { appliedAt: undefined },
           { appliedAt: since + 60_000 },
           { appliedAt: 0 },
-          { ["Observe:" + live.operation]: undefined },
+          { [key]: undefined },
+          {
+            [key]: {
+              ...observed,
+              input: { ...input, action: { ...action, observedAt: since - 1 } },
+            },
+          },
+          {
+            [key]: {
+              ...observed,
+              authority: { ...authority, expires: action.observedAt },
+            },
+          },
+          {
+            [refreshKey]: {
+              ...refresh,
+              authority: { ...refresh.authority, expires: observedAt },
+            },
+          },
+          { [refreshKey]: { ...refresh, observer: runner } },
+          { [refreshKey]: { ...refresh, observedAt: observedAt + 60_000 } },
           {
             ["handover:execution:" + pin]: expired,
             ["handover:approval:" + pin]: expired,

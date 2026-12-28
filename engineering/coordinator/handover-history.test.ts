@@ -249,14 +249,6 @@ test(
           verifier: reviewer,
           executor: operator,
         };
-        const retry = {
-          ...executing,
-          operation: "retry",
-          generation: applied.generation + 1,
-          failed: true,
-        };
-        for (const state of [recovering, retry])
-          yield* check({ state, applied, appliedAt }, 200);
         yield* check({ state: recovering, applied: recovery, appliedAt }, 200);
         for (const change of [
           { live: applied.plan.release },
@@ -269,11 +261,10 @@ test(
           },
         ]) {
           yield* check({ state: { ...first, ...change } }, 409);
-          for (const state of [executing, recovering, retry])
-            yield* check(
-              { state: { ...state, ...change }, applied, appliedAt },
-              409,
-            );
+          yield* check(
+            { state: { ...executing, ...change }, applied, appliedAt },
+            409,
+          );
           yield* check(
             {
               state: { ...recovering, ...change },

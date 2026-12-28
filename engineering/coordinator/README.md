@@ -315,6 +315,9 @@ writes. Retain the exact bytes and digest of each order before replacing it,
 including any backup orders. Save the R2 `release` bytes, version, ETag and
 any approval stamp before Pause and immediately before and after each later
 replacement. Recheck after a lost reply. Keep these records independently.
+Before Pause, arrange to retain the coordinator’s SQLite records throughout
+the handover, including the release journal, acknowledgement time
+(`appliedAt`), original Observe and any refresh.
 
 While Restore is unresolved, inspect and save the receipt and reopening
 evidence **before each approval renewal**. The approval reply omits
@@ -377,6 +380,12 @@ A 200 requires an Import execution with the same instruction and target.
 Executions do not record the R2 version or ETag. If identical bytes were
 staged twice, inspection cannot establish which approval staged a particular
 version. The reply does not verify the current serving target or R2 state.
+
+After a coordinator delivery, inspection needs `appliedAt` and the matching
+Observe once the operation settles. A pending observation stays readable.
+A refresh cannot replace a missing or invalid original report. After Restore,
+an advanced target needs a healthy result. Inspection checks the last applied
+operation without replaying the full release history.
 
 Approval windows must allow the steps and attempts to run in order.
 A stamp needs the exact decision in the SQLite execution or the separate

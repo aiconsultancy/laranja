@@ -8,6 +8,7 @@ import { Change } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
 import {
   Authority,
+  executionEntry,
   JournalEntry,
   journalKey,
   rollbackRecovery,
@@ -111,8 +112,10 @@ export const current = Effect.fnUntraced(function* (
   return now;
 });
 
+type Reader = Pick<SyncKvStorage, "get">;
+
 function savedEntry(
-  kv: Pick<SyncKvStorage, "get">,
+  kv: Reader,
   action: Exclude<Intent["action"], "Deliver">,
   target: typeof Target.Type,
 ) {
@@ -272,10 +275,7 @@ const refreshKey = (target: typeof Target.Type) =>
 
 // Preserve the original Observe receipt. One replaceable timestamp per
 // operation can renew its freshness, never its target, actor or outcome.
-export function acceptedReport(
-  kv: Pick<SyncKvStorage, "get">,
-  target: typeof Target.Type,
-) {
+function reportHistory(kv: Reader, target: typeof Target.Type) {
   const prior = savedEntry(kv, "Observe", target);
   if (!prior) return;
   const { input, authority, receipt } = prior;
@@ -291,15 +291,15 @@ export function acceptedReport(
     receipt.result !== (action.healthy ? "verified" : "failed")
   )
     return;
+  const first = {
+    target,
+    observer: actor,
+    healthy: action.healthy,
+    observedAt: action.observedAt,
+    authority,
+  };
   const latest = kv.get(refreshKey(target));
-  if (latest === undefined)
-    return {
-      target,
-      observer: actor,
-      healthy: action.healthy,
-      observedAt: action.observedAt,
-      authority,
-    };
+  if (latest === undefined) return { first, latest: first };
   if (
     !Schema.is(SignedReport)(latest) ||
     !sameTarget(latest.target, target) ||
@@ -309,7 +309,125 @@ export function acceptedReport(
     latest.observedAt <= action.observedAt
   )
     return;
-  return latest;
+  return { first, latest };
+}
+
+function acceptedReport(kv: SyncKvStorage, target: typeof Target.Type) {
+  return reportHistory(kv, target)?.latest;
+}
+
+export function unobserved(kv: Reader, target: typeof Target.Type) {
+  return (
+    kv.get(journalKey("Observe", target.operation)) === undefined &&
+    kv.get(refreshKey(target)) === undefined
+  );
+}
+
+function participant(
+  kv: Reader,
+  target: typeof Target.Type,
+  action: "Request" | "Approve",
+  policy: typeof Authority.Type.policyVersion,
+) {
+  const prior = savedEntry(kv, action, target);
+  if (
+    !prior ||
+    !prior.input.allowed ||
+    prior.authority.policyVersion !== policy ||
+    prior.receipt.operation !== target.operation ||
+    prior.receipt.generation !== target.generation ||
+    prior.receipt.result !== (action === "Request" ? "reserved" : "approved")
+  )
+    return;
+  return prior;
+}
+
+// A settled target must have an independent observer. Start used the
+// request and approval together. Their authority could expire between
+// dispatch and acknowledgement, so bound activation, not acknowledgement.
+function observerWindow(
+  kv: Reader,
+  target: typeof Target.Type,
+  observer: typeof Principal.Type,
+  since: number,
+) {
+  const entry = executionEntry(kv, target);
+  if (!entry || entry.authority.delegation || observer === entry.input.actor)
+    return;
+  const { action, actor, generation } = entry.input;
+  const through = Math.min(since, entry.authority.expires - 1);
+  const recovery = rollbackRecovery(kv, target);
+  if (action._tag === "Rollback") {
+    if (
+      !actor.startsWith("user:") ||
+      !action.artifactVerified ||
+      observer === action.proof.verifier ||
+      recovery === null ||
+      (recovery &&
+        (recovery.original !== actor ||
+          recovery.recordedAt > since ||
+          recovery.recordedAt >= recovery.authority.expires))
+    )
+      return;
+    return Math.min(through, recovery?.recordedAt ?? since);
+  }
+  const base = { ...target, generation };
+  const { policyVersion } = entry.authority;
+  const request = participant(kv, base, "Request", policyVersion);
+  const approval = participant(kv, base, "Approve", policyVersion);
+  if (
+    !actor.startsWith("service:") ||
+    recovery !== undefined ||
+    action._tag !== "Start" ||
+    !action.fresh ||
+    !action.compatible ||
+    !action.requesterGranted ||
+    !action.approverGranted ||
+    request?.input.action._tag !== "Request" ||
+    !request.input.action.compatible ||
+    approval?.input.action._tag !== "Approve" ||
+    !approval.input.action.fresh ||
+    approval.authority.delegation ||
+    request.input.actor === approval.input.actor ||
+    request.input.action.proof?.verifier !== approval.input.actor ||
+    observer === request.input.actor ||
+    observer === approval.input.actor
+  )
+    return;
+  return Math.min(
+    through,
+    request.authority.expires - 1,
+    approval.authority.expires - 1,
+    (request.authority.delegation?.expires ?? request.authority.expires) - 1,
+  );
+}
+
+// A refresh can only extend an already valid observation. Check both
+// decisions at their own timestamps, without reapplying today's policy.
+export function inspectedObservation(
+  kv: Reader,
+  target: typeof Target.Type,
+  since: number,
+  now: number,
+) {
+  const history = reportHistory(kv, target);
+  if (!history) return;
+  const { first, latest } = history;
+  if (
+    !first.observer.startsWith("service:") ||
+    first.observedAt < since ||
+    first.observedAt >= first.authority.expires ||
+    latest.observedAt > now ||
+    latest.observedAt >= latest.authority.expires
+  )
+    return;
+  const activatedBy = observerWindow(kv, target, first.observer, since);
+  if (activatedBy === undefined) return;
+  return {
+    activatedBy,
+    restoreAfter: latest.observedAt,
+    healthy: first.healthy,
+  };
 }
 
 export function refreshObservation(

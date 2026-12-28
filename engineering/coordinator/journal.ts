@@ -57,7 +57,7 @@ export const rollbackRecoveryKey = (target: typeof Target.Type) =>
   "recovery:resume-rollback:" + target.operation;
 
 export function rollbackRecovery(
-  kv: SyncKvStorage,
+  kv: Pick<SyncKvStorage, "get">,
   target: typeof Target.Type,
 ) {
   const saved = kv.get(rollbackRecoveryKey(target));
@@ -95,7 +95,10 @@ export function journalKey(
   );
 }
 
-export function executionEntry(kv: SyncKvStorage, target: typeof Target.Type) {
+export function executionEntry(
+  kv: Pick<SyncKvStorage, "get">,
+  target: typeof Target.Type,
+) {
   const action = isRollback(target.plan) ? "Rollback" : "Start";
   const record = decodeEntry(kv.get(journalKey(action, target.operation)));
   if (Option.isNone(record)) return undefined;

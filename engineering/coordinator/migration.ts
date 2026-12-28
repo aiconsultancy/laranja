@@ -7,9 +7,16 @@ import { Clock, Effect, Option, Schema, Stream } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
-import { acceptedReport, deny } from "./authority.ts";
+import { deny, inspectedObservation, unobserved } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Scope, Generation, ReleaseId } from "./environment.ts";
+import {
+  Environment,
+  Generation,
+  inFlight,
+  isRollback,
+  ReleaseId,
+  Scope,
+} from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
@@ -223,36 +230,46 @@ function matchesImport(
 }
 
 // Pause clears the acknowledgement time. A later applied generation
-// requires an acknowledgement after Activate. Restore also needs an
-// accepted healthy observation of that exact target.
+// requires an acknowledgement after Activate. Observe settles that switch
+// atomically, even when a later operation has already been reserved.
 function switchTimes(
   kv: Pick<SyncKvStorage, "get">,
   original: typeof Target.Type,
   applied: typeof Target.Type,
-  restored: boolean,
   now: number,
 ) {
   const since = kv.get("appliedAt");
+  const state = kv.get("state");
   if (
+    !Schema.is(Environment.definition.state)(state) ||
     applied.scope !== original.scope ||
     applied.generation < original.generation
   )
     return undefined;
   if (applied.generation === original.generation)
-    return since === undefined && exact(applied, original)
+    return since === undefined &&
+      exact(applied, original) &&
+      unobserved(kv, applied)
       ? { activatedBy: now, restoreAfter: 0 }
       : undefined;
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
-  if (!restored) return { activatedBy: since, restoreAfter: 0 };
-  const report = acceptedReport(kv, applied);
-  if (
-    !report?.healthy ||
-    report.observedAt < since ||
-    report.observedAt > now ||
-    report.observedAt >= report.authority.expires
-  )
-    return undefined;
-  return { activatedBy: since, restoreAfter: report.observedAt };
+  if (inFlight(state) && state.generation === applied.generation)
+    return unobserved(kv, applied)
+      ? { activatedBy: since, restoreAfter: 0 }
+      : undefined;
+  const report = inspectedObservation(kv, applied, since, now);
+  if (!report || report.healthy !== !state.failed) return undefined;
+  // A verified rollback consumes the recovery slot. A first successful
+  // promotion retains the imported site only if it had evidence. Later
+  // predecessors require a separate release history review.
+  if (!report.healthy) return report;
+  if (isRollback(applied.plan)) return state.previous ? undefined : report;
+  if (applied.generation !== original.generation + 1) return report;
+  if (!original.plan.evidence) return state.previous ? undefined : report;
+  return state.previous?.release === original.plan.release &&
+    state.previous.evidence === original.plan.evidence
+    ? report
+    : undefined;
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -295,13 +312,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     !Schema.is(Target)(applied)
   )
     return conflict();
-  const times = switchTimes(
-    kv,
-    source.target,
-    applied,
-    transitions.has("Restore"),
-    now,
-  );
+  const times = switchTimes(kv, source.target, applied, now);
   if (!times) return conflict();
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used
