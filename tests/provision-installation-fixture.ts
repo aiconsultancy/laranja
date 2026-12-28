@@ -41,7 +41,7 @@ const sameInventory = Schema.toEquivalence(InstallationEvidence);
 const sameControl = Schema.toEquivalence(ProvisioningState);
 
 export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
-  db.run("UPDATE installation SET data = ?", [
+  return db.run("UPDATE installation SET data = ?", [
     Option.getOrNull(encode(snapshot)),
   ]);
 }
@@ -56,6 +56,9 @@ export function load(db: Database) {
 export function fresh() {
   const db = new Database();
   db.run("CREATE TABLE installation (data TEXT NOT NULL)");
+  db.run(
+    "CREATE TABLE advancing (id INTEGER PRIMARY KEY CHECK(id = 1), observed INTEGER NOT NULL)",
+  );
   db.run("INSERT INTO installation VALUES ('{}')");
   save(db, {
     inventory: empty,
@@ -67,7 +70,7 @@ export function fresh() {
 type Apply = Parameters<typeof InstallationOperator.Service.apply>;
 function change(
   [current, control, write]: Apply,
-  now: number,
+  clock: Clock.Clock,
 ): typeof Snapshot.Encoded {
   const { plan, evidence, target } = current;
   if (write.kind === "checkpoint")
@@ -107,6 +110,7 @@ function change(
     case "bind":
       return { inventory: update({ hostnameBinding: plan }), control };
     case "invite": {
+      const now = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
       ok(control.application);
       const { issuer, audience, provider } = control.application;
       const reservation = {
@@ -132,13 +136,6 @@ function change(
       };
     }
     case "serve":
-      expect(resources.ingress).toMatchObject({
-        state: "complete",
-        application: control.application,
-      });
-      expect(resources.gateway?.state).toBe("staged");
-      expect(resources.hostnameBinding).toBe(plan);
-      expect(control.invitation?.record.state).toBe("pending");
       return { inventory: update({ gateway: expected.gateway }), control };
     case "stores":
     case "coordinator":
@@ -154,9 +151,8 @@ const encodeChecked = Schema.encodeOption(Schema.fromJsonString(Snapshot));
 // Prepare and validate every byte before the last clock check. Once a clock
 // exists, the prepared update preserves its live value inside SQLite.
 function prepare(db: Database, args: Apply, clock: Clock.Clock, noOp: boolean) {
-  const [, control, write] = args;
-  const second = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
-  const updated = checked(change(args, second));
+  const [, control] = args;
+  const updated = checked(change(args, clock));
   strictEqual(updated._tag, "Some");
   const encoded = encodeChecked(updated.value);
   strictEqual(encoded._tag, "Some");
@@ -167,12 +163,38 @@ function prepare(db: Database, args: Apply, clock: Clock.Clock, noOp: boolean) {
       : "UPDATE installation SET data = ?",
   );
   return {
-    seedAt:
-      write.kind === "create" && write.resource === "invite"
-        ? second
-        : undefined,
+    seedAt: control.invitation
+      ? undefined
+      : updated.value.control.invitation?.greatestSecond,
     submit: noOp ? () => undefined : () => statement.run(encoded.value),
   };
+}
+
+// Leave a durable stop on an unconfirmed advance, including after a restart.
+// An affected row alone cannot prove the intended value survived a trigger.
+function checkClock(db: Database) {
+  strictEqual(db.query("SELECT observed FROM advancing").get(), null);
+}
+function advance(db: Database, second: number) {
+  const snapshot = load(db);
+  const prior = snapshot.control.invitation;
+  if (!prior) return undefined;
+  if (second <= prior.greatestSecond) return prior.greatestSecond;
+  const greatestSecond = InvitationWatermark.make(second);
+  const control = {
+    ...snapshot.control,
+    invitation: { ...prior, greatestSecond },
+  };
+  strictEqual(
+    db.run("INSERT INTO advancing VALUES (1, ?)", [second]).changes,
+    1,
+  );
+  strictEqual(save(db, { ...snapshot, control }).changes, 1);
+  const persisted = load(db);
+  ok(sameInventory(snapshot.inventory, persisted.inventory));
+  ok(sameControl(control, persisted.control));
+  strictEqual(db.run("DELETE FROM advancing WHERE id = 1").changes, 1);
+  return persisted.control.invitation?.greatestSecond;
 }
 
 // A single connection and synchronous dispatch model one installation lock.
@@ -185,6 +207,7 @@ function dispatch(
   prepared: ReturnType<typeof prepare>,
 ) {
   const [current, control, write, ready] = args;
+  checkClock(db);
   const latest = load(db);
   if (
     db.inTransaction ||
@@ -202,20 +225,7 @@ function dispatch(
     prepared.seedAt !== Math.floor(clock.currentTimeMillisUnsafe() / 1000)
   )
     return false;
-  let observed = control;
-  const eligible = ready((second) => {
-    const prior = observed.invitation;
-    if (!prior) return undefined;
-    const greatestSecond = InvitationWatermark.make(
-      Math.max(second, prior.greatestSecond),
-    );
-    if (greatestSecond !== prior.greatestSecond) {
-      observed = { ...control, invitation: { ...prior, greatestSecond } };
-      save(db, { ...latest, control: observed });
-    }
-    return greatestSecond;
-  });
-  if (!eligible) return false;
+  if (!ready((second) => advance(db, second))) return false;
   prepared.submit();
   return true;
 }
@@ -232,21 +242,38 @@ export function operator(
 ) {
   const writes: string[] = [];
   const release = options.release ?? { ...pin };
+  const read = Effect.try({
+    try: () => {
+      checkClock(db);
+      return load(db);
+    },
+    catch: () => InstallationError.make({ reason: "evidence" }),
+  });
   const layer = Layer.merge(
     Layer.succeed(
       InstallationReader,
       InstallationReader.of({
         pin: release,
-        read: () => Effect.sync(() => load(db).inventory),
+        read: () => Effect.map(read, (snapshot) => snapshot.inventory),
       }),
     ),
     Layer.succeed(
       InstallationOperator,
       InstallationOperator.of({
-        read: () => Effect.sync(() => load(db).control),
+        read: () => Effect.map(read, (snapshot) => snapshot.control),
         apply: (...args) =>
           Effect.gen(function* () {
-            const write = args[2];
+            const [current, control, write] = args;
+            if (write.kind === "create" && write.resource === "serve") {
+              const { resources } = current.evidence;
+              expect(resources.ingress).toMatchObject({
+                state: "complete",
+                application: control.application,
+              });
+              expect(resources.gateway?.state).toBe("staged");
+              expect(resources.hostnameBinding).toBe(current.plan);
+              expect(control.invitation?.record.state).toBe("pending");
+            }
             const clock = yield* Clock.Clock;
             const label =
               write.kind === "checkpoint"

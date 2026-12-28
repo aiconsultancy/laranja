@@ -53,7 +53,8 @@ type Write =
   | { readonly kind: "create"; readonly resource: (typeof resources)[number] };
 
 // Compare all preconditions at submission, including the measured pin and
-// independent inventory. Create only on confirmed absence. An existing
+// independent inventory. Confirm absence including outstanding requests
+// with a durable intent or provider-enforced unique key. An existing
 // resource needs independent identity and ownership evidence beyond its label.
 // Persist each checkpoint with its reader-visible journal phase, protection
 // with its application receipt, and the invitation with its initial clock.
@@ -62,7 +63,8 @@ type Write =
 // as InvitationTime for greatestSecond. A concurrent advance conflicts.
 // Validate the whole seed, prepare the mutation and recheck all pins before
 // calling ready once at submission under the installation lock. Preserve
-// clock advances even on a later failure. Submit synchronously on success
+// clock advances even on a later failure. Verify persistence before returning
+// each advance or freeze for reconciliation. Submit synchronously on success
 // without further preparation. Stop on refusal or an uncertain reply.
 export class InstallationOperator extends Context.Service<
   InstallationOperator,
@@ -181,8 +183,8 @@ const submit = Effect.fnUntraced(function* (
   let open = true;
   let refusal: OwnerClaimError | undefined;
   let approved = false;
-  const outcome = yield* operator
-    .apply(current, state, write, (advance) => {
+  const outcome = yield* Effect.suspend(() =>
+    operator.apply(current, state, write, (advance) => {
       if (!open) return false;
       open = false;
       const pending = state.invitation?.reservation;
@@ -193,14 +195,15 @@ const submit = Effect.fnUntraced(function* (
         });
       approved = !refusal;
       return approved;
-    })
-    .pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          open = false;
-        }),
-      ),
-    );
+    }),
+  ).pipe(
+    Effect.mapError((error) => refusal ?? error),
+    Effect.ensuring(
+      Effect.sync(() => {
+        open = false;
+      }),
+    ),
+  );
   if (refusal) return yield* refusal;
   if (!approved || outcome !== "applied") return yield* conflict();
 });

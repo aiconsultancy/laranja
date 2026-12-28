@@ -15,6 +15,7 @@ import {
   initial,
   load,
   operator,
+  save,
 } from "./provision-installation-fixture.ts";
 
 for (const stopAfter of ["record-invite", "serve", "record-serve"])
@@ -184,6 +185,13 @@ test("an operator cannot skip, reuse or defer the submission guard", () =>
         }),
       );
       expect((yield* Effect.flip(repeated)).reason).toBe("conflict");
+      let leaked: () => boolean = () => true;
+      const thrown = run((_before, _state, _write, ready) => {
+        leaked = () => ready(() => undefined);
+        throw new Error("synchronous adapter failure");
+      });
+      expect((yield* Effect.exit(thrown))._tag).toBe("Failure");
+      expect(leaked()).toBe(false);
       const latch = yield* Deferred.make<() => boolean>();
       const interrupted = run((_before, _state, _write, ready) =>
         Deferred.succeed(latch, () => ready(() => undefined)).pipe(
@@ -195,4 +203,127 @@ test("an operator cannot skip, reuse or defer the submission guard", () =>
       yield* Fiber.interrupt(fiber);
       expect(late()).toBe(false);
     }),
+  ));
+
+test("the first clock sample for serving is retained even if the next one rolls back", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(1_800_000_000_000);
+      const run = provisionInstallation(target, yield* initial);
+      const held = operator(db, { stopAfter: "record-invite" });
+      yield* Effect.flip(
+        run.pipe(
+          Effect.provide(held.layer),
+          Effect.provideService(Clock.Clock, clock),
+        ),
+      );
+      let samples = 0;
+      const retry = operator(db);
+      const failure = yield* Effect.flip(
+        run.pipe(
+          Effect.provide(retry.layer),
+          Effect.provideService(Clock.Clock, {
+            currentTimeMillis: clock.currentTimeMillis,
+            currentTimeMillisUnsafe: () =>
+              samples++ === 0 ? 1_800_000_600_000 : 1_800_000_001_000,
+            currentTimeNanos: clock.currentTimeNanos,
+            currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+            monotonicTimeNanos: clock.monotonicTimeNanos,
+            monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+            sleep: (duration) => clock.sleep(duration),
+          }),
+        ),
+      );
+      expect(failure.reason).toBe("denied");
+      expect(samples).toBe(1);
+      expect(retry.writes).toEqual([]);
+      expect(load(db).control.invitation?.greatestSecond).toBe(
+        InvitationWatermark.make(1_800_000_600),
+      );
+      expect(load(db).inventory.resources.gateway?.state).toBe("staged");
+    }).pipe(Effect.scoped),
+  ));
+
+for (const [mode, trigger] of [
+  ["ignored", "BEFORE UPDATE ON installation BEGIN SELECT RAISE(IGNORE); END"],
+  [
+    "reverted",
+    `AFTER UPDATE ON installation
+     WHEN json_extract(NEW.data, '$.control.invitation.greatestSecond') >
+       json_extract(OLD.data, '$.control.invitation.greatestSecond')
+     BEGIN UPDATE installation SET data = OLD.data; END`,
+  ],
+] as const)
+  test(
+    "dispatch stays frozen across restarts when a watermark write is " + mode,
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const clock = yield* TestClock.make();
+          yield* clock.setTime(1_800_000_000_000);
+          const run = provisionInstallation(target, yield* initial).pipe(
+            Effect.provideService(Clock.Clock, clock),
+          );
+          const held = operator(db, { stopAfter: "record-invite" });
+          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+          const prior = load(db);
+          db.run("CREATE TRIGGER lose_time " + trigger);
+          yield* clock.setTime(1_800_000_600_000);
+          const failed = operator(db);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(failed.layer)))).reason,
+          ).toBe("evidence");
+          expect(failed.writes).toEqual([]);
+          expect(load(db)).toEqual(prior);
+          using restarted = Database.deserialize(db.serialize());
+          restarted.run("DROP TRIGGER lose_time");
+          yield* clock.setTime(1_800_000_001_000);
+          const retry = operator(restarted);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
+          ).toBe("evidence");
+          expect(retry.writes).toEqual([]);
+          expect(load(restarted)).toEqual(prior);
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+test("a concurrent trusted clock advance invalidates the prepared mutation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(1_800_000_000_000);
+      const run = provisionInstallation(target, yield* initial).pipe(
+        Effect.provideService(Clock.Clock, clock),
+      );
+      const held = operator(db, { stopAfter: "record-invite" });
+      yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+      const { inventory, control } = load(db);
+      const { invitation } = control;
+      if (!invitation) return yield* Effect.die("missing invitation");
+      const greatestSecond = InvitationWatermark.make(1_800_000_001);
+      yield* clock.setTime(1_800_000_001_000);
+      const stale = operator(db, {
+        afterPrepare: Effect.sync(() => {
+          save(db, {
+            inventory,
+            control: {
+              ...control,
+              invitation: { ...invitation, greatestSecond },
+            },
+          });
+        }),
+      });
+      expect(
+        (yield* Effect.flip(run.pipe(Effect.provide(stale.layer)))).reason,
+      ).toBe("conflict");
+      expect(stale.writes).toEqual([]);
+      expect(load(db).inventory).toEqual(inventory);
+      expect(load(db).control.invitation?.greatestSecond).toBe(greatestSecond);
+      yield* run.pipe(Effect.provide(operator(db).layer));
+    }).pipe(Effect.scoped),
   ));
