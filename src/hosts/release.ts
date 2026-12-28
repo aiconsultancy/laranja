@@ -23,6 +23,7 @@ export {
 } from "../release/index.ts";
 
 const { artifactDigest } = Ticket.fields;
+// Direct archives compare the exact JSON encoding, including field order.
 export const Bundle = Schema.Struct({
   html: Schema.NonEmptyString,
   css: Schema.NullOr(Schema.String),

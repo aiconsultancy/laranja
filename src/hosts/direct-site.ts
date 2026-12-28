@@ -62,7 +62,11 @@ export const directRegistration = ({
 }: typeof DirectSiteBinding.Type) =>
   ObservationRegistration.make(hash([serviceId, revision].join("\0")));
 
+const observationRevision = Schema.Natural.pipe(
+  Schema.brand("DirectObservationRevision"),
+);
 export const DirectSiteView = Schema.Struct({
+  observationRevision: Schema.optionalKey(observationRevision),
   revision: DirectSiteBinding.fields.revision,
   input: DirectSiteInput,
   principal: Principal,
@@ -138,6 +142,26 @@ const BoundState = Schema.Struct({
   release: State,
 });
 
+const ArchiveState = Schema.Struct({
+  ...BoundState.fields,
+  observationRevision,
+});
+const sameRelease = Schema.toEquivalence(State);
+const sameSnapshot = Schema.toEquivalence(ArchiveState);
+const nextAction = (binding: typeof DirectSiteBinding.Type) =>
+  binding.lockedTestsRequired || binding.testsRequired
+    ? "provide-test-evidence"
+    : "review-plan";
+
+function stableObservation(
+  start: typeof ArchiveState.Type | undefined,
+  end: typeof ArchiveState.Type | undefined,
+  serving: typeof State.Type,
+) {
+  if (!start || !end) return start === end;
+  return sameSnapshot(start, end) && sameRelease(start.release, serving);
+}
+
 // One trusted directory enumerates only registered destinations, never
 // arbitrary hosts. Keep the resolved store and reader stable for this check.
 interface Site {
@@ -145,7 +169,7 @@ interface Site {
   readonly store: Store;
   readonly state: () => Effect.Effect<unknown, Response>;
   // Required only for archive submission. The directory supplies an atomic
-  // snapshot of this binding and its current authoritative release state.
+  // snapshot of this binding, release and monotonic observation revision.
   readonly archiveStateNow?: () => unknown;
 }
 interface Host {
@@ -186,14 +210,48 @@ const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
   if (Schema.is(DirectSiteError)(result)) return yield* result;
   return result;
 });
+function archiveSnapshot(
+  site: Site,
+  registered: typeof DirectSiteBinding.Type,
+) {
+  if (!site.archiveStateNow) return undefined;
+  const decoded = Schema.decodeUnknownOption(
+    ArchiveState,
+    strict,
+  )(site.archiveStateNow());
+  if (Option.isNone(decoded)) return unavailable();
+  const bound = decoded.value;
+  if (
+    !sameDestination(registered, bound) ||
+    registered.revision !== bound.revision
+  )
+    return stale();
+  return bound;
+}
+const snapshot = Effect.fnUntraced(function* (
+  site: Site,
+  registered: typeof DirectSiteBinding.Type,
+) {
+  const current = yield* Effect.try({
+    try: () => archiveSnapshot(site, registered),
+    catch: unavailable,
+  });
+  if (Schema.is(DirectSiteError)(current)) return yield* current;
+  return current;
+});
 const readFailure = (e: Response) =>
   e.status === 409 ? stale() : unavailable();
 
-function sameResources(
-  a: Pick<Site, "store" | "state">,
-  b: Pick<Site, "store" | "state">,
-) {
-  return a.store === b.store && a.state === b.state;
+type Registration = Pick<
+  Effect.Success<ReturnType<typeof resolve>>,
+  "store" | "state" | "registered"
+>;
+function sameRegistration(a: Registration, b: Registration) {
+  return (
+    a.store === b.store &&
+    a.state === b.state &&
+    sameBinding(a.registered, b.registered)
+  );
 }
 function sameSession(
   principal: typeof Principal.Type,
@@ -227,6 +285,7 @@ const checkSite = Effect.fnUntraced(function* (
   ).pipe(Effect.mapError(unavailable));
   const actor = yield* host.verify(raw, request).pipe(Effect.mapError(denied));
   if (!actor.allowed("promote")) return yield* denied();
+  const start = yield* snapshot(site, registered);
   const files = yield* capture;
   if (files.digest !== plan.artifactDigest) return yield* invalid();
   const read = () =>
@@ -259,11 +318,13 @@ const checkSite = Effect.fnUntraced(function* (
     .pipe(Effect.mapError(denied));
   const serving = yield* read().pipe(Effect.mapError(readFailure));
   const latest = yield* resolve(host, registered.origin);
+  const end = yield* snapshot(latest.site, registered);
+
   const now = yield* DateTime.now;
   if (!sameSession(actor.principal, confirmed, now)) return yield* denied();
   if (
-    !sameBinding(registered, latest.registered) ||
-    !sameResources({ store, state }, latest) ||
+    !sameRegistration({ registered, store, state }, latest) ||
+    !stableObservation(start, end, serving) ||
     generation !== plan.generation ||
     serving.current !== current ||
     serving.generation !== generation ||
@@ -271,14 +332,12 @@ const checkSite = Effect.fnUntraced(function* (
   )
     return yield* stale();
   const view = DirectSiteView.make({
+    ...(start ? { observationRevision: start.observationRevision } : {}),
     input: plan,
     revision: registered.revision,
     principal: actor.principal,
     tests: "Not run",
-    next:
-      registered.lockedTestsRequired || registered.testsRequired
-        ? "provide-test-evidence"
-        : "review-plan",
+    next: nextAction(registered),
     serving: {
       current,
       generation,
@@ -313,7 +372,6 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
 
 type Checked = Effect.Success<ReturnType<typeof checkSite>>;
 const sameView = Schema.toEquivalence(DirectSiteView);
-const sameRelease = Schema.toEquivalence(State);
 
 function archivePrefix(binding: typeof DirectSiteBinding.Type) {
   const namespace = hash(
@@ -349,17 +407,12 @@ export function directArchiveReader(
 function dispatchFailure(host: Host, checked: Checked, clock: Clock.Clock) {
   const current = resolveNow(host, checked.registered.origin);
   if (Schema.is(DirectSiteError)(current)) return current;
-  const snapshot = Schema.decodeUnknownOption(
-    BoundState,
-    strict,
-  )(current.site.archiveStateNow?.());
-  if (Option.isNone(snapshot)) return unavailable();
-  const bound = snapshot.value;
+  const bound = archiveSnapshot(current.site, current.registered);
+  if (Schema.is(DirectSiteError)(bound)) return bound;
+  if (!bound) return unavailable();
   if (
-    !sameResources(checked, current) ||
-    !sameBinding(checked.registered, current.registered) ||
-    !sameDestination(checked.registered, bound) ||
-    checked.registered.revision !== bound.revision ||
+    !sameRegistration(checked, current) ||
+    checked.view.observationRevision !== bound.observationRevision ||
     !sameRelease(checked.serving, bound.release)
   )
     return stale();
@@ -401,7 +454,7 @@ const compareArchive = Effect.fnUntraced(function* (
 
 export const DirectSiteArchive = Schema.Struct({
   archived: Schema.Literal(true),
-  view: DirectSiteView,
+  view: Schema.Struct({ ...DirectSiteView.fields, observationRevision }),
 });
 
 export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
@@ -423,8 +476,10 @@ export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
       checked.view.next !== "review-plan"
     )
       return yield* denied();
+    const { observationRevision } = checked.view;
+    if (observationRevision === undefined) return yield* unavailable();
     if (!sameView(checked.view, expected)) return yield* stale();
-    return checked;
+    return { ...checked, view: { ...checked.view, observationRevision } };
   });
   const first = yield* prepare(inspectUpload(upload));
   const { html, css, digest } = first.files;
@@ -461,8 +516,7 @@ export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
   const fresh = yield* prepare(Effect.succeed(first.files));
   if (
     fresh.now.epochMilliseconds < first.now.epochMilliseconds ||
-    !sameBinding(first.registered, fresh.registered) ||
-    !sameResources(first, fresh) ||
+    !sameRegistration(first, fresh) ||
     !sameRelease(first.serving, fresh.serving)
   )
     return yield* stale();

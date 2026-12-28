@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { type Brand, Clock, Effect, Fiber, Schema } from "effect";
 
 import {
   archiveDirectSite,
@@ -8,6 +8,7 @@ import {
   directRegistration,
   DirectSiteArchive,
   DirectSiteBinding,
+  type DirectSiteView,
   reviewDirectSite,
 } from "../src/hosts/direct-site.ts";
 import { bundleDigest } from "../src/hosts/import-site.ts";
@@ -16,6 +17,10 @@ import { load } from "../src/hosts/preview-receipt.ts";
 import { initialState, State } from "../src/release/index.ts";
 import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
 
+type Revision<T extends Brand.Brand<"DirectObservationRevision">> = T;
+export type Contract = Revision<
+  NonNullable<typeof DirectSiteView.Type.observationRevision>
+>;
 const scope = { organizationId: "studio", projectId: "marketing" };
 const destination = {
   ...scope,
@@ -39,6 +44,7 @@ const binding = {
   lockedTestsRequired: false,
 };
 const snapshot = { ...destination, revision: 1, release: initialState };
+const archiveSnapshot = { ...snapshot, observationRevision: 0 };
 const request = (token = owner) =>
   new Request(destination.origin, {
     headers: { "Cf-Access-Jwt-Assertion": token },
@@ -62,7 +68,7 @@ const setup = () => {
     binding,
     store,
     state: () => Effect.succeed(snapshot),
-    archiveStateNow: () => snapshot,
+    archiveStateNow: () => archiveSnapshot,
   };
   const host = { current: () => [site], verify: authorize };
   const review = reviewDirectSite(host, request(), plan, upload);
@@ -90,7 +96,8 @@ test("archive the public folder once and read the original bytes with the existi
       expect(values.size).toBe(0);
       const archive = archiveDirectSite(host, request(), view, folder);
       const result = yield* archive;
-      expect(result).toEqual({ archived: true, view });
+      expect(result.archived).toBe(true);
+      expect(view).toEqual(result.view);
       const codec = Schema.fromJsonString(DirectSiteArchive);
       expect(
         yield* Schema.decodeEffect(codec)(
@@ -199,7 +206,7 @@ test("separate service registrations share no assets even on the same store", ()
           {
             ...site,
             binding: registration,
-            archiveStateNow: () => bound,
+            archiveStateNow: () => ({ ...bound, observationRevision: 1 }),
             state,
           },
         ],
@@ -248,6 +255,8 @@ test("reject a changed review, signed caller, bytes or effective test gate", () 
         [{ ...view, approval: true }, "denied"],
         [{ ...view, input: { ...plan, generation: 1 } }, "stale"],
         [{ ...view, revision: 2 }, "stale"],
+        [{ ...view, observationRevision: 1 }, "stale"],
+        [{ ...view, observationRevision: -1 }, "denied"],
         [{ ...view, serving: { ...view.serving, status: "healthy" } }, "stale"],
       ] as const) {
         expect(
@@ -299,9 +308,9 @@ test("compare current resources, policy, scope and release again at create dispa
       const absent = { archiveStateNow: () => null };
       for (const patch of [
         absent,
-        { archiveStateNow: () => ({ ...snapshot, revision: 2 }) },
-        { archiveStateNow: () => ({ ...snapshot, serviceId: "other" }) },
-        { archiveStateNow: () => changed },
+        { archiveStateNow: () => ({ ...archiveSnapshot, revision: 2 }) },
+        { archiveStateNow: () => ({ ...archiveSnapshot, serviceId: "other" }) },
+        { archiveStateNow: () => ({ ...changed, observationRevision: 0 }) },
         { state: () => Effect.succeed(changed) },
         { binding: { ...binding, revision: 2 } },
         { binding: { ...binding, lockedTestsRequired: true } },
@@ -328,6 +337,92 @@ test("compare current resources, policy, scope and release again at create dispa
     }),
   ));
 
+test("archive requires a stable observation revision even if the report is missing", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { site, host, review, values } = setup();
+      const { binding, state, store } = site;
+      const readOnly = { ...host, current: () => [{ binding, state, store }] };
+      const view = yield* reviewDirectSite(readOnly, request(), plan, upload);
+      expect(view.observationRevision).toBeUndefined();
+      expect(Schema.is(DirectSiteArchive)({ archived: true, view })).toBe(
+        false,
+      );
+      expect(
+        (yield* Effect.flip(
+          archiveDirectSite(readOnly, request(), view, upload),
+        )).reason,
+      ).toBe("unavailable");
+      let revision = 0;
+      const changing = {
+        ...host,
+        current: () => [
+          {
+            ...site,
+            archiveStateNow: () => ({
+              ...snapshot,
+              observationRevision: revision++,
+            }),
+          },
+        ],
+      };
+      expect(
+        (yield* Effect.flip(
+          archiveDirectSite(changing, request(), yield* review, upload),
+        )).reason,
+      ).toBe("stale");
+      expect(revision).toBe(2);
+      expect(values.size).toBe(0);
+    }),
+  ));
+
+test("a thrown dispatch check refuses the write and a final rebind refuses confirmation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const fault of ["directory", "snapshot", "rebind"]) {
+        const { site, host, store, env, review } = setup();
+        let reads = 0;
+        let puts = 0;
+        store.get = (key) => {
+          if (key.startsWith("direct/")) reads++;
+          return env.STORE.get(key);
+        };
+        store.put = (...args) => {
+          puts++;
+          return env.STORE.put(...args);
+        };
+        const current = () => {
+          if (reads && fault === "directory") throw new Error("directory");
+          if (reads && fault === "snapshot")
+            return [
+              {
+                ...site,
+                archiveStateNow: () => {
+                  throw new Error("snapshot");
+                },
+              },
+            ];
+          if (reads === 2 && fault === "rebind")
+            return [{ ...site, binding: { ...binding, revision: 2 } }];
+          return [site];
+        };
+        const failure = yield* Effect.flip(
+          archiveDirectSite(
+            { ...host, current },
+            request(),
+            yield* review,
+            upload,
+          ),
+        );
+        expect(failure.reason).toBe(
+          fault === "rebind" ? "stale" : "unavailable",
+        );
+        expect(puts).toBe(fault === "rebind" ? 1 : 0);
+        expect(reads).toBe(puts + 1);
+      }
+    }),
+  ));
+
 const withClock = (clock: Clock.Clock, now: () => number) =>
   Effect.provideService(Clock.Clock, {
     currentTimeMillis: Effect.sync(now),
@@ -339,7 +434,7 @@ const withClock = (clock: Clock.Clock, now: () => number) =>
     sleep: (duration) => clock.sleep(duration),
   });
 
-test("observation expiry at dispatch or final readback requires a fresh review", () =>
+test("expired or superseded reports at dispatch and confirmation require a fresh review", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const clock = yield* Clock.Clock;
@@ -357,8 +452,26 @@ test("observation expiry at dispatch or final readback requires a fresh review",
         previous: null,
       });
       const bound = { ...snapshot, release };
-      for (const delay of [1, 2]) {
+      for (const [delay, change] of [
+        [1, "expiry"],
+        [2, "expiry"],
+        [1, "replace"],
+        [2, "replace"],
+      ] as const) {
         const { store, site, env, host, values } = setup();
+        // The synthetic store commits synchronously. Advance the registration
+        // counter with the journal write before returning its promise.
+        let observationRevision = 0;
+        store.put = (key, body, options) => {
+          const previous = values.get(key);
+          const result = env.STORE.put(key, body, options);
+          if (
+            key.startsWith("observation-journals/") &&
+            values.get(key) !== previous
+          )
+            observationRevision++;
+          return result;
+        };
         const observer = observation(
           store,
           reporter,
@@ -366,7 +479,7 @@ test("observation expiry at dispatch or final readback requires a fresh review",
           directRegistration(registered),
         );
         const { target } = yield* observer.get({});
-        const start = yield* Clock.currentTimeMillis;
+        const start = (yield* Clock.currentTimeMillis) - 1000;
         yield* observer.report(
           yield* Schema.decodeEffect(ObservationInput)({
             target,
@@ -379,7 +492,13 @@ test("observation expiry at dispatch or final readback requires a fresh review",
         const state = () => Effect.succeed(bound);
         const deployed = {
           ...host,
-          current: () => [{ ...site, state, archiveStateNow: () => bound }],
+          current: () => [
+            {
+              ...site,
+              state,
+              archiveStateNow: () => ({ ...bound, observationRevision }),
+            },
+          ],
         };
         const view = yield* reviewDirectSite(
           deployed,
@@ -388,18 +507,45 @@ test("observation expiry at dispatch or final readback requires a fresh review",
           upload,
         );
         expect(view.serving.status).toBe("healthy");
+        expect(view.observationRevision === 1).toBe(true);
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
         let reads = 0;
         store.get = (key) => {
-          if (key.startsWith("direct/")) reads++;
+          if (
+            key.startsWith("direct/") &&
+            ++reads === delay &&
+            change === "replace"
+          ) {
+            entered.resolve();
+            return resume.promise.then(() => env.STORE.get(key));
+          }
           return env.STORE.get(key);
         };
         const now = yield* Clock.currentTimeMillis;
         const archive = archiveDirectSite(deployed, request(), view, upload);
-        const failure = yield* Effect.flip(
-          archive.pipe(
-            withClock(clock, () => (reads >= delay ? start + 60000 : now)),
-          ),
-        );
+        const attempt =
+          change === "expiry"
+            ? archive.pipe(
+                withClock(clock, () => (reads >= delay ? start + 60000 : now)),
+              )
+            : archive;
+        const fiber = yield* attempt.pipe(Effect.flip, Effect.forkChild);
+        if (change === "replace") {
+          yield* Effect.promise(() => entered.promise);
+          yield* observer.report(
+            yield* Schema.decodeEffect(ObservationInput)({
+              target,
+              generation: 3,
+              current,
+              measuredAt: yield* Clock.currentTimeMillis,
+              result: { kind: "failed", status: 503 },
+            }),
+          );
+          expect(observationRevision).toBe(2);
+          resume.resolve();
+        }
+        const failure = yield* Fiber.join(fiber);
         expect(failure.reason).toBe("stale");
         expect(reads).toBe(delay);
         expect(
@@ -501,7 +647,7 @@ test("a throw after a synchronous commit requires fresh access and byte readback
           ...site,
           binding: { ...binding, revision: 2 },
           state: () => Effect.succeed(changed),
-          archiveStateNow: () => changed,
+          archiveStateNow: () => ({ ...changed, observationRevision: 0 }),
         };
         const current = () => (committed && rebind ? [rebound] : [site]);
         const archive = archiveDirectSite(
@@ -527,6 +673,7 @@ test("a missing, corrupt or unconfirmed object never earns success or an overwri
         ["lost", "archive-missing"],
         ["partial", "archive-conflict"],
         ["malformed", "archive-conflict"],
+        ["reordered", "archive-conflict"],
         ["absent", "archive-missing"],
       ] as const) {
         const { host, values, store, env, review } = setup();
@@ -539,6 +686,11 @@ test("a missing, corrupt or unconfirmed object never earns success or an overwri
           creates++;
           if (fault === "partial") values.set(key, body.slice(0, 12));
           if (fault === "malformed") values.set(key, "x".repeat(body.length));
+          if (fault === "reordered") {
+            const reordered =
+              "{" + body.slice(1, -1).split(",").reverse().join(",") + "}";
+            values.set(key, reordered);
+          }
           if (fault === "lost") throw new Error("unavailable");
           return {};
         };
@@ -550,6 +702,16 @@ test("a missing, corrupt or unconfirmed object never earns success or an overwri
         );
         expect((yield* Effect.flip(archive)).reason).toBe(reason);
         expect(creates).toBe(fault === "get" ? 0 : 1);
+        if (fault === "reordered") {
+          const registered =
+            yield* Schema.decodeEffect(DirectSiteBinding)(binding);
+          const saved = yield* load(
+            directArchiveReader(store, registered),
+            plan.artifactDigest,
+          );
+          expect(saved?.html.equals(html)).toBe(true);
+          expect(saved?.css?.equals(css)).toBe(true);
+        }
         if (values.size) {
           const prior = [...values.entries()];
           expect((yield* Effect.flip(archive)).reason).toBe(reason);
