@@ -40,14 +40,22 @@ const encode = Schema.encodeOption(Schema.fromJsonString(Schema.Unknown));
 const sameInventory = Schema.toEquivalence(InstallationEvidence);
 const sameControl = Schema.toEquivalence(ProvisioningState);
 
+const timePath = "$.control.invitation.greatestSecond";
+// Seed or tamper in tests only. A prepared installation update cannot replace
+// the clock after seeding. Both fields share the same SQLite commit at seed.
+const seed = `UPDATE installation SET data = json_remove(?, '${timePath}'), greatest = ?`;
 export function save(db: Database, snapshot: typeof Snapshot.Encoded) {
-  return db.run("UPDATE installation SET data = ?", [
+  db.run(seed, [
     Option.getOrNull(encode(snapshot)),
+    snapshot.control.invitation?.greatestSecond ?? null,
   ]);
 }
 export function load(db: Database) {
   const row = db
-    .query<{ data: string }, []>("SELECT data FROM installation")
+    .query<{ data: string }, []>(
+      `SELECT CASE WHEN greatest IS NULL THEN data
+      ELSE json_set(data, '${timePath}', greatest) END AS data FROM installation`,
+    )
     .get();
   const result = decode(row?.data ?? "");
   strictEqual(result._tag, "Some");
@@ -55,11 +63,12 @@ export function load(db: Database) {
 }
 export function fresh() {
   const db = new Database();
-  db.run("CREATE TABLE installation (data TEXT NOT NULL)");
   db.run(
-    "CREATE TABLE advancing (id INTEGER PRIMARY KEY CHECK(id = 1), observed INTEGER NOT NULL)",
+    `CREATE TABLE installation (data TEXT NOT NULL CHECK(json_type(data, '${timePath}') IS NULL), greatest INTEGER)`,
   );
-  db.run("INSERT INTO installation VALUES ('{}')");
+  db.run("CREATE TABLE dispatch_ready (id INTEGER PRIMARY KEY CHECK(id = 1))");
+  db.run("INSERT INTO dispatch_ready VALUES (1)");
+  db.run("INSERT INTO installation (data) VALUES ('{}')");
   save(db, {
     inventory: empty,
     control: { checkpoint: null, application: null, invitation: null },
@@ -156,45 +165,79 @@ function prepare(db: Database, args: Apply, clock: Clock.Clock, noOp: boolean) {
   strictEqual(updated._tag, "Some");
   const encoded = encodeChecked(updated.value);
   strictEqual(encoded._tag, "Some");
-  const statement = db.query<never, [string]>(
-    control.invitation
-      ? `UPDATE installation SET data = json_set(?, '$.control.invitation.greatestSecond',
-       json_extract(data, '$.control.invitation.greatestSecond'))`
-      : "UPDATE installation SET data = ?",
+  const seedAt = control.invitation
+    ? undefined
+    : updated.value.control.invitation?.greatestSecond;
+  const update = db.query<never, [string]>(
+    `UPDATE installation SET data = json_remove(?, '${timePath}')`,
   );
+  const invite = db.query<never, [string, number]>(seed);
+  const submit =
+    seedAt === undefined
+      ? () => update.run(encoded.value)
+      : () => invite.run(encoded.value, seedAt);
   return {
-    seedAt: control.invitation
-      ? undefined
-      : updated.value.control.invitation?.greatestSecond,
-    submit: noOp ? () => undefined : () => statement.run(encoded.value),
+    seedAt,
+    expected: updated.value,
+    submit: noOp ? () => undefined : submit,
   };
 }
 
-// Leave a durable stop on an unconfirmed advance, including after a restart.
-// An affected row alone cannot prove the intended value survived a trigger.
-function checkClock(db: Database) {
-  strictEqual(db.query("SELECT observed FROM advancing").get(), null);
-}
-function advance(db: Database, second: number) {
-  const snapshot = load(db);
-  const prior = snapshot.control.invitation;
-  if (!prior) return undefined;
-  if (second <= prior.greatestSecond) return prior.greatestSecond;
-  const greatestSecond = InvitationWatermark.make(second);
-  const control = {
-    ...snapshot.control,
-    invitation: { ...prior, greatestSecond },
-  };
+// A missing permission freezes the installation across restarts. Consume
+// and confirm it before sampling. Restore it only after exact readback.
+function checkReady(db: Database, expected: boolean) {
   strictEqual(
-    db.run("INSERT INTO advancing VALUES (1, ?)", [second]).changes,
+    !!db.query("SELECT id FROM dispatch_ready WHERE id = 1").get(),
+    expected,
+  );
+}
+function advance(
+  db: Database,
+  expected: typeof Snapshot.Type,
+  prior: typeof InvitationWatermark.Type,
+  second: number,
+) {
+  if (second <= prior) return prior;
+  const greatest = InvitationWatermark.make(second);
+  strictEqual(
+    db.run("UPDATE installation SET greatest = ? WHERE greatest = ?", [
+      greatest,
+      prior,
+    ]).changes,
     1,
   );
-  strictEqual(save(db, { ...snapshot, control }).changes, 1);
+  verifyState(db, expected, greatest);
+  return greatest;
+}
+
+function verifyState(
+  db: Database,
+  expected: typeof Snapshot.Type,
+  greatestSecond: typeof InvitationWatermark.Type,
+) {
   const persisted = load(db);
-  ok(sameInventory(snapshot.inventory, persisted.inventory));
-  ok(sameControl(control, persisted.control));
-  strictEqual(db.run("DELETE FROM advancing WHERE id = 1").changes, 1);
-  return persisted.control.invitation?.greatestSecond;
+  const { control, inventory } = expected;
+  ok(control.invitation);
+  ok(sameInventory(inventory, persisted.inventory));
+  ok(
+    sameControl(
+      { ...control, invitation: { ...control.invitation, greatestSecond } },
+      persisted.control,
+    ),
+  );
+}
+
+function confirm(
+  db: Database,
+  expected: typeof Snapshot.Type,
+  greatestSecond: typeof InvitationWatermark.Type,
+) {
+  // Read back the complete result before restoring permission at commit.
+  db.transaction(() => {
+    strictEqual(db.run("INSERT INTO dispatch_ready VALUES (1)").changes, 1);
+    checkReady(db, true);
+    verifyState(db, expected, greatestSecond);
+  })();
 }
 
 // A single connection and synchronous dispatch model one installation lock.
@@ -207,7 +250,7 @@ function dispatch(
   prepared: ReturnType<typeof prepare>,
 ) {
   const [current, control, write, ready] = args;
-  checkClock(db);
+  checkReady(db, true);
   const latest = load(db);
   if (
     db.inTransaction ||
@@ -225,9 +268,30 @@ function dispatch(
     prepared.seedAt !== Math.floor(clock.currentTimeMillisUnsafe() / 1000)
   )
     return false;
-  if (!ready((second) => advance(db, second))) return false;
-  prepared.submit();
-  return true;
+  if (!control.invitation) {
+    if (!ready(() => undefined)) return false;
+    prepared.submit();
+    return true;
+  }
+  strictEqual(db.run("DELETE FROM dispatch_ready WHERE id = 1").changes, 1);
+  checkReady(db, false);
+  let greatest = control.invitation.greatestSecond;
+  verifyState(db, latest, greatest);
+  const eligible = ready((second) => {
+    greatest = advance(db, latest, greatest, second);
+    return greatest;
+  });
+  if (eligible) {
+    try {
+      prepared.submit();
+    } catch (error) {
+      // Retry an aborted local statement only on exact unchanged readback.
+      confirm(db, latest, greatest);
+      throw error;
+    }
+  }
+  confirm(db, eligible ? prepared.expected : latest, greatest);
+  return eligible;
 }
 
 export function operator(
@@ -244,7 +308,7 @@ export function operator(
   const release = options.release ?? { ...pin };
   const read = Effect.try({
     try: () => {
-      checkClock(db);
+      checkReady(db, true);
       return load(db);
     },
     catch: () => InstallationError.make({ reason: "evidence" }),

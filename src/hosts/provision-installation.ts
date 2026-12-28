@@ -63,9 +63,10 @@ type Write =
 // as InvitationTime for greatestSecond. A concurrent advance conflicts.
 // Validate the whole seed, prepare the mutation and recheck all pins before
 // calling ready once at submission under the installation lock. Preserve
-// clock advances even on a later failure. Verify persistence before returning
-// each advance or freeze for reconciliation. Submit synchronously on success
-// without further preparation. Stop on refusal or an uncertain reply.
+// clock advances even on a later failure. Once seeded, establish a durable
+// stop before sampling and verify each advance. Submit synchronously on success without
+// further preparation. Keep the stop until readback proves the result and
+// clock agree. An uncertain reply requires independent reconciliation.
 export class InstallationOperator extends Context.Service<
   InstallationOperator,
   {

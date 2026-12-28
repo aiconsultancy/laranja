@@ -205,55 +205,80 @@ test("an operator cannot skip, reuse or defer the submission guard", () =>
     }),
   ));
 
-test("the first clock sample for serving is retained even if the next one rolls back", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      using db = fresh();
-      const clock = yield* TestClock.make();
-      yield* clock.setTime(1_800_000_000_000);
-      const run = provisionInstallation(target, yield* initial);
-      const held = operator(db, { stopAfter: "record-invite" });
-      yield* Effect.flip(
-        run.pipe(
-          Effect.provide(held.layer),
-          Effect.provideService(Clock.Clock, clock),
-        ),
-      );
-      let samples = 0;
-      const retry = operator(db);
-      const failure = yield* Effect.flip(
-        run.pipe(
-          Effect.provide(retry.layer),
-          Effect.provideService(Clock.Clock, {
-            currentTimeMillis: clock.currentTimeMillis,
-            currentTimeMillisUnsafe: () =>
-              samples++ === 0 ? 1_800_000_600_000 : 1_800_000_001_000,
-            currentTimeNanos: clock.currentTimeNanos,
-            currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-            monotonicTimeNanos: clock.monotonicTimeNanos,
-            monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-            sleep: (duration) => clock.sleep(duration),
-          }),
-        ),
-      );
-      expect(failure.reason).toBe("denied");
-      expect(samples).toBe(1);
-      expect(retry.writes).toEqual([]);
-      expect(load(db).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(1_800_000_600),
-      );
-      expect(load(db).inventory.resources.gateway?.state).toBe("staged");
-    }).pipe(Effect.scoped),
-  ));
+for (const [title, first, next, count] of [
+  ["do not sample until the durable stop is confirmed", 600, 1, 0],
+  ["retain expiry on the first serving sample", 600, 1, 1],
+  [
+    "retain a mid-guard second change even within the invitation window",
+    10,
+    11,
+    2,
+  ],
+] as const)
+  test(title, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const clock = yield* TestClock.make();
+        yield* clock.setTime(1_800_000_000_000);
+        const run = provisionInstallation(target, yield* initial);
+        const held = operator(db, { stopAfter: "record-invite" });
+        yield* Effect.flip(
+          run.pipe(
+            Effect.provide(held.layer),
+            Effect.provideService(Clock.Clock, clock),
+          ),
+        );
+        if (count === 0)
+          db.run(
+            "CREATE TRIGGER keep_ready BEFORE DELETE ON dispatch_ready BEGIN SELECT RAISE(IGNORE); END",
+          );
+        const sampledWhileStopped: boolean[] = [];
+        const retry = operator(db);
+        const failure = yield* Effect.flip(
+          run.pipe(
+            Effect.provide(retry.layer),
+            Effect.provideService(Clock.Clock, {
+              currentTimeMillis: clock.currentTimeMillis,
+              currentTimeMillisUnsafe: () => {
+                sampledWhileStopped.push(
+                  db.query("SELECT id FROM dispatch_ready").get() === null,
+                );
+                return (
+                  (1_800_000_000 +
+                    (sampledWhileStopped.length === 1 ? first : next)) *
+                  1000
+                );
+              },
+              currentTimeNanos: clock.currentTimeNanos,
+              currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+              monotonicTimeNanos: clock.monotonicTimeNanos,
+              monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+              sleep: (duration) => clock.sleep(duration),
+            }),
+          ),
+        );
+        expect(failure.reason).toBe(count === 0 ? "evidence" : "denied");
+        expect(sampledWhileStopped).toHaveLength(count);
+        expect(sampledWhileStopped).not.toContain(false);
+        expect(retry.writes).toEqual([]);
+        expect(load(db).control.invitation?.greatestSecond).toBe(
+          InvitationWatermark.make(
+            1_800_000_000 + (count === 0 ? 0 : Math.max(first, next)),
+          ),
+        );
+        expect(load(db).inventory.resources.gateway?.state).toBe("staged");
+      }).pipe(Effect.scoped),
+    ),
+  );
 
 for (const [mode, trigger] of [
   ["ignored", "BEFORE UPDATE ON installation BEGIN SELECT RAISE(IGNORE); END"],
   [
     "reverted",
     `AFTER UPDATE ON installation
-     WHEN json_extract(NEW.data, '$.control.invitation.greatestSecond') >
-       json_extract(OLD.data, '$.control.invitation.greatestSecond')
-     BEGIN UPDATE installation SET data = OLD.data; END`,
+     WHEN NEW.greatest > OLD.greatest
+     BEGIN UPDATE installation SET greatest = OLD.greatest; END`,
   ],
 ] as const)
   test(
@@ -327,3 +352,58 @@ test("a concurrent trusted clock advance invalidates the prepared mutation", () 
       yield* run.pipe(Effect.provide(operator(db).layer));
     }).pipe(Effect.scoped),
   ));
+
+for (const [failure, trigger, storedSecond] of [
+  [
+    "failed readiness insert",
+    "BEFORE INSERT ON dispatch_ready BEGIN SELECT RAISE(IGNORE); END",
+    10,
+  ],
+  [
+    "clock rollback during the serving update",
+    `AFTER UPDATE OF data ON installation
+     WHEN json_extract(NEW.data, '$.inventory.resources.gateway.state') = 'serving'
+     BEGIN UPDATE installation SET greatest = 1800000000; END`,
+    0,
+  ],
+] as const)
+  test(
+    "a lost serving reply after " +
+      failure +
+      " freezes completion across restart",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const clock = yield* TestClock.make();
+          yield* clock.setTime(1_800_000_000_000);
+          const run = provisionInstallation(target, yield* initial).pipe(
+            Effect.provideService(Clock.Clock, clock),
+          );
+          const held = operator(db, { stopAfter: "record-invite" });
+          yield* Effect.flip(run.pipe(Effect.provide(held.layer)));
+          db.run("CREATE TRIGGER lose_confirmation " + trigger);
+          yield* clock.setTime(1_800_000_010_000);
+          const lost = operator(db, { stopAfter: "serve" });
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(lost.layer)))).reason,
+          ).toBe("evidence");
+          expect(lost.writes).toEqual([]);
+          const actual = load(db);
+          expect(actual.inventory.resources.gateway?.state).toBe("serving");
+          expect(actual.control.invitation?.greatestSecond).toBe(
+            InvitationWatermark.make(1_800_000_000 + storedSecond),
+          );
+          expect(actual.inventory.journal?.phase).toBe("reserved");
+          using reopened = Database.deserialize(db.serialize());
+          reopened.run("DROP TRIGGER lose_confirmation");
+          yield* clock.setTime(1_800_000_001_000);
+          const retry = operator(reopened);
+          expect(
+            (yield* Effect.flip(run.pipe(Effect.provide(retry.layer)))).reason,
+          ).toBe("evidence");
+          expect(retry.writes).toEqual([]);
+          expect(load(reopened)).toEqual(actual);
+        }).pipe(Effect.scoped),
+      ),
+  );
