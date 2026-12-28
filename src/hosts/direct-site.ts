@@ -1,4 +1,6 @@
-import { DateTime, Effect, Schema } from "effect";
+import { Buffer } from "node:buffer";
+
+import { Clock, DateTime, Effect, Option, Schema } from "effect";
 
 import { ChangeScope } from "../preview-plan/index.ts";
 import { Generation, Principal, Receipt, State } from "../release/index.ts";
@@ -12,7 +14,9 @@ import {
   ObservationInput,
   ObservationRegistration,
 } from "./observation.ts";
+import { verified } from "./preview-receipt.ts";
 import { Origin } from "./release-origin.ts";
+import { Bundle } from "./release.ts";
 import type { Store } from "./store.ts";
 
 // A flat set of named file handles. No paths, commands or Git metadata.
@@ -121,7 +125,7 @@ const inspectUpload = Effect.fnUntraced(function* (upload: unknown) {
   if (!html.length) return yield* invalid();
   const style = decoded["styles.css"];
   const css = style ? yield* readFile(style, limit - html.byteLength) : null;
-  return bundleDigest(html, css);
+  return { html, css, digest: bundleDigest(html, css) };
 });
 
 const sameDestination = Schema.toEquivalence(Schema.Struct(destination));
@@ -138,38 +142,47 @@ interface Site {
   readonly binding: unknown;
   readonly store: Store;
   readonly state: () => Effect.Effect<unknown, Response>;
+  // Required only for archive submission. The directory supplies an atomic
+  // snapshot of this binding and its current authoritative release state.
+  readonly archiveState?: unknown;
 }
 interface Host {
   readonly current: () => readonly Site[];
   readonly verify: ReturnType<typeof verifier>;
 }
-const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
-  const sites = yield* Effect.try({
-    try: () => host.current(),
-    catch: unavailable,
-  });
+function resolveNow(host: Host, origin: string) {
+  const sites = host.current();
   const origins = new Set<string>();
   const services = new Set<string>();
   let found;
   for (const site of sites) {
-    const registered = yield* Schema.decodeUnknownEffect(
+    const decoded = Schema.decodeUnknownOption(
       DirectSiteBinding,
       strict,
-    )(site.binding).pipe(Effect.mapError(unavailable));
+    )(site.binding);
+    if (Option.isNone(decoded)) return unavailable();
+    const registered = decoded.value;
     const key = [
       registered.organizationId,
       registered.projectId,
       registered.serviceId,
     ].join("/");
     if (origins.has(registered.origin) || services.has(key))
-      return yield* unavailable();
+      return unavailable();
     origins.add(registered.origin);
     services.add(key);
     if (registered.origin === origin)
       found = { registered, site, store: site.store, state: site.state };
   }
-  if (!found) return yield* denied();
-  return found;
+  return found ?? denied();
+}
+const resolve = Effect.fnUntraced(function* (host: Host, origin: string) {
+  const result = yield* Effect.try({
+    try: () => resolveNow(host, origin),
+    catch: unavailable,
+  });
+  if (Schema.is(DirectSiteError)(result)) return yield* result;
+  return result;
 });
 const readFailure = (e: Response) =>
   e.status === 409 ? stale() : unavailable();
@@ -192,13 +205,11 @@ function sameSession(
   );
 }
 
-// A read-only preparation check. Never issue a release receipt or make a
-// release decision. Health describes the current deployment only.
-export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
+const checkSite = Effect.fnUntraced(function* (
   host: Host,
   request: Request,
   input: unknown,
-  upload: unknown,
+  capture: ReturnType<typeof inspectUpload>,
 ) {
   const { registered, site, store, state } = yield* resolve(
     host,
@@ -214,8 +225,8 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
   ).pipe(Effect.mapError(unavailable));
   const actor = yield* host.verify(raw, request).pipe(Effect.mapError(denied));
   if (!actor.allowed("promote")) return yield* denied();
-  const digest = yield* inspectUpload(upload);
-  if (digest !== plan.artifactDigest) return yield* invalid();
+  const files = yield* capture;
+  if (files.digest !== plan.artifactDigest) return yield* invalid();
   const read = () =>
     Effect.try({
       try: () => state.call(site),
@@ -257,7 +268,7 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
     (report && !currentMeasurement(report, now))
   )
     return yield* stale();
-  return DirectSiteView.make({
+  const view = DirectSiteView.make({
     input: plan,
     revision: registered.revision,
     principal: actor.principal,
@@ -274,4 +285,186 @@ export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
       ...(report ? { measuredAt: report.measuredAt } : {}),
     },
   });
+  return {
+    view,
+    registered,
+    store,
+    state,
+    files,
+    confirmed,
+    report,
+    serving,
+    now,
+  };
+});
+
+// A read-only preparation check. Never issue a release receipt or make a
+// release decision. Health describes the current deployment only.
+export const reviewDirectSite = Effect.fn("site.reviewDirect")(function* (
+  host: Host,
+  request: Request,
+  input: unknown,
+  upload: unknown,
+) {
+  return (yield* checkSite(host, request, input, inspectUpload(upload))).view;
+});
+
+type Checked = Effect.Success<ReturnType<typeof checkSite>>;
+const sameView = Schema.toEquivalence(DirectSiteView);
+const sameRelease = Schema.toEquivalence(State);
+
+function archivePrefix(binding: typeof DirectSiteBinding.Type) {
+  const namespace = hash(
+    [
+      binding.organizationId,
+      binding.projectId,
+      binding.serviceId,
+      binding.environment,
+      binding.origin,
+      binding.revision,
+    ].join("\0"),
+  );
+  return "direct/" + namespace + "/";
+}
+
+// Hand only this scoped reader to the existing static bundle loader.
+export function directArchiveReader(
+  store: Store,
+  binding: typeof DirectSiteBinding.Type,
+): Pick<Store, "get"> {
+  const prefix = archivePrefix(binding);
+  return {
+    get: (key) =>
+      /^assets\/[a-f0-9]{64}$/.test(key)
+        ? store.get(prefix + key)
+        : Promise.resolve(null),
+  };
+}
+
+// Re-resolve the exact directory and release synchronously before dispatch.
+// No async state read may separate this comparison from a create-only put.
+function dispatchFailure(host: Host, checked: Checked, clock: Clock.Clock) {
+  const current = resolveNow(host, checked.registered.origin);
+  if (Schema.is(DirectSiteError)(current)) return current;
+  const snapshot = Schema.decodeUnknownOption(
+    BoundState,
+    strict,
+  )(current.site.archiveState);
+  if (Option.isNone(snapshot)) return unavailable();
+  const bound = snapshot.value;
+  if (
+    !sameResources(checked, current) ||
+    !sameBinding(checked.registered, current.registered) ||
+    !sameDestination(checked.registered, bound) ||
+    checked.registered.revision !== bound.revision ||
+    !sameRelease(checked.serving, bound.release)
+  )
+    return stale();
+  const now = DateTime.makeUnsafe(clock.currentTimeMillisUnsafe());
+  if (!sameSession(checked.view.principal, checked.confirmed, now))
+    return denied();
+  if (
+    now.epochMilliseconds < checked.now.epochMilliseconds ||
+    (checked.report && !currentMeasurement(checked.report, now))
+  )
+    return stale();
+  return undefined;
+}
+
+const compareArchive = Effect.fnUntraced(function* (
+  checked: Checked,
+  key: string,
+  body: string,
+) {
+  const saved = yield* Effect.tryPromise({
+    try: () => checked.store.get(key),
+    catch: unavailable,
+  });
+  if (saved === null) return false;
+  // Canonical Bundle JSON contains only ASCII. Bound the read, then compare
+  // every byte to the already verified encoding, including null vs empty CSS.
+  if (!saved || saved.size !== body.length) return yield* unavailable();
+  const bytes = yield* Effect.tryPromise({
+    try: () => saved.arrayBuffer(),
+    catch: unavailable,
+  });
+  if (
+    !(bytes instanceof ArrayBuffer) ||
+    !Buffer.from(body).equals(Buffer.from(bytes))
+  )
+    return yield* unavailable();
+  return true;
+});
+
+export const DirectSiteArchive = Schema.Struct({
+  archived: Schema.Literal(true),
+  view: DirectSiteView,
+});
+
+export const archiveDirectSite = Effect.fn("site.archiveDirect")(function* (
+  host: Host,
+  request: Request,
+  review: unknown,
+  upload: unknown,
+) {
+  const expected = yield* Schema.decodeUnknownEffect(
+    DirectSiteView,
+    strict,
+  )(review).pipe(Effect.mapError(denied));
+  const prepare = Effect.fnUntraced(function* (
+    capture: ReturnType<typeof inspectUpload>,
+  ) {
+    const checked = yield* checkSite(host, request, expected.input, capture);
+    if (
+      checked.view.principal !== expected.principal ||
+      checked.view.next !== "review-plan"
+    )
+      return yield* denied();
+    if (!sameView(checked.view, expected)) return yield* stale();
+    return checked;
+  });
+  const first = yield* prepare(inspectUpload(upload));
+  const { html, css, digest } = first.files;
+  const bundle = {
+    html: Buffer.from(html).toString("base64"),
+    css: css === null ? null : Buffer.from(css).toString("base64"),
+  };
+  if (!verified(bundle, digest)) return yield* invalid();
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(Bundle))(
+    bundle,
+  ).pipe(Effect.mapError(invalid));
+  const key = archivePrefix(first.registered) + "assets/" + digest;
+  const clock = yield* Clock.Clock;
+  if (!(yield* compareArchive(first, key, body))) {
+    const refusal = yield* Effect.tryPromise({
+      try: () => {
+        const failure = dispatchFailure(host, first, clock);
+        if (failure) return Promise.resolve(failure);
+        // A conflict or a lost response needs exactly the same fresh readback.
+        return first.store
+          .put(key, body, { onlyIf: { etagDoesNotMatch: "*" } })
+          .then(
+            () => undefined,
+            () => undefined,
+          );
+      },
+      catch: unavailable,
+    });
+    if (refusal) return yield* refusal;
+  }
+  const fresh = yield* prepare(Effect.succeed(first.files));
+  if (
+    fresh.now.epochMilliseconds < first.now.epochMilliseconds ||
+    !sameBinding(first.registered, fresh.registered) ||
+    !sameResources(first, fresh) ||
+    !sameRelease(first.serving, fresh.serving)
+  )
+    return yield* stale();
+  if (!(yield* compareArchive(fresh, key, body))) return yield* unavailable();
+  const failure = yield* Effect.try({
+    try: () => dispatchFailure(host, fresh, clock),
+    catch: unavailable,
+  });
+  if (failure) return yield* failure;
+  return DirectSiteArchive.make({ archived: true, view: fresh.view });
 });
