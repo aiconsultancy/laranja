@@ -59,7 +59,7 @@ const Project = Schema.Struct({
 );
 
 // One trusted organisation registry. A service name is local to a project,
-// and repository roots in the same connection must not overlap.
+// and roots in one connection cannot overlap across projects.
 export const DirectoryRegistry = Schema.Struct({
   organizationId,
   issuer,
@@ -75,14 +75,21 @@ export const DirectoryRegistry = Schema.Struct({
           const repository = [s.provider, s.connectionId, s.repositoryId].join(
             "\0",
           );
-          return repository + "\0" + (s.root === "." ? "" : s.root + "/");
+          return {
+            projectId: p.projectId,
+            path: repository + "\0" + (s.root === "." ? "" : s.root + "/"),
+          };
         }),
       )
-      .sort();
-    return roots.every((root, index) => {
-      const previous = roots[index - 1];
-      return previous === undefined || !root.startsWith(previous);
-    });
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    // Keep the outermost root while traversing its descendants. Siblings
+    // owned by different projects may otherwise hide a parent collision.
+    let parent: (typeof roots)[number] | undefined;
+    for (const root of roots) {
+      if (!parent || !root.path.startsWith(parent.path)) parent = root;
+      else if (root.projectId !== parent.projectId) return false;
+    }
+    return true;
   }),
 );
 
@@ -125,7 +132,7 @@ export const DirectoryView = Schema.Struct({
     teams: Schema.Natural,
     projects: Schema.Natural,
     services: Schema.Natural,
-    releases: Schema.Natural,
+    deployedEnvironments: Schema.Natural,
     incidents: Schema.Natural,
     activity: Schema.Natural,
   }),
@@ -201,7 +208,7 @@ function overview(rows: readonly (typeof Row.Type)[]) {
       teams: new Set(rows.map((r) => r.team)).size,
       projects: new Set(rows.map((r) => r.projectId)).size,
       services: new Set(rows.map((r) => r.projectId + "/" + r.serviceId)).size,
-      releases: rows.filter((row) => row.generation > 0).length,
+      deployedEnvironments: rows.filter((row) => row.generation > 0).length,
       incidents: rows.reduce((sum, r) => sum + r.incidents.length, 0),
       activity: rows.reduce((sum, r) => sum + r.activity.length, 0),
     },
@@ -234,6 +241,7 @@ export const projectDirectory = Effect.fn("project.directory")(function* (
   query: typeof DirectoryQuery.Type,
 ) {
   const { organizationId } = registry;
+  const now = yield* Clock.currentTimeMillis;
   if (
     !Schema.is(DirectoryRegistry)(registry) ||
     !Schema.is(DirectoryAccess)(access) ||
@@ -242,7 +250,8 @@ export const projectDirectory = Effect.fn("project.directory")(function* (
     actor.audience !== registry.audience ||
     actor.principal !== access.principal ||
     access.organizationId !== organizationId ||
-    (yield* Clock.currentTimeMillis) >= access.expires
+    !actor.sessionActiveAt(now) ||
+    !(now < access.expires)
   )
     return overview([]);
 

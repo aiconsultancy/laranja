@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { type Brand, Clock, Effect, Option, Schema } from "effect";
+import { TestClock } from "effect/testing";
 
 import { type Policy } from "../src/hosts/access.ts";
 import {
@@ -216,7 +217,7 @@ const empty = {
     teams: 0,
     projects: 0,
     services: 0,
-    releases: 0,
+    deployedEnvironments: 0,
     incidents: 0,
     activity: 0,
   },
@@ -231,7 +232,7 @@ test("All teams and owner filters use only individually visible environments bef
         teams: 2,
         projects: 3,
         services: 4,
-        releases: 4,
+        deployedEnvironments: 4,
         incidents: 2,
         activity: 5,
       });
@@ -255,7 +256,7 @@ test("All teams and owner filters use only individually visible environments bef
         teams: 1,
         projects: 2,
         services: 3,
-        releases: 3,
+        deployedEnvironments: 3,
         incidents: 1,
         activity: 3,
       });
@@ -324,7 +325,7 @@ test("one signed agent sees only the preview services of one project", () =>
         teams: 1,
         projects: 1,
         services: 2,
-        releases: 2,
+        deployedEnvironments: 2,
         incidents: 1,
         activity: 2,
       });
@@ -446,6 +447,17 @@ test("the first import suggests a team without conferring membership or acceptin
 test("registration and grant snapshots refuse ambiguous or malformed scope", () => {
   const valid = Schema.decodeUnknownOption(DirectoryRegistry, strict);
   for (const projects of [
+    [
+      {
+        ...product,
+        services: [
+          { ...web, root: "apps", serviceId: "base" },
+          web,
+          { ...web, root: "apps/api", serviceId: "api" },
+        ],
+      },
+      { ...docs, services: [{ ...web, root: "apps/z" }] },
+    ],
     [product, { ...docs, projectId: "shop" }],
     [product, { ...docs, services: [web] }],
     [product, { ...docs, services: [{ ...web, root: "apps" }] }],
@@ -480,3 +492,65 @@ test("registration and grant snapshots refuse ambiguous or malformed scope", () 
   ])
     expect(Option.isNone(decode({ ...access, ...patch }))).toBe(true);
 });
+
+test("signed session expiry stops listings before a longer policy snapshot expires", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const start = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(start * 1000);
+        const token = yield* Effect.promise(() =>
+          sign("owner", { iat: start, exp: start + 30 }),
+        );
+        const { view, access } = yield* session(token);
+        expect((yield* view()).rows.length).toBeGreaterThan(0);
+        yield* TestClock.adjust("30 seconds");
+        expect(access.expires).toBeGreaterThan(yield* Clock.currentTimeMillis);
+        expect(yield* view()).toEqual(empty);
+      }).pipe(Effect.provide(TestClock.layer()));
+    }),
+  ));
+
+test("same-project shared roots preserve each grant and allow disjoint sibling prefixes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { who, access } = yield* session();
+      const shared = yield* Schema.decodeUnknownEffect(
+        DirectoryRegistry,
+        strict,
+      )({
+        ...registry,
+        projects: [
+          {
+            ...product,
+            services: [
+              web,
+              { ...web, serviceId: "admin" },
+              { ...web, serviceId: "base", root: "apps" },
+            ],
+          },
+          { ...docs, services: [{ ...web, root: "apps-x" }] },
+        ],
+      });
+      const multiple = yield* Schema.decodeEffect(
+        DirectoryAccess,
+        strict,
+      )({
+        ...access,
+        policies: [
+          grants("shop", [
+            { team: "ops", preview: "Developer", production: null },
+            { team: "review", preview: "Viewer", production: null },
+          ]),
+        ],
+      });
+      const result = yield* projectDirectory(who, shared, multiple, {});
+      expect(result.counts.services).toBe(3);
+      for (const row of (yield* Schema.encodeEffect(DirectoryView)(result))
+        .rows)
+        expect(row.grants).toEqual([
+          { team: "ops", role: "Developer" },
+          { team: "review", role: "Viewer" },
+        ]);
+    }),
+  ));

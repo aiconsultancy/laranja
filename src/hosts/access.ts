@@ -161,6 +161,12 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
     return {
       ...authority,
       requestOrigin: new URL(request.url).origin,
+      sessionActiveAt: (milliseconds: number) =>
+        payload.iat !== undefined &&
+        payload.exp !== undefined &&
+        Math.max(payload.iat, payload.nbf ?? payload.iat) <=
+          milliseconds / 1000 &&
+        milliseconds / 1000 < payload.exp,
       controller:
         policy.runner === who &&
         who.startsWith("service:") &&
