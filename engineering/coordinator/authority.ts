@@ -658,6 +658,9 @@ export function reconciliation(
 }
 
 const observationWindowMs = 30_000;
+const decodeRetainedReport = Schema.decodeUnknownOption(SignedReport, {
+  onExcessProperty: "error",
+});
 
 // A refresh can only extend an already valid observation. Check both
 // decisions at their own timestamps, without reapplying today's policy.
@@ -675,6 +678,7 @@ export function inspectedObservation(
   const { first, latest } = history;
   const settledAfter = Math.max(first.observedAt, reconciled.at);
   if (
+    (latest !== first && Option.isNone(decodeRetainedReport(latest))) ||
     !first.observer.startsWith("service:") ||
     first.observedAt < since ||
     settledAfter >= first.authority.expires ||

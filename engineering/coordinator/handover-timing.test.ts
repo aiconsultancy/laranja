@@ -215,20 +215,18 @@ test(
               },
             },
           };
+          const refreshKey = "refresh:" + live.operation;
+          const report = {
+            target: live,
+            observer,
+            healthy: true,
+            observedAt: 100,
+            authority,
+          };
           const renewed = (start: number, end: number) => ({
             appliedAt: 40,
             [key]: original,
-            ...(refresh
-              ? {
-                  ["refresh:" + live.operation]: {
-                    target: live,
-                    observer,
-                    healthy: true,
-                    observedAt: 100,
-                    authority,
-                  },
-                }
-              : {}),
+            ...(refresh ? { [refreshKey]: report } : {}),
             ["handover:approval:" + imported.digest]: {
               ...imported,
               approvedAt: start,
@@ -243,6 +241,18 @@ test(
           // A report admitted in [100,130] can touch either boundary
           // of another version's lifetime but cannot occur inside it.
           yield* check(settled, renewed(45, 130), 200);
+          if (refresh)
+            yield* check(
+              settled,
+              {
+                ...renewed(45, 130),
+                [refreshKey]: {
+                  ...report,
+                  authority: { ...authority, executor: runner },
+                },
+              },
+              409,
+            );
           yield* check(settled, renewed(100, 1000), 200);
           yield* check(settled, renewed(45, 131), 409);
           yield* check(settled, renewed(99, 1000), 409);

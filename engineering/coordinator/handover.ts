@@ -177,16 +177,23 @@ export interface InspectionStore {
 }
 
 const sameTarget = Schema.toEquivalence(Target);
+// Inspect the exact stored variant before deciding which admission
+// checks apply. An idle record must not carry reservation fields.
+const Coordinator = Schema.Struct({
+  state: model,
+  applied: Target,
+  pending: Schema.UndefinedOr(Target),
+});
+const decodeCoordinator = Schema.decodeUnknownOption(Coordinator, {
+  onExcessProperty: "error",
+});
 
 // An active gate can have a reservation, an unacknowledged switch or a
 // failed observation. Its imported fence need not be the serving target.
 function activeState(
-  kv: InspectionStore,
   { scope, pointer }: typeof Fence.Type,
-  state: typeof model.Type,
-  applied: typeof Target.Type,
+  { state, applied, pending }: typeof Coordinator.Type,
 ) {
-  const pending = kv.get("pending");
   if (
     state.staticScope !== scope ||
     (state._tag !== "idle" && state.scope !== scope) ||
@@ -200,8 +207,7 @@ function activeState(
     if (sameTarget(target, applied)) return pending === undefined;
     if (
       state.generation !== applied.generation + 1 ||
-      (pending !== undefined &&
-        (!Schema.is(Target)(pending) || !sameTarget(target, pending)))
+      (pending !== undefined && !sameTarget(target, pending))
     )
       return false;
   } else if (pending !== undefined || state.generation !== applied.generation)
@@ -258,23 +264,27 @@ export function transitionReceipts(
   }
   if (slots.size !== receipts.length + 1 || !sameFence(previous, current))
     return undefined;
-  const state = kv.get("state");
-  const applied = kv.get("applied");
+  const coordinator = Option.getOrUndefined(
+    decodeCoordinator({
+      state: kv.get("state"),
+      applied: kv.get("applied"),
+      pending: kv.get("pending"),
+    }),
+  );
   if (
-    !Schema.is(model)(state) ||
-    !Schema.is(Target)(applied) ||
-    !possibleSnapshot(original, state, applied)
+    !coordinator ||
+    !possibleSnapshot(original, coordinator.state, coordinator.applied)
   )
     return undefined;
   // A paused or restored gate freezes the coordinator. Compare even the
   // previous release and its evidence against the saved coordinator state.
   if (current.phase === "active") {
-    if (!activeState(kv, current, state, applied)) return undefined;
+    if (!activeState(current, coordinator)) return undefined;
   } else {
     const pointer = idlePointer(kv, scope);
     if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
   }
-  return { instruction: start.instruction, receipts, state, applied };
+  return { instruction: start.instruction, receipts, ...coordinator };
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.

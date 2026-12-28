@@ -432,9 +432,11 @@ with either or both of these warnings.
 
 Keep writes on hold and reconcile those records with independent evidence.
 Other conflicts, including contradictory records or more than 64 executions
-including earlier Import stagings, return no receipt. A clock moving backwards
-can also cause an empty 409 if a renewal predates its recorded decision.
-Preserve the records and reconcile the timing independently.
+including earlier Import stagings, return no receipt. Inspection also returns
+an empty 409 if a clock moves backwards and a renewal predates its recorded
+decision, or if a renewal in the same millisecond records different authority
+such as a new token expiry. Preserve the records and reconcile the timing
+independently.
 
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the

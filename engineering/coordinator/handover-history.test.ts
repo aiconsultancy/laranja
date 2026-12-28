@@ -235,6 +235,45 @@ test(
 );
 
 test(
+  "an idle tag cannot conceal a signed reservation but a real Cancel clears it",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { active, send } = yield* activateSite(site, host);
+        yield* send(agent, "Request");
+        const { storage } = yield* site.snapshot;
+        const reserved = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.reserved,
+        )(storage["state"]);
+        const admitted = "admit:" + reserved.operation;
+        const cancelled = "Cancel:" + reserved.operation;
+        expect(storage[admitted]).toBeDefined();
+        expect(storage[cancelled]).toBeUndefined();
+        for (const state of [
+          { ...reserved, _tag: "idle" },
+          { ...reserved, approver: reviewer },
+          { ...reserved, plan: { ...reserved.plan, executor: runner } },
+        ]) {
+          yield* site.loadSnapshot({ ...storage, state });
+          const before = yield* site.snapshot;
+          const response = yield* site.readReceipt(operator, active);
+          expect(response.status).toBe(409);
+          expect(yield* Effect.promise(() => response.text())).toBe("");
+          expect(yield* site.snapshot).toEqual(before);
+        }
+        yield* site.loadSnapshot(storage);
+        yield* send(operator, "Cancel");
+        const after = (yield* site.snapshot).storage;
+        expect(after[admitted]).toEqual(storage[admitted]);
+        expect(after[cancelled]).toBeDefined();
+        expect(after["state"]).toMatchObject({ _tag: "idle" });
+        expect(after["state"]).not.toHaveProperty("operation");
+      }),
+    ),
+  30_000,
+);
+
+test(
   "pending and acknowledged switches require independent admission before Observe",
   () =>
     drill((site, host) =>
@@ -325,6 +364,10 @@ test(
           });
           yield* check({ ...phase, ["Cancel:" + live.operation]: {} });
         }
+        yield* check({ ...before, pending: { ...live, executor: runner } });
+        yield* check({
+          applied: { ...live, plan: { ...live.plan, actor: agent } },
+        });
         for (const stage of [before, { ...before, pending: live }, {}]) {
           yield* check(stage, 200);
           for (const patch of [

@@ -210,7 +210,7 @@ function matchesImport(
   source: typeof Source.Type,
   imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
   applied: typeof Target.Type,
-  pending: unknown,
+  pending: typeof Target.Type | undefined,
 ) {
   // confirmed() and dispatch both require a create-only manifest for
   // this scope and generation. Operation labels alone are not unique
@@ -222,10 +222,7 @@ function matchesImport(
     manifests.set(target.generation, target);
     return true;
   };
-  if (
-    !agrees(source.target) ||
-    (pending !== undefined && (!Schema.is(Target)(pending) || !agrees(pending)))
-  )
+  if (!agrees(source.target) || (pending !== undefined && !agrees(pending)))
     return;
   // Every staging needed confirmed() before Pause. advance() cannot
   // rewind desired.json, and a pilot release always increments generation.
@@ -264,6 +261,7 @@ function switchTimes(
   {
     state,
     applied,
+    pending,
     instruction,
   }: NonNullable<ReturnType<typeof transitionReceipts>>,
   now: number,
@@ -317,8 +315,7 @@ function switchTimes(
   // A refresh may precede or follow open reservations or rollback
   // takeover. A pending promotion, however, rechecked all its original
   // grants on dispatch and does not allow refresh afterwards.
-  const pendingPromotion =
-    state._tag === "executing" && kv.get("pending") !== undefined;
+  const pendingPromotion = state._tag === "executing" && pending !== undefined;
   const paths: PolicyUse[][] = [];
   const { steps, refresh, restoreAfter } = report;
   if (!refresh) paths.push([...steps, ...open]);
@@ -331,11 +328,7 @@ function switchTimes(
   // last retained decision already used the inspection policy, the
   // intervening dispatch must have used that same version too.
   const dispatcher = open.at(-1);
-  if (
-    state._tag === "recovering" &&
-    kv.get("pending") !== undefined &&
-    dispatcher
-  )
+  if (state._tag === "recovering" && pending !== undefined && dispatcher)
     for (const path of paths)
       if (path.at(-1)?.policyVersion === policyVersion)
         path.push({
@@ -381,7 +374,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const source = readSource(kv);
   if (!source || !sameInstruction(source.instruction, history.instruction))
     return conflict();
-  const staging = matchesImport(source, imports, applied, kv.get("pending"));
+  const staging = matchesImport(source, imports, applied, history.pending);
   if (!staging) return conflict();
   const times = switchTimes(
     kv,

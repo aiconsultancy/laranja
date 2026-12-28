@@ -692,6 +692,15 @@ test(
           { "handover:receipt:garbage": {} },
           { applied: other },
           { [confirm]: { ...committed, approvedAt: committed.approvedAt - 1 } },
+          {
+            [latestKey]: {
+              ...committed,
+              authority: {
+                ...committed.authority,
+                expires: committed.authority.expires + 1,
+              },
+            },
+          },
           { [latestKey]: renewed, [confirm]: contradictory },
           {
             [latestKey]: renewed,
