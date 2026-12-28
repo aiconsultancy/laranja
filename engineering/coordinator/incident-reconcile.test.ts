@@ -1,0 +1,269 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+
+import { Clock, Effect, Schema } from "effect";
+
+import { hash } from "../../src/hosts/import-site.ts";
+import { signed, storage, owner, r42 } from "./incident-fixture.ts";
+import {
+  IncidentRecovery,
+  Subject,
+  rebuildSignedIncident,
+  reconcileIncident,
+  type Storage,
+} from "./incident-journal.ts";
+import { deliverIncidentNotice } from "./incident-notice.ts";
+import { human, observer } from "./signed-fixture.ts";
+
+const operator = Effect.fnUntraced(function* (
+  external: Database,
+  db: Database,
+) {
+  const {
+    store,
+    submit,
+    now,
+    report,
+    recipientToken,
+    registration,
+    clock,
+    verify,
+  } = yield* signed(external);
+  const local = storage(db);
+  const subject = yield* Schema.decodeEffect(Subject)(r42);
+  const rules = {
+    ...registration.rules,
+    policy: {
+      ...registration.rules.policy,
+      members: [{ team: "operators", principal: human }],
+      grants: [
+        { team: "operators", production: "Admin" as const, preview: null },
+      ],
+    },
+  };
+  const recovery = {
+    operator: human,
+    appliedAt: report.sample.at,
+    replacedAt: now + 5_000,
+    registration: { ...registration, rules },
+  } satisfies typeof IncidentRecovery.Encoded;
+  const auth = (token: string) =>
+    new Request("https://coordinator.example.org", {
+      method: "POST",
+      headers: { "Cf-Access-Jwt-Assertion": token },
+    });
+  const login = auth(yield* recipientToken(human));
+  const resolve = () => recovery;
+  const run = (
+    current: () => unknown = resolve,
+    destination: Storage = local,
+    source: Storage = store,
+    request = login,
+  ) =>
+    reconcileIncident(
+      destination,
+      source,
+      owner,
+      current,
+      verify,
+      request,
+    ).pipe(Effect.provideService(Clock.Clock, clock));
+  const inbox = (id: string, input: unknown) =>
+    deliverIncidentNotice(
+      input,
+      local,
+      owner,
+      () => ({
+        id,
+        registration: recovery.registration,
+        team: "operators",
+        recipient: human,
+      }),
+      verify,
+      login,
+    ).pipe(Effect.provideService(Clock.Clock, clock));
+  const sample = (id: string) => ({
+    ...report,
+    sample: { ...report.sample, id: hash(id), at: now },
+  });
+  return {
+    run,
+    local,
+    store,
+    now,
+    clock,
+    submit,
+    subject,
+    rules,
+    recovery,
+    auth,
+    recipientToken,
+    inbox,
+    sample,
+  };
+});
+
+test("reconcile a signed outage journal after replacement without reopening an acknowledged reminder", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      const { submit, store, local, run, sample, subject, now, clock, inbox } =
+        yield* operator(external, db);
+      expect(yield* submit(store, undefined, sample("offline"))).toBe(
+        "recorded",
+      );
+      local.transactionSync(() => {
+        local.kv.put("applied", store.kv.get("applied"));
+        local.kv.put("appliedAt", store.kv.get("appliedAt"));
+      });
+      expect(yield* submit(local, undefined, sample("online"))).toBe(
+        "recorded",
+      );
+      const initial = rebuildSignedIncident(local, owner, subject);
+      if (typeof initial === "string")
+        return yield* Effect.die("expected incident");
+      const pending = yield* inbox(initial.id, { action: "poll" });
+      const ack = yield* inbox(initial.id, {
+        action: "acknowledge",
+        delivery: pending.delivery,
+      });
+      const replacement = { generation: 43 };
+      local.transactionSync(() => local.kv.put("applied", replacement));
+      yield* clock.setTime(now + 90_000);
+      expect(yield* submit(store, undefined, sample("late"))).toBe("denied");
+      const prior = store.writes();
+      const interrupted = {
+        ...local,
+        transactionSync: <A>(run: () => A): A => {
+          local.transactionSync(run);
+          throw new Error("response lost");
+        },
+      };
+      expect(yield* run(undefined, interrupted)).toBe("unavailable");
+      expect(yield* run()).toBe("replay");
+      expect(yield* inbox(initial.id, { action: "poll" })).toEqual(ack);
+      expect(store.writes()).toBe(prior);
+      expect(local.kv.get("applied")).toEqual(replacement);
+      const final = rebuildSignedIncident(local, owner, subject);
+      expect(final).toMatchObject({
+        id: initial.id,
+        first: initial.first,
+        count: 2,
+      });
+      using reboot = Database.deserialize(db.serialize());
+      using archived = Database.deserialize(external.serialize());
+      const reopened = storage(reboot);
+      expect(yield* run(undefined, reopened, storage(archived))).toBe("replay");
+      expect(reopened.writes()).toBe(0);
+      expect(rebuildSignedIncident(reopened, owner, subject)).toEqual(final);
+    }).pipe(Effect.scoped),
+  ));
+
+test("recheck current grants and refuse wrong deployment, window, observer or actor", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      const {
+        submit,
+        store,
+        local,
+        run,
+        sample,
+        rules,
+        recovery,
+        now,
+        clock,
+        auth,
+        recipientToken,
+      } = yield* operator(external, db);
+      expect(yield* submit(store, undefined, sample("offline"))).toBe(
+        "recorded",
+      );
+      yield* clock.setTime(now + 90_000);
+      for (const patch of [
+        { appliedAt: now - 1 },
+        { replacedAt: now },
+        { replacedAt: now + 91000 },
+        { operator: "user:other" },
+        { registration: { ...recovery.registration, serviceId: "other" } },
+        {
+          registration: {
+            ...recovery.registration,
+            target: { ...recovery.registration.target, generation: 41 },
+          },
+        },
+        ...[human, observer].map((id) => ({
+          registration: {
+            ...recovery.registration,
+            rules: { ...rules, revoked: [id] },
+          },
+        })),
+        {
+          registration: {
+            ...recovery.registration,
+            rules: { ...rules, policy: { ...rules.policy, members: [] } },
+          },
+        },
+      ]) {
+        const bad = { ...recovery, ...patch };
+        for (const resolve of [
+          () => bad,
+          () => (db.inTransaction ? bad : recovery),
+        ])
+          expect(yield* run(resolve)).toBe("denied");
+      }
+      expect(
+        yield* run(
+          undefined,
+          local,
+          store,
+          auth(yield* recipientToken(observer)),
+        ),
+      ).toBe("denied");
+      expect(local.writes()).toBe(0);
+      expect(
+        (yield* Effect.all([run(), run()], { concurrency: 2 })).sort(),
+      ).toEqual(["recorded", "replay"]);
+      expect(local.writes()).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
+
+test("conflicting IDs cannot partially import a journal and a failed readback rolls back", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      using scratch = new Database();
+      const { submit, store, local, run, sample, subject, now, clock } =
+        yield* operator(external, db);
+      local.transactionSync(() => {
+        local.kv.put("applied", store.kv.get("applied"));
+        local.kv.put("appliedAt", store.kv.get("appliedAt"));
+      });
+      expect(yield* submit(store, undefined, sample("first"))).toBe("recorded");
+      const shared = sample("shared");
+      expect(yield* submit(store, undefined, shared)).toBe("recorded");
+      expect(
+        yield* submit(local, undefined, {
+          ...shared,
+          sample: { ...shared.sample, at: now - 1 },
+        }),
+      ).toBe("recorded");
+      const original = rebuildSignedIncident(local, owner, subject);
+      yield* clock.setTime(now + 60_000);
+      expect(yield* run()).toBe("conflict");
+      expect(rebuildSignedIncident(local, owner, subject)).toEqual(original);
+      const empty = storage(scratch);
+      const corrupt = {
+        ...empty,
+        kv: { ...empty.kv, put: (key: string) => empty.kv.put(key, {}) },
+      };
+      expect(yield* run(undefined, corrupt)).toBe("unavailable");
+      expect(rebuildSignedIncident(empty, owner, subject)).toBe("missing");
+      store.transactionSync(() => store.kv.put("pending", true));
+      expect(yield* run(undefined, empty)).toBe("denied");
+      expect(rebuildSignedIncident(empty, owner, subject)).toBe("missing");
+    }).pipe(Effect.scoped),
+  ));

@@ -387,3 +387,163 @@ export function visibleSummary(
     count: samples.length,
   };
 }
+
+// The host resolves a retained deployment and the current policy separately.
+// A frozen operator journal is populated only through ingestFailure while
+// that deployment is applied. The request supplies neither records nor IDs.
+export const IncidentRecovery = Schema.Struct({
+  registration: Registration,
+  operator: Principal.check(Schema.isPattern(/^user:/)),
+  appliedAt: Timestamp,
+  replacedAt: Schema.NullOr(Timestamp),
+}).check(
+  Schema.makeFilter(
+    ({ appliedAt, replacedAt }) =>
+      replacedAt === null || replacedAt > appliedAt,
+  ),
+);
+type Recovery = typeof IncidentRecovery.Type;
+const readRecovery = Schema.decodeUnknownOption(IncidentRecovery, strict);
+const sameRecovery = Schema.toEquivalence(IncidentRecovery);
+const sameJournal = Schema.toEquivalence(Journal);
+
+function admittedHistory(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  recovery: Recovery,
+  subject: Subject,
+  clock: Clock.Clock,
+) {
+  const { registration, appliedAt, replacedAt } = recovery;
+  const retained = load("signed", storage, owner, subject);
+  if (typeof retained === "string") return;
+  if (retained.saved) {
+    const summary = visibleSummary(storage, owner, registration, clock);
+    if (
+      !summary ||
+      summary.firstAt < appliedAt ||
+      (replacedAt !== null && summary.latestAt >= replacedAt)
+    )
+      return;
+  }
+  return retained;
+}
+
+function mergeSamples(source: Journal, destination: Journal | undefined) {
+  if (!destination) return source;
+  const samples: [typeof SavedSample.Type, ...(typeof SavedSample.Type)[]] = [
+    ...destination.samples,
+  ];
+  for (const sample of source.samples) {
+    const earlier = samples.find((entry) => entry.id === sample.id);
+    if (earlier) {
+      if (
+        !("reporter" in earlier) ||
+        !("reporter" in sample) ||
+        !sameSignedSample(earlier, sample)
+      )
+        return;
+    } else {
+      if (samples.length === maxSamples) return;
+      samples.push(sample);
+    }
+  }
+  return { subject: destination.subject, samples };
+}
+
+function retainedTarget(
+  storage: Storage,
+  { registration, appliedAt }: Recovery,
+) {
+  const applied = decodeTarget(storage.kv.get("applied"));
+  return (
+    Option.isSome(applied) &&
+    sameTarget(registration.target, applied.value) &&
+    storage.kv.get("appliedAt") === appliedAt &&
+    storage.kv.get("pending") === undefined
+  );
+}
+
+function admittedOperator(recovery: Recovery, now: typeof Timestamp.Type) {
+  const {
+    operator,
+    registration: { rules, target },
+    replacedAt,
+  } = recovery;
+  return (
+    (replacedAt === null || replacedAt <= now) &&
+    grant(rules, operator, "Rollback", target, now) &&
+    grant(rules, rules.observer, "Observe", target, now)
+  );
+}
+
+// The snapshot is immutable and authenticated independently of the caller.
+// Reconciliation only adds historical evidence, never a current health report.
+export const reconcileIncident = Effect.fn("incident.reconcile")(function* (
+  storage: Storage,
+  snapshot: Storage,
+  owner: typeof Environment.Type,
+  current: () => unknown,
+  verify: ReturnType<typeof verifier>,
+  request: Request,
+) {
+  const initial = yield* Effect.try({
+    try: () => readRecovery(current()),
+    catch: () => "denied" as const,
+  }).pipe(Effect.orElseSucceed(() => Option.none()));
+  const recovery = Option.getOrUndefined(initial);
+  if (!recovery || request.method !== "POST") return "denied";
+  const { operator, registration } = recovery;
+  const { rules } = registration;
+  const expected = servingSubject(owner, registration);
+  if (!expected) return "denied";
+  const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
+    rules.policy,
+  ).pipe(Effect.option);
+  if (Option.isNone(raw)) return "denied";
+  const actor = yield* verify(raw.value, request).pipe(Effect.option);
+  if (Option.isNone(actor) || actor.value.principal !== operator)
+    return "denied";
+  const clock = yield* Clock.Clock;
+  const started = clock.currentTimeMillisUnsafe();
+  if (!Schema.is(Timestamp)(started) || !admittedOperator(recovery, started))
+    return "denied";
+  const run = Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        if (!retainedTarget(snapshot, recovery)) return "denied";
+        const source = admittedHistory(
+          snapshot,
+          owner,
+          recovery,
+          expected,
+          clock,
+        );
+        if (!source?.saved) return "denied";
+        const into = admittedHistory(storage, owner, recovery, expected, clock);
+        if (!into) return "denied";
+        const next = mergeSamples(source.saved, into.saved);
+        const latest = readRecovery(current());
+        const now = clock.currentTimeMillisUnsafe();
+        if (
+          Option.isNone(latest) ||
+          !sameRecovery(latest.value, recovery) ||
+          !actor.value.sessionActiveAt(now) ||
+          !Schema.is(Timestamp)(now) ||
+          now < started ||
+          !admittedOperator(recovery, now) ||
+          source.saved.samples.some((s) => s.at > now)
+        )
+          return "denied";
+        if (!next) return "conflict";
+        if (into.saved && sameJournal(into.saved, next)) return "replay";
+        storage.kv.put(into.key, next);
+        const saved = decodeJournal(storage.kv.get(into.key));
+        if (Option.isNone(saved) || !sameJournal(next, saved.value))
+          throw new Error("unconfirmed incident import");
+        return "recorded";
+      }),
+    catch: () => "unavailable" as const,
+  });
+  return yield* run.pipe(Effect.catch((failure) => Effect.succeed(failure)));
+});
