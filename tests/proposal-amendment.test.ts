@@ -258,6 +258,13 @@ test("a changed proposal, contributor, head, evidence, selection or reviewer req
       for (const patch of [
         { draftedBy: { ...context.draftedBy, responsible: "user:another" } },
         {
+          people: people.map((row) =>
+            row.principal === admin.principal
+              ? { ...row, person: "different-person" }
+              : row,
+          ),
+        },
+        {
           change: {
             ...change,
             candidates: [
@@ -331,6 +338,12 @@ test("every author of a combined candidate and every responsible human must be i
       });
       const valid = withAuthor({ principal: "user:coauthor" });
       const review = yield* reviewAmendment(valid, admin);
+      expect(
+        (yield* reviewAmendment(
+          { ...valid, authors: valid.authors.toReversed() },
+          admin,
+        )).review,
+      ).toBe(review.review);
       const decision = { review: review.review, reason };
       for (const changed of [
         withAuthor({ principal: "user:owner" }),
