@@ -72,14 +72,19 @@ const operator = Effect.fnUntraced(function* (
       verify,
       request,
     ).pipe(Effect.provideService(Clock.Clock, clock));
-  const inbox = (id: string, input: unknown, source: Storage = local) =>
+  const inbox = (
+    id: string,
+    input: unknown,
+    source: Storage = local,
+    assignment = recovery.registration,
+  ) =>
     deliverIncidentNotice(
       input,
       source,
       owner,
       () => ({
         id,
-        registration: recovery.registration,
+        registration: assignment,
         team: "operators",
         recipient: human,
       }),
@@ -364,29 +369,6 @@ test("restored targets cannot reuse a signed incident across different applied r
             appliedAt: Object.keys(patch).length ? appliedAt : appliedAt - 1,
           }),
         ).toEqual(otherHistory);
-        using empty = new Database();
-        const restoredFirst = storage(empty);
-        const previousAt = appliedAt - 1;
-        restoredFirst.transactionSync(() => {
-          restoredFirst.kv.put("applied", other);
-          restoredFirst.kv.put("appliedAt", previousAt);
-        });
-        expect(yield* run(current, restoredFirst)).toBe("recorded");
-        const earlier = {
-          ...registration,
-          target: other,
-          appliedAt: previousAt,
-        };
-        expect(
-          yield* submit(restoredFirst, () => earlier, sample("offline")),
-        ).toBe("recorded");
-        const left = rebuildSignedIncident(restoredFirst, owner, registration);
-        const right = rebuildSignedIncident(restoredFirst, owner, earlier);
-        if (typeof left === "string" || typeof right === "string")
-          return yield* Effect.die("expected both receipts");
-        expect(left.id).not.toBe(right.id);
-        expect(left.count).toBe(1);
-        expect(right.count).toBe(1);
       }
       expect(yield* run(current)).toBe("recorded");
       const imported = rebuildSignedIncident(
@@ -540,5 +522,109 @@ test("signed intake cannot confirm a discarded write", () =>
         "missing",
       );
       expect(yield* submit(store)).toBe("recorded");
+    }).pipe(Effect.scoped),
+  ));
+
+test("an import before restored intake cannot capture the new reminder across restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using external = new Database();
+      using db = new Database();
+      const { submit, store, run, recovery, local, sample, inbox, clock } =
+        yield* operator(external, db);
+      const { registration, replacedAt } = recovery;
+      const next = { ...registration, appliedAt: replacedAt };
+      const first = sample("outage");
+      expect(yield* submit(store, undefined, first)).toBe("recorded");
+      local.transactionSync(() => {
+        local.kv.put("applied", registration.target);
+        local.kv.put("appliedAt", replacedAt);
+      });
+      yield* clock.setTime(replacedAt + 1000);
+      expect(yield* run()).toBe("recorded");
+      expect(
+        yield* submit(local, () => next, {
+          ...first,
+          sample: { ...first.sample, at: replacedAt },
+        }),
+      ).toBe("recorded");
+      const left = rebuildSignedIncident(local, owner, registration);
+      const right = rebuildSignedIncident(local, owner, next);
+      if (typeof left === "string" || typeof right === "string")
+        return yield* Effect.die("expected both receipts");
+      expect(left.id).not.toBe(right.id);
+      expect(left.count).toBe(1);
+      expect(right.count).toBe(1);
+      const poll = { action: "poll" };
+      const original = yield* inbox(left.id, poll);
+      const later = yield* inbox(right.id, poll, local, next);
+      expect(later.state).toBe("pending");
+      const acknowledge = {
+        action: "acknowledge",
+        delivery: original.delivery,
+      };
+      const ack = yield* inbox(left.id, acknowledge);
+      expect(ack.state).toBe("acknowledged");
+      using reboot = Database.deserialize(db.serialize());
+      const reopened = storage(reboot);
+      expect(yield* run(undefined, reopened)).toBe("replay");
+      expect(yield* inbox(left.id, poll, reopened)).toEqual(ack);
+      expect(
+        (yield* Effect.flip(inbox(right.id, acknowledge, reopened, next)))
+          .status,
+      ).toBe(403);
+      expect(yield* inbox(right.id, poll, reopened, next)).toEqual(later);
+      expect(reopened.writes()).toBe(0);
+    }).pipe(Effect.scoped),
+  ));
+test("preserve a legacy signed row and block both sides of reconciliation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const source of [true, false]) {
+        using external = new Database();
+        using db = new Database();
+        const { submit, store, run, recovery, local, sample, inbox, subject } =
+          yield* operator(external, db);
+        const { registration } = recovery;
+        const current = () => ({ ...recovery, replacedAt: null });
+        expect(yield* submit(store, undefined, sample("outage"))).toBe(
+          "recorded",
+        );
+        local.transactionSync(() => {
+          local.kv.put("applied", registration.target);
+          local.kv.put("appliedAt", registration.appliedAt);
+        });
+        const into = source ? store : local;
+        const saved = rebuildSignedIncident(store, owner, registration);
+        if (typeof saved === "string")
+          return yield* Effect.die("missing sample");
+        const { scope, release } = subject;
+        const key =
+          "signed-incident:" +
+          hash(
+            [
+              "signed",
+              owner,
+              scope.serviceId,
+              scope.operation,
+              release.generation,
+              release.artifactDigest,
+            ].join("/"),
+          );
+        into.transactionSync(() =>
+          into.kv.put(key, { subject, samples: [saved.first] }),
+        );
+        const before = [local.writes(), store.writes()];
+        expect(yield* submit(into, undefined, sample("new"))).toBe("corrupt");
+        expect(rebuildSignedIncident(into, owner, registration)).toBe(
+          "corrupt",
+        );
+        expect(
+          (yield* Effect.flip(inbox(saved.id, { action: "poll" }, into)))
+            .status,
+        ).toBe(403);
+        expect(yield* run(current)).toBe("denied");
+        expect([local.writes(), store.writes()]).toEqual(before);
+      }
     }).pipe(Effect.scoped),
   ));
