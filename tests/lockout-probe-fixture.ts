@@ -1,5 +1,6 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import process from "node:process";
 
 import { Clock, Effect, Option, Redacted, Schema } from "effect";
 
@@ -12,6 +13,7 @@ import { fixture, issuer, sign, worker } from "./site-fixture.ts";
 
 const origin = "https://lockout.example.test";
 const owner = "user:owner";
+export const lockoutTarget = { origin, issuer, owner };
 const verifierId = "synthetic-verifier.access";
 const verifierSecret = "synthetic-verifier-secret";
 const secrets = {
@@ -19,6 +21,7 @@ const secrets = {
   clientSecret: Option.some(Redacted.make(verifierSecret)),
 };
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 const writeJson = (path: string, value: unknown) =>
   encodeJson(value).pipe(
@@ -31,6 +34,7 @@ interface LockoutEvidence {
   readonly bundle: unknown;
   readonly observation?: Effect.Success<ReturnType<typeof observeOwner>>;
   readonly ownerAfter?: number;
+  readonly refuseVerifier?: boolean;
 }
 
 const gatewayResponse = (url: string, version: string, assertion?: string) =>
@@ -108,7 +112,14 @@ const transport =
 // separately from the approved version and digest.
 export const runLockoutProbe = Effect.fnUntraced(function* (
   directory: string,
-  { expected, servedVersion, bundle, observation, ownerAfter }: LockoutEvidence,
+  {
+    expected,
+    servedVersion,
+    bundle,
+    observation,
+    ownerAfter,
+    refuseVerifier,
+  }: LockoutEvidence,
 ) {
   const root = yield* Effect.promise(() => mkdtemp(join(directory, "probe-")));
   const bundlePath = join(root, "bundle.json");
@@ -129,5 +140,45 @@ export const runLockoutProbe = Effect.fnUntraced(function* (
   }
   if (ownerAfter !== undefined) args.push(`--owner-after=${ownerAfter}`);
   const target = yield* parseTarget(args);
-  return yield* run(target, secrets, transport(servedVersion));
+  const send = transport(servedVersion);
+  return yield* run(target, secrets, (url, init) =>
+    refuseVerifier && url === origin + "/p/gateway-version"
+      ? Promise.resolve(new Response(null, { status: 403 }))
+      : send(url, init),
+  );
+});
+
+export const runLockoutReport = Effect.fnUntraced(function* (
+  directory: string,
+  files: Readonly<Record<string, string | Uint8Array>>,
+) {
+  const root = yield* Effect.promise(() => mkdtemp(join(directory, "report-")));
+  yield* Effect.forEach(
+    Object.entries(files),
+    ([name, contents]) =>
+      Effect.promise(() =>
+        writeFile(join(root, name), contents, { mode: 0o600 }),
+      ),
+    { discard: true },
+  );
+  const { stdout, stderr, exitCode } = Bun.spawnSync(
+    [
+      process.execPath,
+      "--no-env-file",
+      join(import.meta.dir, "../tools/report-lockout.ts"),
+      root,
+    ],
+    {
+      env: {},
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 3_000,
+    },
+  );
+  return {
+    report: yield* decodeJson(stdout.toString()),
+    stderr: stderr.toString(),
+    exitCode,
+  };
 });

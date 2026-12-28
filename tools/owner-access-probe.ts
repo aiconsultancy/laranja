@@ -38,17 +38,20 @@ const ProbeFilePath = Schema.String.check(
 // Rollback can restore an identical version, so only the operator's confirmed
 // recovery time tells a fresh owner observation from an earlier one.
 // Do not accept Unix seconds as an ineffective January 1970 checkpoint.
-const OwnerAfter = Schema.Int.check(
+export const OwnerAfter = Schema.Int.check(
   Schema.isBetween({
     minimum: 1_000_000_000_000,
     maximum: 8_640_000_000_000_000,
   }),
 ).pipe(Schema.brand("OwnerRecoveryBoundary"));
 
-export const Target = Schema.Struct({
+export const OwnerTarget = Schema.Struct({
   origin: Origin,
   issuer: Policy.fields.issuer,
   owner: Owner,
+});
+export const Target = Schema.Struct({
+  ...OwnerTarget.fields,
   version: Version,
   digest: Build.fields.moduleDigest,
   bundle: Schema.optionalKey(ProbeFilePath),
@@ -56,6 +59,20 @@ export const Target = Schema.Struct({
   ownerAfter: Schema.optionalKey(OwnerAfter),
 });
 export type Target = typeof Target.Type;
+
+export const TargetFingerprint = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("OwnerProbeTargetFingerprint"));
+export const targetFingerprint = ({
+  origin,
+  issuer,
+  owner,
+  version,
+  digest,
+}: Pick<Target, "origin" | "issuer" | "owner" | "version" | "digest">) =>
+  TargetFingerprint.make(
+    sha([origin, issuer, owner, version, digest].join("\n")),
+  );
 
 const ownerObservationFields = {
   origin: Origin,
@@ -106,54 +123,74 @@ const decodeOwnerObservation = Schema.decodeEffect(
 const decodeBundle = Schema.decodeEffect(Schema.fromJsonString(Bundle));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
-type Failure =
-  | "unhealthy-status"
-  | "not-challenged"
-  | "version-mismatch"
-  | "digest-mismatch"
-  | "access-denied"
-  | "identity-mismatch"
-  | "gateway-read-denied"
-  | "gateway-denied";
-type Inconclusive =
-  | "timed-out"
-  | "unreachable"
-  | "unexpected-response"
-  | "unreadable-response"
-  | "owner-observation-missing"
-  | "owner-observation-unusable"
-  | "owner-observation-target-mismatch"
-  | "owner-observation-version-unconfirmed"
-  | "owner-observation-version-mismatch"
-  | "owner-observation-outside-window"
-  | "credentials-missing"
-  | "credentials-malformed"
-  | "credentials-refused"
-  | "bundle-missing"
-  | "bundle-unusable"
-  | "bundle-version-mismatch"
-  | "served-version-unconfirmed";
-
-interface Status {
-  readonly status: number | null;
-}
-export type Verdict =
-  | (Status & { readonly verdict: "pass"; readonly reason: null })
-  | (Status & { readonly verdict: "fail"; readonly reason: Failure })
-  | (Status & { readonly verdict: "unknown"; readonly reason: Inconclusive });
+export const ownerFailures = [
+  "access-denied",
+  "identity-mismatch",
+  "gateway-read-denied",
+  "gateway-denied",
+] as const;
+const Failure = Schema.Literals([
+  "unhealthy-status",
+  "not-challenged",
+  "version-mismatch",
+  "digest-mismatch",
+  ...ownerFailures,
+]);
+const Inconclusive = Schema.Literals([
+  "timed-out",
+  "unreachable",
+  "unexpected-response",
+  "unreadable-response",
+  "owner-observation-missing",
+  "owner-observation-unusable",
+  "owner-observation-target-mismatch",
+  "owner-observation-version-unconfirmed",
+  "owner-observation-version-mismatch",
+  "owner-observation-outside-window",
+  "credentials-missing",
+  "credentials-malformed",
+  "credentials-refused",
+  "bundle-missing",
+  "bundle-unusable",
+  "bundle-version-mismatch",
+  "served-version-unconfirmed",
+]);
+const status = Schema.NullOr(
+  Schema.Union([
+    Schema.Literal(0),
+    Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 599 })),
+  ]),
+);
+export const Verdict = Schema.Union([
+  Schema.Struct({
+    status,
+    verdict: Schema.Literal("pass"),
+    reason: Schema.Null,
+  }),
+  Schema.Struct({ status, verdict: Schema.Literal("fail"), reason: Failure }),
+  Schema.Struct({
+    status,
+    verdict: Schema.Literal("unknown"),
+    reason: Inconclusive,
+  }),
+]);
+export type Verdict = typeof Verdict.Type;
 
 const pass = (status: number | null = null): Verdict => ({
   verdict: "pass",
   reason: null,
   status,
 });
-const fail = (reason: Failure, status: number | null = null): Verdict => ({
+const fail = (
+  reason: typeof Failure.Type,
+  status: number | null = null,
+): Verdict => ({
   verdict: "fail",
   reason,
   status,
 });
 const unknown = (
-  reason: Inconclusive,
+  reason: typeof Inconclusive.Type,
   status: number | null = null,
 ): Verdict => ({ verdict: "unknown", reason, status });
 
@@ -244,14 +281,19 @@ const probe = Effect.fn("OwnerAccessProbe.probe")(function* (
 });
 
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+export const isChallengeStatus = (status: number | null) =>
+  status !== null &&
+  (status === 401 || status === 403 || redirectStatuses.has(status));
+export const isSuccessStatus = (status: number | null) =>
+  status !== null && status >= 200 && status < 300;
 
 /** Recognise a refusal or the configured issuer's login, without following it. */
 const isChallenge = (response: Response, target: Target) => {
   const { status } = response;
+  if (!isChallengeStatus(status)) return false;
   if (status === 401 || status === 403) return true;
   const location = response.headers.get("location");
-  if (!redirectStatuses.has(status) || location === null) return false;
-  if (!URL.canParse(location)) return false;
+  if (location === null || !URL.canParse(location)) return false;
   const url = new URL(location);
   const login = "/cdn-cgi/access/login";
   const host = target.origin.slice("https://".length);
@@ -265,7 +307,7 @@ const isChallenge = (response: Response, target: Target) => {
 
 const checkPublicHttp = (target: Target) =>
   probe(target.origin, "/", {}, ({ status }) => {
-    if (status >= 200 && status < 300) return Effect.succeed(pass(status));
+    if (isSuccessStatus(status)) return Effect.succeed(pass(status));
     return Effect.succeed(
       status >= 400
         ? fail("unhealthy-status", status)
@@ -278,7 +320,7 @@ const checkProtectedRoute = (target: Target) =>
     const { status } = response;
     if (isChallenge(response, target)) return Effect.succeed(pass(status));
     return Effect.succeed(
-      status >= 200 && status < 300
+      isSuccessStatus(status)
         ? fail("not-challenged", status)
         : unknown("unexpected-response", status),
     );
@@ -395,7 +437,7 @@ const checkModuleDigest = (
     : fail("digest-mismatch");
 };
 
-const summarise = (checks: Readonly<Record<string, Verdict>>) => {
+export const summarise = (checks: Readonly<Record<string, Verdict>>) => {
   const verdicts = Object.values(checks).map(({ verdict }) => verdict);
   if (verdicts.includes("fail")) return "failed";
   return verdicts.includes("unknown") ? "unknown" : "passed";
@@ -429,15 +471,7 @@ const measure = Effect.fn("OwnerAccessProbe.run")(function* (
     advisory: true,
     observedAt,
     ownerAfter: target.ownerAfter ?? null,
-    targetFingerprint: sha(
-      [
-        target.origin,
-        target.issuer,
-        target.owner,
-        target.version,
-        target.digest,
-      ].join("\n"),
-    ),
+    targetFingerprint: targetFingerprint(target),
     outcome: summarise(checks),
     checks,
   } as const;

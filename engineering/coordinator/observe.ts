@@ -35,12 +35,12 @@ export const measureApplied = Effect.fn("observer.measureApplied")(function* (
   const expected = yield* Schema.decodeEffect(Ticket.fields.artifactDigest)(
     target.plan.release,
   );
-  const result = yield* inspect(origin, generation);
+  const observedAt = yield* inspect(origin, generation, expected);
   return yield* Schema.decodeEffect(Report)({
     observer,
     target,
-    healthy: result.digest === expected,
-    observedAt: result.measuredAt,
+    healthy: true,
+    observedAt,
   });
 });
 
@@ -65,7 +65,7 @@ if (import.meta.main) {
         Effect.gen(function* () {
           process.exitCode = 1;
           yield* Console.error(
-            "No observation. Check the target, public route and serving generation.",
+            "No observation. The site never settled on the expected files and generation, or the input is invalid. Check the target, public route and served files.",
           );
         }),
       ),

@@ -45,8 +45,9 @@ import { localGit } from "../src/hosts/git.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
 import { hostedChangeCommand } from "../src/hosts/hosted-change-cli.ts";
 import { Comparison } from "../src/hosts/hosted-change.ts";
-import { sourceId, bundleDigest } from "../src/hosts/import-site.ts";
-import { inspectProduction } from "../src/hosts/measure-site.ts";
+import { sourceId, bundleDigest, hash } from "../src/hosts/import-site.ts";
+import { inspectProduction, measureSite } from "../src/hosts/measure-site.ts";
+import { ObservationView } from "../src/hosts/observation.ts";
 import {
   agreement,
   candidate as readPreviewCandidate,
@@ -2663,33 +2664,41 @@ test("production measurement binds both files to the same generation even when a
       const html = new TextEncoder().encode("first");
       const css = new TextEncoder().encode("body {}");
       const measure = (page: string, style: string, status = 200, body = css) =>
-        inspectProduction(origin, Generation.make(1)).pipe(
-          Effect.provideService(
-            FetchHttpClient.Fetch,
-            Object.assign(
-              (url: unknown, init?: RequestInit) => {
-                expect(init?.redirect).toBe("error");
-                expect(init?.credentials).toBe("omit");
-                expect(new Headers(init?.headers).get("cookie")).toBeNull();
-                const isPage = String(url) === origin + "/";
-                const generation = isPage ? page : style;
-                return Promise.resolve(
-                  new Response(isPage ? html : body, {
-                    status: isPage ? 200 : status,
-                    headers: generation
-                      ? { "X-Laranja-Generation": generation }
-                      : {},
-                  }),
-                );
-              },
-              { preconnect: fetch.preconnect },
+        Effect.gen(function* () {
+          yield* TestClock.setTime(100_000);
+          const probe = yield* inspectProduction(
+            origin,
+            Generation.make(1),
+            bundleDigest(html, status === 404 ? null : css),
+          ).pipe(
+            Effect.provideService(
+              FetchHttpClient.Fetch,
+              Object.assign(
+                (url: unknown, init?: RequestInit) => {
+                  expect(init?.redirect).toBe("error");
+                  expect(init?.credentials).toBe("omit");
+                  expect(new Headers(init?.headers).get("cookie")).toBeNull();
+                  const isPage = String(url) === origin + "/";
+                  const generation = isPage ? page : style;
+                  return Promise.resolve(
+                    new Response(isPage ? html : body, {
+                      status: isPage ? 200 : status,
+                      headers: generation
+                        ? { "X-Laranja-Generation": generation }
+                        : {},
+                    }),
+                  );
+                },
+                { preconnect: fetch.preconnect },
+              ),
             ),
-          ),
-        );
-      expect((yield* measure("1", "1")).digest).toBe(bundleDigest(html, css));
-      expect((yield* measure("1", "1", 404)).digest).toBe(
-        bundleDigest(html, null),
-      );
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("30 seconds");
+          return yield* Fiber.join(probe);
+        });
+      for (const status of [200, 404])
+        expect(Number(yield* measure("1", "1", status))).toBe(105_000);
       for (const inconclusive of [
         measure("2", "1"),
         measure("1", "2"),
@@ -2701,5 +2710,42 @@ test("production measurement binds both files to the same generation even when a
         measure("1", "1", 200, new Uint8Array(2 * 1024 * 1024)),
       ])
         expect((yield* Effect.flip(inconclusive)).phase).toBe("release");
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
+  ));
+
+test("project measurement reports a hung site as unreachable before the transport limit", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(100_000);
+      const origin = Origin.make("https://site.example.org");
+      const view = ObservationView.make({
+        origin,
+        current: bundleDigest(new TextEncoder().encode("page"), null),
+        generation: Generation.make(1),
+        target: ObservationView.fields.target.make(hash("scope")),
+        canReport: true,
+        reason: "missing",
+        status: "unknown",
+        nextAction: "probe",
+        incidents: [],
+      });
+      const probe = yield* measureSite(view).pipe(
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          Object.assign(() => new Promise<Response>(() => {}), {
+            preconnect: fetch.preconnect,
+          }),
+        ),
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown({
+            LARANJA_ACCESS_JWT: "a.b.c",
+            LARANJA_ORIGIN: origin,
+          }),
+        ),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("30 seconds");
+      expect((yield* Fiber.join(probe)).result.kind).toBe("unreachable");
+    }).pipe(Effect.provide(TestClock.layer())),
   ));

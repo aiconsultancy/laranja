@@ -13,15 +13,17 @@ laranja observation get --json
 laranja observation probe --json
 ```
 
-The probe checks permission and reads the production target before fetching `/` and `/styles.css` without credentials. It rejects redirects, limits the combined files to 2 MiB and allows ten seconds for both requests. Successful responses and the optional stylesheet’s 404 must carry `X-Laranja-Generation` for the expected generation. The CLI submits the result once. Check the returned status even if the command succeeded.
+The probe checks permission and reads the production target before sampling `/` and `/styles.css` without credentials. Each sample rejects redirects, limits the combined files to 2 MiB and has a ten-second limit. Successful responses and the optional stylesheet’s 404 must carry `X-Laranja-Generation` for the expected generation.
+
+A route can briefly serve the previous files after it reports the new generation. The probe therefore starts a sample every 1.25 seconds, or as soon as a slower one finishes, and starts none after 18.75 seconds. Five consecutive samples with the expected generation and digest confirm the release and end the check. A wrong digest or an HTTP error is reported only if every sample in the window returned it, with at least five samples. Anything else is unreachable. A site that needs more than about 4.6 seconds for both files cannot be confirmed. The CLI submits the result once. Check the returned status even if the command succeeded.
 
 The dashboard, CLI and MCP show the same current verdict and next action for the same caller. In the CLI and MCP response, read `reason`, `nextAction` and `canReport` together.
 
 | Status | Finding | `nextAction` |
 | --- | --- | --- |
-| Healthy | The verifier received exactly the expected HTML and optional CSS. | `none`. Assess the intended outcome separately. |
-| Unhealthy | A request returned an HTTP error. | `check-route`. Inspect the production route from an external network. |
-| Unhealthy | The served files have a different digest. | `check-release`. Compare the expected and served digests. |
+| Healthy | Five consecutive samples confirmed the expected files and generation. | `none`. Assess the intended outcome separately. |
+| Unhealthy | Every sample returned the same HTTP error. This describes the route, not the generation. | `check-route`. Inspect the production route from an external network. |
+| Unhealthy | Every sample returned the same wrong digest under the expected generation. | `check-release`. Compare the expected and served digests. |
 | Unreachable | The verifier could not confirm what the expected generation served. | `check-route`. Inspect the production route from an external network. |
 | Unknown | No production release exists. | `check-release-status`. Read release status with `laranja status`. |
 | Unknown | The report is missing, expired or from a verifier who lost permission. | `probe` if you can report, otherwise `ask-verifier`. |
@@ -32,13 +34,13 @@ Use the next action to investigate the current observation. Release and rollback
 
 ## Integrate a verifier
 
-MCP exposes `get_observation` and `report_observation`. The latter accepts the same object as `laranja observation report <report.json>`. Use the target, generation and current digest from a fresh read. Set `measuredAt` to Unix milliseconds at the start of the external check. Report exactly one result.
+MCP exposes `get_observation` and `report_observation`. The latter accepts the same object as `laranja observation report <report.json>`. Use the target, generation and current digest from a fresh read. Set `measuredAt` to Unix milliseconds at the start of the final sample used for the result. Report exactly one result. The gateway cannot see how many samples you took, so apply the same window before reporting.
 
 - `{"kind":"served","digest":"…"}` uses the digest of the bytes actually received. Check the generation header on the same responses before reporting. Use the [bundle digest algorithm](../src/hosts/import-site.ts) and retain an empty stylesheet as a file.
 - `{"kind":"failed","status":503}` reports a specific HTTP error.
 - `{"kind":"unreachable"}` reports an inconclusive probe, including redirects, timeouts, interrupted transfers and an unconfirmed serving generation.
 
-The verifier is trusted to make the measurement. The gateway derives its identity and receipt time. Confirm that the returned `origin` is the public site you measured. Read, probe and view the result through the same public HTTPS origin. A hostname alias has its own observation. The target binds the origin used to reach the gateway, Access application, organisation, project, production generation and expected digest. A report expires 60 seconds after probe start, including transfer time. Synchronise clocks. A future timestamp, stale target, older or repeated measurement or conflicting write requires a fresh read and probe. Losing verifier eligibility hides the evidence on subsequent reads. Reinstatement can restore a current verdict within the original time limit.
+The verifier is trusted to make the measurement. The gateway derives its identity and receipt time. Confirm that the returned `origin` is the public site you measured. Read, probe and view the result through the same public HTTPS origin. A hostname alias has its own observation. The target binds the origin used to reach the gateway, Access application, organisation, project, production generation and expected digest. A report expires 60 seconds after the final sample starts, including transfer time. Synchronise clocks. A future timestamp, stale target, older or repeated measurement or conflicting write requires a fresh read and probe. Losing verifier eligibility hides the evidence on subsequent reads. Reinstatement can restore a current verdict within the original time limit.
 
 ## Read retained incidents
 
@@ -54,8 +56,10 @@ One conditional write to the R2 journal under `observation-journals/` retains ob
 
 A [coordinator observer](../engineering/coordinator/README.md#independent-production-observation) uses a separate service identity with no team grants, verifier role or runner role. The gateway returns `X-Laranja-Generation` on production HTML and stylesheet responses, including an absent optional stylesheet. The external probe checks this value on both responses before comparing the bundle digest. This distinguishes a rollback from an older route serving the same content. Preview URLs omit the header. The dashboard’s project check remains separate and cannot settle a release.
 
+The coordinator observer uses the same window and reports only agreement. A negative report would settle the release as failed, and a later healthy check could not correct it. If the window ends without five consecutive matches, there is no report. An unsettled release stays in flight with unknown health. A settled release loses its healthy status once the last observation is 30 seconds old. The observer can run again. Evidence for a release already settled as failed cannot be renewed, and rollback does not need it. The coordinator requires the report within 30 seconds of the final sample’s start. Observation alone cannot trigger a deployment or rollback. A release that never agrees has no automatic way out and needs an operator.
+
 ## Release the observation contract
 
-Ship the gateway, CLI and MCP client from the same revision. An empty environment and a missing, expired or revoked report for a reader use new action names. Mixed revisions can reject these replies during decoding. A decoding error leaves health unknown.
+Ship the gateway, CLI and MCP client from the same revision. Upgrade the coordinator observer’s checkout before any live handover. An older observer takes one sample and can still settle a healthy release as failed. An empty environment and a missing, expired or revoked report for a reader use new action names. Mixed revisions can reject these replies during decoding. A decoding error leaves health unknown.
 
 The [standard rolling update](gateway-updates.md) requires compatible contracts, so exclude this change from that path. For a controlled installation, pause observation submissions and drain clients before switching the gateway and replacing the clients. Check the same reader and verifier views through all three clients before resuming probes. If checks fail, keep submissions paused and restore the matching gateway and clients together. Keep the independent recovery CLI and receipt available throughout.
