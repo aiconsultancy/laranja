@@ -19,6 +19,12 @@ The [replay](environment.test.ts) checks independent approval, monotonically inc
 
 The [grant comparison](grants.test.ts) uses synthetic signed identities and the gateway’s own policy checks. Other tests inject grants, plan identities, compatibility and observation freshness as trusted fixtures. A live adapter would need to establish those facts, persist the event stream and receipts, and safely reconcile uncertain writes. The in-memory replay does not establish restart recovery or provider behaviour.
 
+## Offline incident replay
+
+From this directory, run `bun test ./incident-journal.test.ts`. The [trial](incident-journal.ts) uses a disposable SQLite database to group individual HTTP failures and abnormal terminations by environment, service, operation, generation and artefact digest. The first accepted sample stays first. The latest uses measurement time, with the last arrival breaking ties. Restart counts are cumulative readings, so the view reports the highest observed count. The journal accepts 64 distinct samples per incident. It refuses additions at capacity and still recognises retries and conflicting IDs.
+
+The fixtures supply the trusted target, role and stable sample IDs. A hosted adapter must authenticate producers, verify grants, workspace status and measurement freshness, and bind IDs to the original evidence before intake. This trial has no hosted route, notification or release authority. It leaves [gateway observation history](../../docs/observation.md#read-retained-incidents) unchanged.
+
 ## Static restart rehearsal
 
 Run `bun test binding.test.ts restart.test.ts` here after both frozen installs. The [harness](runtime.ts) builds the Worker, addresses an object by its full environment name, disposes the runtime and opens a new one against the same directory. It only restarts between completed calls. The [binding test](binding.test.ts) checks the original pointer and refuses a different seed. The [histories](restart.test.ts) compare settled decisions with the shared static service, including a lost observation and a stale callback.
