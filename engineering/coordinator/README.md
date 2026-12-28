@@ -39,7 +39,14 @@ The rehearsal imports the retained journal into the original incident in one SQL
 
 The two databases and historical registration are synthetic. Before hosting, establish the deployment and its serving interval independently, authenticate and isolate the immutable snapshot and verify its provenance. Never accept journal data or registration from the caller. Serialise current grants and registration changes with the transaction. Bind the request to the intended import, require a trusted clock, protect browser actions against forgery and audit the operator decision separately. Retain the source journal, receipts and acknowledgements across reversions. Earlier code looks up the old key and could start a duplicate journal and reminder.
 
-Before reversion or restore, pause intake, reconciliation and all delivery paths, including acknowledgements and retries. Drain active operations. Restore the incident history, deployment receipts, acknowledgements, retry budgets and transport receipts atomically from one consistent SQLite snapshot or in a single transaction. Keep every path paused if restoration is incomplete or uncertain. Archive and independently reconcile legacy rows and acknowledgements before retiring their keys. Never assume an old acknowledgement applies to a new receipt. Resume only after verifying the complete restored state and the receipt-aware reader against the independent records.
+If a switch aborts, keep observations spanning the interruption for independent inspection. This import accepts only one uninterrupted serving interval.
+
+Before reverting code or restoring a journal, follow these steps.
+
+1. Pause deployment and switch writers, intake, reconciliation, notice reads, delivery, acknowledgements and retries. Drain active operations. Preserve the resulting state separately, including outstanding requests and independent destination records.
+2. Compare the snapshot with the preserved journal, provider state and independent records. Reconcile every later change, including acknowledgements, reserved attempts and offers with lost replies. Check the original operation and delivery IDs at the destination. A missing reply cannot justify a retry or refund an attempt. Preserve all history and generation numbers. Archive and independently reconcile legacy rows before retiring their keys. Never transfer an acknowledgement between deployment receipts.
+3. Restore the reconciled state atomically from one consistent SQLite snapshot or in a single transaction. Include pending switches, applied deployments and their original acknowledgement times, incident history, acknowledgements, retry budgets and transport receipts. Verify the complete result against the independent records.
+4. Keep every path paused if any outcome or record remains uncertain. Verify every reader and writer, including background jobs and retries, uses the same receipt-aware format before resuming. Keep signed paths paused throughout a reversion to incompatible code.
 
 ### Read a private incident notice offline
 
