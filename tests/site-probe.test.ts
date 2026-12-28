@@ -200,6 +200,10 @@ test.each([
     page: (sample: number) => (sample % 2 ? previous : other),
   },
   {
+    name: "a different last sample after fifteen wrong bundles",
+    page: (sample: number) => (sample === 15 ? other : previous),
+  },
+  {
     name: "new bytes followed by old bytes",
     page: (sample: number) => (sample === 0 ? html : previous),
   },

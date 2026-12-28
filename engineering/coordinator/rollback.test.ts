@@ -460,6 +460,11 @@ const rehearse = Effect.fnUntraced(function* (
     });
     yield* host.restart;
     expect(yield* matchesDesired(yield* host.bucket, restored)).toBe(true);
+    const bucket = yield* host.bucket;
+    const proof = yield* Effect.promise(() => bucket.get(evidence));
+    expect(
+      yield* Effect.promise(() => proof?.text() ?? Promise.resolve(null)),
+    ).toBe(first.client.bytes);
     const bytes = yield* restoredPage;
     expect(yield* probeWindow(restored, () => bytes, 4)).toMatchObject({
       target: restored,

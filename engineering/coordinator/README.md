@@ -421,6 +421,8 @@ The observer [samples the site](../../docs/observation.md#check-from-outside-the
 
 ### Persistent wrong files
 
+Use this procedure only for an acknowledged static promotion still awaiting observation. For an already verified release, use the rollback procedure directly. If a rollback itself cannot be verified, keep writes on hold and reconcile the provider and archive independently.
+
 A signed negative observation **permanently settles this execution as failed**. Never automate this step. After allowing for propagation, independently compare the applied target, provider and public route. Confirm the exact generation on both responses and calculate the [bundle digest](../../src/hosts/import-site.ts) of the wrong files. Keep the target, measurements, digest and exact command with the incident. The report itself carries only the target, observer, time and verdict. Review the irreversible decision before starting the fresh window.
 
 For example, from the checkout root with both independently captured files, run the following command. Omit the last argument only for a generation-confirmed 404 on the stylesheet. Keep an empty stylesheet as a file.
