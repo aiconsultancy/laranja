@@ -26,6 +26,8 @@ export type Contract = [
   Has<"WorkerPreviewSubject", Trace["original"]["subject"]>,
   Has<"RevocationTrialTime", Trace["surviving"]["completedAt"]>,
   Has<"RevocationActorRef", Trial["context"]["assertionRef"]>,
+  Has<"RevocationProbePath", Trial["operations"]["read"]["path"]>,
+  Has<"RevocationWriteDigest", Trial["operations"]["write"]["bodyDigest"]>,
 ];
 
 const start = 1_700_000_000_000;
@@ -62,14 +64,42 @@ const sibling = {
   origin: "https://b.example.org",
   dataDigest: "2".repeat(64),
 };
+const resource = "/records/test-a";
+const operations = {
+  read: { method: "GET", path: resource },
+  write: { method: "PUT", path: resource, bodyDigest: "7".repeat(64) },
+  health: { method: "GET", path: "/ready" },
+} as const;
+const binding = { previewId: retired.previewId, backend: retired.backend };
 const routes = [
-  { origin: retired.origin, generation: 2, kind: "preview" },
-  { origin: "https://v2-a.example.org", generation: 2, kind: "deployment" },
-  { origin: "https://v1-a.example.org", generation: 1, kind: "deployment" },
-  { origin: "https://v0-a.example.org", generation: 0, kind: "deployment" },
-  { origin: "https://alt-a.example.org", generation: 2, kind: "alternate" },
+  { ...binding, origin: retired.origin, generation: 2, kind: "preview" },
+  {
+    ...binding,
+    origin: "https://v2-a.example.org",
+    generation: 2,
+    kind: "deployment",
+  },
+  {
+    ...binding,
+    origin: "https://v1-a.example.org",
+    generation: 1,
+    kind: "deployment",
+  },
+  {
+    ...binding,
+    origin: "https://v0-a.example.org",
+    generation: 0,
+    kind: "deployment",
+  },
+  {
+    ...binding,
+    origin: "https://alt-a.example.org",
+    generation: 2,
+    kind: "alternate",
+  },
 ] as const;
 const trial = {
+  operations,
   context,
   retired,
   sibling,
@@ -88,8 +118,8 @@ const original = {
 };
 const pair = <T>(probe: T) =>
   ({
-    read: { ...probe, method: "read" },
-    write: { ...probe, method: "write" },
+    read: { ...probe, target: operations.read },
+    write: { ...probe, target: operations.write },
   }) as const;
 const window = (offset: number) => ({
   startedAt: start + offset,
@@ -109,7 +139,7 @@ const denial = (offset: number) => {
   const block = { ...sample(offset), status: 403 } as const;
   return {
     ...window(offset),
-    health: service(offset),
+    health: { ...service(offset), target: operations.health },
     control: pair(service(offset)),
     originalSubject: pair({
       ...block,
@@ -130,6 +160,12 @@ const replacement = {
   dataDigest: "6".repeat(64),
 };
 const event = { run, previewId: retired.previewId };
+const readback = (offset: number) => ({
+  ...served(offset),
+  ...replacement,
+  actor: controlRef,
+  target: operations.read,
+});
 const trace = {
   context,
   original,
@@ -137,8 +173,8 @@ const trace = {
   sessionExpiresAt: start + 60000,
   before: {
     ...window(0),
-    retired: { stack: retired, ...served(0) },
-    sibling: { stack: sibling, ...served(0) },
+    retired: { stack: retired, ...served(0), target: operations.read },
+    sibling: { stack: sibling, ...served(0), target: operations.read },
     originalSubject: pair({
       ...served(0),
       actor: assertionRef,
@@ -168,9 +204,17 @@ const trace = {
     at: start + 70,
     subject: "worker:edge:preview:third",
   },
-  reuse: { ...served(80), ...replacement, actor: controlRef },
-  afterReplacement: denial(90),
-  surviving: { ...served(100), stack: sibling },
+  reuse: readback(80),
+  afterReplacement: {
+    ...denial(90),
+    completedAt: start + 99,
+    replacementControl: {
+      ...readback(90),
+      startedAt: start + 98,
+      completedAt: start + 99,
+    },
+  },
+  surviving: { ...served(100), stack: sibling, target: operations.read },
 } as const satisfies typeof RevocationTrace.Encoded;
 
 const refuse = Effect.fnUntraced(function* (
@@ -213,6 +257,31 @@ test("validate the independently supplied registration before judging any eviden
   Effect.runPromise(
     Effect.gen(function* () {
       for (const bad of [
+        {
+          operations: {
+            ...operations,
+            read: { ...operations.read, path: "/x/../y" },
+          },
+        },
+        {
+          operations: {
+            ...operations,
+            write: { ...operations.write, path: "/other" },
+          },
+        },
+        {
+          operations: {
+            ...operations,
+            write: { ...operations.write, bodyDigest: "short" },
+          },
+        },
+        { operations: { ...operations, health: operations.read } },
+        {
+          routes: [
+            { ...routes[0], backend: sibling.backend },
+            ...routes.slice(1),
+          ],
+        },
         { context: { ...context, sessionRef: "short" } },
         { context: { ...context, controlRef: sessionRef } },
         { context: { ...context, worker: "" } },
@@ -263,6 +332,8 @@ test("prove the prior session worked on every route before revoking its access",
           { actor: controlRef },
           { run: context.controlRef },
           { route: routes[1] },
+          { route: { ...routes[0], backend: sibling.backend } },
+          { target: { ...first[method].target, path: "/other" } },
         ]) {
           const bad = { ...first, [method]: { ...first[method], ...patch } };
           yield* refuse("coverage", {
@@ -313,6 +384,21 @@ test("every registered origin needs both clients denied throughout the trial", (
                 ...rest,
               ];
               const probe = entry[client][key];
+              yield* check(
+                change({
+                  ...probe,
+                  target: { ...probe.target, path: "/other" },
+                }),
+                "coverage",
+              );
+              if (key === "write")
+                yield* check(
+                  change({
+                    ...probe,
+                    target: { ...probe.target, bodyDigest: "8".repeat(64) },
+                  }),
+                  "coverage",
+                );
               for (const status of [200, 302, 404, 503, undefined]) {
                 yield* check(change({ ...probe, status }), "evidence");
               }
@@ -352,6 +438,10 @@ test("bind health and every API read and write to the original backend and exact
           { ...round, health: { ...round.health, backend: sibling.backend } },
           "identity",
         );
+        yield* check(
+          { ...round, health: { ...round.health, target: operations.read } },
+          "identity",
+        );
         for (const role of ["control", "originalSubject"] as const) {
           for (const method of ["read", "write"] as const) {
             const alter = (patch: object) => ({
@@ -366,15 +456,25 @@ test("bind health and every API read and write to the original backend and exact
               { backend: sibling.backend },
               { run: assertionRef },
               { startedAt: start },
+              { target: { ...operations[method], path: "/other" } },
             ])
               yield* check(alter(bad), "identity");
+            if (method === "write")
+              yield* check(
+                alter({
+                  target: { ...operations.write, bodyDigest: "8".repeat(64) },
+                }),
+                "identity",
+              );
             yield* check(alter({ status: 503 }), "evidence");
             yield* check(
               alter({ status: role === "control" ? 403 : 200 }),
               "evidence",
             );
             yield* check(
-              alter({ method: method === "read" ? "write" : "read" }),
+              alter({
+                target: operations[method === "read" ? "write" : "read"],
+              }),
               "evidence",
             );
             if (role === "originalSubject")
@@ -418,6 +518,9 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
         { replacement: { ...trace.replacement, subject: original.subject } },
         { reuse: { ...trace.reuse, origin: sibling.origin } },
         { reuse: { ...trace.reuse, actor: sessionRef } },
+        { reuse: { ...trace.reuse, backend: retired.backend } },
+        { reuse: { ...trace.reuse, dataDigest: sibling.dataDigest } },
+        { reuse: { ...trace.reuse, target: operations.health } },
         { reuse: { ...trace.reuse, previewId: retired.previewId } },
       ])
         yield* refuse("identity", { ...trace, ...bad });
@@ -436,6 +539,13 @@ test("refuse substituted identities, missing propagation evidence and unconfirme
             ...trace,
             replacement: { ...trace.replacement, ...readback, subject },
             reuse: { ...trace.reuse, ...readback },
+            afterReplacement: {
+              ...trace.afterReplacement,
+              replacementControl: {
+                ...trace.afterReplacement.replacementControl,
+                ...readback,
+              },
+            },
           });
         }
       }
@@ -517,5 +627,100 @@ test("complete each round within the observed phase and session lifetimes", () =
         },
       ])
         yield* refuse("timing", { ...trace, ...bad });
+    }),
+  ));
+
+test("bind baseline and surviving probes to the registered read, write, actor and run", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { before, surviving } = trace;
+      for (const field of [
+        "revocation",
+        "removal",
+        "propagation",
+        "absence",
+        "replacement",
+        "reuse",
+      ] as const) {
+        yield* refuse("identity", {
+          ...trace,
+          [field]: { ...trace[field], run: sessionRef },
+        });
+      }
+      for (const patch of [
+        { actor: controlRef },
+        { run: sessionRef },
+        { target: operations.health },
+      ]) {
+        yield* refuse("identity", {
+          ...trace,
+          before: { ...before, sibling: { ...before.sibling, ...patch } },
+        });
+        yield* refuse("identity", {
+          ...trace,
+          surviving: { ...surviving, ...patch },
+        });
+      }
+      for (const method of ["read", "write"] as const) {
+        const probe = before.originalSubject[method];
+        for (const patch of [
+          { actor: controlRef },
+          { backend: sibling.backend },
+          { run: controlRef },
+          { target: { ...probe.target, path: "/other" } },
+        ]) {
+          yield* refuse("identity", {
+            ...trace,
+            before: {
+              ...before,
+              originalSubject: {
+                ...before.originalSubject,
+                [method]: { ...probe, ...patch },
+              },
+            },
+          });
+        }
+      }
+      const changed = {
+        ...operations,
+        read: { ...operations.read, path: "/other" },
+        write: { ...operations.write, path: "/other" },
+      };
+      yield* refuse("identity", trace, { ...trial, operations: changed });
+    }),
+  ));
+
+test("the authorised control must still read the replacement at the stable URL inside the last round", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const round = trace.afterReplacement;
+      const final = round.replacementControl;
+      const check = (
+        replacementControl: unknown,
+        reason: RevocationError["reason"],
+      ) =>
+        refuse(reason, {
+          ...trace,
+          afterReplacement: { ...round, replacementControl },
+        });
+      yield* check(undefined, "evidence");
+      yield* check({ ...final, status: 403 }, "evidence");
+      yield* check(trace.reuse, "timing");
+      yield* check(
+        { ...final, startedAt: round.startedAt, completedAt: round.startedAt },
+        "timing",
+      );
+      yield* check({ ...final, completedAt: round.completedAt + 1 }, "timing");
+      for (const patch of [
+        { run: controlRef },
+        { actor: sessionRef },
+        { origin: sibling.origin },
+        { previewId: retired.previewId },
+        { backend: sibling.backend },
+        { dataDigest: retired.dataDigest },
+        { target: operations.health },
+      ]) {
+        yield* check({ ...final, ...patch }, "identity");
+      }
     }),
   ));

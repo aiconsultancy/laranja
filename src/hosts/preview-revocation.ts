@@ -27,7 +27,26 @@ const Stack = Schema.Struct({
   backend,
   dataDigest: digest.pipe(Schema.brand("PreviewDataDigest")),
 });
+// A single synthetic resource with no query, redirects or method overrides.
+const path = Schema.String.check(
+  Schema.isMaxLength(256),
+  Schema.isPattern(/^(\/[a-zA-Z0-9_-]+)+$/),
+).pipe(Schema.brand("RevocationProbePath"));
+const read = Schema.Struct({ method: Schema.Literal("GET"), path });
+const write = Schema.Struct({
+  method: Schema.Literal("PUT"),
+  path,
+  bodyDigest: digest.pipe(Schema.brand("RevocationWriteDigest")),
+});
+const operations = Schema.Struct({ read, write, health: read }).check(
+  Schema.makeFilter(
+    ({ read, write, health }) =>
+      read.path === write.path && read.path !== health.path,
+  ),
+);
 const Route = Schema.Struct({
+  previewId,
+  backend,
   origin: Origin,
   generation,
   kind: Schema.Literals(["preview", "deployment", "alternate"]),
@@ -61,6 +80,7 @@ const context = Schema.Struct({
 // The operator supplies a fresh run ID and the complete registration history
 // independently of the observer. The report cannot choose which origins count.
 export const RevocationTrial = Schema.Struct({
+  operations,
   context,
   retired: Stack,
   sibling: Stack,
@@ -85,7 +105,12 @@ export const RevocationTrial = Schema.Struct({
     return (
       origins.size === routes.length &&
       !origins.has(sibling.origin) &&
-      routes.every((route) => route.generation <= retired.generation) &&
+      routes.every(
+        (route) =>
+          route.generation <= retired.generation &&
+          route.previewId === retired.previewId &&
+          route.backend === retired.backend,
+      ) &&
       previews.length === 1 &&
       previews[0]?.origin === retired.origin &&
       previews[0].generation === retired.generation &&
@@ -103,14 +128,14 @@ const success = { ...sample, actor, status: Schema.Literal(200) };
 const blocked = { ...sample, status: Schema.Literal(403) };
 const pair = <F extends Schema.Struct.Fields>(fields: F) =>
   Schema.Struct({
-    read: Schema.Struct({ ...fields, method: Schema.Literal("read") }),
-    write: Schema.Struct({ ...fields, method: Schema.Literal("write") }),
+    read: Schema.Struct({ ...fields, target: read }),
+    write: Schema.Struct({ ...fields, target: write }),
   });
 const api = pair({ ...success, backend });
-const serving = Schema.Struct({ stack: Stack, ...success });
+const serving = Schema.Struct({ stack: Stack, ...success, target: read });
 const denial = Schema.Struct({
   ...interval.fields,
-  health: Schema.Struct({ ...success, backend }),
+  health: Schema.Struct({ ...success, backend, target: read }),
   control: api,
   originalSubject: pair({
     ...blocked,
@@ -132,6 +157,7 @@ const replacement = {
   backend,
   dataDigest: Stack.fields.dataDigest,
 };
+const readback = Schema.Struct({ ...success, ...replacement, target: read });
 const event = { run, at, previewId };
 // Externally verified observations. The same still-valid assertion and client
 // session cover the baseline and all denial rounds. Never submit credentials.
@@ -170,8 +196,11 @@ export const RevocationTrace = Schema.Struct({
     independentlyAbsent: Schema.Literal(true),
   }),
   replacement: Schema.Struct({ run, at, ...replacement, subject }),
-  reuse: Schema.Struct({ ...success, ...replacement }),
-  afterReplacement: denial,
+  reuse: readback,
+  afterReplacement: Schema.Struct({
+    ...denial.fields,
+    replacementControl: readback,
+  }),
   surviving: serving,
 });
 
@@ -230,8 +259,8 @@ function matchesIdentity(trial: Trial, trace: Trace) {
 }
 
 function confirmedReuse(
-  { retired, sibling, context }: Trial,
-  { replacement: r, reuse }: Trace,
+  { retired, sibling, context, operations }: Trial,
+  { replacement: r, reuse, afterReplacement }: Trace,
 ) {
   return (
     r.run === context.run &&
@@ -243,12 +272,39 @@ function confirmedReuse(
         r.backend !== stack.backend &&
         r.dataDigest !== stack.dataDigest,
     ) &&
-    reuse.run === context.run &&
-    reuse.actor === context.controlRef &&
-    reuse.previewId === r.previewId &&
-    reuse.origin === r.origin &&
-    reuse.backend === r.backend &&
-    reuse.dataDigest === r.dataDigest
+    [reuse, afterReplacement.replacementControl].every(
+      (probe) =>
+        probe.run === context.run &&
+        probe.actor === context.controlRef &&
+        probe.target.path === operations.read.path &&
+        probe.previewId === r.previewId &&
+        probe.origin === r.origin &&
+        probe.backend === r.backend &&
+        probe.dataDigest === r.dataDigest,
+    )
+  );
+}
+
+function contains(period: Interval, probe: Interval) {
+  return (
+    period.startedAt <= probe.startedAt &&
+    probe.startedAt <= probe.completedAt &&
+    probe.completedAt <= period.completedAt
+  );
+}
+function finalControl(round: Trace["afterReplacement"]) {
+  const { replacementControl } = round;
+  const stable = round.routes.find(
+    (entry) => entry.formerClient.read.route.kind === "preview",
+  );
+  if (!stable) return false;
+  return (
+    contains(round, replacementControl) &&
+    [stable.anonymous, stable.formerClient].every(
+      (pair) =>
+        Math.max(pair.read.completedAt, pair.write.completedAt) <=
+        replacementControl.startedAt,
+    )
   );
 }
 
@@ -294,11 +350,17 @@ function observed(
   return (
     probe.run === trial.context.run &&
     probe.actor === expected &&
-    period.startedAt <= probe.startedAt &&
-    probe.startedAt <= probe.completedAt &&
-    probe.completedAt <= period.completedAt
+    contains(period, probe)
   );
 }
+type Operation = { readonly target: typeof read.Type | typeof write.Type };
+function registered(trial: Trial, { target }: Operation) {
+  return target.method === "GET"
+    ? target.path === trial.operations.read.path
+    : target.path === trial.operations.write.path &&
+        target.bodyDigest === trial.operations.write.bodyDigest;
+}
+
 function apiChecks(trial: Trial, trace: Trace) {
   const { controlRef, assertionRef, sessionRef } = trial.context;
   const { before, surviving } = trace;
@@ -310,20 +372,26 @@ function apiChecks(trial: Trial, trace: Trace) {
     probe.backend === trial.retired.backend &&
     observed(trial, period, probe, ref);
   return (
-    observed(trial, before, before.retired, sessionRef) &&
-    observed(trial, before, before.sibling, sessionRef) &&
+    [before.retired, before.sibling].every(
+      (probe) =>
+        registered(trial, probe) && observed(trial, before, probe, sessionRef),
+    ) &&
+    registered(trial, surviving) &&
     observed(trial, surviving, surviving, sessionRef) &&
-    Object.values(before.originalSubject).every((probe) =>
-      check(before, probe, assertionRef),
+    Object.values(before.originalSubject).every(
+      (probe) => registered(trial, probe) && check(before, probe, assertionRef),
     ) &&
     [trace.beforeRemoval, trace.afterRemoval, trace.afterReplacement].every(
       (round) =>
+        round.health.target.path === trial.operations.health.path &&
         check(round, round.health, controlRef) &&
-        Object.values(round.control).every((probe) =>
-          check(round, probe, controlRef),
+        Object.values(round.control).every(
+          (probe) =>
+            registered(trial, probe) && check(round, probe, controlRef),
         ) &&
-        Object.values(round.originalSubject).every((probe) =>
-          check(round, probe, assertionRef),
+        Object.values(round.originalSubject).every(
+          (probe) =>
+            registered(trial, probe) && check(round, probe, assertionRef),
         ),
     )
   );
@@ -339,10 +407,12 @@ function covered(
     const expected = remaining.get(client.read.route.origin);
     if (!expected) return false;
     const check = (
-      probe: Sample & { readonly route: typeof Route.Type },
+      probe: Sample & Operation & { readonly route: typeof Route.Type },
       actor: Sample["actor"],
     ) =>
-      sameRoute(expected, probe.route) && observed(trial, round, probe, actor);
+      sameRoute(expected, probe.route) &&
+      registered(trial, probe) &&
+      observed(trial, round, probe, actor);
     if (
       ![client.read, client.write].every((probe) =>
         check(probe, trial.context.sessionRef),
@@ -393,6 +463,7 @@ export const assessPreviewRevocation = Effect.fn("preview.assessRevocation")(
       )
     )
       return yield* refuse("coverage");
+    if (!finalControl(afterReplacement)) return yield* refuse("timing");
     return {
       advisory: true,
       run: trial.context.run,
