@@ -39,6 +39,14 @@ Both commands recheck the same current rights as the historical read. The coordi
 
 Before hosting, bind the command to the authenticated request body, require POST, enforce same-origin and request-forgery checks for browser requests, and keep the result private and uncached. This local exercise covers no outbound sender, retry scheduler or escalation.
 
+### Retry a service delivery offline
+
+Run `bun test ./incident-transport.test.ts`. A configured destination service signs a POST to request one delivery attempt. Each attempt requires the same private inbox assignment, current grants, session and eligible observer as the historical read. The in-memory destination groups offers by the existing delivery ID. The offer contains only that ID, the incident ID, release and operation scope. It stays the same as measurements accumulate.
+
+The rehearsal allows three offers per delivery, at least five seconds apart. A lost response spends an attempt. After the final interval, surface `exhausted` for investigation. The service can still submit a late receipt for its delivery. A verified receipt stops retries and records when the service confirmed delivery. A separate acknowledgement claims the work and also suppresses future offers. Neither resolves an incident or starts recovery. Recheck the same ID after an uncertain reply.
+
+Retain the `incident-transport:` records with the journal and acknowledgements across restarts and reversions. Use a trustworthy clock and durable, serialised storage. Never reuse or reassign a destination service identity within its Access application. This fixture exercises a signed pull contract. It has no outbound sender, timer, public route or human notification. Before hosting, bind commands to the authenticated body, keep responses private and uncached, enforce destination isolation, and prove provider acceptance and deduplication independently.
+
 ## External CI handover offline
 
 Run `bun test ./external-handover.test.ts` here. A signed service submits a static preview report and the original HTML and CSS bundle. The host fixes the project, service, workflow, run and attempt. It admits external delivery only with the previous trigger disabled. The configured service must be a current member with no team grants. Its registration permits only this handover. Runners and designated verifiers are ineligible. The rehearsal compares the report with a separate completed-run record, recomputes the tested inputs from pinned trees and checks the exact bundle digest. The report must include exactly one result per registered check, in the same order as the independent record. A pass requires every check to pass, at least one passing test, no failures and no skips. A failed report still requires a complete bundle and all check results. This trial cannot record a failure before a bundle exists.
