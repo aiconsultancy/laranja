@@ -19,6 +19,17 @@ type Client<E, F> = {
 };
 
 const unavailable = () => PlanError.make({ phase: "release" });
+const requiredSamples = 5;
+const probeSpacingMillis = 1250;
+const lastStartMillis = 15 * probeSpacingMillis;
+const unreachable = { kind: "unreachable" } as const;
+const decodeResult = Schema.decodeEffect(ObservationInput.fields.result);
+const decodeStart = Schema.decodeEffect(ObservationInput.fields.measuredAt);
+const sameResult = Schema.toEquivalence(ObservationInput.fields.result);
+const monotonicMillis = Effect.map(Clock.monotonicTimeNanos, (nanos) =>
+  Number(nanos / 1_000_000n),
+);
+
 const read = Effect.fn("probe.read")(function* <E, F>(
   client: Client<E, F>,
   url: string,
@@ -75,6 +86,53 @@ const inspect = Effect.fn("probe.inspect")(function* <E, F>(
   } as const;
 });
 
+// Bound when a sample may start, not the whole window, so a slow site keeps
+// every completed sample. The last one ends inside the 30-second transport limit.
+// Wall time stamps the report but cannot stretch or cut the window if it moves.
+const sampleWindow = Effect.fn("probe.window")(function* <E, F>(
+  client: Client<E, F>,
+  origin: typeof Origin.Type,
+  generation: typeof Generation.Type,
+  expected: typeof ObservationInput.Type.current,
+) {
+  const sample = inspect(client, origin, generation).pipe(
+    Effect.flatMap(decodeResult),
+    Effect.timeout("10 seconds"),
+    Effect.orElseSucceed(() => unreachable),
+  );
+  const openedAt = yield* monotonicMillis;
+  let measuredAt = yield* Clock.currentTimeMillis;
+  let latest: typeof ObservationInput.Type.result = unreachable;
+  let samples = 0;
+  let repeats = 0;
+  let agreed = false;
+  while (!agreed) {
+    const startedAt = yield* monotonicMillis;
+    if (startedAt - openedAt > lastStartMillis) break;
+    measuredAt = yield* Clock.currentTimeMillis;
+    const current = yield* sample;
+    samples++;
+    repeats = sameResult(current, latest) ? repeats + 1 : 1;
+    latest = current;
+    agreed =
+      repeats >= requiredSamples &&
+      current.kind === "served" &&
+      current.digest === expected;
+    const elapsed = (yield* monotonicMillis) - startedAt;
+    if (!agreed) yield* Effect.sleep(Math.max(0, probeSpacingMillis - elapsed));
+  }
+  // A route can lag behind the version it reports. Only a mismatch repeated in
+  // every sample describes the site.
+  const unchanged = samples >= requiredSamples && repeats === samples;
+  return {
+    agreed,
+    measuredAt: yield* decodeStart(measuredAt).pipe(
+      Effect.mapError(unavailable),
+    ),
+    result: agreed || unchanged ? latest : unreachable,
+  };
+});
+
 // Use the uncredentialled, redirect-rejecting client for the public origin.
 // Transport failures and redirects are inconclusive, never proof of bad bytes.
 export const probeSite = Effect.fn("probe.site")(function* <E, F>(
@@ -85,11 +143,11 @@ export const probeSite = Effect.fn("probe.site")(function* <E, F>(
   const { generation, current, target, canReport } = view;
   if (origin !== view.origin || !canReport || !current)
     return yield* unavailable();
-  const measuredAt = yield* Clock.currentTimeMillis;
-  const result = yield* inspect(client, origin, generation).pipe(
-    Effect.timeout("10 seconds"),
-    Effect.flatMap(Schema.decodeEffect(ObservationInput.fields.result)),
-    Effect.orElseSucceed(() => ({ kind: "unreachable" }) as const),
+  const { measuredAt, result } = yield* sampleWindow(
+    client,
+    origin,
+    generation,
+    current,
   );
   return yield* Schema.decodeEffect(ObservationInput)({
     generation,
@@ -100,19 +158,21 @@ export const probeSite = Effect.fn("probe.site")(function* <E, F>(
   }).pipe(Effect.mapError(unavailable));
 });
 
-// A coordinator observation must prove the generation as well as the bytes.
-// An absent stylesheet counts only when the gateway confirms its generation.
+// A negative report would settle the release for good, so a coordinator
+// observation exists only once the generation and the bytes agree. An absent
+// stylesheet counts only when the gateway confirms its generation.
 export const inspectGeneration = Effect.fn("probe.production")(function* <E, F>(
   client: Client<E, F>,
   origin: typeof Origin.Type,
   generation: typeof Generation.Type,
+  expected: typeof ObservationInput.Type.current,
 ) {
   if (generation === 0) return yield* unavailable();
-  const measuredAt = yield* Clock.currentTimeMillis;
-  const result = yield* inspect(client, origin, generation).pipe(
-    Effect.timeout("10 seconds"),
-    Effect.mapError(unavailable),
+  const { agreed, measuredAt } = yield* sampleWindow(
+    client,
+    origin,
+    generation,
+    expected,
   );
-  if (result.kind !== "served") return yield* unavailable();
-  return { measuredAt, digest: result.digest };
+  return agreed ? measuredAt : yield* unavailable();
 });

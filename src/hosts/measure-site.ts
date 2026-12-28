@@ -7,7 +7,7 @@ import {
   publicSiteClient,
   type Origin,
 } from "./cloud.ts";
-import type { ObservationView } from "./observation.ts";
+import type { ObservationInput, ObservationView } from "./observation.ts";
 import { probeSite, inspectGeneration } from "./site-probe.ts";
 
 export const measureSite = Effect.fn("observation.measure")(
@@ -19,11 +19,16 @@ export const measureSite = Effect.fn("observation.measure")(
 );
 
 export const inspectProduction = Effect.fn("observation.production")(
-  function* (origin: typeof Origin.Type, generation: typeof Generation.Type) {
+  function* (
+    origin: typeof Origin.Type,
+    generation: typeof Generation.Type,
+    expected: typeof ObservationInput.Type.current,
+  ) {
     return yield* inspectGeneration(
       yield* publicSiteClient,
       origin,
       generation,
+      expected,
     );
   },
   (effect) => connected(effect, "release"),
