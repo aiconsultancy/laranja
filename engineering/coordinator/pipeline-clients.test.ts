@@ -1,0 +1,544 @@
+import { expect, test } from "bun:test";
+
+import {
+  Clock,
+  Deferred,
+  Fiber,
+  Effect,
+  Schema,
+  ConfigProvider,
+  Console,
+} from "effect";
+import { customFetch } from "jose";
+
+import { localGateway } from "../../src/hosts/cloud.ts";
+import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
+import { ManagedTestHistory } from "../../src/hosts/managed-runs.ts";
+import { projectCommand } from "../../src/hosts/project-cli.ts";
+import {
+  fixture as site,
+  trackedKeyOptions,
+} from "../../tests/site-fixture.ts";
+import {
+  trackedAccess,
+  origin,
+  binding,
+  request,
+  fixture,
+} from "./managed-pipeline-fixture.ts";
+import { readPipeline } from "./managed-pipeline.ts";
+import { pipelineAccess } from "./pipeline-access.ts";
+import { pipelineReader } from "./pipeline-reader.ts";
+
+test("the signed project CLI and MCP share one selected Pipeline result and lose access together", () =>
+  Effect.gen(function* () {
+    const { db, reader, signed, host, run } = yield* fixture;
+    const env = {
+      ...site().env,
+      ACCESS_POLICY: yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(binding.policy),
+    };
+    let allowed = true;
+    let eligible = true;
+    const selected = pipelineReader(db, {
+      ...host,
+      reader(who) {
+        const source = host.reader(who);
+        return {
+          ...source,
+          eligible: (setup, entry) => eligible && source.eligible(setup, entry),
+        };
+      },
+      canDiscloseHistory: (who, destination) =>
+        allowed && host.canDiscloseHistory(who, destination),
+    });
+    const app = gateway(trackedAccess, undefined, selected);
+    const post = Effect.fnUntraced(function* (
+      token: string,
+      payload: unknown,
+      worker: ReturnType<typeof gateway> = app,
+    ) {
+      const body = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(payload);
+      const input = new Request(origin + "/p/mcp", {
+        method: "POST",
+        body,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+          "Cf-Access-Jwt-Assertion": token,
+        },
+      });
+      const reply = yield* Effect.promise<Response>(() =>
+        worker.fetch(input, env),
+      );
+      expect(reply.headers.get("Cache-Control")).toContain("no-store");
+      if (reply.status === 403) {
+        expect(yield* Effect.promise(() => reply.text())).toBe("");
+        return reply.status;
+      }
+      return yield* Effect.promise<unknown>(() => reply.json());
+    });
+    const name = "get_pipeline";
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    const rpc = {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name, arguments: {} },
+    };
+    const tools = Effect.fnUntraced(function* (
+      worker: ReturnType<typeof gateway> = app,
+    ) {
+      const reply = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({
+          result: Schema.Struct({
+            tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+          }),
+        }),
+      )(yield* post(reader, list, worker));
+      return reply.result.tools.map((tool) => tool.name);
+    });
+    expect(yield* tools()).toContain(name);
+    expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
+    let transport = app;
+    const endpoint = Object.assign(
+      (url: unknown, init?: RequestInit) => {
+        const request = new Request(String(url), init);
+        expect(request.url).toBe(origin + "/p/project");
+        expect(request.headers.get("Cookie")).toBe(
+          "CF_Authorization=" + reader,
+        );
+        request.headers.set("Cf-Access-Jwt-Assertion", reader);
+        return request
+          .clone()
+          .arrayBuffer()
+          .then((bytes) => {
+            request.headers.set("Content-Length", String(bytes.byteLength));
+            return transport.fetch(request, env);
+          });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const logger = yield* Console.Console;
+    const lines: unknown[] = [];
+    let sends = 0;
+    const client = (local: boolean) =>
+      projectCommand(
+        ["pipeline", "get", "--json"],
+        local ? { pipeline: endpoint } : undefined,
+      ).pipe(
+        Effect.provideService(
+          Console.Console,
+          new Proxy(logger, {
+            get(target, key, receiver): unknown {
+              if (key === "log")
+                return (...args: unknown[]) => lines.push(...args);
+              return Reflect.get(target, key, receiver);
+            },
+          }),
+        ),
+        localGateway(
+          Object.assign(
+            () => {
+              sends++;
+              return Promise.resolve(new Response(null, { status: 403 }));
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        ),
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown({
+            LARANJA_ACCESS_JWT: reader,
+            LARANJA_ORIGIN: origin,
+          }),
+        ),
+      );
+    expect(yield* Effect.flip(client(false))).toMatchObject({
+      phase: "access",
+    });
+    expect(sends).toBe(0);
+    const cli = client(true);
+    yield* cli;
+    expect(sends).toBe(0);
+    const raw = yield* Schema.decodeUnknownEffect(Schema.String)(lines[0]);
+    const history = yield* Schema.decodeEffect(
+      Schema.fromJsonString(ManagedTestHistory),
+    )(raw, { onExcessProperty: "error" });
+    expect(history.test).toMatchObject({
+      status: "failed",
+      durationMs: 412,
+      runId: run.id,
+    });
+    expect(yield* post(yield* signed(""), rpc)).toMatchObject({
+      result: { structuredContent: history },
+    });
+    const direct = yield* readPipeline(db, host, request(reader));
+    expect<unknown>(yield* Effect.promise(() => direct.json())).toEqual(
+      history,
+    );
+    expect(
+      yield* post(reader, {
+        ...rpc,
+        params: { name, arguments: { serviceId: "other" } },
+      }),
+    ).toMatchObject({ error: { code: -32602 } });
+    expect(yield* post(yield* signed("owner"), rpc)).toMatchObject({
+      error: { code: -32003 },
+    });
+    // Lose just this attempt after the signed result is decoded. The
+    // gateway must still withhold the finished MCP envelope.
+    const revoked = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      if (!access) return;
+      return {
+        ...access,
+        read: access.read.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              eligible = false;
+            }),
+          ),
+        ),
+      };
+    });
+    expect(yield* post(reader, rpc, revoked)).toBe(403);
+    expect(eligible).toBe(false);
+    eligible = true;
+    const unavailable = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      return (
+        access && {
+          ...access,
+          read: Effect.fail(new Response("private", { status: 503 })),
+        }
+      );
+    });
+    expect(yield* post(reader, rpc, unavailable)).toBe(403);
+    const defective = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      return access && { ...access, read: Effect.die("private") };
+    });
+    expect(yield* post(reader, rpc, defective)).toBe(403);
+    for (const read of [
+      Effect.interrupt,
+      Effect.succeed({
+        ...history,
+        scope: {
+          ...history.scope,
+          projectId:
+            ManagedTestHistory.fields.scope.fields.projectId.make("foreign"),
+        },
+      }),
+    ]) {
+      const bad = gateway(trackedAccess, undefined, (...args) => {
+        const access = selected(...args);
+        return access && { ...access, read };
+      });
+      expect(yield* post(reader, rpc, bad)).toBe(403);
+    }
+    let checked = false;
+    transport = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      if (!access) return;
+      return {
+        ...access,
+        current: () => {
+          if (!eligible) checked = true;
+          return access.current();
+        },
+        read: access.read.pipe(
+          Effect.flatMap(() => {
+            eligible = false;
+            return Effect.fail(new Response("private", { status: 503 }));
+          }),
+        ),
+      };
+    });
+    expect((yield* Effect.flip(cli)).phase).toBe("access");
+    expect(eligible).toBe(false);
+    expect(checked).toBe(true);
+    expect(lines).toHaveLength(1);
+    eligible = true;
+    transport = app;
+    const other = gateway(
+      trackedAccess,
+      undefined,
+      pipelineReader(db, {
+        ...host,
+        current: () => ({
+          ...binding,
+          destination: {
+            ...binding.destination,
+            origin: "https://other.example.org",
+          },
+        }),
+      }),
+    );
+    expect(yield* tools(other)).not.toContain(name);
+    expect(yield* post(reader, rpc, other)).toMatchObject({
+      error: { code: -32003 },
+    });
+    let inspected = false;
+    const unrelated = gateway(trackedAccess, undefined, () => {
+      inspected = true;
+      throw new Error("private");
+    });
+    expect(
+      yield* post(
+        reader,
+        {
+          ...rpc,
+          params: { name: "get_project_config_schema", arguments: {} },
+        },
+        unrelated,
+      ),
+    ).toHaveProperty("result");
+    expect(inspected).toBe(false);
+    expect(yield* tools(unrelated)).not.toContain(name);
+    expect(inspected).toBe(true);
+    allowed = false;
+    expect(yield* tools()).not.toContain(name);
+    expect(yield* post(reader, rpc)).toMatchObject({ error: { code: -32003 } });
+    expect((yield* Effect.flip(cli)).phase).toBe("access");
+    expect(lines).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["authorization", "project", "mcp", "unscoped"] as const)(
+  "abort before dispatch joins %s cleanup",
+  (phase) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, host, reader } = yield* fixture;
+      const env = {
+        ...site().env,
+        ACCESS_POLICY: yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(binding.policy),
+      };
+      if (phase === "unscoped") env.ACCESS_POLICY = site().env.ACCESS_POLICY;
+      let closed = false;
+      const stalled = Effect.callback<never>(() => {
+        controller.abort();
+        return Effect.delay(
+          Effect.sync(() => {
+            closed = true;
+          }),
+          "10 millis",
+        );
+      });
+      const handle = gatewayHandler(
+        phase === "authorization" ? () => stalled : trackedAccess,
+        undefined,
+        pipelineReader(db, host),
+      );
+      const input = new Request(
+        origin +
+          "/p/" +
+          (phase === "mcp" || phase === "unscoped" ? "mcp" : "project"),
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Cf-Access-Jwt-Assertion": reader,
+            "Content-Length": "1",
+            "Content-Type": "application/json",
+            "X-Laranja-Command": "1",
+          },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                controller.abort();
+              },
+              cancel() {
+                closed = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        },
+      );
+      const response = yield* handle(input, env).pipe(
+        Effect.timeout("1 second"),
+      );
+      expect(response.status).toBe(403);
+      expect(closed).toBe(true);
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);
+
+const discovery = (token: string, signal?: AbortSignal, call = false) =>
+  new Request(origin + "/p/mcp", {
+    method: "POST",
+    body: call
+      ? '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pipeline","arguments":{}}}'
+      : '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    headers: {
+      "Content-Type": "application/json",
+      "Cf-Access-Jwt-Assertion": token,
+    },
+    ...(signal ? { signal } : {}),
+  });
+const localEnv = Effect.gen(function* () {
+  return {
+    ...site().env,
+    ACCESS_POLICY: yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(binding.policy),
+  };
+});
+
+test.each(["discovery", "read", "nested"] as const)(
+  "Pipeline %s refuses a clock rewind after signed key verification",
+  (phase) =>
+    Effect.gen(function* () {
+      const { db, reader, host, now, users } = yield* fixture;
+      const env = yield* localEnv;
+      let at = now * 1000;
+      let verifications = 0;
+      let permits = 0;
+      const access = pipelineAccess((url) => {
+        verifications++;
+        at += 1000;
+        return trackedKeyOptions[customFetch](url);
+      });
+      const check: typeof access = (...args) =>
+        access(...args).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (phase === "discovery") at -= 500;
+            }),
+          ),
+        );
+      const source = yield* Clock.Clock;
+      const clock: Clock.Clock = {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        currentTimeMillis: Effect.sync(() => at),
+        currentTimeMillisUnsafe: () => at,
+        sleep: (duration: Parameters<typeof source.sleep>[0]) =>
+          source.sleep(duration),
+      };
+      const handle = gatewayHandler(check, undefined, (...args) => {
+        const selected = pipelineReader(db, {
+          ...host,
+          verify: access,
+          permitted(...params) {
+            if (phase === "nested" && verifications === 2 && ++permits === 1)
+              at += 1000;
+            return host.permitted(...params);
+          },
+          canDiscloseHistory(...params) {
+            if (phase === "nested" && permits === 2) at -= 500;
+            return host.canDiscloseHistory(...params);
+          },
+        })(...args);
+        if (!selected) return;
+        return {
+          ...selected,
+          read: Effect.suspend(() => {
+            if (phase === "read") at -= 500;
+            return selected.read;
+          }),
+        };
+      });
+      const response = yield* handle(
+        discovery(reader, undefined, phase !== "discovery"),
+        env,
+      ).pipe(Effect.provideService(Clock.Clock, clock));
+      const text = yield* Effect.promise(() => response.text());
+      expect(users).toHaveLength(0);
+      if (phase === "discovery") {
+        expect(response.status).toBe(200);
+        expect(text).toContain("list_previews");
+        expect(text).not.toContain("get_pipeline");
+      } else expect(response.status).toBe(403);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each(["request", "interrupt", "nested", "body"] as const)(
+  "Pipeline key lookup drains independently on %s cancellation",
+  (mode) => {
+    const cancel = new AbortController();
+    return Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const env = yield* localEnv;
+      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+      let closed = false;
+      let calls = 0;
+      const started = yield* Deferred.make<void>();
+      const access = pipelineAccess((url, { signal }) => {
+        if (++calls !== (mode === "nested" ? 2 : 1))
+          return trackedKeyOptions[customFetch](url);
+        if (mode === "body")
+          return Promise.resolve(
+            new Response(
+              new ReadableStream<Uint8Array>(
+                {
+                  pull(controller) {
+                    void started.pipe(
+                      Deferred.succeed<void>(undefined),
+                      execute,
+                    );
+                    signal.addEventListener(
+                      "abort",
+                      () => {
+                        closed = true;
+                        controller.error(new Error("cancelled"));
+                      },
+                      { once: true },
+                    );
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+            ),
+          );
+        return execute(
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined);
+            return yield* Effect.never;
+          }).pipe(
+            Effect.ensuring(
+              Effect.delay(
+                Effect.sync(() => {
+                  closed = true;
+                }),
+                "10 millis",
+              ),
+            ),
+          ),
+          { signal },
+        );
+      });
+      const handle = gatewayHandler(
+        access,
+        undefined,
+        pipelineReader(db, { ...host, verify: access }),
+      );
+      const first = yield* Effect.forkChild(
+        handle(discovery(reader, cancel.signal, mode === "nested"), env),
+      );
+      yield* Deferred.await(started);
+      const second = yield* Effect.forkChild(handle(discovery(reader), env));
+      yield* Effect.yieldNow;
+      if (mode === "request") {
+        cancel.abort();
+        expect((yield* Fiber.join(first)).status).toBe(403);
+      } else {
+        yield* Fiber.interrupt(first);
+        expect(cancel.signal.aborted).toBe(false);
+      }
+      expect(closed).toBe(true);
+      const reply = yield* Fiber.join(second);
+      expect(yield* Effect.promise(() => reply.text())).toContain(
+        "get_pipeline",
+      );
+    }).pipe(Effect.timeout("2 seconds"), Effect.scoped, Effect.runPromise);
+  },
+);

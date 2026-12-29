@@ -1002,3 +1002,8 @@ export const gatewayControl = Effect.fn("gateway.control")(
   },
   (effect) => connected(effect, "release"),
 );
+
+// Explicit in-process transport for the isolated Pipeline operator. The
+// standalone CLI must never fall back to the configured remote gateway.
+export const localGateway = (pipeline: typeof FetchHttpClient.Fetch.Service) =>
+  Effect.provideService(FetchHttpClient.Fetch, pipeline);

@@ -1,7 +1,7 @@
 import { Console, Effect, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
-import { gatewayControl } from "./cloud.ts";
+import { gatewayControl, localGateway } from "./cloud.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
 import {
@@ -31,7 +31,7 @@ export function projectRecovery(
     case "outcome":
       return "Outcome evidence unconfirmed. Run laranja outcome get with the exact release pin and review the evidence before retrying.";
     case "pipeline":
-      return "Cannot read test history. Check the local operator connection, selected preview and history permission before retrying.";
+      return "Cannot read test history. Check the local operator connection, signed session, selected preview and history permission before retrying.";
     case "environment":
       return "Release state unconfirmed. Run laranja environment get and check the operation history before retrying.";
     case "events":
@@ -98,12 +98,22 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
 
 export const projectCommand = Effect.fn("cli.project")(function* (
   args: readonly string[],
+  operator?: { readonly pipeline: Parameters<typeof localGateway>[0] },
 ) {
   const get = invoke("get_project_config", ProjectConfig, {});
   if (args.length === 2 && args[0] === "config" && args[1] === "export")
     return yield* Console.log(yield* exportPreferences(yield* get));
   const { operation, input, probe, preferences } =
     yield* prepareProjectCommand(args);
+  if (operation.name === "get_pipeline") {
+    if (typeof operator?.pipeline !== "function")
+      return yield* PlanError.make({ phase: "access" });
+    return yield* write(
+      yield* invoke(operation.name, operation.output, input).pipe(
+        localGateway(operator.pipeline),
+      ),
+    );
+  }
   if (preferences) {
     const plan = yield* planPreferences(preferences, get, (edit) =>
       invoke("plan_project_config", ConfigPlan, edit),

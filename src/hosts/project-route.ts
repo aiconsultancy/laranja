@@ -10,6 +10,7 @@ import {
 } from "./dashboard.ts";
 import type { ProductionRelease } from "./environment-contract.ts";
 import { beforeDispatch, commandBody, form } from "./gateway-input.ts";
+import { ManagedTestHistory } from "./managed-run-contract.ts";
 import { observation } from "./observation.ts";
 import {
   OutcomeDecision,
@@ -89,6 +90,7 @@ export type PipelineReader = (
 
 // Delay private binding access until tool discovery or this read. The
 // final check runs after the project or MCP response has been encoded.
+const historyFor = Schema.toEquivalence(ManagedTestHistory.fields.scope);
 export function withPipeline(
   base: DashboardSession,
   preview: PipelineReader | undefined,
@@ -127,7 +129,19 @@ export function withPipeline(
         unchanged,
       );
       return selected?.read.pipe(
-        Effect.catchDefect(() => Effect.fail(error(403))),
+        Effect.flatMap((data) =>
+          Schema.decodeEffect(ManagedTestHistory)(data, {
+            onExcessProperty: "error",
+          }),
+        ),
+        Effect.exit,
+        Effect.flatMap((result) =>
+          result._tag === "Success" &&
+          base.actor.changeScope &&
+          historyFor(base.actor.changeScope, result.value.scope)
+            ? Effect.succeed(result.value)
+            : Effect.fail(error(403)),
+        ),
         Effect.tapError(() =>
           Effect.sync(() => {
             failed = true;
