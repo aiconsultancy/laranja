@@ -407,3 +407,73 @@ test("a reader interruption with continuing authority withholds the result as un
       (yield* Effect.flip(readPipeline(db, halted, request(reader)))).phase,
     ).toBe("store");
   }).pipe(Effect.scoped, Effect.runPromise));
+test("the private Pipeline page shows the signed result only while both grants hold", () =>
+  Effect.gen(function* () {
+    const { db, reader, host, run } = yield* fixture;
+    const view = url + "/view";
+    const page = yield* readPipeline(db, host, request(reader, view));
+    expect(page.headers.get("Content-Type")).toContain("text/html");
+    expect(page.headers.get("Content-Security-Policy")).toContain(
+      "frame-ancestors 'none'",
+    );
+    expect(page.headers.get("Cache-Control")).toBe("no-store");
+    expect(page.headers.get("Cross-Origin-Resource-Policy")).toBe(
+      "same-origin",
+    );
+    const html = yield* Effect.promise(() => page.text());
+    for (const word of [
+      "Failed",
+      "412 ms",
+      "Same candidate",
+      pin.revision,
+      run.id,
+      pin.changeId,
+    ])
+      expect(html).toContain(word);
+    for (const word of [
+      "<script",
+      "<form",
+      "user:reader",
+      reader,
+      "registry.example.org",
+      run.key.fingerprint,
+      "Healthy",
+    ])
+      expect(html).not.toContain(word);
+    for (const input of [
+      new Request(view),
+      request(reader, view + "?candidate=other"),
+      request(reader + "x", view),
+    ])
+      expect((yield* Effect.flip(readPipeline(db, host, input))).phase).toBe(
+        "grant",
+      );
+    for (const gate of ["permitted", "canDiscloseHistory"] as const) {
+      let allowed = true;
+      const revoked: Host = {
+        ...host,
+        [gate]: () => allowed,
+        reader(who) {
+          const source = host.reader(who);
+          return {
+            ...source,
+            confirmedHistory(...args) {
+              allowed = false;
+              return source.confirmedHistory(...args);
+            },
+          };
+        },
+      };
+      expect(
+        (yield* Effect.flip(readPipeline(db, revoked, request(reader, view))))
+          .phase,
+      ).toBe("grant");
+      expect(allowed).toBe(false);
+    }
+    const empty = yield* open(yield* database);
+    empty.exec("PRAGMA query_only=ON");
+    expect(
+      (yield* Effect.flip(readPipeline(empty, host, request(reader, view))))
+        .phase,
+    ).toBe("grant");
+  }).pipe(Effect.scoped, Effect.runPromise));

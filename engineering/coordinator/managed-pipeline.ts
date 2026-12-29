@@ -19,6 +19,7 @@ import {
   PlanError,
 } from "../../src/preview-plan/index.ts";
 import { recoveryClock } from "./hold-clock.ts";
+import { renderPipeline } from "./pipeline-page.ts";
 
 const { installationId, serviceId } = ManagedTestSetup.fields;
 const Destination = Schema.Struct({
@@ -70,6 +71,7 @@ const attempt = Effect.fnUntraced(function* (
   principal: typeof Principal.Type,
   setup: typeof ManagedTestSetup.Type,
   current: () => boolean,
+  page: boolean,
 ) {
   const reader = host.reader(principal);
   const history = yield* readManagedTestHistory(db, {
@@ -88,6 +90,7 @@ const attempt = Effect.fnUntraced(function* (
       error.phase === "grant" || !current() ? denied() : unavailable(),
     ),
   );
+  if (page) return yield* renderPipeline(history);
   const bytes = yield* Schema.encodeEffect(
     Schema.fromJsonString(ManagedTestHistory),
   )(history).pipe(Effect.mapError(unavailable));
@@ -111,11 +114,12 @@ const readAttempt = Effect.fn("pipeline.read")(
     });
     const { policy, destination, setup } = snapshot;
     const { origin, pin } = destination;
+    const page = request.url === origin + "/pipeline/view";
     if (
       request.signal.aborted ||
       request.method !== "GET" ||
       request.body !== null ||
-      request.url !== origin + "/pipeline" ||
+      (!page && request.url !== origin + "/pipeline") ||
       setup.installationId !== destination.installationId ||
       setup.serviceId !== destination.serviceId ||
       !samePin(setup.registration.pin, pin) ||
