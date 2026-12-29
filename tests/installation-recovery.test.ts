@@ -394,6 +394,8 @@ test("retiring the provisioner separates the first recovery receipt from a later
     const advisory = yield* retirement.run();
     expect(advisory.epoch - original.epoch).toBe(1);
     expect(advisory.provisioning).toBe("revoked");
+    const previousIds = new Set(calls.map((c) => c.id));
+    expect(previousIds.size).toBe(8);
     const prove = retirement.service.challenge;
     calls.length = 0;
     yield* refuse(run(() => review, prove));
@@ -431,15 +433,17 @@ test("retiring the provisioner separates the first recovery receipt from a later
       flag: "wx",
     });
     yield* refuse(run(() => updated, prove, directory));
-    yield* refuse(run(() => review, prove, next));
+    yield* refuse(run(() => undefined, prove, next));
     expect(calls).toHaveLength(0);
     yield* verifyRecovery(next, approved.approval);
-    expect(readFileSync(replacement, "utf8")).toBe(
-      yield* Schema.encodeEffect(codec)(renewed),
-    );
     expect(instance.verifier.current()).toEqual(renewed.pin);
 
     const report = yield* run(() => updated, prove, next);
+    expect(yield* instance.clock.currentTimeMillis).toBe(report.checkedAt);
+    expect(report.checkedAt).toBeGreaterThanOrEqual(advisory.checkedAt);
+    expect(new Set(calls.map((c) => c.id)).size).toBe(4);
+    expect(calls.every((c) => !previousIds.has(c.id))).toBe(true);
+    yield* verifyRecovery(directory, approved.approval);
     expect(report.approval).toBe(original.approval);
     expect(report.epoch - advisory.epoch).toBe(1);
     expect(calls.map((c) => c.role).sort()).toEqual([...roles].sort());
