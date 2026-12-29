@@ -9,7 +9,10 @@ import {
   EnvironmentInput,
   EnvironmentView,
 } from "../../src/hosts/environment-contract.ts";
-import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
+import {
+  deploymentHistory,
+  SwitchReceipt,
+} from "../../src/hosts/gateway-update-history.ts";
 import { Version } from "../../src/hosts/gateway-version.ts";
 import { Generation } from "../../src/release/index.ts";
 import {
@@ -26,6 +29,7 @@ import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
 import { Target } from "./delivery.ts";
 import { Environment } from "./environment.ts";
 import type { DispatchReceipt } from "./hold-contract.ts";
+import { retainIncident } from "./hold-reconcile-fixture.ts";
 import {
   activeGateway,
   gatewayKeys,
@@ -165,6 +169,12 @@ export const ownerLockout = Effect.fnUntraced(function* (
     nextAction: "verify-recovery",
   });
 
+  const reconcileWriter = yield* retainIncident(host, target.scope, {
+    target: incident.target,
+    promotion,
+    failure,
+    plan: incident.planBytes.toString("utf8"),
+  });
   return Effect.fnUntraced(function* (saved: typeof DispatchReceipt.Type) {
     const { approval, deployment } = saved.decision.hold.order;
     expect({ approval, deployment }).toEqual({
@@ -387,7 +397,22 @@ export const ownerLockout = Effect.fnUntraced(function* (
       recovery: { status: "verified", receipt, probe: fresh },
       nextAction: "reconcile-coordinator",
     });
-    return () =>
-      activeGateway(provider, retained, host).pipe(Effect.flatMap(held));
+    expect(yield* reconcile).toEqual(receipt);
+    const replay = yield* reconcileWriter(
+      {
+        dispatch: saved,
+        receipt,
+        ownerAfter,
+        identity,
+        probe: fresh,
+        history: yield* deploymentHistory(provider.lastDeploymentRead()),
+      },
+      stale,
+      wrong,
+    );
+    return Effect.fnUntraced(function* () {
+      yield* held(yield* activeGateway(provider, retained, host));
+      yield* replay();
+    });
   });
 });

@@ -1,7 +1,7 @@
 import { DateTime, Effect, Option, Result, Schema } from "effect";
 
-import { sha } from "../src/hosts/build.ts";
 import { SwitchReceipt } from "../src/hosts/gateway-update-history.ts";
+import { hash } from "../src/hosts/import-site.ts";
 import {
   approval as Approval,
   current,
@@ -19,7 +19,7 @@ import {
   TargetFingerprint,
   targetFingerprint,
   Verdict,
-} from "./owner-access-probe.ts";
+} from "./owner-probe-contract.ts";
 
 const ObservedAt = Schema.String.check(
   Schema.makeFilter((value) =>
@@ -29,7 +29,7 @@ const ObservedAt = Schema.String.check(
     ),
   ),
 );
-const ProbeReport = Schema.Struct({
+export const ProbeReport = Schema.Struct({
   advisory: Schema.Literal(true),
   observedAt: ObservedAt,
   ownerAfter: Schema.NullOr(OwnerAfter),
@@ -122,7 +122,7 @@ function confirmIncident(
   const approval = Option.getOrUndefined(decodeApproval(evidence.approval));
   const bytes = evidence.planBytes;
   const plan =
-    bytes && approval === sha(bytes)
+    bytes && approval === hash(bytes)
       ? Option.getOrUndefined(decodePlan(Buffer.from(bytes).toString()))
       : undefined;
   if (
