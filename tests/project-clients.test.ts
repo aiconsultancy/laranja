@@ -163,6 +163,27 @@ test("public evidence is denied and production observation respects status acces
   );
 });
 
+test("schema access ends on both clients when the project grant is revoked", async () => {
+  const { call, env } = site();
+  const token = await sign("reader");
+  const name = "get_project_config_schema";
+  const cli = () => call("/p/project", command(name), token);
+  const mcp = () => call("/p/mcp", rpc(name), token);
+  expect((await cli()).status).toBe(200);
+  expect(await (await mcp()).json()).toMatchObject({
+    result: { structuredContent: { version: 1 } },
+  });
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    changeScope: { organizationId: "studio", projectId: "welcome" },
+    members: policy.members.filter(
+      (member) => member.principal !== "user:reader",
+    ),
+  });
+  expect((await cli()).status).toBe(403);
+  expect((await mcp()).status).toBe(403);
+});
+
 test("MCP advertises only the caller's project operations and rejects unexpected inputs", async () => {
   const { call } = site();
   const admin = await toolNames(call, owner);

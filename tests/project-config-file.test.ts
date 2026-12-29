@@ -219,6 +219,7 @@ test("CLI and MCP describe the signed gateway's YAML and plan before reviewing t
         : Reflect.get(target, key, receiver);
     },
   });
+  let editDescription = false;
   const endpoint = Object.assign(
     async (url: string | URL | Request, init?: RequestInit) => {
       const request = new Request(url, init);
@@ -233,7 +234,17 @@ test("CLI and MCP describe the signed gateway's YAML and plan before reviewing t
         "Content-Length",
         String((await request.clone().arrayBuffer()).byteLength),
       );
-      return worker.fetch(request, env);
+      const reply = await worker.fetch(request, env);
+      if (!editDescription) return reply;
+      const revised = (await reply.text()).replaceAll(
+        "One line of plain text.",
+        "Updated review guidance.",
+      );
+      expect(revised).toContain("Updated review guidance.");
+      return new Response(revised, {
+        status: reply.status,
+        headers: reply.headers,
+      });
     },
     { preconnect: fetch.preconnect },
   );
@@ -318,13 +329,48 @@ test("CLI and MCP describe the signed gateway's YAML and plan before reviewing t
       throw new Error("Missing schema operation");
     const valid = Schema.is(operation.output);
     expect(valid(schema)).toBe(true);
+    const planSchema = Schema.decodeUnknownSync(Schema.JsonObject)(
+      schema["plan"],
+    );
+    const fields = Schema.decodeUnknownSync(Schema.JsonObject)(
+      planSchema["properties"],
+    );
+    const guidance = Schema.decodeUnknownSync(Schema.JsonObject)(
+      fields["guidance"],
+    );
+    const withGuidance = (update: unknown) => ({
+      ...planSchema,
+      properties: { ...fields, guidance: update },
+    });
+    expect(
+      valid({
+        ...schema,
+        plan: withGuidance({
+          ...guidance,
+          title: "Guidance",
+          description: "Revised",
+        }),
+      }),
+    ).toBe(true);
     for (const change of [
+      {
+        plan: {
+          ...planSchema,
+          properties: { ...fields, description: { type: "string" } },
+        },
+      },
+      { plan: withGuidance({ ...guidance, maxLength: 281 }) },
+      { plan: withGuidance({ ...guidance, description: false }) },
       { version: 2 },
       { defaults: { guidance: "", warningHours: 3 } },
       { plan: { additionalProperties: true } },
       { file: {} },
     ])
       expect(valid({ ...schema, ...change })).toBe(false);
+    editDescription = true;
+    expect((await run("schema", "--json"))._tag).toBe("Success");
+    expect(output.shift()).toContain("Updated review guidance.");
+    editDescription = false;
     expect((await run("export"))._tag).toBe("Success");
     expect(output).toEqual([yaml]);
     writeFileSync(file, yaml.replace("warningHours: 2", "warningHours: 6"));
@@ -343,6 +389,7 @@ test("CLI and MCP describe the signed gateway's YAML and plan before reviewing t
     });
     const get = { name: "get_project_config", arguments: {} };
     expect(calls).toEqual([
+      { name: "get_project_config_schema", arguments: {} },
       { name: "get_project_config_schema", arguments: {} },
       get,
       get,

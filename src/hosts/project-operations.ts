@@ -78,6 +78,31 @@ const configDocuments = {
   file: document(PreferencesFile),
   plan: document(ConfigPlanInput),
 };
+// V1 is a flat mapping. Ignore prose only at the document and field
+// schema levels. A property named "description" would still be a field.
+const prose = ["description", "title", "$comment"] as const;
+const jsonObject = Schema.is(Schema.JsonObject);
+function validation(value: unknown) {
+  if (
+    !jsonObject(value) ||
+    prose.some(
+      (key) => value[key] !== undefined && typeof value[key] !== "string",
+    )
+  )
+    return;
+  return Struct.omit(value, prose);
+}
+function constraints(value: unknown) {
+  const root = validation(value);
+  if (!root || !jsonObject(root["properties"])) return;
+  const fields = Object.entries(root["properties"]).map(
+    ([name, field]) => [name, validation(field)] as const,
+  );
+  if (fields.some(([, field]) => !field)) return;
+  return { ...root, properties: Object.fromEntries(fields) };
+}
+const fileConstraints = constraints(configDocuments.file);
+const planConstraints = constraints(configDocuments.plan);
 const ConfigSchema = Schema.Struct({
   version: PreferencesFile.fields.version,
   ...Struct.pick(ProjectConfig.fields, configContext),
@@ -87,8 +112,13 @@ const ConfigSchema = Schema.Struct({
   file: Schema.JsonObject,
   plan: Schema.JsonObject,
 }).check(
-  Schema.makeFilter(({ defaults, file, plan }) =>
-    Equal.equals({ defaults, file, plan }, configDocuments),
+  Schema.makeFilter(
+    ({ defaults, file, plan }) =>
+      fileConstraints !== undefined &&
+      planConstraints !== undefined &&
+      Equal.equals(defaults, configDocuments.defaults) &&
+      Equal.equals(constraints(file), fileConstraints) &&
+      Equal.equals(constraints(plan), planConstraints),
   ),
 );
 const describeConfig = Effect.fnUntraced(function* (
