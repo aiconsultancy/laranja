@@ -6,10 +6,21 @@ import {
   Principal,
   type verifier,
 } from "../../src/hosts/access.ts";
+import { changeStreamId } from "../../src/hosts/change-coordinator.ts";
 import { Scope as Destination } from "../../src/hosts/diagnostic-contract.ts";
+import {
+  type ChangeStreamId,
+  Comparison,
+  selectedPin,
+} from "../../src/hosts/hosted-change.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { verified } from "../../src/hosts/preview-receipt.ts";
-import { Bundle } from "../../src/hosts/release.ts";
+import {
+  Bundle,
+  type Command,
+  Report as PreviewReport,
+  submissionDigest,
+} from "../../src/hosts/release.ts";
 import {
   CandidatePin,
   ChangeScope,
@@ -98,6 +109,7 @@ const sameRun = Schema.toEquivalence(Run);
 const sameScope = Schema.toEquivalence(ChangeScope);
 const sameTarget = Schema.toEquivalence(Target);
 const samePin = Schema.toEquivalence(CandidatePin);
+const sameComparison = Schema.toEquivalence(Comparison);
 export class IntakeError extends Schema.TaggedError<IntakeError>()(
   "IntakeError",
   {
@@ -106,6 +118,8 @@ export class IntakeError extends Schema.TaggedError<IntakeError>()(
 ) {}
 const denied = () => IntakeError.make({ reason: "denied" });
 const unavailable = () => IntakeError.make({ reason: "unavailable" });
+const hostFailure = (cause: unknown) =>
+  Schema.is(IntakeError)(cause) ? cause : unavailable();
 const mismatch = () => IntakeError.make({ reason: "mismatch" });
 const conflict = () => IntakeError.make({ reason: "conflict" });
 
@@ -344,7 +358,7 @@ function archive(
           throw unavailable();
         return entry.value;
       }),
-    catch: (cause) => (Schema.is(IntakeError)(cause) ? cause : unavailable()),
+    catch: hostFailure,
   });
 }
 
@@ -384,7 +398,14 @@ export const loadExternal = Effect.fn("handover.loadExternal")(function* (
   host: Host,
   request: Request,
 ) {
-  const session = yield* authorize(host, request);
+  return yield* readPassing(storage, host, yield* authorize(host, request));
+});
+
+const readPassing = Effect.fnUntraced(function* (
+  storage: Reader,
+  host: Host,
+  session: Session,
+) {
   const report = yield* completed(host, session);
   if (report.result !== "passed") return yield* mismatch();
   const { bundle } = yield* archive(
@@ -394,4 +415,92 @@ export const loadExternal = Effect.fn("handover.loadExternal")(function* (
   );
   if (!bundle) return yield* unavailable();
   return { report, bundle, extraBuilds: 0 } as const;
+});
+
+// An operator-controlled read pairs each signed comparison with the
+// independent gateway policy that served it. Neither comes from CI.
+const GatewayRead = Schema.Struct({ view: Comparison, policy: Policy });
+
+// The host reads the current Change independently of both the producer
+// and its attestation. This prepares a private command for a separate
+// publisher. Never return the bytes or publisher authority to the producer.
+export const prepareExternalPreview = Effect.fn(
+  "handover.prepareExternalPreview",
+)(function* (
+  storage: Reader,
+  host: Host & {
+    readonly comparison: Effect.Effect<
+      { readonly view: unknown; readonly policy: unknown },
+      IntakeError
+    >;
+    readonly expected: Pick<typeof Comparison.Type, "sequence" | "review"> & {
+      readonly streamId: typeof ChangeStreamId.Type;
+    };
+  },
+  request: Request,
+) {
+  const session = yield* authorize(host, request);
+  const { streamId, sequence, review } = host.expected;
+  const { pin } = session.binding.inputs;
+  if (streamId !== changeStreamId(session.actor, pin.scope, pin.changeId))
+    return yield* conflict();
+  const read = Effect.gen(function* () {
+    const { view, policy } = yield* Schema.decodeUnknownEffect(GatewayRead)(
+      yield* host.comparison,
+      strict,
+    ).pipe(Effect.mapError(unavailable));
+    if (
+      policy.issuer !== session.actor.issuer ||
+      policy.audience !== session.actor.audience ||
+      !eligible({ ...session.binding, policy })
+    )
+      return yield* denied();
+    if (view.streamId !== streamId || !view.settings || !view.history?.length)
+      return yield* conflict();
+    return view;
+  });
+  const before = yield* read;
+  const selected = selectedPin(before, pin.candidateId);
+  if (
+    before.sequence !== sequence ||
+    before.review !== review ||
+    !selected ||
+    !samePin(selected, pin) ||
+    before.selection?.by === session.actor.principal ||
+    before.candidates.some(
+      (row) =>
+        row.pin.candidateId === pin.candidateId &&
+        row.approval?.by === session.actor.principal,
+    )
+  )
+    return yield* conflict();
+  const { report, bundle, extraBuilds } = yield* readPassing(
+    storage,
+    host,
+    session,
+  );
+  const current = yield* read;
+  if (!sameComparison(before, current)) return yield* conflict();
+  const preview = yield* Schema.decodeEffect(PreviewReport)({
+    changeId: pin.changeId,
+    version: pin.version,
+    proposalDigest: pin.proposalDigest,
+    root: pin.root,
+    head: pin.revision,
+  }).pipe(Effect.mapError(mismatch));
+  yield* Effect.try({ try: session.current, catch: hostFailure });
+  return {
+    report,
+    preview,
+    extraBuilds,
+    streamId,
+    sequence: current.sequence,
+    review: current.review,
+    command: {
+      action: "preview",
+      artifactDigest: report.artifactDigest,
+      submission: submissionDigest(preview),
+      ...bundle,
+    } satisfies typeof Command.Type,
+  } as const;
 });

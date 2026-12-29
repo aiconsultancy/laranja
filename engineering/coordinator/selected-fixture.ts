@@ -5,7 +5,11 @@ import { customFetch } from "jose";
 
 import { Policy, verifier } from "../../src/hosts/access.ts";
 import { gateway } from "../../src/hosts/gateway.ts";
-import { Comparison } from "../../src/hosts/hosted-change.ts";
+import {
+  Comparison,
+  historyHeader,
+  previewHeader,
+} from "../../src/hosts/hosted-change.ts";
 import { bundleDigest } from "../../src/hosts/import-site.ts";
 import {
   Receipt,
@@ -36,9 +40,10 @@ export const success = Effect.fnUntraced(function* (response: Response) {
 
 export type Keys = Effect.Success<ReturnType<typeof identities>>;
 
-const issueProof = Effect.fnUntraced(function* (
+export const choosePreview = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Keys,
+  externalProducer?: string,
 ) {
   const access = yield* Schema.decodeEffect(Policy)({
     ...policy,
@@ -46,7 +51,13 @@ const issueProof = Effect.fnUntraced(function* (
     audience: keys.audience,
     runner,
     changeScope,
-    members: [...policy.members, { principal: approver, team: "ops" }],
+    members: [
+      ...policy.members,
+      { principal: approver, team: "ops" },
+      ...(externalProducer
+        ? [{ principal: externalProducer, team: "external" }]
+        : []),
+    ],
     grants: policy.grants.map((grant) =>
       grant.team === "review" ? { ...grant, production: "Viewer" } : grant,
     ),
@@ -68,7 +79,8 @@ const issueProof = Effect.fnUntraced(function* (
         "Content-Type": "application/json",
         "Content-Length": String(Buffer.byteLength(body)),
         "X-Laranja-Command": "1",
-        "X-Laranja-Previews": "1",
+        [previewHeader]: "1",
+        ...(path === "/p/change" ? { [historyHeader]: "1" } : {}),
         "Cf-Access-Jwt-Assertion": yield* keys.token(who),
       },
     });
@@ -125,6 +137,16 @@ const issueProof = Effect.fnUntraced(function* (
     action: "select",
     reason: "Choose guide",
   });
+  return { access, worker, env, request, call, change, chosen, decide, sync };
+});
+const issueProof = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Keys,
+) {
+  const { access, worker, env, request, call, change, chosen, decide, sync } =
+    yield* choosePreview(host, keys);
+  const { proposal, proposalDigest } = chosen;
+  const { changeId } = proposal;
   const report = yield* Schema.decodeEffect(Report)({
     changeId,
     version: proposal.version,
