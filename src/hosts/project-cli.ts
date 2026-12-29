@@ -6,6 +6,7 @@ import {
   beforeDispatch,
   releaseUnread,
   PipelineRequest,
+  pipelineMarker,
 } from "./gateway-input.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
@@ -184,6 +185,7 @@ const readPipeline = Effect.fnUntraced(function* (
               "Content-Type": "application/json",
               "Content-Length": String(new TextEncoder().encode(body).length),
               "X-Laranja-Command": "1",
+              [pipelineMarker]: "1",
               "Cf-Access-Jwt-Assertion": assertion,
             },
             ...(signal && { signal }),
@@ -209,6 +211,7 @@ const readPipeline = Effect.fnUntraced(function* (
                 !inTime() ||
                 candidate !== input ||
                 input.url !== url ||
+                input.headers.get(pipelineMarker) !== "1" ||
                 input.headers.get("Cf-Access-Jwt-Assertion") !== assertion ||
                 input.signal.aborted;
             } catch {
@@ -244,7 +247,7 @@ const readPipeline = Effect.fnUntraced(function* (
                   if (!bound(candidate)) return false;
                   captured = {
                     response,
-                    current: () => current() && bound(candidate),
+                    current: () => bound(candidate) && current(),
                   };
                   return true;
                 },
@@ -272,12 +275,13 @@ const readPipeline = Effect.fnUntraced(function* (
     Schema.fromJsonString(operation.output),
   )(history).pipe(Effect.mapError(denied));
   const logger = yield* Console.Console;
-  let writing = false;
+  let writing = true;
   // The operator owns a synchronous local sink. Do not yield between
   // the final authorization sample and handing the line to the sink.
   return yield* Effect.try({
     try: () => {
       const write = logger.log.bind(logger);
+      writing = false;
       if (!current()) throw new Error("expired operator session");
 
       writing = true;

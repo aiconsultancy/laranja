@@ -123,11 +123,12 @@ export function withPipeline(
       const changed =
         policy !== currentPolicy() ||
         assertion !== request.headers.get("Cf-Access-Jwt-Assertion");
+      const local = !retainHistoryCheck || retainHistoryCheck.current();
       const now = verification.clock.currentTimeMillisUnsafe();
       refused =
         changed ||
         !verification.validAt(base.actor.sessionActiveAt, now, now) ||
-        (retainHistoryCheck !== undefined && !retainHistoryCheck.current()) ||
+        !local ||
         request.signal.aborted;
     } catch {
       refused = true;
@@ -145,6 +146,15 @@ export function withPipeline(
         verification.clock,
         unchanged,
       );
+      // Direct project history belongs to the CLI. A regular signed
+      // request can use the separate MCP endpoint.
+      if (
+        !unchanged() ||
+        (!retainHistoryCheck && new URL(request.url).pathname === "/p/project")
+      ) {
+        refused = true;
+        return;
+      }
       return selected?.read.pipe(
         Effect.flatMap((data) =>
           Schema.decodeEffect(ManagedTestHistory)(data, {

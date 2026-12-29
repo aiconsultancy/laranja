@@ -151,6 +151,7 @@ export function checkedInput<A>(
 
 // Single-use transport. Refuse even a synchronous clone before it
 // can create a second branch outside the CLI's cancellation scope.
+export const pipelineMarker = "X-Laranja-Pipeline-CLI";
 export class PipelineRequest extends Request {
   override clone(): never {
     throw PlanError.make({ phase: "access" });
@@ -166,7 +167,8 @@ export const admitPipeline = Effect.fnUntraced(function* (
   if (
     handoff
       ? handoff.accept(request, yield* Effect.fiber)
-      : !(request instanceof PipelineRequest)
+      : !(request instanceof PipelineRequest) &&
+        !request.headers.has(pipelineMarker)
   )
     return;
   yield* Effect.uninterruptible(

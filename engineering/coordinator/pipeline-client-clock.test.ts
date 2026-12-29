@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Clock, Duration, Deferred, Schema } from "effect";
+import { Console, Effect, Clock, Duration, Deferred, Schema } from "effect";
 import { customFetch } from "jose";
 
-import { gatewayHandler } from "../../src/hosts/gateway.ts";
+import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
   PipelineDeadline,
   projectCommand,
@@ -374,3 +374,96 @@ test("expiry inside a read grant stops the nested verification before key lookup
     expect(lookups).toBe(0);
     expect(users).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["wrapped", "sink fault", "last sample"])(
+  "CLI handoff refuses %s",
+  (phase) =>
+    Effect.gen(function* () {
+      const { db, reader, host, now } = yield* fixture;
+      const env = {
+        ...site().env,
+        ACCESS_POLICY: yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(binding.policy),
+      };
+      let verified = 0;
+      const verify: typeof trackedAccess = (...args) => {
+        verified++;
+        return trackedAccess(...args);
+      };
+      const selected = pipelineReader(db, host);
+      const local = gatewayHandler(verify, undefined, selected);
+      const handler = gateway(verify, undefined, selected);
+      let status = 0;
+      const command = projectCommand(["pipeline", "get", "--json"], {
+        pipeline: {
+          deadline: PipelineDeadline.make(60_000_000_000n),
+          identity: () => ({ origin, assertion: reader }),
+          post: (input) =>
+            phase === "wrapped"
+              ? Effect.promise(() =>
+                  handler.fetch(new Request(input), env),
+                ).pipe(
+                  Effect.tap((response) =>
+                    Effect.sync(() => {
+                      status = response.status;
+                    }),
+                  ),
+                )
+              : local(input, env),
+        },
+      });
+      let sampling = false;
+      let expired = false;
+      let calls = 0;
+      let expireAt = Infinity;
+      const lines: unknown[] = [];
+      const source = yield* Clock.Clock;
+      const wall = () => (now + (expired ? 60 : 0)) * 1000;
+      const clock: Clock.Clock = {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        currentTimeMillis: Effect.sync(wall),
+        currentTimeMillisUnsafe: wall,
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => {
+          if (sampling && ++calls >= expireAt) expired = true;
+          return 0n;
+        },
+        sleep: (duration) => source.sleep(duration),
+      };
+      const sink = new Proxy(yield* Console.Console, {
+        get(target, key, receiver): unknown {
+          if (key !== "log") return Reflect.get(target, key, receiver);
+          if (phase === "sink fault") throw new Error("private");
+          sampling = true;
+          return (line: unknown) => {
+            sampling = false;
+            lines.push(line);
+          };
+        },
+      });
+      const read = command.pipe(
+        Effect.provideService(Console.Console, sink),
+        Effect.provideService(Clock.Clock, clock),
+      );
+      if (phase === "last sample") {
+        yield* read;
+        expect(lines).toHaveLength(1);
+        expect(calls).toBeGreaterThan(0);
+        expireAt = calls;
+        calls = 0;
+        lines.length = 0;
+      }
+      const result = yield* Effect.result(read);
+      if (phase === "wrapped") {
+        expect(status).toBe(403);
+        expect(verified).toBe(0);
+      }
+      if (phase === "last sample") expect(expired).toBe(true);
+      expect(lines).toHaveLength(0);
+      expect(result._tag === "Failure" && result.failure.phase).toBe(
+        phase === "sink fault" ? "output" : "access",
+      );
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
