@@ -505,6 +505,8 @@ export const enrolApprover = Effect.fnUntraced(
         return;
       let guard: "unused" | "checking" | "checked" | "confirmed" | "closed" =
         "unused";
+      // An existing receipt skips the guard and returns false (conflict).
+      // Only a guard that cannot read the current binding sets null.
       let passed: boolean | null = false;
       let contradiction = false;
       const uncertain = () =>

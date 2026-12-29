@@ -176,16 +176,24 @@ export const handoff = Effect.fnUntraced(function* (
           ok(!db.inTransaction);
           if (!receipt) session.commit();
           else
-            db.transaction(() => {
-              // A refusal must leave the slot unchanged, even if a writer
-              // skipped the bound transaction or changed it on return.
-              ok(
-                receipt.state !== "inserted" &&
-                  enrolmentSlot(db) === receipt.prior,
-              );
-              session.commit();
-              ok(enrolmentSlot(db) === receipt.prior);
-            }).immediate();
+            try {
+              db.transaction(() => {
+                // A refusal must leave the slot unchanged, even if a writer
+                // skipped the bound transaction or changed it on return.
+                ok(
+                  receipt.state !== "inserted" &&
+                    enrolmentSlot(db) === receipt.prior,
+                );
+                session.commit();
+                ok(enrolmentSlot(db) === receipt.prior);
+              }).immediate();
+            } catch (error) {
+              // The refusal transaction has rolled back. Preserve a stop even
+              // when the slot is restored before the next operator read.
+              active = undefined;
+              quarantine(db);
+              throw error;
+            }
         }
         return result;
       } finally {

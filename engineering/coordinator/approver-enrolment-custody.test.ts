@@ -276,6 +276,9 @@ test.each(["before guard", "after refusal"])(
           restarted.query("SELECT ready FROM dispatch_ready").get(),
         ).toEqual({ ready: 0 });
         expect(() => recorded(restarted)).toThrow();
+        expect(restarted.query("SELECT id FROM quarantine").get()).toEqual({
+          id: 1,
+        });
         // A write outside the transaction cannot be rolled back.
         expect(restarted.query("SELECT id FROM enrolment").get()).toEqual(
           stage === "before guard" ? null : { id: 1 },
