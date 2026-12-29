@@ -173,7 +173,8 @@ export function withPipeline(
     if (!requested) return response;
     try {
       if (!selected) return unchanged() ? response : error(403);
-      const current = () => !!selected?.current() && unchanged() && !failed;
+      const current = () =>
+        selected?.current() === true && unchanged() && !failed;
       if (!current()) return error(403);
       if (
         response.status === 200 &&

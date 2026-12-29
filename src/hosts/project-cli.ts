@@ -2,6 +2,7 @@ import { Clock, Console, Duration, Effect, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
+import { releaseUnread } from "./gateway-input.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
 import {
@@ -107,7 +108,8 @@ export const PipelineDeadline = Schema.BigInt.check(
 type Operator = {
   readonly pipeline: {
     readonly deadline: typeof PipelineDeadline.Type;
-    readonly post: (body: string) => Effect.Effect<Response>;
+    readonly request: (body: string) => Request;
+    readonly post: (request: Request) => Effect.Effect<Response>;
   };
 };
 const readPipeline = Effect.fnUntraced(function* (
@@ -150,11 +152,20 @@ const readPipeline = Effect.fnUntraced(function* (
     const expiry = Effect.sleep(Duration.nanos(deadline - dispatched)).pipe(
       Effect.andThen(Effect.fail(denied())),
     );
-    const request = Effect.suspend(() => {
-      if (!inTime()) return Effect.fail(denied());
-      const post = operator.pipeline.post(body);
-      return inTime() ? post : Effect.fail(denied());
-    });
+    const request = Effect.acquireUseRelease(
+      Effect.suspend(() =>
+        inTime()
+          ? Effect.succeed(operator.pipeline.request(body))
+          : Effect.fail(denied()),
+      ),
+      (input) =>
+        Effect.suspend(() => {
+          if (!inTime()) return Effect.fail(denied());
+          const post = operator.pipeline.post(input);
+          return inTime() ? post : Effect.fail(denied());
+        }),
+      releaseUnread,
+    );
     return Effect.raceFirst(expiry, request);
   }).pipe(
     Effect.catchDefect(() => Effect.fail(denied())),

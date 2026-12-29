@@ -167,7 +167,8 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       deadline: PipelineDeadline.make(
         source.monotonicTimeNanosUnsafe() + 60_000_000_000n,
       ),
-      post: (body: string) => transport(projectRequest(body, reader), env),
+      request: (body: string) => projectRequest(body, reader),
+      post: (request: Request) => transport(request, env),
     };
     const logger = yield* Console.Console;
     const lines: unknown[] = [];
@@ -713,9 +714,10 @@ test.each(["interrupt", "timeout", "deadline", "expired"])(
                   ? 0n
                   : 60_000_000_000n),
           ),
-          post: (body) => {
+          request: (body) => projectRequest(body, reader),
+          post: (input) => {
             submitted = true;
-            return handle(projectRequest(body, reader), env);
+            return handle(input, env);
           },
         },
       });
@@ -896,6 +898,26 @@ test.each(["gap", "expiry", "rewind", "construction"])(
       const budgets: number[] = [];
       let posted = false;
       let ran = false;
+      let closed = false;
+      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+      const makeRequest = () => {
+        posted = true;
+        return new Request(origin + "/p/project", {
+          method: "POST",
+          body: new ReadableStream<Uint8Array>(
+            {
+              cancel() {
+                return execute(
+                  Effect.sync(() => {
+                    closed = true;
+                  }).pipe(Effect.delay("10 millis")),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        });
+      };
       const clock: Clock.Clock = {
         currentTimeNanos: source.currentTimeNanos,
         currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
@@ -916,13 +938,12 @@ test.each(["gap", "expiry", "rewind", "construction"])(
       const read = projectCommand(["pipeline", "get", "--json"], {
         pipeline: {
           deadline: PipelineDeadline.make(deadline),
-          post: () => {
-            posted = true;
-            return Effect.suspend(() => {
+          request: makeRequest,
+          post: () =>
+            Effect.suspend(() => {
               ran = true;
               return Effect.never;
-            });
-          },
+            }),
         },
       });
       expect(
@@ -932,6 +953,7 @@ test.each(["gap", "expiry", "rewind", "construction"])(
       ).toBe("access");
       expect(posted).toBe(mode === "gap" || mode === "construction");
       expect(ran).toBe(mode === "gap");
+      expect(closed).toBe(posted);
       expect(budgets).toEqual(posted ? [12] : []);
     }).pipe(Effect.scoped, Effect.runPromise),
 );

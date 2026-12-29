@@ -116,7 +116,7 @@ export const projectAccess = Effect.fnUntraced(function* <
   }).pipe(Effect.catchDefect(() => Effect.fail(error(403))));
 });
 
-// Before a reader takes ownership, only the local gateway can release an
+// Before a reader takes ownership, the request owner releases an
 // unread stream. Once consumed, the Effect stream joins its own finalizer.
 export function releaseUnread(request: Request) {
   return Effect.suspend(() => {
