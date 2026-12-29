@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Option, Schema } from "effect";
 import { decodeJwt } from "jose";
 
 import { Policy, Principal } from "../../src/hosts/access.ts";
@@ -164,6 +164,50 @@ function bound({ project, rules, nomination, policyVersion }: Registration) {
   );
 }
 
+// A clock fault must unwind the exclusive callback. A normal return
+// restores readiness even when the caller later translates it to a 503.
+function milliseconds(sample: number) {
+  if (!Number.isSafeInteger(sample)) throw unavailable();
+  return sample;
+}
+
+function enrolmentClock(
+  source: Clock.Clock,
+  time: typeof InvitationTime.Service,
+) {
+  const tracked = recoveryClock(source, 0);
+  let first: number | undefined;
+  const clock: Clock.Clock = {
+    currentTimeNanos: source.currentTimeNanos,
+    currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: source.monotonicTimeNanos,
+    monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+    sleep: (duration) => source.sleep(duration),
+    currentTimeMillisUnsafe: () =>
+      milliseconds(source.currentTimeMillisUnsafe()),
+    currentTimeMillis: tracked.clock.currentTimeMillis.pipe(
+      Effect.map((sample) => {
+        if (first === undefined) {
+          // A non-date would otherwise fail inside JOSE before verification.
+          if (Option.isNone(DateTime.make(sample))) throw unavailable();
+          first = sample;
+        }
+        return sample;
+      }),
+      Effect.catchDefect(() =>
+        Effect.sync(() =>
+          time.exclusive((advance) => {
+            // Access takes its second sample only after signed verification.
+            if (first !== undefined) observeInvitationTime(advance, first);
+            throw unavailable();
+          }),
+        ),
+      ),
+    ),
+  };
+  return { ...tracked, clock };
+}
+
 const confirmation = Effect.fnUntraced(function* (
   expected: Registration,
   request: Request,
@@ -198,7 +242,7 @@ const confirmation = Effect.fnUntraced(function* (
     rules.policy,
   ).pipe(Effect.mapError(unavailable));
   const time = yield* InvitationTime;
-  const tracked = recoveryClock(yield* Clock.Clock, 0);
+  const tracked = enrolmentClock(yield* Clock.Clock, time);
   // Finish this single bounded signature check and retain verified time
   // even when interrupted during key lookup. All later work is interruptible.
   let retained = false;
@@ -208,15 +252,19 @@ const confirmation = Effect.fnUntraced(function* (
     (sampled, checked) => {
       // Never restore readiness between verification samples. Preserve
       // either valid observation even if the other is out of range.
-      const observations = time.exclusive((advance) => [
-        observeInvitationTime(advance, sampled),
-        observeInvitationTime(advance, checked),
-      ]);
-      for (const observed of observations)
-        if (typeof observed !== "number" && observed.reason === "unavailable")
-          throw observed;
-      if (retained) throw unavailable();
-      retained = true;
+      time.exclusive((advance) => {
+        const observations = [
+          observeInvitationTime(advance, sampled),
+          observeInvitationTime(advance, checked),
+        ];
+        for (const observed of observations)
+          if (typeof observed !== "number" && observed.reason === "unavailable")
+            throw observed;
+        milliseconds(sampled);
+        milliseconds(checked);
+        if (retained) throw unavailable();
+        retained = true;
+      });
     },
   ).pipe(
     Effect.provideService(Clock.Clock, tracked.clock),
@@ -273,17 +321,16 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       request,
       host.verify,
     );
-    const clock = yield* Clock.Clock;
+    const { clock } = tracked;
     // Retain a trusted observation across the asynchronous inventory read.
     const checkedAt = time.exclusive((advance) => {
       const now = clock.currentTimeMillisUnsafe();
       const observed = observeInvitationTime(advance, now);
-      return typeof observed === "number" ? now : observed;
+      if (typeof observed === "number") return now;
+      if (observed.reason === "unavailable") throw observed;
+      return undefined;
     });
-    if (typeof checkedAt !== "number")
-      return yield* Effect.fail(
-        checkedAt.reason === "unavailable" ? unavailable() : conflict(),
-      );
+    if (checkedAt === undefined) return yield* Effect.fail(conflict());
     if (!tracked.validAt(actor.sessionActiveAt, checkedAt, checkedAt))
       return yield* Effect.fail(conflict());
     const claim = yield* verifiedFirstOwner.pipe(
@@ -297,13 +344,14 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
     const receipt = time.exclusive((advance) => {
       const sampled = clock.currentTimeMillisUnsafe();
       const recordedAt = observeInvitationTime(advance, sampled);
-      if (typeof recordedAt !== "number")
-        return recordedAt.reason === "unavailable" ? null : undefined;
+      if (typeof recordedAt !== "number") {
+        if (recordedAt.reason === "unavailable") throw recordedAt;
+        return;
+      }
       const window = {
         start: recordedAt,
         end: recordedAt + 1,
       };
-      let uncertain = false;
       const pinMatches = Option.liftThrowable(() =>
         Option.exists(readPin(host.platformPin()), (live) =>
           samePin(live, pin),
@@ -324,7 +372,8 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       )
         return;
       let open = true;
-      let passed = false;
+      let uncertain = false;
+      let passed: boolean | null = false;
       let repeated = false;
       try {
         const applied = host.insertIfCurrent(expected, decoded.value, () => {
@@ -337,13 +386,20 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
           // Even a changed or unavailable pin must retain an observed expiry.
           const matches = pinMatches();
           const error = invitationSubmissionFailure(clock, advance, window);
-          uncertain = Option.isNone(matches) || error?.reason === "unavailable";
-          passed = !error && Option.contains(matches, true);
-          return passed;
+          if (error?.reason === "unavailable") throw error;
+          passed = Option.isNone(matches) ? null : !error && matches.value;
+          uncertain = false;
+          return passed === true;
         });
-        if (repeated || uncertain) return null;
-        if (applied === false) return;
-        return applied === true && passed ? decoded.value : null;
+        if (
+          repeated ||
+          uncertain ||
+          typeof applied !== "boolean" ||
+          (applied && !passed)
+        )
+          throw unavailable();
+        if (passed === null) return null;
+        return applied ? decoded.value : undefined;
       } finally {
         open = false;
       }

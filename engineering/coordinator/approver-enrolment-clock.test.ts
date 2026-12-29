@@ -1,15 +1,26 @@
 import { expect, test } from "bun:test";
 
-import { Cause, Clock, Deferred, Effect, Exit, Fiber, Option } from "effect";
+import {
+  Cause,
+  Clock,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+} from "effect";
 import { customFetch } from "jose";
 
 import { verifier } from "../../src/hosts/access.ts";
 import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
+import { InstallationReader } from "../../src/hosts/installation.ts";
 import { atClaimDispatch } from "../../tests/first-owner-fixture.ts";
 import {
   fresh,
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
+import { handoff } from "../../tests/provision-owner-fixture.ts";
 import { trackedKeyOptions } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import { enrolApprover } from "./approver-enrolment.ts";
@@ -234,9 +245,18 @@ test(
 test("cancellation during key retrieval preserves verified time but never submits", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const seconds of [5, 95]) {
+      for (const [seconds, after, denial] of [
+        [5, 5, false],
+        [95, 5, false],
+        [95, 5, true],
+        [5, 95, true],
+      ] as const) {
         using db = fresh();
-        const { now, clock, run, recorded, host } = yield* setup(db);
+        const { now, clock, run, recorded, host, signIn, confirm } =
+          yield* setup(db);
+        const input = denial
+          ? confirm(yield* signIn({ nbf: now + 120 }))
+          : confirm();
         const entered = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
         const execute = Effect.runPromiseWith(yield* Effect.context<never>());
@@ -259,8 +279,13 @@ test("cancellation during key retrieval preserves verified time but never submit
         );
         yield* clock.setTime((now + seconds) * 1000);
         let submitted = false;
-        const task = yield* run(undefined, {
-          verify,
+        const observations: number[] = [];
+        const task = yield* run(input, {
+          verify: (policy, request, retain) =>
+            verify(policy, request, (before, after) => {
+              observations.push(before, after);
+              retain?.(before, after);
+            }),
           insertIfCurrent(...args) {
             submitted = true;
             return host.insertIfCurrent(...args);
@@ -268,18 +293,24 @@ test("cancellation during key retrieval preserves verified time but never submit
         }).pipe(Effect.forkChild);
         yield* Deferred.await(entered);
         task.interruptUnsafe();
-        yield* clock.setTime((now + 5) * 1000);
+        yield* clock.setTime((now + after) * 1000);
         yield* Deferred.succeed(release, undefined);
         const exit = yield* Fiber.await(task);
         expect(
           Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause),
         ).toBe(true);
         expect(submitted).toBe(false);
+        expect(observations).toEqual([
+          (now + seconds) * 1000,
+          (now + after) * 1000,
+        ]);
+        const greatest = Math.max(seconds, after);
         expect(readReady(db).control.invitation?.greatestSecond).toBe(
-          InvitationWatermark.make(now + seconds),
+          InvitationWatermark.make(now + greatest),
         );
         expect(recorded(db)).toBeNull();
-        if (seconds === 95)
+        yield* clock.setTime((now + 5) * 1000);
+        if (greatest === 95)
           expect((yield* Effect.flip(run())).status).toBe(409);
       }
     }).pipe(Effect.scoped),
@@ -417,3 +448,108 @@ test("a verifier omitting its time observations cannot confirm enrolment", () =>
       expect(recorded(db)).toBeNull();
     }).pipe(Effect.scoped),
   ));
+
+for (const stage of [
+  "verification",
+  "verified",
+  "inventory",
+  "receipt",
+  "guard",
+  "last",
+]) {
+  test(
+    "an unrecordable operator sample freezes enrolment across restart at " +
+      stage,
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          for (const invalid of [
+            10_000_000_000_000,
+            Infinity,
+            "throw",
+            "fraction",
+          ] as const) {
+            using db = fresh();
+            const {
+              host,
+              visitor,
+              clock,
+              now,
+              reader,
+              original,
+              hostFor,
+              confirm,
+              at,
+            } = yield* setup(db);
+            let current = "verification";
+            let sampled = false;
+            const verify = verifier(
+              {
+                ...trackedKeyOptions,
+                [customFetch]: (url) => {
+                  current = "verified";
+                  return trackedKeyOptions[customFetch](url);
+                },
+              },
+              "tracked",
+            );
+            const attempt = enrolApprover(
+              {
+                ...host,
+                verify: (...args) =>
+                  verify(...args).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        current = "inventory";
+                      }),
+                    ),
+                  ),
+                insertIfCurrent(...args) {
+                  current = "guard";
+                  return host.insertIfCurrent(...args);
+                },
+              },
+              confirm(),
+            ).pipe(
+              Effect.provideService(InstallationReader, {
+                ...reader,
+                read(input) {
+                  current = "receipt";
+                  return reader.read(input);
+                },
+              }),
+              Effect.provideContext(visitor),
+              withSamples(clock, () => {
+                const point = current;
+                if (point === "guard") current = "last";
+                if (point !== stage || sampled) return (now + 5) * 1000;
+                sampled = true;
+                if (invalid === "throw") throw new Error("clock");
+                return invalid === "fraction"
+                  ? (now + 5) * 1000 + 0.5
+                  : invalid;
+              }),
+            );
+            expect((yield* Effect.flip(attempt)).status).toBe(503);
+            expect(sampled).toBe(true);
+            using restarted = db.reopen();
+            expect(
+              restarted.query("SELECT ready FROM dispatch_ready").get(),
+            ).toEqual({ ready: 0 });
+            const resumed = yield* handoff(restarted, original);
+            const retry = enrolApprover(
+              hostFor(restarted, undefined, resumed.receipts),
+              confirm(),
+            ).pipe(
+              Effect.provideContext(yield* Layer.build(resumed.visitor)),
+              at,
+            );
+            expect((yield* Effect.flip(retry)).status).toBe(503);
+            expect(
+              restarted.query("SELECT id FROM enrolment").get(),
+            ).toBeNull();
+          }
+        }).pipe(Effect.scoped),
+      ),
+  );
+}

@@ -685,25 +685,38 @@ test("quarantine during the final guard rolls back the insert and blocks recover
     }).pipe(Effect.scoped),
   ));
 
-test("uncertain guard use or a lost commit reply cannot confirm enrolment", () =>
+test("an invalid receipt writer response leaves dispatch frozen after restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const mode of ["skipped", "repeated", "malformed"]) {
+        using db = fresh();
+        const { run } = yield* setup(db);
+        const guards: boolean[] = [];
+        const writer: Pick<
+          Parameters<typeof enrolApprover>[0],
+          "insertIfCurrent"
+        > = {
+          insertIfCurrent(_, __, guard) {
+            if (mode === "repeated") guards.push(guard(), guard());
+            return true;
+          },
+        };
+        if (mode === "malformed")
+          Object.assign(writer, { insertIfCurrent: () => "accepted" });
+        expect((yield* Effect.flip(run(undefined, writer))).status).toBe(503);
+        expect(guards).toEqual(mode === "repeated" ? [true, false] : []);
+        using restarted = db.reopen();
+        expect(() => readReady(restarted)).toThrow();
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a lost commit reply cannot confirm enrolment", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { recorded, host, run } = yield* setup(db);
-      expect(
-        (yield* Effect.flip(run(undefined, { insertIfCurrent: () => true })))
-          .status,
-      ).toBe(503);
-      const guards: boolean[] = [];
-      const repeated = run(undefined, {
-        insertIfCurrent(_, __, guard) {
-          guards.push(guard(), guard());
-          return true;
-        },
-      });
-      expect((yield* Effect.flip(repeated)).status).toBe(503);
-      expect(guards).toEqual([true, false]);
-      expect(recorded(db)).toBeNull();
+      const { host, run } = yield* setup(db);
       const lost = run(undefined, {
         insertIfCurrent(...args) {
           ok(host.insertIfCurrent(...args));

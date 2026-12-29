@@ -147,3 +147,28 @@ test("a changed or unavailable Platform pin still retains expiry under the write
       }
     }).pipe(Effect.scoped),
   ));
+
+test("a failed readiness write cannot lose a verified expiry before clock entry", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, clock, run, host, confirm, signIn, original, hostFor, at } =
+        yield* setup(db);
+      const expired = confirm(yield* signIn({ exp: now + 90 }));
+      yield* clock.setTime((now + 90) * 1000);
+      db.run(`CREATE TEMP TRIGGER ignore_stop BEFORE UPDATE OF ready ON dispatch_ready
+        WHEN NEW.ready=0 BEGIN SELECT RAISE(IGNORE); END`);
+      expect((yield* Effect.flip(run(expired))).status).toBe(503);
+      expect(host.recorded).toThrow();
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT id FROM quarantine").get()).toBeTruthy();
+      yield* clock.setTime((now + 5) * 1000);
+      const resumed = yield* handoff(restarted, original);
+      const retry = enrolApprover(
+        hostFor(restarted, undefined, resumed.receipts),
+        expired,
+      ).pipe(Effect.provideContext(yield* Layer.build(resumed.visitor)), at);
+      expect((yield* Effect.flip(retry)).status).toBe(503);
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+    }).pipe(Effect.scoped),
+  ));

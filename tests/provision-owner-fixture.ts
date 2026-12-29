@@ -122,8 +122,19 @@ export const handoff = Effect.fnUntraced(function* (
     return { snapshot, invitation };
   };
   const enter = () => {
-    const { snapshot, invitation } = read();
-    return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+    try {
+      const { snapshot, invitation } = read();
+      return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+    } catch (error) {
+      // After claim the operator can already hold verified Access samples.
+      // Failing to acquire the clock must not silently lose an expiry.
+      if (
+        original.control.invitation?.record.state === "claimed" &&
+        db.admitted()
+      )
+        quarantine(db);
+      throw error;
+    }
   };
   const reader = yield* InstallationReader.pipe(
     Effect.provide(installer.layer),

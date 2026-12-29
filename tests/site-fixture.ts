@@ -57,7 +57,7 @@ const sign = (sub: string, claims: JWTPayload = {}) =>
     .sign(keys.privateKey);
 const owner = await sign("owner");
 export const signingKeys = { keys: [{ ...jwk, kid: "test" }] };
-export const keyOptions = {
+const keyOptions = {
   [customFetch]: async (url: string) => {
     expect(url).toBe(issuer + "/cdn-cgi/access/certs");
     return Response.json(signingKeys);
