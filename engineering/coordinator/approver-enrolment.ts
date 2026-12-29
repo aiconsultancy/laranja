@@ -152,8 +152,9 @@ interface EnrolmentHost {
   ) => void;
   readonly insertIfCurrent: (receipt: Receipt) => boolean;
   // Read only from the same admitted journal with a ready installation,
-  // intact clock and matching retained owner. Return the slot even when
-  // the nomination differs. Only absence or lost transport is ambiguous.
+  // intact clock and matching retained owner. Return the slot for comparison
+  // or durably stop before throwing on contradictory evidence. Only absence
+  // or lost transport is ambiguous.
   readonly readback: () => unknown;
 }
 
@@ -564,10 +565,14 @@ export const enrolApprover = Effect.fnUntraced(
         guard = "confirmed";
       };
       try {
-        // Keep the comparison value private even after a successful insert.
-        const proposed = structuredClone(decoded.value);
-        host.prepareReceipt(proposed, beforeInsert, confirmInsert);
-        const applied = host.insertIfCurrent(proposed);
+        // Each side receives a separate copy of the signed proposal.
+        // Neither can change the other's input or the comparison value.
+        host.prepareReceipt(
+          structuredClone(decoded.value),
+          beforeInsert,
+          confirmInsert,
+        );
+        const applied = host.insertIfCurrent(structuredClone(decoded.value));
         if (typeof applied !== "boolean" || applied !== Boolean(passed))
           contradiction = true;
         if (uncertain()) throw unavailable();

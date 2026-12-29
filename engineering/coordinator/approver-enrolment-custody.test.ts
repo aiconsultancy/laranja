@@ -385,7 +385,7 @@ test.each(["defect", "interrupted", "conflict"] as const)(
     ),
 );
 
-test("expiry between a passed guard and the journal insert cannot commit the receipt", () =>
+test("expiry at confirmation after insertion rolls back the receipt", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
@@ -934,5 +934,27 @@ test("historical recovery quarantines an altered nomination after a lost reply",
       using reopened = db.reopen();
       expect(() => recorded(reopened)).toThrow();
       expect(reopened.query("SELECT id FROM quarantine").get()).toBeTruthy();
+    }).pipe(Effect.scoped),
+  ));
+
+test("preparation cannot substitute the signed nomination before a lost reply", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, host, recorded } = yield* setup(db);
+      const attempt = run(undefined, {
+        prepareReceipt(receipt, guard, confirm) {
+          Object.assign(receipt.nomination, { id: "c".repeat(32) });
+          host.prepareReceipt(receipt, guard, confirm);
+        },
+        insertIfCurrent(receipt) {
+          host.insertIfCurrent(receipt);
+          throw new Error("reply lost");
+        },
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(() => recorded(restarted)).toThrow();
     }).pipe(Effect.scoped),
   ));

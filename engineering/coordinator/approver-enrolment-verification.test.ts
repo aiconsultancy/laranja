@@ -266,3 +266,49 @@ for (const [name, read] of Object.entries(extraReads))
         }).pipe(Effect.scoped),
       ),
   );
+
+test.each(["advance", "commit"])(
+  "verification cannot retain a signed expiry inside an ambient transaction (%s)",
+  (point) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { host, now, run, signIn, confirm } = yield* setup(db);
+        const expired = confirm(yield* signIn({ exp: now + 5 }));
+        let opened = false;
+        const open = () => {
+          if (!opened) db.run("BEGIN IMMEDIATE");
+          opened = true;
+        };
+        const attempt = run(expired, {
+          beginVerification(...args) {
+            const session = host.beginVerification(...args);
+            return {
+              advance(second) {
+                if (point === "advance") open();
+                return session.advance(second);
+              },
+              commit() {
+                if (point === "commit") open();
+                session.commit();
+              },
+            };
+          },
+        });
+        const result = yield* Effect.flip(attempt);
+        expect(opened).toBe(true);
+        if (db.inTransaction) db.run("COMMIT");
+        using reopened = db.reopen();
+        expect(
+          reopened.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(
+          reopened.query("SELECT greatest FROM installation").get(),
+        ).toEqual({
+          greatest: point === "advance" ? now : now + 5,
+        });
+        expect(result.status).toBe(503);
+        expect(reopened.query("SELECT id FROM enrolment").get()).toBeNull();
+      }).pipe(Effect.scoped),
+    ),
+);

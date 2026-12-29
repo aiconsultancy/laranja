@@ -154,6 +154,10 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     });
     return found;
   };
+  const assertCustody = (journal: Database, writer: typeof receipts) => {
+    ok(admitted.sameAdmission(journal));
+    writer.assertJournal(journal, original);
+  };
   const hostFor = (
     db: Database,
     current = registration,
@@ -161,6 +165,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
   ): Host & { recorded: () => ReturnType<typeof recorded> } => ({
     exclusive: writer.exclusive,
     beginVerification: (time, control) => {
+      ok(admitted.sameAdmission(db));
       writer.assertBound(db, time, control.store, original);
       return writer.beginVerification(db);
     },
@@ -172,31 +177,34 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       return () => structuredClone(current);
     },
     stop() {
-      writer.assertJournal(db, original);
+      assertCustody(db, writer);
       quarantine(db);
     },
-    prepareReceipt(receipt, guard, confirmInsert) {
+    prepareReceipt(proposal, guard, confirmInsert) {
+      assertCustody(db, writer);
+      const receipt = structuredClone(proposal);
       strictEqual(receipt.nomination.scope, scope);
       ok(isDeepStrictEqual(owner, receipt.nomination.owner));
-      if (enrolmentSlot(db) === undefined)
-        retainedNomination = structuredClone(current.nomination);
-      writer.prepareReceipt(
+      const empty = writer.prepareReceipt(
         db,
         Option.getOrThrow(encode(receipt)),
         guard,
         confirmInsert,
       );
+      // Only this journal's active dispatch may pin an empty slot.
+      if (empty) retainedNomination = receipt.nomination;
     },
     insertIfCurrent(receipt) {
+      assertCustody(db, writer);
       return writer.commit(db, Option.getOrThrow(encode(receipt)));
     },
     readback: () => {
-      writer.assertJournal(db, original);
+      assertCustody(db, writer);
       return recorded(db);
     },
     // Historical recovery uses the independently retained nomination.
     recorded: () => {
-      writer.assertJournal(db, original);
+      assertCustody(db, writer);
       const receipt = recorded(db);
       if (receipt)
         ok(isDeepStrictEqual(receipt.nomination, current.nomination));

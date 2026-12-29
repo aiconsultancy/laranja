@@ -894,3 +894,73 @@ test("a second matching journal cannot pair its insert with the original dispatc
       expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));
+
+test.each(["foreign connection", "foreign supervisor"])(
+  "rejected preparation cannot replace a committed nomination after reply loss (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, host, hostFor, registration, original, recorded } =
+          yield* setup(db);
+        expect(
+          (yield* Effect.flip(run(undefined, { readback: () => null }))).status,
+        ).toBe(503);
+        const accepted = host.recorded();
+        ok(accepted);
+        using other = fresh();
+        const before = readReady(db);
+        save(other, before);
+        other.run("UPDATE dispatch_ready SET seeded=1");
+        other.run(
+          "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
+        );
+        const foreign = yield* handoff(other, original);
+        const changed = ApproverNomination.make({
+          ...accepted.nomination,
+          id: ApproverNomination.fields.id.make("c".repeat(32)),
+        });
+        const adapter = hostFor(
+          other,
+          { ...registration, nomination: changed },
+          fault === "foreign supervisor" ? foreign.receipts : undefined,
+        );
+        const prepare = Option.liftThrowable(() =>
+          adapter.prepareReceipt(
+            { ...accepted, nomination: changed },
+            () => true,
+            () => {},
+          ),
+        );
+        const result = foreign.time.exclusive(() => prepare());
+        expect(Option.isNone(result)).toBe(true);
+        expect(readReady(other)).toEqual(before);
+        expect(other.query("SELECT id FROM enrolment").get()).toBeNull();
+        using restarted = db.reopen();
+        expect(recorded(restarted)).toEqual(accepted);
+        expect(readReady(restarted)).toEqual(before);
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("preparation retains the reviewed nominee even during a transient registration refresh", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, host, registration, recorded } = yield* setup(db);
+      const { nomination } = registration;
+      const { id } = nomination;
+      const accepted = yield* run(undefined, {
+        prepareReceipt(...args) {
+          Object.assign(nomination, { id: "c".repeat(32) });
+          try {
+            host.prepareReceipt(...args);
+          } finally {
+            Object.assign(nomination, { id });
+          }
+        },
+      });
+      using restarted = db.reopen();
+      expect(recorded(restarted)).toEqual(accepted);
+    }).pipe(Effect.scoped),
+  ));

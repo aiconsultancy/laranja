@@ -255,7 +255,18 @@ export const handoff = Effect.fnUntraced(function* (
       beginVerification(journal: InstallationJournal) {
         ok(db === journal && claimed);
         const { advance, commit } = enter();
-        return { advance, commit: () => commit() };
+        // The verifier runs outside SQLite. It must not turn either
+        // durable retention step into a savepoint owned by its caller.
+        return {
+          advance(second: number) {
+            ok(!db.inTransaction);
+            return advance(second);
+          },
+          commit() {
+            ok(!db.inTransaction);
+            commit();
+          },
+        };
       },
       assertJournal,
       assertBound(
@@ -274,6 +285,7 @@ export const handoff = Effect.fnUntraced(function* (
         confirmInsert: () => void,
       ) {
         ok(db === journal && claimed && active && !active.receipt);
+        ok(!db.inTransaction);
         active.receipt = {
           prior: enrolmentSlot(db),
           data,
@@ -281,6 +293,7 @@ export const handoff = Effect.fnUntraced(function* (
           confirmInsert,
           state: "prepared",
         };
+        return active.receipt.prior === undefined;
       },
       commit(journal: InstallationJournal, data: string) {
         ok(db === journal && active);
