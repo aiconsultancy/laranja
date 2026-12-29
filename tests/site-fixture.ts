@@ -56,12 +56,14 @@ const sign = (sub: string, claims: JWTPayload = {}) =>
     .setProtectedHeader({ alg: "RS256", kid: "test" })
     .sign(keys.privateKey);
 const owner = await sign("owner");
-export const authorize = verifier({
-  [customFetch]: async (url) => {
+const keyOptions = {
+  [customFetch]: async (url: string) => {
     expect(url).toBe(issuer + "/cdn-cgi/access/certs");
     return Response.json({ keys: [{ ...jwk, kid: "test" }] });
   },
-});
+};
+export const authorize = verifier(keyOptions);
+export const trackedAccess = verifier(keyOptions, "tracked");
 const worker = gateway(authorize);
 function fixture(releaseClock?: () => Date) {
   const values = new Map<string, string>();

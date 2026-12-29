@@ -3,8 +3,13 @@ import { randomBytes } from "node:crypto";
 import { Clock, Context, Effect, Option, Schema } from "effect";
 
 import { Revision } from "../preview-plan/index.ts";
+import { ProductionEnvironment } from "./environment-scope.ts";
 import {
-  firstOwnerStatus,
+  firstOwnerSession,
+  verifiedFirstOwner,
+  OwnerRecord,
+  InvitationTime,
+  invitationSubmissionFailure,
   OwnerControl,
   OwnerReservation,
 } from "./first-owner.ts";
@@ -43,7 +48,15 @@ const alternates = Schema.NonEmptyArray(Origin).check(
   Schema.isMaxLength(32),
   Schema.makeFilter((items) => new Set(items).size === items.length),
 );
+const platform = Schema.Struct({
+  team: Schema.Literal("Platform"),
+  name: Schema.Literal("Laranja"),
+  scope: ProductionEnvironment.check(
+    Schema.isPattern(/\/laranja\/production$/),
+  ),
+});
 export const VerificationPin = Schema.Struct({
+  platform: Schema.optionalKey(platform),
   epoch,
   release: Release,
   alternates,
@@ -77,6 +90,7 @@ export const InstallationMeasurement = Schema.Struct({
     }),
   ).check(Schema.isMaxLength(32)),
   project: Schema.Struct({
+    platform: Schema.optionalKey(platform),
     release: Release,
     selfManaged: Schema.Literal(true),
     protected: Schema.Literal(true),
@@ -134,6 +148,7 @@ function confirmed(
   return (
     observed.probeId === probeId &&
     observed.epoch === pin.epoch &&
+    observed.project.platform?.scope === pin.platform?.scope &&
     sameRelease(release, observed.serving) &&
     sameRelease(release, observed.project.release) &&
     observed.health.gatewayVersion === release.gatewayVersion &&
@@ -173,53 +188,77 @@ function withinProbeWindow(
   );
 }
 
-export const verifyInstallation = Effect.fn("installation.verify")(
-  function* (input: unknown) {
+const pinnedTarget = Effect.fnUntraced(function* (
+  input: unknown,
+  pin: typeof VerificationPin.Type,
+) {
+  const control = yield* OwnerControl;
+  const reservation = yield* Schema.decodeEffect(OwnerReservation)(
+    control.reservation,
+    strict,
+  ).pipe(Effect.mapError(unavailable));
+  const installed = yield* installedOwner(input).pipe(
+    Effect.mapError(({ reason }) =>
+      Schema.is(InstallationError.fields.reason)(reason)
+        ? InstallationError.make({ reason })
+        : unavailable(),
+    ),
+  );
+  const { target, plan } = installed;
+  const { openedAt, expiresAt } = reservation;
+  const reader = yield* InstallationReader;
+  const { release } = pin;
+  if (
+    !sameReservation(reservation, { ...installed, openedAt, expiresAt }) ||
+    release.host !== target.host ||
+    release.account !== target.account ||
+    release.version !== target.version ||
+    release.cliDigest !== reader.pin.cliDigest ||
+    release.plan !== plan
+  )
+    return yield* changed();
+  return { target, reservation };
+});
+const sessionOwner = Schema.toEquivalence(OwnerRecord);
+type OwnerRead = Effect.Success<ReturnType<typeof firstOwnerSession>> &
+  typeof InstalledPlatformQuery.Type;
+const inspect = Effect.fn("installation.verify")(
+  function* (input: unknown, ownerRead?: OwnerRead) {
     const began = yield* Clock.monotonicTimeNanos;
-    const entered = yield* readTime;
+    const sample = ownerRead
+      ? ownerRead.sample.pipe(
+          Effect.flatMap(Schema.decodeEffect(time)),
+          Effect.mapError(unavailable),
+        )
+      : readTime;
+    const entered = yield* sample;
     const host = yield* InstallationVerifier;
     const pin = yield* current(host);
-    const control = yield* OwnerControl;
-    const reservation = yield* Schema.decodeEffect(OwnerReservation)(
-      control.reservation,
-      strict,
-    ).pipe(Effect.mapError(unavailable));
-    const installed = yield* installedOwner(input).pipe(
-      Effect.mapError(({ reason }) =>
-        Schema.is(InstallationError.fields.reason)(reason)
-          ? InstallationError.make({ reason })
-          : unavailable(),
-      ),
-    );
-    const { target, plan } = installed;
-    const { openedAt, expiresAt } = reservation;
-    const reader = yield* InstallationReader;
-    const { release } = pin;
-    if (
-      !sameReservation(reservation, { ...installed, openedAt, expiresAt }) ||
-      release.host !== target.host ||
-      release.account !== target.account ||
-      release.version !== target.version ||
-      release.cliDigest !== reader.pin.cliDigest ||
-      release.plan !== plan
-    )
+    if (ownerRead && pin.platform?.scope !== ownerRead.scope)
       return yield* changed();
+    const { target, reservation } = yield* pinnedTarget(input, pin);
+    const { openedAt, expiresAt } = reservation;
     const probeId = ProbeId.make(randomBytes(16).toString("hex"));
-    const start = yield* readTime;
+    const start = yield* sample;
     const observed = yield* Schema.decodeUnknownEffect(InstallationMeasurement)(
       yield* Effect.suspend(() => host.probe(target, probeId)).pipe(
         Effect.mapError(unavailable),
       ),
       strict,
     ).pipe(Effect.mapError(unavailable));
-    const end = yield* readTime;
+    const end = yield* sample;
     if (!confirmed(probeId, pin, observed, reservation))
       return yield* changed();
     // Re-inspect the inventory and the durable owner binding after probing.
-    const claim = yield* firstOwnerStatus;
-    if (claim === "revoked") return yield* unavailable();
+    const saved = yield* verifiedFirstOwner;
+    const claim = saved.state;
+    if (
+      claim === "revoked" ||
+      (ownerRead && !sessionOwner(saved, ownerRead.owner))
+    )
+      return yield* unavailable();
     const latest = yield* current(host);
-    const now = yield* readTime;
+    const now = yield* sample;
     const elapsed = (yield* Clock.monotonicTimeNanos) - began;
     if (!samePin(pin, latest)) return yield* changed();
     if (
@@ -229,17 +268,80 @@ export const verifyInstallation = Effect.fn("installation.verify")(
         (now < openedAt * 1000 || now >= expiresAt * 1000))
     )
       return yield* unavailable();
-    return InstallationVerification.make({
+    const verification = InstallationVerification.make({
       ...target,
       healthy: true,
       protected: true,
       selfManaged: true,
       claim,
     });
+    return { verification, observedAt: observed.finishedAt };
   },
   Effect.timeoutOrElse({
     duration: "30 seconds",
     orElse: () => Effect.fail(unavailable()),
   }),
+  Effect.catchDefect(() => Effect.fail(unavailable())),
+);
+
+export const verifyInstallation = (input: unknown) =>
+  Effect.map(inspect(input), ({ verification }) => verification);
+
+const recovery =
+  "If sign-in fails, contact the independent operator. Preserve Access and data. Restore a compatible version using the retained receipt, then verify sign-in and reconcile before resuming changes.";
+export const InstalledPlatformQuery = Schema.Struct({
+  scope: platform.fields.scope,
+});
+export const InstalledPlatform = Schema.Struct({
+  ...platform.fields,
+  version: InstallationTarget.fields.version,
+  healthy: InstallationVerification.fields.healthy,
+  protected: InstallationVerification.fields.protected,
+  observedAt: time,
+  recovery: Schema.Literal(recovery),
+});
+
+// An offline owner read only. The operator resolves the project and pin.
+// Neither the caller nor a successful read can authorise a change.
+export const readInstalledPlatform = Effect.fn("installation.readPlatform")(
+  function* (request: Request, input: unknown) {
+    const { scope } = yield* Schema.decodeUnknownEffect(InstalledPlatformQuery)(
+      input,
+      strict,
+    );
+    const session = yield* firstOwnerSession(request);
+    const { verification, observedAt } = yield* inspect(
+      session.owner.reservation.target,
+      { ...session, scope },
+    );
+    const result = InstalledPlatform.make({
+      team: "Platform",
+      name: "Laranja",
+      scope,
+      version: verification.version,
+      healthy: verification.healthy,
+      protected: verification.protected,
+      observedAt,
+      recovery,
+    });
+    const clock = yield* Clock.Clock;
+    const time = yield* InvitationTime;
+    const failure = time.exclusive((advance) =>
+      invitationSubmissionFailure(clock, advance, {
+        start: Math.max(session.owner.boundAt, Math.floor(observedAt / 1000)),
+        end: Math.min(
+          session.deadline,
+          Math.floor((observedAt + 30000) / 1000),
+        ),
+      }),
+    );
+    if (failure) return yield* unavailable();
+    return result;
+  },
+  Effect.timeoutOrElse({
+    duration: "30 seconds",
+    orElse: () => Effect.fail(unavailable()),
+  }),
+  Effect.mapError(unavailable),
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );
