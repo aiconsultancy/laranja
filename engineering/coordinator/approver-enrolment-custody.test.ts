@@ -12,7 +12,7 @@ import {
 } from "../../tests/provision-installation-fixture.ts";
 import { handoff } from "../../tests/provision-owner-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
-import { enrolApprover } from "./approver-enrolment.ts";
+import { enrolApprover, EnrolmentReceipt } from "./approver-enrolment.ts";
 
 test("a contradiction after initial custody quarantines the retained claim across restoration and restart", () =>
   Effect.runPromise(
@@ -233,5 +233,93 @@ test("failed admission after Access or inventory quarantines the journal across 
         expect((yield* Effect.flip(retry)).status).toBe(503);
         expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
       }
+    }).pipe(Effect.scoped),
+  ));
+
+const encodeReceipt = Schema.encodeOption(
+  Schema.fromJsonString(EnrolmentReceipt),
+);
+
+test.each(["before guard", "after refusal"])(
+  "an unapproved insert %s cannot become a recoverable receipt",
+  (stage) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { host, visitor, confirm, clock, now, recorded } =
+          yield* setup(db);
+        let refused = false;
+        const attempt = enrolApprover(
+          {
+            ...host,
+            insertIfCurrent(expected, receipt, guard) {
+              const insert = () =>
+                db.run("INSERT INTO enrolment VALUES(1,?)", [
+                  Option.getOrThrow(encodeReceipt(receipt)),
+                ]);
+              const result = host.insertIfCurrent(expected, receipt, () => {
+                if (stage === "before guard") insert();
+                const passed = guard();
+                refused = !passed;
+                return passed;
+              });
+              if (stage === "after refusal") insert();
+              return result;
+            },
+          },
+          confirm(),
+        ).pipe(
+          Effect.provideContext(visitor),
+          atClaimDispatch(
+            clock,
+            now + 5,
+            () => now + (db.inTransaction ? 90 : 5),
+          ),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(refused).toBe(true);
+        using restarted = db.reopen();
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(() => recorded(restarted)).toThrow();
+        // A write outside the transaction cannot be rolled back.
+        expect(restarted.query("SELECT id FROM enrolment").get()).toEqual(
+          stage === "before guard" ? null : { id: 1 },
+        );
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("a writer cannot pass off an identical saved receipt as a fresh insertion", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, original, hostFor, confirm, at } = yield* setup(db);
+      const accepted = yield* run();
+      using restarted = db.reopen();
+      const resumed = yield* handoff(restarted, original);
+      const host = hostFor(restarted, undefined, resumed.receipts);
+      let guarded = false;
+      const replay = enrolApprover(
+        {
+          ...host,
+          insertIfCurrent(_, receipt, guard) {
+            expect(receipt).toEqual(accepted);
+            return resumed.receipts.commit(
+              restarted,
+              () => {
+                guarded = true;
+                return guard();
+              },
+              Option.getOrThrow(encodeReceipt(receipt)),
+            );
+          },
+        },
+        confirm(),
+      ).pipe(Effect.provideContext(yield* Layer.build(resumed.visitor)), at);
+      expect((yield* Effect.flip(replay)).status).toBe(409);
+      expect(guarded).toBe(false);
+      expect(host.recorded()).toEqual(accepted);
     }).pipe(Effect.scoped),
   ));

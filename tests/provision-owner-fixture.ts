@@ -105,6 +105,10 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
   };
 }
 
+export const enrolmentSlot = (db: InstallationJournal) =>
+  db.query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1").get()
+    ?.data;
+
 export const handoff = Effect.fnUntraced(function* (
   db: InstallationJournal,
   original: Snapshot,
@@ -141,7 +145,12 @@ export const handoff = Effect.fnUntraced(function* (
     deepStrictEqual(original, expected);
   };
   const operatorGate = yield* Semaphore.make(1);
-  type Session = ReturnType<typeof enter> & { confirmInsert?: () => boolean };
+  type Prepared = {
+    readonly prior: string | undefined;
+    readonly data: string;
+    passed: boolean;
+  };
+  type Session = ReturnType<typeof enter> & { receipt?: Prepared };
   let active: Session | undefined;
   const time = InvitationTime.of({
     exclusive(run) {
@@ -157,10 +166,16 @@ export const handoff = Effect.fnUntraced(function* (
         });
         // Time-only checks and a refused guard still preserve advances.
         if (active) {
-          // A passed enrolment guard requires the bound receipt transaction.
-          // An apparent success cannot fall back to a time-only commit.
-          ok(!session.confirmInsert);
-          session.commit();
+          const { receipt } = session;
+          if (!receipt) session.commit();
+          else
+            db.transaction(() => {
+              // A refusal must leave the slot unchanged, even if a writer
+              // skipped the bound transaction or changed it on return.
+              ok(!receipt.passed && enrolmentSlot(db) === receipt.prior);
+              session.commit();
+              ok(enrolmentSlot(db) === receipt.prior);
+            }).immediate();
         }
         return result;
       } finally {
@@ -208,7 +223,7 @@ export const handoff = Effect.fnUntraced(function* (
           }
         : undefined;
       if (!guard()) return undefined;
-      ok(!active.confirmInsert);
+      ok(!active.receipt);
       // A caller can catch a write failure. Never follow it with the
       // time-only commit that would otherwise clear the durable stop.
       active = undefined;
@@ -242,40 +257,43 @@ export const handoff = Effect.fnUntraced(function* (
         assertJournal(journal, expected);
         ok(clock === time && binding === store);
       },
-      prepareReceipt(journal: InstallationJournal, confirm: () => boolean) {
-        ok(db === journal && claimed && active);
+      prepareReceipt(journal: InstallationJournal, data: string) {
+        ok(db === journal && claimed && active && !active.receipt);
         const session = active;
+        const receipt: Prepared = {
+          prior: enrolmentSlot(db),
+          data,
+          passed: false,
+        };
+        session.receipt = receipt;
         return () => {
-          ok(active === session && !session.confirmInsert);
-          session.confirmInsert = confirm;
+          ok(active === session && !receipt.passed);
+          receipt.passed = true;
         };
       },
-      commit: (
-        journal: InstallationJournal,
-        guard: () => boolean,
-        submit: () => void,
-      ) => {
-        ok(db === journal);
-        // A guard sampled before the write lock cannot authorise this insert.
-        ok(active && !active.confirmInsert);
+      commit(journal: InstallationJournal, guard: () => boolean, data: string) {
+        ok(db === journal && active);
         const session = active;
-        // Acquire the write lock before the final comparison and guard.
-        // The enrolment guard's advance is a savepoint until this outer
-        // commit. A failure can lose that sample but leaves readiness off.
-        // On refusal, commit any later second before restoring readiness
-        // separately. A pass cannot advance the second.
+        const { receipt } = session;
+        // A guard sampled before the write lock cannot authorise this insert.
+        ok(receipt && !receipt.passed && receipt.data === data);
+        const insert = db.prepare("INSERT INTO enrolment VALUES(1,?)");
+        // The guard advances a savepoint. On a clean refusal, retain that
+        // advance before restoring readiness in a separate transaction.
         try {
           return db
             .transaction(() => {
               validateRead(load(db));
-              if (!guard()) return false;
+              ok(enrolmentSlot(db) === receipt.prior);
+              if (receipt.prior !== undefined) return false;
+              const passed = guard();
+              ok(passed === receipt.passed && enrolmentSlot(db) === undefined);
+              if (!passed) return false;
               active = undefined;
-              ok(session.confirmInsert);
-              submit();
+              strictEqual(insert.run(receipt.data).changes, 1);
               session.commit();
-              // Readiness is still uncommitted. Roll it back with the insert
-              // if this journal does not contain the exact expected bytes.
-              strictEqual(session.confirmInsert(), true);
+              // The insert and readiness are still uncommitted.
+              ok(enrolmentSlot(db) === receipt.data);
               return true;
             })
             .immediate();

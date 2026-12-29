@@ -105,9 +105,9 @@ type Receipt = typeof EnrolmentReceipt.Type;
 // over key retrieval. A lost session must leave the journal stopped.
 // The operator resolves project, policy and version independently of the
 // nomination. Fence the registration, actual installation and
-// terminal owner record under the installation lock. Every owner and
-// inventory read must quarantine a contradiction with the independently
-// retained claim, including under the write lock. Acquire the write
+// terminal owner record under the installation lock. Any contradiction
+// with the independently retained claim must leave dispatch durably
+// stopped, including under the write lock. Acquire the write
 // transaction before comparing them and the empty slot. Run guard once,
 // immediately before synchronous insertion.
 // Commit together with dispatch readiness. False means definitely not
@@ -422,7 +422,15 @@ export const enrolApprover = Effect.fnUntraced(
       Effect.result,
     );
     const receipt = time.exclusive((advance) => {
-      if (inventory.expired()) return null;
+      const late = inventory.expired();
+      // Retain the final observation even after a late or failed inspection.
+      const sampled = clock.currentTimeMillisUnsafe();
+      const recordedAt = observeInvitationTime(advance, sampled);
+      if (typeof recordedAt !== "number") {
+        if (recordedAt.reason === "unavailable") throw recordedAt;
+        return;
+      }
+      if (late) return null;
       if (Result.isFailure(claim))
         return claim.failure.status === 503 ? null : undefined;
       if (
@@ -430,12 +438,6 @@ export const enrolApprover = Effect.fnUntraced(
         !sameClaim(claim.success, nomination.owner)
       )
         return;
-      const sampled = clock.currentTimeMillisUnsafe();
-      const recordedAt = observeInvitationTime(advance, sampled);
-      if (typeof recordedAt !== "number") {
-        if (recordedAt.reason === "unavailable") throw recordedAt;
-        return;
-      }
       const window = {
         start: recordedAt,
         end: recordedAt + 1,
@@ -502,8 +504,9 @@ export const enrolApprover = Effect.fnUntraced(
     return receipt;
   },
   (effect, host) => Effect.suspend(() => host.exclusive(effect)),
+  // Sanitise adapter defects before closing the operator span.
+  Effect.catchDefect(() => Effect.fail(unavailable())),
   // A timed span would touch the operator clock outside admission.
   Effect.withSpan("installation.enrolApprover"),
   Effect.withTracerTiming(false),
-  Effect.catchDefect(() => Effect.fail(unavailable())),
 );

@@ -876,7 +876,7 @@ test("a synchronous inventory result must arrive within its monotonic deadline",
           Effect.provideContext(visitor),
           withSamples(
             clock,
-            () => (now + 5) * 1000,
+            () => (now + (monotonic > 30_000_000_000n ? 95 : 5)) * 1000,
             () => monotonic,
           ),
         );
@@ -884,7 +884,14 @@ test("a synchronous inventory result must arrive within its monotonic deadline",
         expect(monotonic).toBe(elapsed);
         expect(submitted).toBe(false);
         expect(host.recorded()).toBeNull();
-        expect((yield* run()).action).toBe("EnrolApprover");
+        if (elapsed === 30_000_000_000n) {
+          expect((yield* run()).action).toBe("EnrolApprover");
+        } else {
+          expect(readReady(db).control.invitation?.greatestSecond).toBe(
+            InvitationWatermark.make(now + 95),
+          );
+          expect((yield* Effect.flip(run())).status).toBe(409);
+        }
       }
     }).pipe(Effect.scoped),
   ));

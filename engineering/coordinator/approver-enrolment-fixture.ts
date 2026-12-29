@@ -16,6 +16,7 @@ import {
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
 import {
+  enrolmentSlot,
   handoff,
   install,
   retained,
@@ -131,23 +132,19 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     policyVersion,
   };
   const admitted = db;
-  const stored = (db: Database) =>
-    db
-      .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
-      .get();
   const recorded = (db: Database): typeof EnrolmentReceipt.Type | null => {
     ok(admitted.sameAdmission(db));
     let found: typeof EnrolmentReceipt.Type | null = null;
     readReady(db, (snapshot) => {
       retained(snapshot, original);
-      const row = stored(db);
-      if (!row) return;
-      const receipt = Option.getOrThrow(decode(row.data));
+      const data = enrolmentSlot(db);
+      if (data === undefined) return;
+      const receipt = Option.getOrThrow(decode(data));
       const { invitation } = snapshot.control;
       ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
       ok(isDeepStrictEqual(receipt.nomination.owner, owner));
       strictEqual(receipt.nomination.scope, scope);
-      strictEqual(row.data, Option.getOrThrow(encode(receipt)));
+      strictEqual(data, Option.getOrThrow(encode(receipt)));
       found = receipt;
     });
     return found;
@@ -170,12 +167,10 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       return structuredClone(current);
     },
     prepareReceipt(receipt) {
-      const expected = Option.getOrThrow(encode(receipt));
-      return writer.prepareReceipt(db, () => stored(db)?.data === expected);
+      return writer.prepareReceipt(db, Option.getOrThrow(encode(receipt)));
     },
     insertIfCurrent(expected, receipt, guard) {
       const data = Option.getOrThrow(encode(receipt));
-      const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
       return writer.commit(
         db,
         () =>
@@ -183,9 +178,8 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
           expected.nomination.scope === scope &&
           isDeepStrictEqual(receipt.nomination, expected.nomination) &&
           isDeepStrictEqual(owner, expected.nomination.owner) &&
-          !db.query("SELECT id FROM enrolment WHERE id=1").get() &&
           guard(),
-        () => strictEqual(insert.run(data).changes, 1),
+        data,
       );
     },
     recorded: () => {
