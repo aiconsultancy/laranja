@@ -3,7 +3,11 @@ import { join } from "node:path";
 
 import { Effect, Schema, Stream } from "effect";
 
-import { PhasePage } from "../src/hosts/environment-events.ts";
+import {
+  phasePage,
+  PhaseQuery,
+  PhasePage,
+} from "../src/hosts/environment-events.ts";
 import {
   EnvironmentStdio,
   serveEnvironmentStdio,
@@ -133,6 +137,7 @@ test.each([
   "reader",
   "expire",
   "rollback",
+  "reverse",
   "suspend",
   "suspend-in-grant",
   "revoke",
@@ -236,16 +241,7 @@ test("invalid UTF-8, duplicate names, batches and unfinished or oversized frames
     ).toHaveLength(1);
 });
 
-const client = Effect.fnUntraced(function* (
-  respond: (value: unknown) => Response,
-  stop = false,
-) {
-  const input = bytes(
-    ...start,
-    { ...get, id: 11, params: { name: "act_environment" } },
-    get,
-    events,
-  );
+const readerIdentity = Effect.fnUntraced(function* () {
   const raw = encode({
     ...policy,
     changeScope: { organizationId: "studio", projectId: "welcome" },
@@ -256,6 +252,24 @@ const client = Effect.fnUntraced(function* (
       headers: { "Cf-Access-Jwt-Assertion": owner },
     }),
   );
+  return actor;
+});
+
+const client = Effect.fnUntraced(function* (
+  respond: (value: unknown) => Response,
+  stop = false,
+  after?: string,
+) {
+  const input = bytes(
+    ...start,
+    { ...get, id: 11, params: { name: "act_environment" } },
+    get,
+    {
+      ...events,
+      params: { ...events.params, arguments: { operation, after } },
+    },
+  );
+  const actor = yield* readerIdentity();
   const output: unknown[] = [];
   const calls: string[] = [];
   const session = serveEnvironmentStdio.pipe(
@@ -325,13 +339,48 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
             structuredContent: value,
           },
         });
-      const page = {
+      const actor = yield* readerIdentity();
+      const query = yield* Schema.decodeEffect(PhaseQuery)({
         operation,
-        mode: "snapshot",
-        cursor: "a".repeat(64),
-        events: [],
-        snapshot: directEnvironmentView,
+      });
+      const page = yield* phasePage(actor, directEnvironmentView, query);
+      const older = yield* phasePage(
+        actor,
+        {
+          ...directEnvironmentView,
+          history: directEnvironmentView.history.slice(2),
+        },
+        query,
+      );
+      const resumed = yield* phasePage(actor, directEnvironmentView, {
+        ...query,
+        after: older.cursor,
+      });
+      expect(resumed.events).toHaveLength(2);
+      const follow = (value: unknown) => {
+        let first = true;
+        return client(
+          (row) => {
+            if (!first) return view(events.id, value);
+            first = false;
+            return Response.json(row);
+          },
+          false,
+          older.cursor,
+        );
       };
+      expect(data((yield* follow(resumed)).output[3])).toEqual(resumed);
+      for (const invalid of [
+        { ...resumed, snapshot: { ...directEnvironmentView, history: [] } },
+        { ...resumed, events: resumed.events.toReversed() },
+        { ...resumed, events: [] },
+        { ...resumed, cursor: older.cursor },
+        page,
+      ]) {
+        expect((yield* follow(invalid)).output[3]).toMatchObject({
+          error: { code: -32603 },
+        });
+      }
       for (const valid of [directEnvironmentView, platformEnvironmentView]) {
         let first = true;
         const { output } = yield* client(() => {
@@ -352,6 +401,7 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
           },
         },
       };
+      const accessDenied = () => Response.json({ jsonrpc, id: 3, error });
       for (const response of [
         () => view(get.id, foreign),
         () => view(events.id, { ...page, snapshot: foreign }),
@@ -364,7 +414,7 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
         () => view(events.id, { ...page, operation: "other" }),
         () => view(events.id, { ...page, mode: "resumed" }),
         (row: unknown) => Response.json({ ...fields(row), jsonrpc, error }),
-        () => Response.json({ jsonrpc, id: 3, error }),
+        accessDenied,
         () =>
           Response.json({
             jsonrpc,
@@ -388,7 +438,7 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
           const { error } = yield* Schema.decodeUnknownEffect(
             Schema.Struct({ error: Schema.Struct({ code: Schema.Int }) }),
           )(row);
-          expect([-32003, -32603]).toContain(error.code);
+          expect(error.code).toBe(response === accessDenied ? -32003 : -32603);
         }
         expect(encode(output)).not.toContain("private-token");
         expect(encode(output)).not.toContain("structuredContent");

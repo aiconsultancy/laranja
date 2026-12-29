@@ -69,6 +69,7 @@ const rehearsal = Effect.gen(function* () {
   const actor = yield* authorize(raw, new Request(uri, { headers }));
   let current = true;
   let expired = false;
+  let reversed = false;
   let elapsed = 0n;
   let pause = false;
   let checking = false;
@@ -96,6 +97,7 @@ const rehearsal = Effect.gen(function* () {
           if (mode === "refused")
             return new Response("/private/path private-token", { status: 403 });
           if (mode === "revoke") current = false;
+          if (mode === "reverse") reversed = true;
           if (mode === "expire") expired = true;
           // The wall clock now looks current, despite a full minute passing.
           if (mode === "rollback") elapsed = 60_000_000_000n;
@@ -145,6 +147,7 @@ const rehearsal = Effect.gen(function* () {
     currentTimeMillisUnsafe: () => {
       if (pause) elapsed = 60_000_000_000n;
       if (revokeAtDelivery) current = false;
+      if (reversed) return (now - 1) * 1000;
       return expired ? (now + 60) * 1000 : clock.currentTimeMillisUnsafe();
     },
     currentTimeNanos: clock.currentTimeNanos,

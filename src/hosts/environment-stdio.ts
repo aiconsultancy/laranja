@@ -3,7 +3,7 @@ import { Clock, Context, Effect, Option, Schema, Stream } from "effect";
 import { PlanError } from "../preview-plan/index.ts";
 import type { verifier } from "./access.ts";
 import { EnvironmentQuery, EnvironmentView } from "./environment-contract.ts";
-import { PhasePage, PhaseQuery } from "./environment-events.ts";
+import { phasePage, PhasePage, PhaseQuery } from "./environment-events.ts";
 import { operations } from "./project-operations.ts";
 
 const version = "2025-11-25";
@@ -94,7 +94,16 @@ export class EnvironmentStdio extends Context.Service<
   EnvironmentStdio,
   {
     readonly input: Stream.Stream<Uint8Array, PlanError>;
-    readonly actor: Pick<Actor, "sessionActiveAt" | "allowed" | "changeScope">;
+    readonly actor: Pick<
+      Actor,
+      | "sessionActiveAt"
+      | "allowed"
+      | "changeScope"
+      | "issuer"
+      | "audience"
+      | "requestOrigin"
+      | "principal"
+    >;
     // A synchronous, local binding and grant check. The host must fence
     // it through submission to write, with coherent suspension-aware time.
     readonly current: () => boolean;
@@ -209,8 +218,10 @@ const projectResult = Effect.fnUntraced(function* (
         !sameScope(actor.changeScope, view) ||
         ("snapshot" in data &&
           (command.params.name !== "get_environment_events" ||
-            data.operation !== command.params.arguments.operation ||
-            (!command.params.arguments.after && data.mode !== "snapshot")))
+            !Schema.toEquivalence(PhasePage)(
+              data,
+              yield* phasePage(actor, data.snapshot, command.params.arguments),
+            )))
       )
         return yield* failed();
       const text = yield* Schema.encodeEffect(json)(data);
