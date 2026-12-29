@@ -416,7 +416,7 @@ const reserve = Effect.fnUntraced(function* (
 ) {
   const { setup, report, ...target } = planned;
   const { key } = target;
-  const state = yield* store(db, () => {
+  const decision = yield* store(db, () => {
     let existing = read(db, key);
     if (access === "reuse" && !existing?.result) return null;
     if (!existing) {
@@ -427,17 +427,25 @@ const reserve = Effect.fnUntraced(function* (
       );
       if (eligible(setup, { action: "reserve", run }) !== true) return null;
       if (insert.run(key.fingerprint, bytes).changes === 1)
-        return { status: "reserved", run } as const;
+        return {
+          state: { status: "reserved", run },
+          original: undefined,
+        } as const;
       // A competing writer won between lookup and insertion. Recheck the
       // stored origin under the reader's grants.
       existing = read(db, key);
       if (!existing) throw new Error("unconfirmed reservation");
     }
-    return inspectReservation(host, setup, report, existing, eligible);
+    const original = encode(existing);
+    const state = inspectReservation(host, setup, report, existing, eligible);
+    return { state, original };
   });
-  if (!state) return yield* denied();
-  if (state === "unverified") return yield* invalid();
-  return { ...target, ...state };
+  if (!decision?.state) return yield* denied();
+  if (decision.state === "unverified") return yield* invalid();
+  return {
+    attempt: { ...target, ...decision.state },
+    original: decision.original,
+  };
 });
 
 export const reserveManagedTest = Effect.fnUntraced(function* (
@@ -446,13 +454,14 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
 ) {
   const planned = yield* prepareReservation(host);
   if (planned.status !== "needed") return planned;
-  return yield* reserve(
+  const { attempt } = yield* reserve(
     db,
     host,
     planned,
     (setup, entry) => host.eligible(setup, entry),
     "reserve",
   );
+  return attempt;
 });
 
 // The operator owns the approved pair for this entire decision. Never
@@ -506,12 +515,30 @@ export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
       ),
     );
     const deliver = yield* Effect.try({
-      try: () => (selected ? permitted(integrated.setup, selected) : allowed()),
+      try: () => {
+        if (
+          attempt._tag === "Failure" ||
+          attempt.success.original === undefined
+        )
+          return selected ? permitted(integrated.setup, selected) : allowed();
+        // Reconfirm the exact winning row, including any previous timeout,
+        // under its own action grant at handoff.
+        const { original } = attempt.success;
+        const { setup, report, key } = integrated;
+        const row = read(db, key);
+        if (!row || encode(row) !== original) return false;
+        const checked = inspectReservation(host, setup, report, row, permitted);
+        return (
+          !!checked &&
+          checked !== "unverified" &&
+          matches(read(db, key), original)
+        );
+      },
       catch: denied,
     });
     if (!deliver) return yield* denied();
     if (attempt._tag === "Failure") return yield* attempt.failure;
-    return { plan, attempt: attempt.success };
+    return { plan, attempt: attempt.success.attempt };
   },
 );
 

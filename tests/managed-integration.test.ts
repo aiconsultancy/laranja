@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { hash } from "../src/hosts/import-site.ts";
 import { planIntegratedTest } from "../src/hosts/managed-integration.ts";
@@ -11,6 +11,8 @@ import {
 } from "../src/hosts/managed-results.ts";
 import {
   ManagedRun,
+  ManagedRetry,
+  retryManagedTest,
   finishManagedJUnit,
   ManagedJUnitEvidence,
   finishManagedTest,
@@ -500,6 +502,21 @@ test("an integrated replacement requires its original job and report after reope
       plan: { status: "matching-inputs" },
       attempt: { status: "reused", result: "passed" },
     });
+    for (const candidate of [match, operator]) {
+      let verified = false;
+      const failure = yield* Effect.flip(
+        reserveIntegratedTest(other, {
+          ...candidate,
+          verifiedJUnit: (setup, evidence) => {
+            if (verified) return false;
+            verified = operator.verifiedJUnit?.(setup, evidence) === true;
+            return verified;
+          },
+        }),
+      );
+      expect(verified).toBe(true);
+      expect(failure.phase).toBe("grant");
+    }
     proof = undefined;
     expect(
       (yield* Effect.flip(reserveIntegratedTest(other, match))).phase,
@@ -586,4 +603,107 @@ test("an integrated reservation survives withdrawal of only its action grant at 
     expect(
       (yield* reserveIntegratedTest(observer, operator)).attempt?.status,
     ).toBe("waiting");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an integrated insert loser must retain the winner's wait grant through delivery", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const db = yield* open(path);
+    const writer = yield* open(path);
+    const winner = ManagedRun.fields.id.make(
+      "70000000-0000-4000-8000-000000000001",
+    );
+    const calls: string[] = [];
+    const result = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...host,
+        read: (input) =>
+          trees(
+            input.source.ref === source.ref
+              ? { ...web, "bun.lock": script }
+              : web,
+          )(input),
+        verifiedJUnit: () => true,
+        eligible(_, entry) {
+          calls.push(entry.action);
+          if (entry.action === "reserve") {
+            const run = { ...entry.run, id: winner };
+            const bytes = Option.getOrThrow(
+              Schema.encodeOption(Schema.fromJsonString(Schema.Unknown))({
+                run,
+                result: null,
+              }),
+            );
+            writer
+              .prepare("INSERT INTO managed_tests VALUES(?,?)")
+              .run(run.key.fingerprint, bytes);
+            return true;
+          }
+          expect(entry.run.id).toBe(winner);
+          return calls.length === 2;
+        },
+      }),
+    );
+    expect(result.phase).toBe("grant");
+    expect(calls).toEqual(["reserve", "wait", "wait"]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an integrated wait cannot outlive verification of the original timeout", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const operator = {
+      ...host,
+      read: (input: Parameters<typeof host.read>[0]) =>
+        trees(
+          input.source.ref === source.ref
+            ? { ...web, "bun.lock": script }
+            : web,
+        )(input),
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
+    const first = yield* reserveIntegratedTest(db, operator);
+    if (first.attempt?.status !== "reserved")
+      return yield* Effect.die("Missing first job");
+    const timeout = yield* Schema.decodeEffect(ManagedRetry)({
+      run: first.attempt.run,
+      execution,
+      operator: "user:private",
+      reason: "timeout",
+      worker: "stopped",
+      durationMs: 30000,
+      digest: "d".repeat(64),
+    });
+    const checked: Parameters<typeof reserveIntegratedTest>[1] = {
+      ...operator,
+      verifiedTimeout: (_, receipt) =>
+        Schema.toEquivalence(ManagedRetry)(timeout, receipt),
+    };
+    yield* retryManagedTest(
+      db,
+      {
+        ...checked,
+        current: Effect.succeed(integrated),
+        authorizedRetry: () => true,
+        verifiedTimeout: (_, receipt) =>
+          Schema.toEquivalence(ManagedRetry)(timeout, receipt),
+      },
+      timeout,
+    );
+    expect((yield* reserveIntegratedTest(db, checked)).attempt?.status).toBe(
+      "waiting",
+    );
+    let verified = false;
+    const failure = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...checked,
+        verifiedTimeout: (_, receipt) => {
+          if (verified) return false;
+          verified = Schema.toEquivalence(ManagedRetry)(timeout, receipt);
+          return verified;
+        },
+      }),
+    );
+    expect(verified).toBe(true);
+    expect(failure.phase).toBe("grant");
   }).pipe(Effect.scoped, Effect.runPromise));
