@@ -13,7 +13,7 @@ import {
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, Generation, inFlight } from "./environment.ts";
-import { afterPredecessor } from "./handover.ts";
+import { afterPredecessor, switchJournal } from "./handover.ts";
 import {
   RecoveryReceipt,
   matchesRollbackClaim,
@@ -98,6 +98,7 @@ export const reconcile = Effect.fnUntraced(function* (
   const key = reconcileKey(target);
   const clock = yield* Clock.Clock;
   const before = clock.currentTimeMillisUnsafe();
+  if (!switchJournal(kv, scope, before)) return deny(409);
   const saved = kv.get(key);
   if (saved !== undefined) {
     if (

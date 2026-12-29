@@ -17,6 +17,7 @@ import {
 import { Target } from "./delivery.ts";
 import { manifestKey, pointerKey } from "./desired.ts";
 import { identities } from "./identity-fixture.ts";
+import { JournalEntry } from "./journal.ts";
 import { Expiry } from "./permissions.ts";
 import {
   activeCandidateKey,
@@ -773,6 +774,24 @@ test(
               expect((yield* reconcile).status).toBe(409);
               expect(yield* inspect).toEqual(damaged);
             }
+            const key = "Start:" + switched.operation;
+            const start = yield* Schema.decodeUnknownEffect(JournalEntry)(
+              saved[key],
+            );
+            const stale = {
+              ...saved,
+              [key]: {
+                ...start,
+                input: {
+                  ...start.input,
+                  action: { ...start.input.action, fresh: false },
+                },
+              },
+            };
+            yield* load(stale);
+            expect(yield* deliver).toBe(409);
+            expect((yield* reconcile).status).toBe(409);
+            expect(yield* inspect).toEqual(stale);
             const conflict = {
               ...saved,
               ["recovery:reconcile:" + switched.operation]: {},

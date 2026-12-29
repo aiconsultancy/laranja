@@ -21,7 +21,7 @@ import { Target } from "./delivery.ts";
 import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { approveOrder } from "./handover-approval.ts";
-import { afterPredecessor } from "./handover.ts";
+import { afterPredecessor, switchJournal } from "./handover.ts";
 import { history } from "./history.ts";
 import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
 import {
@@ -75,6 +75,7 @@ const command = Effect.fnUntraced(function* (
     // independently, including a retry after the desired pointer advanced.
     const clock = yield* Clock.Clock;
     let checked = yield* current(control, session);
+    if (!switchJournal(kv, target.scope, checked)) return deny(409);
     const recheck = Effect.gen(function* () {
       yield* writer;
       const { now } =

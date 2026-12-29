@@ -1,13 +1,7 @@
 import { Option, Schema } from "effect";
 
-import { State } from "../../src/release/index.ts";
-import {
-  journalChronology,
-  admissionWindow,
-  observationTimes,
-  reconciliation,
-  unobserved,
-} from "./authority.ts";
+import { State, initialState } from "../../src/release/index.ts";
+import { journalChronology, unobserved } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
   Environment,
@@ -18,7 +12,6 @@ import {
 } from "./environment.ts";
 import { Epoch } from "./handover-order.ts";
 import {
-  type ExecutionReader,
   type RollbackRecoveryReceipt,
   rollbackRecovery,
   inspectJournal,
@@ -486,66 +479,102 @@ export const decodeSource = Schema.decodeUnknownOption(ImportSource, {
 const decodeAppliedTarget = Schema.decodeUnknownOption(Schema.NullOr(Target), {
   onExcessProperty: "error",
 });
+const decodeModel = Schema.decodeUnknownOption(model, {
+  onExcessProperty: "error",
+});
+
+// Rebuild both the live and rollback slots. A matching last execution
+// alone cannot establish what an observation would move into rollback.
+export function switchJournal(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+  through: number,
+) {
+  const state = Option.getOrUndefined(decodeModel(kv.get("state")));
+  const applied = Option.getOrUndefined(decodeAppliedTarget(kv.get("applied")));
+  const original = Option.getOrUndefined(decodePointer(kv.get("original")));
+  const raw = kv.get("migration:source");
+  const source = Option.getOrUndefined(decodeSource(raw));
+  if (
+    !state ||
+    state.staticScope !== scope ||
+    applied === undefined ||
+    !original ||
+    kv.get("dispatch") !== true ||
+    !linkedJournalEvidence(kv)
+  )
+    return;
+  if (raw === undefined) {
+    if (!samePointer(original, initialState)) return;
+  } else if (
+    !source ||
+    !applied ||
+    source.instruction.scope !== scope ||
+    !samePointer(original, source.instruction.original) ||
+    !samePointer(original, source.instruction.expected) ||
+    !matchesTarget(original, source.target)
+  )
+    return;
+  const since = kv.get("appliedAt");
+  const acknowledged =
+    inFlight(state) && state.generation === applied?.generation;
+  if (
+    !acknowledged &&
+    state._tag !== "idle" &&
+    kv.get(reconcileKey(state)) !== undefined
+  )
+    return;
+  if (!applied || source?.target.generation === applied.generation) {
+    if (
+      since !== undefined ||
+      (applied &&
+        (!unobserved(kv, applied) ||
+          kv.get(reconcileKey(applied)) !== undefined))
+    )
+      return;
+  } else if (!Schema.is(Schema.Natural)(since) || since > through) return;
+  const chronology = journalChronology(
+    kv,
+    original,
+    state,
+    applied,
+    since,
+    through,
+  );
+  const journal = inspectJournal(
+    kv,
+    original,
+    source?.target ?? null,
+    state,
+    applied,
+    source ? [original] : [],
+    chronology.record,
+  );
+  if (
+    !journal ||
+    !chronology.finish(acknowledged, kv.get("pending") !== undefined)
+  )
+    return;
+  return { applied, acknowledged };
+}
+
 export function afterPredecessor(
-  kv: ExecutionReader,
+  kv: InspectionStore,
   scope: typeof Scope.Type,
   generation: typeof Generation.Type,
   through: number,
   claim?: typeof RollbackRecoveryReceipt.Type,
 ) {
-  const prior = Option.getOrUndefined(decodeAppliedTarget(kv.get("applied")));
-  const since = kv.get("appliedAt");
-  const raw = kv.get("migration:source");
-  const claimAt = claim?.recordedAt ?? through;
-  if (claimAt > through || prior === undefined) return false;
-  if (prior === null)
-    return generation === 0 && raw === undefined && since === undefined;
-  if (prior.scope !== scope || prior.generation !== generation) return false;
-  const source = Option.getOrUndefined(decodeSource(raw));
-  if (
-    raw !== undefined &&
-    (!source ||
-      source.target.scope !== scope ||
-      source.target.generation > generation)
-  )
-    return false;
-  if (since === undefined)
-    return (
-      !!source &&
-      sameTarget(source.target, prior) &&
-      unobserved(kv, prior) &&
-      kv.get(reconcileKey(prior)) === undefined &&
-      // A legacy in-flight rollback can reuse the imported pilot label.
-      (claim?.target.operation === prior.operation ||
-        rollbackRecovery(kv, prior) === undefined)
-    );
-  const state = kv.get("state");
-  const original = Option.getOrUndefined(decodePointer(kv.get("original")));
-  if (
-    source?.target.generation === generation ||
-    !original ||
-    !Schema.is(model)(state) ||
-    state.staticScope !== scope ||
-    !Schema.is(Schema.Natural)(since) ||
-    since > claimAt
-  )
-    return false;
-  // A refresh can follow a recorded claim, but must precede dispatch.
-  const settled = reconciliation(kv, prior, since, claimAt);
-  if (!settled) return false;
-  const times = observationTimes(kv, prior, since, settled, through);
-  if (
-    !times ||
-    times.first.observedAt > claimAt ||
-    times.first.healthy === (state.failed === true)
-  )
-    return false;
-  return !!admissionWindow(
-    kv,
-    prior,
-    { _tag: "settled", observer: times.first.observer, state },
-    since,
-    original,
+  if (claim && claim.recordedAt > through) return false;
+  const prior = switchJournal(kv, scope, through);
+  if (!prior || prior.acknowledged) return false;
+  if (!prior.applied) return generation === 0;
+  if (prior.applied.generation !== generation) return false;
+  // A legacy in-flight rollback can reuse the imported pilot label.
+  return (
+    kv.get("appliedAt") !== undefined ||
+    claim?.target.operation === prior.applied.operation ||
+    rollbackRecovery(kv, prior.applied) === undefined
   );
 }
 

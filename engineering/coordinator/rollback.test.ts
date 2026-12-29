@@ -8,9 +8,11 @@ import { bundleDigest } from "../../src/hosts/import-site.ts";
 import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance, manifestKey, matchesDesired, pointerKey } from "./desired.ts";
+import { Environment } from "./environment.ts";
 import { identities } from "./identity-fixture.ts";
 import {
   HistoryRow,
+  RollbackRecoveryReceipt,
   rollbackRecoveryKey,
   reconcileKey,
   RecoveryReceipt,
@@ -457,6 +459,19 @@ const rehearse = Effect.fnUntraced(function* (
         pending: restored,
       });
       const pending = yield* snapshot;
+      const active = yield* Schema.decodeUnknownEffect(
+        Environment.definition.state,
+      )(pending["state"]);
+      const wrongLive = {
+        ...pending,
+        state: { ...active, live: "d".repeat(64) },
+      };
+      yield* load(wrongLive);
+      yield* time(at + 3);
+      expect(
+        (yield* client.recovery(successor, "Reconcile", restored)).status,
+      ).toBe(409);
+      expect(yield* snapshot).toEqual(wrongLive);
       yield* load({ ...pending, ["Start:" + live.operation]: undefined });
       yield* host.restart;
       yield* time(at + 3);
@@ -484,6 +499,18 @@ const rehearse = Effect.fnUntraced(function* (
         [key]: { recordedAt: at },
       });
       const settled = yield* snapshot;
+      const claim = yield* Schema.decodeUnknownEffect(RollbackRecoveryReceipt)(
+        settled[key],
+      );
+      const early = { ...settled, [key]: { ...claim, recordedAt: 1 } };
+      yield* load(early);
+      yield* time(at + 4);
+      expect((yield* recover).status).toBe(409);
+      yield* time(at + 4);
+      expect(
+        (yield* client.recovery(successor, "Reconcile", restored)).status,
+      ).toBe(409);
+      expect(yield* snapshot).toEqual(early);
       const record = reconcileKey(restored);
       const ack = yield* Schema.decodeUnknownEffect(RecoveryReceipt)(
         settled[record],

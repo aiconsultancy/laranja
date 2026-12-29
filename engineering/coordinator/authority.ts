@@ -827,7 +827,7 @@ export function journalChronology(
   kv: Reader,
   original: typeof Pilot.Type,
   retained: State,
-  applied: typeof Target.Type,
+  applied: typeof Target.Type | null,
   appliedAt: number | undefined,
   now: number,
 ) {
@@ -835,6 +835,7 @@ export function journalChronology(
   let cancellations: PolicyUse[] = [];
   let refresh: PolicyUse | undefined;
   let restoreAfter = 0;
+  let settledAt = 0;
 
   function record(
     input: Change,
@@ -849,9 +850,19 @@ export function journalChronology(
       cancellations.push(...admission.steps);
       return true;
     }
+    // A takeover can precede a refresh, never the first settlement.
+    if (action._tag === "Rollback") {
+      const claim = rollbackRecovery(
+        kv,
+        { scope, operation, plan, generation: after.generation },
+        now,
+      );
+      if (claim === null || (claim && claim.recordedAt < settledAt))
+        return false;
+    }
     // Each reservation is checked in full at Cancel, Observe or finish.
     if (action._tag !== "Observe") return true;
-    if (appliedAt === undefined) return false;
+    if (!applied || appliedAt === undefined) return false;
     const target = { scope, operation, plan, generation };
     const latest = generation === applied.generation;
     const since = latest ? appliedAt : restoreAfter;
@@ -892,6 +903,7 @@ export function journalChronology(
     });
     cancellations = [];
     refresh = times.refresh;
+    settledAt = Math.max(first.observedAt, reconciled.at);
     restoreAfter = times.restoreAfter;
     return true;
   }
@@ -901,7 +913,7 @@ export function journalChronology(
     const admission = openWindow(kv, retained, through, original);
     if (!admission) return;
     const reconciled = acknowledged
-      ? reconciliation(kv, applied, through, now)
+      ? applied && reconciliation(kv, applied, through, now)
       : { steps: [] };
     if (!reconciled) return;
     windows.push({

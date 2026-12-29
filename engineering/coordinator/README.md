@@ -712,7 +712,14 @@ already serves the exact pending target and the desired pointer and
 manifest agree, the current executor can acknowledge that switch without
 a new dispatch. A new acknowledgement requires the exact pending dispatch
 record in SQLite, even if the provider and desired state already agree.
-If that record is missing, preserve the journal and reconcile the discrepancy
+Signed switch checks replay the ordered journal from the imported or empty
+seed and compare the retained live and rollback slots. A takeover claim
+must follow settlement of the prior release. A later refresh can follow
+the claim. Reconcile missing actions against the journal before retrying,
+even when Request or Approve remains available. Replay cost grows with
+history. Measure it on the target host before enabling delivery.
+
+If the pending record is missing, preserve the journal and reconcile the discrepancy
 independently. Never manufacture a pending record. When rollback stalls,
 check both the desired pointer and the manifest. After dispatch, neither
 can be recreated to complete the switch.

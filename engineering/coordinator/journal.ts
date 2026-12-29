@@ -147,6 +147,9 @@ export function executionEntry(
   if (
     authority !== undefined &&
     input.action._tag === action &&
+    (input.action._tag === "Start"
+      ? input.action.fresh
+      : input.action.artifactVerified) &&
     input.allowed &&
     receipt.result === "executing" &&
     receipt.operation === operation &&
@@ -289,9 +292,9 @@ export function linkedJournalEvidence(kv: JournalReader) {
 export function inspectJournal(
   kv: JournalReader,
   original: typeof State.Type,
-  source: typeof Target.Type,
+  source: typeof Target.Type | null,
   retained: typeof Environment.definition.state.Type,
-  applied: typeof Target.Type,
+  applied: typeof Target.Type | null,
   stages: Iterable<typeof State.Type>,
   chronological: (
     input: Change,
@@ -299,10 +302,12 @@ export function inspectJournal(
     after: typeof Environment.definition.state.Type,
   ) => boolean,
 ) {
+  const environment = source?.scope ?? retained.staticScope;
+  if (!environment) return;
   const count = kv.get("count");
   if (!Schema.is(counter)(count)) return;
   const seed = Schema.decodeOption(Environment.definition.state)(
-    snapshot(source.scope, original),
+    snapshot(environment, original),
     strict,
   );
   const bind = proofBindings(original, stages, retained);
@@ -328,7 +333,7 @@ export function inspectJournal(
     const { scope, operation, plan, generation, action } = input;
     if (
       !authority ||
-      scope !== source.scope ||
+      scope !== environment ||
       commandKey(input) !== key ||
       operation !== receipt.operation ||
       cancelled.has(operation) ||
@@ -352,9 +357,10 @@ export function inspectJournal(
     state = outcome.state;
   }
   if (position !== count || !sameState(state, retained)) return;
-  if (inFlight(state) && state.generation === applied.generation)
+  if (inFlight(state) && state.generation === applied?.generation)
     served = state;
-  if (!sameTarget(served, applied)) return;
+  if (served && applied ? !sameTarget(served, applied) : served !== applied)
+    return;
 
   // Every indexed row above is distinct. Equal cardinality rules out
   // orphan commands, including a completely unindexed cancellation.

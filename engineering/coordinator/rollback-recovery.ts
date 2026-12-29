@@ -12,7 +12,7 @@ import {
 import { Target } from "./delivery.ts";
 import { deliveryReady } from "./desired.ts";
 import { Environment } from "./environment.ts";
-import { afterPredecessor } from "./handover.ts";
+import { afterPredecessor, switchJournal } from "./handover.ts";
 import {
   executionEntry,
   reconcileKey,
@@ -127,6 +127,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     if (sameTarget(applied, target)) {
       const since = kv.get("appliedAt");
       if (
+        !switchJournal(kv, scope, checked)?.acknowledged ||
         !saved ||
         !Schema.is(Schema.Natural)(since) ||
         since > checked ||
