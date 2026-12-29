@@ -23,7 +23,7 @@ import {
   SelfBuilder,
   SelfManifest,
 } from "../src/hosts/self-build.ts";
-import { Revision } from "../src/preview-plan/index.ts";
+import { Revision, type SourceAlias } from "../src/preview-plan/index.ts";
 import { pin, source } from "./inputs-fixture.ts";
 import { execution as managed } from "./managed-fixture.ts";
 type Host = typeof IntegratedMain.Service;
@@ -41,7 +41,9 @@ const execution = {
   command: "integrated",
   image: "registry.example.org/checks@sha256:" + sha("suite"),
 };
-const fixture = Effect.gen(function* () {
+export const buildFor = Effect.fnUntraced(function* (
+  registered: typeof SourceAlias.Encoded,
+) {
   const directory = yield* Effect.acquireRelease(
     Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-main-"))),
     (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
@@ -89,7 +91,8 @@ const fixture = Effect.gen(function* () {
           ...pin,
           changeId,
           root: ".",
-          source: main,
+          scope: registered.scope,
+          source: registered,
           base,
           revision: head,
         },
@@ -148,6 +151,7 @@ const fixture = Effect.gen(function* () {
   });
   return { directory, compiled, merge, read, operator };
 });
+const fixture = buildFor(main);
 const green = { quality: "passed", "release-model": "passed" } as const;
 const first = Revision.make("b".repeat(40));
 const second = Revision.make("c".repeat(40));
