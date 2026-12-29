@@ -446,12 +446,15 @@ test.each([
               yield* host.restart;
               expect((yield* start(human)).status).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);
+              const retry = yield* Effect.flip(rollback);
+              expect(retry.phase).toBe("update");
               yield* recovery(saved);
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
               yield* host.restart;
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
+              expect((yield* confirm(backup)).status).toBe(409);
               expect((yield* start(human)).status).toBe(409);
               expect(checkpoints).toEqual([200]);
               expect(provider.mutations).toEqual([expectedMutation]);

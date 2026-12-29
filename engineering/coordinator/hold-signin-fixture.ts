@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
@@ -87,7 +88,20 @@ export const ownerLockout = Effect.fnUntraced(function* (
       read: true,
       servedVersion,
     });
-    const before = readdirSync(directory).sort();
+    const localRecords = () =>
+      readdirSync(directory, {
+        recursive: true,
+        encoding: "utf8",
+        withFileTypes: false,
+      })
+        .sort()
+        .map((name) => ({
+          name,
+          bytes: lstatSync(join(directory, name)).isDirectory()
+            ? null
+            : readFileSync(join(directory, name)),
+        }));
+    const before = localRecords();
     const mismatch = yield* Effect.flip(
       provider.run(
         "reconcile-rollback-self",
@@ -122,7 +136,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
     expect(provider.requests.filter(({ method }) => method !== "GET")).toEqual([
       { url: deploymentsUrl, method: "POST" },
     ]);
-    expect(readdirSync(directory).sort()).toEqual(before);
+    expect(localRecords()).toEqual(before);
     expect(readFileSync(plan)).toEqual(incident.planBytes);
 
     // Advance only the simulated browser and probe past the checkpoint.
@@ -169,7 +183,13 @@ export const ownerLockout = Effect.fnUntraced(function* (
       expect(yield* project(report)).toMatchObject({
         incident: "confirmed",
         nextAction: "verify-recovery",
-        recovery: { status: "unknown", receipt },
+        recovery: {
+          status: "unknown",
+          receipt,
+          reason: report
+            ? "recovery-probe-unconfirmed"
+            : "recovery-probe-unavailable",
+        },
       });
     }
     const identity = yield* observe(servedVersion);
