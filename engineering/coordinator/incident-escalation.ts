@@ -4,9 +4,15 @@ import { grantsFor, Principal, type verifier } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { State } from "../../src/release/index.ts";
-import { deny, openWindow } from "./authority.ts";
+import {
+  deny,
+  journalChronology,
+  type JournalWindow,
+  policyUse,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight, type Scope } from "./environment.ts";
+import { orderedPolicies } from "./handover-approval.ts";
 import {
   decisionKey,
   dispatchKey,
@@ -17,8 +23,9 @@ import {
 import { recoveryHoldKey } from "./host.ts";
 import { IncidentId, Subject, type Storage } from "./incident-journal.ts";
 import { Inbox, withNotice } from "./incident-notice.ts";
-import { reconcileKey } from "./journal.ts";
-import { Expiry, grant } from "./permissions.ts";
+import { inspectJournal, type JournalReader, reconcileKey } from "./journal.ts";
+import { matchesTarget } from "./migration.ts";
+import { Expiry, grant, possibleGrant, Rules } from "./permissions.ts";
 import { possibleSnapshot } from "./snapshot.ts";
 import { execution } from "./worker.ts";
 
@@ -37,8 +44,20 @@ const controlText = Schema.String.check(
   Schema.isMaxLength(65536),
   Schema.makeFilter((text) => new TextEncoder().encode(text).length <= 65536),
 );
-export const Escalation = Schema.Struct({
+// Independently retained rules and actual use times for the admission and
+// any cancelled predecessors, supplied by the fenced operator.
+const PolicyFact = Schema.Struct({
+  at: Timestamp,
+  policyVersion: Order.fields.policyVersion,
+  rules: Rules,
+});
+export const RetainedEscalation = Schema.Struct({
+  source: Target,
+  history: Schema.Array(PolicyFact),
   nomination: Nomination,
+});
+export const Escalation = Schema.Struct({
+  ...RetainedEscalation.fields,
   inbox: Inbox,
   policyVersion: Order.fields.policyVersion,
   order: controlText,
@@ -46,6 +65,7 @@ export const Escalation = Schema.Struct({
   stagedAt: Timestamp,
 });
 type Escalation = typeof Escalation.Type;
+type JournalStorage = Storage & { readonly kv: JournalReader };
 
 export const ApprovalReminder = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
@@ -60,7 +80,7 @@ export const ApprovalReminder = Schema.Struct({
 const strict = { onExcessProperty: "error" } as const;
 const decode = Schema.decodeUnknownOption(Escalation, strict);
 const same = Schema.toEquivalence(Escalation);
-const sameNomination = Schema.toEquivalence(Nomination);
+const sameRecord = Schema.toEquivalence(RetainedEscalation);
 const readHold = Schema.decodeUnknownOption(HoldRecord, strict);
 const sameHold = Schema.toEquivalence(HoldRecord);
 const readState = Schema.decodeUnknownOption(
@@ -73,34 +93,96 @@ const sameTarget = Schema.toEquivalence(Target);
 const orderText = Schema.encodeEffect(Schema.fromJsonString(Order));
 const consentText = Schema.encodeEffect(Schema.fromJsonString(Consent));
 
-// Limit this reader to an acknowledged switch awaiting observation. The
-// coordinator's open admission binds the executor and any rollback takeover.
-// A settled pointer needs a full journal replay under independent inspection.
-function appliedExecution(
-  kv: Storage["kv"],
-  { target, appliedAt }: typeof Inbox.Type.registration,
+const sameRules = Schema.toEquivalence(Rules);
+
+function corroborated(
+  { history, nomination, inbox }: Escalation,
+  window: JournalWindow,
 ) {
+  const { rules, target } = inbox.registration;
+  const { authority, recordedAt, actor } = nomination.primary.hold;
+  const versions = new Map([[authority.policyVersion, rules]]);
+  const steps = [...window.cancellations, ...window.admission];
+  if (steps.length !== history.length) return false;
+  let previous = 0;
+  for (const [index, use] of steps.entries()) {
+    const fact = history[index];
+    if (!fact || fact.policyVersion !== use.policyVersion) return false;
+    const { at, rules, policyVersion } = fact;
+    const seen = versions.get(policyVersion);
+    if (
+      at < previous ||
+      at < use.from ||
+      at > use.through ||
+      at > window.through ||
+      (seen && !sameRules(seen, rules)) ||
+      !use.grants.every((required) => possibleGrant(rules, required, at, at))
+    )
+      return false;
+    versions.set(policyVersion, rules);
+    previous = at;
+  }
+  const suffix = [
+    policyUse(authority, recordedAt, recordedAt, [
+      { action: "Rollback", principal: actor, target },
+    ]),
+  ];
+  return orderedPolicies({ prefix: [], windows: [window], suffix }, [], [], {
+    rules,
+    authority,
+  });
+}
+
+// Rebuild the first switch from the original pointer and ordered journal.
+// Acknowledgement must still precede observation and the signed hold.
+function appliedExecution(kv: JournalReader, snapshot: Escalation) {
+  const { source, inbox, nomination } = snapshot;
+  const { target, appliedAt } = inbox.registration;
   const state = readState(kv.get("state"));
   const applied = readTarget(kv.get("applied"));
   const original = readOriginal(kv.get("original"));
-  return (
-    Option.isSome(original) &&
-    original.value.generation + 1 === target.generation &&
-    Option.isSome(state) &&
-    Option.isSome(applied) &&
-    sameTarget(applied.value, target) &&
-    state.value.staticScope === target.scope &&
-    inFlight(state.value) &&
-    sameTarget(execution(state.value), target) &&
-    possibleSnapshot(original.value, state.value, target) &&
-    kv.get("dispatch") === true &&
-    kv.get("pending") === undefined &&
-    kv.get(reconcileKey(target)) === undefined &&
-    openWindow(kv, state.value, appliedAt, original.value) !== undefined
+  if (
+    Option.isNone(original) ||
+    source.scope !== target.scope ||
+    source.operation === target.operation ||
+    !matchesTarget(original.value, source) ||
+    original.value.generation + 1 !== target.generation ||
+    Option.isNone(state) ||
+    Option.isNone(applied) ||
+    !sameTarget(applied.value, target) ||
+    !inFlight(state.value) ||
+    !sameTarget(execution(state.value), target) ||
+    !possibleSnapshot(original.value, state.value, target) ||
+    kv.get("dispatch") !== true ||
+    kv.get("pending") !== undefined ||
+    kv.get(reconcileKey(target)) !== undefined
+  )
+    return false;
+  const chronology = journalChronology(
+    kv,
+    original.value,
+    state.value,
+    target,
+    appliedAt,
+    nomination.primary.hold.recordedAt,
   );
+  if (
+    !inspectJournal(
+      kv,
+      original.value,
+      source,
+      state.value,
+      target,
+      [original.value],
+      chronology.record,
+    )
+  )
+    return false;
+  const window = chronology.finish(true, false)?.windows[0];
+  return window !== undefined && corroborated(snapshot, window);
 }
 
-function pending({ kv }: Storage, snapshot: Escalation) {
+function pending({ kv }: JournalStorage, snapshot: Escalation) {
   const { nomination, inbox, policyVersion } = snapshot;
   const { primary, incident, team, backup } = nomination;
   const { hold } = primary;
@@ -109,7 +191,7 @@ function pending({ kv }: Storage, snapshot: Escalation) {
   return (
     Option.isSome(saved) &&
     sameHold(saved.value, hold) &&
-    appliedExecution(kv, inbox.registration) &&
+    appliedExecution(kv, snapshot) &&
     kv.get("appliedAt") === appliedAt &&
     kv.get(decisionKey) === undefined &&
     kv.get(dispatchKey) === undefined &&
@@ -159,9 +241,9 @@ function eligible(
 // Signed private pull. Resolve the host's immutable schedule and current
 // controls again inside the same transaction as the authenticated notice.
 export const missedApproval = Effect.fn("incident.missedApproval")(function* (
-  storage: Storage,
+  storage: JournalStorage,
   owner: typeof Scope.Type,
-  retained: typeof Nomination.Type,
+  retained: typeof RetainedEscalation.Type,
   current: () => unknown,
   verify: ReturnType<typeof verifier>,
   request: Request,
@@ -186,7 +268,7 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
     if (
       Option.isSome(latest) &&
       same(snapshot, latest.value) &&
-      sameNomination(retained, snapshot.nomination) &&
+      sameRecord(retained, snapshot) &&
       pending(storage, snapshot)
     )
       return snapshot.inbox;

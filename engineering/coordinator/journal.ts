@@ -204,7 +204,13 @@ export function records(
   return rows;
 }
 
-type JournalReader = Pick<SyncKvStorage, "get" | "list">;
+export interface JournalReader extends ExecutionReader {
+  list(options: {
+    prefix: string;
+    limit: number;
+    startAfter?: string;
+  }): Iterable<[string, unknown]>;
+}
 const sameState = Schema.toEquivalence(Environment.definition.state);
 
 // KV order is lexical (1, 10, 11, 2). Count real slots in fixed pages,

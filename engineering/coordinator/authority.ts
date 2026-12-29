@@ -650,7 +650,7 @@ function cancelledWindow(
   return window;
 }
 
-export function openWindow(
+function openWindow(
   kv: Reader,
   state: State,
   through: number,

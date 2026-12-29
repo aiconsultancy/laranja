@@ -62,6 +62,28 @@ export function storage(db: Database) {
   );
   return {
     kv: {
+      list({
+        prefix,
+        limit,
+        startAfter = "",
+      }: {
+        prefix: string;
+        limit: number;
+        startAfter?: string;
+      }) {
+        return db
+          .query<
+            { key: string; value: string },
+            [string, string, string, number]
+          >(
+            "SELECT key,value FROM kv WHERE substr(key,1,length(?))=? AND key>? ORDER BY key LIMIT ?",
+          )
+          .all(prefix, prefix, startAfter, limit)
+          .map(({ key, value }): [string, unknown] => [
+            key,
+            Option.getOrNull(parse(value)),
+          ]);
+      },
       get(key: string) {
         const row = read.get(key);
         return row ? Option.getOrNull(parse(row.value)) : undefined;

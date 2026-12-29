@@ -9,7 +9,11 @@ import { Change, Environment, Generation } from "./environment.ts";
 import { Consent, HoldRecord, Order } from "./hold-contract.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { authenticatedActor } from "./identity.ts";
-import { Escalation, missedApproval } from "./incident-escalation.ts";
+import {
+  Escalation,
+  missedApproval,
+  RetainedEscalation,
+} from "./incident-escalation.ts";
 import { owner } from "./incident-fixture.ts";
 import { setup } from "./incident-notice-fixture.ts";
 import { deliverIncidentNotice } from "./incident-notice.ts";
@@ -96,7 +100,41 @@ export const trial = Effect.fnUntraced(function* (
     approver: primary,
   });
   const replacement = Consent.make({ ...original, approver: backup });
+  const { target } = hold.order;
+  const priorPolicy = {
+    ...registration.rules,
+    policy: {
+      ...registration.rules.policy,
+      members: [
+        { team, principal: human },
+        { team: "review", principal: primary },
+      ],
+      grants: [
+        { team, production: "Admin", preview: "Admin" },
+        { team: "review", production: null, preview: "Developer" },
+      ] as const,
+      verifiers: [primary],
+    },
+  };
   const staged = yield* Schema.decodeEffect(Escalation)({
+    source: {
+      scope: owner,
+      operation: "deploy-r41",
+      generation: target.generation - 1,
+      plan: {
+        kind: "static",
+        id: hash("prior-plan"),
+        release: hash("R41"),
+        evidence: hash("prior"),
+      },
+    },
+    history: [
+      {
+        at: registration.appliedAt - 100,
+        policyVersion: "prior",
+        rules: priorPolicy,
+      },
+    ],
     nomination: {
       incident: inbox.id,
       primary: original,
@@ -112,7 +150,6 @@ export const trial = Effect.fnUntraced(function* (
     policyVersion,
     stagedAt: now + 2000,
   });
-  const { target } = hold.order;
   if (!target.plan.evidence) return yield* Effect.die("expected static target");
   const previous =
     mode === "rollback"
@@ -171,6 +208,10 @@ export const trial = Effect.fnUntraced(function* (
             approverGranted: true,
           },
   });
+  const authority = {
+    ...hold.authority,
+    policyVersion: Order.fields.policyVersion.make("prior"),
+  };
   const start = yield* Schema.encodeEffect(JournalEntry)({
     input,
     receipt: {
@@ -178,7 +219,7 @@ export const trial = Effect.fnUntraced(function* (
       generation: target.generation,
       result: "executing",
     },
-    authority: hold.authority,
+    authority,
   });
   const startKey = journalKey(input.action._tag, target.operation);
   const admission = {
@@ -208,7 +249,7 @@ export const trial = Effect.fnUntraced(function* (
       generation: prior.generation,
       result: "reserved",
     },
-    authority: hold.authority,
+    authority,
   };
   const approved = {
     input: {
@@ -221,10 +262,21 @@ export const trial = Effect.fnUntraced(function* (
       generation: prior.generation,
       result: "approved",
     },
-    authority: hold.authority,
+    authority,
   };
   store.transactionSync(() => {
     store.kv.put("original", prior);
+    const keys =
+      mode === "rollback"
+        ? [startKey]
+        : [
+            journalKey("Request", target.operation),
+            journalKey("Approve", target.operation),
+            startKey,
+          ];
+    store.kv.put("count", keys.length);
+    for (const [index, key] of keys.entries())
+      store.kv.put("order:" + (index + 1), key);
     if (mode !== "rollback") {
       store.kv.put(journalKey("Request", target.operation), requestEntry);
       store.kv.put(journalKey("Approve", target.operation), approved);
@@ -235,18 +287,18 @@ export const trial = Effect.fnUntraced(function* (
     store.kv.put(recoveryHoldKey, hold);
   });
   // Separate operator custody, independent of the current delivery controls.
-  const codec = Schema.fromJsonString(Escalation.fields.nomination);
+  const codec = Schema.fromJsonString(RetainedEscalation);
   const retained = yield* Schema.decodeEffect(codec)(
-    yield* Schema.encodeEffect(codec)(staged.nomination),
+    yield* Schema.encodeEffect(codec)(staged),
   );
   const login = yield* request(backup);
   const poll = (
     current: () => unknown = () => staged,
     source = store,
     actor: Request = login,
-    nomination = retained,
+    record = retained,
   ) =>
-    missedApproval(source, owner, nomination, current, verify, actor).pipe(
+    missedApproval(source, owner, record, current, verify, actor).pipe(
       Effect.provideService(Clock.Clock, clock),
     );
   const refuse = Effect.fnUntraced(function* (
@@ -262,7 +314,7 @@ export const trial = Effect.fnUntraced(function* (
         current,
         store,
         actor,
-        Schema.is(Escalation)(assignment) ? assignment.nomination : retained,
+        Schema.is(Escalation)(assignment) ? assignment : retained,
       ),
     );
     expect(response.status).toBe(403);
