@@ -8,7 +8,10 @@ import {
   Receipt,
   type State,
 } from "../release/index.ts";
-import { ProductionEnvironment as scope } from "./environment-scope.ts";
+import {
+  ProductionEnvironment as scope,
+  ServiceId,
+} from "./environment-scope.ts";
 import { PlatformRelease } from "./platform-evidence.ts";
 export const releaseServingByHeader = "X-Laranja-Release-Serving-By";
 export const ReleaseServingTime = Schema.Int.check(
@@ -65,6 +68,13 @@ const digest = Schema.NullOr(Receipt.fields.artifactDigest);
 export const EnvironmentView = Schema.Struct({
   scope,
   platform: Schema.optionalKey(PlatformRelease),
+  direct: Schema.optionalKey(
+    Schema.Struct({
+      tests: Schema.Literal("Not run"),
+      serviceId: ServiceId,
+      planId,
+    }),
+  ),
   generation: Generation,
   current: digest,
   previous: digest,

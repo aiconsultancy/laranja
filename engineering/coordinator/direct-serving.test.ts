@@ -6,10 +6,12 @@ import {
   DirectSiteBinding,
   directArchiveReader,
 } from "../../src/hosts/direct-site.ts";
+import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import gateway from "../../src/hosts/gateway.ts";
 import { inspectGeneration } from "../../src/hosts/site-probe.ts";
 import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { manifestKey } from "./desired.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { scope } from "./direct-folder-fixture.ts";
 import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
@@ -206,6 +208,9 @@ test(
       const submit = Schema.encodeEffect(Schema.fromJsonString(Report));
       const body = yield* submit(current);
       const callback = "/_direct-observe";
+      const read = (token: string, body = "{}") =>
+        send(token, body, "/_direct-view");
+      expect((yield* read(owner)).status).toBe(403);
       for (const token of [
         owner,
         reviewer,
@@ -244,8 +249,50 @@ test(
       ).toBe(409);
       expect((yield* send(owner, reserve)).status).toBe(409);
       expect((yield* send(runner, deliver, path)).status).toBe(403);
+      const decode = Schema.decodeEffect(
+        Schema.fromJsonString(EnvironmentView),
+      );
+      const overview = yield* read(owner);
+      expect(overview.status).toBe(200);
+      expect(overview.headers.get("Cache-Control")).toBe("no-store");
+      const view = yield* decode(yield* Effect.promise(() => overview.text()), {
+        onExcessProperty: "error",
+      });
+      expect(view).toMatchObject({
+        scope,
+        current: target.plan.release,
+        previous: null,
+        changeId: null,
+        candidate: null,
+        evidence: target.plan.evidence,
+        direct: {
+          tests: "Not run",
+          serviceId: binding.serviceId,
+          planId: target.plan.id,
+        },
+        actions: [],
+        health: "healthy",
+        observedAt: current.observedAt,
+        phase: "idle",
+      });
+      expect(view.history.map((row) => row.result)).toEqual([
+        "verified",
+        "executing",
+        "approved",
+        "reserved",
+      ]);
+      // The nominated preview reviewer has no production grant.
+      expect((yield* read(reviewer)).status).toBe(403);
+      for (const token of [runner, identity, yield* keys.token("user:unknown")])
+        expect((yield* read(token)).status).toBe(403);
+      expect((yield* read(owner, reserve)).status).toBe(400);
       expect(yield* inspect).toBe(settled);
       expect((yield* fetchSite(origin + "/")).status).toBe(200);
+      const restored = yield* runtime.bucket;
+      yield* Effect.promise(() => restored.delete(manifestKey(first)));
+      expect((yield* read(owner)).status).toBe(503);
+      expect(yield* responseBody).toBe(receipt);
+      expect(yield* inspect).toBe(settled);
     }),
   ),
   60000,

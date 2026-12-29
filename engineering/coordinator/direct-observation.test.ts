@@ -169,6 +169,35 @@ test.each([
             applied: first,
             state: { _tag: "idle", generation: 1, failed: true, live: null },
           });
+          const view = send(owner, "{}", "/_direct-view");
+          const check = Effect.fnUntraced(function* (health: string) {
+            const response = yield* view;
+            expect(response.status).toBe(200);
+            expect(
+              yield* Effect.promise<unknown>(() => response.json()),
+            ).toMatchObject({
+              observedAt,
+              health,
+              current: target.plan.release,
+              actions: [],
+              direct: { tests: "Not run" },
+            });
+          });
+          yield* check("unhealthy");
+          yield* command("late", String(observedAt + 30000));
+          const longer = yield* keys.token("user:owner", {
+            iat: Math.floor(observedAt / 1000) - 1,
+          });
+          const stale = yield* send(longer, "{}", "/_direct-view");
+          expect(stale.status).toBe(200);
+          expect(
+            yield* Effect.promise<unknown>(() => stale.json()),
+          ).toMatchObject({
+            health: "unknown",
+            observedAt,
+            direct: { tests: "Not run" },
+          });
+          expect(yield* inspect).toEqual(settled);
           // A new signed request can recover the old decision, even after
           // this sample would be too stale for a new observation.
           yield* command("late", String(observedAt + 30001));
@@ -195,6 +224,7 @@ test.each([
           ).toBe(409);
           yield* command("freeze");
           expect((yield* send(fresh, body, path)).status).toBe(403);
+          expect((yield* view).status).toBe(403);
           expect(yield* inspect).toEqual(settled);
           return;
         }

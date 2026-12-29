@@ -15,6 +15,7 @@ import {
 import { DirectExecution, executeDirect } from "./direct-execution.ts";
 import { observeDirect } from "./direct-observation.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
+import { directView } from "./direct-view.ts";
 import { Scope } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { journalKey } from "./journal.ts";
@@ -208,7 +209,9 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   const url = new URL(request.url);
   if (
-    !["/_direct", "/_direct-run", "/_direct-observe"].includes(url.pathname) ||
+    !["/_direct", "/_direct-run", "/_direct-observe", "/_direct-view"].includes(
+      url.pathname,
+    ) ||
     url.search
   )
     return deny(404);
@@ -216,6 +219,15 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   // The target grammar is ASCII. Refuse a stripped UTF-8 BOM too.
   if (raw.length !== Number(request.headers.get("content-length")))
     return failed();
+  if (url.pathname === "/_direct-view") {
+    if (raw !== "{}") return failed();
+    const at = kv.get("fixture:at");
+    const read = directView(ctx, bindings, request);
+    if (typeof at !== "number") return yield* read;
+    const fake = yield* TestClock.make();
+    yield* fake.setTime(at);
+    return yield* read.pipe(Effect.provideService(Clock.Clock, fake));
+  }
   const intent = yield* Schema.decodeEffect(codec)(raw, strict).pipe(
     Effect.mapError(failed),
   );
