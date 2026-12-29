@@ -12,7 +12,6 @@ import {
 import { Target } from "./delivery.ts";
 import { deliveryReady } from "./desired.ts";
 import { Environment } from "./environment.ts";
-import { afterPredecessor, switchJournal } from "./handover.ts";
 import {
   executionEntry,
   reconcileKey,
@@ -22,7 +21,12 @@ import {
   rollbackRecoveryKey,
   RollbackRecoveryReceipt,
 } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
+import {
+  afterPredecessor,
+  switchJournal,
+  checkWriter,
+  type TrustedBindings,
+} from "./migration.ts";
 import { grant } from "./permissions.ts";
 import { confirmed, deliver, execution } from "./worker.ts";
 
@@ -97,7 +101,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       if (
         kv.get(reconcileKey(target)) !== undefined ||
         !matchesRollbackClaim(kv, target, expected, now) ||
-        !afterPredecessor(kv, scope, generation, now, expected)
+        !afterPredecessor(kv, scope, generation, now, session, expected)
       )
         return yield* Effect.fail(deny(409));
       checked = now;
@@ -127,7 +131,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     if (sameTarget(applied, target)) {
       const since = kv.get("appliedAt");
       if (
-        !switchJournal(kv, scope, checked)?.acknowledged ||
+        !switchJournal(kv, scope, checked, session)?.acknowledged ||
         !saved ||
         !Schema.is(Schema.Natural)(since) ||
         since > checked ||
@@ -142,7 +146,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     }
     if (
       kv.get(reconcileKey(target)) !== undefined ||
-      !afterPredecessor(kv, scope, generation, checked, saved)
+      !afterPredecessor(kv, scope, generation, checked, session, saved)
     )
       return deny(409);
     const provider = yield* bindings.PROVIDER.read(scope);
@@ -169,7 +173,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
           kv.get(rollbackRecoveryKey(target)) !== undefined ||
           kv.get(reconcileKey(target)) !== undefined ||
           !Schema.is(Target)(latest) ||
-          !afterPredecessor(kv, scope, generation, checked) ||
+          !afterPredecessor(kv, scope, generation, checked, session) ||
           !sameTarget(latest, applied)
         )
           return deny(409);
@@ -202,7 +206,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
           yield* recheck;
         }),
         acknowledgementTime: () =>
-          afterPredecessor(kv, scope, generation, checked, receipt) &&
+          afterPredecessor(kv, scope, generation, checked, session, receipt) &&
           matchesRollbackClaim(kv, target, receipt, checked)
             ? commitTime()
             : deny(409),

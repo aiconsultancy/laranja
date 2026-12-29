@@ -13,7 +13,6 @@ import {
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, Generation, inFlight } from "./environment.ts";
-import { afterPredecessor, switchJournal } from "./handover.ts";
 import {
   RecoveryReceipt,
   matchesRollbackClaim,
@@ -22,7 +21,12 @@ import {
   rollbackRecovery,
   started,
 } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
+import {
+  afterPredecessor,
+  switchJournal,
+  checkWriter,
+  type TrustedBindings,
+} from "./migration.ts";
 import { confirmed, execution } from "./worker.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
@@ -98,7 +102,7 @@ export const reconcile = Effect.fnUntraced(function* (
   const key = reconcileKey(target);
   const clock = yield* Clock.Clock;
   const before = clock.currentTimeMillisUnsafe();
-  if (!switchJournal(kv, scope, before)) return deny(409);
+  if (!switchJournal(kv, scope, before, session)) return deny(409);
   const saved = kv.get(key);
   if (saved !== undefined) {
     if (
@@ -128,6 +132,7 @@ export const reconcile = Effect.fnUntraced(function* (
             scope,
             Generation.make(target.generation - 1),
             checked,
+            session,
             recovery,
           )) ||
         (latest.applied && latest.since !== ack.since) ||

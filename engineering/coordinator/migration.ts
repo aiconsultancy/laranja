@@ -9,7 +9,7 @@ import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { deny, policyUse } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { inFlight, Scope } from "./environment.ts";
+import { inFlight, Scope, type Generation } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
@@ -42,6 +42,8 @@ import {
   readyToFence,
   savedHandover,
   transitionReceipts,
+  transitionChain,
+  switchTimeline,
   inspectTransfer,
   matchesImport,
   matchesTarget,
@@ -51,7 +53,12 @@ import {
   sameInstruction,
   decodeSource,
 } from "./handover.ts";
-import { hasJournal, recoveryHoldKey } from "./journal.ts";
+import {
+  hasJournal,
+  recoveryHoldKey,
+  rollbackRecovery,
+  type RollbackRecoveryReceipt,
+} from "./journal.ts";
 import { verifyPilot } from "./proof.ts";
 import {
   confirmReopening,
@@ -150,9 +157,12 @@ export const checkWriter = Effect.fnUntraced(function* (
     request.headers.get("X-Laranja-Epoch"),
   );
   const source = readSource(kv);
+  const chain = transitionChain(kv, scope);
   if (
+    !chain ||
     bindings.HANDOVER !== scope ||
     !source ||
+    !sameInstruction(source.instruction, chain.instruction) ||
     Option.isNone(epoch) ||
     !permits(kv, { scope, epoch: epoch.value, writer: "coordinator" })
   )
@@ -161,6 +171,51 @@ export const checkWriter = Effect.fnUntraced(function* (
   if ((yield* readPilot(bindings.STORE, fenceMaxSize)).text !== expected)
     return yield* Effect.fail(conflict());
 });
+
+export function switchJournal(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+  through: number,
+  policy: PolicySnapshot,
+) {
+  const result = switchTimeline(kv, scope, through);
+  if (
+    result &&
+    orderedPolicies(
+      {
+        prefix: [],
+        windows: result.windows,
+        suffix: [policyUse(policy.authority, through)],
+      },
+      [],
+      [],
+      policy,
+    )
+  )
+    return result;
+  return undefined;
+}
+
+export function afterPredecessor(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+  generation: typeof Generation.Type,
+  through: number,
+  policy: PolicySnapshot,
+  claim?: typeof RollbackRecoveryReceipt.Type,
+) {
+  if (claim && claim.recordedAt > through) return false;
+  const prior = switchJournal(kv, scope, through, policy);
+  if (!prior || prior.acknowledged) return false;
+  if (!prior.applied) return generation === 0;
+  if (prior.applied.generation !== generation) return false;
+  // A legacy in-flight rollback can reuse the imported pilot label.
+  return (
+    kv.get("appliedAt") !== undefined ||
+    claim?.target.operation === prior.applied.operation ||
+    rollbackRecovery(kv, prior.applied) === undefined
+  );
+}
 
 export { matchesTarget } from "./handover.ts";
 

@@ -33,7 +33,6 @@ import {
   rollbackPlan,
   Scope,
 } from "./environment.ts";
-import { afterPredecessor } from "./handover.ts";
 import { authenticatedActor } from "./identity.ts";
 import {
   Authority,
@@ -45,6 +44,7 @@ import {
   started,
 } from "./journal.ts";
 import {
+  afterPredecessor,
   canSeed,
   checkWriter,
   importedOperations,
@@ -400,7 +400,11 @@ const options = Effect.fnUntraced(function* (
     if (promotion) yield* propose("Request", promotion).pipe(Effect.ignore);
     const recovery = rollbackPlan(state);
     const rollback = recovery && next(recovery);
-    if (rollback && observed && afterPredecessor(kv, scope, generation, now)) {
+    if (
+      rollback &&
+      observed &&
+      afterPredecessor(kv, scope, generation, now, who)
+    ) {
       if (
         !(yield* canPrepareDelivery(bindings.STORE, rollback, observed).pipe(
           Effect.orElseSucceed(() => false),
@@ -422,7 +426,7 @@ const options = Effect.fnUntraced(function* (
     if (
       state.executor === principal &&
       !applied &&
-      afterPredecessor(kv, scope, target.generation, now) &&
+      afterPredecessor(kv, scope, target.generation, now, who) &&
       kv.get(reconcileKey(execution(state))) === undefined &&
       started(kv, execution(state), state.executor) &&
       rollbackRecovery(kv, execution(state)) === undefined

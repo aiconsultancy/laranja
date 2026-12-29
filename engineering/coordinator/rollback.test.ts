@@ -12,6 +12,7 @@ import { Environment } from "./environment.ts";
 import { identities } from "./identity-fixture.ts";
 import {
   HistoryRow,
+  JournalEntry,
   RollbackRecoveryReceipt,
   rollbackRecoveryKey,
   reconcileKey,
@@ -462,6 +463,23 @@ const rehearse = Effect.fnUntraced(function* (
       const active = yield* Schema.decodeUnknownEffect(
         Environment.definition.state,
       )(pending["state"]);
+      const observedKey = "Observe:" + live.operation;
+      const observation = yield* Schema.decodeUnknownEffect(JournalEntry)(
+        pending[observedKey],
+      );
+      const reordered = {
+        ...pending,
+        [observedKey]: {
+          ...observation,
+          authority: { ...observation.authority, policyVersion: "intervening" },
+        },
+      };
+      yield* load(reordered);
+      yield* time(at + 3);
+      expect(
+        (yield* client.recovery(successor, "Reconcile", restored)).status,
+      ).toBe(409);
+      expect(yield* snapshot).toEqual(reordered);
       const wrongLive = {
         ...pending,
         state: { ...active, live: "d".repeat(64) },

@@ -962,6 +962,7 @@ export function signedObservation(
   const recovery = rollbackRecovery(kv, target, since);
   if (
     !accepted ||
+    !reconciliation(kv, target, since, now) ||
     recovery === null ||
     recovery?.operator === report.observer ||
     accepted.observer !== report.observer ||
@@ -1004,6 +1005,7 @@ export const observation = Effect.fnUntraced(function* (
   ).pipe(Effect.mapError(refused));
   const now = yield* current(bucket, session);
   if (
+    !reconciliation(kv, target, since, now) ||
     report.observer !== principal ||
     !sameTarget(report.target, target) ||
     report.observedAt < since ||

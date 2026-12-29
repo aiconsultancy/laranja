@@ -305,6 +305,33 @@ test.each(["Request", "Approve", "Start", "view"] as const)(
 );
 
 test(
+  "a missing Activate receipt cannot be replaced by an active fence",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* activateSite(site, host);
+        const { storage } = yield* site.snapshot;
+        expect(storage["handover:receipt:2"]).toBeDefined();
+        yield* site.loadSnapshot({
+          ...storage,
+          "handover:receipt:2": undefined,
+        });
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        const response = yield* site.candidate.post(
+          operator,
+          { action: "Request", target: site.candidate.target },
+          scope,
+          "3",
+        );
+        expect(response.status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+      }),
+    ),
+  30000,
+);
+
+test(
   "an imported coordinator refuses a changed pilot fence during Request proof",
   () =>
     drill((site, host) =>
@@ -577,6 +604,34 @@ test.each(["Cancel", "Observe", "refresh"])(
               .request(scope, new Request("https://coordinator.test/"))
               .pipe(Effect.flatMap(success));
             const before = yield* inspect;
+            if (!cancel) {
+              const rows = yield* Schema.decodeUnknownEffect(
+                Schema.Record(Schema.String, Schema.Unknown),
+              )(before);
+              const load = Effect.fnUntraced(function* (value: unknown) {
+                const response = yield* host.request(
+                  scope,
+                  new Request("https://coordinator.test/fixture-snapshot", {
+                    method: "PUT",
+                    body: yield* json(value),
+                  }),
+                );
+                expect(response.status).toBe(200);
+              });
+              const invalid = {
+                ...rows,
+                ["recovery:reconcile:" + target.operation]: {
+                  target,
+                  operator,
+                  acknowledgedAt: observedAt,
+                  authority: { expires: observedAt, policyVersion: "expired" },
+                },
+              };
+              yield* load(invalid);
+              expect(yield* signed()).toBe(409);
+              expect(yield* inspect).toEqual(invalid);
+              yield* load(rows);
+            }
             const advance = (at: number) =>
               client.put(scope + "/fixture-time", { phase: "commit", at });
             yield* advance(at);

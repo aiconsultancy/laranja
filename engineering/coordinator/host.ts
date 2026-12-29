@@ -21,10 +21,11 @@ import { Target } from "./delivery.ts";
 import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { approveOrder } from "./handover-approval.ts";
-import { afterPredecessor, switchJournal } from "./handover.ts";
 import { history } from "./history.ts";
 import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
 import {
+  afterPredecessor,
+  switchJournal,
   canSeed,
   checkWriter,
   handoverReceipt,
@@ -75,7 +76,7 @@ const command = Effect.fnUntraced(function* (
     // independently, including a retry after the desired pointer advanced.
     const clock = yield* Clock.Clock;
     let checked = yield* current(control, session);
-    if (!switchJournal(kv, target.scope, checked)) return deny(409);
+    if (!switchJournal(kv, target.scope, checked, session)) return deny(409);
     const recheck = Effect.gen(function* () {
       yield* writer;
       const { now } =
@@ -89,7 +90,7 @@ const command = Effect.fnUntraced(function* (
             )
           : yield* checkRelease(kv, control, bindings.STORE, session, writer);
       if (!(checked <= now)) return yield* Effect.fail(deny());
-      if (!afterPredecessor(kv, target.scope, target.generation, now))
+      if (!afterPredecessor(kv, target.scope, target.generation, now, session))
         return yield* Effect.fail(deny(409));
       checked = now;
     });
@@ -109,7 +110,13 @@ const command = Effect.fnUntraced(function* (
           });
         }),
         acknowledgementTime: () =>
-          afterPredecessor(kv, target.scope, target.generation, checked)
+          afterPredecessor(
+            kv,
+            target.scope,
+            target.generation,
+            checked,
+            session,
+          )
             ? authorityTime(session, clock.currentTimeMillisUnsafe(), checked)
             : deny(409),
       },
@@ -132,6 +139,7 @@ const command = Effect.fnUntraced(function* (
         target.scope,
         target.generation,
         yield* Clock.currentTimeMillis,
+        session,
       ) ||
       !(yield* canPrepareDelivery(bindings.STORE, target, applied)) ||
       !sameTarget((yield* bindings.PROVIDER.read(target.scope)).target, applied)

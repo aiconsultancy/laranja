@@ -12,8 +12,6 @@ import {
 } from "./environment.ts";
 import { Epoch } from "./handover-order.ts";
 import {
-  type RollbackRecoveryReceipt,
-  rollbackRecovery,
   inspectJournal,
   reconcileKey,
   linkedJournalEvidence,
@@ -271,7 +269,7 @@ function activeState(
 
 // Four slots at most. Fetch a fifth to catch truncation and account for
 // every key, including gaps and orphan receipts outside the legal range.
-export function transitionReceipts(
+export function transitionChain(
   kv: InspectionStore,
   expectedScope: typeof Scope.Type,
 ) {
@@ -313,6 +311,17 @@ export function transitionReceipts(
   }
   if (slots.size !== receipts.length + 1 || !sameFence(previous, current))
     return undefined;
+  return { instruction: start.instruction, receipts, current };
+}
+
+export function transitionReceipts(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+) {
+  const chain = transitionChain(kv, scope);
+  if (!chain) return;
+  const { instruction, receipts, current } = chain;
+  const original = instruction.original;
   const coordinator = Option.getOrUndefined(
     decodeCoordinator({
       state: kv.get("state"),
@@ -333,7 +342,7 @@ export function transitionReceipts(
     const pointer = idlePointer(kv, scope);
     if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
   }
-  return { instruction: start.instruction, receipts, ...coordinator };
+  return { instruction, receipts, ...coordinator };
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.
@@ -485,7 +494,7 @@ const decodeModel = Schema.decodeUnknownOption(model, {
 
 // Rebuild both the live and rollback slots. A matching last execution
 // alone cannot establish what an observation would move into rollback.
-export function switchJournal(
+export function switchTimeline(
   kv: InspectionStore,
   scope: typeof Scope.Type,
   through: number,
@@ -550,32 +559,13 @@ export function switchJournal(
     source ? [original] : [],
     chronology.record,
   );
-  if (
-    !journal ||
-    !chronology.finish(acknowledged, kv.get("pending") !== undefined)
-  )
-    return;
-  return { applied, acknowledged };
-}
-
-export function afterPredecessor(
-  kv: InspectionStore,
-  scope: typeof Scope.Type,
-  generation: typeof Generation.Type,
-  through: number,
-  claim?: typeof RollbackRecoveryReceipt.Type,
-) {
-  if (claim && claim.recordedAt > through) return false;
-  const prior = switchJournal(kv, scope, through);
-  if (!prior || prior.acknowledged) return false;
-  if (!prior.applied) return generation === 0;
-  if (prior.applied.generation !== generation) return false;
-  // A legacy in-flight rollback can reuse the imported pilot label.
-  return (
-    kv.get("appliedAt") !== undefined ||
-    claim?.target.operation === prior.applied.operation ||
-    rollbackRecovery(kv, prior.applied) === undefined
+  if (!journal) return;
+  const times = chronology.finish(
+    acknowledged,
+    kv.get("pending") !== undefined,
   );
+  if (times) return { applied, acknowledged, windows: times.windows };
+  return undefined;
 }
 
 export function matchesTarget(
