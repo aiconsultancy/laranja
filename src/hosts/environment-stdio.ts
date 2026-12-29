@@ -138,6 +138,7 @@ function parse(text: string) {
 const gatewayReply = Effect.fnUntraced(function* (
   response: Response,
   requestId: Id,
+  stop: () => void,
 ) {
   const { body } = response;
   if (!body) return yield* failed();
@@ -146,7 +147,10 @@ const gatewayReply = Effect.fnUntraced(function* (
   yield* Stream.runForEach(
     Stream.fromReadableStream({
       evaluate: () => body,
-      onError: failed,
+      onError: () => {
+        stop();
+        return failed();
+      },
     }),
     (part) => {
       if (part.length > limit - length) return Effect.fail(failed());
@@ -154,6 +158,11 @@ const gatewayReply = Effect.fnUntraced(function* (
       length += part.length;
       return Effect.void;
     },
+  ).pipe(
+    Effect.catchDefect(() => {
+      stop();
+      return Effect.fail(failed());
+    }),
   );
   const raw = parse(yield* parseBytes(bytes.subarray(0, length)));
   if (Option.isNone(raw)) return yield* failed();
@@ -287,11 +296,14 @@ const exchange = Effect.fnUntraced(function* (
     if (body)
       yield* Effect.tryPromise({
         try: () => body.cancel(),
-        catch: failed,
+        catch: () => {
+          revoke();
+          return failed();
+        },
       }).pipe(Effect.uninterruptible);
     return refused ? denied : unavailable;
   }
-  const reply = yield* gatewayReply(response, requestId);
+  const reply = yield* gatewayReply(response, requestId, revoke);
   if ("error" in reply) {
     switch (reply.error.code) {
       case -32003:

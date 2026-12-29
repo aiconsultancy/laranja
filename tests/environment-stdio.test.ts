@@ -623,6 +623,7 @@ test("capacity timeout ends a session without publishing the waiting frame", () 
 for (const mode of [
   "stall-body",
   "stall-error",
+  "stall-staging",
   "discard-body",
   "slow-discard",
 ]) {
@@ -666,3 +667,27 @@ test("tool discovery rejects duplicate or incomplete local definitions", () =>
       }
     }),
   ));
+
+test.each([200, 503])(
+  "an errored response cannot allow another gateway call (%i)",
+  (status) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const { calls, output } = yield* client(
+          () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.error(new Error("private-token"));
+                },
+              }),
+              { status, headers: { "content-type": "application/json" } },
+            ),
+        );
+        expect(calls).toHaveLength(2);
+        expect(output.slice(2)).toHaveLength(2);
+        for (const result of output.slice(2))
+          expect(result).toMatchObject({ error: { code: -32003 } });
+      }),
+    ),
+);

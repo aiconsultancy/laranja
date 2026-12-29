@@ -124,18 +124,17 @@ const rehearsal = Effect.gen(function* () {
       }
       if (!cancelled) return new Response(null, { status: 403 });
     }
-    if (mode === "stall") {
+    if (mode === "stall" || mode === "stall-staging") {
       if (!stalled) {
         stalled = true;
+        if (mode === "stall-staging") await Bun.sleep(460);
         return new Promise<Response>((resolve) => {
-          request.signal.addEventListener(
-            "abort",
-            () => {
-              cancelled = true;
-              resolve(new Response(null, { status: 503 }));
-            },
-            { once: true },
-          );
+          const abort = () => {
+            cancelled = true;
+            resolve(new Response(null, { status: 503 }));
+          };
+          if (request.signal.aborted) abort();
+          else request.signal.addEventListener("abort", abort, { once: true });
         });
       }
       if (!cancelled) return new Response(null, { status: 409 });
