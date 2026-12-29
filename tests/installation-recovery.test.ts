@@ -375,7 +375,7 @@ test.each([
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
-test("retiring the provisioner separates the first recovery receipt from a later updater approval", () =>
+test("retiring the provisioner separates the first recovery receipt from a later independent operator approval", () =>
   Effect.gen(function* () {
     using db = fresh();
     const {

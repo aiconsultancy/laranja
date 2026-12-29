@@ -20,6 +20,7 @@ import { scope, type setup } from "./installation-roles-fixture.ts";
 import { trackedAccess } from "./site-fixture.ts";
 
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+// Start from the original setup epoch and clock, before either advances.
 export const retireProvisioner = Effect.fnUntraced(function* (
   instance: Effect.Success<ReturnType<typeof setup>>,
   steps = 1,
