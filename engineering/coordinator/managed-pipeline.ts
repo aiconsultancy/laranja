@@ -19,6 +19,7 @@ import {
   PlanError,
 } from "../../src/preview-plan/index.ts";
 import { recoveryClock } from "./hold-clock.ts";
+import { renderPipeline } from "./pipeline-page.ts";
 
 const { installationId, serviceId } = ManagedTestSetup.fields;
 const Destination = Schema.Struct({
@@ -51,9 +52,13 @@ interface PipelineHost {
     actor: typeof Principal.Type,
     destination: typeof Destination.Type,
   ) => boolean;
-  readonly reader: (
-    actor: typeof Principal.Type,
-  ) => Omit<HistoryReader, "current">;
+  readonly reader: (actor: typeof Principal.Type) => Omit<
+    HistoryReader,
+    "current"
+  > & {
+    // Proof of a timeout does not confer permission to reveal its details.
+    readonly canDiscloseTimeout?: HistoryReader["verifiedTimeout"];
+  };
 }
 
 const strict = { onExcessProperty: "error" } as const;
@@ -66,12 +71,11 @@ const unavailable = () => PlanError.make({ phase: "store" });
 
 const attempt = Effect.fnUntraced(function* (
   db: DatabaseSync,
-  host: PipelineHost,
-  principal: typeof Principal.Type,
+  reader: ReturnType<PipelineHost["reader"]>,
   setup: typeof ManagedTestSetup.Type,
   current: () => boolean,
+  page: boolean,
 ) {
-  const reader = host.reader(principal);
   const history = yield* readManagedTestHistory(db, {
     ...reader,
     current: Effect.succeed(setup),
@@ -88,6 +92,7 @@ const attempt = Effect.fnUntraced(function* (
       error.phase === "grant" || !current() ? denied() : unavailable(),
     ),
   );
+  if (page) return yield* renderPipeline(history);
   const bytes = yield* Schema.encodeEffect(
     Schema.fromJsonString(ManagedTestHistory),
   )(history).pipe(Effect.mapError(unavailable));
@@ -111,11 +116,12 @@ const readAttempt = Effect.fn("pipeline.read")(
     });
     const { policy, destination, setup } = snapshot;
     const { origin, pin } = destination;
+    const page = request.url === origin + "/pipeline/view";
     if (
       request.signal.aborted ||
       request.method !== "GET" ||
       request.body !== null ||
-      request.url !== origin + "/pipeline" ||
+      (!page && request.url !== origin + "/pipeline") ||
       setup.installationId !== destination.installationId ||
       setup.serviceId !== destination.serviceId ||
       !samePin(setup.registration.pin, pin) ||
@@ -164,14 +170,52 @@ const readAttempt = Effect.fn("pipeline.read")(
     if (!current()) return yield* denied();
     // Hold both data and history-dependent errors until the cancellation
     // listener has been released and the same grant is checked again.
-    const outcome = yield* attempt(
-      db,
-      host,
-      actor.principal,
-      setup,
-      current,
-    ).pipe(Effect.exit);
-    return { outcome, current };
+    // A read selects one key, one attempt and at most one timeout. Recheck
+    // their grants after rendering and listener cleanup, even on failure.
+    let originAllowed = () => true;
+    let attemptAllowed = () => true;
+    let timeoutAllowed = () => true;
+    const outcome = yield* Effect.suspend(() => {
+      const reader = host.reader(actor.principal);
+      return attempt(
+        db,
+        {
+          ...reader,
+          verifiedTimeout(candidate, timeout) {
+            timeoutAllowed = () =>
+              reader.canDiscloseTimeout?.(candidate, timeout) === true;
+            return (
+              current() &&
+              timeoutAllowed() &&
+              reader.verifiedTimeout?.(candidate, timeout) === true &&
+              timeoutAllowed() &&
+              current()
+            );
+          },
+          eligible(candidate, entry) {
+            attemptAllowed = () => reader.eligible(candidate, entry) === true;
+            return attemptAllowed();
+          },
+          authorizedHistory(candidate, key) {
+            originAllowed = () =>
+              reader.authorizedHistory(candidate, key) === true;
+            return originAllowed();
+          },
+        },
+        setup,
+        current,
+        page,
+      );
+    }).pipe(Effect.exit);
+    return {
+      outcome,
+      current: () =>
+        current() &&
+        originAllowed() &&
+        attemptAllowed() &&
+        timeoutAllowed() &&
+        current(),
+    };
   },
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );
