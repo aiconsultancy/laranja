@@ -308,6 +308,13 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
 
 export class TrustedHost extends Host {
   override fetch(request: Request) {
+    // The test gateway gets the same private serving lookup as selected sites.
+    // Forward no other method or path to the general coordinator.
+    if (
+      request.method === "POST" &&
+      request.url === "https://coordinator.invalid/_serving"
+    )
+      return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
       Effect.runPromise(
         run(this, request).pipe(
