@@ -361,19 +361,20 @@ const handleRecovery = Effect.fnUntraced(function* (
     )
       return deny(409);
     const appliedAt = kv.get("appliedAt");
-    if (
-      !Schema.is(Timestamp)(appliedAt) ||
-      appliedAt > recordedAt ||
-      kv.get(heldApplicationTime) !== undefined
-    )
-      return deny(409);
-    // Keep this coordinator-only checkpoint outside the signed wire format.
-    kv.put(heldApplicationTime, appliedAt);
+    // Never make the emergency stop depend on observation metadata.
+    // An absent or uncertain checkpoint cannot support reconciliation.
+    const checkpoint =
+      Schema.is(Timestamp)(appliedAt) &&
+      appliedAt <= recordedAt &&
+      kv.get(heldApplicationTime) === undefined
+        ? appliedAt
+        : null;
+    kv.put(heldApplicationTime, checkpoint);
     const record = HoldRecord.make({ order, actor, authority, recordedAt });
     kv.put(recoveryHoldKey, record);
     const result = read(kv.get(recoveryHoldKey));
     if (
-      kv.get(heldApplicationTime) !== appliedAt ||
+      kv.get(heldApplicationTime) !== checkpoint ||
       Option.isNone(result) ||
       !Schema.toEquivalence(HoldRecord)(record, result.value)
     )

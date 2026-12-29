@@ -249,6 +249,8 @@ function checkTransaction(
   saved.set("appliedAt", appliedAt - 1);
   expect(record(recordedAt)).toBe(409);
   saved.set("appliedAt", appliedAt);
+  saved.set(heldApplicationTime, null);
+  expect(record(recordedAt)).toBe(409);
   saved.delete(heldApplicationTime);
   expect(record(recordedAt)).toBe(409);
   saved.set(heldApplicationTime, appliedAt);

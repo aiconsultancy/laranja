@@ -21,7 +21,7 @@ import {
   scope,
 } from "./signed-fixture.ts";
 
-test.each(["pending", "healthy", "failed", "reserved", "approved"])(
+test.each(["pending", "healthy", "failed", "reserved", "approved", "untimed"])(
   "the signed environment retains a write hold without the gateway (observation %s)",
   (phase) =>
     Effect.runPromise(
@@ -114,7 +114,11 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
                 yield* stage(alternate);
                 expect((yield* hold(alternate, operator)).status).toBe(403);
               }
-              if (phase === "reserved" || phase === "approved") {
+              if (
+                phase === "reserved" ||
+                phase === "approved" ||
+                phase === "untimed"
+              ) {
                 const successor = yield* access(
                   host,
                   keys,
@@ -236,7 +240,7 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
             }),
           keys.jwks,
           undefined,
-          "hold",
+          phase === "untimed" ? "untimed-hold" : "hold",
         );
       }),
     ),
