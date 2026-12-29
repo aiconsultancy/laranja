@@ -149,8 +149,8 @@ function savedExpiry(
   return original.expires;
 }
 
-// Approval's guard checks the signed Request. For a delayed Request,
-// check the later approval too, without renewing either decision.
+// Approval's guard checks the signed Request. A delayed Request must
+// still be within both original sessions, even with a fresh login.
 function deadline(
   kv: SyncKvStorage,
   state: State,
@@ -161,15 +161,17 @@ function deadline(
     (state._tag === "reserved" && command.action._tag === "Approve")
   )
     return authority.expires;
-  if (state._tag === "approved" && command.action._tag === "Request") {
-    const approval = Change.make({
-      ...command,
-      actor: state.approver,
-      action: { _tag: "Approve", fresh: true },
-    });
-    if (!savedExpiry(kv, approval, authority)) return;
-  }
-  return savedExpiry(kv, command, authority);
+  const saved = savedExpiry(kv, command, authority);
+  if (!saved || state._tag !== "approved" || command.action._tag !== "Request")
+    return saved;
+  const approval = Change.make({
+    ...command,
+    actor: state.approver,
+    action: { _tag: "Approve", fresh: true },
+  });
+  const approved = savedExpiry(kv, approval, authority);
+  if (!approved) return;
+  return saved < approved ? saved : approved;
 }
 
 function admit(

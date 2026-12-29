@@ -29,6 +29,7 @@ const fixture = Effect.fnUntraced(function* (
   runtime: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
   reviewerOffset: number = 10,
+  initialStatus: 201 | 409 = 201,
 ) {
   const expiry = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 35;
   const owner = yield* keys.token("user:owner", { exp: expiry });
@@ -51,6 +52,7 @@ const fixture = Effect.fnUntraced(function* (
   const install = Effect.fnUntraced(function* (
     current: typeof DirectRegistration.Encoded = registration,
     beforeAdmission?: unknown,
+    status: number = 200,
   ) {
     const control = yield* runtime.control;
     const staged = yield* json({ registration: current, beforeAdmission });
@@ -59,9 +61,9 @@ const fixture = Effect.fnUntraced(function* (
       scope,
       new Request("https://fixture.invalid/install", { method: "POST" }),
     );
-    expect([200, 201]).toContain(reply.status);
+    expect(reply.status).toBe(status);
   });
-  yield* install();
+  yield* install(registration, undefined, initialStatus);
   const inspect = Effect.gen(function* () {
     const reply = yield* runtime.request(
       scope,
@@ -202,6 +204,10 @@ test(
         _tag: "Advance",
         until: (expiry - 5) * 1000,
       });
+      yield* runtime.restart;
+      expect(
+        (yield* send(yield* keys.token("user:owner"), reserve)).status,
+      ).toBe(403);
       expect(
         (yield* send(yield* keys.token("user:check"), approve)).status,
       ).toBe(403);
@@ -423,6 +429,9 @@ test(
         "Approve:other",
         "original",
         "appliedAt",
+        "pending",
+        "applied",
+        "refresh:other",
         "handover:receipt:1",
       ]);
       expect((yield* send(owner, reserve)).status).toBe(200);
@@ -442,6 +451,90 @@ test(
       yield* refuse(owner, reserve, ["Approve:ship"], 403);
       yield* refuse(reviewer, approve, ["admit:other", "order:2"]);
       expect((yield* send(owner, reserve)).status).toBe(200);
+    }),
+  ),
+  30000,
+);
+
+test(
+  "first installation preserves orphaned coordinator records across restart",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const inspect = Effect.gen(function* () {
+        const response = yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/inspect"),
+        );
+        return yield* Effect.promise<unknown>(() => response.json());
+      });
+      const fault = yield* runtime.request(
+        scope,
+        new Request("https://fixture.invalid/orphans", { method: "POST" }),
+      );
+      expect(fault.status).toBe(200);
+      const prior = { count: 3, dispatch: true, applied: "prior", held: false };
+      expect(yield* inspect).toEqual(prior);
+      const { install } = yield* fixture(runtime, keys, 10, 409);
+      yield* runtime.restart;
+      expect(yield* inspect).toEqual(prior);
+      yield* install(undefined, undefined, 409);
+      expect(yield* inspect).toEqual(prior);
+    }),
+  ),
+  30000,
+);
+
+test(
+  "concurrent signed requests leave one reservation and retain its earlier expiry after approval",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const {
+        owner,
+        reviewer,
+        expiry,
+        reserve,
+        competing,
+        send,
+        inspect,
+        install,
+      } = yield* fixture(runtime, keys);
+      const other = yield* competing;
+      const [first, second] = yield* Effect.all(
+        [send(owner, reserve), send(owner, other)],
+        { concurrency: 2 },
+      );
+      expect([first.status, second.status].sort((a, b) => a - b)).toEqual([
+        200, 409,
+      ]);
+      const winner = first.ok ? reserve : other;
+      const codec = Schema.fromJsonString(DirectIntent);
+      const { target } = yield* Schema.decodeEffect(codec)(winner);
+      yield* runtime.restart;
+      const saved = yield* inspect;
+      expect(saved).toMatchObject({
+        count: 1,
+        state: {
+          _tag: "reserved",
+          operation: target.operation,
+          plan: target.plan,
+        },
+        request: {
+          input: target,
+          receipt: { operation: target.operation, result: "reserved" },
+        },
+      });
+      expect(saved.approval).toBeUndefined();
+      const approve = yield* Schema.encodeEffect(codec)({
+        action: "Approve",
+        target,
+      });
+      expect((yield* send(reviewer, approve)).status).toBe(200);
+      const approved = yield* inspect;
+      yield* install(undefined, { _tag: "Advance", until: expiry * 1000 });
+      expect(
+        (yield* send(yield* keys.token("user:owner"), winner)).status,
+      ).toBe(403);
+      expect(yield* inspect).toEqual(approved);
     }),
   ),
   30000,

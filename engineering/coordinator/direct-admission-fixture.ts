@@ -35,6 +35,9 @@ const fault = Schema.TaggedUnion({
       "count",
       "original",
       "appliedAt",
+      "applied",
+      "pending",
+      "refresh:other",
       "handover:receipt:1",
       "recovery:reconcile:other",
       retainedFolder,
@@ -77,6 +80,15 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     });
   }
   if (request.method !== "POST") return deny(405);
+  const occupied = () => Array.from(kv.list({ limit: 1 })).length !== 0;
+  if (request.url === "https://fixture.invalid/orphans")
+    return storage.transactionSync(() => {
+      if (occupied()) return deny(409);
+      kv.put("count", 3);
+      kv.put("dispatch", true);
+      kv.put("applied", "prior");
+      return new Response(null);
+    });
   if (request.url === "https://fixture.invalid/install") {
     const staged = yield* controlRecord(
       bindings.CONTROL,
@@ -88,6 +100,12 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     if (registration.rules.scope !== scope.value) return deny();
     return storage.transactionSync(() => {
       if (kv.get(recoveryHoldKey) !== undefined) return deny(409);
+      // Never let seed replace surviving decisions or pointer metadata.
+      if (
+        (kv.get("original") === undefined || kv.get("state") === undefined) &&
+        occupied()
+      )
+        return deny(409);
       const initialized = seed(kv, scope.value, initialState, false);
       if (initialized.ok) {
         kv.put(currentFolder, registration);
