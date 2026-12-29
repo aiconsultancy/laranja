@@ -9,7 +9,12 @@ import { Effect, Schema } from "effect";
 import { customFetch } from "jose";
 
 import { verifier } from "../../src/hosts/access.ts";
-import { Comparison } from "../../src/hosts/hosted-change.ts";
+import {
+  ChangeStreamId,
+  Comparison,
+  historyHeader,
+  previewHeader,
+} from "../../src/hosts/hosted-change.ts";
 import { bundleDigest, hash } from "../../src/hosts/import-site.ts";
 import { Receipt, Ticket } from "../../src/hosts/release.ts";
 import {
@@ -54,7 +59,8 @@ const exercise = Effect.fnUntraced(function* (
   keys: Keys,
 ) {
   const { chosen, env, worker, request, call, change, decide, sync, access } =
-    yield* choosePreview(runtime, keys);
+    yield* choosePreview(runtime, keys, producer);
+  ok(chosen.streamId && chosen.settings && chosen.history);
   const { pin } = chosen.candidates[0];
   const { source, base, revision, root, scope } = pin;
   ok(source);
@@ -82,10 +88,7 @@ const exercise = Effect.fnUntraced(function* (
     mode: "external",
     requiredChecks: ["unit"],
     previousTriggerDisabled: true,
-    policy: {
-      ...access,
-      members: [...access.members, { principal: producer, team: "external" }],
-    },
+    policy: access,
   } satisfies typeof ExternalBinding.Encoded;
   const html = Buffer.from("<h1>External preview</h1>");
   const css = Buffer.from("body { color: green }");
@@ -110,21 +113,30 @@ const exercise = Effect.fnUntraced(function* (
     });
   });
   const failed = () => IntakeError.make({ reason: "unavailable" });
-  const compareWith = (policy: unknown) =>
+  const observed = (view: unknown, policy: unknown = binding.policy) => ({
+    view,
+    policy,
+  });
+  const optIn = { [previewHeader]: "1", [historyHeader]: "1" };
+  const compareWith = (
+    policy: unknown,
+    headers: Record<string, string> = optIn,
+  ) =>
     Effect.gen(function* () {
       const query = new Request(
         "https://example.test/p/change?changeId=" + pin.changeId,
         {
-          headers: { "Cf-Access-Jwt-Assertion": yield* keys.token(agent) },
+          headers: {
+            ...headers,
+            "Cf-Access-Jwt-Assertion": yield* keys.token(agent),
+          },
         },
       );
       const ACCESS_POLICY = yield* json(policy);
       const reply = yield* Effect.promise(() =>
         worker.fetch(query, { ...env, ACCESS_POLICY }),
       );
-      return yield* Schema.decodeUnknownEffect(Comparison)(
-        yield* success(reply),
-      );
+      return observed(yield* success(reply), policy);
     }).pipe(Effect.mapError(failed));
   const host = {
     destination: {
@@ -140,7 +152,11 @@ const exercise = Effect.fnUntraced(function* (
     read,
     completed: () => Effect.succeed(structuredClone(report)),
     comparison: compareWith(binding.policy),
-    expected: { sequence: chosen.sequence, review: chosen.review },
+    expected: {
+      streamId: chosen.streamId,
+      sequence: chosen.sequence,
+      review: chosen.review,
+    },
   };
   using dir = mkdtempDisposableSync(join(tmpdir(), "external-preview-"));
   const file = join(dir.path, "archive.db");
@@ -169,7 +185,20 @@ const exercise = Effect.fnUntraced(function* (
       }),
     ),
   ).toMatchObject({ reason: "denied" });
+  for (const headers of [
+    {},
+    { [previewHeader]: "1" },
+    { [historyHeader]: "1" },
+  ]) {
+    expect(
+      yield* Effect.flip(
+        prepare({ ...host, comparison: compareWith(binding.policy, headers) }),
+      ),
+    ).toMatchObject({ reason: "conflict" });
+  }
+  const otherStream = ChangeStreamId.make(hash("other stream"));
   for (const expected of [
+    { ...host.expected, streamId: otherStream },
     {
       ...host.expected,
       sequence: Comparison.fields.sequence.make(chosen.sequence + 1),
@@ -179,8 +208,20 @@ const exercise = Effect.fnUntraced(function* (
     expect(yield* Effect.flip(prepare({ ...host, expected }))).toMatchObject({
       reason: "conflict",
     });
+  expect(
+    yield* Effect.flip(
+      prepare({
+        ...host,
+        expected: { ...host.expected, streamId: otherStream },
+        comparison: Effect.succeed(
+          observed({ ...chosen, streamId: otherStream }),
+        ),
+      }),
+    ),
+  ).toMatchObject({ reason: "conflict" });
   const prepared = yield* prepare();
   expect(prepared.extraBuilds).toBe(0);
+  expect(prepared.streamId).toBe(chosen.streamId);
   expect(prepared.sequence).toBe(chosen.sequence);
   expect(prepared.review).toBe(chosen.review);
   const command = prepared.command;
@@ -196,6 +237,8 @@ const exercise = Effect.fnUntraced(function* (
     ],
   };
   for (const bad of [
+    { ...chosen, streamId: otherStream },
+    { ...chosen, history: [] },
     stale,
     { ...chosen, selection: null },
     { ...chosen, selection: { ...chosen.selection, by: producer } },
@@ -211,10 +254,27 @@ const exercise = Effect.fnUntraced(function* (
     { ...chosen, candidates: [...chosen.candidates, ...chosen.candidates] },
   ]) {
     expect(
-      yield* Effect.flip(prepare({ ...host, comparison: Effect.succeed(bad) })),
+      yield* Effect.flip(
+        prepare({ ...host, comparison: Effect.succeed(observed(bad)) }),
+      ),
     ).toMatchObject({ reason: "conflict" });
   }
   for (const changed of [
+    { ...chosen, streamId: otherStream },
+    { ...chosen, history: chosen.history.slice(1) },
+    {
+      ...chosen,
+      candidates: [
+        {
+          ...chosen.candidates[0],
+          preview: { status: "unavailable", reason: "check-unavailable" },
+        },
+      ],
+    },
+    {
+      ...chosen,
+      settings: { ...chosen.settings, canReport: !chosen.settings.canReport },
+    },
     { ...chosen, sequence: chosen.sequence + 1 },
     { ...chosen, review: "e".repeat(64) },
     stale,
@@ -224,7 +284,9 @@ const exercise = Effect.fnUntraced(function* (
       yield* Effect.flip(
         prepare({
           ...host,
-          comparison: Effect.sync(() => (++calls === 1 ? chosen : changed)),
+          comparison: Effect.sync(() =>
+            observed(++calls === 1 ? chosen : changed),
+          ),
         }),
       ),
     ).toMatchObject({ reason: "conflict" });
@@ -234,42 +296,16 @@ const exercise = Effect.fnUntraced(function* (
     yield* Effect.flip(
       prepare({
         ...host,
-        comparison: Effect.succeed({ ...chosen, extra: true }),
+        comparison: Effect.succeed(observed({ ...chosen, extra: true })),
       }),
     ),
   ).toMatchObject({ reason: "unavailable" });
-  let reads = 0;
-  expect(
-    yield* Effect.flip(
-      prepare({
-        ...host,
-        comparison: Effect.sync(() => {
-          reads++;
-          return chosen;
-        }),
-        current: () => ({ ...binding, previousTriggerDisabled: reads < 2 }),
-      }),
-    ),
-  ).toMatchObject({ reason: "denied" });
-  expect(reads).toBe(2);
-  let queries = 0;
   const revoked = {
     ...binding.policy,
     members: binding.policy.members.filter(
       (member) => member.principal !== approver,
     ),
   };
-  expect(
-    yield* Effect.flip(
-      prepare({
-        ...host,
-        comparison: Effect.suspend(() =>
-          compareWith(++queries === 1 ? binding.policy : revoked),
-        ),
-      }),
-    ),
-  ).toMatchObject({ reason: "conflict" });
-  expect(queries).toBe(2);
   const expanded = {
     ...binding,
     policy: {
@@ -280,20 +316,58 @@ const exercise = Effect.fnUntraced(function* (
       ],
     },
   };
-  let comparisons = 0;
-  expect(
-    yield* Effect.flip(
-      prepare({
-        ...host,
-        comparison: Effect.sync(() => {
-          comparisons++;
-          return chosen;
+  for (const changed of [
+    { issuer: "https://other.cloudflareaccess.com" },
+    { audience: "f".repeat(64) },
+    { changeScope: { ...scope, projectId: "other" } },
+  ]) {
+    expect(
+      yield* Effect.flip(
+        prepare({
+          ...host,
+          comparison: Effect.succeed(
+            observed(chosen, { ...binding.policy, ...changed }),
+          ),
         }),
-        current: () => (comparisons === 2 ? expanded : binding),
-      }),
-    ),
-  ).toMatchObject({ reason: "denied" });
-  expect(comparisons).toBe(2);
+      ),
+    ).toMatchObject({ reason: "denied" });
+  }
+  // Change only the independently read gateway policy at delivery.
+  for (const [policy, reason] of [
+    [revoked, "conflict"],
+    [expanded.policy, "denied"],
+  ] as const) {
+    let calls = 0;
+    const comparison = Effect.suspend(() =>
+      compareWith(++calls === 1 ? binding.policy : policy),
+    );
+    expect(yield* Effect.flip(prepare({ ...host, comparison }))).toMatchObject({
+      reason,
+    });
+    expect(calls).toBe(2);
+  }
+  // With the gateway fixed, exercise the final registration check.
+  for (const [latest, reason] of [
+    [() => ({ ...binding, previousTriggerDisabled: false }), "denied"],
+    [() => expanded, "denied"],
+    [
+      () => {
+        throw new Error("host unavailable");
+      },
+      "unavailable",
+    ],
+  ] as const) {
+    let reads = 0;
+    const comparison = Effect.sync(() => {
+      reads++;
+      return observed(chosen);
+    });
+    const current = () => (reads === 2 ? latest() : binding);
+    expect(
+      yield* Effect.flip(prepare({ ...host, comparison, current })),
+    ).toMatchObject({ reason });
+    expect(reads).toBe(2);
+  }
   expect(
     yield* Effect.promise(() =>
       env.STORE.head("assets/" + command.artifactDigest),
@@ -347,20 +421,68 @@ const exercise = Effect.fnUntraced(function* (
   expect(verified.candidates[0].preview?.status).toBe("verified");
   expect(store.writes()).toBe(0);
   expect(yield* Effect.promise(() => env.STORE.head("release"))).toBeNull();
-  expect(
-    yield* Effect.flip(
-      prepare({
+  ok(verified.streamId);
+  const expected = {
+    streamId: verified.streamId,
+    sequence: verified.sequence,
+    review: verified.review,
+  };
+  // Move the real signed Change while readPassing is waiting on the
+  // producer lookup. The synchronous SQLite read must then complete
+  // before the second comparison rejects that new revision.
+  const trace: string[] = [];
+  const observedStore = {
+    transactionSync: store.transactionSync,
+    kv: {
+      get: (key: string) => {
+        trace.push("archive");
+        return store.kv.get(key);
+      },
+    },
+  };
+  const moved = yield* Effect.flip(
+    prepareExternalPreview(
+      observedStore,
+      {
         ...host,
+        expected,
+        comparison: Effect.tap(host.comparison, () =>
+          Effect.sync(() => {
+            trace.push("compare");
+          }),
+        ),
         completed: () =>
           Effect.gen(function* () {
-            yield* sync(verified.sequence, "d".repeat(40), 2).pipe(
+            trace.push("lookup");
+            const next = yield* sync(verified.sequence, "d".repeat(40), 2).pipe(
               Effect.mapError(failed),
             );
+            expect(next.sequence).toBe(
+              Comparison.fields.sequence.make(verified.sequence + 1),
+            );
+            expect(next.candidates[0].pin).toMatchObject({
+              revision: "d".repeat(40),
+              generation: 2,
+            });
+            trace.push("signed sync");
             return structuredClone(report);
           }),
-      }),
+      },
+      yield* submit(),
     ),
-  ).toMatchObject({ reason: "conflict" });
+  );
+  expect(trace).toEqual([
+    "compare",
+    "lookup",
+    "signed sync",
+    "archive",
+    "compare",
+  ]);
+  expect(moved.reason).toBe("conflict");
+  expect(store.writes()).toBe(0);
+  expect(yield* Effect.flip(prepare({ ...host, expected }))).toMatchObject({
+    reason: "conflict",
+  });
   expect(yield* Effect.flip(prepare())).toMatchObject({ reason: "conflict" });
 });
 

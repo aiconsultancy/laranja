@@ -6,8 +6,13 @@ import {
   Principal,
   type verifier,
 } from "../../src/hosts/access.ts";
+import { changeStreamId } from "../../src/hosts/change-coordinator.ts";
 import { Scope as Destination } from "../../src/hosts/diagnostic-contract.ts";
-import { Comparison, selectedPin } from "../../src/hosts/hosted-change.ts";
+import {
+  type ChangeStreamId,
+  Comparison,
+  selectedPin,
+} from "../../src/hosts/hosted-change.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { verified } from "../../src/hosts/preview-receipt.ts";
 import {
@@ -113,6 +118,8 @@ export class IntakeError extends Schema.TaggedError<IntakeError>()(
 ) {}
 const denied = () => IntakeError.make({ reason: "denied" });
 const unavailable = () => IntakeError.make({ reason: "unavailable" });
+const hostFailure = (cause: unknown) =>
+  Schema.is(IntakeError)(cause) ? cause : unavailable();
 const mismatch = () => IntakeError.make({ reason: "mismatch" });
 const conflict = () => IntakeError.make({ reason: "conflict" });
 
@@ -351,7 +358,7 @@ function archive(
           throw unavailable();
         return entry.value;
       }),
-    catch: (cause) => (Schema.is(IntakeError)(cause) ? cause : unavailable()),
+    catch: hostFailure,
   });
 }
 
@@ -410,6 +417,10 @@ const readPassing = Effect.fnUntraced(function* (
   return { report, bundle, extraBuilds: 0 } as const;
 });
 
+// An operator-controlled read pairs each signed comparison with the
+// independent gateway policy that served it. Neither comes from CI.
+const GatewayRead = Schema.Struct({ view: Comparison, policy: Policy });
+
 // The host reads the current Change independently of both the producer
 // and its attestation. This prepares a private command for a separate
 // publisher. Never return the bytes or publisher authority to the producer.
@@ -418,22 +429,37 @@ export const prepareExternalPreview = Effect.fn(
 )(function* (
   storage: Reader,
   host: Host & {
-    readonly comparison: Effect.Effect<unknown, IntakeError>;
-    readonly expected: Pick<typeof Comparison.Type, "sequence" | "review">;
+    readonly comparison: Effect.Effect<
+      { readonly view: unknown; readonly policy: unknown },
+      IntakeError
+    >;
+    readonly expected: Pick<typeof Comparison.Type, "sequence" | "review"> & {
+      readonly streamId: typeof ChangeStreamId.Type;
+    };
   },
   request: Request,
 ) {
   const session = yield* authorize(host, request);
-  const { sequence, review } = host.expected;
-  const read = host.comparison.pipe(
-    Effect.flatMap((raw) =>
-      Schema.decodeUnknownEffect(Comparison)(raw, {
-        onExcessProperty: "error",
-      }).pipe(Effect.mapError(unavailable)),
-    ),
-  );
-  const before = yield* read;
+  const { streamId, sequence, review } = host.expected;
   const { pin } = session.binding.inputs;
+  if (streamId !== changeStreamId(session.actor, pin.scope, pin.changeId))
+    return yield* conflict();
+  const read = Effect.gen(function* () {
+    const { view, policy } = yield* Schema.decodeUnknownEffect(GatewayRead)(
+      yield* host.comparison,
+      strict,
+    ).pipe(Effect.mapError(unavailable));
+    if (
+      policy.issuer !== session.actor.issuer ||
+      policy.audience !== session.actor.audience ||
+      !eligible({ ...session.binding, policy })
+    )
+      return yield* denied();
+    if (view.streamId !== streamId || !view.settings || !view.history?.length)
+      return yield* conflict();
+    return view;
+  });
+  const before = yield* read;
   const selected = selectedPin(before, pin.candidateId);
   if (
     before.sequence !== sequence ||
@@ -462,11 +488,12 @@ export const prepareExternalPreview = Effect.fn(
     root: pin.root,
     head: pin.revision,
   }).pipe(Effect.mapError(mismatch));
-  yield* Effect.try({ try: session.current, catch: denied });
+  yield* Effect.try({ try: session.current, catch: hostFailure });
   return {
     report,
     preview,
     extraBuilds,
+    streamId,
     sequence: current.sequence,
     review: current.review,
     command: {

@@ -5,7 +5,11 @@ import { customFetch } from "jose";
 
 import { Policy, verifier } from "../../src/hosts/access.ts";
 import { gateway } from "../../src/hosts/gateway.ts";
-import { Comparison } from "../../src/hosts/hosted-change.ts";
+import {
+  Comparison,
+  historyHeader,
+  previewHeader,
+} from "../../src/hosts/hosted-change.ts";
 import { bundleDigest } from "../../src/hosts/import-site.ts";
 import {
   Receipt,
@@ -39,6 +43,7 @@ export type Keys = Effect.Success<ReturnType<typeof identities>>;
 export const choosePreview = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Keys,
+  externalProducer?: string,
 ) {
   const access = yield* Schema.decodeEffect(Policy)({
     ...policy,
@@ -46,7 +51,13 @@ export const choosePreview = Effect.fnUntraced(function* (
     audience: keys.audience,
     runner,
     changeScope,
-    members: [...policy.members, { principal: approver, team: "ops" }],
+    members: [
+      ...policy.members,
+      { principal: approver, team: "ops" },
+      ...(externalProducer
+        ? [{ principal: externalProducer, team: "external" }]
+        : []),
+    ],
     grants: policy.grants.map((grant) =>
       grant.team === "review" ? { ...grant, production: "Viewer" } : grant,
     ),
@@ -68,7 +79,8 @@ export const choosePreview = Effect.fnUntraced(function* (
         "Content-Type": "application/json",
         "Content-Length": String(Buffer.byteLength(body)),
         "X-Laranja-Command": "1",
-        "X-Laranja-Previews": "1",
+        [previewHeader]: "1",
+        ...(path === "/p/change" ? { [historyHeader]: "1" } : {}),
         "Cf-Access-Jwt-Assertion": yield* keys.token(who),
       },
     });
