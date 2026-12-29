@@ -4,6 +4,7 @@ import {
   mkdirSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -51,6 +52,55 @@ test("a transfer without admission stays withdrawn after restoring the marker", 
     expect(() => next.run("DELETE FROM installation")).toThrow();
   }
 });
+
+test("a failed transfer intent cannot be undone by restoring admission", () => {
+  using db = fresh();
+  const root = dirname(db.filename);
+  const marker = join(root, "admitted");
+  const intent = join(root, "transferring");
+  // Exclusive creation fails without a readable transfer record.
+  symlinkSync("absent", intent);
+  expect(existsSync(intent)).toBe(false);
+  expect(() => db.transfer()).toThrow();
+  rmSync(intent);
+  expect(existsSync(marker)).toBe(false);
+  writeFileSync(marker, "", { flag: "wx" });
+  for (const open of [() => db.reopen(), () => reopenLauncher(root)]) {
+    using next = open();
+    expect(next.admitted()).toBe(false);
+    expect(() => readReady(next)).toThrow();
+    expect(() => next.run("DELETE FROM installation")).toThrow();
+  }
+});
+
+test.each(["before", "after"])(
+  "a child that loses admission %s open cannot recover it from a restored marker",
+  (when) => {
+    using db = fresh();
+    using held = db.transfer();
+    held.launch((root, permit) => {
+      const marker = join(root, "admitted");
+      if (when === "before") rmSync(marker);
+      using child = reopenLauncher(root, permit);
+      if (when === "after") {
+        expect(child.admitted()).toBe(true);
+        rmSync(marker);
+      }
+      expect(() => readReady(child)).toThrow();
+      writeFileSync(marker, "", { flag: "wx" });
+      expect(child.admitted()).toBe(false);
+      expect(() => readReady(child)).toThrow();
+      expect(() => child.run("DELETE FROM installation")).toThrow();
+      child.close();
+      using second = reopenLauncher(root, permit);
+      expect(second.admitted()).toBe(false);
+      expect(() => second.run("DELETE FROM installation")).toThrow();
+    });
+    using next = held.attach("manual-comparison");
+    expect(next.admitted()).toBe(false);
+    expect(() => next.run("DELETE FROM installation")).toThrow();
+  },
+);
 
 test("a failed transfer withdraws the serial launcher before moving the journal", () => {
   using db = fresh();
@@ -139,10 +189,18 @@ test("a child stop after close withdraws the supervisor marker", () => {
     expect(child.admitted()).toBe(false);
     quarantine(child);
     expect(child.admitted()).toBe(false);
+    writeFileSync(join(root, "admitted"), "", { flag: "wx" });
   });
   using next = held.attach("manual-comparison");
   expect(next.admitted()).toBe(false);
   expect(() => readReady(next)).toThrow();
+  expect(next.query("SELECT id FROM quarantine").get()).toBeNull();
+  expect(() =>
+    next.holdReplay(
+      () => quarantine(next),
+      () => readReady(next),
+    ),
+  ).toThrow("replay admission lost");
 });
 
 test("the transferred launcher permit admits one connection only", () => {

@@ -24,6 +24,19 @@ const transferred = "retained";
 const serial = "laranja-provision-";
 const parked = "transferring";
 
+// A second file records continuity from creation. Withdrawal can consume
+// it even when a new transfer record cannot be written.
+const custody = "custody";
+const hasAdmission = (root: string) =>
+  existsSync(join(root, custody)) && existsSync(join(root, "admitted"));
+function removeCustody(root: string, remove: (path: string) => void) {
+  try {
+    rmSync(join(root, custody), { force: true });
+  } finally {
+    remove(join(root, "admitted"));
+  }
+}
+
 type Supervisor = {
   current?: InstallationJournal;
   transferring?: boolean;
@@ -63,7 +76,10 @@ export class InstallationJournal extends Database {
     this.owner = owner;
     this.diagnostic = diagnostic;
     this.marker = join(root, "admitted");
-    if (owner) writeFileSync(this.marker, "", { flag: "wx", mode: 0o600 });
+    if (owner) {
+      writeFileSync(join(root, custody), "", { flag: "wx", mode: 0o600 });
+      writeFileSync(this.marker, "", { flag: "wx", mode: 0o600 });
+    }
     supervisor.current = this;
   }
   static fresh(
@@ -83,7 +99,8 @@ export class InstallationJournal extends Database {
   static forLauncher(permit?: string) {
     const root = process.cwd();
     const interrupted = existsSync(join(root, parked));
-    const singleUse = !basename(root).startsWith(serial) || interrupted;
+    const singleUse =
+      !basename(root).startsWith(serial) || interrupted || !hasAdmission(root);
     const admission = { retired: singleUse };
     if (
       basename(root) === transferred &&
@@ -93,7 +110,10 @@ export class InstallationJournal extends Database {
     ) {
       try {
         rmdirSync(join(root, permit));
-        admission.retired = false;
+        // Consume even a refused permit so restoring a missing marker
+        // cannot create a second opportunity to open a writable journal.
+        if (hasAdmission(root)) admission.retired = false;
+        else rmSync(join(root, custody), { force: true });
       } catch {
         // Missing or already consumed. The open is diagnostic only.
       }
@@ -153,7 +173,7 @@ export class InstallationJournal extends Database {
     let launch: "initial" | "running" | "finished" = "initial";
     const withdraw = () => {
       admission.retired = true;
-      removeAdmission(join(root, "admitted"));
+      removeCustody(root, removeAdmission);
     };
     return {
       filename: join(root, "installation.sqlite"),
@@ -162,8 +182,7 @@ export class InstallationJournal extends Database {
           throw new Error("cannot launch child");
         launch = "running";
         try {
-          if (!existsSync(join(root, "admitted")))
-            throw new Error("missing admission");
+          if (!hasAdmission(root)) throw new Error("missing admission");
           const permit = mkdtempSync(join(root, "attempt-"));
           try {
             return run(root, basename(permit));
@@ -188,7 +207,7 @@ export class InstallationJournal extends Database {
           throw new Error("operator journal in use");
         if (compare !== "manual-comparison" && typeof compare !== "function")
           throw new Error("operator comparison required");
-        if (!existsSync(join(root, "admitted"))) admission.retired = true;
+        if (!hasAdmission(root)) admission.retired = true;
         const supervisor: Supervisor = {
           root,
           admission,
@@ -254,7 +273,11 @@ export class InstallationJournal extends Database {
   admitted() {
     if (this.supervisor.admission.retired || this.supervisor.current !== this)
       return false;
-    if (existsSync(this.marker)) return true;
+    if (hasAdmission(this.supervisor.root)) return true;
+    if (this.supervisor.singleUse) {
+      this.retire();
+      return false;
+    }
     // A missing marker on the live attachment is a withdrawal, even for
     // an ordinary read. Restoring the file cannot reverse that observation.
     this.withdrawAttachment();
@@ -264,7 +287,8 @@ export class InstallationJournal extends Database {
   // even if an overlapping read withdraws ordinary access. Closing the
   // connection consumes that right before a successor can open.
   holdReplay(stop: () => void, compare: () => void) {
-    if (!this.requiresComparison || !this.admitted()) return;
+    if (!this.requiresComparison) return;
+    if (!this.admitted()) throw new Error("replay admission lost");
     if (this.stopReplay) throw new Error("replay already in progress");
     this.stopReplay = stop;
     return () => {
@@ -290,7 +314,8 @@ export class InstallationJournal extends Database {
   private withdraw() {
     // All connections share the refusal even if file removal throws.
     this.supervisor.admission.retired = true;
-    if (!this.diagnostic) this.supervisor.removeAdmission(this.marker);
+    if (!this.diagnostic)
+      removeCustody(this.supervisor.root, this.supervisor.removeAdmission);
   }
   retire() {
     // Never let an expired attachment retire a live successor.
