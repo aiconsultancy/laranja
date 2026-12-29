@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { type Brand, Schema } from "effect";
 
 import { PhasePage } from "../src/hosts/environment-events.ts";
+import { Generation } from "../src/release/index.ts";
 import {
   approval,
   environmentSite,
@@ -489,12 +490,13 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
   const started = {
     ...reservation,
     result: "executing" as const,
-    generation: approval.generation,
+    generation: Generation.make(approval.generation + 1),
     delegator: other.actor,
   };
   const current = {
     ...environmentView,
     phase: "executing" as const,
+    generation: started.generation,
     actions: [],
     history: [started, approved, ...environmentView.history],
   };
@@ -533,7 +535,22 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
     ).json(),
   ).toMatchObject({ error: { code: -32602 } });
   expect(next.inputs).toHaveLength(3);
-  next.bindings.ENVIRONMENTS.getByName = () => ({
+  const binding = next.bindings.ENVIRONMENTS;
+  const connected = binding.getByName;
+  binding.getByName = () => ({
+    async fetch() {
+      return new Response(null, { status: 409 });
+    },
+  });
+  expect((await next.call("/p/project", command(name, query))).status).toBe(
+    409,
+  );
+  expect(
+    await (await next.call("/p/mcp", rpc(name, query))).json(),
+  ).toMatchObject({ error: { code: -32009 } });
+  binding.getByName = connected;
+  expect(await get(next)).toEqual(page);
+  binding.getByName = () => ({
     async fetch() {
       return new Response(null, { status: 403 });
     },
