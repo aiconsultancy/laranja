@@ -4,7 +4,7 @@ import { Principal } from "../src/release/index.ts";
 import { capture, Release, Scope, Timestamp } from "./diagnostic-snapshot.ts";
 
 const maxWindows = 3;
-const lifetimeMs = 60_000;
+export const lifetimeMs = 60_000;
 
 const Target = Schema.Struct({
   scope: Scope,
@@ -37,7 +37,7 @@ interface Window {
   readonly body: ReadableStream<Uint8Array>;
 }
 
-function heartbeatAt(
+export function heartbeatAt(
   watch: typeof Watch.Type,
   receipt: unknown,
   start: number,
