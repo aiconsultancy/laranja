@@ -8,6 +8,7 @@ import { Clock, Effect, Option, Schema, Stream } from "effect";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import {
+  cancelledWindow,
   deny,
   inspectedObservation,
   openWindow,
@@ -260,30 +261,39 @@ function matchesImport(
 // The last domain decision and the environment snapshot commit together.
 // Read one indexed decision, including Rollback which shares the admission
 // namespace with cancellable Requests. Older positions are not reconstructed.
-function latestMatches(
+function latestWindow(
   kv: Pick<SyncKvStorage, "get">,
   original: typeof Target.Type,
-  { state, applied }: NonNullable<ReturnType<typeof transitionReceipts>>,
+  {
+    state,
+    applied,
+    instruction,
+    receipts,
+  }: NonNullable<ReturnType<typeof transitionReceipts>>,
+  through: number,
 ) {
+  const open = () => openWindow(kv, state, through, instruction.original);
   const count = kv.get("count");
   if (
     !Schema.is(Schema.Natural)(count) ||
     !Number.isSafeInteger(count) ||
     kv.get("order:" + (count + 1)) !== undefined
   )
-    return false;
+    return;
   if (count === 0)
-    return state._tag === "idle" && applied.generation === original.generation;
+    return state._tag === "idle" && applied.generation === original.generation
+      ? open()
+      : undefined;
   const key = kv.get("order:" + count);
   if (
     typeof key !== "string" ||
     !/^(?:Start|Approve|admit|Observe|Cancel):[a-z][a-z0-9-]{0,62}$/.test(key)
   )
-    return false;
+    return;
   const entry = Schema.decodeUnknownOption(JournalEntry, {
     onExcessProperty: "error",
   })(kv.get(key));
-  if (Option.isNone(entry)) return false;
+  if (Option.isNone(entry)) return;
   const { input, authority, receipt } = entry.value;
   if (
     !authority ||
@@ -293,19 +303,19 @@ function latestMatches(
     input.operation !== receipt.operation ||
     receipt.generation !== state.generation
   )
-    return false;
+    return;
   if (state._tag === "idle") {
     if (input.action._tag === "Cancel")
-      return (
-        receipt.result === "cancelled" &&
+      return receipt.result === "cancelled" &&
         input.generation === state.generation &&
-        kv.get(journalKey("Start", input.operation)) === undefined
-      );
-    return (
-      input.action._tag === "Observe" &&
+        receipts.some((step) => step.instruction._tag === "Activate")
+        ? cancelledWindow(kv, state, input, authority, instruction.original)
+        : undefined;
+    return input.action._tag === "Observe" &&
       input.operation === applied.operation &&
       receipt.result === (state.failed ? "failed" : "verified")
-    );
+      ? open()
+      : undefined;
   }
   const action = {
     reserved: "Request",
@@ -313,11 +323,11 @@ function latestMatches(
     executing: "Start",
     recovering: "Rollback",
   } as const;
-  return (
-    input.operation === state.operation &&
+  return input.operation === state.operation &&
     input.action._tag === action[state._tag] &&
     receipt.result === (state._tag === "recovering" ? "executing" : state._tag)
-  );
+    ? open()
+    : undefined;
 }
 
 // Pause clears the acknowledgement time. A later applied generation
@@ -326,15 +336,11 @@ function latestMatches(
 function switchTimes(
   kv: Pick<SyncKvStorage, "get" | "list">,
   original: typeof Target.Type,
-  {
-    state,
-    applied,
-    pending,
-    instruction,
-  }: NonNullable<ReturnType<typeof transitionReceipts>>,
+  history: NonNullable<ReturnType<typeof transitionReceipts>>,
   now: number,
   policyVersion: PolicyUse["policyVersion"],
 ) {
+  const { state, applied, pending, instruction } = history;
   const since = kv.get("appliedAt");
   if (
     applied.scope !== original.scope ||
@@ -349,11 +355,11 @@ function switchTimes(
     kv.get(reconcileKey(state)) !== undefined
   )
     return undefined;
-  const admission = openWindow(
+  const admission = latestWindow(
     kv,
-    state,
+    original,
+    history,
     acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
-    instruction.original,
   );
   if (!admission) return undefined;
   const open = admission.steps;
@@ -458,9 +464,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   // Static origins compare generations, while some providers additionally
   // reserve the pilot operation label. Do not certify an ambiguous switch.
   if (
-    (applied.generation !== source.target.generation &&
-      applied.operation === source.target.operation) ||
-    !latestMatches(kv, source.target, history)
+    applied.generation !== source.target.generation &&
+    (applied.operation === source.target.operation ||
+      imports.some(
+        ({ approval }) => approval.order.target.operation === applied.operation,
+      ))
   )
     return conflict();
   const times = switchTimes(

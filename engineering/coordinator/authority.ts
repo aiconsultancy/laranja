@@ -361,9 +361,8 @@ type Admission = {
   readonly steps: PolicyUse[];
   readonly proof: typeof Change.fields.action.cases.Rollback.fields.proof.Type;
 };
-type Open = Exclude<State, { _tag: "idle" }>;
 type Phase =
-  | Open
+  | State
   | { _tag: "settled"; observer: typeof Principal.Type; state: State };
 
 function participant(
@@ -432,8 +431,8 @@ function promotionWindow(
     // Failure leaves the previous verified site in place.
     if (phase.state.failed && alreadyLive(phase.state, base.plan)) return;
   } else if (
-    phase.requester !== actor ||
-    phase.verifier !== proof.verifier ||
+    (phase._tag !== "idle" &&
+      (phase.requester !== actor || phase.verifier !== proof.verifier)) ||
     alreadyLive(phase, base.plan)
   )
     return;
@@ -444,10 +443,13 @@ function promotionWindow(
   if (executor)
     grants.push({ principal: executor, target: base, action: "Start" });
   const through = Math.min(expires, delegation?.expires ?? expires) - 1;
-  if (phase._tag === "reserved")
-    return savedEntry(kv, "Approve", base) === undefined
-      ? { through, policyVersion, grants, proof }
-      : undefined;
+  // Cancel clears the participants from the snapshot. An approval is
+  // optional in that case, but a retained one must still match.
+  if (phase._tag === "reserved" || phase._tag === "idle") {
+    if (kv.get(journalKey("Approve", base.operation)) === undefined)
+      return { through, policyVersion, grants, proof };
+    if (phase._tag === "reserved") return;
+  }
   const approval = participant(kv, base, "Approve");
   if (
     approval?.input.action._tag !== "Approve" ||
@@ -455,7 +457,9 @@ function promotionWindow(
     approval.authority.policyVersion !== policyVersion ||
     approval.authority.delegation ||
     approval.input.actor !== proof.verifier ||
-    (phase._tag !== "settled" && phase.approver !== proof.verifier)
+    (phase._tag !== "settled" &&
+      phase._tag !== "idle" &&
+      phase.approver !== proof.verifier)
   )
     return;
   return {
@@ -555,10 +559,15 @@ function admissionWindow(
 ): Admission | undefined {
   if (
     target.plan.kind !== "static" ||
-    kv.get(journalKey("Cancel", target.operation)) !== undefined
+    (phase._tag !== "idle" &&
+      kv.get(journalKey("Cancel", target.operation)) !== undefined)
   )
     return;
-  if (phase._tag === "reserved" || phase._tag === "approved") {
+  if (
+    phase._tag === "reserved" ||
+    phase._tag === "approved" ||
+    phase._tag === "idle"
+  ) {
     if (
       rollbackRecovery(kv, target) !== undefined ||
       isRollback(target.plan) ||
@@ -612,6 +621,39 @@ function admissionWindow(
       ),
     ],
   };
+}
+
+// Only the latest indexed Cancel can supply the missing reservation
+// for an idle snapshot. An Admin can cancel under a replacement policy.
+export function cancelledWindow(
+  kv: Reader,
+  state: Extract<State, { _tag: "idle" }>,
+  input: Change,
+  authority: typeof Authority.Type,
+  original: typeof Pilot.Type,
+) {
+  const { scope, operation, generation, plan, actor } = input;
+  const target = { scope, operation, generation, plan };
+  if (
+    authority.delegation ||
+    !unobserved(kv, target) ||
+    kv.get(reconcileKey(target)) !== undefined
+  )
+    return;
+  const window = admissionWindow(
+    kv,
+    target,
+    state,
+    authority.expires - 1,
+    original,
+  );
+  if (!window) return;
+  window.steps.push(
+    policyUse(authority, 0, authority.expires - 1, [
+      { action: "Cancel", principal: actor, target },
+    ]),
+  );
+  return window;
 }
 
 export function openWindow(

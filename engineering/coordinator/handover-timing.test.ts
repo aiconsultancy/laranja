@@ -3,13 +3,24 @@ import { expect, test } from "bun:test";
 import { Clock, Effect, Schema } from "effect";
 
 import {
+  activate,
+  activateSite,
   decodeRecord,
   deliverAfterActivate,
   drill,
+  execution,
+  parties,
+  pause,
+  publish,
+  restore,
+  restorePaused,
+  type Site,
 } from "./approval-site-fixture.ts";
 import { JournalEntry } from "./journal.ts";
 import {
+  agent,
   human as operator,
+  reviewer,
   observer,
   runner,
   scope,
@@ -256,6 +267,226 @@ test(
           yield* check(settled, renewed(100, 1000), 200);
           yield* check(settled, renewed(45, 131), 409);
           yield* check(settled, renewed(99, 1000), 409);
+        }
+      }),
+    ),
+  30_000,
+);
+
+const inspect = Effect.fnUntraced(function* (
+  site: Site,
+  pin: string,
+  storage: Record<string, unknown>,
+  status: 200 | 409,
+) {
+  yield* site.loadSnapshot(storage);
+  const before = yield* site.snapshot;
+  const response = yield* site.readReceipt(operator, pin);
+  expect(response.status).toBe(status);
+  if (status === 409)
+    expect(yield* Effect.promise(() => response.text())).toBe("");
+  expect(yield* site.snapshot).toEqual(before);
+});
+
+test(
+  "a signed cancellation needs an active writer even when Restore follows Pause",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* publish(site, host);
+        const { applied, state, candidate } = site;
+        const at = (epoch: number, writer: string) => ({
+          epoch,
+          writer,
+          pointer: state,
+        });
+        yield* site.run(
+          { ...site.importOrder, original: state, expected: state },
+          at(1, "pilot"),
+          parties,
+          applied,
+        );
+        const pausePin = yield* site.run(
+          pause,
+          at(2, "paused"),
+          parties,
+          applied,
+        );
+        const paused = (yield* site.snapshot).storage;
+        const active = yield* site.run(
+          activate,
+          at(3, "coordinator"),
+          parties,
+          applied,
+        );
+        for (const [actor, action] of [
+          [agent, "Request"],
+          [operator, "Cancel"],
+        ] as const) {
+          expect(
+            (yield* candidate.post(
+              actor,
+              { action, target: candidate.target },
+              scope,
+              "3",
+            )).status,
+          ).toBe(200);
+        }
+        yield* site.pinReceipt(activate, applied);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const decisions = Object.fromEntries(
+          Object.entries(storage).filter(([key]) =>
+            /^(count$|order:|admit:|Cancel:)/.test(key),
+          ),
+        );
+        expect(decisions["count"]).toBe(2);
+
+        // Graft only the accepted rows and index into each real snapshot.
+        yield* site.pinReceipt(pause, applied);
+        yield* inspect(site, pausePin, { ...paused, ...decisions }, 409);
+        yield* inspect(site, pausePin, paused, 200);
+        const restored = yield* site.run(
+          restorePaused,
+          at(3, "pilot"),
+          parties,
+          applied,
+        );
+        yield* site.pinReceipt(restorePaused, applied);
+        expect((yield* site.readReceipt(operator, restored)).status).toBe(200);
+        yield* inspect(
+          site,
+          restored,
+          { ...(yield* site.snapshot).storage, ...decisions },
+          409,
+        );
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "the latest Cancel retains signed admission and its own Admin window through Restore",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { active, send } = yield* activateSite(site, host);
+        yield* send(agent, "Request");
+        yield* send(reviewer, "Approve");
+        // The requester can lose access before an Admin cancels.
+        yield* site.configure({ ...site.staffed, revoked: [agent] });
+        yield* send(operator, "Cancel");
+        const restored = yield* site.run(
+          restore,
+          { epoch: 4, writer: "pilot", pointer: site.state },
+          parties,
+          site.applied,
+        );
+        yield* site.pinReceipt(restore, site.applied);
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        const { storage } = before;
+        const activation = yield* decodeRecord(execution(before, active));
+        const op = site.candidate.target.operation;
+        const cancel = "Cancel:" + op;
+        const request = "admit:" + op;
+        const decode = Schema.decodeUnknownEffect(JournalEntry);
+        const cancelled = yield* decode(storage[cancel]);
+        const admitted = yield* decode(storage[request]);
+        const refused = (patch: Record<string, unknown>) =>
+          inspect(site, restored, { ...storage, ...patch }, 409);
+        yield* inspect(site, restored, storage, 200);
+        for (const key of [request, "Approve:" + op, cancel]) {
+          const row = yield* decode(storage[key]);
+          yield* refused({
+            [key]: {
+              ...row,
+              authority: { ...row.authority, expires: activation.approvedAt },
+            },
+          });
+        }
+        yield* refused({ [request]: undefined });
+        yield* refused({ [cancel]: { ...cancelled, authority: undefined } });
+        for (const actor of [agent, reviewer]) {
+          yield* refused({
+            [cancel]: { ...cancelled, input: { ...cancelled.input, actor } },
+          });
+        }
+        if (admitted.input.action._tag !== "Request")
+          return yield* Effect.die("Missing reservation");
+        yield* refused({
+          [request]: {
+            ...admitted,
+            input: {
+              ...admitted.input,
+              action: {
+                _tag: "Rollback",
+                artifactVerified: true,
+                proof: admitted.input.action.proof,
+              },
+            },
+          },
+        });
+        yield* site.configure(site.staffed);
+        yield* inspect(site, restored, storage, 200);
+        yield* refused({
+          [cancel]: {
+            ...cancelled,
+            input: { ...cancelled.input, actor: reviewer },
+          },
+        });
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "Activate and Restore refuse an acknowledged operation reserved by an earlier Import",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const first = yield* site.importPilot;
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", live);
+        const store = yield* host.bucket;
+        yield* site.stageBundle(live.plan.release, site.candidate.html);
+        yield* Effect.promise(() =>
+          store.put("verified/" + live.plan.evidence, site.candidate.bytes),
+        );
+        const restored = yield* site.stage(restore, parties, live);
+        expect((yield* site.approve(restored)).status).toBe(200);
+        expect((yield* site.submit(operator, restored)).status).toBe(200);
+        const snapshot = yield* site.snapshot;
+        const earlier = yield* decodeRecord(execution(snapshot, first));
+        const reused = {
+          ...earlier,
+          order: {
+            ...earlier.order,
+            target: { ...earlier.order.target, operation: live.operation },
+          },
+        };
+        for (const [instruction, pin, target] of [
+          [activate, active, site.applied],
+          [restore, restored, live],
+        ] as const) {
+          yield* site.pinReceipt(instruction, target);
+          yield* inspect(site, pin, snapshot.storage, 200);
+          yield* inspect(
+            site,
+            pin,
+            {
+              ...snapshot.storage,
+              ["handover:execution:" + first]: reused,
+              ["handover:approval:" + first]: reused,
+            },
+            409,
+          );
         }
       }),
     ),
