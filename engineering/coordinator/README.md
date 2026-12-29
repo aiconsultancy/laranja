@@ -402,8 +402,12 @@ an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
 It checks whether the retained releases fit the number of completed switches
 and the generations in the retained rollback proofs. It reads admission rows
-by operation, without auditing the journal’s position index, reconstructing
-older releases or checking archived bytes.
+by operation and compares the last indexed decision to the current phase.
+It does not audit older index positions, reconstruct older releases or check
+archived bytes. Use fresh coordinator operation IDs. A provider can retain
+the imported operation label, even though a static origin compares generations.
+An advanced acknowledgement reusing that label returns an empty 409. Keep
+writes paused and verify the actual provider history independently.
 
 A rules version identifies one write to the scoped policy. The approvals
 and renewals for executed or attempted orders, retained release decisions

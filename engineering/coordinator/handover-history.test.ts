@@ -330,14 +330,21 @@ test(
           _tag: "reserved",
           generation: site.applied.generation,
         });
+        // Rewind both journal indexes with each simulated phase.
+        expect(storage["count"]).toBe(3);
         const reserved = {
           ...before,
+          count: 1,
+          "order:2": undefined,
+          "order:3": undefined,
           [start]: undefined,
           [approveKey]: undefined,
           state: base,
         };
         const approved = {
           ...before,
+          count: 2,
+          "order:3": undefined,
           [start]: undefined,
           state: { ...base, _tag: "approved", approver: executing.approver },
         };
@@ -846,7 +853,12 @@ test.each(["healthy", "failed", "imported slot", "consumed slot"])(
             generation: base.generation,
             plan: { ...plan, id: plan.evidence },
           });
+          const idle = (yield* site.snapshot).storage["state"];
           yield* send(operator, "Rollback", reserved);
+          const { storage } = yield* site.snapshot;
+          yield* site.loadSnapshot({ ...storage, state: idle });
+          yield* reject;
+          yield* site.loadSnapshot(storage);
           return reserved;
         });
         const deliver = Effect.fnUntraced(function* (

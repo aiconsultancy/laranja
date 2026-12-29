@@ -38,7 +38,12 @@ import {
   savedHandover,
   transitionReceipts,
 } from "./handover.ts";
-import { journalKey, reconcileKey } from "./journal.ts";
+import {
+  commandKey,
+  JournalEntry,
+  journalKey,
+  reconcileKey,
+} from "./journal.ts";
 import { verifyPilot } from "./proof.ts";
 import {
   confirmReopening,
@@ -252,6 +257,69 @@ function matchesImport(
   return found || !imports.length ? pointers.values() : undefined;
 }
 
+// The last domain decision and the environment snapshot commit together.
+// Read one indexed decision, including Rollback which shares the admission
+// namespace with cancellable Requests. Older positions are not reconstructed.
+function latestMatches(
+  kv: Pick<SyncKvStorage, "get">,
+  original: typeof Target.Type,
+  { state, applied }: NonNullable<ReturnType<typeof transitionReceipts>>,
+) {
+  const count = kv.get("count");
+  if (
+    !Schema.is(Schema.Natural)(count) ||
+    !Number.isSafeInteger(count) ||
+    kv.get("order:" + (count + 1)) !== undefined
+  )
+    return false;
+  if (count === 0)
+    return state._tag === "idle" && applied.generation === original.generation;
+  const key = kv.get("order:" + count);
+  if (
+    typeof key !== "string" ||
+    !/^(?:Start|Approve|admit|Observe|Cancel):[a-z][a-z0-9-]{0,62}$/.test(key)
+  )
+    return false;
+  const entry = Schema.decodeUnknownOption(JournalEntry, {
+    onExcessProperty: "error",
+  })(kv.get(key));
+  if (Option.isNone(entry)) return false;
+  const { input, authority, receipt } = entry.value;
+  if (
+    !authority ||
+    !input.allowed ||
+    commandKey(input) !== key ||
+    input.scope !== original.scope ||
+    input.operation !== receipt.operation ||
+    receipt.generation !== state.generation
+  )
+    return false;
+  if (state._tag === "idle") {
+    if (input.action._tag === "Cancel")
+      return (
+        receipt.result === "cancelled" &&
+        input.generation === state.generation &&
+        kv.get(journalKey("Start", input.operation)) === undefined
+      );
+    return (
+      input.action._tag === "Observe" &&
+      input.operation === applied.operation &&
+      receipt.result === (state.failed ? "failed" : "verified")
+    );
+  }
+  const action = {
+    reserved: "Request",
+    approved: "Approve",
+    executing: "Start",
+    recovering: "Rollback",
+  } as const;
+  return (
+    input.operation === state.operation &&
+    input.action._tag === action[state._tag] &&
+    receipt.result === (state._tag === "recovering" ? "executing" : state._tag)
+  );
+}
+
 // Pause clears the acknowledgement time. A later applied generation
 // requires an acknowledgement after Activate. Observe settles that switch
 // atomically, even when a later operation has already been reserved.
@@ -387,6 +455,14 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     return conflict();
   const staging = matchesImport(source, imports, applied, history.pending);
   if (!staging) return conflict();
+  // Static origins compare generations, while some providers additionally
+  // reserve the pilot operation label. Do not certify an ambiguous switch.
+  if (
+    (applied.generation !== source.target.generation &&
+      applied.operation === source.target.operation) ||
+    !latestMatches(kv, source.target, history)
+  )
+    return conflict();
   const times = switchTimes(
     kv,
     source.target,

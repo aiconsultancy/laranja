@@ -817,6 +817,12 @@ test(
         expect(refusal.status).toBe(409);
         expect(yield* Effect.promise(() => refusal.text())).toBe("");
         expect(yield* site.snapshot).toEqual(before);
+        yield* site.loadSnapshot({
+          ...storage,
+          applied: { ...target, generation: target.generation + 1 },
+          appliedAt: yield* Clock.currentTimeMillis,
+        });
+        expect((yield* site.readReceipt(operator, active)).status).toBe(409);
         yield* site.loadSnapshot(storage);
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
       }),
