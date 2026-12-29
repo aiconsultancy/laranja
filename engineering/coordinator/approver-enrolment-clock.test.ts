@@ -14,6 +14,17 @@ import { keyOptions } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import { enrolApprover } from "./approver-enrolment.ts";
 
+const withSamples = (clock: Clock.Clock, sample: () => number) =>
+  Effect.provideService(Clock.Clock, {
+    currentTimeNanos: clock.currentTimeNanos,
+    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: clock.monotonicTimeNanos,
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    sleep: (duration) => clock.sleep(duration),
+    currentTimeMillis: Effect.sync(sample),
+    currentTimeMillisUnsafe: sample,
+  });
+
 test("verified observations at and after signature verification survive rollback and retry", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -32,15 +43,7 @@ test("verified observations at and after signature verification survive rollback
         const sample = () => (now + (samples[i++] ?? 5)) * 1000;
         const attempt = enrolApprover(host, confirm()).pipe(
           Effect.provideContext(visitor),
-          Effect.provideService(Clock.Clock, {
-            currentTimeNanos: clock.currentTimeNanos,
-            currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-            monotonicTimeNanos: clock.monotonicTimeNanos,
-            monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-            sleep: (duration) => clock.sleep(duration),
-            currentTimeMillis: Effect.sync(sample),
-            currentTimeMillisUnsafe: sample,
-          }),
+          withSamples(clock, sample),
         );
         expect((yield* Effect.flip(attempt)).status).toBe(
           samples[1] === 2 ? 403 : 409,
@@ -137,7 +140,8 @@ test("signed time refusals retain the operator sample after delayed key lookup",
     Effect.gen(function* () {
       for (const reason of ["nbf", "expired", "future-iat"]) {
         using db = fresh();
-        const { now, clock, run, signIn, confirm, recorded } = yield* setup(db);
+        const { now, clock, run, signIn, confirm, recorded, host, visitor } =
+          yield* setup(db);
         const jwt = yield* signIn(
           reason === "nbf"
             ? { nbf: now + 6 }
@@ -145,26 +149,33 @@ test("signed time refusals retain the operator sample after delayed key lookup",
               ? { exp: now + 5 }
               : { iat: now + 100 },
         );
-        const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+        let seconds = 5;
         const verify = verifier(
           {
             timeoutDuration: 5000,
-            [customFetch]: (url) =>
-              execute(
-                clock
-                  .setTime((now + 95) * 1000)
-                  .pipe(
-                    Effect.andThen(
-                      Effect.promise(() => keyOptions[customFetch](url)),
-                    ),
-                  ),
-              ),
+            [customFetch]: (url) => {
+              seconds = 95;
+              return keyOptions[customFetch](url);
+            },
           },
           "tracked",
         );
-        expect((yield* Effect.flip(run(confirm(jwt), { verify }))).status).toBe(
-          403,
+        const attempt = enrolApprover(
+          {
+            ...host,
+            verify: (policy, request, retain) =>
+              verify(policy, request, (observed) => {
+                retain?.(observed);
+                // Roll back during the first journal callback.
+                seconds = 5;
+              }),
+          },
+          confirm(jwt),
+        ).pipe(
+          Effect.provideContext(visitor),
+          withSamples(clock, () => (now + seconds) * 1000),
         );
+        expect((yield* Effect.flip(attempt)).status).toBe(403);
         expect(readReady(db).control.invitation?.greatestSecond).toBe(
           InvitationWatermark.make(now + 95),
         );
@@ -226,6 +237,46 @@ test("cancellation during key retrieval preserves verified time but never submit
         expect(recorded(db)).toBeNull();
         if (seconds === 95)
           expect((yield* Effect.flip(run())).status).toBe(409);
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("expiry at SQLite write lock acquisition refuses the insert and retains the time", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const failReadiness of [false, true]) {
+        using db = fresh();
+        const { now, clock, host, visitor, confirm, run, recorded } =
+          yield* setup(db);
+        if (failReadiness)
+          db.run(`CREATE TEMP TRIGGER fail_readiness BEFORE UPDATE OF ready ON dispatch_ready
+            WHEN NEW.ready = 1 AND (SELECT greatest FROM installation) = ${now + 90}
+            BEGIN SELECT RAISE(ABORT, 'readiness failed'); END`);
+        const attempt = enrolApprover(host, confirm()).pipe(
+          Effect.provideContext(visitor),
+          atClaimDispatch(
+            clock,
+            now + 5,
+            () => now + (db.inTransaction ? 90 : 5),
+          ),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(
+          failReadiness ? 503 : 409,
+        );
+        if (failReadiness) {
+          using restarted = db.reopen();
+          expect(() => readReady(restarted)).toThrow();
+          expect(
+            restarted.query("SELECT greatest FROM installation").get(),
+          ).toEqual({ greatest: now + 90 });
+          expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+        } else {
+          expect(readReady(db).control.invitation?.greatestSecond).toBe(
+            InvitationWatermark.make(now + 90),
+          );
+          expect((yield* Effect.flip(run())).status).toBe(409);
+          expect(recorded(db)).toBeNull();
+        }
       }
     }).pipe(Effect.scoped),
   ));

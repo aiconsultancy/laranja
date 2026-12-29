@@ -104,22 +104,22 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       return structuredClone(current);
     },
     insertIfCurrent(expected, receipt, guard) {
-      const live = load(db);
-      if (
-        !isDeepStrictEqual(current, expected) ||
-        !isDeepStrictEqual(owner, expected.nomination.owner) ||
-        !isDeepStrictEqual(live.inventory, original.inventory) ||
-        !isDeepStrictEqual(
-          live.control.invitation?.record,
-          expected.nomination.owner,
-        ) ||
-        db.query("SELECT id FROM enrolment WHERE id=1").get()
-      )
-        return false;
       const data = Option.getOrThrow(encode(receipt));
       const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
-      return writer.commit(db, guard, () =>
-        strictEqual(insert.run(data).changes, 1),
+      return writer.commit(
+        db,
+        () => {
+          const live = load(db);
+          return (
+            isDeepStrictEqual(current, expected) &&
+            isDeepStrictEqual(owner, expected.nomination.owner) &&
+            isDeepStrictEqual(live.inventory, original.inventory) &&
+            isDeepStrictEqual(live.control.invitation?.record, owner) &&
+            !db.query("SELECT id FROM enrolment WHERE id=1").get() &&
+            guard()
+          );
+        },
+        () => strictEqual(insert.run(data).changes, 1),
       );
     },
     recorded: () => {

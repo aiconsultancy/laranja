@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ok } from "node:assert";
+import { ok, strictEqual } from "node:assert";
 
 import {
   type Brand,
@@ -23,6 +23,7 @@ import { handoff } from "../../tests/provision-owner-fixture.ts";
 import { authorize, policy, sign } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import {
+  ApproverNomination,
   enrolApprover,
   nominationDigest,
   EnrolmentReceipt,
@@ -47,6 +48,44 @@ export type EnrolmentContract = [
   Has<"TrialEnvironmentScope", Receipt["nomination"]["scope"]>,
   Has<"TrialPolicyVersion", Receipt["nomination"]["policyVersion"]>,
 ];
+
+test("the signed nomination matches an independent fixed digest", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const nomination = yield* Schema.decodeEffect(ApproverNomination)({
+        id: "a".repeat(32),
+        owner: {
+          reservation: {
+            target: {
+              account: "a".repeat(32),
+              host: "deploy.example.org",
+              owner: "owner@example.org",
+              version: "v1.2.3",
+            },
+            plan: "b".repeat(64),
+            issuer: "https://test.cloudflareaccess.com",
+            audience: "a".repeat(64),
+            provider: "example-idp",
+            ownerPrincipal: "user:owner",
+            openedAt: 1799999940,
+            expiresAt: 1800000060,
+          },
+          state: "claimed",
+          authenticatedAt: 1799999999,
+          boundAt: 1800000000,
+        },
+        scope: "studio/laranja/production",
+        nominee: "user:check",
+        openedAt: 1800000001,
+        expires: 1800000120000,
+        policyVersion: "policy-1",
+      });
+      strictEqual(
+        yield* nominationDigest(nomination),
+        "338d9fd034367a2cfea97d3ae79c62aef492382f3e92ebeb9af22f695a7c10f2",
+      );
+    }),
+  ));
 
 test("only one signed enrolment wins and a restarted operator cannot replay or replace it", () =>
   Effect.runPromise(
@@ -193,6 +232,20 @@ test("a fresh human must explicitly confirm this nomination on this installation
       ])
         expect(
           (yield* Effect.flip(run(confirm(undefined, headers)))).status,
+        ).toBe(403);
+      const valid = confirm();
+      const unexpected = () => Effect.die("unexpected verification");
+      for (const invalid of [
+        new Request(valid, { method: "GET" }),
+        new Request(valid, { method: "POST", body: "ignored" }),
+        new Request(valid.url + "/other", {
+          method: "POST",
+          headers: valid.headers,
+        }),
+        confirm("first,second"),
+      ])
+        expect(
+          (yield* Effect.flip(run(invalid, { verify: unexpected }))).status,
         ).toBe(403);
       save(db, original);
       expect((yield* Effect.flip(run())).status).toBe(409);
@@ -436,14 +489,23 @@ test("a missing acknowledgement needs independent operator readback", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { recorded, run, now } = yield* setup(db);
+      const { hostFor, registration, run, now } = yield* setup(db);
+      const recovery = hostFor(db, structuredClone(registration));
       expect(
         (yield* Effect.flip(run(undefined, { recorded: () => null }))).status,
       ).toBe(503);
-      const receipt = recorded(db);
-      ok(receipt);
+      const receipt = yield* Schema.decodeUnknownEffect(EnrolmentReceipt)(
+        recovery.recorded(),
+      );
       expect((yield* Effect.flip(run())).status).toBe(409);
-      expect(recorded(db)).toEqual(receipt);
+      expect(recovery.recorded()).toEqual(receipt);
+      const changed = "d".repeat(32);
+      Object.assign(registration.nomination, { id: changed });
+      expect(recovery.recorded()).toEqual(receipt);
+      db.run("UPDATE enrolment SET data=json_set(data,'$.nomination.id',?)", [
+        changed,
+      ]);
+      expect(recovery.recorded).toThrow();
       expect(
         Option.isNone(
           Schema.decodeOption(EnrolmentReceipt)({

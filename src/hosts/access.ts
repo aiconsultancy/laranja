@@ -177,10 +177,11 @@ export const verifier = (
     // system clock. Tracked callers also check the session at commit.
     const sampled =
       time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
+    // Capture both ends of verification before either journal callback.
     // A verified refusal can also finish after a grant has expired.
     const verifiedTimes = Effect.gen(function* () {
-      if (sampled !== undefined) onVerifiedTime?.(sampled);
       const now = yield* Clock.currentTimeMillis;
+      if (sampled !== undefined) onVerifiedTime?.(sampled);
       onVerifiedTime?.(now);
       return now;
     });

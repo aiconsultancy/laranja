@@ -217,11 +217,19 @@ export const handoff = Effect.fnUntraced(function* (
       ) => {
         ok(db === journal);
         ok(active);
-        const { snapshot, commit } = active;
-        if (!guard()) return false;
-        active = undefined;
-        commit({ submit, expected: snapshot });
-        return true;
+        const session = active;
+        // Acquire the write lock before the final comparison and guard.
+        // On refusal, commit any later second before restoring readiness
+        // in the time-only commit. A pass cannot advance the second.
+        return db
+          .transaction(() => {
+            if (!guard()) return false;
+            active = undefined;
+            submit();
+            session.commit();
+            return true;
+          })
+          .immediate();
       },
     },
     // All other probe inputs are fixed. Both pin checks and the probe

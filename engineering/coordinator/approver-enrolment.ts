@@ -98,11 +98,12 @@ type Receipt = typeof EnrolmentReceipt.Type;
 // Before any read, current must assert the same journal owns the clock,
 // owner store and writer. Use a tracked Access verifier with bounded signing
 // key retrieval. For a verified principal and well-formed session window,
-// report both samples even on a time-based denial.
+// take both samples before journal I/O, even on a time-based denial.
 // The operator resolves project, policy and version independently of the
 // nomination. Fence the registration, actual installation and
-// terminal owner record under the installation lock. Compare them and the
-// empty enrolment slot before calling guard once at synchronous insertion.
+// terminal owner record under the installation lock. Acquire the write
+// transaction before comparing them and the empty slot. Run guard once,
+// immediately before synchronous insertion.
 // Commit together with dispatch readiness. False means definitely not
 // inserted. Throw on uncertainty. Only read back from an admitted, ready
 // installation with the same retained claim and intact clock.
