@@ -43,7 +43,11 @@ export {
   selectCandidate,
   currentSelection,
 } from "./internal/change.ts";
-export { Inputs as InputRegistration, planInputs } from "./internal/inputs.ts";
+export {
+  Inputs as InputRegistration,
+  planInputs,
+  validRegistration,
+} from "./internal/inputs.ts";
 export {
   DetectedPlan,
   ManagedCatalog,

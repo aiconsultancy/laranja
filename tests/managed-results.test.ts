@@ -100,7 +100,7 @@ function trees(
   previous: Record<string, string> = web,
 ): Host["read"] {
   return (input) => {
-    const local = input.base === primary.base;
+    const local = input.paths.some((path) => path === pin.root);
     return Effect.succeed({
       source: input.source,
       base: tree(input.base, local ? previous : shared),
@@ -145,15 +145,17 @@ test("matching red and green results survive new PRs, heads and reordered commit
         "9db4758585dc922addd3b2a391361a22bc72d3084b89242d56d4b81b10b81359",
       );
       const head = "f".repeat(40);
+      const base = "9".repeat(40);
       const branch = { ...source, ref: "refs/heads/another" };
       const next = {
         ...setup,
         catalog: { ...setup.catalog, head },
-        discovery: { ...setup.discovery, head },
+        discovery: { ...setup.discovery, head, base },
         registration: {
           pin: {
             ...pin,
             source: branch,
+            base,
             revision: head,
             changeId: "C-90",
             candidateId: "replacement",
@@ -163,6 +165,7 @@ test("matching red and green results survive new PRs, heads and reordered commit
             {
               ...primary,
               source: branch,
+              base,
               revision: head,
               paths: primary.paths.toReversed(),
             },
@@ -186,6 +189,8 @@ test("matching red and green results survive new PRs, heads and reordered commit
         expect(selection).toMatchObject({
           advisory: true,
           status: "reused",
+          required: true,
+          result,
           origin: receipt,
         });
         if (selection.status !== "reused")
@@ -387,8 +392,32 @@ test("review, skipped tests, stale recipes and invalid pins cannot look up a res
         (yield* Effect.flip(select(setup, never, trees({}, shared, {})))).phase,
       ).toBe("mismatch");
       expect((yield* select(skipped, never, never)).status).toBe("skipped");
+      for (const proposal of [held, skipped, setup]) {
+        for (const base of [null, "9".repeat(40)])
+          expect(
+            (yield* Effect.flip(
+              select(
+                { ...proposal, discovery: { ...proposal.discovery, base } },
+                never,
+                never,
+              ),
+            )).phase,
+          ).toBe("mismatch");
+        expect(
+          (yield* Effect.flip(
+            select(
+              { ...proposal, registration: { pin, contributions: [common] } },
+              never,
+              never,
+            ),
+          )).phase,
+        ).toBe("mismatch");
+      }
+      const { execution: _omitted, ...incomplete } = setup;
+      expect((yield* Effect.flip(select(incomplete, never, never))).phase).toBe(
+        "mismatch",
+      );
       for (const patch of [
-        { installationId: "" },
         {
           registration: {
             ...registration,
@@ -402,7 +431,7 @@ test("review, skipped tests, stale recipes and invalid pins cannot look up a res
             test: { ...check, command: "unapproved" },
           },
         },
-        { execution: undefined },
+
         { execution: { ...execution, command: "other" } },
         {
           execution: {
@@ -410,6 +439,13 @@ test("review, skipped tests, stale recipes and invalid pins cannot look up a res
             image: image.replace(/a{64}$/, "b".repeat(64)),
           },
         },
+      ])
+        expect(
+          (yield* Effect.flip(select({ ...setup, ...patch }, never, never)))
+            .phase,
+        ).toBe("mismatch");
+      for (const patch of [
+        { installationId: "" },
         ...[
           "commandDigest",
           "toolchainDigest",
@@ -419,9 +455,9 @@ test("review, skipped tests, stale recipes and invalid pins cannot look up a res
         ].map((field) => ({ execution: { ...execution, [field]: "latest" } })),
         { verified: true },
       ])
-        expect(["arguments", "mismatch"]).toContain(
+        expect(
           (yield* Effect.flip(select({ ...setup, ...patch }, never, never)))
             .phase,
-        );
+        ).toBe("arguments");
     }),
   ));

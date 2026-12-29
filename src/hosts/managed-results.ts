@@ -12,6 +12,7 @@ import {
   SourceAlias,
   planInputs,
   planManaged,
+  validRegistration,
 } from "../preview-plan/index.ts";
 import { Scope } from "./diagnostic-contract.ts";
 import { hash } from "./import-site.ts";
@@ -115,7 +116,13 @@ export const selectManagedTest = Effect.gen(function* () {
   const recipe = yield* planManaged(discovery, catalog, choices);
   const { root, head } = recipe;
   const { pin } = registration;
-  if (!pin.source || pin.revision !== head || pin.root !== root)
+  if (
+    !validRegistration(registration) ||
+    !pin.source ||
+    pin.base !== discovery.base ||
+    pin.revision !== head ||
+    pin.root !== root
+  )
     return yield* mismatch();
   if (recipe.status === "review") return recipe;
   const { check } = recipe.steps[0];
@@ -170,7 +177,20 @@ export const selectManagedTest = Effect.gen(function* () {
   )(yield* host.lookupVerified(key, pin), strict).pipe(
     Effect.mapError(invalid),
   );
-  if (!result) return { ...target, key, status: "needed" } as const;
+  if (!result)
+    return {
+      ...target,
+      key,
+      required: check.required,
+      status: "needed",
+    } as const;
   if (!sameKey(key, result.key)) return yield* invalid();
-  return { ...target, key, status: "reused", origin: result } as const;
+  return {
+    ...target,
+    key,
+    required: check.required,
+    result: result.result,
+    status: "reused",
+    origin: result,
+  } as const;
 });
