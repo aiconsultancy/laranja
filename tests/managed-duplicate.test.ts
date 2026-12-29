@@ -177,6 +177,7 @@ test("foreign services, sources and selections are refused before reading source
       { installationId: "other" },
       ...[
         { candidateId: "other" },
+        { generation: pin.generation + 1 },
         { scope: { ...pin.scope, projectId: "other" } },
         { source: { ...next, repositoryId: "foreign" } },
         { source: { ...next, connectionId: "other" } },
@@ -205,10 +206,14 @@ test("foreign services, sources and selections are refused before reading source
     }
   }).pipe(Effect.runPromise));
 
-test("a skipped test or a recipe under review on either side cannot establish duplication", () =>
+test("enabled triggers can overlap for the same event even when either recipe is held", () =>
   Effect.gen(function* () {
+    const active = { id: "original", enabled: true, event: "selection" };
+    const additional = { ...active, id: "additional" };
+    const same = Schema.toEquivalence(ManagedTriggerComparison);
+    const measurement = yield* sample;
     for (const side of ["proposed", "active"] as const) {
-      const selected = pair[side];
+      const { execution: _, ...selected } = pair[side];
       const review = {
         ...selected,
         catalog: { ...selected.catalog, images: [] },
@@ -228,12 +233,42 @@ test("a skipped test or a recipe under review on either side cannot establish du
         ["review", review],
         ["skipped", skipped],
       ] as const) {
-        expect(yield* compare({ ...pair, [side]: value })).toEqual({
+        const current =
+          side === "proposed"
+            ? { ...pair, proposed: value, measurement }
+            : { ...pair, active: value };
+        const expected = yield* Schema.decodeEffect(ManagedTriggerComparison)(
+          current,
+        );
+        let verifications = 0;
+        const check = (trigger: typeof active) =>
+          compare(current, {
+            authorized: (selection) => same(selection, expected),
+            confirmed: (selection) =>
+              same(selection, expected) &&
+              active.enabled &&
+              trigger.enabled &&
+              active.id !== trigger.id &&
+              active.event === trigger.event,
+            verifiedRun: () => {
+              verifications++;
+              return true;
+            },
+          });
+        expect(yield* check(additional)).toEqual({
           advisory: true,
           status: "held",
           side,
           reason,
         });
+        expect(verifications).toBe(0);
+        for (const excluded of [
+          active,
+          { ...additional, enabled: false },
+          { ...additional, event: "release" },
+        ]) {
+          expect((yield* Effect.flip(check(excluded))).phase).toBe("grant");
+        }
       }
     }
   }).pipe(Effect.runPromise));

@@ -29,8 +29,9 @@ export class ManagedTriggerHost extends Context.Service<
     readonly current: Effect.Effect<unknown, PlanError>;
     readonly read: Parameters<typeof prepareIntegration>[0]["read"];
     readonly authorized: (selection: Selection) => boolean;
-    // Bind both trigger identities privately and confirm their complete
-    // setups and coexistence, even when both setups are identical.
+    // Privately bind two distinct triggers enabled for the same event.
+    // Confirm both setups and overlap if runnable. The planner decides
+    // whether either recipe is skipped or awaiting review.
     readonly confirmed: (selection: Selection) => boolean;
     // Authenticate this exact run and result from the selected active trigger.
     readonly verifiedRun: (measurement: typeof Measurement.Type) => boolean;
