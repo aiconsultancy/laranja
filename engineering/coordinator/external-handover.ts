@@ -104,6 +104,7 @@ const sameRun = Schema.toEquivalence(Run);
 const sameScope = Schema.toEquivalence(ChangeScope);
 const sameTarget = Schema.toEquivalence(Target);
 const samePin = Schema.toEquivalence(CandidatePin);
+const sameComparison = Schema.toEquivalence(Comparison);
 export class IntakeError extends Schema.TaggedError<IntakeError>()(
   "IntakeError",
   {
@@ -418,22 +419,25 @@ export const prepareExternalPreview = Effect.fn(
   storage: Reader,
   host: Host & {
     readonly comparison: Effect.Effect<unknown, IntakeError>;
+    readonly expected: Pick<typeof Comparison.Type, "sequence" | "review">;
   },
   request: Request,
 ) {
   const session = yield* authorize(host, request);
+  const { sequence, review } = host.expected;
   const read = host.comparison.pipe(
     Effect.flatMap((raw) =>
       Schema.decodeUnknownEffect(Comparison)(raw, {
         onExcessProperty: "error",
-      }),
+      }).pipe(Effect.mapError(unavailable)),
     ),
-    Effect.mapError(() => IntakeError.make({ reason: "unavailable" })),
   );
   const before = yield* read;
   const { pin } = session.binding.inputs;
   const selected = selectedPin(before, pin.candidateId);
   if (
+    before.sequence !== sequence ||
+    before.review !== review ||
     !selected ||
     !samePin(selected, pin) ||
     before.selection?.by === session.actor.principal ||
@@ -450,8 +454,7 @@ export const prepareExternalPreview = Effect.fn(
     session,
   );
   const current = yield* read;
-  if (!Schema.toEquivalence(Comparison)(before, current))
-    return yield* conflict();
+  if (!sameComparison(before, current)) return yield* conflict();
   const preview = yield* Schema.decodeEffect(PreviewReport)({
     changeId: pin.changeId,
     version: pin.version,

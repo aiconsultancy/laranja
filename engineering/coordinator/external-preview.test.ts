@@ -1,6 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
+import { mkdtempDisposableSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { Effect, Schema } from "effect";
 import { customFetch } from "jose";
@@ -24,7 +27,13 @@ import {
 import { identities } from "./identity-fixture.ts";
 import { storage } from "./incident-fixture.ts";
 import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
-import { choosePreview, json, success, type Keys } from "./selected-fixture.ts";
+import {
+  approver,
+  choosePreview,
+  json,
+  success,
+  type Keys,
+} from "./selected-fixture.ts";
 import { agent, reviewer } from "./signed-fixture.ts";
 
 const producer = "service:ci.access";
@@ -101,16 +110,22 @@ const exercise = Effect.fnUntraced(function* (
     });
   });
   const failed = () => IntakeError.make({ reason: "unavailable" });
-  const compare = Effect.gen(function* () {
-    const query = new Request(
-      "https://example.test/p/change?changeId=" + pin.changeId,
-      {
-        headers: { "Cf-Access-Jwt-Assertion": yield* keys.token(agent) },
-      },
-    );
-    const reply = yield* Effect.promise(() => worker.fetch(query, env));
-    return yield* Schema.decodeUnknownEffect(Comparison)(yield* success(reply));
-  }).pipe(Effect.mapError(failed));
+  const compareWith = (policy: unknown) =>
+    Effect.gen(function* () {
+      const query = new Request(
+        "https://example.test/p/change?changeId=" + pin.changeId,
+        {
+          headers: { "Cf-Access-Jwt-Assertion": yield* keys.token(agent) },
+        },
+      );
+      const ACCESS_POLICY = yield* json(policy);
+      const reply = yield* Effect.promise(() =>
+        worker.fetch(query, { ...env, ACCESS_POLICY }),
+      );
+      return yield* Schema.decodeUnknownEffect(Comparison)(
+        yield* success(reply),
+      );
+    }).pipe(Effect.mapError(failed));
   const host = {
     destination: {
       ...scope,
@@ -124,23 +139,46 @@ const exercise = Effect.fnUntraced(function* (
     ),
     read,
     completed: () => Effect.succeed(structuredClone(report)),
-    comparison: compare,
+    comparison: compareWith(binding.policy),
+    expected: { sequence: chosen.sequence, review: chosen.review },
   };
-  using original = new Database();
-  yield* acceptExternal(
-    storage(original),
-    host,
-    yield* submit(),
-    structuredClone(report),
-    upload,
-  );
-  using reboot = Database.deserialize(original.serialize());
+  using dir = mkdtempDisposableSync(join(tmpdir(), "external-preview-"));
+  const file = join(dir.path, "archive.db");
+  {
+    using original = new Database(file);
+    yield* acceptExternal(
+      storage(original),
+      host,
+      yield* submit(),
+      structuredClone(report),
+      upload,
+    );
+  }
+  using reboot = new Database(file, { create: false });
   const store = storage(reboot);
   const prepare = Effect.fnUntraced(function* (
     server: Parameters<typeof prepareExternalPreview>[1] = host,
   ) {
     return yield* prepareExternalPreview(store, server, yield* submit());
   });
+  expect(
+    yield* Effect.flip(
+      prepare({
+        ...host,
+        comparison: Effect.fail(IntakeError.make({ reason: "denied" })),
+      }),
+    ),
+  ).toMatchObject({ reason: "denied" });
+  for (const expected of [
+    {
+      ...host.expected,
+      sequence: Comparison.fields.sequence.make(chosen.sequence + 1),
+    },
+    { ...host.expected, review: Comparison.fields.review.make("e".repeat(64)) },
+  ])
+    expect(yield* Effect.flip(prepare({ ...host, expected }))).toMatchObject({
+      reason: "conflict",
+    });
   const prepared = yield* prepare();
   expect(prepared.extraBuilds).toBe(0);
   expect(prepared.sequence).toBe(chosen.sequence);
@@ -214,6 +252,48 @@ const exercise = Effect.fnUntraced(function* (
     ),
   ).toMatchObject({ reason: "denied" });
   expect(reads).toBe(2);
+  let queries = 0;
+  const revoked = {
+    ...binding.policy,
+    members: binding.policy.members.filter(
+      (member) => member.principal !== approver,
+    ),
+  };
+  expect(
+    yield* Effect.flip(
+      prepare({
+        ...host,
+        comparison: Effect.suspend(() =>
+          compareWith(++queries === 1 ? binding.policy : revoked),
+        ),
+      }),
+    ),
+  ).toMatchObject({ reason: "conflict" });
+  expect(queries).toBe(2);
+  const expanded = {
+    ...binding,
+    policy: {
+      ...binding.policy,
+      grants: [
+        ...binding.policy.grants,
+        { team: "external", preview: "Developer", production: null },
+      ],
+    },
+  };
+  let comparisons = 0;
+  expect(
+    yield* Effect.flip(
+      prepare({
+        ...host,
+        comparison: Effect.sync(() => {
+          comparisons++;
+          return chosen;
+        }),
+        current: () => (comparisons === 2 ? expanded : binding),
+      }),
+    ),
+  ).toMatchObject({ reason: "denied" });
+  expect(comparisons).toBe(2);
   expect(
     yield* Effect.promise(() =>
       env.STORE.head("assets/" + command.artifactDigest),
@@ -228,6 +308,16 @@ const exercise = Effect.fnUntraced(function* (
     );
   });
   const ticket = yield* issue();
+  const privateUrl = new Request("https://example.test/p/" + ticket.key + "/", {
+    headers: { "Cf-Access-Jwt-Assertion": yield* keys.token(producer) },
+  });
+  const denied = yield* Effect.promise(() =>
+    worker.fetch(privateUrl, producerEnv),
+  );
+  expect(denied.status).toBe(403);
+  expect(yield* Effect.promise(() => denied.text())).not.toContain(
+    "External preview",
+  );
   expect(yield* issue()).toEqual(ticket);
   expect(yield* prepare()).toEqual(prepared);
   const receipt = Receipt.make({ ...prepared.preview, ...ticket });
