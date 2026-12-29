@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
+import { hash } from "../src/hosts/import-site.ts";
 import { planIntegratedTest } from "../src/hosts/managed-integration.ts";
 import {
   ManagedTestResult,
@@ -9,12 +11,24 @@ import {
 } from "../src/hosts/managed-results.ts";
 import {
   ManagedRun,
+  ManagedRetry,
+  retryManagedTest,
+  finishManagedJUnit,
+  ManagedJUnitEvidence,
   finishManagedTest,
   reserveManagedTest,
+  reserveIntegratedTest,
 } from "../src/hosts/managed-runs.ts";
-import { PlanError } from "../src/preview-plan/index.ts";
+import { Revision } from "../src/preview-plan/index.ts";
 import { common, pin, primary, script } from "./inputs-fixture.ts";
-import { service, setup, trees, web } from "./managed-fixture.ts";
+import {
+  check,
+  execution,
+  service,
+  setup,
+  trees,
+  web,
+} from "./managed-fixture.ts";
 import { database, open } from "./managed-run-fixture.ts";
 
 const head = "e".repeat(40);
@@ -181,6 +195,14 @@ test("no test and missing setup cannot turn into matching evidence", () =>
         test: { required: false, approved: [] },
       },
     };
+    const db = yield* open(yield* database);
+    const count = () =>
+      db.prepare("SELECT fingerprint FROM managed_tests").all().length;
+    const operator = {
+      ...host,
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
     for (const [next, reason] of [
       [review, "review"],
       [skipped, "skipped"],
@@ -197,8 +219,40 @@ test("no test and missing setup cannot turn into matching evidence", () =>
           current: Effect.succeed({ preview: next, integrated }),
         }),
       ).toMatchObject({ status: "replan", reason: "no-preview-test" });
+      const pending = yield* reserveIntegratedTest(db, {
+        ...operator,
+        current: Effect.succeed({ ...pair, integrated: next }),
+      });
+      expect(pending).toMatchObject({
+        plan: { status: "held", reason },
+        attempt: null,
+      });
+      expect(count()).toBe(0);
     }
-  }).pipe(Effect.runPromise));
+    const blocked = yield* reserveIntegratedTest(db, {
+      ...operator,
+      current: Effect.succeed({ preview: review, integrated }),
+    });
+    expect(blocked).toMatchObject({
+      plan: { status: "held", reason: "preview-review" },
+      attempt: null,
+    });
+    expect(count()).toBe(0);
+    const added = {
+      ...operator,
+      current: Effect.succeed({ preview: skipped, integrated }),
+    };
+    const lost = yield* Effect.flip(
+      reserveIntegratedTest(db, { ...added, authorized: () => count() === 0 }),
+    );
+    expect(lost.phase).toBe("grant");
+    expect(count()).toBe(1);
+    expect(yield* reserveIntegratedTest(db, added)).toMatchObject({
+      plan: { status: "replan", reason: "no-preview-test" },
+      attempt: { status: "waiting" },
+    });
+    expect(count()).toBe(1);
+  }).pipe(Effect.scoped, Effect.runPromise));
 
 test.each(["passed", "failed"] as const)(
   "integration reuses one %s run and reserves changed inputs only once",
@@ -258,45 +312,23 @@ test.each(["passed", "failed"] as const)(
           sameSetup(livePreview, original) &&
           sameSetup(liveMapping.from, original) &&
           sameSetup(liveMapping.to, approved);
-        const selection = yield* planIntegratedTest({
-          authorized: (pair) =>
-            currentPair() &&
-            sameSetup(original, pair.preview) &&
-            sameSetup(approved, pair.integrated),
-          current: Effect.succeed({ preview, integrated: next }),
-          read: sourceRead,
-        });
-        if (selection.status === "held")
-          return yield* Effect.die("Test was not planned");
-        expect(selection.status).toBe(changed ? "replan" : "matching-inputs");
         let reads = 0;
         const reserve = (current: unknown, store = db) =>
-          reserveManagedTest(store, {
-            current: Effect.succeed(current),
-            read: (input) =>
-              Effect.gen(function* () {
-                const selected = yield* decode(current).pipe(
-                  Effect.mapError(() => PlanError.make({ phase: "grant" })),
-                );
-                const allowed = () =>
-                  currentPair() && sameSetup(selected, approved);
-                if (!allowed())
-                  return yield* PlanError.make({ phase: "grant" });
-                ++reads;
-                const files = yield* sourceRead(input);
-                if (!allowed())
-                  return yield* PlanError.make({ phase: "grant" });
-                return files;
-              }),
-            eligible: (selected, entry) =>
+          reserveIntegratedTest(store, {
+            current: Effect.succeed({ preview, integrated: current }),
+            authorized: (selection) =>
               currentPair() &&
+              sameSetup(original, selection.preview) &&
+              sameSetup(approved, selection.integrated),
+            read: (input) => {
+              reads++;
+              return sourceRead(input);
+            },
+            eligible: (selected, entry) =>
               sameSetup(approved, selected) &&
-              entry.run.key.fingerprint === selection.next.fingerprint &&
-              (changed
-                ? entry.action === "reserve" || entry.action === "wait"
-                : entry.action === "reuse" &&
-                  sameRun(entry.run, run) &&
-                  sameReceipt(entry.result, receipt)),
+              (entry.action !== "reuse" ||
+                (sameRun(entry.run, run) &&
+                  sameReceipt(entry.result, receipt))),
           });
         previewAllowed = false;
         expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
@@ -319,9 +351,17 @@ test.each(["passed", "failed"] as const)(
         expect(reads).toBe(0);
         if (!changed) {
           const missing = yield* open(yield* database);
+          const prepare = missing.prepare.bind(missing);
+          const statements: string[] = [];
+          missing.prepare = (sql) => {
+            statements.push(sql);
+            return prepare(sql);
+          };
           expect((yield* Effect.flip(reserve(next, missing))).phase).toBe(
             "grant",
           );
+          expect(statements.some((sql) => /INSERT/i.test(sql))).toBe(false);
+          expect(statements.some((sql) => /SELECT/i.test(sql))).toBe(true);
           expect(
             missing.prepare("SELECT fingerprint FROM managed_tests").all(),
           ).toHaveLength(0);
@@ -341,12 +381,13 @@ test.each(["passed", "failed"] as const)(
                 },
               }),
             )).phase,
-          ).toBe("grant");
+          ).toBe("changed");
         }
         const before = reads;
-        const result = yield* reserve(next);
-        expect(reads - before).toBe(2);
-        expect(result.status).toBe(expected);
+        const { plan, attempt: result } = yield* reserve(next);
+        expect(reads - before).toBe(4);
+        expect(plan.status).toBe(changed ? "replan" : "matching-inputs");
+        expect(result?.status).toBe(expected);
         if (!changed)
           expect(result).toMatchObject({ status: "reused", result: outcome });
       }
@@ -374,3 +415,348 @@ test("revoking access during a repository read stops the next read and withholds
       expect(count).toBe(stop);
     }
   }).pipe(Effect.runPromise));
+
+test("an integrated replacement requires its original job and report after reopening", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const db = yield* open(path);
+    let allowed = true;
+    let revoke = false;
+    let proof: typeof ManagedJUnitEvidence.Type | undefined;
+    const operator: Parameters<typeof reserveIntegratedTest>[1] = {
+      ...host,
+      read: (input) =>
+        trees(
+          input.source.ref === source.ref
+            ? { ...web, "bun.lock": script }
+            : web,
+        )(input),
+      authorized: () => allowed,
+      eligible: (_, entry) => {
+        if (revoke) allowed = false;
+        return entry.action !== "finish";
+      },
+      verifiedJUnit: (_, evidence) =>
+        !!proof && Schema.toEquivalence(ManagedJUnitEvidence)(proof, evidence),
+    };
+    revoke = true;
+    expect(
+      (yield* Effect.flip(reserveIntegratedTest(db, operator))).phase,
+    ).toBe("grant");
+    expect(
+      db.prepare("SELECT fingerprint FROM managed_tests").all(),
+    ).toHaveLength(0);
+    allowed = true;
+    revoke = false;
+    const first = yield* reserveIntegratedTest(db, operator);
+    expect(first.plan).toMatchObject({
+      status: "replan",
+      reason: "changed-inputs",
+    });
+    if (first.attempt?.status !== "reserved")
+      return yield* Effect.die("Missing integrated reservation");
+    const { run } = first.attempt;
+    expect(run.pin.revision).toBe(Revision.make(head));
+    const other = yield* open(path);
+    expect(
+      (yield* reserveIntegratedTest(other, operator)).attempt?.status,
+    ).toBe("waiting");
+    const bytes = readFileSync(
+      new URL("./fixtures/junit-green.xml.raw", import.meta.url),
+    );
+    const exit = {
+      run,
+      execution,
+      termination: "exited",
+      exitCode: 0,
+      durationMs: 507,
+    } as const;
+    proof = yield* Schema.decodeEffect(ManagedJUnitEvidence)({
+      exit,
+      path: check.report,
+      digest: hash(bytes),
+    });
+    yield* finishManagedJUnit(
+      db,
+      {
+        ...operator,
+        current: Effect.succeed(integrated),
+        eligible: () => true,
+        verifiedJUnit: (_, seen) =>
+          !!proof && Schema.toEquivalence(ManagedJUnitEvidence)(proof, seen),
+      },
+      { exit, path: check.report, bytes },
+    );
+    expect(
+      (yield* reserveIntegratedTest(other, operator)).attempt,
+    ).toMatchObject({
+      status: "reused",
+      result: "passed",
+      origin: { head, durationMs: 507 },
+    });
+    const match = {
+      ...operator,
+      current: Effect.succeed({ preview: integrated, integrated }),
+    };
+    expect(yield* reserveIntegratedTest(other, match)).toMatchObject({
+      plan: { status: "matching-inputs" },
+      attempt: { status: "reused", result: "passed" },
+    });
+    for (const candidate of [match, operator]) {
+      let verified = false;
+      const failure = yield* Effect.flip(
+        reserveIntegratedTest(other, {
+          ...candidate,
+          verifiedJUnit: (setup, evidence) => {
+            if (verified) return false;
+            verified = operator.verifiedJUnit?.(setup, evidence) === true;
+            return verified;
+          },
+        }),
+      );
+      expect(verified).toBe(true);
+      expect(failure.phase).toBe("grant");
+    }
+    proof = undefined;
+    expect(
+      (yield* Effect.flip(reserveIntegratedTest(other, match))).phase,
+    ).toBe("grant");
+    expect(
+      (yield* Effect.flip(reserveIntegratedTest(other, operator))).phase,
+    ).toBe("grant");
+    expect(
+      other.prepare("SELECT fingerprint FROM managed_tests").all(),
+    ).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an unresolved integrated recipe reserves nothing and mapping loss stops before insertion", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const review = {
+      ...integrated,
+      catalog: { ...integrated.catalog, images: [] },
+    };
+    const operator = {
+      ...host,
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
+    const decision = yield* reserveIntegratedTest(db, {
+      ...operator,
+      current: Effect.succeed({ ...pair, integrated: review }),
+    });
+    expect(decision).toMatchObject({
+      plan: { status: "held", reason: "review" },
+      attempt: null,
+    });
+    let reads = 0;
+    const stale = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...operator,
+        current: Effect.sync(() =>
+          ++reads === 1 ? { preview: review, integrated } : pair,
+        ),
+      }),
+    );
+    expect(stale.phase).toBe("changed");
+    expect(
+      db.prepare("SELECT fingerprint FROM managed_tests").all(),
+    ).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an integrated reservation survives withdrawal of only its action grant at commit", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const db = yield* open(path);
+    const observer = yield* open(path);
+    const operator: Parameters<typeof reserveIntegratedTest>[1] = {
+      ...host,
+      read: (input) =>
+        trees(
+          input.source.ref === source.ref
+            ? { ...web, "bun.lock": script }
+            : web,
+        )(input),
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
+    const seen: (typeof ManagedRun.Type)[] = [];
+    const result = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...operator,
+        eligible(_, entry) {
+          expect(entry.action).toBe("reserve");
+          seen.push(entry.run);
+          return (
+            observer.prepare("SELECT fingerprint FROM managed_tests").all()
+              .length === 0
+          );
+        },
+      }),
+    );
+    expect(result.phase).toBe("grant");
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual(seen[0]);
+    expect(
+      observer.prepare("SELECT fingerprint FROM managed_tests").all(),
+    ).toHaveLength(1);
+    expect(
+      (yield* reserveIntegratedTest(observer, operator)).attempt?.status,
+    ).toBe("waiting");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an integrated insert loser must retain the winner's wait grant through delivery", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const db = yield* open(path);
+    const writer = yield* open(path);
+    const winner = ManagedRun.fields.id.make(
+      "70000000-0000-4000-8000-000000000001",
+    );
+    const calls: string[] = [];
+    const winners: (typeof winner)[] = [];
+    const result = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...host,
+        read: (input) =>
+          trees(
+            input.source.ref === source.ref
+              ? { ...web, "bun.lock": script }
+              : web,
+          )(input),
+        verifiedJUnit: () => true,
+        eligible(_, entry) {
+          calls.push(entry.action);
+          if (entry.action === "reserve") {
+            const run = { ...entry.run, id: winner };
+            const bytes = Option.getOrThrow(
+              Schema.encodeOption(Schema.fromJsonString(Schema.Unknown))({
+                run,
+                result: null,
+              }),
+            );
+            writer
+              .prepare("INSERT INTO managed_tests VALUES(?,?)")
+              .run(run.key.fingerprint, bytes);
+            return true;
+          }
+          winners.push(entry.run.id);
+          return calls.length === 2;
+        },
+      }),
+    );
+    expect(result.phase).toBe("grant");
+    expect(calls).toEqual(["reserve", "wait", "wait"]);
+    expect(winners).toEqual([winner, winner]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an integrated wait cannot outlive verification of the original timeout", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const operator = {
+      ...host,
+      read: (input: Parameters<typeof host.read>[0]) =>
+        trees(
+          input.source.ref === source.ref
+            ? { ...web, "bun.lock": script }
+            : web,
+        )(input),
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
+    const first = yield* reserveIntegratedTest(db, operator);
+    if (first.attempt?.status !== "reserved")
+      return yield* Effect.die("Missing first job");
+    const timeout = yield* Schema.decodeEffect(ManagedRetry)({
+      run: first.attempt.run,
+      execution,
+      operator: "user:private",
+      reason: "timeout",
+      worker: "stopped",
+      durationMs: 30000,
+      digest: "d".repeat(64),
+    });
+    const checked: Parameters<typeof reserveIntegratedTest>[1] = {
+      ...operator,
+      verifiedTimeout: (_, receipt) =>
+        Schema.toEquivalence(ManagedRetry)(timeout, receipt),
+    };
+    yield* retryManagedTest(
+      db,
+      {
+        ...checked,
+        current: Effect.succeed(integrated),
+        authorizedRetry: () => true,
+        verifiedTimeout: (_, receipt) =>
+          Schema.toEquivalence(ManagedRetry)(timeout, receipt),
+      },
+      timeout,
+    );
+    expect((yield* reserveIntegratedTest(db, checked)).attempt?.status).toBe(
+      "waiting",
+    );
+    let verified = false;
+    const failure = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...checked,
+        verifiedTimeout: (_, receipt) => {
+          if (verified) return false;
+          verified = Schema.toEquivalence(ManagedRetry)(timeout, receipt);
+          return verified;
+        },
+      }),
+    );
+    expect(verified).toBe(true);
+    expect(failure.phase).toBe("grant");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["replacement", "withdrawal", "lost wait"])(
+  "an integrated handoff refuses %s during the journal read",
+  (fault) =>
+    Effect.gen(function* () {
+      const path = yield* database;
+      const db = yield* open(path);
+      const other = yield* open(path);
+      let allowed = true;
+      const operator: Parameters<typeof reserveIntegratedTest>[1] = {
+        ...host,
+        read: (input) =>
+          trees(
+            input.source.ref === source.ref
+              ? { ...web, "bun.lock": script }
+              : web,
+          )(input),
+        eligible: () => allowed,
+        verifiedJUnit: () => true,
+      };
+      if (fault !== "replacement")
+        expect(
+          (yield* reserveIntegratedTest(other, operator)).attempt?.status,
+        ).toBe("reserved");
+      const prepare = db.prepare.bind(db);
+      let reads = 0;
+      let replaced = 0;
+      db.prepare = (sql) => {
+        if (
+          sql.startsWith("SELECT entry") &&
+          ++reads === (fault === "withdrawal" ? 3 : 2)
+        ) {
+          if (fault === "withdrawal") allowed = false;
+          else
+            replaced = Number(
+              other
+                .prepare(
+                  "UPDATE managed_tests SET entry = json_set(entry, '$.run.id', ?)",
+                )
+                .run("70000000-0000-4000-8000-000000000003").changes,
+            );
+        }
+        return prepare(sql);
+      };
+      expect(
+        (yield* Effect.flip(reserveIntegratedTest(db, operator))).phase,
+      ).toBe("grant");
+      expect(allowed).toBe(fault !== "withdrawal");
+      expect(replaced).toBe(fault === "withdrawal" ? 0 : 1);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
