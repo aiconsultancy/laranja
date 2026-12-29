@@ -178,8 +178,12 @@ export const withoutApprovals = ({ storage, ...shared }: Snapshot) => ({
 
 export const execution = ({ storage }: Snapshot, pin: string) =>
   storage["handover:execution:" + pin];
-export const reopening = ({ storage }: Snapshot) =>
-  storage["handover:reopening"];
+export const reopening = ({ storage }: Snapshot) => {
+  const saved = storage["handover:reopening"];
+  return typeof saved === "object" && saved !== null && "winner" in saved
+    ? saved.winner
+    : saved;
+};
 export const attempts = ({ storage }: Snapshot) =>
   storage["handover:reopening-attempts"];
 export const decodeRecord = Schema.decodeUnknownEffect(HandoverApproval);

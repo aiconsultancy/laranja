@@ -613,12 +613,14 @@ test(
             original: pointer,
             expected: pointer,
           };
+          const step = {
+            ...staged,
+            digest: displaced,
+            order: { ...staged.order, target, instruction },
+          };
           return {
-            ["handover:execution:" + displaced]: {
-              ...staged,
-              digest: displaced,
-              order: { ...staged.order, target, instruction },
-            },
+            ["handover:execution:" + displaced]: step,
+            ["handover:approval:" + displaced]: step,
           };
         };
         // Reusing a pilot operation label alone is legitimate. A single
@@ -724,6 +726,7 @@ test(
         for (let i = 0; i < 62; i++) {
           const digest = i.toString(16).padStart(64, "0");
           extra["handover:execution:" + digest] = { ...staged, digest };
+          extra["handover:approval:" + digest] = { ...staged, digest };
           if (i === 60) yield* read(extra, 200);
         }
         yield* refused(extra);

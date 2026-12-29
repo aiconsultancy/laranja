@@ -136,34 +136,48 @@ test(
               },
             },
           };
-          yield* check(waiting, patch, status);
-          yield* check(settled, patch, status);
+          const signed = {
+            ...patch,
+            ["handover:approval:" + digest]:
+              patch["handover:execution:" + digest],
+          };
+          yield* check(waiting, signed, status);
+          yield* check(settled, signed, status);
         }
         // A second order for the final generation can be approved
         // earlier, but must remain usable until the lower generation ran.
         const repeated = "c".repeat(64);
-        const versions = (expires: number, version: string) => ({
-          ["handover:execution:" + digest]: {
-            ...imported,
-            digest,
-            approvedAt: 8,
-            order: {
-              ...imported.order,
-              target: site.earlier,
-              instruction: site.importOrder,
+        const versions = (expires: number, version: string) => {
+          const rows = {
+            ["handover:execution:" + digest]: {
+              ...imported,
+              digest,
+              approvedAt: 8,
+              order: {
+                ...imported.order,
+                target: site.earlier,
+                instruction: site.importOrder,
+              },
             },
-          },
-          ["handover:execution:" + repeated]: {
-            ...imported,
-            digest: repeated,
-            approvedAt: 1,
-            authority: {
-              ...imported.authority,
-              expires,
-              policyVersion: version,
+            ["handover:execution:" + repeated]: {
+              ...imported,
+              digest: repeated,
+              approvedAt: 1,
+              authority: {
+                ...imported.authority,
+                expires,
+                policyVersion: version,
+              },
             },
-          },
-        });
+          };
+          return {
+            ...rows,
+            ["handover:approval:" + digest]:
+              rows["handover:execution:" + digest],
+            ["handover:approval:" + repeated]:
+              rows["handover:execution:" + repeated],
+          };
+        };
         const version = imported.authority.policyVersion;
         yield* check(waiting, versions(9, version), 200);
         yield* check(waiting, versions(8, version), 409);

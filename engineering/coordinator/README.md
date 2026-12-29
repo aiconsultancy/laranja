@@ -527,6 +527,15 @@ each SQLite commit and external mutation. During Import, hold the pilot
 pointer stable while comparing and staging it. A new R2 version during
 proof verification stops staging even when the bytes are identical.
 
+A signed Import execution must retain its matching approval, including
+after replacement. Keep independent copies. A missing approval requires
+reconciliation. Never convert an incomplete signed staging to legacy data.
+When multiple Restore attempts compete, the coordinator now saves them
+with the winner. Confirm reader compatibility before an upgrade or downgrade.
+An older winner-only record cannot establish earlier attempts. Superseded
+attempts without independent confirmation can leave inspection inconclusive
+even after a different attempt succeeds. Check R2 and the operator records.
+
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
 its refresh. Signed delivery and reconciliation check the preceding
@@ -620,7 +629,9 @@ checks for the observed phase and stop on any disagreement.
   seed, journal, gate, reopening or reservation index. For a staged Import,
   verify the complete staging chain, current pointer and approvals. Require
   at most 61 executions before fencing. If a fence already landed without
-  a Pause receipt, keep it in place and reconcile the exact Pause first.
+  a Pause receipt, keep it in place and reconcile the exact Pause using
+  the original writer before installing this version. Measure the complete
+  interrupted Restore retry as well as the first close.
 - While paused, verify the fence and imported state against the original
   target. Before Activate require at most 62 executions including one
   matching signed Pause execution. Check the approvals, policy windows

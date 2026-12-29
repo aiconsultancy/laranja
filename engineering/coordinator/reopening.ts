@@ -4,11 +4,11 @@ import { Effect, Option, Schema } from "effect";
 import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import {
-  HandoverApproval,
+  type HandoverApproval,
   ReopeningAttempts as Attempts,
   reopeningAttemptsKey as attemptsKey,
   reopeningKey as confirmedKey,
-  reopeningHistoryKey,
+  Confirmation,
   retainedReopenings,
   sameDecision,
   attemptOrder,
@@ -24,7 +24,6 @@ import {
 export const hasReopening = (kv: ReadStore) =>
   kv.get(restoreOrderKey) !== undefined ||
   kv.get(attemptsKey) !== undefined ||
-  kv.get(reopeningHistoryKey) !== undefined ||
   kv.get(confirmedKey) !== undefined;
 
 type Approval = typeof HandoverApproval.Type;
@@ -41,7 +40,13 @@ const strict = { onExcessProperty: "error" } as const;
 const PointerText = Schema.fromJsonString(State);
 const encodePointer = Schema.encodeEffect(PointerText);
 const decodePointer = Schema.decodeOption(PointerText, strict);
-const decodeConfirmed = Schema.decodeUnknownEffect(HandoverApproval, strict);
+const decodeConfirmed = (value: unknown) =>
+  Schema.decodeUnknownEffect(
+    Confirmation,
+    strict,
+  )(value).pipe(
+    Effect.map((record) => ("winner" in record ? record.winner : record)),
+  );
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
@@ -67,8 +72,6 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   const decisions: Decision[] = [];
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
-  if (saved === undefined && kv.get(reopeningHistoryKey) !== undefined)
-    return yield* Effect.fail(conflict());
   if (!execution) {
     if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
     return { decisions, record: undefined };
@@ -169,8 +172,12 @@ export const confirmReopening = (
     if (!records?.some((row) => sameDecision(row, approval)) || !validNow())
       return false;
     // Keep the entire sequence, including unsuccessful backup orders.
-    if (records.length > 1) kv.put(reopeningHistoryKey, kv.get(attemptsKey));
-    kv.put(confirmedKey, approval);
+    kv.put(
+      confirmedKey,
+      records.length > 1
+        ? { winner: approval, history: kv.get(attemptsKey) }
+        : approval,
+    );
     kv.delete(attemptsKey);
     return true;
   });

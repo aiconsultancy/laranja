@@ -275,6 +275,7 @@ const archive = Effect.fnUntraced(function* (
           },
         }
       : final.order;
+    history["handover:approval:" + digest] = { ...final, order, digest };
     history["handover:execution:" + digest] = {
       ...final,
       order,
@@ -288,6 +289,7 @@ const archive = Effect.fnUntraced(function* (
       for (let i = 0; i < count - 4; i++) {
         const key = "handover:execution:" + i.toString(16).padStart(64, "0");
         rows[key] = history[key];
+        rows[key.replace("execution", "approval")] = history[key];
       }
       const text = yield* encode(rows);
       const digest = FrozenImportDigest.make(hash(text));
@@ -574,6 +576,9 @@ test(
         // Synthetic earlier Imports alongside the four signed executions.
         for (let i = 0; i < 61; i++) {
           const digest = i.toString(16).padStart(64, "0");
+          history["handover:approval:" + digest] = { ...staged, order, digest };
+          started["handover:approval:" + digest] =
+            history["handover:approval:" + digest];
           history["handover:execution:" + digest] = {
             ...staged,
             digest,

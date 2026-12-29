@@ -63,13 +63,18 @@ export const HandoverApproval = Schema.Struct({
 // A backup Restore can attempt or complete the R2 write without being
 // the order that closed the SQLite gate. Its approval survives here too.
 export const reopeningKey = "handover:reopening";
-export const reopeningHistoryKey = "handover:reopening-history";
 export const reopeningAttemptsKey = "handover:reopening-attempts";
 export const ReopeningAttempts = Schema.Struct({
   fence: Schema.String,
   approvals: Schema.Array(HandoverApproval),
 });
 
+// Single attempts and legacy confirmations store just the winner. New
+// competing attempts and the winner must survive or fail as one record.
+export const Confirmation = Schema.Union([
+  HandoverApproval,
+  Schema.Struct({ winner: HandoverApproval, history: ReopeningAttempts }),
+]);
 interface OrderBindings {
   readonly CONTROL: R2Bucket;
   readonly HANDOVER?: string;
@@ -159,8 +164,12 @@ export function decisionWindow(
   const through = approval.authority.expires - 1;
   const executed = sameDecision(approval, execution);
   const value = kv.get(approvalKey(approval.digest));
+  // Once superseded, an Import may be the only execution naming an
+  // occupied operation. Require its independent approval to match.
   if (value === undefined)
-    return executed ? { approval, through, exact: true } : undefined;
+    return executed && approval.order.instruction._tag !== "Import"
+      ? { approval, through, exact: true }
+      : undefined;
   const latest = Option.getOrUndefined(decodeApproval(value));
   if (
     !latest ||
@@ -688,15 +697,20 @@ export const approvedOrder = Effect.fnUntraced(function* (
 
 const decodeAttempts = Schema.decodeUnknownOption(ReopeningAttempts, strict);
 
+const decodeConfirmation = Schema.decodeUnknownOption(Confirmation, strict);
 export function retainedReopenings(kv: ReadStore) {
   const confirmed = kv.get(reopeningKey);
   const attempts = kv.get(reopeningAttemptsKey);
-  const history = kv.get(reopeningHistoryKey);
-  const winner = Option.getOrUndefined(decodeApproval(confirmed));
-  if (confirmed !== undefined && (!winner || attempts !== undefined)) return;
-  if (!winner && history !== undefined) return;
-  const rows = history === undefined ? attempts : history;
-  if (rows === undefined) return winner ? [winner] : [];
+  let winner: Approval | undefined;
+  let rows = attempts;
+  if (confirmed !== undefined) {
+    const record = Option.getOrUndefined(decodeConfirmation(confirmed));
+    if (!record || attempts !== undefined) return;
+    if (!("winner" in record)) return [record];
+    winner = record.winner;
+    rows = record.history;
+  }
+  if (rows === undefined) return [];
   const saved = Option.getOrUndefined(decodeAttempts(rows));
   const source = kv.get("migration:source");
   return saved?.fence &&

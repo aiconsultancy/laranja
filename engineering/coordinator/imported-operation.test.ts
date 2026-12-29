@@ -460,8 +460,7 @@ test(
         for (const [key, value] of Object.entries(snapshot.storage)) {
           if (!key.startsWith("handover:execution:")) rows[key] = value;
         }
-        // No execution records in older installations. The final source
-        // still identifies a switch. Unused approvals cannot reserve others.
+        // Legacy switches still reserve labels. Unused approvals do not.
         const unused = "f".repeat(64);
         rows["handover:approval:" + unused] = {
           ...staged,
@@ -487,10 +486,10 @@ test(
         const key = "handover:execution:" + pin;
         yield* site.loadSnapshot({ ...rows, [key]: staged });
         expect((yield* request()).status).toBe(409);
-        // A replaced Import can be the only execution still naming an
-        // earlier operation. Its retained approval must corroborate it.
+        // A superseded label needs corroboration from its approval.
         yield* site.loadSnapshot({
           ...snapshot.storage,
+          ["handover:approval:" + pin]: undefined,
           [key]: {
             ...staged,
             order: {
@@ -536,6 +535,7 @@ test(
         const full = { ...before.storage };
         for (let i = 0; i < 60; i++) {
           const digest = i.toString(16).padStart(64, "0");
+          full["handover:approval:" + digest] = { ...staged, digest };
           full["handover:execution:" + digest] = { ...staged, digest };
         }
         const digest = "f".repeat(64);
@@ -888,6 +888,7 @@ test(
         const storage = { ...snapshot.storage };
         for (let i = 0; i < 60; i++) {
           const digest = i.toString(16).padStart(64, "0");
+          storage["handover:approval:" + digest] = { ...staged, digest };
           storage["handover:execution:" + digest] = { ...staged, digest };
         }
         const size = (rows: Record<string, unknown>) =>
