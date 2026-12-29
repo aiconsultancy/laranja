@@ -315,6 +315,27 @@ test("JUnit requires a single complete report without XML extensions or referenc
     ).toBe("evidence");
   }).pipe(Effect.runPromise));
 
+test("Linux Bun durations retain every nanosecond at the command, suite and case limits", () =>
+  Effect.gen(function* () {
+    const exact = green
+      .toString()
+      .replace("0.008101", "0.001000000")
+      .replace("0.001494", "0.000999999")
+      .replace("0.000037", "0.000999998")
+      .replace("0.000027", "0.000000001");
+    expect(hash(exact)).toBe(yield* checkJUnit(encode(exact), 0, 1));
+    for (const invalid of [
+      exact.replace("0.001000000", "0.001000001"),
+      exact.replace("0.000999999", "0.001000001"),
+      exact.replace("0.000000001", "0.000000002"),
+      exact.replace("0.000000001", "0.0000000001"),
+      exact.replace("0.000999999", "0.0009999990"),
+    ])
+      expect(
+        (yield* Effect.flip(checkJUnit(encode(invalid), 0, 1))).phase,
+      ).toBe("evidence");
+  }).pipe(Effect.runPromise));
+
 test("JUnit corroborates tests, assertions, skipped cases, failures, locations and duration", () =>
   Effect.gen(function* () {
     const xml = green.toString();
@@ -331,7 +352,7 @@ test("JUnit corroborates tests, assertions, skipped cases, failures, locations a
       xml.replace('line="2"', 'line="0"'),
       xml.replace("12-29", "02-30"),
       xml.replace("0.008101", "NaN"),
-      xml.replace("0.008101", "0.0081011"),
+      xml.replace("0.008101", "0.0081011234"),
       xml.replace("0.008101", "0.001493"),
       xml.replace("0.001494", "0.000063"),
     ])
