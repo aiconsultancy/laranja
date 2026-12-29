@@ -58,7 +58,8 @@ interface Host {
 interface AcceptanceHost extends Host {
   // Fence ownership, refs and journal. Compare the snapshot and observation
   // against the independent archive, live locks, policy and comparison.
-  // Persist both records atomically for either outcome.
+  // Under the same fence, commit the operator record before publishing
+  // the local pair. If interrupted, stop reads until they agree again.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,

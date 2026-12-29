@@ -311,6 +311,7 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
         [{ ...access, verifiers: [author] }, reviewer],
       ] as const) {
         const trial = yield* submitted();
+        yield* trial.setPolicy(policy);
         const fresh = yield* trial.refresh(policy, jwt);
         const pending = fresh.writer({
           ...firstMove,
@@ -685,11 +686,12 @@ test("a session or snapshot can expire during read, review or proposal", () =>
 test("reject a first tip once, even after grant restoration or lost acknowledgement", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { incoming, writer, refresh, tree } = yield* submitted();
+      const { incoming, writer, refresh, tree, setPolicy } = yield* submitted();
       const policy = {
         ...access,
         members: access.members.filter((m) => m.principal !== "user:reviewer"),
       };
+      yield* setPolicy(policy);
       const fresh = yield* refresh(policy);
       const durable = fresh.writer({
         ...firstMove,
