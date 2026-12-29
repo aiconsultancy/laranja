@@ -15,6 +15,12 @@ bash bootstrap.sh plan \
 
 The local plan validates the account ID, hostname, owner address and platform and reports the pinned version if available. It cannot verify DNS, permissions or existing cloud resources. Run `bash scripts/test-bootstrap.sh` to exercise the release handover offline with synthetic inputs. Tests require `jq` and either `shasum` or `sha256sum`.
 
+## Rehearse the launcher commands offline
+
+Run `bun test tests/installation-command.test.ts` with the pinned dependencies. The [command adapter](../src/hosts/installation-command.ts) accepts the exact argument order in the [release handover](#release-boundary), including `--json` before `--plan` on install. It returns one JSON line on success and a nonzero exit code with empty output for invalid arguments, typed failures and defects. An interruption propagates without a result. The eventual process wrapper must exit unsuccessfully without printing a result in that case. Only the launcher prints a sign-in link after checking the verification result.
+
+The test supplies synthetic services for each command. It resumes after losing the invitation write reply, verifies the protected target, claims the pending invitation through a separate signed request and checks that a repeat leaves the claimed installation unchanged. The adapter has no public CLI registration. A release still needs a trusted provider, an independently verified executable and the matching control plane.
+
 ## Rehearse inspection offline
 
 Run `bun test tests/installation.test.ts` with the pinned dependencies. The [inspection code](../src/hosts/installation.ts) uses a synthetic read-only provider in these tests. It has no live CLI binding yet. The plan binds the requested account, hostname, owner and version to the verified CLI digest, active zone, Access issuer, human subject and intended policy digest. Retry on the same platform with the same verified binary. A change to any of these inputs invalidates the plan.
