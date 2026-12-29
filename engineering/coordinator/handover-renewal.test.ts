@@ -22,6 +22,7 @@ import {
   approvalKey,
   reopeningAttemptsKey,
   reopeningKey,
+  restoreOrderKey,
 } from "./handover-approval.ts";
 import { Authority, JournalEntry, reconcileKey } from "./journal.ts";
 import { reopenPilot } from "./reopening.ts";
@@ -468,6 +469,10 @@ test(
 );
 
 test.each([
+  ["Start", runner, restoreOrderKey],
+  ["Deliver", runner, restoreOrderKey],
+  ["Deliver", runner, reopeningAttemptsKey],
+  ["Deliver", runner, reopeningKey],
   ["Start", runner, "recurring activation"],
   ["Rollback", operator, "recurring activation"],
   ["Deliver", runner, "recurring activation"],
@@ -524,7 +529,13 @@ test.each([
           }
         }
         const rows = { ...storage };
-        if (fault === "damaged slot") {
+        if (
+          fault === restoreOrderKey ||
+          fault === reopeningAttemptsKey ||
+          fault === reopeningKey
+        ) {
+          rows[fault] = "d".repeat(64);
+        } else if (fault === "damaged slot") {
           const state = yield* Schema.decodeUnknownEffect(Schema.JsonObject)(
             rows["state"],
           );

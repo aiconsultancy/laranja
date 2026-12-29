@@ -30,6 +30,9 @@ const Fault = Schema.fromJsonString(
     "publish-pilot",
     "publish-after-provider",
     "switch-after-manifest",
+    "occupy-during-proof",
+    "publish-on-selection",
+    "replace-on-selection",
     "replace-after-provider",
     "rewrite-pilot",
     "replace-on-writer",
@@ -71,6 +74,8 @@ function damage(
 //   check after that read, just before a step's final write.
 // - "switch-after-manifest" advances the synthetic provider before the pointer write.
 // - "publish-pilot" publishes a pilot pointer during candidate or retained proof reads.
+// - "occupy-during-proof" inserts a conflicting manifest during those reads.
+// - "*-on-selection" changes policy or pilot ownership at the final preflight lookup.
 // - "*-after-provider" changes ownership or policy after a successful switch
 //   or exact provider readback, before SQLite acknowledgement.
 // - "rewrite-pilot" replaces the same pointer with a new version during Import.
@@ -126,13 +131,33 @@ export class TrustedHost extends Host {
       yield* Effect.promise(() => STORE.put("release", pilot));
       yield* Effect.promise(() => CONTROL.delete(faultKey));
     });
+    let selections = 0;
     const beforeRead = Effect.fnUntraced(function* (key: string) {
       if (
-        (key === ctx.id.name + "/proof/current" ||
-          key.startsWith("verified/")) &&
-        (yield* fault) === "publish-pilot"
+        key === ctx.id.name + "/proof/current" ||
+        key.startsWith("verified/")
       ) {
-        yield* publishPilot;
+        selections = 0;
+        const active = yield* fault;
+        if (active === "publish-pilot") yield* publishPilot;
+        if (active === "occupy-during-proof") {
+          const { generation } = yield* Schema.decodeUnknownEffect(
+            Schema.Struct({ generation: Schema.Natural }),
+          )(kv.get("state")).pipe(Effect.orDie);
+          const manifest =
+            "coordinator/" +
+            ctx.id.name +
+            "/manifests/" +
+            (generation + 1) +
+            ".json";
+          yield* Effect.promise(() => STORE.put(manifest, "{}"));
+          yield* Effect.promise(() => CONTROL.delete(faultKey));
+        }
+      }
+      if (key.startsWith("changes/") && ++selections === 2) {
+        const active = yield* fault;
+        if (active === "publish-on-selection") yield* publishPilot;
+        if (active === "replace-on-selection") yield* replaceRules;
       }
       if (
         HANDOVER &&
@@ -220,7 +245,7 @@ export class TrustedHost extends Host {
         get: (bucket, name) => {
           if (name === "get")
             return (key: string) =>
-              key.startsWith("verified/")
+              key.startsWith("verified/") || key.startsWith("changes/")
                 ? Effect.runPromise(beforeRead(key)).then(() => bucket.get(key))
                 : bucket.get(key);
           if (name === "head")

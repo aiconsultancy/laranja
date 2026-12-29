@@ -553,7 +553,9 @@ conversion can refuse a contradictory timeline.
 
 For each new Request, Approve, Start and Rollback, the coordinator checks
 ownership before proof verification and again between two CONTROL version
-checks. It samples time after the last external read and again inside
+checks. Start and Rollback sample the provider, desired pointer and next
+manifest after proof verification, inside that final policy window. The
+coordinator samples time after the last external read and again inside
 SQLite. The signed session, grants and any required promotion proof must
 still be valid at that sample. Exact receipt retries remain read-only.
 Signed handover transitions also check the operator session, exact stored
@@ -570,6 +572,15 @@ Observe checks the acknowledged switch and replays both release slots
 before settlement. Refresh and health projection check the original signed
 observation against reconciliation. A later report cannot extend the
 original deadline for acknowledging that switch.
+
+The environment object serializes signed commands and SQLite journal
+updates for that environment. Its lock does not cover the provider, the
+Change writer, R2 or CONTROL publishers. Hold the external provider fence
+through admission, delivery and acknowledgement. Keep the desired pointer,
+manifests, Change selection and controls stable except for the admitted
+writes. Platform preflight checks writer ownership and the exact activation,
+approval and policy versions after the final selection lookup. Keep those
+records and runner status stable through the independent updater's action.
 R2 and SQLite cannot commit atomically. Repeated reads cannot establish
 exclusive custody or prevent a delayed publication. If custody is uncertain,
 stop and reconcile the actual writer independently.
@@ -711,9 +722,11 @@ and preserve both stores until independent reconciliation.
 This limit applies to completed as well as interrupted older Restores.
 Beyond it, receipt replay and renewal refuse. Reconcile independently
 before upgrading.
-Before installation,
-measure the first Restore and retries with the longest expected histories and attempts and Deliver with
-the largest supported bundles against the host time limit.
+Before installation, measure the first Restore and retries with the longest
+expected histories and attempts. Each candidate winner requires a capacity
+check against the full attempt history. Measure Deliver and ResumeRollback
+with the longest histories and largest supported bundles against the host
+time limit.
 Signed receipt inspection keeps its 64-execution limit even after conversion.
 A remaining reservation header or boundary proves the history exceeded the
 limit. Inspection refuses even if a partial restore lost the older executions.
@@ -731,7 +744,9 @@ manifest agree, the current executor can acknowledge that switch without
 a new dispatch. A new acknowledgement requires the exact pending dispatch
 record in SQLite, even if the provider and desired state already agree.
 Signed switch checks replay the ordered journal from the imported or empty
-seed and compare the retained live and rollback slots. A takeover claim
+seed and compare the retained live and rollback slots. A closing Restore
+order, reopening attempts or a confirmation contradict an active writer.
+Keep both stores intact for independent reconciliation. A takeover claim
 must follow settlement of the prior release. A later refresh can follow
 the claim. Reconcile missing actions against the journal before retrying,
 even when Request or Approve remains available. Replay cost grows with

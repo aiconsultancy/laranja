@@ -27,6 +27,7 @@ import {
   UpdateId,
 } from "../../src/hosts/runner.ts";
 import {
+  authorityTime,
   authorize,
   controlRecord,
   current,
@@ -172,20 +173,27 @@ const selectedRelease = Effect.fnUntraced(function* (
     original.text,
     strict,
   );
-  const recheck = Effect.gen(function* () {
+  const recheck = Effect.fnUntraced(function* (
+    key: string,
+    record: { readonly version: string },
+    writer: Effect.Effect<void, Response> = Effect.void,
+  ) {
+    // Reuse the verified receipt for the final Change lookup. Recheck
+    // ownership and the exact controls after this external read.
+    const selected = yield* releaseSelection(bindings.STORE, actor, receipt);
     const report = yield* Schema.decodeEffect(Schema.fromJsonString(Report))(
       (yield* control("observation")).text,
       strict,
     );
+    yield* writer;
     if (
+      (yield* controlRecord(bindings.CONTROL, key)).version !==
+        record.version ||
       (yield* control("platform/approval")).version !==
         approvalRecord.version ||
       (yield* control("rules")).version !== policy.version
     )
       return yield* Effect.fail(conflict());
-    // Check the mutable Change journal last, after all status and authority
-    // reads. Reuse the verified receipt without downloading its bundle again.
-    const selected = yield* releaseSelection(bindings.STORE, actor, receipt);
     const live = settled(ctx);
     if (
       !switchJournal(kv, scope, yield* Clock.currentTimeMillis, {
@@ -220,7 +228,7 @@ const selectedRelease = Effect.fnUntraced(function* (
     if ((yield* check("Approve")) !== proof.verifier)
       return yield* Effect.fail(conflict());
     return { now, version };
-  }).pipe(Effect.mapError(conflict));
+  }, Effect.mapError(conflict));
   return { expected, approved, recheck };
 }, Effect.mapError(conflict));
 
@@ -256,7 +264,13 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
       return deny(409);
     if (activation.kind !== input.kind) return deny(409);
 
-    yield* checkWriter(ctx.storage.kv, bindings, request, applied.scope);
+    const writer = checkWriter(
+      ctx.storage.kv,
+      bindings,
+      request,
+      applied.scope,
+    );
+    yield* writer;
     const { expected, approved, recheck } = yield* selectedRelease(
       ctx,
       bindings,
@@ -276,22 +290,11 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
       report.requestedBy !== session.principal
     )
       return deny();
-    if (
-      (yield* controlRecord(bindings.CONTROL, key)).version !== record.version
-    )
-      return deny(409);
-    yield* current(bindings.CONTROL, session);
-    const { now, version } = yield* recheck;
+    const since = yield* current(bindings.CONTROL, session);
+    const { now, version } = yield* recheck(key, record, writer);
     if (
       session.authority.policyVersion !== version ||
-      session.authority.expires <= now ||
-      !grant(
-        session.rules,
-        session.principal,
-        session.intent.action,
-        applied,
-        now,
-      )
+      authorityTime(session, now, since) === undefined
     )
       return deny();
     yield* verifyPlatformActivation(
@@ -321,13 +324,9 @@ export const platformProjection = Effect.fn("coordinator.platformProjection")(
       bindings,
       applied,
     );
-    if (
-      (yield* controlRecord(bindings.CONTROL, key)).version !==
-        record.version ||
-      !sameStatus(data.report, yield* readRunnerStatus(bindings.STORE))
-    )
+    if (!sameStatus(data.report, yield* readRunnerStatus(bindings.STORE)))
       return;
-    const { now } = yield* recheck;
+    const { now } = yield* recheck(key, record);
     const view = yield* verifyPlatformEvidence(
       data,
       expected,

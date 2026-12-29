@@ -202,6 +202,8 @@ export function switchJournal(
   through: number,
   policy: PolicySnapshot,
 ) {
+  // Only a closed gate can have a Restore order, attempts or confirmation.
+  if (hasReopening(kv)) return;
   const result =
     kv.get(backup) === undefined
       ? directTimeline(kv, scope, through)
@@ -472,6 +474,7 @@ export function importedOperations(
   // Only a previously verified frozen index needs no live policy.
   check?: { now: number; policy: PolicySnapshot },
 ) {
+  if (hasReopening(kv)) return;
   if (kv.get(backup) === undefined)
     return currentHandover(kv) === null &&
       !hasImport(kv) &&

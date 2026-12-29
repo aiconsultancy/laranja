@@ -280,6 +280,13 @@ const rehearse = Effect.fnUntraced(function* (
     expect(refused.status).toBe(409);
     expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
     yield* Effect.promise(() => store.delete("release"));
+    yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+    expect((yield* start).status).toBe(409);
+    expect(yield* inspect).toEqual(before);
+    expect(
+      yield* Effect.promise(() => store.head(manifestKey(restored))),
+    ).not.toBeNull();
+    yield* Effect.promise(() => store.delete(manifestKey(restored)));
     yield* client.put(scope + "/approval-fault", "replace-on-writer");
     expect((yield* start).status).toBe(403);
     expect(yield* inspect).toEqual(before);

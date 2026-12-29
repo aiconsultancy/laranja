@@ -504,6 +504,12 @@ test(
               expect(yield* inspect).toEqual(before);
               yield* Effect.promise(() => store.delete(key));
             }
+            yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+            expect(yield* client.status(runner, "Start")).toBe(409);
+            expect(yield* inspect).toEqual(before);
+            expect(
+              yield* Effect.promise(() => store.head(manifestKey(switched))),
+            ).not.toBeNull();
             yield* Effect.promise(() =>
               store.put(manifestKey(switched), encoded),
             );

@@ -141,6 +141,7 @@ const command = Effect.fnUntraced(function* (
   let now: number;
   let proofValid: ((at: number) => boolean) | undefined;
   let facts: typeof Change.Encoded.action;
+  let admission = writer;
   if (action === "Start" || action === "Rollback") {
     const applied = kv.get("applied");
     if (
@@ -156,11 +157,24 @@ const command = Effect.fnUntraced(function* (
         target.generation,
         yield* Clock.currentTimeMillis,
         session,
-      ) ||
-      !(yield* canPrepareDelivery(bindings.STORE, target, applied)) ||
-      !sameTarget((yield* bindings.PROVIDER.read(target.scope)).target, applied)
+      )
     )
       return deny(409);
+    // SQLite is serialized for this command. Sample the external predecessor
+    // and manifest after the proof, inside the same policy window as ownership.
+    admission = Effect.gen(function* () {
+      const current = yield* bindings.PROVIDER.read(target.scope);
+      if (
+        !sameTarget(current.target, applied) ||
+        !(yield* canPrepareDelivery(bindings.STORE, target, applied))
+      )
+        return yield* Effect.fail(deny(409));
+      yield* writer;
+    }).pipe(
+      Effect.mapError((error) =>
+        error instanceof Response ? error : deny(503),
+      ),
+    );
   }
   if (action === "Rollback") {
     const plan = state && rollbackPlan(state);
@@ -170,7 +184,7 @@ const command = Effect.fnUntraced(function* (
       bindings.STORE,
       session,
       target.generation,
-      writer,
+      admission,
     );
     now = checked.now;
     facts = { _tag: "Rollback", proof: checked.proof, artifactVerified: true };
@@ -201,7 +215,7 @@ const command = Effect.fnUntraced(function* (
       control,
       bindings.STORE,
       session,
-      writer,
+      admission,
     );
     now = checked.now;
     proofValid = checked.validAt;

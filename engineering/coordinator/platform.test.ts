@@ -412,6 +412,7 @@ const success = Effect.fnUntraced(function* (response: Response) {
 const platform = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
+  fault?: "publish-on-selection" | "replace-on-selection",
 ) {
   const {
     request,
@@ -506,6 +507,12 @@ const platform = Effect.fnUntraced(function* (
   yield* put(production + "/observation", observed);
   const receipt = yield* success(yield* run(observer, "Observe", live));
 
+  if (fault) {
+    expect((yield* call(human, gateway)).status).toBe(200);
+    yield* put(production + "/approval-fault", fault);
+    expect((yield* call(human, gateway)).status).toBe(409);
+    return;
+  }
   expect((yield* call(reviewer, gateway)).status).toBe(403);
   expect((yield* call(runner, gateway)).status).toBe(403);
   expect((yield* call(human, { ...gateway, ...pair })).status).toBe(400);
@@ -758,6 +765,23 @@ test(
       Effect.gen(function* () {
         const keys = yield* identities();
         yield* withRuntime((host) => platform(host, keys), keys.jwks);
+      }),
+    ),
+  30_000,
+);
+
+test.each(["publish-on-selection", "replace-on-selection"] as const)(
+  "signed platform preflight checks ownership and policy after the final selection (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime(
+          (host) => platform(host, keys, fault),
+          keys.jwks,
+          undefined,
+          "approval",
+        );
       }),
     ),
   30_000,
