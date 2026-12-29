@@ -73,6 +73,22 @@ On any interruption or refusal, ensure both the backend grant and the client’s
 
 The caller verifies run freshness, trace authenticity, monitoring, mutation history and inventory completeness. This offline assessment checks their reported results. There is no denial round between confirmed absence and hostname reuse. Continuous monitoring of the replacement starts at the final round, leaving a gap after the initial reuse read. Verify both intervals separately. Denial does not prove that the old deployments are gone. Before lifecycle automation, independently verify their absence, the new deployment URLs, denial of each Worker subject at the other backend, anonymous and client denial on the sibling and replacement APIs, continuous isolation and cleanup.
 
+### Check backend teardown offline
+
+Run `bun test tests/preview-retirement.test.ts` to extend the trial with the [backend retirement assessment](../src/hosts/preview-retirement.ts). It rechecks the full revocation trace. Keep the old API healthy through the last denial round. Only start backend teardown after the final sibling read and a separate operator decision.
+
+Register the account, Worker, cluster, shared tunnel and database server with the trial. Independently register each allocation by Change, candidate, generation and preview ID. Use a later generation of the retiring candidate for the replacement. This synthetic trial requires three isolated allocations with distinct identifiers even across resource kinds and ignoring case. Use canonical provider IDs and lowercase version 4 UUIDs for Kubernetes UIDs. Keep only opaque IDs for credentials and secrets.
+
+Use a trusted observer and the same clock as the revocation trial. Collect these observations in strict order and assess within 60 seconds of starting the baseline.
+
+1. Before teardown, reconcile all three complete allocations with the provider records. Check ownership for every resource, including the namespace name and UID. Each allocation has one namespace, workload, volume, runner identity, secret, API backend, VPC Service, owned tunnel route, database, role and credential.
+2. After teardown, verify absence by every registered retiring ID in the same scope. Check separately that the namespace name is vacant. Report `verified-absent` only after a conclusive provider lookup. A deletion receipt, empty list, failed lookup or new occupant cannot establish absence.
+3. Reconcile the sibling and replacement allocations again. Make a fresh successful GET of the sibling marker with the same still-valid client session. Verify the store, marker and absence of mutation as above.
+
+The observer must authenticate each complete snapshot, bind it to this fresh run and independently rule out concurrent changes, missed resources and delayed writes. Withhold evidence for other layouts. On interruption, mismatch or uncertainty, keep access revoked, block further reuse, retain redacted evidence and track one incident. Reconcile manually before any retry.
+
+The assessment only compares reported facts. It makes no provider calls and authorises no deletion or reuse. A passing result covers the registered backend footprint at the observed times. Separately verify continuous health, deployment and URL retirement, Access, DNS and other grants, workspace export and retirement, and expiry handling.
+
 ## Persistent previews and releases
 
 Use [team access](team-access.md) for private previews and a public live site. Only promote content approved for public access. Both paths share a dedicated origin. Continue to restrict inputs to trusted static content.
