@@ -91,6 +91,23 @@ test("four distinct service challenges after a signed claim leave the pinned ins
     }).pipe(Effect.scoped),
   ));
 
+test("a later attempt can succeed with newly issued assertions after a stale challenge", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const { now, clock, challenge, calls, run } = yield* setup(db);
+    const before = readReady(db);
+    yield* run();
+    yield* clock.setTime((now + 32) * 1000);
+    yield* refused(run());
+    const issue = challenge((role) => role, { iat: now + 32, exp: now + 62 });
+    const result = yield* run({ challenge: issue });
+    expect(result.checkedAt).toBe(
+      InstallationRoleReport.fields.checkedAt.make((now + 32) * 1000),
+    );
+    expect(new Set(calls.map((c) => c.id)).size).toBe(calls.length);
+    expect(readReady(db)).toEqual(before);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
 test("an unclaimed installation cannot challenge a service", () =>
   Effect.runPromise(
     Effect.gen(function* () {
