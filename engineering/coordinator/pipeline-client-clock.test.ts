@@ -563,3 +563,60 @@ test("an unrelated route ignores a Pipeline header", () =>
     });
     expect((yield* handle(request, site().env)).status).toBe(404);
   }).pipe(Effect.runPromise));
+
+test.each(["logger", "grant", "control"])(
+  "CLI invocation cancellation at the synchronous sink (%s)",
+  (mode) => {
+    const controller = new AbortController();
+    const lines: string[] = [];
+    let handingOff = false;
+    const command = Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const env = {
+        ...site().env,
+        ACCESS_POLICY: yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(binding.policy),
+      };
+      const handler = gatewayHandler(
+        trackedAccess,
+        undefined,
+        pipelineReader(db, {
+          ...host,
+          permitted(...args) {
+            if (handingOff && mode === "grant") controller.abort();
+            return host.permitted(...args);
+          },
+        }),
+      );
+      const logger = yield* Console.Console;
+      const sink = new Proxy(logger, {
+        get(target, key, receiver): unknown {
+          if (key !== "log") return Reflect.get(target, key, receiver);
+          handingOff = true;
+          if (mode === "logger") controller.abort();
+          return (text: string) => lines.push(text);
+        },
+      });
+      yield* projectCommand(["pipeline", "get", "--json"], {
+        pipeline: {
+          deadline: PipelineDeadline.make(
+            (yield* Clock.monotonicTimeNanos) + 60_000_000_000n,
+          ),
+          identity: () => ({ origin, assertion: reader }),
+          post: (input) => handler(input, env),
+        },
+      }).pipe(Effect.provideService(Console.Console, sink));
+    }).pipe(Effect.scoped);
+    return Effect.gen(function* () {
+      const execute = Effect.runPromiseExitWith(yield* Effect.context<never>());
+      const result = yield* Effect.promise(() =>
+        execute(command, { signal: controller.signal }),
+      );
+      expect(handingOff).toBe(true);
+      expect(controller.signal.aborted).toBe(mode !== "control");
+      expect(lines).toHaveLength(mode === "control" ? 1 : 0);
+      expect(result._tag).toBe(mode === "control" ? "Success" : "Failure");
+    }).pipe(Effect.runPromise);
+  },
+);

@@ -1,4 +1,4 @@
-import { Clock, Console, Duration, Effect, Schema } from "effect";
+import { Clock, Console, Duration, Effect, Scheduler, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
@@ -275,20 +275,26 @@ const readPipeline = Effect.fnUntraced(function* (
     Schema.fromJsonString(operation.output),
   )(history).pipe(Effect.mapError(denied));
   const logger = yield* Console.Console;
-  let writing = true;
-  // The operator owns a synchronous local sink. Do not yield between
-  // the final authorization sample and handing the line to the sink.
+  // Keep the final grant sample and the synchronous local write in one
+  // scheduler turn. A separate Effect instruction lets the runtime deliver
+  // an interruption requested by a getter or grant callback before output.
+  const failed = () => PlanError.make({ phase: "output" });
   return yield* Effect.try({
-    try: () => {
-      const write = logger.log.bind(logger);
-      writing = false;
-      if (!current()) throw new Error("expired operator session");
-
-      writing = true;
-      write(text);
-    },
-    catch: () => (writing ? PlanError.make({ phase: "output" }) : denied()),
-  });
+    try: () => logger.log.bind(logger),
+    catch: failed,
+  }).pipe(
+    Effect.flatMap((write) =>
+      Effect.try({ try: current, catch: denied }).pipe(
+        Effect.flatMap((allowed) =>
+          allowed
+            ? Effect.try({ try: () => write(text), catch: failed })
+            : Effect.fail(denied()),
+        ),
+      ),
+    ),
+    Effect.interruptible,
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
+  );
 });
 
 export const projectCommand = Effect.fn("cli.project")(function* (
