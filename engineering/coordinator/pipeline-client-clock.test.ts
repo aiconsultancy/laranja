@@ -376,114 +376,120 @@ test("expiry inside a read grant stops the nested verification before key lookup
     expect(users).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["wrapped", "sink fault", "last sample", "gateway sample"])(
-  "CLI handoff refuses %s",
-  (phase) =>
-    Effect.gen(function* () {
-      const { db, reader, host, now } = yield* fixture;
-      const env = {
-        ...site().env,
-        ACCESS_POLICY: yield* Schema.encodeEffect(
-          Schema.fromJsonString(Schema.Unknown),
-        )(binding.policy),
-      };
-      let verified = 0;
-      const verify: typeof trackedAccess = (...args) => {
-        verified++;
-        return trackedAccess(...args);
-      };
-      const selected = pipelineReader(db, host);
-      const local = gatewayHandler(verify, undefined, selected);
-      const handler = gateway(verify, undefined, selected);
-      let status = 0;
-      let empty = false;
-      const command = projectCommand(["pipeline", "get", "--json"], {
-        pipeline: {
-          deadline: PipelineDeadline.make(60_000_000_000n),
-          identity: () => ({ origin, assertion: reader }),
-          post: (input) =>
-            phase === "wrapped"
-              ? Effect.promise(() =>
-                  handler.fetch(new Request(input), env),
-                ).pipe(
-                  Effect.tap((response) =>
+test.each([
+  "wrapped",
+  "missing reader",
+  "sink fault",
+  "last sample",
+  "gateway sample",
+])("CLI handoff refuses %s", (phase) =>
+  Effect.gen(function* () {
+    const { db, reader, host, now } = yield* fixture;
+    const env = {
+      ...site().env,
+      ACCESS_POLICY: yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(binding.policy),
+    };
+    let verified = 0;
+    const verify: typeof trackedAccess = (...args) => {
+      verified++;
+      return trackedAccess(...args);
+    };
+    const selected = pipelineReader(db, host);
+    const local = gatewayHandler(
+      verify,
+      undefined,
+      phase === "missing reader" ? undefined : selected,
+    );
+    const handler = gateway(verify, undefined, selected);
+    let status = 0;
+    let empty = false;
+    const command = projectCommand(["pipeline", "get", "--json"], {
+      pipeline: {
+        deadline: PipelineDeadline.make(60_000_000_000n),
+        identity: () => ({ origin, assertion: reader }),
+        post: (input) =>
+          phase === "wrapped"
+            ? Effect.promise(() => handler.fetch(new Request(input), env)).pipe(
+                Effect.tap((response) =>
+                  Effect.sync(() => {
+                    status = response.status;
+                  }),
+                ),
+              )
+            : Effect.suspend(() => {
+                sampling = phase === "gateway sample";
+                return local(input, env).pipe(
+                  Effect.tap((reply) =>
                     Effect.sync(() => {
-                      status = response.status;
+                      sampling = false;
+                      status = reply.status;
+                      empty = reply.body === null;
                     }),
                   ),
-                )
-              : Effect.suspend(() => {
-                  sampling = phase === "gateway sample";
-                  return local(input, env).pipe(
-                    Effect.tap((reply) =>
-                      Effect.sync(() => {
-                        sampling = false;
-                        status = reply.status;
-                        empty = reply.body === null;
-                      }),
-                    ),
-                  );
-                }),
-        },
-      });
-      let sampling = false;
-      let expired = false;
-      let calls = 0;
-      let expireAt = Infinity;
-      const lines: unknown[] = [];
-      const source = yield* Clock.Clock;
-      const wall = () => (now + (expired ? 60 : 0)) * 1000;
-      const clock: Clock.Clock = {
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        currentTimeMillis: Effect.sync(wall),
-        currentTimeMillisUnsafe: wall,
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => {
-          if (sampling && ++calls >= expireAt) expired = true;
-          return 0n;
-        },
-        sleep: (duration) => source.sleep(duration),
-      };
-      const sink = new Proxy(yield* Console.Console, {
-        get(target, key, receiver): unknown {
-          if (key !== "log") return Reflect.get(target, key, receiver);
-          if (phase === "sink fault") throw new Error("private");
-          sampling = phase === "last sample";
-          return (line: unknown) => {
-            sampling = false;
-            lines.push(line);
-          };
-        },
-      });
-      const read = command.pipe(
-        Effect.provideService(Console.Console, sink),
-        Effect.provideService(Clock.Clock, clock),
-      );
-      if (phase === "last sample" || phase === "gateway sample") {
-        yield* read;
-        expect(lines).toHaveLength(1);
-        expect(calls).toBeGreaterThan(0);
-        expireAt = calls;
-        calls = 0;
-        lines.length = 0;
-      }
-      const result = yield* Effect.result(read);
-      if (phase === "wrapped") {
-        expect(status).toBe(403);
-        expect(verified).toBe(0);
-      }
-      if (phase === "gateway sample") {
-        expect(expired).toBe(true);
-        expect(status).toBe(403);
-        expect(empty).toBe(true);
-      }
-      if (phase === "last sample") expect(expired).toBe(true);
-      expect(lines).toHaveLength(0);
-      expect(result._tag === "Failure" && result.failure.phase).toBe(
-        phase === "sink fault" ? "output" : "access",
-      );
-    }).pipe(Effect.scoped, Effect.runPromise),
+                );
+              }),
+      },
+    });
+    let sampling = false;
+    let expired = false;
+    let calls = 0;
+    let expireAt = Infinity;
+    const lines: unknown[] = [];
+    const source = yield* Clock.Clock;
+    const wall = () => (now + (expired ? 60 : 0)) * 1000;
+    const clock: Clock.Clock = {
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      currentTimeMillis: Effect.sync(wall),
+      currentTimeMillisUnsafe: wall,
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => {
+        if (sampling && ++calls >= expireAt) expired = true;
+        return 0n;
+      },
+      sleep: (duration) => source.sleep(duration),
+    };
+    const sink = new Proxy(yield* Console.Console, {
+      get(target, key, receiver): unknown {
+        if (key !== "log") return Reflect.get(target, key, receiver);
+        if (phase === "sink fault") throw new Error("private");
+        sampling = phase === "last sample";
+        return (line: unknown) => {
+          sampling = false;
+          lines.push(line);
+        };
+      },
+    });
+    const read = command.pipe(
+      Effect.provideService(Console.Console, sink),
+      Effect.provideService(Clock.Clock, clock),
+    );
+    if (phase === "last sample" || phase === "gateway sample") {
+      yield* read;
+      expect(lines).toHaveLength(1);
+      expect(calls).toBeGreaterThan(0);
+      expireAt = calls;
+      calls = 0;
+      lines.length = 0;
+    }
+    const result = yield* Effect.result(read);
+    if (phase === "wrapped" || phase === "missing reader") {
+      expect(status).toBe(403);
+      expect(verified).toBe(0);
+    }
+    if (phase === "gateway sample") {
+      expect(expired).toBe(true);
+      expect(status).toBe(403);
+      expect(empty).toBe(true);
+    }
+    if (phase === "last sample") expect(expired).toBe(true);
+    expect(lines).toHaveLength(0);
+    expect(result._tag === "Failure" && result.failure.phase).toBe(
+      phase === "sink fault" ? "output" : "access",
+    );
+  }).pipe(Effect.scoped, Effect.runPromise),
 );
 
 test("grant withdrawal during retention with a valid JWT withholds the gateway reply", () =>
@@ -548,3 +554,12 @@ test("grant withdrawal during retention with a valid JWT withholds the gateway r
     expect(refused).toBe(true);
     expect(result._tag === "Failure" && result.failure.phase).toBe("access");
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an unrelated route ignores a Pipeline header", () =>
+  Effect.gen(function* () {
+    const handle = gatewayHandler(trackedAccess);
+    const request = new Request(origin + "/unrelated", {
+      headers: { "X-Laranja-Pipeline-CLI": "1" },
+    });
+    expect((yield* handle(request, site().env)).status).toBe(404);
+  }).pipe(Effect.runPromise));

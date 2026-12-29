@@ -163,12 +163,14 @@ export class PipelineRequest extends Request {
 export const admitPipeline = Effect.fnUntraced(function* (
   request: Request,
   handoff: typeof PipelineHandoff.Service,
+  installed: boolean,
 ) {
   if (
     handoff
-      ? handoff.accept(request, yield* Effect.fiber)
+      ? handoff.accept(request, yield* Effect.fiber) && installed
       : !(request instanceof PipelineRequest) &&
-        !request.headers.has(pipelineMarker)
+        (!request.headers.has(pipelineMarker) ||
+          new URL(request.url).pathname !== "/p/project")
   )
     return;
   yield* Effect.uninterruptible(

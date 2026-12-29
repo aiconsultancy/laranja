@@ -939,7 +939,7 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
   ) {
-    yield* admitPipeline(request, yield* PipelineHandoff);
+    yield* admitPipeline(request, yield* PipelineHandoff, Boolean(preview));
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");
