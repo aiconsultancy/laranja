@@ -12,6 +12,7 @@ import {
   deploymentsUrl,
   expectedReceipt,
   type gatewayProvider,
+  promotionHistory,
   retained,
 } from "../../tests/gateway-lockout-fixture.ts";
 import {
@@ -192,7 +193,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
         },
       });
     }
-    const identity = yield* observe(servedVersion);
+    const identity = yield* observe(yield* version(provider.activeVersion()));
     expect(identity).toMatchObject({
       kind: "identity",
       principal: lockoutTarget.owner,
@@ -214,6 +215,11 @@ export const ownerLockout = Effect.fnUntraced(function* (
     for (const missing of [
       { ownerAfter, probe: fresh },
       { ownerAfter, probe: fresh, receipt: promotion },
+      {
+        ownerAfter,
+        probe: fresh,
+        receipt: { ...receipt, deployment: promotionHistory[1]?.id },
+      },
       {
         ownerAfter,
         probe: fresh,

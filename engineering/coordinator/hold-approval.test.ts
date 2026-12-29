@@ -18,6 +18,7 @@ import {
   approve as publishPlan,
   candidate,
   type Checkpoint,
+  deploymentsUrl,
   expectedMutation,
   expectedReceipt,
   gatewayProvider,
@@ -219,7 +220,10 @@ test.each([
             yield* approve;
             yield* accepted(runner, "Start", "executing");
             expect(yield* status(runner, "Deliver")).toBe(200);
-            if (lost) expect(yield* status(runner, "Deliver")).toBe(200);
+            if (lost) {
+              expect(yield* status(runner, "Deliver")).toBe(200);
+              expect(yield* status(agent, "Request")).toBe(200);
+            }
             const control = yield* host.control;
             const policy = yield* Effect.promise(() =>
               control.head(scope + "/rules"),
@@ -446,8 +450,13 @@ test.each([
               yield* host.restart;
               expect((yield* start(human)).status).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);
+              const beforeRetry = provider.requests.length;
               const retry = yield* Effect.flip(rollback);
               expect(retry.phase).toBe("update");
+              expect(provider.requests.slice(beforeRetry)).toContainEqual({
+                method: "GET",
+                url: deploymentsUrl,
+              });
               yield* recovery(saved);
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);

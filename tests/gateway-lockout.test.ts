@@ -6,7 +6,7 @@ import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import { SwitchReceipt } from "../src/hosts/gateway-update-history.ts";
-import { Version } from "../src/hosts/gateway-version.ts";
+import { gatewayVersionHeader, Version } from "../src/hosts/gateway-version.ts";
 import { projectLockoutIncident } from "../tools/lockout-incident.ts";
 import {
   approve,
@@ -25,6 +25,7 @@ import {
 import {
   lockoutTarget,
   observeOwner,
+  readOwner,
   runLockoutProbe,
   runLockoutReport,
 } from "./lockout-probe-fixture.ts";
@@ -36,6 +37,25 @@ const receipt = Schema.decodeUnknownEffect(
 const switchReceipt = Schema.decodeUnknownEffect(SwitchReceipt);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const servedVersionOf = Schema.decodeUnknownEffect(Version);
+
+test("owner identity and version in an unsuccessful or partial response cannot establish access", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const status of [201, 206, 302, 404, 429, 500, 503]) {
+        const response = Response.json(
+          { principal: lockoutTarget.owner, read: true },
+          {
+            status,
+            headers: { [gatewayVersionHeader]: retained.version },
+          },
+        );
+        expect(yield* Effect.flip(readOwner(response))).toBe(
+          "owner-response-unconfirmed",
+        );
+        expect(response.bodyUsed).toBe(false);
+      }
+    }),
+  ));
 
 test("keeps one lockout incident through an interrupted rollback and fresh owner sign-in", () =>
   Effect.gen(function* () {

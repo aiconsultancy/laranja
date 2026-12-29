@@ -74,6 +74,10 @@ export const observeOwner = Effect.fnUntraced(function* (
   const response = yield* Effect.promise(() =>
     gatewayResponse(`${origin}/p/identity`, servedVersion, jwt),
   );
+  return yield* readOwner(response);
+});
+
+export const readOwner = Effect.fnUntraced(function* (response: Response) {
   const observedAt = yield* Clock.currentTimeMillis;
   if (response.status === 401 || response.status === 403)
     return {
@@ -82,6 +86,8 @@ export const observeOwner = Effect.fnUntraced(function* (
       observedAt,
       status: response.status,
     } as const;
+  if (response.status !== 200 || response.redirected)
+    return yield* Effect.fail("owner-response-unconfirmed" as const);
   const identity = yield* decodeIdentity(
     yield* Effect.promise(() => response.json()),
   );
