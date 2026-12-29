@@ -3,7 +3,15 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { Effect, Option, Schema } from "effect";
 
-import { CandidatePin, PlanError } from "../preview-plan/index.ts";
+import {
+  CandidatePin,
+  ManagedReportPath,
+  PlanError,
+} from "../preview-plan/index.ts";
+import {
+  checkPlaywright,
+  PlaywrightReportDigest,
+} from "./managed-playwright.ts";
 import {
   ManagedExecution,
   type ManagedTestHost,
@@ -30,6 +38,18 @@ export const ManagedCommandExit = Schema.Struct({
   exitCode: Schema.Literals([0, 1]),
   durationMs: ManagedTestResult.fields.durationMs,
 });
+const path = ManagedReportPath.check(Schema.isPattern(/\.json$/));
+const PlaywrightInput = Schema.Struct({
+  exit: ManagedCommandExit,
+  path,
+  bytes: Schema.Uint8Array,
+});
+export const ManagedPlaywrightEvidence = Schema.Struct({
+  exit: ManagedCommandExit,
+  path,
+  digest: PlaywrightReportDigest,
+});
+
 type CommandExit = typeof ManagedCommandExit.Type;
 type Run = typeof ManagedRun.Type;
 type Result = typeof ManagedTestResult.Type;
@@ -40,7 +60,12 @@ type Check =
       readonly run: Run;
       readonly result: Result;
     };
+type VerifyReport = (
+  setup: typeof ManagedTestSetup.Type,
+  evidence: typeof ManagedPlaywrightEvidence.Type,
+) => boolean;
 type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
+  readonly verifiedReport?: VerifyReport;
   // A trusted synchronous gate under the host's policy and registration
   // fence. Verify the origin even when the requesting pin has changed.
   readonly eligible: (
@@ -55,6 +80,7 @@ type CommandHost = Host & {
     exit: CommandExit,
   ) => boolean;
 };
+type PlaywrightHost = Host & { readonly verifiedReport: VerifyReport };
 const sameExecution = Schema.toEquivalence(ManagedExecution);
 const strict = { onExcessProperty: "error" } as const;
 const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
@@ -64,7 +90,12 @@ const Stored = Schema.fromJsonString(
   Schema.Struct({
     run: ManagedRun,
     result: Schema.NullOr(ManagedTestResult),
-  }),
+    digest: Schema.optionalKey(PlaywrightReportDigest),
+  }).check(
+    Schema.makeFilter(
+      ({ result, digest }) => result !== null || digest === undefined,
+    ),
+  ),
 );
 const encode = (entry: typeof Stored.Type) =>
   Option.getOrThrow(Schema.encodeOption(Stored)(entry));
@@ -124,13 +155,34 @@ function read(db: DatabaseSync, key: Run["key"]) {
   return entry;
 }
 
+// A pre-intake summary has no report provenance. Never infer it from
+// the fingerprint or substitute the requesting head for the origin.
+function originalEvidence(
+  { execution }: typeof ManagedTestSetup.Type,
+  report: typeof path.Type,
+  { run, result, digest }: typeof Stored.Type,
+) {
+  if (!result || !digest || !execution) return;
+  const exit = ManagedCommandExit.make({
+    run,
+    execution,
+    termination: "exited",
+    exitCode: result.result === "passed" ? 0 : 1,
+    durationMs: result.durationMs,
+  });
+  return ManagedPlaywrightEvidence.make({ exit, path: report, digest });
+}
+
 export const reserveManagedTest = Effect.fnUntraced(function* (
   db: DatabaseSync,
   host: Host,
 ) {
   const planned = yield* prepareManagedTest(host);
   if (planned.status !== "needed") return planned;
-  const { setup, report: _report, ...target } = planned;
+  const { setup, report, ...target } = planned;
+  if (report !== null && !Schema.is(path)(report)) return yield* invalid();
+  if (report !== null && typeof host.verifiedReport !== "function")
+    return yield* denied();
   const { key } = target;
   const state = yield* store(db, () => {
     let existing = read(db, key);
@@ -157,6 +209,17 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       ? { action: "reuse", run: existing.run, result: existing.result }
       : { action: "wait", run: existing.run };
     if (host.eligible(setup, check) !== true) return null;
+    // A denied caller must not trigger provenance checks or discover a
+    // legacy row. Recheck authority after consulting the trusted verifier.
+    if (existing.result && report !== null) {
+      const evidence = originalEvidence(setup, report, existing);
+      if (!evidence) return "unverified";
+      if (
+        host.verifiedReport?.(setup, evidence) !== true ||
+        host.eligible(setup, check) !== true
+      )
+        return null;
+    } else if (existing.digest !== undefined) return "unverified";
     return existing.result
       ? ({
           status: "reused",
@@ -166,6 +229,7 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       : ({ status: "waiting" } as const);
   });
   if (!state) return yield* denied();
+  if (state === "unverified") return yield* invalid();
   return { ...target, ...state };
 });
 
@@ -190,6 +254,33 @@ export const finishManagedCommand = Effect.fnUntraced(function* (
     input,
     strict,
   ).pipe(Effect.mapError(invalid));
+  return yield* finishExit(db, host, exit, null, (setup) =>
+    host.verified(setup, exit),
+  );
+});
+
+export const finishManagedPlaywright = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: PlaywrightHost,
+  input: unknown,
+) {
+  const { exit, path, bytes } = yield* Schema.decodeUnknownEffect(
+    PlaywrightInput,
+  )(input, strict).pipe(Effect.mapError(invalid));
+  const digest = yield* checkPlaywright(bytes, exit.exitCode, exit.durationMs);
+  const evidence = ManagedPlaywrightEvidence.make({ exit, path, digest });
+  return yield* finishExit(db, host, exit, evidence, (setup) =>
+    host.verifiedReport(setup, evidence),
+  );
+});
+
+function finishExit(
+  db: DatabaseSync,
+  host: Host,
+  exit: CommandExit,
+  report: typeof ManagedPlaywrightEvidence.Type | null,
+  verified: (setup: typeof ManagedTestSetup.Type) => boolean,
+) {
   const { run, exitCode, durationMs } = exit;
   const result = ManagedTestResult.make({
     key: run.key,
@@ -197,13 +288,8 @@ export const finishManagedCommand = Effect.fnUntraced(function* (
     result: exitCode === 0 ? "passed" : "failed",
     durationMs,
   });
-  return yield* record(
-    db,
-    host,
-    { run, result },
-    { exit, verified: (setup, value) => host.verified(setup, value) },
-  );
-});
+  return record(db, host, { run, result }, { exit, report, verified });
+}
 
 const record = Effect.fnUntraced(function* (
   db: DatabaseSync,
@@ -211,15 +297,16 @@ const record = Effect.fnUntraced(function* (
   { run, result }: typeof Report.Type,
   command?: {
     readonly exit: CommandExit;
-    readonly verified: CommandHost["verified"];
+    readonly report: typeof ManagedPlaywrightEvidence.Type | null;
+    readonly verified: (setup: typeof ManagedTestSetup.Type) => boolean;
   },
 ) {
   const planned = yield* prepareManagedTest(host);
   if (
     planned.status !== "needed" ||
+    planned.report !== (command?.report?.path ?? null) ||
     (command &&
-      (planned.report !== null ||
-        !planned.setup.execution ||
+      (!planned.setup.execution ||
         !sameExecution(planned.setup.execution, command.exit.execution))) ||
     !samePin(run.pin, planned.setup.registration.pin) ||
     !sameKey(run.key, planned.key) ||
@@ -232,10 +319,14 @@ const record = Effect.fnUntraced(function* (
       "UPDATE main.managed_tests SET entry = ? WHERE fingerprint = ? AND entry = ?",
     );
     const before = encode({ run, result: null });
-    const after = encode({ run, result });
+    const digest = command?.report?.digest;
+    const after = encode({ run, result, ...(digest ? { digest } : {}) });
+    const check: Check = { action: "finish", run, result };
+    if (host.eligible(planned.setup, check) !== true) return "denied";
     if (
-      (command && command.verified(planned.setup, command.exit) !== true) ||
-      host.eligible(planned.setup, { action: "finish", run, result }) !== true
+      command &&
+      (command.verified(planned.setup) !== true ||
+        host.eligible(planned.setup, check) !== true)
     )
       return "denied";
     if (update.run(after, run.key.fingerprint, before).changes === 1)
@@ -243,6 +334,7 @@ const record = Effect.fnUntraced(function* (
     const saved = read(db, run.key);
     return saved &&
       Schema.toEquivalence(ManagedRun)(saved.run, run) &&
+      saved.digest === digest &&
       saved.result &&
       sameResult(saved.result, result)
       ? "recorded"

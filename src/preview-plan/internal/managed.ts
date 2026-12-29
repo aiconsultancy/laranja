@@ -45,18 +45,17 @@ const image = Schema.String.check(
 const healthySeconds = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: 3600 }),
 ).pipe(Schema.brand("ManagedHealthySeconds"));
+export const ManagedReportPath = Schema.String.check(
+  Schema.isMaxLength(256),
+  Schema.isPattern(
+    /^(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+$/,
+  ),
+).pipe(Schema.brand("ManagedReportPath"));
 const Check = Schema.Struct({
   command: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,63}$/)).pipe(
     Schema.brand("ManagedCommandId"),
   ),
-  report: Schema.NullOr(
-    Schema.String.check(
-      Schema.isMaxLength(256),
-      Schema.isPattern(
-        /^(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+$/,
-      ),
-    ).pipe(Schema.brand("ManagedReportPath")),
-  ),
+  report: Schema.NullOr(ManagedReportPath),
 });
 const Policy = Schema.Struct({
   required: Schema.Boolean,

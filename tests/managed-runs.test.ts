@@ -1,8 +1,4 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 import { type Brand, Effect, Option, Schema } from "effect";
 
@@ -17,12 +13,20 @@ import {
 } from "../src/hosts/managed-runs.ts";
 import { pin, primary, common } from "./inputs-fixture.ts";
 import { setup, trees } from "./managed-fixture.ts";
+import { database, open } from "./managed-run-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 export type Contract = Has<"ManagedRunId", typeof ManagedRun.Type.id>;
 type Host = Parameters<typeof reserveManagedTest>[1];
+const commandSetup = {
+  ...setup,
+  catalog: {
+    ...setup.catalog,
+    test: { required: true, approved: [{ command: "unit", report: null }] },
+  },
+};
 const host: Host = {
-  current: Effect.succeed(setup),
+  current: Effect.succeed(commandSetup),
   read: trees(),
   eligible: () => true,
 };
@@ -31,8 +35,8 @@ const nextHead = "f".repeat(40);
 const next: Host = {
   ...host,
   current: Effect.succeed({
-    ...setup,
-    catalog: { ...setup.catalog, head: nextHead },
+    ...commandSetup,
+    catalog: { ...commandSetup.catalog, head: nextHead },
     discovery: { ...setup.discovery, head: nextHead },
     registration: {
       pin: { ...pin, revision: nextHead, changeId: "C-25" },
@@ -41,28 +45,6 @@ const next: Host = {
   }),
 };
 
-const open = (path: string) =>
-  Effect.acquireRelease(
-    Effect.sync(() => new DatabaseSync(path)),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(
-    Effect.tap((db) =>
-      Effect.sync(() =>
-        db.exec(
-          "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON",
-        ),
-      ),
-    ),
-  );
-const database = Effect.gen(function* () {
-  const root = yield* Effect.acquireRelease(
-    Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-managed-"))),
-    (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
-  );
-  const path = join(root, "tests.sqlite");
-  yield* open(path).pipe(Effect.flatMap(initializeManagedRuns), Effect.scoped);
-  return path;
-});
 const reportFor = (
   run: typeof ManagedRun.Type,
   result: "passed" | "failed",
@@ -171,7 +153,7 @@ test.each(["passed", "failed"] as const)(
       expect(
         (yield* reserveManagedTest(reader, {
           ...host,
-          current: Effect.succeed({ ...setup, serviceId: "other" }),
+          current: Effect.succeed({ ...commandSetup, serviceId: "other" }),
         })).status,
       ).toBe("reserved");
     }).pipe(Effect.scoped, Effect.runPromise),
@@ -222,6 +204,23 @@ test("unavailable, ambiguous, denied or damaged storage never authorizes another
     expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
       "store",
     );
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a pending or command-only result cannot carry a report digest", () =>
+  Effect.gen(function* () {
+    for (const completed of [false, true]) {
+      const db = yield* open(yield* database);
+      const job = yield* reserveManagedTest(db, host);
+      if (job.status !== "reserved") return yield* Effect.die("expected job");
+      if (completed)
+        yield* finishManagedTest(db, host, reportFor(job.run, "passed"));
+      db.prepare(
+        "UPDATE managed_tests SET entry=json_set(entry,'$.digest',?)",
+      ).run("a".repeat(64));
+      expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
+        completed ? "evidence" : "store",
+      );
+    }
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("a competing writer leaves no authority on busy and a retry observes the winner", () =>
@@ -279,17 +278,9 @@ test("an insert loser must qualify independently to read the winner", () =>
     expect((yield* reserveManagedTest(other, host)).status).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));
 
-const commandSetup = {
-  ...setup,
-  catalog: {
-    ...setup.catalog,
-    test: { required: true, approved: [{ command: "unit", report: null }] },
-  },
-};
 type CommandHost = Parameters<typeof finishManagedCommand>[1];
 const commands: CommandHost = {
   ...host,
-  current: Effect.succeed(commandSetup),
   verified: () => false,
 };
 
@@ -365,11 +356,26 @@ test.each([0, 1] as const)(
         job.run,
         exitCode === 0 ? "passed" : "failed",
       ).result;
-      expect(yield* finishManagedCommand(db, trusted, raw)).toEqual(expected);
+      const calls: string[] = [];
+      const audited: CommandHost = {
+        ...trusted,
+        eligible(snapshot, check) {
+          calls.push(check.action);
+          return trusted.eligible(snapshot, check);
+        },
+        verified(snapshot, exit) {
+          calls.push("verified");
+          return trusted.verified(snapshot, exit);
+        },
+      };
+      expect(yield* finishManagedCommand(db, audited, raw)).toEqual(expected);
+      expect(calls).toEqual(["finish", "verified", "finish"]);
+      calls.length = 0;
       const reopened = yield* open(path);
-      expect(yield* finishManagedCommand(reopened, trusted, raw)).toEqual(
+      expect(yield* finishManagedCommand(reopened, audited, raw)).toEqual(
         expected,
       );
+      expect(calls).toEqual(["finish", "verified", "finish"]);
       expect(
         (yield* Effect.flip(
           finishManagedCommand(
@@ -389,31 +395,39 @@ test.each([0, 1] as const)(
 test("an exit cannot stand in for a selected report, even when the default is command-only", () =>
   Effect.gen(function* () {
     const db = yield* open(yield* database);
+    const selected = {
+      command: setup.execution.command,
+      report: "reports/browser.json",
+    };
     const configured = {
       ...setup,
       catalog: {
         ...setup.catalog,
         test: {
           required: true,
-          approved: [
-            ...commandSetup.catalog.test.approved,
-            ...setup.catalog.test.approved,
-          ],
+          approved: [...commandSetup.catalog.test.approved, selected],
         },
       },
       choices: {
         head: pin.revision,
         root: pin.root,
-        test: setup.catalog.test.approved[0],
+        test: selected,
       },
     };
     const source = {
       ...commands,
       current: Effect.succeed(configured),
+      verifiedReport: () => true,
       verified: () => true,
     };
     const job = yield* reserveManagedTest(db, source);
     if (job.status !== "reserved") return yield* Effect.die("expected job");
+    for (const outcome of ["passed", "failed"] as const)
+      expect(
+        (yield* Effect.flip(
+          finishManagedTest(db, source, reportFor(job.run, outcome)),
+        )).phase,
+      ).toBe("evidence");
     for (const exitCode of [0, 1])
       expect(
         (yield* Effect.flip(
@@ -427,4 +441,32 @@ test("an exit cannot stand in for a selected report, even when the default is co
         )).phase,
       ).toBe("evidence");
     expect((yield* reserveManagedTest(db, source)).status).toBe("waiting");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("unsupported report paths cannot consume a run slot", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    for (const report of ["reports/unit.xml", "reports/unit.trx"]) {
+      const current = {
+        ...setup,
+        catalog: {
+          ...setup.catalog,
+          test: {
+            required: true,
+            approved: [{ command: "unit", report }],
+          },
+        },
+      };
+      const source = {
+        ...host,
+        current: Effect.succeed(current),
+        verifiedReport: () => true,
+      };
+      expect((yield* Effect.flip(reserveManagedTest(db, source))).phase).toBe(
+        "evidence",
+      );
+    }
+    expect(
+      db.prepare("SELECT COUNT(*) AS jobs FROM managed_tests").get()?.["jobs"],
+    ).toBe(0);
   }).pipe(Effect.scoped, Effect.runPromise));
