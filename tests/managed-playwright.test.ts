@@ -178,6 +178,22 @@ test.each([0, 1] as const)(
         (yield* Effect.flip(finishManagedPlaywright(db, unavailable, input)))
           .phase,
       ).toBe("store");
+      const refused = { ...unavailable, eligible: () => false };
+      let permitted = true;
+      const withdrawn = {
+        ...trusted,
+        eligible: () => permitted,
+        verifiedReport: () => {
+          permitted = false;
+          return true;
+        },
+      };
+      for (const denied of [refused, withdrawn])
+        expect(
+          (yield* Effect.flip(finishManagedPlaywright(db, denied, input)))
+            .phase,
+        ).toBe("grant");
+      expect(permitted).toBe(false);
       expect((yield* reserveManagedTest(db, host)).status).toBe("waiting");
       const outcome = yield* finishManagedPlaywright(db, trusted, input);
       expect(outcome).toEqual({
@@ -218,20 +234,11 @@ test.each([0, 1] as const)(
       expect(
         (yield* Effect.flip(reserveManagedTest(reopened, unavailable))).phase,
       ).toBe("store");
-      // Reuse authority must precede provenance and remain current after it.
-      const refused = { ...unavailable, eligible: () => false };
+      // Reuse must enforce the same checks as completion.
       expect(
         (yield* Effect.flip(reserveManagedTest(reopened, refused))).phase,
       ).toBe("grant");
-      let permitted = true;
-      const withdrawn = {
-        ...trusted,
-        eligible: () => permitted,
-        verifiedReport: () => {
-          permitted = false;
-          return true;
-        },
-      };
+      permitted = true;
       expect(
         (yield* Effect.flip(reserveManagedTest(reopened, withdrawn))).phase,
       ).toBe("grant");
@@ -412,6 +419,13 @@ test("anonymous group, thrown string and assertion match the reporter files", ()
       );
       expect(String(yield* checkPlaywright(file, code, 5000))).toBe(hash(file));
     }
+    // FORCE_COLOR=1 decorates the stack in the formatted message.
+    const coloured = readFileSync(
+      new URL("./fixtures/playwright-coloured.json.raw", import.meta.url),
+    );
+    expect((yield* Effect.flip(checkPlaywright(coloured, 1, 5000))).phase).toBe(
+      "evidence",
+    );
   }).pipe(Effect.runPromise));
 
 test("authenticated failures require matching errors, stack frames and locations", () =>
@@ -458,7 +472,24 @@ test("authenticated failures require matching errors, stack frames and locations
       );
     };
     const changed = { ...location, line: 4 };
+    const withStack = (frames: string) => ({
+      error: { ...raw, stack: raw.message + frames },
+      errors: [{ ...formatted, message: raw.message + "\n\nline" + frames }],
+    });
     for (const invalid of [
+      withStack("\n    at helper (site.spec.ts:4:1)"),
+      withStack("\n    at helper (site.spec.ts:3:1"),
+      ...[
+        "Caused by: another error",
+        "arbitrary text",
+        "    at malformed",
+        "    at helper (other.ts:1)",
+        "    at other.ts:1:2 trailing text",
+        "    at helper (other.ts:1:2) trailing text",
+        "    at nested (other.ts:1:2)\nCaused by: another",
+        "",
+      ].map((line) => withStack(frame + "\n" + line)),
+
       {
         error: { value: "one" },
         errors: [{ message: "two" }],

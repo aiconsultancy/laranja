@@ -206,6 +206,23 @@ test("unavailable, ambiguous, denied or damaged storage never authorizes another
     );
   }).pipe(Effect.scoped, Effect.runPromise));
 
+test("a pending or command-only result cannot carry a report digest", () =>
+  Effect.gen(function* () {
+    for (const completed of [false, true]) {
+      const db = yield* open(yield* database);
+      const job = yield* reserveManagedTest(db, host);
+      if (job.status !== "reserved") return yield* Effect.die("expected job");
+      if (completed)
+        yield* finishManagedTest(db, host, reportFor(job.run, "passed"));
+      db.prepare(
+        "UPDATE managed_tests SET entry=json_set(entry,'$.digest',?)",
+      ).run("a".repeat(64));
+      expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
+        completed ? "evidence" : "store",
+      );
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
 test("a competing writer leaves no authority on busy and a retry observes the winner", () =>
   Effect.gen(function* () {
     const path = yield* database;

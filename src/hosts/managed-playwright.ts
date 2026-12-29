@@ -153,6 +153,18 @@ function consistentErrors({
   );
 }
 
+// Accept only bare source positions and simple named calls. Every line
+// after the message must be a complete frame in this runner profile.
+const named = /^(?:async )?[A-Za-z_$][\w.$]* \(([^()]+)\)$/;
+const position = /^(?:[A-Za-z]:)?[A-Za-z0-9_@./\\-]+:[1-9]\d*:[1-9]\d*$/;
+function frameLocation(line: string) {
+  const prefix = "    at ";
+  if (!line.startsWith(prefix)) return;
+  const frame = line.slice(prefix.length);
+  const source = named.exec(frame)?.[1] ?? frame;
+  return position.test(source) ? source : undefined;
+}
+
 // The ordinary reporter inserts the source snippet between the original
 // message and stack. Compare text only. Never resolve a reported file.
 function matchesStack(raw: typeof locatedError.Type, formatted: string) {
@@ -166,10 +178,13 @@ function matchesStack(raw: typeof locatedError.Type, formatted: string) {
   const marker = "\n    at ";
   if (!stack.startsWith(message) || stack.indexOf(marker) !== message.length)
     return false;
-  const [first] = frames.slice(marker.length).split("\n", 1);
+  const [first, ...rest] = frames.slice(1).split("\n");
   const source = file + ":" + line + ":" + column;
   return (
-    (first === source || first?.endsWith(" (" + source + ")") === true) &&
+    first !== undefined &&
+    frameLocation(first) === source &&
+    rest.every((frame) => frameLocation(frame) !== undefined) &&
+    !snippet?.includes("\u001b") &&
     formatted === message + (snippet ? "\n\n" + snippet : "") + frames
   );
 }

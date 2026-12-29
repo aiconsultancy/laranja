@@ -52,13 +52,13 @@
   },
   "suites": [
     {
-      "title": "assertion.spec.cjs",
-      "file": "assertion.spec.cjs",
+      "title": "named.spec.cjs",
+      "file": "named.spec.cjs",
       "column": 0,
       "line": 0,
       "specs": [
         {
-          "title": "assertion",
+          "title": "named",
           "ok": false,
           "tags": [],
           "tests": [
@@ -73,42 +73,42 @@
                   "workerIndex": 0,
                   "parallelIndex": 0,
                   "status": "failed",
-                  "duration": 4,
+                  "duration": 6,
                   "error": {
                     "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"o\u001b[7mn\u001b[27mline\"\u001b[39m\nReceived: \u001b[31m\"o\u001b[7mff\u001b[27mline\"\u001b[39m",
-                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"o\u001b[7mn\u001b[27mline\"\u001b[39m\nReceived: \u001b[31m\"o\u001b[7mff\u001b[27mline\"\u001b[39m\n    at /work/synthetic/assertion.spec.cjs:2:45",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"o\u001b[7mn\u001b[27mline\"\u001b[39m\nReceived: \u001b[31m\"o\u001b[7mff\u001b[27mline\"\u001b[39m\n    at checkValue (/work/synthetic/named.spec.cjs:2:43)\n    at /work/synthetic/named.spec.cjs:3:23",
                     "location": {
-                      "file": "/work/synthetic/assertion.spec.cjs",
-                      "column": 45,
+                      "file": "/work/synthetic/named.spec.cjs",
+                      "column": 43,
                       "line": 2
                     },
-                    "snippet": "  1 | const { test, expect } = require('playwright/test');\n> 2 | test('assertion', () => { expect('offline').toBe('online'); });\n    |                                             ^\n  3 |"
+                    "snippet": "  1 | const { test, expect } = require('playwright/test');\n> 2 | function checkValue() { expect('offline').toBe('online'); }\n    |                                           ^\n  3 | test('named', () => { checkValue(); });\n  4 |"
                   },
                   "errors": [
                     {
                       "location": {
-                        "file": "/work/synthetic/assertion.spec.cjs",
-                        "column": 45,
+                        "file": "/work/synthetic/named.spec.cjs",
+                        "column": 43,
                         "line": 2
                       },
-                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"o\u001b[7mn\u001b[27mline\"\u001b[39m\nReceived: \u001b[31m\"o\u001b[7mff\u001b[27mline\"\u001b[39m\n\n  1 | const { test, expect } = require('playwright/test');\n> 2 | test('assertion', () => { expect('offline').toBe('online'); });\n    |                                             ^\n  3 |\n    at /work/synthetic/assertion.spec.cjs:2:45"
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoBe\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // Object.is equality\u001b[22m\n\nExpected: \u001b[32m\"o\u001b[7mn\u001b[27mline\"\u001b[39m\nReceived: \u001b[31m\"o\u001b[7mff\u001b[27mline\"\u001b[39m\n\n  1 | const { test, expect } = require('playwright/test');\n> 2 | function checkValue() { expect('offline').toBe('online'); }\n    |                                           ^\n  3 | test('named', () => { checkValue(); });\n  4 |\n    at checkValue (/work/synthetic/named.spec.cjs:2:43)\n    at /work/synthetic/named.spec.cjs:3:23"
                     }
                   ],
                   "stdout": [],
                   "stderr": [],
                   "retry": 0,
-                  "startTime": "2026-12-29T02:41:36.020Z",
+                  "startTime": "2026-12-29T02:47:33.639Z",
                   "annotations": [],
                   "attachments": [
                     {
                       "name": "error-context",
                       "contentType": "text/markdown",
-                      "path": "/work/synthetic/out/assertion-assertion/error-context.md"
+                      "path": "/work/synthetic/out/named-named/error-context.md"
                     }
                   ],
                   "errorLocation": {
-                    "file": "/work/synthetic/assertion.spec.cjs",
-                    "column": 45,
+                    "file": "/work/synthetic/named.spec.cjs",
+                    "column": 43,
                     "line": 2
                   }
                 }
@@ -116,9 +116,9 @@
               "status": "unexpected"
             }
           ],
-          "id": "ce335d8ab0f8d061c65f-c8d2bdfdc063568ef3a5",
-          "file": "assertion.spec.cjs",
-          "line": 2,
+          "id": "b84b1bb32cf2531631e9-0ec205f57655734a3955",
+          "file": "named.spec.cjs",
+          "line": 3,
           "column": 1
         }
       ]
@@ -126,8 +126,8 @@
   ],
   "errors": [],
   "stats": {
-    "startTime": "2026-12-29T02:41:35.372Z",
-    "duration": 696.9530000000001,
+    "startTime": "2026-12-29T02:47:33.169Z",
+    "duration": 509.8689999999999,
     "expected": 0,
     "skipped": 0,
     "unexpected": 1,

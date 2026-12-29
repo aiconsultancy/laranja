@@ -321,9 +321,12 @@ const record = Effect.fnUntraced(function* (
     const before = encode({ run, result: null });
     const digest = command?.report?.digest;
     const after = encode({ run, result, ...(digest ? { digest } : {}) });
+    const check: Check = { action: "finish", run, result };
+    if (host.eligible(planned.setup, check) !== true) return "denied";
     if (
-      (command && command.verified(planned.setup) !== true) ||
-      host.eligible(planned.setup, { action: "finish", run, result }) !== true
+      command &&
+      (command.verified(planned.setup) !== true ||
+        host.eligible(planned.setup, check) !== true)
     )
       return "denied";
     if (update.run(after, run.key.fingerprint, before).changes === 1)
