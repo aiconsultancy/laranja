@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Equal, Schema, Struct } from "effect";
 
 import { RecordedOutcomeAcceptance } from "../release/index.ts";
 import type { verifier } from "./access.ts";
@@ -27,7 +27,9 @@ import {
   type OutcomeRecordError,
   type outcomeRecords,
 } from "./outcome-record.ts";
+import { PreferencesFile } from "./project-config-file.ts";
 import {
+  configDefaults,
   ConfigQuery,
   ConfigPlanInput,
   ConfigApplyInput,
@@ -67,6 +69,39 @@ const reject = (status: number) =>
 const outcomeFailure = (error: OutcomeRecordError) =>
   error.pipe(outcomeStatus, reject);
 const strict = { onExcessProperty: "error" } as const;
+
+// Expose the decoded YAML mapping and the JSON edit from the same
+// validators that accept them. The file parser and planner still apply.
+const configContext = ["scope", "origin", "revision", "canEdit"] as const;
+const configDocuments = {
+  defaults: configDefaults,
+  file: document(PreferencesFile),
+  plan: document(ConfigPlanInput),
+};
+const ConfigSchema = Schema.Struct({
+  version: PreferencesFile.fields.version,
+  ...Struct.pick(ProjectConfig.fields, configContext),
+  defaults: Schema.Struct(
+    Struct.pick(ProjectConfig.fields, ["guidance", "warningHours"]),
+  ),
+  file: Schema.JsonObject,
+  plan: Schema.JsonObject,
+}).check(
+  Schema.makeFilter(({ defaults, file, plan }) =>
+    Equal.equals({ defaults, file, plan }, configDocuments),
+  ),
+);
+const describeConfig = Effect.fnUntraced(function* (
+  session: ProjectSession,
+  query: typeof ConfigQuery.Type,
+) {
+  const current = yield* session.config.get(query);
+  return yield* Schema.decodeUnknownEffect(ConfigSchema)({
+    version: PreferencesFile.fields.version.literal,
+    ...Struct.pick(current, configContext),
+    ...configDocuments,
+  }).pipe(Effect.mapError(() => reject(503)));
+});
 
 // Keep the typed handler together with the codecs at the heterogeneous transport boundary.
 function operation<const N extends string, I, E, O, F>(
@@ -123,6 +158,19 @@ function operation<const N extends string, I, E, O, F>(
   };
 }
 export const operations = [
+  operation(
+    {
+      name: "get_project_config_schema",
+      cli: { words: ["config", "schema"] },
+      description:
+        "Describe preview settings, defaults and edit permission. Review changes with plan_project_config.",
+      allowed: read,
+      readOnlyHint: true,
+    },
+    ConfigQuery,
+    ConfigSchema,
+    describeConfig,
+  ),
   operation(
     {
       name: "get_project_config",

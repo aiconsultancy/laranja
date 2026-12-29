@@ -47,6 +47,7 @@ test("CLI selects the shared project operations and preserves exact file inputs"
   const file = join(root, "input.json");
   try {
     for (const [args, name, input] of [
+      [["config", "schema", "--json"], "get_project_config_schema", {}],
       [["config", "get"], "get_project_config", {}],
       [["config", "plan", file, "--json"], "plan_project_config", edit],
       [["config", "apply", file], "apply_project_config", apply],
@@ -94,6 +95,7 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
       [["events"], query],
       [["config", "plan"], edit],
       [["config", "get", file], edit],
+      [["config", "schema", file], edit],
       [["observation", "probe", file], report],
       [["config", "apply", file, "--json", "--json"], apply],
       [["config", "apply", file], edit],
