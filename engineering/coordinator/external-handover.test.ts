@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { ok } from "node:assert";
 
 import { type Brand, Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
@@ -15,6 +16,7 @@ import {
 } from "../../src/preview-plan/index.ts";
 import {
   acceptExternal,
+  loadExternal,
   IntakeError,
   ExternalReport,
   testedInputs,
@@ -88,16 +90,22 @@ const trees =
       head: files(revision, source.repositoryId === "shared" ? mode : "100644"),
     });
 const read = trees("100644");
-const bundle = { html: btoa("<h1>welcome</h1>"), css: null };
+const bundle = {
+  html: btoa("<h1>welcome</h1>"),
+  css: btoa("body { color: green }"),
+};
 const producer = "service:ci.access";
 const fixture = Effect.fnUntraced(function* (db: Database) {
   const keys = yield* identities();
   const clock = yield* TestClock.make();
   const now = yield* Clock.currentTimeMillis;
   yield* clock.setTime(now);
-  const verify = verifier({
-    [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
-  });
+  const verify = verifier(
+    {
+      [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
+    },
+    "tracked",
+  );
   const run = {
     producer,
     workflow: hash("approved pipeline"),
@@ -128,8 +136,8 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     audience: keys.audience,
     testedInputs: yield* testedInputs(inputs, read),
     artifactDigest: bundleDigest(
-      new TextEncoder().encode(atob(bundle.html)),
-      null,
+      Buffer.from(bundle.html, "base64"),
+      Buffer.from(bundle.css, "base64"),
     ),
     checks: [
       { id: "lint", outcome: "passed" },
@@ -190,8 +198,18 @@ const fixture = Effect.fnUntraced(function* (db: Database) {
     acceptExternal(source, server, request(assertion), submitted, upload).pipe(
       Effect.provideService(Clock.Clock, time),
     );
+  const load = (
+    server: Parameters<typeof loadExternal>[1] = host,
+    source: Parameters<typeof loadExternal>[0] = store,
+    assertion = token,
+    time: Clock.Clock = clock,
+  ) =>
+    loadExternal(source, server, request(assertion)).pipe(
+      Effect.provideService(Clock.Clock, time),
+    );
   return {
     report,
+    load,
     store,
     host,
     binding,
@@ -208,7 +226,7 @@ test("verify an external build once, replay after restart and retain a failed at
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { report, store, accept, host, binding, token } =
+      const { report, store, accept, load, host, binding, token } =
         yield* fixture(db);
       const results = yield* Effect.all([accept(), accept()], {
         concurrency: 2,
@@ -221,6 +239,11 @@ test("verify an external build once, replay after restart and retain a failed at
       expect(store.writes()).toBe(1);
       using reboot = Database.deserialize(db.serialize());
       const reopened = storage(reboot);
+      expect(yield* load(host, reopened)).toEqual({
+        report: decoded,
+        bundle,
+        extraBuilds: 0,
+      });
       expect(yield* accept(report, host, bundle, token, reopened)).toEqual(
         results[0],
       );
@@ -240,6 +263,12 @@ test("verify an external build once, replay after restart and retain a failed at
       const first = yield* accept(red, retry);
       expect(first.report.result).toBe("failed");
       expect(yield* accept(red, retry)).toEqual(first);
+      expect((yield* Effect.flip(load(retry))).reason).toBe("mismatch");
+      expect(
+        store.kv
+          .list({ prefix: "external-run:", limit: 3 })
+          .map(([, value]) => value),
+      ).toContainEqual({ version: 1, report: red, bundle: null });
       expect(store.writes()).toBe(2);
       const replacement = { ...report, attempt: 2 };
       const conflict = yield* Effect.flip(
@@ -424,7 +453,7 @@ test("recover a lost acknowledgement and fail closed on damaged evidence", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { report, host, token, store, accept } = yield* fixture(db);
+      const { report, host, token, store, accept, load } = yield* fixture(db);
       expect(
         yield* testedInputs(
           { ...inputs, contributions: [shared, primary] },
@@ -445,6 +474,7 @@ test("recover a lost acknowledgement and fail closed on damaged evidence", () =>
       expect(store.writes()).toBe(1);
       using reboot = Database.deserialize(db.serialize());
       const reopened = storage(reboot);
+      expect((yield* load(host, reopened)).bundle).toEqual(bundle);
       expect(
         (yield* accept(report, host, bundle, token, reopened)).report,
       ).toEqual(yield* Schema.decodeEffect(ExternalReport)(report));
@@ -570,3 +600,188 @@ test("compare valid reports check by check against the provider", () =>
       expect(store.writes()).toBe(0);
     }).pipe(Effect.scoped),
   ));
+
+test("never serve or repair missing, legacy, malformed or mismatched archives", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { report, store, accept, load } = yield* fixture(db);
+    expect((yield* Effect.flip(load())).reason).toBe("unavailable");
+    expect(store.writes()).toBe(0);
+    yield* accept();
+    const slot = store.kv.list({ prefix: "external-run:", limit: 1 })[0];
+    ok(slot);
+    const [address] = slot;
+    const valid = { version: 1, report, bundle };
+    for (const broken of [
+      report,
+      { version: 1, report },
+      { ...valid, version: 2 },
+      { ...valid, bundle: null },
+      { ...valid, bundle: { ...bundle, html: btoa("changed") } },
+      { ...valid, bundle: { ...bundle, css: null } },
+      { ...valid, bundle: { ...bundle, css: "" } },
+      { ...valid, bundle: { ...bundle, css: btoa("other") } },
+      { ...valid, bundle: { ...bundle, html: bundle.html + "\n" } },
+      { ...valid, bundle: { ...bundle, extra: true } },
+      { ...valid, report: { ...report, artifactDigest: hash("foreign") } },
+    ]) {
+      store.transactionSync(() => store.kv.put(address, broken));
+      const writes = store.writes();
+      expect((yield* Effect.flip(load())).reason).toBe("unavailable");
+      expect((yield* Effect.flip(accept())).reason).toBe("unavailable");
+      expect(store.writes()).toBe(writes);
+      expect(store.kv.get(address)).toEqual(broken);
+    }
+    store.transactionSync(() =>
+      store.kv.put(address, {
+        ...valid,
+        report: { ...report, serviceId: "other" },
+      }),
+    );
+    expect((yield* Effect.flip(load())).reason).toBe("conflict");
+    expect((yield* Effect.flip(accept())).reason).toBe("conflict");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("archive recovery needs current independent proof, tested trees, service identity and trigger ownership", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const {
+      report,
+      store,
+      accept,
+      load,
+      host,
+      binding,
+      other,
+      clock,
+      now,
+      token,
+    } = yield* fixture(db);
+    yield* accept();
+    expect((yield* Effect.flip(load(host, store, other))).reason).toBe(
+      "denied",
+    );
+    for (const replacement of [
+      { previousTriggerDisabled: false },
+      { mode: "managed" },
+      { policy: { ...binding.policy, members: [] } },
+      {
+        policy: {
+          ...binding.policy,
+          grants: [{ team: "ci", preview: "Admin", production: null }],
+        },
+      },
+    ]) {
+      const current = () =>
+        db.inTransaction ? { ...binding, ...replacement } : binding;
+      expect((yield* Effect.flip(load({ ...host, current }))).reason).toBe(
+        "denied",
+      );
+    }
+    for (const patch of [
+      { destination: { ...host.destination, serviceId: "other" } },
+      { destination: { ...host.destination, projectId: "other" } },
+    ])
+      expect((yield* Effect.flip(load({ ...host, ...patch }))).reason).toBe(
+        "denied",
+      );
+    for (const patch of [
+      { read: trees("100755") },
+      {
+        completed: () =>
+          Effect.succeed({ ...report, workflow: hash("different") }),
+      },
+      {
+        completed: () =>
+          Effect.succeed({ ...report, artifactDigest: hash("different") }),
+      },
+      { completed: () => Effect.succeed({ ...report, passed: 1 }) },
+      {
+        completed: () =>
+          Effect.fail(IntakeError.make({ reason: "unavailable" })),
+      },
+      {
+        current: () => ({ ...binding, attempt: 2 }),
+        completed: () => Effect.succeed({ ...report, attempt: 2 }),
+      },
+    ])
+      yield* Effect.flip(load({ ...host, ...patch }));
+    for (const time of [now - 1, now + 3600000]) {
+      const delayed = { ...clock, currentTimeMillisUnsafe: () => time };
+      expect(
+        (yield* Effect.flip(load(host, store, token, delayed))).reason,
+      ).toBe("denied");
+    }
+    expect(store.writes()).toBe(1);
+    expect((yield* load()).bundle).toEqual(bundle);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a lost write or late withdrawal rolls back the entire archive and never releases bytes", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { report, store, accept, load, host, binding, token } =
+      yield* fixture(db);
+    const dropped = { ...store, kv: { ...store.kv, put: () => undefined } };
+    expect(
+      (yield* Effect.flip(accept(report, host, bundle, token, dropped))).reason,
+    ).toBe("unavailable");
+    const revoked = {
+      ...host,
+      current: () =>
+        store.kv.list({ prefix: "external-run:", limit: 1 }).length
+          ? { ...binding, previousTriggerDisabled: false }
+          : binding,
+    };
+    expect((yield* Effect.flip(accept(report, revoked))).reason).toBe("denied");
+    expect(store.kv.list({ prefix: "external-run:", limit: 1 })).toEqual([]);
+    yield* accept();
+    let available = true;
+    const late = {
+      ...store,
+      kv: {
+        ...store.kv,
+        get(key: string) {
+          const value = store.kv.get(key);
+          available = false;
+          return value;
+        },
+      },
+    };
+    const viewer = { ...host, current: () => (available ? binding : null) };
+    expect((yield* Effect.flip(load(viewer, late))).reason).toBe("denied");
+    expect(available).toBe(false);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([null, ""] as const)(
+  "readback distinguishes absent CSS from an empty file (%p)",
+  (css) =>
+    Effect.gen(function* () {
+      using db = new Database();
+      const { accept, load, store, report, host } = yield* fixture(db);
+      const html = Buffer.from(bundle.html, "base64");
+      const passed = {
+        ...report,
+        artifactDigest: bundleDigest(
+          html,
+          css === null ? null : Buffer.from(css),
+        ),
+      };
+      const approved = { ...host, completed: () => Effect.succeed(passed) };
+      const upload = { ...bundle, css };
+      yield* accept(passed, approved, upload);
+      const reader = {
+        transactionSync: store.transactionSync,
+        kv: { get: (key: string) => store.kv.get(key) },
+      };
+      expect((yield* load(approved, reader)).bundle).toEqual(upload);
+      expect(
+        (yield* Effect.flip(
+          accept(passed, approved, {
+            ...upload,
+            css: css === null ? "" : null,
+          }),
+        )).reason,
+      ).toBe("mismatch");
+      expect(store.writes()).toBe(1);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
