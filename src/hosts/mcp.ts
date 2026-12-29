@@ -440,6 +440,9 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     }
   }
 });
+const deliverDiscovery = (response: Response, current?: () => boolean) =>
+  current && !current() ? reject(403) : response;
+
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
@@ -486,8 +489,8 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
       });
     case "ping":
       return result({});
-    case "tools/list":
-      return result({
+    case "tools/list": {
+      const discovery = result({
         tools: [
           tool,
           ...(runner ? runnerTools : []),
@@ -502,6 +505,8 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
             : []),
         ],
       });
+      return deliverDiscovery(discovery, local);
+    }
     case "tools/call":
       return reply({
         jsonrpc: "2.0",

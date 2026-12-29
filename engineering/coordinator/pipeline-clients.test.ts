@@ -162,6 +162,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     };
     const logger = yield* Console.Console;
     const lines: unknown[] = [];
+    let sinkFailure = false;
     const client = (local: boolean) =>
       projectCommand(
         ["pipeline", "get", "--json"],
@@ -172,7 +173,10 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
           new Proxy(logger, {
             get(target, key, receiver): unknown {
               if (key === "log")
-                return (...args: unknown[]) => lines.push(...args);
+                return (...args: unknown[]) => {
+                  if (sinkFailure) throw new Error("failed sink");
+                  return lines.push(...args);
+                };
               return Reflect.get(target, key, receiver);
             },
           }),
@@ -183,6 +187,9 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     });
     const cli = client(true);
     yield* cli;
+    sinkFailure = true;
+    expect((yield* Effect.flip(cli)).phase).toBe("output");
+    sinkFailure = false;
     const raw = yield* Schema.decodeUnknownEffect(Schema.String)(lines[0]);
     const history = yield* Schema.decodeEffect(
       Schema.fromJsonString(ManagedTestHistory),
@@ -474,8 +481,8 @@ const localEnv = Effect.gen(function* () {
   };
 });
 
-test.each(["discovery", "read", "nested"] as const)(
-  "Pipeline %s refuses a clock rewind after signed key verification",
+test.each(["discovery", "read", "nested", "expiry"] as const)(
+  "Pipeline %s refuses an expired or rewound session after key retrieval",
   (phase) =>
     Effect.gen(function* () {
       const { db, reader, host, now, users } = yield* fixture;
@@ -518,6 +525,7 @@ test.each(["discovery", "read", "nested"] as const)(
           },
           canDiscloseHistory(...params) {
             if (phase === "nested" && permits === 2) at -= 500;
+            if (phase === "expiry") at = (now + 60) * 1000;
             return host.canDiscloseHistory(...params);
           },
         })(...args);
@@ -531,7 +539,7 @@ test.each(["discovery", "read", "nested"] as const)(
         };
       });
       const response = yield* handle(
-        discovery(reader, undefined, phase !== "discovery"),
+        discovery(reader, undefined, phase === "read" || phase === "nested"),
         env,
       ).pipe(Effect.provideService(Clock.Clock, clock));
       const text = yield* Effect.promise(() => response.text());

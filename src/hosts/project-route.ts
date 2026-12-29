@@ -114,8 +114,10 @@ export function withPipeline(
   },
 ) {
   let selected: ReturnType<PipelineReader>;
+  let requested = false;
   let failed = false;
   const unchanged = () =>
+    !request.signal.aborted &&
     policy === currentPolicy() &&
     assertion === request.headers.get("Cf-Access-Jwt-Assertion") &&
     current();
@@ -125,6 +127,7 @@ export function withPipeline(
     return verification.validAt(base.actor.sessionActiveAt, now, now);
   };
   const pipeline = () => {
+    requested = true;
     try {
       if (!preview || !verification || !unchanged()) return;
       selected ??= preview(
@@ -160,8 +163,9 @@ export function withPipeline(
     }
   };
   const handoff = (response: Response) => {
-    if (!selected) return response;
+    if (!requested) return response;
     try {
+      if (!selected) return unchanged() ? response : error(403);
       const current = () => !!selected?.current() && unchanged() && !failed;
       if (!current()) return error(403);
       if (

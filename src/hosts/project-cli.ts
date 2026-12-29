@@ -161,6 +161,7 @@ const readPipeline = Effect.fnUntraced(function* (
     Schema.fromJsonString(operation.output),
   )(history).pipe(Effect.mapError(denied));
   const logger = yield* Console.Console;
+  let writing = false;
   // The operator owns a synchronous local sink. Do not yield between
   // the final authorization sample and handing the line to the sink.
   return yield* Effect.try({
@@ -169,9 +170,10 @@ const readPipeline = Effect.fnUntraced(function* (
       const now = clock.monotonicTimeNanosUnsafe();
       if (typeof now !== "bigint" || now < started || now >= deadline)
         throw new Error("expired operator session");
+      writing = true;
       logger.log(text);
     },
-    catch: denied,
+    catch: () => (writing ? PlanError.make({ phase: "output" }) : denied()),
   });
 });
 
