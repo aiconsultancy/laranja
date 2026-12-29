@@ -74,7 +74,11 @@ Before reservation, refresh the connected workspace again under the operator’s
 
 Keep grants, refs, registration and execution inputs stable through the final eligibility check and SQLite insertion. Advance the fence epoch on every change, including loss and reacquisition or branch recreation at the same commit. Repeated reads alone cannot establish that guarantee. Retain the latest successful Change observation even on refusal. For this queued job, a failed or interrupted observation or admission retires the request. Even a fresh signed delivery for the original commit cannot revive it.
 
-Mark the delivery complete only after SQLite confirms the reservation or an existing match. The rehearsal loses a confirmed result before saving delivery history. Retrying against the same database with fresh evidence returns `waiting`. An ambiguous database failure requires independent reconciliation before resuming. A host must durably retain observations and refusals. This test simulates that control in memory. It stops at reservation and provides no hosted receiver, provider fence or dispatch.
+The [operator fixture](../tests/managed-start-custody.ts) provisions one request in the same private SQLite file as the reservation. Every attempt reopens the file and confirms a durable stop before any provider read. It checks the original approval and epoch against independent current evidence. It saves each successful Change observation while admission remains closed. A refusal or interruption leaves that stop in place. Rejected signatures and ignored or duplicate deliveries make no observation and leave the prior request intact.
+
+Mark delivery complete only after SQLite confirms the reservation or an existing match. The rehearsal loses a reply after recording the exact pending run but before saving delivery history. With fresh evidence the same request can only wait for that run. It cannot replace a missing run or adopt another. A changed epoch retires the request. If the reservation commits but the operator cannot record the run, preserve the closed record and reconcile both tables independently. Never reseed a missing or malformed record on restart.
+
+This tests connection reopen and interrupted reads with one exclusive operator and trusted storage. Independent grants and provider fencing are simulated. It does not cover rollback or replacement of the database, process termination, a hosted receiver or job dispatch.
 
 ## Select and export
 
