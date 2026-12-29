@@ -105,6 +105,8 @@ function fixture(
             }),
           );
           expect(protectedHeader.alg).toBe("RS256");
+          // The synthetic provider and signer share a TestClock. Real RSA
+          // signing can otherwise cross a second before this request arrives.
           expect(payload.iat).toBe(Math.floor(now / 1000) - 60);
           expect(payload.exp).toBe(Math.floor(now / 1000) + 300);
           normal = { status: 200, body: installation };
@@ -196,7 +198,7 @@ test("verifies a scoped App grant, compares pinned SHAs and checks a missing bra
       expect(paths).toContain(comparePath);
       expect(paths.slice(-3)).toEqual([scopePath, basePath, revokePath]);
       expect(provider.requests.at(-1)?.method).toBe("DELETE");
-    }).pipe(Effect.provide(provider.layer)),
+    }).pipe(Effect.provide(Layer.merge(provider.layer, TestClock.layer()))),
   );
 });
 
@@ -216,7 +218,7 @@ test("refuses an installation owner mismatch before minting an access token", ()
       const error = yield* Effect.flip(read());
       expect(error.reason).toBe("identity");
       expect(provider.requests.map(({ path }) => path)).toEqual([jwtPath]);
-    }).pipe(Effect.provide(provider.layer)),
+    }).pipe(Effect.provide(Layer.merge(provider.layer, TestClock.layer()))),
   );
 });
 
@@ -244,7 +246,7 @@ test("revokes a token when GitHub reports access to the wrong repository", () =>
         scopePath,
         revokePath,
       ]);
-    }).pipe(Effect.provide(provider.layer)),
+    }).pipe(Effect.provide(Layer.merge(provider.layer, TestClock.layer()))),
   );
 });
 
@@ -273,7 +275,7 @@ test("revokes a token when GitHub grants write access", () => {
         issuePath,
         revokePath,
       ]);
-    }).pipe(Effect.provide(provider.layer)),
+    }).pipe(Effect.provide(Layer.merge(provider.layer, TestClock.layer()))),
   );
 });
 
@@ -302,7 +304,7 @@ test("rejects unrelated ancestry and a premature 401 without reminting", () =>
         expect(paths.filter((path) => path === issuePath)).toHaveLength(1);
         expect(paths.at(-1)).toBe(revokePath);
       }
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 test("reports a possibly issued token if the grant cannot be recovered", () =>
@@ -334,7 +336,7 @@ test("reports a possibly issued token if the grant cannot be recovered", () =>
           issuePath,
         ]);
       }
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 test("a signal during a stalled token request waits for the deadline and reports uncertainty", () =>
@@ -461,7 +463,7 @@ test("reports drift without using candidate heads when the base moves", () =>
         );
         expect(provider.requests.at(-1)?.path).toBe(revokePath);
       }
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 test("waits for pending mint and revocation when interrupted", () =>
@@ -511,7 +513,7 @@ test("waits for pending mint and revocation when interrupted", () =>
         issuePath,
         revokePath,
       ]);
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 test("revokes an interrupted consumer and signals unconfirmed cleanup", () =>
@@ -550,7 +552,7 @@ test("revokes an interrupted consumer and signals unconfirmed cleanup", () =>
       ).toBe(true);
       expect(provider.requests.at(-1)?.path).toBe(revokePath);
       expect(flagged).toBe(true);
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   ));
 
 test("the live HTTP layer keeps authentication on GitHub and refuses redirects", () =>
