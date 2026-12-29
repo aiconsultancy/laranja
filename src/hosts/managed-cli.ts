@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 
 import { Effect, Schema } from "effect";
 
@@ -27,21 +27,40 @@ const utf8 = (bytes: Uint8Array) =>
     catch: invalid,
   });
 
+// Permit leading parent references from the working directory. A later
+// ".." could cross a symlink and name a different file after normalisation.
+function externalFile(root: string, path: string) {
+  if (path.endsWith(sep) || path.endsWith(sep + ".")) return;
+  let named = false;
+  for (const part of path.split(sep)) {
+    if (!part || part === ".") continue;
+    if (part !== "..") named = true;
+    else if (named) return;
+  }
+  const file = resolve(path);
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1) return;
+
+  // A checkout alias followed by a candidate symlink can resolve outside
+  // the checkout. Check each directory in the operator's spelling.
+  const checkout = realpathSync(root);
+  for (let dir = dirname(file); ; dir = dirname(dir)) {
+    const fromRoot = relative(checkout, realpathSync(dir));
+    if (fromRoot !== ".." && !fromRoot.startsWith(".." + sep)) return;
+    if (dir === dirname(dir)) return file;
+  }
+}
+
 const json = Schema.fromJsonString(Schema.Unknown);
 const catalogFile = Effect.fnUntraced(function* (path: string) {
-  // The operator owns this file and its directory. Never take policy
-  // from the candidate's checkout, even through a directory alias.
   const root = yield* checkoutRoot;
-  const external = yield* Effect.try({
-    try: () =>
-      relative(root, resolve(path)).startsWith("../") &&
-      relative(realpathSync(root), realpathSync(path)).startsWith("../") &&
-      lstatSync(path).nlink === 1,
+  const file = yield* Effect.try({
+    try: () => externalFile(root, path),
     catch: invalid,
   });
-  if (!external) return yield* invalid();
+  if (!file) return yield* invalid();
   const raw = yield* utf8(
-    yield* readBoundedFile(path).pipe(Effect.mapError(invalid)),
+    yield* readBoundedFile(file).pipe(Effect.mapError(invalid)),
   );
   const input = yield* Schema.decodeEffect(json)(raw).pipe(
     Effect.mapError(invalid),
@@ -83,9 +102,9 @@ const Manifest = Schema.Struct({
   healthySeconds: ManagedChoices.fields.healthySeconds,
 });
 const choices = Effect.fnUntraced(function* (head: Snapshot, path: string) {
-  const key = yield* Schema.decodeEffect(RepositoryPath)(path).pipe(
-    Effect.mapError(invalid),
-  );
+  const key = yield* Schema.decodeEffect(RepositoryPath)(
+    path.replace(/^\.\//, ""),
+  ).pipe(Effect.mapError(invalid));
   const file = head.files.get(key);
   if (!file?.regular || key.split("/").at(-1) !== "laranja.yaml")
     return yield* invalid();

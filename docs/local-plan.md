@@ -50,9 +50,9 @@ laranja plan --json --detect --catalog ../operator/catalog.json
 laranja plan --json --detect --catalog ../operator/catalog.json --manifest laranja.yaml
 ```
 
-With a catalog, the CLI prints a single advisory recipe or review from [planManaged](../src/preview-plan/internal/managed.ts). The first command ignores manifest settings. The second reads a regular Git blob named `laranja.yaml` at the supplied repository-relative path, even when run from a subdirectory. Both use the same discovery rules. Each invocation pins HEAD once for discovery and any manifest, then checks HEAD again before printing. An optional `--base` changes the comparison only.
+With a catalog, the CLI prints a single advisory recipe or review from [planManaged](../src/preview-plan/internal/managed.ts). The first command ignores manifest settings. The second reads a regular Git blob named `laranja.yaml` at the supplied repository-relative path, even when run from a subdirectory. Prefix a leading dash with `./`, as in `--manifest ./-web/laranja.yaml`. Both use the same discovery rules. Each invocation pins HEAD once for discovery and any manifest, then checks HEAD again before printing. An optional `--base` changes the comparison only.
 
-An operator must independently verify the repository, exact commit, service, output, compatible jobs and current policy. Store that service's catalog outside the checkout in a private, trusted directory. Use a single regular file without symbolic or hard links. Keep the checkout, catalog and directory bindings stable throughout the check. The CLI checks location and pins. It cannot authenticate the file's author or establish exclusive custody. Do not copy policy from the candidate. Replace the illustrative commit and image digests below with independently verified values.
+An operator must independently verify the repository, exact commit, service, output, compatible jobs and current policy. Store that service's catalog outside the checkout in a private, trusted directory. Use a single regular file without symbolic or hard links. Supply an absolute path or a path relative to the working directory. Use `..` only at the start, as in `../../operator/catalog.json`. The CLI rejects any directory in the supplied path that resolves into the current checkout. The operator must independently verify every link in the directory chain and exclude candidate-controlled locations such as sibling worktrees and a submodule's superproject. Keep the checkout, catalog and directory bindings stable throughout the check. The CLI checks location and pins. It cannot authenticate the file's author or establish exclusive custody. Do not copy policy from the candidate. Replace the illustrative commit and image digests below with independently verified values.
 
 ```json
 {
@@ -79,7 +79,7 @@ An operator must independently verify the repository, exact commit, service, out
 }
 ```
 
-The optional manifest has its own versioned mapping for one managed service. Use this profile separately from the project preferences accepted by `laranja config plan`. Include `version` and `root`. Omit other fields to keep defaults. Use decimal integers and JSON double-quoted strings on separate lines. Omit a report alongside an explicit command to select exit status alone. A report without a command is invalid. The CLI supplies the commit from Git. Never put a head pin, script body, secret or release gate in this mapping.
+The optional manifest has its own versioned mapping for one managed service. Use this profile separately from the project preferences accepted by `laranja config plan`. To keep both, place the managed manifest in a service directory and pass its repository-relative path. Include `version` and `root`. Omit other fields to keep defaults. Use decimal integers and JSON double-quoted strings on separate lines. Omit a report alongside an explicit command to select exit status alone. A report without a command is invalid. The CLI supplies the commit from Git. Never put a head pin, script body, secret or release gate in this mapping.
 
 ```yaml
 version: 1

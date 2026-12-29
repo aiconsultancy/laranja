@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   symlinkSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 import { Effect, Schema } from "effect";
 
@@ -658,11 +659,20 @@ const configured = (catalog: string) => [
   "--manifest",
   "laranja.yaml",
 ];
-function refused(cwd: string, ...args: string[]) {
+function refused(
+  cwd: string,
+  phase: "arguments" | "mismatch",
+  ...args: string[]
+) {
   const result = cli(cwd, ...args);
   expect(result.exitCode).toBe(1);
   expect(result.stdout.toString()).toBe("");
   expect(result.stderr.toString()).not.toContain("private-");
+  expect(result.stderr.toString()).toContain(
+    phase === "arguments"
+      ? "Check the independent catalog"
+      : "Cannot match the detected service",
+  );
 }
 
 test("the managed CLI compares generated and committed overrides against one independently pinned Vite catalog", () => {
@@ -688,9 +698,9 @@ test("the managed CLI compares generated and committed overrides against one ind
     });
     const file = join(cwd, "laranja.yaml");
     writeFileSync(file, manifest);
-    refused(cwd, ...configured(catalog));
+    refused(cwd, "arguments", ...configured(catalog));
     const head = commit();
-    refused(cwd, ...generated(catalog));
+    refused(cwd, "mismatch", ...generated(catalog));
     writeFileSync(catalog, JSON.stringify(catalogAt(head)));
     const pkg = join(cwd, "web/package.json");
     const original = readFileSync(pkg);
@@ -732,18 +742,18 @@ test("the managed CLI compares generated and committed overrides against one ind
       catalog,
       JSON.stringify({ ...catalogAt(head), healthySeconds: 61 }),
     );
-    refused(cwd, ...configured(catalog));
+    refused(cwd, "mismatch", ...configured(catalog));
     writeFileSync(
       catalog,
       JSON.stringify({ ...catalogAt(head), images: [image] }),
     );
-    refused(cwd, ...configured(catalog));
+    refused(cwd, "mismatch", ...configured(catalog));
     writeFileSync(catalog, JSON.stringify(catalogAt(head)));
     writeFileSync(pkg, original);
     writeFileSync(file, manifest);
     writeFileSync(join(cwd, "bun.lock"), "changed");
     const next = commit();
-    refused(cwd, ...configured(catalog));
+    refused(cwd, "mismatch", ...configured(catalog));
     writeFileSync(catalog, JSON.stringify(catalogAt(next)));
     expect(read(...configured(catalog))).toEqual({
       ...selected,
@@ -772,7 +782,7 @@ test("the managed CLI refuses ambiguous flags, duplicate JSON and candidate-cont
       generated(alias),
       generated("inside.json"),
     ])
-      refused(cwd, ...args);
+      refused(cwd, "arguments", ...args);
     for (const text of [
       raw.replace('"required":true', '"required":false,"required":true'),
       raw.replace('"root":', '"\\u0072oot":"other","root":'),
@@ -793,7 +803,7 @@ test("the managed CLI refuses ambiguous flags, duplicate JSON and candidate-cont
       "\ufeff" + raw,
     ]) {
       writeFileSync(catalog, text);
-      refused(cwd, ...generated(catalog));
+      refused(cwd, "arguments", ...generated(catalog));
     }
   });
 }, 30000);
@@ -808,19 +818,121 @@ test("managed manifests cannot set the revision, weaken locked steps or substitu
       manifest.replace('root: "web"', "root: web"),
       manifest.replace("version: 1", "version: 2"),
       manifest.replace('testCommand: "coverage"', ""),
-      manifest.replace("reports/unit.xml", "other.xml"),
-      manifest.replace('"browser"', '"private-script"'),
-      manifest.replace('root: "web"', 'root: "edge"'),
       manifest + "\n".repeat(65536),
     ]) {
       writeFileSync(path, text);
       const head = commit();
       writeFileSync(catalog, JSON.stringify(catalogAt(head)));
-      refused(cwd, ...configured(catalog));
+      refused(cwd, "arguments", ...configured(catalog));
+    }
+    for (const text of [
+      manifest.replace("reports/unit.xml", "other.xml"),
+      manifest.replace('"browser"', '"private-script"'),
+      manifest.replace('root: "web"', 'root: "edge"'),
+    ]) {
+      writeFileSync(path, text);
+      writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+      refused(cwd, "mismatch", ...configured(catalog));
     }
     rmSync(path);
     symlinkSync("web/package.json", path);
     writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
-    refused(cwd, ...configured(catalog));
+    refused(cwd, "arguments", ...configured(catalog));
+  });
+}, 30000);
+
+test("managed plans reject indirect checkout paths, hard links and FIFOs", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const operator = dirname(catalog);
+    writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+    const alias = join(operator, "checkout");
+    symlinkSync(cwd, alias);
+    symlinkSync(operator, join(cwd, "linked"));
+    refused(
+      cwd,
+      "arguments",
+      ...generated(join(alias, "linked/private-catalog.json")),
+    );
+    symlinkSync(join(cwd, "web"), join(operator, "service"));
+    writeFileSync(join(cwd, "private-catalog.json"), readFileSync(catalog));
+    refused(
+      cwd,
+      "arguments",
+      ...generated(operator + "/service/../private-catalog.json"),
+    );
+    const fifo = catalog + ".pipe";
+    execFileSync("mkfifo", [fifo]);
+    refused(cwd, "arguments", ...generated(fifo));
+    linkSync(catalog, join(cwd, "tracked"));
+    refused(cwd, "arguments", ...generated(catalog));
+  });
+}, 30000);
+
+test("managed plans resolve dash-prefixed manifests from the root even in a subdirectory", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    mkdirSync(join(cwd, "-web"));
+    writeFileSync(join(cwd, "-web/laranja.yaml"), manifest);
+    writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+    const service = join(cwd, "web");
+    const result = cli(
+      service,
+      ...generated(relative(service, catalog)),
+      "--manifest",
+      "./-web/laranja.yaml",
+    );
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      status: "planned",
+      image: alternate,
+    });
+  });
+});
+
+test("managed plans withhold output if HEAD moves after discovery", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const earlier = commit();
+    writeFileSync(join(cwd, "laranja.yaml"), manifest);
+    const head = commit();
+    writeFileSync(catalog, JSON.stringify(catalogAt(head)));
+    const realGit = Bun.which("git");
+    if (!realGit) throw new Error("Missing Git");
+    const operator = dirname(catalog);
+    // Resolving the catalog root follows discovery and precedes the final HEAD check.
+    writeFileSync(
+      join(operator, "git"),
+      `#!/bin/sh
+set -e
+for arg do
+  if [ "$arg" = "--show-toplevel" ]; then
+    "$REAL_GIT" update-ref HEAD ${earlier} ${head}
+  fi
+done
+exec "$REAL_GIT" "$@"
+`,
+      { mode: 0o700 },
+    );
+    const moved = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        resolve("src/hosts/cli.ts"),
+        ...configured(catalog),
+      ],
+      {
+        cwd,
+        env: { ...env, PATH: operator + ":" + env.PATH, REAL_GIT: realGit },
+        timeout: 10000,
+      },
+    );
+    expect(moved.exitCode).toBe(1);
+    expect(moved.stdout.toString()).toBe("");
+    expect(moved.stderr.toString()).toContain("HEAD moved");
+    expect(
+      execFileSync(realGit, ["rev-parse", "HEAD"], {
+        cwd,
+        env,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(earlier);
   });
 }, 30000);

@@ -599,6 +599,8 @@ const selectedCommand = () => {
 const managedInstructions: Partial<Record<PlanError["phase"], string>> = {
   arguments:
     "Run laranja plan --json --detect --catalog <file.json> [--manifest <laranja.yaml>]. Check the independent catalog outside the checkout and the optional committed manifest.",
+  changed:
+    "HEAD moved. Independently verify the catalog for the new commit before retrying.",
   mismatch:
     "Cannot match the detected service and approved choices. Check the exact HEAD, root, image, jobs, reports and minimum healthy interval.",
 };
