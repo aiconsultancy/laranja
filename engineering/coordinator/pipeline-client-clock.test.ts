@@ -115,7 +115,7 @@ test("an effectful clock failure cannot be hidden by a later successful sample",
     expect(sampled.validAt(() => true, 10, 10)).toBe(false);
   }).pipe(Effect.runPromise));
 
-test.each(["abort", "post delay"])(
+test.each(["abort", "post delay", "clone"])(
   "early refusal at gateway admission joins cancellation on %s",
   (mode) => {
     const controller = new AbortController();
@@ -166,6 +166,7 @@ test.each(["abort", "post delay"])(
             }),
           post: (input) =>
             Effect.suspend(() => {
+              if (mode === "clone") return gate(input.clone(), env);
               if (mode === "abort") controller.abort();
               else delayed = true;
               return gate(input, env);

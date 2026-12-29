@@ -16,6 +16,7 @@ import { Origin } from "../../src/hosts/release-origin.ts";
 import {
   CandidatePin,
   ChangeScope,
+  validRegistration,
   PlanError,
 } from "../../src/preview-plan/index.ts";
 import { recoveryClock } from "./hold-clock.ts";
@@ -79,6 +80,7 @@ export function consistentPipeline({
   policy,
 }: typeof PipelineBinding.Type) {
   return (
+    validRegistration(setup.registration) &&
     setup.installationId === destination.installationId &&
     setup.serviceId === destination.serviceId &&
     samePin(setup.registration.pin, destination.pin) &&

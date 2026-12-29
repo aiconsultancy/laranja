@@ -207,6 +207,7 @@ function operation<const N extends string, I, E, O, F>(
 export const PipelineHandoff = Context.Reference<
   | {
       accept: (request: Request) => boolean;
+      release: (request: Request) => Effect.Effect<void>;
       current: () => boolean;
       retain: (
         request: Request,

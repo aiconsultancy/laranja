@@ -184,10 +184,20 @@ const readPipeline = Effect.fnUntraced(function* (
             }
             return !refused;
           };
+          if (!bound(input)) return Effect.fail(denied());
           const post = operator.pipeline.post(input);
           if (!bound(input)) return Effect.fail(denied());
           return post.pipe(
             Effect.provideService(PipelineHandoff, {
+              // A substituted request can tee the original body. Neither
+              // cancellation can settle until both readers are released.
+              release: (candidate) =>
+                candidate === input
+                  ? releaseUnread(input)
+                  : Effect.all(
+                      [releaseUnread(input), releaseUnread(candidate)],
+                      { concurrency: 2, discard: true },
+                    ),
               current: () => accepted && bound(input),
               accept(candidate) {
                 refused ||= accepted;
