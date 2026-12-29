@@ -538,6 +538,9 @@ test.each([
   "stopped output exceeded",
   "stopped clean exit",
   "stopped receipt",
+  "frozen deleted",
+  "frozen edited",
+  "frozen matching",
   "quarantine",
   "unicode",
   "control",
@@ -567,8 +570,11 @@ test.each([
           expect(Boolean(db.query("SELECT id FROM enrolment").get())).toBe(
             !stopped,
           );
-          if (fault === "deleted") db.run("DELETE FROM enrolment");
-          else if (fault === "edited")
+          if (fault.startsWith("frozen"))
+            db.run("UPDATE dispatch_ready SET ready=0");
+          if (fault === "deleted" || fault === "frozen deleted")
+            db.run("DELETE FROM enrolment");
+          else if (fault === "edited" || fault === "frozen edited")
             db.run(
               "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
               [now + 3],
@@ -599,10 +605,20 @@ test.each([
         expect(child.reached).toBe(true);
         using reopened = custody.attach();
         expect(reopened.admitted()).toBe(accepted);
-        if (fault === "stopped receipt" || fault === "stopped owner")
-          expect(reopened.query("SELECT id FROM quarantine").get()).toEqual({
-            id: 1,
-          });
+        const contradiction = [
+          "deleted",
+          "edited",
+          "unreadable",
+          "owner",
+          "clock",
+          "stopped receipt",
+          "stopped owner",
+          "frozen deleted",
+          "frozen edited",
+        ].includes(fault);
+        expect(reopened.query("SELECT id FROM quarantine").get()).toEqual(
+          contradiction || fault === "quarantine" ? { id: 1 } : null,
+        );
         if (accepted) retained(readReady(reopened), records.original);
         else expect(() => readReady(reopened)).toThrow();
       }).pipe(Effect.scoped),

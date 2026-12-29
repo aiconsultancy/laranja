@@ -22,8 +22,10 @@ export const Snapshot = Schema.Struct({
 
 const transferred = "retained";
 const serial = "laranja-provision-";
+const parked = "transferring";
 
 type Supervisor = {
+  current?: InstallationJournal;
   readonly root: string;
   readonly removeAdmission: (path: string) => void;
   readonly admission: { retired: boolean };
@@ -59,6 +61,7 @@ export class InstallationJournal extends Database {
     this.diagnostic = diagnostic;
     this.marker = join(root, "admitted");
     if (owner) writeFileSync(this.marker, "", { flag: "wx", mode: 0o600 });
+    supervisor.current = this;
   }
   static fresh(
     removeAdmission = (path: string) => rmSync(path, { force: true }),
@@ -76,7 +79,8 @@ export class InstallationJournal extends Database {
   // transferred, only the supervisor's single child may consume its permit.
   static forLauncher(permit?: string) {
     const root = process.cwd();
-    const singleUse = !basename(root).startsWith(serial);
+    const singleUse =
+      !basename(root).startsWith(serial) || existsSync(join(root, parked));
     const admission = { retired: singleUse };
     if (
       basename(root) === transferred &&
@@ -106,19 +110,29 @@ export class InstallationJournal extends Database {
   transfer(
     cleanup = (directory: string) =>
       rmSync(directory, { recursive: true, force: true }),
+    move = renameSync,
   ) {
     if (!this.owner || !this.admitted() || this.inTransaction)
       throw new Error("cannot transfer installation");
+    // Park the marker before closing or allocating the destination. A
+    // serial launcher cannot resume a failed or interrupted transfer.
+    try {
+      renameSync(this.marker, join(this.supervisor.root, parked));
+    } catch (error) {
+      this.retire();
+      throw error;
+    }
     this.supervisor.admission.retired = true;
     this.close();
     const directory = mkdtempSync(join(tmpdir(), "laranja-operator-"));
     const root = join(directory, transferred);
     try {
-      renameSync(this.supervisor.root, root);
+      move(this.supervisor.root, root);
     } catch (error) {
-      rmSync(directory, { recursive: true, force: true });
+      rmdirSync(directory);
       throw error;
     }
+    renameSync(join(root, parked), join(root, "admitted"));
     const removeAdmission = (path: string) => rmSync(path, { force: true });
     const admission = { retired: false };
     let active: InstallationJournal | undefined;
@@ -214,18 +228,17 @@ export class InstallationJournal extends Database {
       this.supervisor.admission.retired
     )
       return;
-    this.supervisor.admission.retired = true;
     try {
-      this.supervisor.removeAdmission(this.marker);
+      this.withdraw();
     } catch {
       // The surviving supervisor refuses even when no disk trace is possible.
     }
   }
+  get isClosed() {
+    return this.closed;
+  }
   admitted() {
-    if (
-      this.supervisor.admission.retired ||
-      (this.requiresComparison && this.closed)
-    )
+    if (this.supervisor.admission.retired || this.supervisor.current !== this)
       return false;
     if (existsSync(this.marker)) return true;
     // A missing marker on the live attachment is a withdrawal, even for
@@ -260,14 +273,16 @@ export class InstallationJournal extends Database {
       this.inspections--;
     }
   }
-  retire() {
-    // Never let an expired attachment retire a live successor.
-    if ((this.requiresComparison || this.supervisor.singleUse) && this.closed)
-      return;
+  private withdraw() {
     // All connections share the refusal even if file removal throws.
     this.supervisor.admission.retired = true;
+    if (!this.diagnostic) this.supervisor.removeAdmission(this.marker);
+  }
+  retire() {
+    // Never let an expired attachment retire a live successor.
+    if (this.supervisor.current !== this) return;
     try {
-      if (!this.diagnostic) this.supervisor.removeAdmission(this.marker);
+      this.withdraw();
     } finally {
       this.close();
     }
@@ -278,12 +293,20 @@ export class InstallationJournal extends Database {
     this.stopReplay = undefined;
     if (this.inspections > 0 || stop) this.withdrawAttachment();
     try {
+      // The rehearsal accepts only abrupt child loss, never a cooperative
+      // close. Withdraw before the child releases its single-use admission.
+      if (this.supervisor.singleUse && !this.supervisor.admission.retired)
+        this.withdraw();
       // A held replay cannot finish on a replacement attachment.
       if (stop && !this.inTransaction) stop();
     } finally {
       if (!this.closed) {
         super.close(throwOnError);
         this.closed = true;
+        // A serial writer may still need to stop a lost commit after
+        // close. Reopening transfers that right to its successor.
+        if (this.requiresComparison || this.supervisor.singleUse)
+          delete this.supervisor.current;
         this.supervisor.release?.();
       }
     }

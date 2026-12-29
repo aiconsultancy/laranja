@@ -155,16 +155,22 @@ function inspect<A>(db: Database, read: () => A) {
 // Only the first operator-owned transfer starts with a known empty slot.
 // An empty frame can explain a stopped, empty journal for diagnosis.
 // It can never establish a baseline for another enrolment attempt.
-function readBaseline(
-  db: Database,
-  records: typeof EnrolmentRecords.Type,
-  wire: string | null,
-) {
-  ok(db.admitted() && isDeepStrictEqual(journalIdentity(db), records.journal));
+function baseline(records: typeof EnrolmentRecords.Type, wire: string | null) {
   const owner = records.original.control.invitation?.record;
   ok(owner?.state === "claimed" && records.pin.platform);
   const scope = Scope.make(records.pin.platform.scope);
   const data = wire === null ? undefined : readCommit(wire, records);
+  ok(wire === null || wire === "" || data !== undefined);
+  return { owner, scope, data, wire };
+}
+
+function readBaseline(
+  db: Database,
+  records: typeof EnrolmentRecords.Type,
+  expected: ReturnType<typeof baseline>,
+) {
+  ok(db.admitted() && isDeepStrictEqual(journalIdentity(db), records.journal));
+  const { wire, data } = expected;
   if (wire === null) {
     readReady(db, (snapshot) => {
       ok(!db.requiresComparison);
@@ -172,7 +178,10 @@ function readBaseline(
       ok(enrolmentSlot(db) === undefined);
     });
   } else if (data !== undefined) {
-    readSlot(db, records.original, scope, data);
+    // The issuing supervisor compares its message inside every read,
+    // including the first one, before checking dispatch readiness.
+    ok(db.requiresComparison);
+    readReady(db);
   } else {
     ok(wire === "" && !db.inTransaction);
     ok(
@@ -190,7 +199,7 @@ function readBaseline(
       throw error;
     }
   }
-  return { owner, scope, data };
+  return expected;
 }
 
 // Keep the raw custody handle private until one synchronous comparison
@@ -216,9 +225,21 @@ export function superviseChild(
   };
   let child: ReturnType<typeof launchChild> | undefined;
   let phase: "initial" | "pending" | "compared" = "initial";
-  let transfer:
-    | (ReturnType<typeof readBaseline> & { wire: string })
-    | undefined;
+  let transfer: ReturnType<typeof baseline> | undefined;
+  const compare = (journal: Database, snapshot: typeof Snapshot.Type) => {
+    ok(
+      transfer?.data &&
+        isDeepStrictEqual(journalIdentity(journal), records.journal),
+    );
+    compareSlot(
+      journal,
+      snapshot,
+      records.original,
+      transfer.scope,
+      transfer.data,
+    );
+    remember(snapshot);
+  };
   return {
     filename: held.filename,
     launch(checkpoint: string) {
@@ -238,15 +259,13 @@ export function superviseChild(
       const current = child;
       ok(phase === "pending" && current);
       try {
-        using db = held.attach((_, snapshot) => remember(snapshot));
-        transfer = Option.getOrUndefined(
-          inspect(db, () => {
-            const observed = current.inspect(fault);
-            return { ...readBaseline(db, records, observed), wire: observed };
-          }),
-        );
-        if (!transfer) return "withdrawn";
-        if (transfer.data !== undefined) return "committed";
+        using db = held.attach(compare);
+        const checked = inspect(db, () => {
+          transfer = baseline(records, current.inspect(fault));
+          return readBaseline(db, records, transfer);
+        });
+        if (Option.isNone(checked)) return "withdrawn";
+        if (checked.value.data !== undefined) return "committed";
         // Never issue an empty-baseline host after a loss. The readiness
         // bit can be restored independently of the lost clock sample.
         db.retire();
@@ -268,21 +287,7 @@ export function superviseChild(
       }),
     attach() {
       if (phase !== "compared") throw new Error("unresolved child transfer");
-      const confirmed = transfer;
-      const db = held.attach((journal, snapshot) => {
-        ok(
-          confirmed?.data &&
-            isDeepStrictEqual(journalIdentity(journal), records.journal),
-        );
-        compareSlot(
-          journal,
-          snapshot,
-          records.original,
-          confirmed.scope,
-          confirmed.data,
-        );
-        remember(snapshot);
-      });
+      const db = held.attach(compare);
       if (!held.owns(db)) return db; // Already withdrawn, diagnostics only.
       const checked = inspect(db, () => readReady(db));
       // A refused inspection closed and retired the previous connection.
@@ -433,12 +438,14 @@ const openEnrolment = Effect.fnUntraced(function* (
   receipts: Receipts,
   wire: string | null | undefined,
 ) {
+  // A deferred bootstrap has no right to retire a serial successor.
+  ok(!admitted.isClosed);
   const { original, pin, registration: retainedRegistration } = records;
   const { owner, scope, data } = Option.getOrThrow(
     inspect(admitted, () => {
       ok(admitted.admitted() && wire !== undefined && wire !== "");
       receipts.assertJournal(admitted, original);
-      return readBaseline(admitted, records, wire);
+      return readBaseline(admitted, records, baseline(records, wire));
     }),
   );
   // Only a confirmed insertion establishes history. An approved

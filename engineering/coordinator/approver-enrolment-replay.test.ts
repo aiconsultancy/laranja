@@ -28,6 +28,7 @@ test.each([
   "timeout overlap deleted",
   "timeout overlap edited",
   "timeout overlap closed",
+  "timeout overlap transaction",
   "timeout deleted",
   "timeout edited",
   "rollback",
@@ -80,7 +81,9 @@ test.each([
               "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
               [now + 3],
             );
-          if (fault === "timeout overlap closed") {
+          const ambient = fault === "timeout overlap transaction";
+          if (fault === "timeout overlap closed" || ambient) {
+            if (ambient) db.run("BEGIN IMMEDIATE");
             db.close();
             using replacement = custody.attach();
             expect(replacement.admitted()).toBe(false);
@@ -92,7 +95,7 @@ test.each([
             inject(replacement, "DELETE FROM enrolment");
             yield* clock.adjust(10_000);
             expect((yield* Fiber.join(replay)).status).toBe(503);
-            expect(atClose).toEqual({ id: 1 });
+            expect(atClose).toEqual(ambient ? null : { id: 1 });
             expect(
               replacement.query("SELECT id FROM quarantine").get(),
             ).toBeNull();

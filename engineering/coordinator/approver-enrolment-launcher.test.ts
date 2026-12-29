@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { Effect } from "effect";
 
 import {
   fresh,
+  quarantine,
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
 import { InstallationJournal } from "../../tests/provision-journal.ts";
@@ -27,6 +28,61 @@ function reopenLauncher(root: string, permit?: string) {
     process.chdir(prior);
   }
 }
+
+test("a failed transfer withdraws the serial launcher before moving the journal", () => {
+  using db = fresh();
+  const root = dirname(db.filename);
+  const marker = join(root, "admitted");
+  expect(existsSync(marker)).toBe(true);
+  expect(() => {
+    db.transfer(undefined, () => {
+      expect(existsSync(marker)).toBe(false);
+      throw new Error("move failed");
+    });
+  }).toThrow("move failed");
+  expect(existsSync(marker)).toBe(false);
+  {
+    using launcher = reopenLauncher(root);
+    expect(launcher.admitted()).toBe(false);
+    expect(() => readReady(launcher)).toThrow();
+  }
+  writeFileSync(marker, "", { flag: "wx" });
+  using restored = reopenLauncher(root);
+  expect(restored.admitted()).toBe(false);
+  expect(() => readReady(restored)).toThrow();
+  expect(() => restored.run("UPDATE dispatch_ready SET ready=1")).toThrow();
+});
+
+test("a deferred bootstrap or closed session cannot retire the reopened serial journal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { records, original, host } = yield* setup(db);
+      const { receipts, time } = yield* handoff(db, original);
+      const deferred = beginEnrolment(db, records, receipts);
+      using successor = db.reopen();
+      expect((yield* Effect.exit(deferred))._tag).toBe("Failure");
+      expect(host.stop).toThrow();
+      expect(() => time.exclusive(() => undefined)).toThrow();
+      retained(readReady(successor), original);
+    }).pipe(Effect.scoped),
+  ));
+
+test("a child stop after close withdraws the supervisor marker", () => {
+  using db = fresh();
+  using held = db.transfer();
+  held.launch((root, permit) => {
+    using child = reopenLauncher(root, permit);
+    expect(child.admitted()).toBe(true);
+    child.close();
+    expect(child.admitted()).toBe(false);
+    quarantine(child);
+    expect(child.admitted()).toBe(false);
+  });
+  using next = held.attach("manual-comparison");
+  expect(next.admitted()).toBe(false);
+  expect(() => readReady(next)).toThrow();
+});
 
 test("the transferred launcher permit admits one connection only", () => {
   using db = fresh();
