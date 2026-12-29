@@ -486,6 +486,7 @@ test.each([
   "read",
   "nested",
   "expiry",
+  "clock fault adapter",
   "clock fault binding",
   "clock fault authentication",
   "clock fault dispatch",
@@ -552,6 +553,7 @@ test.each([
         })(...args);
         if (!selected) return;
         fault = phase.startsWith("clock fault");
+        if (phase === "clock fault adapter") args[3].currentTimeMillisUnsafe();
         return {
           ...selected,
           read: Effect.suspend(() => {

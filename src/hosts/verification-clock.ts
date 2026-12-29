@@ -14,9 +14,24 @@ export function verificationClock(source: Clock.Clock, leadMs: number) {
     last = now;
     return now;
   }
+  // An adapter may handle a failed sample itself. A subsequent successful
+  // sample must never restore the verification window.
   const clock: Clock.Clock = {
-    currentTimeMillis: Effect.map(source.currentTimeMillis, sample),
-    currentTimeMillisUnsafe: () => sample(source.currentTimeMillisUnsafe()),
+    currentTimeMillis: Effect.map(source.currentTimeMillis, sample).pipe(
+      Effect.onError(() =>
+        Effect.sync(() => {
+          ordered = false;
+        }),
+      ),
+    ),
+    currentTimeMillisUnsafe: () => {
+      try {
+        return sample(source.currentTimeMillisUnsafe());
+      } catch (cause) {
+        ordered = false;
+        throw cause;
+      }
+    },
     currentTimeNanos: source.currentTimeNanos,
     currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
     monotonicTimeNanos: source.monotonicTimeNanos,

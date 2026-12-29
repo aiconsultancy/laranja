@@ -136,7 +136,17 @@ const readPipeline = Effect.fnUntraced(function* (
   let captured:
     | { readonly response: Response; readonly current: () => boolean }
     | undefined;
-  const reply = yield* Effect.suspend(() => operator.pipeline.post(body)).pipe(
+  let dispatched = started;
+  const reply = yield* Effect.suspend(() => {
+    dispatched = clock.monotonicTimeNanosUnsafe();
+    if (
+      typeof dispatched !== "bigint" ||
+      dispatched < started ||
+      dispatched >= deadline
+    )
+      return Effect.fail(denied());
+    return operator.pipeline.post(body);
+  }).pipe(
     Effect.catchDefect(() => Effect.fail(denied())),
     Effect.timeoutOrElse({
       duration: Duration.nanos(remaining),
@@ -168,7 +178,7 @@ const readPipeline = Effect.fnUntraced(function* (
     try: () => {
       if (!current()) throw new Error("expired operator session");
       const now = clock.monotonicTimeNanosUnsafe();
-      if (typeof now !== "bigint" || now < started || now >= deadline)
+      if (typeof now !== "bigint" || now < dispatched || now >= deadline)
         throw new Error("expired operator session");
       writing = true;
       logger.log(text);
