@@ -53,6 +53,7 @@ const compare = (selection: unknown, overrides: Partial<Host> = {}) =>
         read: trees(),
         authorized: () => true,
         confirmed: () => true,
+        verifiedRun: () => true,
         ...overrides,
       }),
     ),
@@ -100,10 +101,9 @@ test("matching triggers disclose only a verified historical duration, including 
         yield* Schema.encodeEffect(ManagedTriggerComparison)(decoded),
       ).toEqual(current);
       const result = yield* compare(current, {
-        confirmed: (selection) =>
-          selection.measurement?.run.id === decoded.measurement?.run.id &&
-          selection.measurement?.result.durationMs ===
-            decoded.measurement?.result.durationMs,
+        verifiedRun: ({ run, result }) =>
+          run.id === decoded.measurement?.run.id &&
+          result.durationMs === decoded.measurement?.result.durationMs,
       });
       expect(result).toEqual({
         ...match,
@@ -238,7 +238,14 @@ test("a skipped test or a recipe under review on either side cannot establish du
     }
   }).pipe(Effect.runPromise));
 
-test("a claimed measurement must match the verified trigger, execution, key and origin", () =>
+const unknownCost = {
+  advisory: true,
+  status: "duplicate",
+  reason: "matching-inputs",
+  cost: { status: "unknown" },
+} as const;
+
+test("stale or ineligible measurements leave the confirmed duplicate with unknown cost", () =>
   Effect.gen(function* () {
     const measurement = yield* sample;
     const { result, run } = measurement;
@@ -249,6 +256,23 @@ test("a claimed measurement must match the verified trigger, execution, key and 
       { run: { ...run, key } },
       { result: { ...result, key } },
       { result: { ...result, head } },
+      {
+        run: { ...run, pin: proposed.registration.pin },
+        result: { ...result, head },
+      },
+      { run: { ...run, key }, result: { ...result, key } },
+    ]) {
+      expect(
+        yield* compare({ ...pair, measurement: { ...measurement, ...patch } }),
+      ).toEqual(unknownCost);
+    }
+  }).pipe(Effect.runPromise));
+
+test("an invalid private snapshot or unconfirmed trigger still refuses the comparison", () =>
+  Effect.gen(function* () {
+    const measurement = yield* sample;
+    const { result } = measurement;
+    for (const patch of [
       { result: { ...result, durationMs: -1 } },
       { result: { ...result, durationMs: Number.MAX_SAFE_INTEGER + 1 } },
       { private: "runner-secret" },
@@ -256,7 +280,7 @@ test("a claimed measurement must match the verified trigger, execution, key and 
       const failure = yield* Effect.flip(
         compare({ ...pair, measurement: { ...measurement, ...patch } }),
       );
-      expect(["changed", "evidence"]).toContain(failure.phase);
+      expect(failure.phase).toBe("changed");
       expect(failure.message).not.toContain("runner-secret");
     }
     expect(
@@ -391,10 +415,47 @@ test("identical setups need independent confirmation that both triggers would co
       compare(identical, { confirmed: () => false }),
     );
     expect(refusal.phase).toBe("grant");
-    expect(yield* compare(identical)).toEqual({
-      advisory: true,
-      status: "duplicate",
-      reason: "matching-inputs",
-      cost: { status: "unknown" },
-    });
+    expect(yield* compare(identical)).toEqual(unknownCost);
+  }).pipe(Effect.runPromise));
+
+test("a valid run from another trigger with identical inputs cannot supply a duration", () =>
+  Effect.gen(function* () {
+    const measurement = yield* sample;
+    const activeRunId = "00000000-0000-4000-8000-000000000002";
+    const identical = { ...pair, proposed: setup, measurement };
+    expect(
+      yield* compare(identical, {
+        verifiedRun: ({ run }) => run.id === activeRunId,
+      }),
+    ).toEqual(unknownCost);
+    expect(
+      yield* compare(identical, {
+        verifiedRun: () => {
+          throw new Error("runner-secret");
+        },
+      }),
+    ).toEqual(unknownCost);
+    let reads = 0;
+    expect(
+      yield* compare(identical, {
+        current: Effect.sync(() => {
+          reads++;
+          return identical;
+        }),
+        verifiedRun: () => reads < 2,
+      }),
+    ).toEqual(unknownCost);
+    for (const verified of [false, true]) {
+      let granted = true;
+      const denied = yield* Effect.flip(
+        compare(identical, {
+          authorized: () => granted,
+          verifiedRun: () => {
+            granted = false;
+            return verified;
+          },
+        }),
+      );
+      expect(denied.phase).toBe("grant");
+    }
   }).pipe(Effect.runPromise));

@@ -29,9 +29,11 @@ export class ManagedTriggerHost extends Context.Service<
     readonly current: Effect.Effect<unknown, PlanError>;
     readonly read: Parameters<typeof prepareIntegration>[0]["read"];
     readonly authorized: (selection: Selection) => boolean;
-    // Independently confirm both complete setups, that these distinct
-    // triggers would coexist, and the original runner evidence if present.
+    // Bind both trigger identities privately and confirm their complete
+    // setups and coexistence, even when both setups are identical.
     readonly confirmed: (selection: Selection) => boolean;
+    // Authenticate this exact run and result from the selected active trigger.
+    readonly verifiedRun: (measurement: typeof Measurement.Type) => boolean;
   }
 >()("laranja/hosts/ManagedTriggerHost") {}
 
@@ -45,7 +47,14 @@ const decode = Schema.decodeUnknownEffect(ManagedTriggerComparison, {
   onExcessProperty: "error",
 });
 
-function measured(
+// Redact provider failures before they reach the input planner's span.
+const redacted = <A, R>(action: Effect.Effect<A, PlanError, R>) =>
+  action.pipe(
+    Effect.mapError(({ phase }) => PlanError.make({ phase })),
+    Effect.catchDefect(() => Effect.fail(invalid())),
+  );
+
+function eligible(
   { run, execution, result }: typeof Measurement.Type,
   active: Selection["active"],
   key: typeof ManagedRun.Type.key,
@@ -76,7 +85,7 @@ export const checkManagedDuplicate = Effect.gen(function* () {
     host.authorized(selected) === true;
   const { check, plan, previewStatus } = yield* prepareIntegration({
     current: Effect.succeed({ preview: active, integrated: proposed }),
-    read: (input) => host.read(input),
+    read: (input) => redacted(Effect.suspend(() => host.read(input))),
     authorized: allowed,
   });
   const latest = yield* Effect.result(current);
@@ -99,25 +108,27 @@ export const checkManagedDuplicate = Effect.gen(function* () {
       side: "active",
       reason: previewStatus,
     } as const;
-  if (plan.status !== "matching-inputs")
-    return {
-      advisory,
-      status: "different",
-      reason: "changed-inputs",
-    } as const;
+  if (plan.status === "replan") {
+    if (plan.reason === "no-preview-test") return yield* changed();
+    const reason: "changed-inputs" = plan.reason;
+    return { advisory, status: "different", reason } as const;
+  }
   const match = {
     advisory,
     status: "duplicate",
     reason: "matching-inputs",
   } as const;
-  if (!measurement) return { ...match, cost: { status: "unknown" } } as const;
-  if (!measured(measurement, active, plan.previous)) return yield* invalid();
+  const unknownCost = { ...match, cost: { status: "unknown" } } as const;
+  if (!measurement || !eligible(measurement, active, plan.previous))
+    return unknownCost;
+  const verified = yield* Effect.try({
+    try: () => host.verifiedRun(measurement) === true,
+    catch: invalid,
+  }).pipe(Effect.orElseSucceed(() => false));
+  yield* check;
+  if (!verified) return unknownCost;
   return {
     ...match,
     cost: { status: "measured", durationMs: measurement.result.durationMs },
   } as const;
-}).pipe(
-  Effect.mapError(({ phase }) => PlanError.make({ phase })),
-  Effect.catchDefect(() => Effect.fail(invalid())),
-  Effect.withSpan("managed.duplicate"),
-);
+}).pipe(redacted, Effect.withSpan("managed.duplicate"));
