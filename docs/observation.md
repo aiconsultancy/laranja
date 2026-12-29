@@ -84,6 +84,16 @@ The warning starts at the configured instant, even after a successful check. The
 
 Supply plain decoded records from the trusted receiver under a reliable clock. Verify the watch, permissions, observer identity, test provenance and latest sample independently. Keep the report private to an authorised operator. This offline comparison performs no provider checks, scheduling or notification. It cannot resolve an incident or authorise a release or recovery.
 
+### Read a renewal warning as the owner
+
+Run `cd engineering/coordinator && bun test ./renewal-warning.test.ts`. This [local pull](../engineering/coordinator/renewal-warning.ts) covers one human owner and one registered production service. The operator retains the installation, Access issuer and audience, team and complete watch separately from the directory. Independently authenticate the installation’s account, gateway Worker and origin. Take the request origin and synchronous delivery sink from the same trusted private session. The Access assertion authenticates the principal, issuer and audience. The verifier derives the origin from the request URL.
+
+Resolve the current assignment, production registration, heartbeat and retest from trusted private records. Verify their provenance and completeness, including the serving operation, generation and digest. A rollout watch naming a different candidate operation is refused even when the serving digest matches. The observer must remain eligible and independent of every delegation for the operation. Supply only evidence from the current release, recorded at or after application. Use `null` for a missing observation. Invalid evidence, including a previous release’s pulse, withholds even an expired deadline. Keep the independent deadline monitor running and investigate refusals privately.
+
+Use the tracked Access verifier and a reliable clock. Hold the directory and policy stable from the final read through delivery. The pull verifies a private copy of the original assertion. A changed record during verification, an expired or revoked grant, a different team or service, or a different assertion at handoff withholds the entire warning. Access through another team cannot substitute for production status through the assigned team. A newer pulse during verification also requires a fresh pull. A refusal cannot establish whether a failing sink received the warning.
+
+Before the warning time the owner receives nothing. Once due, the owner sees the service scope, dependency kind and slot, deadline, check time, risk and monitor advice. A missed heartbeat keeps its priority. No recipient, release bytes, link or raw observation appears in the warning. A fresh pull repeats the checks. This rehearsal has no hosted endpoint, outbound sender, acknowledgement or release authority.
+
 ### Check a service dependency offline
 
 Run `bun test tests/monitor-dependency.test.ts`. Give [monitorDependency](../tools/monitor-dependency.ts) the operator’s watch, the independent heartbeat receipt and up to three authenticated probes in increasing order of measurement time. Pin the same route scope, release pair and observer as above, plus the dependency kind, owner and permanent slot. Assign a new slot when the endpoint, identity, test or other binding changes. For a runner, also pin the approved CLI digest.

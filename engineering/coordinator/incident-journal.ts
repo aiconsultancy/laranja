@@ -378,16 +378,7 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     return "denied";
   const { sample } = decoded.value;
   const clock = yield* Clock.Clock;
-  // An operation nomination refers to its base generation. Exclude its
-  // participants even though the observer reports the applied generation.
-  if (
-    rules.delegations.some(
-      ({ operation, agent, delegator }) =>
-        operation === target.operation &&
-        (agent === principal || delegator === principal),
-    )
-  )
-    return "denied";
+  if (!independentObserver(initial.value, principal)) return "denied";
   return yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
@@ -417,6 +408,19 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
   }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
 });
 
+// A nomination names the base generation while the monitor reports
+// the applied generation. Check participants across the whole operation.
+export function independentObserver(
+  { rules, target }: typeof Registration.Type,
+  principal = rules.observer,
+) {
+  return !rules.delegations.some(
+    (d) =>
+      d.operation === target.operation &&
+      (d.agent === principal || d.delegator === principal),
+  );
+}
+
 // A signed summary is visible only while every contributing observer
 // remains eligible. Never derive it from just the first and last samples.
 export function visibleSummary(
@@ -435,11 +439,7 @@ export function visibleSummary(
   if (
     !Schema.is(Timestamp)(now) ||
     !grant(rules, rules.observer, "Observe", target, now) ||
-    rules.delegations.some(
-      (d) =>
-        d.operation === target.operation &&
-        (d.agent === rules.observer || d.delegator === rules.observer),
-    )
+    !independentObserver(registration)
   )
     return;
   if (

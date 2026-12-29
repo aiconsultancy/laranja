@@ -53,6 +53,18 @@ export const monitorExpiry = Effect.fn("ExpiryMonitor.compare")(function* (
   const start = yield* Clock.currentTimeMillis;
   const test = Option.getOrUndefined(decodeTest(measurement));
   const now = yield* Clock.currentTimeMillis;
+  return expiryAt(watch, pulse, test, start, now);
+});
+
+// The signed owner pull uses the same decision synchronously under its
+// final assignment and delivery fence.
+export function expiryAt(
+  watch: typeof ExpiryWatch.Type,
+  pulse: unknown,
+  test: typeof Retest.Type | undefined,
+  start: number,
+  now: number,
+) {
   if (!Schema.is(Timestamp)(start) || !Schema.is(Timestamp)(now) || now < start)
     return { ...advice, recommendation: "check-clock" } as const;
   const heartbeat = heartbeatAt(watch.routes, pulse, start, now);
@@ -90,4 +102,4 @@ export const monitorExpiry = Effect.fn("ExpiryMonitor.compare")(function* (
     recommendation,
     progression: recommendation === "none" ? "not-assessed" : "hold",
   } as const;
-});
+}
