@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { Effect, Layer, Option, Schema } from "effect";
+import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
 
 import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
 import { InstallationReader } from "../../src/hosts/installation.ts";
@@ -41,7 +41,7 @@ test("a second admitted journal with identical bytes cannot resume the transferr
       using seed = fresh();
       const { records, original } = yield* setup(seed);
       using custody = seed.transfer();
-      using journal = custody.attach();
+      using journal = custody.attach("inspection");
       using other = fresh();
       const destination = other.filename;
       other.close();
@@ -548,6 +548,7 @@ test.each([
   "stopped clean exit",
   "stopped receipt",
   "quarantine",
+  "unicode",
   "control",
 ])(
   "the first observation permits ordinary reads only with matching evidence (%s)",
@@ -556,6 +557,11 @@ test.each([
       Effect.gen(function* () {
         using seed = fresh();
         const { records, now } = yield* setup(seed);
+        if (fault === "unicode" || fault === "malformed UTF-8") {
+          const policyVersion = "policy-\uFFFD";
+          Object.assign(records.registration, { policyVersion });
+          Object.assign(records.registration.nomination, { policyVersion });
+        }
         using custody = superviseChild(seed, records);
         const stopped = fault.startsWith("stopped") || fault === "quarantine";
         const phase = stopped ? "verified" : "committed";
@@ -590,7 +596,7 @@ test.each([
           else if (fault === "stopped receipt")
             db.run("INSERT INTO enrolment VALUES(1, '{}')");
         }
-        const accepted = fault === "control";
+        const accepted = fault === "control" || fault === "unicode";
         expect(
           custody.reconcile(
             childFaults.find(
@@ -602,7 +608,7 @@ test.each([
         expect(child.reached).toBe(true);
         using reopened = custody.attach();
         expect(reopened.admitted()).toBe(accepted);
-        if (fault === "stopped receipt")
+        if (fault === "stopped receipt" || fault === "stopped owner")
           expect(reopened.query("SELECT id FROM quarantine").get()).toEqual({
             id: 1,
           });
@@ -676,7 +682,68 @@ test.each(["original", "substituted"])(
   30_000,
 );
 
-test.each(["inventory", "clock"])(
+test.each(["timeout", "rollback", "control"])(
+  "a replay cannot re-admit restored readiness or an older compared clock (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original, now, clock, at } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        interruptEnrolment(custody, "committed");
+        {
+          using db = custody.attach();
+          const { visitor, receipts } = yield* handoff(db, original);
+          const session = yield* custody.resume(db, receipts);
+          const host = session.hostFor(db);
+          const verified = yield* Deferred.make<void>();
+          yield* clock.adjust(2000);
+          const replay = yield* enrolApprover(
+            {
+              ...host,
+              verify: (...args) =>
+                host.verify(...args).pipe(
+                  Effect.tap(() => Deferred.succeed(verified, undefined)),
+                  Effect.tap(() =>
+                    fault === "timeout" ? Effect.never : Effect.void,
+                  ),
+                ),
+            },
+            session.confirm(),
+          ).pipe(
+            Effect.provideContext(yield* Layer.build(visitor)),
+            at,
+            Effect.flip,
+            Effect.forkChild,
+          );
+          yield* Deferred.await(verified);
+          if (fault === "timeout") yield* clock.adjust(10_000);
+          expect((yield* Fiber.join(replay)).status).toBe(
+            fault === "timeout" ? 503 : 409,
+          );
+          if (fault === "timeout") {
+            expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+              ready: 0,
+            });
+            db.run("UPDATE dispatch_ready SET ready=1");
+            expect(db.admitted()).toBe(false);
+          } else {
+            expect(load(db).control.invitation?.greatestSecond).toBe(
+              InvitationWatermark.make(now + 7),
+            );
+            if (fault === "rollback")
+              db.run("UPDATE installation SET greatest=?", [now + 5]);
+          }
+        }
+        using reopened = custody.attach();
+        if (fault === "control") retained(readReady(reopened), original);
+        else expect(() => readReady(reopened)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
+test.each(["inventory", "clock", "failed quarantine"])(
   "an expiring replay checks its receipt at admission and before restoring readiness (%s)",
   (fault) =>
     Effect.runPromise(
@@ -717,6 +784,10 @@ test.each(["inventory", "clock"])(
                     // Corrupt one plausible time either before dispatch
                     // admission or after the final clock update inside it.
                     const edit = `UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',${now + 3})`;
+                    if (fault === "failed quarantine")
+                      db.run(
+                        "CREATE TRIGGER lose_marker BEFORE INSERT ON quarantine BEGIN SELECT RAISE(FAIL,'blocked'); END",
+                      );
                     if (fault === "inventory") db.run(edit);
                     else
                       db.run(
@@ -735,20 +806,25 @@ test.each(["inventory", "clock"])(
           expect(load(db).control.invitation?.greatestSecond).toBe(
             InvitationWatermark.make(now + (fault === "inventory" ? 5 : 7)),
           );
-          expect(db.query("SELECT id FROM quarantine").get()).toEqual({
-            id: 1,
-          });
+          const marker = db.query("SELECT id FROM quarantine").get();
+          expect(marker).toEqual(
+            fault === "failed quarantine" ? null : { id: 1 },
+          );
           db.run("UPDATE enrolment SET data=?", [bytes]);
+          if (fault === "failed quarantine")
+            db.run("UPDATE dispatch_ready SET ready=1");
+          expect(db.admitted()).toBe(false);
         }
         using reopened = custody.attach();
+        expect(() => readReady(reopened)).toThrow();
         expect(
           reopened.query("SELECT ready FROM dispatch_ready").get(),
         ).toEqual({
-          ready: 0,
+          ready: Number(fault === "failed quarantine"),
         });
-        expect(reopened.query("SELECT id FROM quarantine").get()).toEqual({
-          id: 1,
-        });
+        expect(reopened.query("SELECT id FROM quarantine").get()).toEqual(
+          fault === "failed quarantine" ? null : { id: 1 },
+        );
         const { receipts } = yield* handoff(reopened, original);
         const restart = yield* Effect.exit(custody.resume(reopened, receipts));
         expect(restart._tag).toBe("Failure");

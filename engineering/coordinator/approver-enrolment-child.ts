@@ -12,6 +12,8 @@ export const childFaults = [
   "noncanonical",
   "scope",
   "other nomination",
+  "journal identity",
+  "malformed UTF-8",
 ] as const;
 export type ChildFault = (typeof childFaults)[number];
 
@@ -61,7 +63,23 @@ export function launchChild(
           !child.exitedDueToTimeout &&
           !child.exitedDueToMaxBuffer,
       );
-      const wire = child.stdout.toString();
+      let output = child.stdout;
+      if (fault === "malformed UTF-8") {
+        // A lossy decoder maps this single invalid byte to the same
+        // replacement character already present in the signed policy.
+        const position = output.indexOf("\uFFFD");
+        ok(position >= 0);
+        output = Buffer.concat([
+          output.subarray(0, position),
+          Buffer.from([255]),
+          output.subarray(position + 3),
+        ]);
+      }
+      // Preserve a leading BOM so the canonical comparison rejects it.
+      const wire = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(output);
       switch (fault) {
         case "stopped output":
           return "{";
@@ -78,6 +96,9 @@ export function launchChild(
           );
         case "other nomination":
           return wire.replace("a".repeat(32), "b".repeat(32));
+        case "journal identity":
+          return wire.replace('"device":"', '"device":"0');
+        case "malformed UTF-8":
         case undefined:
         case "clean exit":
         case "unexpected exit":

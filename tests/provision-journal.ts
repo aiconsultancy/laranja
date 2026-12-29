@@ -102,7 +102,10 @@ export class InstallationJournal extends Database {
   // Move the closed journal and its existing admission together. The
   // operator owns the only mutable copy. Attachments have distinct
   // identities but share the surviving operator's withdrawal decision.
-  transfer() {
+  transfer(
+    cleanup = (directory: string) =>
+      rmSync(directory, { recursive: true, force: true }),
+  ) {
     if (!this.owner || !this.admitted() || this.inTransaction)
       throw new Error("cannot transfer installation");
     this.supervisor.admission.retired = true;
@@ -148,14 +151,16 @@ export class InstallationJournal extends Database {
       owns(connection: InstallationJournal) {
         return !admission.retired && active === connection;
       },
-      attach(compare?: Supervisor["compare"]) {
+      attach(compare: NonNullable<Supervisor["compare"]> | "inspection") {
         if (active || launch === "running")
           throw new Error("operator journal in use");
+        if (compare !== "inspection" && typeof compare !== "function")
+          throw new Error("operator comparison required");
         const supervisor: Supervisor = {
           root,
           admission,
           removeAdmission,
-          ...(compare && { compare }),
+          ...(compare !== "inspection" && { compare }),
           release() {
             if (active?.supervisor === supervisor) active = undefined;
           },
@@ -171,7 +176,8 @@ export class InstallationJournal extends Database {
         }
       },
       [Symbol.dispose]() {
-        rmSync(directory, { recursive: true, force: true });
+        admission.retired = true;
+        cleanup(directory);
       },
     };
   }
@@ -188,7 +194,7 @@ export class InstallationJournal extends Database {
   compare(snapshot: typeof Snapshot.Type) {
     this.supervisor.compare?.(this, snapshot);
   }
-  private withdrawAttachment() {
+  withdrawAttachment() {
     if (
       !this.requiresComparison ||
       this.closed ||

@@ -73,7 +73,7 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
   const held = db.transfer();
   return {
     resume(image: Uint8Array) {
-      const current = held.attach();
+      const current = held.attach("inspection");
       try {
         readReady(current, (snapshot) => {
           retained(snapshot, original);
@@ -88,7 +88,7 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
     // An operator diagnosis, including after a freeze. Like normal reads,
     // a failed open withdraws admission and corrupt data can quarantine.
     inspect() {
-      using current = held.attach();
+      using current = held.attach("inspection");
       return {
         snapshot: load(current),
         admitted: current.admitted(),
@@ -279,8 +279,15 @@ export const handoff = Effect.fnUntraced(function* (
             () => effect,
             (release) =>
               Effect.sync(() => {
-                enrolment = undefined;
-                release();
+                try {
+                  // A timeout can leave dispatch stopped without quarantine.
+                  // Never release a transferred attempt on assumed readiness.
+                  if (db.requiresComparison && db.admitted())
+                    readReady(db, validateRead);
+                } finally {
+                  enrolment = undefined;
+                  release();
+                }
               }),
           ),
         );

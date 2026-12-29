@@ -75,6 +75,9 @@ export function save(
 // A committed seed mismatch requires reconciliation even if an apparently
 // valid pair reappears. Never clear this separate marker during provisioning.
 export function quarantine(db: InstallationJournal) {
+  // A stopped bit alone cannot preserve a contradiction on a transferred
+  // journal. Withdraw first, even if both SQLite writes will fail.
+  db.withdrawAttachment();
   // A read on this connection cannot confirm that either stop will survive
   // an ambient rollback. Withdraw admission outside SQLite instead.
   const ambient = Option.liftThrowable(() => db.inTransaction)();

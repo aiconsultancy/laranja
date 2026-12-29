@@ -32,7 +32,7 @@ test("the transferred launcher permit admits one connection only", () => {
   using db = fresh();
   using held = db.transfer();
   held.launch((root, permit) => {
-    expect(() => held.attach()).toThrow("operator journal in use");
+    expect(() => held.attach("inspection")).toThrow("operator journal in use");
     {
       using issued = reopenLauncher(root, permit);
       expect(issued.admitted()).toBe(true);
@@ -42,6 +42,30 @@ test("the transferred launcher permit admits one connection only", () => {
     expect(replay.admitted()).toBe(false);
     expect(() => readReady(replay)).toThrow();
   });
+});
+
+test("supervisor cleanup failure leaves active and fresh attachments withdrawn", () => {
+  using db = fresh();
+  let fail = true;
+  using held = db.transfer((directory: string) => {
+    if (fail) throw new Error("cleanup failed");
+    rmSync(directory, { recursive: true, force: true });
+  });
+  using active = held.attach("inspection");
+  expect(held.owns(active)).toBe(true);
+  try {
+    expect(() => held[Symbol.dispose]()).toThrow("cleanup failed");
+  } finally {
+    fail = false;
+  }
+  expect(existsSync(join(dirname(active.filename), "admitted"))).toBe(true);
+  expect(active.admitted()).toBe(false);
+  expect(held.owns(active)).toBe(false);
+  active.close();
+  using next = held.attach("inspection");
+  expect(next.admitted()).toBe(false);
+  expect(held.owns(next)).toBe(false);
+  expect(() => readReady(next)).toThrow();
 });
 
 test.each(["removed", "surviving"])(

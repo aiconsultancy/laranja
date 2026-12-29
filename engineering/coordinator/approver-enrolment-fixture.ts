@@ -182,10 +182,12 @@ function readBaseline(
         )
         .get(),
     );
-    retained(load(db), records.original);
-    if (enrolmentSlot(db) !== undefined) {
+    try {
+      retained(load(db), records.original);
+      ok(enrolmentSlot(db) === undefined);
+    } catch (error) {
       quarantine(db);
-      throw new Error("unexpected receipt in stopped journal");
+      throw error;
     }
   }
   return { owner, scope, data };
@@ -202,6 +204,16 @@ export function superviseChild(
     Schema.encodeOption(Schema.fromJsonString(EnrolmentRecords))(records),
   );
   const held = seed.transfer();
+  let greatest = records.original.control.invitation?.greatestSecond;
+  const remember = (snapshot: typeof Snapshot.Type) => {
+    const { invitation } = snapshot.control;
+    ok(
+      invitation &&
+        greatest !== undefined &&
+        invitation.greatestSecond >= greatest,
+    );
+    greatest = invitation.greatestSecond;
+  };
   let child: ReturnType<typeof launchChild> | undefined;
   let phase: "initial" | "pending" | "compared" = "initial";
   let transfer:
@@ -209,7 +221,7 @@ export function superviseChild(
     | undefined;
   return {
     get filename() {
-      using db = held.attach();
+      using db = held.attach("inspection");
       return db.filename;
     },
     launch(checkpoint: string) {
@@ -228,7 +240,7 @@ export function superviseChild(
     reconcile(fault?: ChildFault) {
       const current = child;
       ok(phase === "pending" && current);
-      using db = held.attach();
+      using db = held.attach((_, snapshot) => remember(snapshot));
       try {
         transfer = Option.getOrUndefined(
           inspect(db, () => {
@@ -272,11 +284,12 @@ export function superviseChild(
           confirmed.scope,
           confirmed.data,
         );
+        remember(snapshot);
       });
       if (!held.owns(db)) return db; // Already withdrawn, diagnostics only.
       const checked = inspect(db, () => readReady(db));
       // A refused inspection closed and retired the previous connection.
-      return Option.isSome(checked) ? db : held.attach();
+      return Option.isSome(checked) ? db : held.attach("inspection");
     },
     [Symbol.dispose]() {
       held[Symbol.dispose]();
