@@ -32,7 +32,7 @@ export const initial = Effect.gen(function* () {
     return yield* Effect.die("expected empty target");
   return inspected.plan;
 });
-const Snapshot = Schema.Struct({
+export const Snapshot = Schema.Struct({
   inventory: InstallationEvidence,
   control: ProvisioningState,
 });
@@ -115,7 +115,7 @@ function decodeStored(row: {
     },
   });
 }
-export function load(db: InstallationJournal) {
+export function readSnapshot(db: Pick<InstallationJournal, "query">) {
   const row = db
     .query<
       { data: string; greatest: number | null; seeded: number | null },
@@ -124,7 +124,10 @@ export function load(db: InstallationJournal) {
       `SELECT data,greatest,(SELECT seeded FROM dispatch_ready WHERE id=1) AS seeded FROM installation`,
     )
     .get();
-  const result = row && decodeStored(row);
+  return row && decodeStored(row);
+}
+export function load(db: InstallationJournal) {
+  const result = readSnapshot(db);
   if (!result || Option.isNone(result)) {
     if (!db.inTransaction) quarantine(db);
     throw new Error("unconfirmed installation state");
