@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import { Clock, Effect, Option, Schema } from "effect";
+import { Clock, Effect, Exit, Option, Schema } from "effect";
 
 import {
   Policy,
@@ -170,10 +170,7 @@ const readAttempt = Effect.fn("pipeline.read")(
       actor.principal,
       setup,
       current,
-    ).pipe(
-      Effect.catchDefect(() => Effect.fail(unavailable())),
-      Effect.result,
-    );
+    ).pipe(Effect.exit);
     return { outcome, current };
   },
   Effect.catchDefect(() => Effect.fail(unavailable())),
@@ -194,9 +191,13 @@ export function readPipeline(
     return Effect.sync(() => signal.removeEventListener("abort", stop));
   });
   return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
-    Effect.flatMap(({ outcome, current }) =>
-      current() ? Effect.fromResult(outcome) : Effect.fail(denied()),
-    ),
+    Effect.flatMap(({ outcome, current }) => {
+      if (!current()) return Effect.fail(denied());
+      if (Exit.isSuccess(outcome)) return Effect.succeed(outcome.value);
+      if (Exit.hasInterrupts(outcome) || Exit.hasDies(outcome))
+        return Effect.fail(unavailable());
+      return Effect.failCause(outcome.cause);
+    }),
     Effect.catchDefect(() => Effect.fail(denied())),
   );
 }

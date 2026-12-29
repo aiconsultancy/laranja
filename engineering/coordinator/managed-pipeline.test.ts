@@ -335,9 +335,12 @@ test("an aborted Pipeline read interrupts and joins a pending source read", () =
         read: () =>
           Effect.callback<never>(() => {
             cancel.abort();
-            return Effect.sync(() => {
-              closed = true;
-            });
+            return Effect.delay(
+              Effect.sync(() => {
+                closed = true;
+              }),
+              "10 millis",
+            );
           }),
       }),
     };
@@ -350,7 +353,7 @@ test("an aborted Pipeline read interrupts and joins a pending source read", () =
   }).pipe(Effect.scoped, Effect.runPromise);
 });
 
-test.each(["result", "store", "defect"] as const)(
+test.each(["result", "store", "defect", "interruption"] as const)(
   "revoking only history disclosure at the final handoff withholds the %s",
   (mode) =>
     Effect.gen(function* () {
@@ -377,6 +380,7 @@ test.each(["result", "store", "defect"] as const)(
             ...source,
             read(input) {
               entered = true;
+              if (mode === "interruption") return Effect.interrupt;
               if (mode === "defect") throw new Error("private");
               if (mode === "store")
                 return Effect.fail(PlanError.make({ phase: "store" }));
@@ -391,3 +395,15 @@ test.each(["result", "store", "defect"] as const)(
       expect(error.phase).toBe("grant");
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("a reader interruption with continuing authority withholds the result as unavailable", () =>
+  Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    const halted: Host = {
+      ...host,
+      reader: (who) => ({ ...host.reader(who), read: () => Effect.interrupt }),
+    };
+    expect(
+      (yield* Effect.flip(readPipeline(db, halted, request(reader)))).phase,
+    ).toBe("store");
+  }).pipe(Effect.scoped, Effect.runPromise));
