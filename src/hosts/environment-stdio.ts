@@ -108,7 +108,12 @@ export class EnvironmentStdio extends Context.Service<
     // A synchronous, local binding and grant check. The host must fence
     // it through submission to write, with coherent suspension-aware time.
     readonly current: () => boolean;
-    readonly post: (body: string) => Effect.Effect<Response, PlanError>;
+    // Transfer one response synchronously at creation, before waiting for
+    // producer cleanup. The host owns anything it has not handed over.
+    readonly post: (
+      body: string,
+      handoff: (response: Response) => void,
+    ) => Effect.Effect<void, PlanError>;
     // Wait for the local reader to be ready before the final grant check.
     // Submission transfers a complete frame to that reader synchronously.
     readonly writable: Effect.Effect<void, PlanError>;
@@ -135,35 +140,58 @@ function parse(text: string) {
   return Option.filter(parsed, (raw) => Option.contains(encode(raw), compact));
 }
 
+const jsonResponse = (response: Response) =>
+  response.status === 200 &&
+  !response.redirected &&
+  response.headers.get("content-type")?.split(";")[0] === "application/json";
 const gatewayReply = Effect.fnUntraced(function* (
-  response: Response,
+  host: Host,
+  request: string,
   requestId: Id,
   stop: () => void,
 ) {
-  const { body } = response;
-  if (!body) return yield* failed();
+  let response: Response | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const revoke = () => {
+    stop();
+    return failed();
+  };
+  // Own the response before post can suspend. On timeout, cancellation
+  // errors must revoke inside this finalizer, even if the caller is gone.
+  yield* Effect.addFinalizer(() => {
+    const source = reader ?? response?.body;
+    if (!source) return Effect.void;
+    return Effect.tryPromise({
+      try: () => source.cancel().finally(() => reader?.releaseLock()),
+      catch: revoke,
+    }).pipe(Effect.ignore);
+  });
+  yield* host.post(request, (next) => {
+    response = next;
+    if (next.status === 401 || next.status === 403) stop();
+  });
+  if (!response || !jsonResponse(response) || !response.body)
+    return yield* failed();
+  const stream = response.body;
+  const input = yield* Effect.try({
+    try: () => {
+      reader = stream.getReader();
+      return reader;
+    },
+    catch: revoke,
+  });
   const bytes = new Uint8Array(limit);
   let length = 0;
-  yield* Stream.runForEach(
-    Stream.fromReadableStream({
-      evaluate: () => body,
-      onError: () => {
-        stop();
-        return failed();
-      },
-    }),
-    (part) => {
-      if (part.length > limit - length) return Effect.fail(failed());
-      bytes.set(part, length);
-      length += part.length;
-      return Effect.void;
-    },
-  ).pipe(
-    Effect.catchDefect(() => {
-      stop();
-      return Effect.fail(failed());
-    }),
-  );
+  while (true) {
+    const part = yield* Effect.tryPromise({
+      try: () => input.read(),
+      catch: revoke,
+    });
+    if (part.done) break;
+    if (part.value.length > limit - length) return yield* failed();
+    bytes.set(part.value, length);
+    length += part.value.length;
+  }
   const raw = parse(yield* parseBytes(bytes.subarray(0, length)));
   if (Option.isNone(raw)) return yield* failed();
   const reply = yield* Schema.decodeUnknownEffect(ResponseBody)(
@@ -172,7 +200,7 @@ const gatewayReply = Effect.fnUntraced(function* (
   );
   if (reply.id !== requestId) return yield* failed();
   return reply;
-});
+}, Effect.scoped);
 
 function sameScope(
   scope: Host["actor"]["changeScope"],
@@ -265,10 +293,6 @@ const error = (code: number, message: string) => ({ error: { code, message } });
 const unavailable = error(-32603, "Environment unavailable");
 const denied = error(-32003, "Access denied");
 const invalid = error(-32600, "Invalid request");
-const jsonResponse = (response: Response) =>
-  response.status === 200 &&
-  !response.redirected &&
-  response.headers.get("content-type")?.split(";")[0] === "application/json";
 const exchange = Effect.fnUntraced(function* (
   host: Host,
   requestId: Id,
@@ -288,22 +312,7 @@ const exchange = Effect.fnUntraced(function* (
     method: command.method,
     ...(command.method === "tools/call" ? { params: command.params } : {}),
   });
-  const response = yield* host.post(body);
-  if (!jsonResponse(response)) {
-    const refused = response.status === 401 || response.status === 403;
-    if (refused) revoke();
-    const { body } = response;
-    if (body)
-      yield* Effect.tryPromise({
-        try: () => body.cancel(),
-        catch: () => {
-          revoke();
-          return failed();
-        },
-      }).pipe(Effect.uninterruptible);
-    return refused ? denied : unavailable;
-  }
-  const reply = yield* gatewayReply(response, requestId, revoke);
+  const reply = yield* gatewayReply(host, body, requestId, revoke);
   if ("error" in reply) {
     switch (reply.error.code) {
       case -32003:

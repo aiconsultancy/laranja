@@ -1,4 +1,4 @@
-import { Clock, Duration, Effect, Schema, Stream } from "effect";
+import { Clock, Duration, Effect, Exit, Schema, Stream } from "effect";
 import { customFetch, exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { Policy, verifier } from "../src/hosts/access.ts";
@@ -67,6 +67,8 @@ const rehearsal = Effect.gen(function* () {
   const actor = yield* authorize(raw, new Request(uri, { headers }));
   let current = true;
   let stalled = false;
+  let coordinatorCalls = 0;
+  let posts = 0;
   let cancelled = false;
   let expired = false;
   let reversed = false;
@@ -75,7 +77,9 @@ const rehearsal = Effect.gen(function* () {
   let checking = false;
   let revokeAtDelivery = false;
   let stopped: Promise<void> = Promise.resolve();
+  const abortError = new Error("private-token");
   const respond = async (name: string, request: Request) => {
+    coordinatorCalls++;
     if (
       name !== scope ||
       request.url !== "https://coordinator.invalid/_environment" ||
@@ -87,6 +91,8 @@ const rehearsal = Effect.gen(function* () {
       mode === "stall-body" ||
       mode === "stall-error" ||
       mode === "discard-body" ||
+      mode === "reject-discard" ||
+      mode === "reject-read" ||
       mode === "slow-denial"
     ) {
       if (!stalled) {
@@ -94,12 +100,16 @@ const rehearsal = Effect.gen(function* () {
         return new Response(
           new ReadableStream<Uint8Array>({
             start(controller) {
+              if (mode === "reject-read") {
+                controller.error(new Error("private-token"));
+                return;
+              }
               controller.enqueue(new TextEncoder().encode("{"));
               if (mode === "stall-error")
                 request.signal.addEventListener(
                   "abort",
                   () => {
-                    controller.error(new Error("private-token"));
+                    controller.error(abortError);
                     stopped = Bun.sleep(75).then(() => {
                       cancelled = true;
                     });
@@ -109,6 +119,7 @@ const rehearsal = Effect.gen(function* () {
             },
             async cancel() {
               await Bun.sleep(mode === "slow-denial" ? 480 : 10);
+              if (mode === "reject-discard") throw new Error("private-token");
               cancelled = mode === "discard-body" || request.signal.aborted;
             },
           }),
@@ -116,7 +127,7 @@ const rehearsal = Effect.gen(function* () {
             status:
               mode === "slow-denial"
                 ? 403
-                : mode === "discard-body"
+                : mode === "discard-body" || mode === "reject-discard"
                   ? 409
                   : 200,
           },
@@ -195,8 +206,13 @@ const rehearsal = Effect.gen(function* () {
     if (!body) return response;
     const reader = body.getReader();
     let closing: Promise<void> | undefined;
+    const streamFailure = (cause: unknown) => {
+      // Only this known abort supplies a separate cleanup promise joined
+      // below. An unexpected producer error is never a clean 409.
+      if (cause !== abortError || !request.signal.aborted) current = false;
+    };
     const cancel = () => {
-      closing ??= reader.cancel().catch(() => undefined);
+      closing ??= reader.cancel().catch(streamFailure);
     };
     request.signal.addEventListener("abort", cancel, { once: true });
     try {
@@ -207,7 +223,10 @@ const rehearsal = Effect.gen(function* () {
       const bytes = new Uint8Array(256 * 1024);
       let used = 0;
       while (true) {
-        const part = await reader.read();
+        const part = await reader.read().catch((cause: unknown) => {
+          streamFailure(cause);
+          throw failed();
+        });
         if (request.signal.aborted) throw failed();
         if (part.done)
           return new Response(bytes.subarray(0, used), {
@@ -259,26 +278,51 @@ const rehearsal = Effect.gen(function* () {
     monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe() + elapsed,
     sleep: (d) =>
       clock.sleep(
-        (mode?.startsWith("stall") ||
-          mode === "no-reader" ||
-          mode === "slow-discard" ||
-          mode === "slow-denial") &&
+        deliveries > 0 &&
+          (mode?.startsWith("stall") ||
+            mode === "no-reader" ||
+            mode === "slow-discard" ||
+            mode === "slow-denial") &&
           Duration.toMillis(d) === 10000
           ? Duration.millis(350)
           : d,
       ),
   };
-  const post: typeof EnvironmentStdio.Service.post = (body) => {
+  const post: typeof EnvironmentStdio.Service.post = (body, handoff) => {
+    posts++;
+    if (
+      (mode === "stall-gateway" || mode === "stall-handoff") &&
+      deliveries === 1
+    ) {
+      const response = new Response(
+        new ReadableStream<Uint8Array>({
+          cancel() {
+            // Prove the timeout landed on the intended side of getReader.
+            cancelled = response.body?.locked === (mode === "stall-gateway");
+            if (mode === "stall-gateway")
+              return Promise.reject(new Error("private-token"));
+            return undefined;
+          },
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+      handoff(response);
+      return mode === "stall-handoff" ? Effect.never : Effect.void;
+    }
+    if (mode === "stall-handoff" && deliveries === 2 && !cancelled)
+      return Effect.fail(failed());
     if (mode === "slow-discard" && deliveries === 1)
-      return Effect.succeed(
-        new Response(
-          new ReadableStream<Uint8Array>({
-            async cancel() {
-              await Bun.sleep(480);
-              cancelled = true;
-            },
-          }),
-          { status: 503 },
+      return Effect.sync(() =>
+        handoff(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async cancel() {
+                await Bun.sleep(480);
+                cancelled = true;
+              },
+            }),
+            { status: 503 },
+          ),
         ),
       );
     if (mode === "slow-discard" && deliveries === 2 && !cancelled)
@@ -287,6 +331,12 @@ const rehearsal = Effect.gen(function* () {
       new Request(uri, { method: "POST", headers, body }),
       environment,
     ).pipe(
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.sync(() => handoff(exit.value))
+          : Effect.void,
+      ),
+      Effect.asVoid,
       Effect.ensuring(
         Effect.promise(async () => {
           await pending?.catch(() => undefined);
@@ -350,6 +400,13 @@ const rehearsal = Effect.gen(function* () {
     Effect.provideService(Clock.Clock, time),
     Effect.result,
   );
+  if (
+    (mode === "reject-discard" || mode === "reject-read") &&
+    coordinatorCalls !== 1
+  )
+    return yield* failed();
+  if (mode === "stall-gateway" && (posts !== 2 || !cancelled))
+    return yield* failed();
   if (!receive) yield* drained.pipe(Effect.timeout("10 seconds"));
   if (result._tag === "Failure") return yield* result.failure;
 });

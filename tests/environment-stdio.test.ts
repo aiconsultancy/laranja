@@ -281,27 +281,33 @@ const client = Effect.fnUntraced(function* (
       current: () => true,
       writable: Effect.void,
       input: Stream.fromIterable(Array.from(input, (n) => Uint8Array.of(n))),
-      post: (body) =>
+      post: (body, handoff) =>
         Effect.sync(() => {
           calls.push(body);
           if (calls.length === 1)
-            return Response.json({
+            return handoff(
+              Response.json({
+                jsonrpc,
+                id: 1,
+                result: {
+                  protocolVersion: "2025-11-25",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "laranja", version: "0.1.0" },
+                },
+              }),
+            );
+          handoff(
+            respond({
               jsonrpc,
-              id: 1,
+              id: 3,
               result: {
-                protocolVersion: "2025-11-25",
-                capabilities: { tools: {} },
-                serverInfo: { name: "laranja", version: "0.1.0" },
+                content: [
+                  { type: "text", text: encode(directEnvironmentView) },
+                ],
+                structuredContent: directEnvironmentView,
               },
-            });
-          return respond({
-            jsonrpc,
-            id: 3,
-            result: {
-              content: [{ type: "text", text: encode(directEnvironmentView) }],
-              structuredContent: directEnvironmentView,
-            },
-          });
+            }),
+          );
         }),
       write: (frame) => {
         if (stop && output.length === 2)
@@ -636,6 +642,21 @@ for (const mode of [
     expect(data(results[2])).toMatchObject({ operation, mode: "snapshot" });
   });
 }
+
+for (const mode of ["reject-discard", "reject-read", "stall-gateway"]) {
+  test(`stream failure revokes access before a second request (${mode})`, () => {
+    const results = run(bytes(...start, get, events), mode);
+    expect(results).toHaveLength(3);
+    for (const result of results.slice(1))
+      expect(result).toMatchObject({ error: { code: -32003 } });
+  });
+}
+
+test("timeout during gateway response handoff cancels before another request", () => {
+  const results = run(bytes(...start, get, events), "stall-handoff");
+  expect(results[1]).toMatchObject({ id: get.id, error: { code: -32603 } });
+  expect(data(results[2])).toMatchObject({ operation, mode: "snapshot" });
+});
 
 test("a slow coordinator denial revokes the session before cleanup", () => {
   const results = run(bytes(...start, get, events), "slow-denial");
