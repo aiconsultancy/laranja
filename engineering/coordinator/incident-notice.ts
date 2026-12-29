@@ -104,12 +104,12 @@ const withNotice = Effect.fnUntraced(function* <A>(
   return notice ?? (yield* Effect.fail(withheld()));
 });
 
-type Context = [
+type Context<Input = Request> = [
   storage: Storage,
   owner: typeof Scope.Type,
   current: () => unknown,
   verify: ReturnType<typeof verifier>,
-  request: Request,
+  request: Input,
 ];
 export const readIncidentNotice = Effect.fn("incident.readNotice")(
   (...context: Context) =>
@@ -203,34 +203,55 @@ export const deliverIncidentNotice = Effect.fn("incident.deliverNotice")(
   },
 );
 
-// Offline browser boundary. The host chooses the exact HTTPS endpoint and
-// current inbox independently. Access authenticates the caller. The body is unsigned.
+// The trusted listener supplies its own origin and the unmodified HTTP
+// method and origin-form request target. Never recover them from a Fetch
+// URL, forwarding headers or caller-provided metadata.
+interface ReminderIngress {
+  readonly listenerOrigin: string;
+  readonly method: string;
+  readonly target: string;
+  readonly headers: Headers;
+  readonly body: ReadableStream<Uint8Array> | null;
+}
+
+// Offline browser boundary. Access authenticates the caller. The body is unsigned.
 const commandCodec = Schema.fromJsonString(DeliveryRequest);
 const replyCodec = Schema.fromJsonString(NoticeDelivery);
 export const incidentReminder = Effect.fn("incident.reminder")(function* (
   endpoint: URL,
-  ...context: Context
+  ...context: Context<ReminderIngress>
 ) {
   const [storage, owner, current, verify, source] = context;
-  // Capture the assertion and browser headers before streaming the body.
+  const { method, target, listenerOrigin } = source;
+  // Fetch normalises method case and resolves dot segments. Reject aliases
+  // before constructing the request or touching its body.
+  if (
+    method !== "POST" ||
+    endpoint.protocol !== "https:" ||
+    listenerOrigin !== endpoint.origin ||
+    target !== endpoint.pathname ||
+    endpoint.href !== listenerOrigin + target
+  )
+    return withheld();
   const request = yield* Effect.try({
-    try: () => new Request(source),
+    try: () =>
+      new Request(endpoint.href, {
+        method,
+        headers: source.headers,
+        body: source.body,
+      }),
     catch: withheld,
   });
   const { headers } = request;
   if (
-    request.method !== "POST" ||
-    endpoint.protocol !== "https:" ||
-    endpoint.href !== endpoint.origin + endpoint.pathname ||
-    request.url !== endpoint.href ||
-    headers.get("Origin") !== endpoint.origin ||
+    headers.get("Origin") !== listenerOrigin ||
     headers.get("Sec-Fetch-Site") !== "same-origin" ||
     headers.get("Content-Type") !== "application/json" ||
     headers.has("Content-Encoding") ||
     headers.has("Transfer-Encoding")
   )
     return withheld();
-  const raw = yield* commandBody(request, 256);
+  const raw = yield* commandBody(request, 256).pipe(Effect.timeout("1 second"));
   // Both command shapes are ASCII. Reject a stripped BOM, duplicate keys,
   // escapes and alternative serialisations before resolving the inbox.
   if (headers.get("Content-Length") !== String(raw.length)) return withheld();

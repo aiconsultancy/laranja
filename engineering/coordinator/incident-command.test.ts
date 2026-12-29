@@ -28,15 +28,23 @@ const browser = Effect.fnUntraced(function* (db: Database) {
   const send = Effect.fnUntraced(function* (
     body: string,
     {
-      url = endpoint.href,
+      configured = endpoint,
+      listenerOrigin = endpoint.origin,
+      target = endpoint.pathname,
       method = "POST",
       headers = {},
       current = () => inbox,
+      time = clock,
+      stream,
     }: {
-      url?: string;
+      configured?: URL;
+      listenerOrigin?: string;
+      target?: string;
       method?: string;
       headers?: Record<string, string | null>;
       current?: () => unknown;
+      time?: Clock.Clock;
+      stream?: (fields: Headers) => ReadableStream<Uint8Array>;
     } = {},
   ) {
     const fields = new Headers({
@@ -51,15 +59,20 @@ const browser = Effect.fnUntraced(function* (db: Database) {
       if (value === null) fields.delete(name);
       else fields.set(name, value);
     }
-    const request = new Request(url, { method, headers: fields, body });
     const response = yield* incidentReminder(
-      endpoint,
+      configured,
       store,
       owner,
       current,
       verify,
-      request,
-    ).pipe(Effect.provideService(Clock.Clock, clock));
+      {
+        listenerOrigin,
+        method,
+        target,
+        headers: fields,
+        body: stream ? stream(fields) : new Response(body).body,
+      },
+    ).pipe(Effect.provideService(Clock.Clock, time));
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     return response;
   });
@@ -93,6 +106,7 @@ const browser = Effect.fnUntraced(function* (db: Database) {
     now,
     inbox,
     signed,
+    clock,
   };
 });
 
@@ -121,6 +135,7 @@ test("only the exact signed-in browser POST can acknowledge this private reminde
         { "Sec-Fetch-Site": null },
         { "Sec-Fetch-Site": "same-site" },
         { "Content-Type": "text/plain" },
+        { "Content-Type": "application/json; charset=utf-8" },
         { "Content-Encoding": "gzip" },
         { "Transfer-Encoding": "chunked" },
         { "Content-Length": null },
@@ -128,14 +143,43 @@ test("only the exact signed-in browser POST can acknowledge this private reminde
         { "Content-Length": String(ack.length + 1) },
       ])
         refused(yield* send(ack, { headers, current: unexpected }));
-      refused(yield* send(ack, { method: "PUT" }));
-      refused(yield* send(ack, { url: endpoint.href + "?recipient=other" }));
+      for (const method of ["PUT", "post", "PoSt"])
+        refused(yield* send(ack, { method, current: unexpected }));
+      for (const target of [
+        "/other/../reminder",
+        "/other/%2e%2e/reminder",
+        "/./reminder",
+        "/reminder?recipient=other",
+        "/reminder?",
+        endpoint.href,
+      ])
+        refused(
+          yield* send(ack, {
+            target,
+            headers: { "X-Original-URL": endpoint.pathname },
+            current: unexpected,
+          }),
+        );
       refused(
         yield* send(ack, {
-          url: other + endpoint.pathname,
-          headers: { Origin: other },
+          listenerOrigin: other,
+          headers: { Origin: other, "X-Forwarded-Host": endpoint.host },
+          current: unexpected,
         }),
       );
+      for (const configured of [
+        new URL("http://coordinator.example.org/reminder"),
+        new URL("https://user@coordinator.example.org/reminder"),
+        new URL(endpoint.href + "?query"),
+      ])
+        refused(
+          yield* send(ack, {
+            configured,
+            listenerOrigin: configured.origin,
+            headers: { Origin: configured.origin },
+            current: unexpected,
+          }),
+        );
       for (const altered of [
         "\ufeff" + ack,
         ack + " ",
@@ -203,5 +247,61 @@ test("a current login and the same inbox grant are required even for a saved rec
       yield* check;
       expect(store.writes()).toBe(Number(before) + 1);
       expect(yield* read(poll)).toEqual(receipt);
+    }).pipe(Effect.scoped),
+  ));
+
+test("streaming cannot replace a caller, wait indefinitely or carry expired authority into a write", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = new Database();
+      const { send, read, store, before, ack, pending, clock, now, signed } =
+        yield* browser(db);
+      const other = yield* signed(agent);
+      const humanToken = yield* signed(human);
+      let changed = false;
+      refused(
+        yield* send(ack, {
+          headers: { "Cf-Access-Jwt-Assertion": other },
+          stream: (fields) =>
+            new ReadableStream({
+              pull(controller) {
+                fields.set("Cf-Access-Jwt-Assertion", humanToken);
+                changed = true;
+                controller.enqueue(new TextEncoder().encode(ack));
+                controller.close();
+              },
+            }),
+        }),
+      );
+      expect(changed).toBe(true);
+      let sampled = false;
+      refused(
+        yield* send(ack, {
+          time: {
+            ...clock,
+            currentTimeMillisUnsafe: () => {
+              if (!db.inTransaction) return now;
+              sampled = true;
+              return now + 3_600_000;
+            },
+          },
+        }),
+      );
+      expect(sampled).toBe(true);
+      let cancelled = false;
+      yield* Effect.forkChild(clock.adjust("1 second"));
+      refused(
+        yield* send(ack, {
+          stream: () =>
+            new ReadableStream({
+              cancel() {
+                cancelled = true;
+              },
+            }),
+        }),
+      );
+      expect(cancelled).toBe(true);
+      expect(store.writes()).toBe(before);
+      expect(yield* read(poll)).toEqual(pending);
     }).pipe(Effect.scoped),
   ));
