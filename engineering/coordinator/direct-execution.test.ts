@@ -111,7 +111,9 @@ for (const fault of [
   "revoked",
 ] as const)
   test(
-    "signed direct delivery across " + fault,
+    fault === "revoked"
+      ? "a replaced registration refuses Start"
+      : "signed direct delivery across " + fault,
     rehearsal((runtime, keys) =>
       Effect.gen(function* () {
         const {
@@ -145,7 +147,7 @@ for (const fault of [
             policyVersion: "v2",
             rules: { ...registration.rules, revoked: [registration.reviewer] },
           });
-          expect((yield* send(runner, start, path)).ok).toBe(false);
+          expect((yield* send(runner, start, path)).status).toBe(403);
         } else {
           expect((yield* send(runner, start, path)).status).toBe(200);
         }
@@ -217,49 +219,52 @@ for (const fault of [
     30000,
   );
 
-test(
-  "late runner retries cannot renew the Start session after writing desired",
-  rehearsal((runtime, keys) =>
-    Effect.gen(function* () {
-      const { expiry, owner, reviewer, send, reserve, approve, target } =
-        yield* fixture(runtime, keys);
-      const exp = expiry - 5;
-      const runner = yield* keys.token("service:runner.access", { exp });
-      const fresh = yield* keys.token("service:runner.access");
-      const start = yield* encode({ action: "Start", target });
-      const deliver = yield* encode({ action: "Deliver", target });
-      expect((yield* send(owner, reserve)).status).toBe(200);
-      expect((yield* send(reviewer, approve)).status).toBe(200);
-      expect((yield* send(runner, start, path)).status).toBe(200);
-      const control = (name: string, body = "") =>
-        runtime.request(
-          scope,
-          new Request("https://fixture.invalid/" + name, {
-            method: "POST",
-            body,
-          }),
-        );
-      expect((yield* control("stop/pointer")).status).toBe(200);
-      expect((yield* send(fresh, deliver, path)).status).toBe(503);
-      yield* runtime.restart;
-      expect((yield* control("stop/none")).status).toBe(200);
-      expect((yield* control("late", String(exp * 1000))).status).toBe(200);
-      const store = yield* runtime.bucket;
-      const origin = yield* runtime.origin;
-      const copy = yield* Effect.promise(() => store.head(pointerKey(scope)));
-      expect(copy).not.toBeNull();
-      for (const body of [start, deliver])
-        expect((yield* send(fresh, body, path)).status).toBe(403);
-      expect(
-        (yield* Effect.promise(() => store.head(pointerKey(scope))))?.version,
-      ).toBe(copy?.version);
-      expect(
-        yield* Effect.promise(() => origin.head(originKey(scope))),
-      ).toBeNull();
-    }),
-  ),
-  30000,
-);
+for (const expires of ["Start", "Request", "Approve"] as const)
+  test(
+    "late runner retries cannot renew " + expires + " after writing desired",
+    rehearsal((runtime, keys) =>
+      Effect.gen(function* () {
+        const { expiry, owner, reviewer, send, reserve, approve, target } =
+          yield* fixture(runtime, keys, expires === "Approve" ? -5 : 10);
+        const exp = expires === "Request" ? expiry : expiry - 5;
+        const runner = yield* keys.token("service:runner.access", {
+          exp: expires === "Start" ? exp : expiry + 15,
+        });
+        const fresh = yield* keys.token("service:runner.access");
+        const start = yield* encode({ action: "Start", target });
+        const deliver = yield* encode({ action: "Deliver", target });
+        expect((yield* send(owner, reserve)).status).toBe(200);
+        expect((yield* send(reviewer, approve)).status).toBe(200);
+        expect((yield* send(runner, start, path)).status).toBe(200);
+        const control = (name: string, body = "") =>
+          runtime.request(
+            scope,
+            new Request("https://fixture.invalid/" + name, {
+              method: "POST",
+              body,
+            }),
+          );
+        expect((yield* control("stop/pointer")).status).toBe(200);
+        expect((yield* send(fresh, deliver, path)).status).toBe(503);
+        yield* runtime.restart;
+        expect((yield* control("stop/none")).status).toBe(200);
+        expect((yield* control("late", String(exp * 1000))).status).toBe(200);
+        const store = yield* runtime.bucket;
+        const origin = yield* runtime.origin;
+        const copy = yield* Effect.promise(() => store.head(pointerKey(scope)));
+        expect(copy).not.toBeNull();
+        for (const body of [start, deliver])
+          expect((yield* send(fresh, body, path)).status).toBe(403);
+        expect(
+          (yield* Effect.promise(() => store.head(pointerKey(scope))))?.version,
+        ).toBe(copy?.version);
+        expect(
+          yield* Effect.promise(() => origin.head(originKey(scope))),
+        ).toBeNull();
+      }),
+    ),
+    30000,
+  );
 
 test(
   "Start refuses an existing pilot, desired pointer, first manifest or origin",

@@ -156,7 +156,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
     )
       return deny(409);
 
-    const authorized = (at?: number) => {
+    const authorized = () => {
       const current = executionRegistration(kv);
       if (!current || !sameRegistration(current, folder) || !phase(kv, state))
         return false;
@@ -166,7 +166,8 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
         state._tag === "executing"
           ? savedExpiry(kv, start, authority)
           : runner.expires;
-      const now = at ?? clock.currentTimeMillisUnsafe();
+      // Do not use a time from before storage reads for a durable decision.
+      const now = clock.currentTimeMillisUnsafe();
       if (
         !requested ||
         !approved ||
@@ -236,7 +237,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
       {
         beforeWrite: recheck,
         beforeAcknowledge: Effect.andThen(recheck, beforeCommit),
-        canAcknowledge: authorized,
+        acknowledgementTime: () => (authorized() ? previous : undefined),
       },
     );
     return response.ok && !authorized() ? deny() : response;
