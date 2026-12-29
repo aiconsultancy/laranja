@@ -150,6 +150,8 @@ Keep the mapping and both permissions current through the final reply in `author
 
 Run `bun test tests/managed-integration.test.ts` to see the same passed or failed attempt reused across a ref change and a second reservation made once after a lockfile change. The synthetic host performs no dispatch.
 
+Run `bun test tests/managed-command-replay.test.ts` to count actual Bun test processes against the same SQLite journal. The fixture runs a fixed local test in a fresh directory, captures its JUnit bytes and reopens the database. A matching merge reuses either outcome. A changed lockfile entry requires one more run and a duplicate request waits. The final query-only registration check requires the passing run and its original proof. The source trees, image, lockfile, policy and operator records are synthetic. This test never executes candidate code or exercises a hosted runner.
+
 ### Check a test before static site registration
 
 Run `bun test tests/managed-registration.test.ts`. On a private query-only connection, [checkManagedRegistration](../src/hosts/managed-registration.ts) compares both setups with a proposed static site registration and one independently identified test run. The receipt names the preview head. The registration's `candidateHead` names the integration. A changed key needs evidence for the new inputs. Only the exact passing attempt with matching original proof can satisfy the test prerequisite. A missing, pending or failed attempt stops the check. An unresolved preview review also stops registration. After reloading the selection the operator checks the original report, timeout proof and confirmed history again. These reads can repeat source inspection. They never schedule a job.
