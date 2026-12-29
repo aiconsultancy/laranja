@@ -1,0 +1,28 @@
+# Rehearse two active private previews
+
+Run `bun test tests/preview-isolation.test.ts` with the pinned dependencies. The [offline assessment](../src/hosts/preview-isolation.ts) compares synthetic evidence for the [private stack trial](architecture.md#delivery-and-operations). It makes no requests, changes no access and cannot approve a release or cleanup.
+
+## Register the fixture
+
+Use a fresh [revocation trial registration](cloud-preview.md#register-the-trial) for two approved candidates of one Change. Both are active. A uses the `retired` fields because it will later be retired. B uses `sibling`. Pin exactly one current Deployment URL for A. Add B’s current Deployment URL, private API origin and distinct API audience. Keep both the Access and Worker token issuers separate from every candidate origin. Use separate canonical HTTPS origins and distinct provider IDs even across resource kinds and letter case.
+
+Seed the same path in two independent stores with different bytes. Register SHA-256 digests of the two seeds and of a third, distinct PUT body. Use a single record per key. A PUT replaces its value and repeating that PUT does no further work. Keep the fixture free of unrelated writes.
+
+## Compare the observations
+
+Retain the complete registration with the authenticated trace. Compare every field, including the registered aliases outside the current read trial. Preserve route order for comparison. Before starting, keep a separate complete inventory of both candidates’ hostnames for containment, including older and alternate URLs.
+
+A trusted observer independently authenticates the trace against the operator’s registration. Check the applicable client or control grant at each request. For every Worker request, verify the token signature, issuer, audience, freshness, preview execution and exact Worker subject. Verify the destination from the serving backend and store. A response echoing the expected fields is insufficient. Supply random non-secret actor references and digests only. Never submit credentials or record bodies.
+
+1. With one authorised client session, GET the seed through each candidate’s moving Preview URL and current Deployment URL. Independently read each private API as the authorised service control. Check one row at the path and count rows matching the PUT digest across the entire store. Begin with zero matches in both stores.
+2. PUT the fixed bytes through A’s Preview URL. Repeat all six reads. A must return the new bytes and have exactly one match. B must still return its seed and have no matches.
+3. Replay the same PUT through A’s Deployment URL. Repeat all six reads and require the same results. Every request must succeed with HTTP 200 on the exact registered path and method.
+4. Check an independent mutation history for both stores. Require exactly one mutation, inside the first PUT, at the registered key in A. Exclude all other effects including transient and delayed writes. Withhold the trace if any effect is unresolved or if either candidate’s binding or availability is uncertain at any point in the audit.
+
+Use a common trusted clock in Unix milliseconds. The audit must enclose all requests within the client session. Reads within a round can overlap. Require positive durations and strictly separate each round from the writes. Compare within one minute of the audit start.
+
+## Limits and recovery
+
+The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The test uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. Writes from B and denial at other backends, alternate and older URLs, namespace isolation and provider cleanup need separate evidence.
+
+After a refusal or interruption, stop the trial. A failure at any stage, including malformed evidence, can hide a write to the wrong store. Immediately contain each potentially affected private API and every Preview, Deployment and alternate URL. If the affected bindings are unclear, contain both candidates until reconciliation. Apply the [revocation recovery steps](cloud-preview.md#recover-and-verify) to each affected candidate and verify denial with an independent healthy control. Reconcile outstanding effects. Before retrying or starting the separate revocation rehearsal, drain writes, independently restore and verify both seeds or use fresh stores, and register a new run. Never use this result as an access or lifecycle decision.
