@@ -7,6 +7,7 @@ import {
   exportManagedPreview,
   importManagedPreview,
   ManagedPreviewFile,
+  ManagedPreviewReservationPin,
 } from "../src/hosts/managed-preview-file.ts";
 import {
   type ManagedPreviewCatalog,
@@ -348,4 +349,45 @@ test("version one keeps the same exported bytes across catalog field order", () 
       expected,
     );
     expect(plan.bindings[0]?.status).toBe("selected");
+  }).pipe(Effect.runPromise));
+
+test("restore the original pin from separate operator storage and refuse reordered aliases", () =>
+  Effect.gen(function* () {
+    const { manifest, fingerprint } = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+    );
+    const wire = Schema.fromJsonString(ManagedPreviewReservationPin);
+    const stored = yield* Schema.encodeEffect(wire)(fingerprint);
+    const restored = yield* Schema.decodeEffect(wire)(stored);
+    expect(restored).toBe(fingerprint);
+    for (const bad of [
+      manifest,
+      null,
+      " ",
+      "F".repeat(64),
+      fingerprint + "a",
+    ]) {
+      expect(
+        Schema.decodeUnknownOption(ManagedPreviewReservationPin)(bad)._tag,
+      ).toBe("None");
+    }
+    const result = yield* importManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      restored,
+      manifest,
+    );
+    expect(result.bindings).toMatchObject([{ variable, alias: first }]);
+    const reordered = {
+      ...catalog,
+      bindings: [{ ...binding, allowed: binding.allowed.toReversed() }],
+    };
+    expect(
+      (yield* Effect.flip(
+        importManagedPreview(setup, reserved, reordered, restored, manifest),
+      )).phase,
+    ).toBe("mismatch");
   }).pipe(Effect.runPromise));
