@@ -298,10 +298,11 @@ export class TrustedHost extends Host {
 
   // Synthetic time is supplied only by the isolated fixture. The command
   // can reach a deadline on entry or at the first or second synchronous
-  // check (e.g. Restore after closing the gate, or Reconcile at commit).
+  // check, or only once dispatch intent has been persisted.
   protected override signedResponse(request: Request) {
     const response = super.signedResponse(request);
     const { CONTROL } = this.bindings;
+    const { kv } = this.ctx.storage;
     const key = this.ctx.id.name + "/fixture-time";
     return Effect.gen(function* () {
       const row = yield* Effect.promise(() => CONTROL.get(key));
@@ -309,7 +310,7 @@ export class TrustedHost extends Host {
       const { at, phase } = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
           at: Schema.Natural,
-          phase: Schema.Literals(["command", "commit", "second"]),
+          phase: Schema.Literals(["command", "commit", "second", "pending"]),
         }),
       )(yield* Effect.promise(() => row.json())).pipe(Effect.orDie);
       yield* Effect.promise(() => CONTROL.delete(key));
@@ -320,6 +321,8 @@ export class TrustedHost extends Host {
           currentTimeMillis:
             phase === "command" ? Effect.succeed(at) : clock.currentTimeMillis,
           currentTimeMillisUnsafe: () => {
+            if (phase === "pending" && kv.get("pending") === undefined)
+              return clock.currentTimeMillisUnsafe();
             if (!first) return at;
             first = false;
             return clock.currentTimeMillisUnsafe();

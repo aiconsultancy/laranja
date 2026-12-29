@@ -636,8 +636,20 @@ const rehearse = Effect.fnUntraced(function* (
         });
       }
       yield* configure(nominated);
+      // Desired already advanced. A claim can survive expiry during
+      // predecessor replay, but the provider must still serve the old target.
       yield* client.put(scope + "/fixture-time", {
         phase: "second",
+        at: expires,
+      });
+      expect((yield* recover).status).toBe(403);
+      expect(yield* inspect).toMatchObject({
+        [rollbackRecoveryKey(restored)]: { operator: successor },
+        applied: live,
+      });
+      expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
+      yield* client.put(scope + "/fixture-time", {
+        phase: "pending",
         at: expires,
       });
     }

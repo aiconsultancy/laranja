@@ -1,4 +1,4 @@
-import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { Effect, Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
@@ -27,6 +27,10 @@ export const hasReopening = (kv: ReadStore) =>
   kv.get(confirmedKey) !== undefined;
 
 type Approval = typeof HandoverApproval.Type;
+interface ReopeningStorage {
+  readonly transactionSync: DurableObjectStorage["transactionSync"];
+  readonly kv: ReadStore & Pick<DurableObjectStorage["kv"], "put" | "delete">;
+}
 type Pointer = typeof State.Type;
 interface Pilot {
   readonly text: string;
@@ -167,9 +171,12 @@ export const findReopening = Effect.fnUntraced(function* (
   return approval && unchanged ? { approval, unchanged, published } : undefined;
 });
 
+const confirmation = (winner: Approval, history: typeof Attempts.Type) =>
+  history.approvals.length > 1 ? { winner, history } : winner;
+
 // The first confirmed reopening is final. No order can write another.
 export const confirmReopening = (
-  storage: Pick<DurableObjectStorage, "kv" | "transactionSync">,
+  storage: ReopeningStorage,
   approval: Approval,
   validNow: () => boolean,
 ) =>
@@ -177,22 +184,30 @@ export const confirmReopening = (
     const { kv } = storage;
     if (kv.get(confirmedKey) !== undefined) return true;
     const records = retainedReopenings(kv);
-    if (!records?.some((row) => sameDecision(row, approval)) || !validNow())
+    const history = kv.get(attemptsKey);
+    if (
+      !records?.some((row) => sameDecision(row, approval)) ||
+      !Schema.is(Attempts)(history) ||
+      !validNow()
+    )
       return false;
-    // Keep the entire sequence, including unsuccessful backup orders.
-    kv.put(
-      confirmedKey,
-      records.length > 1
-        ? { winner: approval, history: kv.get(attemptsKey) }
-        : approval,
-    );
+    kv.put(confirmedKey, confirmation(approval, history));
     kv.delete(attemptsKey);
     return true;
   });
 
 export const reopenPilot = Effect.fnUntraced(function* (
-  storage: Pick<DurableObjectStorage, "kv" | "transactionSync">,
-  bucket: R2Bucket,
+  storage: ReopeningStorage,
+  bucket: {
+    put(
+      key: string,
+      value: string,
+      options: {
+        onlyIf: { etagMatches: string };
+        customMetadata: { approval: string };
+      },
+    ): Promise<unknown>;
+  },
   fence: Pilot,
   restored: Pointer,
   { approval, validNow }: { approval: Approval; validNow: () => boolean },
@@ -206,15 +221,28 @@ export const reopenPilot = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
   const approvals = attempts?.approvals ?? [];
   const stamp = stampOf(approval);
-  if (!validNow()) return yield* Effect.fail(deny());
-  if (!approvals.some((attempt) => stampOf(attempt) === stamp))
-    kv.put(
-      attemptsKey,
-      Attempts.make({
-        fence: fence.version,
-        approvals: [...approvals, approval],
+  const history = Attempts.make({
+    fence: fence.version,
+    approvals: approvals.some((attempt) => stampOf(attempt) === stamp)
+      ? approvals
+      : [...approvals, approval],
+  });
+  // An older write can still win. Let SQLite check every possible final
+  // value, including its extra winner, before risking an open pilot. No
+  // confirmation becomes visible until the R2 write is actually witnessed.
+  yield* Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        if (kv.get(confirmedKey) !== undefined) throw conflict();
+        for (const winner of history.approvals)
+          kv.put(confirmedKey, confirmation(structuredClone(winner), history));
+        kv.delete(confirmedKey);
+        if (!validNow()) throw deny();
+        kv.put(attemptsKey, history);
       }),
-    );
+    catch: (error) => (error instanceof Response ? error : conflict()),
+  });
+  if (!validNow()) return yield* Effect.fail(deny());
   const saved = yield* Effect.tryPromise({
     try: () =>
       bucket.put("release", body, {

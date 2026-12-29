@@ -536,6 +536,10 @@ An older winner-only record cannot establish earlier attempts. Superseded
 attempts without independent confirmation can leave inspection inconclusive
 even after a different attempt succeeds. This includes repeated renewals
 of the same Restore order. Check R2 and the operator records.
+Before writing R2, Restore checks that SQLite can store the full
+confirmation for any possible winner. A capacity failure leaves the
+fence and earlier attempts intact. Preserve the journal and reconcile
+independently. Never remove attempts to make room.
 
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
@@ -680,6 +684,10 @@ A label lookup reads at most 64 executions plus one overflow row. Switch
 checks, including Rollback and Deliver offers, page through all retained
 executions. They check one policy history from the earliest retained Import
 through Pause, Activate, the application journal and the current policy.
+Observation refresh, health projection and platform preflight also check
+that history, including the Admin grant for a retained Reconcile under
+the current policy. Deliver checks grants and proof expiry again after
+replay, before a fresh desired write or dispatch.
 Measure the longest retained history before hosting, including repeated
 reads through dispatch and acknowledgement.
 Restore records the digest of the closing order in the same transaction

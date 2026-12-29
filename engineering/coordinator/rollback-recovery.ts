@@ -198,7 +198,12 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       state,
       { _tag: "Deliver", target },
       {
-        beforeWrite: recheck,
+        beforeWrite: Effect.gen(function* () {
+          yield* recheck;
+          const at = commitTime();
+          if (at === undefined) return yield* Effect.fail(deny());
+          checked = at;
+        }),
         beforeAcknowledge: Effect.gen(function* () {
           const pending = kv.get("pending");
           if (!Schema.is(Target)(pending) || !sameTarget(pending, target))

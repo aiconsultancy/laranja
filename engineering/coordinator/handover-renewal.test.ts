@@ -16,13 +16,15 @@ import {
   pause,
   restorePaused,
 } from "./approval-site-fixture.ts";
+import { refreshKey } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
   approvalKey,
   reopeningAttemptsKey,
   reopeningKey,
 } from "./handover-approval.ts";
-import { JournalEntry, reconcileKey } from "./journal.ts";
+import { Authority, JournalEntry, reconcileKey } from "./journal.ts";
+import { reopenPilot } from "./reopening.ts";
 import {
   human as operator,
   scope,
@@ -606,21 +608,35 @@ test.each(["refresh", "health"])(
         const report = yield* Schema.decodeUnknownEffect(JournalEntry)(
           storage["Observe:" + live.operation],
         );
+        const { authority } = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ authority: Authority }),
+        )(storage[refreshKey(live)]);
         const admission = {
           target: live,
           operator,
           authority: report.authority,
+          acknowledgedAt: first + 30_000,
         };
-        for (const elapsed of [30_001, 30_000]) {
+        const key = "Observe:" + live.operation;
+        for (const [valid, receipt, original] of [
+          [false, { ...admission, acknowledgedAt: first + 30_001 }, report],
+          // The current policy cannot precede a prior one and reappear.
+          [false, { ...admission, authority }, report],
+          // A verifier has no Admin grant to reconcile a switch.
+          [
+            false,
+            { ...admission, operator: reviewer, authority },
+            { ...report, authority },
+          ],
+          [true, { ...admission, authority }, { ...report, authority }],
+          [true, admission, report],
+        ] as const) {
           yield* site.loadSnapshot({
             ...storage,
-            [reconcileKey(live)]: {
-              ...admission,
-              acknowledgedAt: first + elapsed,
-            },
+            [key]: original,
+            [reconcileKey(live)]: receipt,
           });
           const before = (yield* site.snapshot).storage;
-          const valid = elapsed === 30_000;
           if (path === "refresh") {
             expect(yield* refresh(now + 1)).toBe(valid ? 200 : 409);
             if (!valid) expect((yield* site.snapshot).storage).toEqual(before);
@@ -648,4 +664,65 @@ test.each(["refresh", "health"])(
       }),
     ),
   30000,
+);
+
+test(
+  "a competing Restore keeps the fence when its attempts fit but the confirmation cannot",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const first = yield* site.stage(restorePaused);
+        expect((yield* site.approve(first)).status).toBe(200);
+        const next = yield* site.stage(restorePaused, covered);
+        expect((yield* site.approve(next, backup)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const admitted = yield* decodeRecord(
+          storage["handover:approval:" + first],
+        );
+        const approval = yield* decodeRecord(
+          storage["handover:approval:" + next],
+        );
+        const store = yield* host.bucket;
+        const fence = yield* site.readRelease;
+        const item = yield* Effect.promise(() => store.head("release"));
+        if (!item) return yield* Effect.die("Missing fence");
+        const attempts = { fence: fence.version, approvals: [admitted] };
+        let rows = new Map<string, unknown>([
+          [reopeningAttemptsKey, attempts],
+          ["migration:source", storage["migration:source"]],
+        ]);
+        const result = yield* reopenPilot(
+          {
+            kv: {
+              get: (key) => rows.get(key),
+              put: (key, value) => {
+                if (key === reopeningKey)
+                  throw new RangeError("value too large");
+                rows.set(key, value);
+              },
+              delete: (key) => rows.delete(key),
+            },
+            transactionSync: (run) => {
+              const prior = new Map(rows);
+              try {
+                return run();
+              } catch (error) {
+                rows = prior;
+                throw error;
+              }
+            },
+          },
+          store,
+          { ...fence, etag: item.etag, stamp: undefined },
+          site.first,
+          { approval, validNow: () => true },
+        ).pipe(Effect.flip);
+        expect(yield* site.readRelease).toEqual(fence);
+        expect(rows.get(reopeningAttemptsKey)).toEqual(attempts);
+        expect(result).toMatchObject({ status: 409 });
+      }),
+    ),
+  30_000,
 );

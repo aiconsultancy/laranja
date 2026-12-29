@@ -38,7 +38,11 @@ import { Target } from "./delivery.ts";
 import { Generation, isRollback } from "./environment.ts";
 import { idlePointer } from "./handover.ts";
 import { Authority, JournalEntry, journalKey, started } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
+import {
+  checkWriter,
+  switchJournal,
+  type TrustedBindings,
+} from "./migration.ts";
 import { active, Delegation, grant, Rules } from "./permissions.ts";
 import { verifyCandidate } from "./proof.ts";
 import { confirmed } from "./worker.ts";
@@ -183,6 +187,13 @@ const selectedRelease = Effect.fnUntraced(function* (
     // reads. Reuse the verified receipt without downloading its bundle again.
     const selected = yield* releaseSelection(bindings.STORE, actor, receipt);
     const live = settled(ctx);
+    if (
+      !switchJournal(kv, scope, yield* Clock.currentTimeMillis, {
+        rules,
+        authority: { policyVersion: version },
+      })
+    )
+      return yield* Effect.fail(conflict());
     const now = yield* Clock.currentTimeMillis;
     const authority = signedObservation(kv, rules, applied, report, now);
     const selection = proof.selection;

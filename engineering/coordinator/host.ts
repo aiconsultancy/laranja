@@ -79,7 +79,7 @@ const command = Effect.fnUntraced(function* (
     if (!switchJournal(kv, target.scope, checked, session)) return deny(409);
     const recheck = Effect.gen(function* () {
       yield* writer;
-      const { now } =
+      const proof: { now: number; validAt?: (at: number) => boolean } =
         state._tag === "recovering"
           ? yield* checkRollback(
               control,
@@ -89,10 +89,26 @@ const command = Effect.fnUntraced(function* (
               writer,
             )
           : yield* checkRelease(kv, control, bindings.STORE, session, writer);
-      if (!(checked <= now)) return yield* Effect.fail(deny());
-      if (!afterPredecessor(kv, target.scope, target.generation, now, session))
+      if (!(checked <= proof.now)) return yield* Effect.fail(deny());
+      if (
+        !afterPredecessor(
+          kv,
+          target.scope,
+          target.generation,
+          proof.now,
+          session,
+        )
+      )
         return yield* Effect.fail(deny(409));
-      checked = now;
+      // Replaying the journal can outlive a session, participant or proof.
+      const at = authorityTime(
+        session,
+        clock.currentTimeMillisUnsafe(),
+        proof.now,
+      );
+      if (at === undefined || (proof.validAt && !proof.validAt(at)))
+        return yield* Effect.fail(deny());
+      checked = at;
     });
     return yield* deliver(
       storage,
@@ -310,7 +326,11 @@ const refresh = Effect.fnUntraced(function* (
     return deny(409);
   yield* checkWriter(kv, bindings, request, target.scope);
   const report = yield* observation(kv, bindings.CONTROL, session);
-  if (report.observedAt !== input.observedAt) return deny(409);
+  if (
+    report.observedAt !== input.observedAt ||
+    !switchJournal(kv, target.scope, report.now, session)
+  )
+    return deny(409);
   const clock = yield* Clock.Clock;
   return ctx.storage.transactionSync(() => {
     const at = authorityTime(

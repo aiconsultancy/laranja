@@ -454,6 +454,11 @@ test.each(["candidate", "requester"] as const)(
               authorityTime(session, limit - 2, limit - 1),
             ).toBeUndefined();
             expect(authorityTime(session, limit, limit - 1)).toBeUndefined();
+            // Simulate expiry during predecessor replay, after the last
+            // asynchronous proof and policy reads but before the first write.
+            yield* client.put(scope + "/fixture-time", { phase: "commit", at });
+            expect(yield* client.status(runner, "Deliver")).toBe(403);
+            yield* client.untouched;
             yield* client.put(scope + "/fixture-time", {
               phase: "command",
               at,
@@ -689,8 +694,12 @@ test(
             const expireSession = Effect.fnUntraced(function* (
               who: string,
               action: "Request" | "Deliver",
+              phase: "commit" | "pending" = "commit",
             ) {
-              yield* expire(sessionExpires * 1000);
+              yield* client.put(scope + "/fixture-time", {
+                phase,
+                at: sessionExpires * 1000,
+              });
               const request = new Request("https://coordinator.test/", {
                 method: "POST",
                 body: yield* json({ action, target: client.target }),
@@ -718,6 +727,8 @@ test(
             }
             yield* client.untouched;
             yield* expireSession(runner, "Deliver");
+            yield* client.untouched;
+            yield* expireSession(runner, "Deliver", "pending");
             expect(yield* inspect).toMatchObject({
               applied: null,
               pending: { generation: 1 },

@@ -48,6 +48,7 @@ import {
   canSeed,
   checkWriter,
   importedOperations,
+  switchJournal,
   type TrustedBindings,
 } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
@@ -489,17 +490,15 @@ const health = Effect.fnUntraced(function* (
     record.text,
     strict,
   );
-  if (
-    signedObservation(
-      host.ctx.storage.kv,
-      who.rules,
-      target,
-      report,
-      yield* Clock.currentTimeMillis,
-    )
+  // Replay before the final policy sample. Validate freshness at that sample.
+  return switchJournal(
+    host.ctx.storage.kv,
+    target.scope,
+    yield* Clock.currentTimeMillis,
+    who,
   )
-    return report;
-  return undefined;
+    ? report
+    : undefined;
 });
 const project = Effect.fnUntraced(function* (host: Host) {
   const { state, scope, serving, target } = yield* readState(host, "provider");
