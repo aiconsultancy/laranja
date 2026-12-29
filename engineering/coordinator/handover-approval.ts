@@ -20,7 +20,12 @@ import {
 import { Target } from "./delivery.ts";
 import { Scope } from "./environment.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
-import { HandoverInstruction, type InspectionStore } from "./handover.ts";
+import {
+  currentHandover,
+  ImportSource,
+  HandoverInstruction,
+  type InspectionStore,
+} from "./handover.ts";
 import { Authority } from "./journal.ts";
 import {
   grant,
@@ -92,6 +97,7 @@ const canonical = (text: string) =>
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
   "handover:approval:" + digest;
+export const restoreOrderKey = "handover:restore-order";
 const executionPrefix = "handover:execution:";
 const executionKey = (digest: typeof OrderDigest.Type) =>
   executionPrefix + digest;
@@ -101,7 +107,11 @@ const executionKey = (digest: typeof OrderDigest.Type) =>
 export const recordExecution = (
   kv: Pick<SyncKvStorage, "put">,
   approval: typeof HandoverApproval.Type,
-) => kv.put(executionKey(approval.digest), approval);
+) => {
+  kv.put(executionKey(approval.digest), approval);
+  if (approval.order.instruction._tag === "Restore")
+    kv.put(restoreOrderKey, approval.digest);
+};
 export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
   Option.getOrUndefined(decodeApproval(kv.get(executionKey(digest))));
 
@@ -614,7 +624,7 @@ export function currentApproval(
 // returns the approval that admits the next write.
 export const approvedOrder = Effect.fnUntraced(function* (
   ctx: Pick<DurableObjectState, "id"> & {
-    readonly storage: { readonly kv: ReadStore };
+    readonly storage: { readonly kv: InspectionStore };
   },
   bindings: OrderBindings,
   request: Request,
@@ -675,7 +685,13 @@ function retainedReopenings(kv: ReadStore) {
   }
   if (attempts === undefined) return [];
   const saved = Option.getOrUndefined(decodeAttempts(attempts));
-  return saved?.fence && saved.approvals.length ? saved.approvals : undefined;
+  const source = kv.get("migration:source");
+  return saved?.fence &&
+    saved.approvals.length &&
+    Schema.is(ImportSource)(source) &&
+    saved.fence !== source.version
+    ? saved.approvals
+    : undefined;
 }
 
 type Approval = typeof HandoverApproval.Type;
@@ -688,19 +704,62 @@ const follows = (prior: Approval, next: Approval) =>
     sameOrder(prior.order, next.order) &&
     prior.approvedAt < next.approvedAt);
 
+// Only restored journals from earlier writers need the bounded fallback.
+// Include the final Restore slot of a legacy 64-execution active history.
+function closingOrder(kv: InspectionStore, scope: typeof Scope.Type) {
+  const saved = kv.get(restoreOrderKey);
+  if (saved !== undefined) {
+    if (!Schema.is(OrderDigest)(saved)) return;
+    const step = executedBy(kv, saved);
+    return step?.digest === saved ? step : undefined;
+  }
+  let found: Approval | undefined;
+  for (const step of handoverExecutions(kv, scope, receiptExecutionLimit + 1)) {
+    if (!step) return;
+    if (step.order.instruction._tag !== "Restore") continue;
+    if (found) return;
+    found = step;
+  }
+  return found;
+}
+
+function restoreHistory(kv: InspectionStore, order: Approval["order"]) {
+  const { instruction, target } = order;
+  if (instruction._tag !== "Restore")
+    return { records: [], closing: undefined };
+  const records = retainedReopenings(kv);
+  if (!records) return;
+  const gate = currentHandover(kv);
+  if (gate?.writer !== "pilot" || gate.epoch === 1)
+    return records.length || kv.get(restoreOrderKey) !== undefined
+      ? undefined
+      : { records, closing: undefined };
+  const closing = closingOrder(kv, instruction.scope);
+  if (
+    !closing ||
+    gate.scope !== instruction.scope ||
+    gate.epoch !== instruction.epoch + 1 ||
+    !sameInstruction(closing.order.instruction, instruction) ||
+    !sameTarget(closing.order.target, target)
+  )
+    return;
+  return { records, closing };
+}
+
 // Confirmation clears the entire attempts record, including backup orders.
 // Compare each digest's execution, attempts in write order and latest
 // approval before allowing either a renewal or a transition.
 function retainedDecisions(
-  kv: ReadStore,
+  kv: InspectionStore,
   digest: Approval["digest"],
   order: Approval["order"],
   now: number,
 ) {
-  const records =
-    order.instruction._tag === "Restore" ? retainedReopenings(kv) : [];
-  if (!records) return;
+  const history = restoreHistory(kv, order);
+  if (!history) return;
+  const { records, closing } = history;
   const attempts = new Map<Approval["digest"], Approval[]>([[digest, []]]);
+  if (closing) attempts.set(closing.digest, []);
   for (const row of records) {
     if (
       !sameInstruction(row.order.instruction, order.instruction) ||
@@ -720,7 +779,13 @@ function retainedDecisions(
     const execution = kv.get(executionKey(id));
     let last = Option.getOrUndefined(decodeApproval(execution));
     if (execution !== undefined) {
-      if (executed || !last || last.digest !== id || !validDecision(last, now))
+      if (
+        executed ||
+        !last ||
+        last.digest !== id ||
+        !validDecision(last, now) ||
+        (order.instruction._tag === "Restore" && closing?.digest !== id)
+      )
         return;
       executed = true;
     }
@@ -730,7 +795,7 @@ function retainedDecisions(
     }
     const value = kv.get(approvalKey(id));
     const latest = Option.getOrUndefined(decodeApproval(value));
-    // An unused approval can be replaced. A damaged record that has
+    // A missing or unreadable unused approval can be replaced. A record that has
     // admitted a write must survive for independent reconciliation.
     if (
       last &&

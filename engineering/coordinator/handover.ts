@@ -22,6 +22,13 @@ export const HandoverInstruction = Schema.TaggedUnion({
   Restore: transition,
 });
 
+export const ImportSource = Schema.Struct({
+  instruction: HandoverInstruction.cases.Import,
+  target: Target,
+  etag: Schema.NonEmptyString,
+  version: Schema.NonEmptyString,
+});
+
 const Fence = Schema.Struct({
   scope: Scope,
   epoch: Epoch,

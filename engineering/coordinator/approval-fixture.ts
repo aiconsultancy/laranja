@@ -111,6 +111,14 @@ export class TrustedHost extends Host {
         ? undefined
         : yield* Schema.decodeEffect(Fault)(text).pipe(Effect.orDie);
     });
+    const disturb = (
+      name: string | undefined,
+      target: typeof Target.Type | null,
+    ) => {
+      if (name === "drop-pending") kv.delete("pending");
+      if (name === "replace-pending" && target)
+        kv.put("pending", { ...target, operation: "other" });
+    };
     const publishPilot = Effect.gen(function* () {
       const pilot = yield* Schema.encodeEffect(Schema.fromJsonString(State))(
         initialState,
@@ -266,6 +274,7 @@ export class TrustedHost extends Host {
               Effect.fnUntraced(function* (outcome) {
                 if (outcome !== "applied") return;
                 const active = yield* fault;
+                disturb(active, args[1]);
                 if (active === "replace-after-provider") yield* replaceRules;
                 if (active === "publish-after-provider") yield* publishPilot;
               }),
@@ -277,9 +286,7 @@ export class TrustedHost extends Host {
               fault.pipe(
                 Effect.map((name) => {
                   checks = 0;
-                  if (name === "drop-pending") kv.delete("pending");
-                  if (name === "replace-pending" && target)
-                    kv.put("pending", { ...target, operation: "other" });
+                  disturb(name, target);
                   if (Schema.is(Damage)(name)) damage(kv, name);
                 }),
               ),

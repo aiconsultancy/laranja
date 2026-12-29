@@ -94,3 +94,71 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
     ),
   30_000,
 );
+
+test.each(["source version", "closing decision", "legacy closing decision"])(
+  "Restore keeps unresolved evidence after an interrupted close (%s)",
+  (fault) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const other = yield* site.stage(restorePaused, covered);
+        expect((yield* site.approve(other, backup)).status).toBe(200);
+        const pin = yield* site.stage(restorePaused);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        const lost = fault === "source version";
+        if (lost) yield* site.put(scope + "/approval-fault", "lose-reopening");
+        else
+          yield* site.put(scope + "/fixture-time", {
+            phase: "second",
+            at: site.candidate.active.receipt.expires,
+          });
+        expect((yield* site.submit(operator, pin)).status).toBe(
+          lost ? 409 : 403,
+        );
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
+        const { storage } = yield* site.snapshot;
+        const admitted = yield* decodeRecord(
+          storage["handover:execution:" + pin],
+        );
+        const damaged = { ...storage };
+        if (lost)
+          damaged[reopeningAttemptsKey] = {
+            fence: site.firstVersion,
+            approvals: [admitted],
+          };
+        else {
+          expect(storage[reopeningAttemptsKey]).toBeUndefined();
+          damaged[approvalKey(admitted.digest)] = {
+            ...admitted,
+            authority: {
+              ...admitted.authority,
+              expires: admitted.authority.expires - 1,
+            },
+          };
+          if (fault === "legacy closing decision")
+            delete damaged["handover:restore-order"];
+        }
+        yield* site.loadSnapshot(damaged);
+        yield* host.restart;
+        yield* site.pinReceipt(restorePaused);
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
+        const order = lost ? pin : other;
+        if (!lost) yield* site.stage(restorePaused, covered);
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(operator, order)).status).toBe(409);
+        expect(
+          (yield* site.approve(order, lost ? undefined : backup)).status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        const intact = { ...storage };
+        if (fault === "legacy closing decision")
+          delete intact["handover:restore-order"];
+        yield* site.loadSnapshot(intact);
+        expect((yield* site.submit(operator, order)).status).toBe(200);
+        expect(execution(yield* site.snapshot, pin)).toEqual(admitted);
+      }),
+    ),
+  30000,
+);

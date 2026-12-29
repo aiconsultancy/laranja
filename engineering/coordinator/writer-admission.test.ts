@@ -774,16 +774,24 @@ test(
               expect(yield* inspect).toEqual(damaged);
             }
             const { pending: _, ...prior } = saved;
-            for (const fault of ["drop-pending", "replace-pending"]) {
-              yield* load(saved);
-              yield* client.put(scope + "/approval-fault", fault);
-              expect((yield* reconcile).status).toBe(409);
-              yield* host.restart;
-              expect(yield* inspect).toEqual(
-                fault === "drop-pending"
-                  ? prior
-                  : { ...prior, pending: { ...switched, operation: "other" } },
-              );
+            for (const acknowledge of [
+              deliver,
+              reconcile.pipe(Effect.map((reply) => reply.status)),
+            ]) {
+              for (const fault of ["drop-pending", "replace-pending"]) {
+                yield* load(saved);
+                yield* client.put(scope + "/approval-fault", fault);
+                expect(yield* acknowledge).toBe(409);
+                yield* host.restart;
+                expect(yield* inspect).toEqual(
+                  fault === "drop-pending"
+                    ? prior
+                    : {
+                        ...prior,
+                        pending: { ...switched, operation: "other" },
+                      },
+                );
+              }
             }
             const resumed = yield* host.control;
             yield* Effect.promise(() =>

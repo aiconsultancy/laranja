@@ -643,8 +643,14 @@ the Restore receipt. Before releasing the pilot, verify the SQLite Restore
 and reopening records and the stamped R2 pointer independently.
 
 Label admission and projection read at most 64 executions plus one overflow
-row. Restore looks up approvals and executions by the order digests in its
-retained evidence without scanning the execution history. Before installation,
+row. Restore records the digest of the closing order in the same transaction
+as its execution. A retry or backup order checks that execution and every
+retained attempt, including the original fence version. A damaged order
+or conflicting attempt stops reopening. Preserve both stores for independent
+reconciliation. For a journal already closed by an older writer without
+this index, the fallback reads up to 65 executions plus one overflow row.
+Reconcile an interrupted older Restore beyond that limit before upgrading.
+Before installation,
 measure Restore with the longest expected list of attempts and Deliver with
 the largest supported bundles against the host time limit.
 Signed receipt inspection keeps its 64-execution limit even after conversion.

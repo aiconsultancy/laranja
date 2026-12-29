@@ -101,7 +101,19 @@ test(
         const closed = yield* decodeRecord(
           execution(closing.after, closing.pin),
         );
+        // Even a backup order cannot continue past contradictory evidence
+        // from the original close. Rehearse the second interruption only
+        // after independently restoring the intact synthetic decisions.
+        const alternate = yield* stage(restore, covered);
+        expect((yield* approve(alternate, covered.approver)).status).toBe(409);
+        expect((yield* snapshot).storage).toEqual(closing.after.storage);
+        yield* site.loadSnapshot({
+          ...closing.after.storage,
+          ...Object.fromEntries(intact),
+          [approvalKey(closed.digest)]: closed,
+        });
         const failed = yield* interrupt(covered);
+        expect(failed.pin).toBe(alternate);
         expect(execution(failed.after, failed.pin)).toBeUndefined();
         yield* site.pinReceipt(restore);
         // The expiry fault rewrote retained authorities under their original

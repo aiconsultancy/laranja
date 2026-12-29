@@ -31,6 +31,7 @@ import {
 import { emptyInspection } from "./handover-order.ts";
 import {
   currentHandover,
+  ImportSource as Source,
   Epoch,
   handover,
   idlePointer,
@@ -83,12 +84,6 @@ export const canSeed = (kv: SyncKvStorage, bindings: TrustedBindings) =>
   bindings.HANDOVER === undefined &&
   Array.from(kv.list({ limit: 1 })).length === 0;
 const maxPilotPointerSize = 64 * 1024;
-const Source = Schema.Struct({
-  instruction: HandoverInstruction.cases.Import,
-  target: Target,
-  etag: Schema.NonEmptyString,
-  version: Schema.NonEmptyString,
-});
 const sameSource = Schema.toEquivalence(Source);
 const decodeSource = Schema.decodeUnknownOption(Source, {
   onExcessProperty: "error",

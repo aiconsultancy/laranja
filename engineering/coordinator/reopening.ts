@@ -10,6 +10,7 @@ import {
   reopeningAttemptsKey as attemptsKey,
   reopeningKey as confirmedKey,
   hasExecution,
+  restoreOrderKey,
   decisionWindow,
   sameDecision,
   type ReadStore,
@@ -21,7 +22,9 @@ import { HandoverInstruction } from "./handover.ts";
 // approval that attempted it and the exact fence version they could replace,
 // then one final record of the approval that R2 shows reopened the pilot.
 export const hasReopening = (kv: ReadStore) =>
-  kv.get(attemptsKey) !== undefined || kv.get(confirmedKey) !== undefined;
+  kv.get(restoreOrderKey) !== undefined ||
+  kv.get(attemptsKey) !== undefined ||
+  kv.get(confirmedKey) !== undefined;
 
 type Approval = typeof HandoverApproval.Type;
 type Pointer = typeof State.Type;
@@ -60,6 +63,9 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   now: number,
   earliest: number = execution?.approvedAt ?? 0,
 ) {
+  const closing = kv.get(restoreOrderKey);
+  if (closing !== undefined && closing !== execution?.digest)
+    return yield* Effect.fail(conflict());
   const decisions: Decision[] = [];
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
