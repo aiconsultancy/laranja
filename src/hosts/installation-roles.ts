@@ -293,13 +293,20 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
     !current()
   )
     return yield* unavailable();
-  const elapsed = clock.monotonicTimeNanosUnsafe() - began;
-  // Check credential and assertion deadlines after the last clock adapter call.
+  // Bracket the advisory's wall sample. The entire interval must fit
+  // inside the elapsed deadline, even when a synchronous read stalls.
+  const before = clock.monotonicTimeNanosUnsafe();
   const now = sample();
+  const after = clock.monotonicTimeNanosUnsafe();
+  if (after - began >= 30_000_000_000n) return yield* unavailable();
+  // Conservatively allow for the entire sampling gap at millisecond
+  // precision when checking absolute credential and token expiry.
+  const latest = time.make(
+    now + Number((after - before + 999_999n) / 1_000_000n),
+  );
   if (
-    !valid(now) ||
-    elapsed >= 30_000_000_000n ||
-    sessions.some((active) => !active(now))
+    !valid(latest) ||
+    sessions.some((active) => !active(now) || !active(latest))
   )
     return yield* unavailable();
   return InstallationRoleReport.make({

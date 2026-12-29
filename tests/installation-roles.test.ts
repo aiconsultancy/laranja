@@ -890,3 +890,35 @@ test("the last monotonic read can cross a short assertion deadline", () =>
       expect(calls).toHaveLength(4);
     }).pipe(Effect.scoped),
   ));
+
+test("the delivery wall sample must finish inside the monotonic window", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, now, run, calls, inventory } = yield* setup(db);
+      let final = false;
+      let boundary = false;
+      const source = sampledClock(
+        clock,
+        () => {
+          if (final) boundary = true;
+          return now * 1000 + (boundary ? 29_999 : 0);
+        },
+        () => (boundary ? 30_000_000_000n : final ? 29_999_000_000n : 0n),
+      );
+      yield* refused(
+        run(
+          {
+            current: () => {
+              final = calls.length === 4;
+              return inventory;
+            },
+          },
+          {},
+          source,
+        ),
+      );
+      expect(boundary).toBe(true);
+      expect(calls).toHaveLength(4);
+    }).pipe(Effect.scoped),
+  ));
