@@ -467,6 +467,8 @@ test("the first verified expiry advances operator time before a clock reversal",
         token + "a",
         yield* signIn({ exp: now + 60, aud: ["other"] }),
         yield* signIn({ exp: now + 60, sub: "" }),
+        yield* signIn({ exp: now + 63, iat: now + 63 }),
+        yield* signIn({ exp: now + 63, nbf: now + 63 }),
       ]) {
         expect((yield* Effect.flip(run(confirm(invalid)))).status).toBe(403);
       }

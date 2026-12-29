@@ -97,7 +97,8 @@ type Receipt = typeof EnrolmentReceipt.Type;
 
 // Before any read, current must assert the same journal owns the clock,
 // owner store and writer. Use a tracked Access verifier with bounded signing
-// key retrieval. It must report every verified clock sample, even on denial.
+// key retrieval. For a verified principal and well-formed session window,
+// report both samples even on a time-based denial.
 // The operator resolves project, policy and version independently of the
 // nomination. Fence the registration, actual installation and
 // terminal owner record under the installation lock. Compare them and the
@@ -179,8 +180,8 @@ const confirmation = Effect.fnUntraced(function* (
     request.headers.get("X-Laranja-Nomination") !== nomination.id
   )
     return yield* Effect.fail(refused());
-  // As in the owner claim, verify the signature before touching the durable
-  // clock. The first operator-time expiry check must run under that lock.
+  // Access samples the operator clock before fetching the signing key.
+  // Only after verification do we retain those observations under lock.
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     rules.policy,
   ).pipe(Effect.mapError(unavailable));

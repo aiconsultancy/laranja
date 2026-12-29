@@ -114,29 +114,29 @@ export function changeAuthority(
 
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+// A future nbf can stop jose before it validates exp.
+function validWindow({ iat, exp, nbf }: JWTPayload) {
+  return (
+    typeof iat === "number" &&
+    typeof exp === "number" &&
+    Number.isFinite(iat) &&
+    Number.isFinite(exp) &&
+    iat < exp &&
+    (nbf === undefined || (Number.isFinite(nbf) && nbf < exp))
+  );
+}
+
 // jose checks the signature, issuer, audience and required claims before
 // these two time refusals. The promise mapper never performs journal I/O.
-function verifiedTimeRefusal(error: unknown, sampled: number | undefined) {
-  if (
-    sampled === undefined ||
-    !(
-      (error instanceof errors.JWTExpired && error.claim === "exp") ||
+function verifiedTimeRefusal(error: unknown) {
+  return (
+    ((error instanceof errors.JWTExpired && error.claim === "exp") ||
       (error instanceof errors.JWTClaimValidationFailed &&
         error.claim === "nbf" &&
-        error.reason === "check_failed")
-    )
-  )
-    return;
-  const { payload } = error;
-  if (
-    typeof payload.iat !== "number" ||
-    typeof payload.exp !== "number" ||
-    !Number.isFinite(payload.exp) ||
-    payload.iat >= payload.exp ||
-    !Schema.is(Principal)(identity(payload))
-  )
-    return;
-  return sampled;
+        error.reason === "check_failed")) &&
+    validWindow(error.payload) &&
+    Schema.is(Principal)(identity(error.payload))
+  );
 }
 
 export const verifier = (
@@ -177,9 +177,13 @@ export const verifier = (
     // system clock. Tracked callers also check the session at commit.
     const sampled =
       time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
-    const retain = (millis: number | undefined) => {
-      if (millis !== undefined) onVerifiedTime?.(millis);
-    };
+    // A verified refusal can also finish after a grant has expired.
+    const verifiedTimes = Effect.gen(function* () {
+      if (sampled !== undefined) onVerifiedTime?.(sampled);
+      const now = yield* Clock.currentTimeMillis;
+      onVerifiedTime?.(now);
+      return now;
+    });
     const { payload } = yield* Effect.tryPromise({
       try: () =>
         jwtVerify(token, keys, {
@@ -193,19 +197,18 @@ export const verifier = (
                 currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
               }),
         }),
-      catch: (error) => verifiedTimeRefusal(error, sampled),
+      catch: (error) =>
+        onVerifiedTime !== undefined && verifiedTimeRefusal(error),
     }).pipe(
-      Effect.catch((refusedAt) => {
-        retain(refusedAt);
-        return Effect.fail(denied());
-      }),
+      Effect.tapError((verified) => (verified ? verifiedTimes : Effect.void)),
+      Effect.mapError(denied),
     );
     const who = yield* Schema.decodeUnknownEffect(Principal)(
       identity(payload),
     ).pipe(Effect.mapError(denied));
-    retain(sampled);
-    const now = yield* Clock.currentTimeMillis;
-    retain(now);
+    if (onVerifiedTime && !validWindow(payload))
+      return yield* Effect.fail(denied());
+    const now = yield* verifiedTimes;
     if (payload.iat === undefined || payload.iat > now / 1000)
       return yield* Effect.fail(denied());
     const authority = changeAuthority(policy, who);

@@ -23,6 +23,7 @@ test("verified observations at and after signature verification survive rollback
         [5, 95, 5],
         [5, 5, 95, 5],
         [5, 5, 5, 95, 5],
+        [5, 5, 5, 5, 5, 95],
       ]) {
         using db = fresh();
         const { now, host, visitor, clock, run, confirm, recorded } =
@@ -72,12 +73,29 @@ test("a verified expiry racing quarantine returns unavailable without a late wri
     }).pipe(Effect.scoped),
   ));
 
+test("matching edits to the live claim and registration cannot change the retained owner", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, run, registration, confirm, signIn } = yield* setup(db);
+      Object.assign(registration.nomination.owner, { boundAt: now - 1 });
+      db.run(
+        "UPDATE installation SET data=json_set(data,'$.control.invitation.record.boundAt',?)",
+        [now - 1],
+      );
+      const changed = confirm(yield* signIn());
+      expect((yield* Effect.flip(run(changed))).status).toBe(409);
+      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
 test("a changed receipt and matching changed owner cannot override the original binding", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { now, run, recorded } = yield* setup(db);
+      const { now, run, recorded, registration } = yield* setup(db);
       yield* run();
+      Object.assign(registration.nomination.owner, { boundAt: now - 1 });
       const replace = (boundAt: number) => {
         db.run(
           "UPDATE installation SET data=json_set(data,'$.control.invitation.record.boundAt',?)",
@@ -111,6 +129,50 @@ test("a future signed not-before cannot conceal an expired permission on retry",
       yield* clock.setTime((now + 5) * 1000);
       expect((yield* Effect.flip(run())).status).toBe(409);
       expect(recorded(db)).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("signed time refusals retain the operator sample after delayed key lookup", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const reason of ["nbf", "expired", "future-iat"]) {
+        using db = fresh();
+        const { now, clock, run, signIn, confirm, recorded } = yield* setup(db);
+        const jwt = yield* signIn(
+          reason === "nbf"
+            ? { nbf: now + 6 }
+            : reason === "expired"
+              ? { exp: now + 5 }
+              : { iat: now + 100 },
+        );
+        const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+        const verify = verifier(
+          {
+            timeoutDuration: 5000,
+            [customFetch]: (url) =>
+              execute(
+                clock
+                  .setTime((now + 95) * 1000)
+                  .pipe(
+                    Effect.andThen(
+                      Effect.promise(() => keyOptions[customFetch](url)),
+                    ),
+                  ),
+              ),
+          },
+          "tracked",
+        );
+        expect((yield* Effect.flip(run(confirm(jwt), { verify }))).status).toBe(
+          403,
+        );
+        expect(readReady(db).control.invitation?.greatestSecond).toBe(
+          InvitationWatermark.make(now + 95),
+        );
+        yield* clock.setTime((now + 6) * 1000);
+        const retry = reason === "nbf" ? confirm(jwt) : confirm();
+        expect((yield* Effect.flip(run(retry))).status).toBe(409);
+        expect(recorded(db)).toBeNull();
+      }
     }).pipe(Effect.scoped),
   ));
 

@@ -56,7 +56,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
   const registration: Registration = {
     nomination: {
       id,
-      owner,
+      owner: structuredClone(owner),
       scope,
       nominee,
       openedAt: now + 1,
@@ -107,6 +107,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       const live = load(db);
       if (
         !isDeepStrictEqual(current, expected) ||
+        !isDeepStrictEqual(owner, expected.nomination.owner) ||
         !isDeepStrictEqual(live.inventory, original.inventory) ||
         !isDeepStrictEqual(
           live.control.invitation?.record,
