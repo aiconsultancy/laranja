@@ -660,7 +660,12 @@ test("authority is rechecked after loading the pair under the build lock and on 
 
 const incidentFixture = Effect.gen(function* () {
   const { directory, merge, operator } = yield* fixture;
-  const red = yield* merge(baseline, first, { quality: "failed" }, false);
+  const red = yield* merge(
+    baseline,
+    first,
+    { quality: "failed", "release-model": "skipped" },
+    false,
+  );
   const again = yield* merge(first, second, {
     quality: "failed",
     "release-model": "passed",
@@ -761,6 +766,30 @@ test("one main incident retains its first check, work, owner and healthy product
     expect(yield* Schema.encodeEffect(MainFailure)(opening)).toEqual(opening);
   }).pipe(Effect.scoped, Effect.runPromise));
 
+test("earlier pending jobs cannot displace an opening when their failures arrive late", () =>
+  Effect.gen(function* () {
+    const { history, opening, inspect } = yield* incidentFixture;
+    const [red, again, unrelated] = history;
+    const second = again.checks[0];
+    ok(second);
+    const later = { ...opening, receipt: second.receipt };
+    const records = {
+      current: () => later,
+      verified: () => Effect.succeed({ opening: later, correction: null }),
+    };
+    yield* refused(
+      inspect([{ ...red, checks: [] }, again, unrelated], records),
+    );
+    yield* refused(
+      inspect([{ ...red, checks: red.checks.slice(0, 1) }, again]),
+    );
+    yield* refused(inspect(history, records));
+    expect((yield* inspect(history)).opening).toEqual(opening);
+    expect((yield* inspect([red, { ...again, checks: [] }])).opening).toEqual(
+      opening,
+    );
+  }).pipe(Effect.scoped, Effect.runPromise));
+
 test("an incident cannot move to another service, failure, repository, owner or production release", () =>
   Effect.gen(function* () {
     const { history, opening, verified, inspect } = yield* incidentFixture;
@@ -824,9 +853,17 @@ test("a stale correction, incomplete stamp or authority change cannot resolve th
         opening,
         correction: { ...verified.correction, ...patch },
       };
+      let builds = 0;
       yield* refused(
-        inspect(history, { verified: () => Effect.succeed(changed) }),
+        inspect(
+          history,
+          { verified: () => Effect.succeed(changed) },
+          {
+            verifiedBuild: () => Effect.sync(() => ++builds),
+          },
+        ),
       );
+      expect(builds).toBe(0);
     }
     for (const changes of [
       { current: () => ({ ...snapshot, reviews: null }) },
@@ -935,7 +972,7 @@ test("the next episode starts at the direct child of the preserved correction", 
     const child = yield* merge(
       final,
       Revision.make("f".repeat(40)),
-      { quality: "failed" },
+      { quality: "failed", "release-model": "skipped" },
       false,
     );
     const failed = child.checks[0];

@@ -124,6 +124,23 @@ const sameSource = Schema.toEquivalence(Schema.NullOr(SourceAlias));
 const samePair = Schema.toEquivalence(SelfManifest);
 const refused = () => PlanError.make({ phase: "evidence" });
 
+function validChecks(
+  checks: typeof Merge.Type.checks,
+  expected: typeof inputsDigest.Type,
+) {
+  const jobs = new Set<typeof Job.Type>();
+  for (const check of checks) {
+    if (
+      jobs.has(check.job) ||
+      check.receipt !== integratedCheckDigest(check) ||
+      check.inputs !== expected
+    )
+      return false;
+    jobs.add(check.job);
+  }
+  return true;
+}
+
 const replay = Effect.fnUntraced(function* (
   pin: typeof MainPin.Type,
   history: typeof MainHistory.Type,
@@ -140,6 +157,7 @@ const replay = Effect.fnUntraced(function* (
   const open = new Map<typeof Job.Type, typeof Revision.Type>();
   // The incident spans one fix-forward episode from a verified green
   // baseline. Even a later pass cannot erase its first recorded failure.
+  let finalizedThroughOpening = true;
   let firstFailure:
     | {
         readonly subject: typeof ReviewSubject.Type;
@@ -157,16 +175,12 @@ const replay = Effect.fnUntraced(function* (
     parent = candidate.revision;
     seen.add(parent);
     const expected = yield* integratedInputsDigest(inputs);
-    const jobs = new Set<typeof Job.Type>();
+    if (!validChecks(checks, expected)) return yield* refused();
+    // A pending check here could later precede the proposed opening.
+    if (!firstFailure && checks.length !== Job.literals.length)
+      finalizedThroughOpening = false;
     for (const check of checks) {
-      const { job, receipt, result } = check;
-      if (
-        jobs.has(job) ||
-        receipt !== integratedCheckDigest(check) ||
-        check.inputs !== expected
-      )
-        return yield* refused();
-      jobs.add(job);
+      const { job, result } = check;
       if (result === "passed") open.delete(job);
       if (result === "failed") {
         firstFailure ??= { subject: inputs.subject, check };
@@ -176,6 +190,7 @@ const replay = Effect.fnUntraced(function* (
   }
   return {
     firstFailure,
+    finalizedThroughOpening,
     checks: last.checks,
     unresolved: Array.fromIterable(open).map(([job, since]) => ({
       job,
@@ -307,6 +322,19 @@ export class MainIncident extends Context.Service<
   }
 >()("laranja/hosts/MainIncident") {}
 
+function matchesCorrection(
+  correction: NonNullable<typeof VerifiedIncident.Type.correction>,
+  opening: typeof MainFailure.Type,
+  pin: typeof MainPin.Type,
+) {
+  return (
+    correction.serviceId === opening.serviceId &&
+    correction.receipt === opening.receipt &&
+    correction.history === pin.history &&
+    correction.reviews === pin.reviews
+  );
+}
+
 export const inspectMainIncident = Effect.gen(function* () {
   const host = yield* MainIncident;
   const pin = Option.getOrUndefined(openingOf(host.current()));
@@ -314,6 +342,7 @@ export const inspectMainIncident = Effect.gen(function* () {
   const state = yield* readMain;
   const { firstFailure, current, incomplete } = state;
   if (
+    !state.finalizedThroughOpening ||
     !firstFailure ||
     pin.receipt !== firstFailure.check.receipt ||
     !sameSource(pin.source, firstFailure.subject.candidate.source)
@@ -322,7 +351,11 @@ export const inspectMainIncident = Effect.gen(function* () {
   const { opening, correction } = yield* Schema.decodeUnknownEffect(
     VerifiedIncident,
   )(yield* host.verified(pin.serviceId, pin.receipt), strict);
-  if (!sameFailure(opening, pin)) return yield* refused();
+  if (
+    !sameFailure(opening, pin) ||
+    (correction && !matchesCorrection(correction, opening, state.pin))
+  )
+    return yield* refused();
   // An unrelated build or review outage must not hide a verified opening.
   const decision = correction ? yield* decide(state) : undefined;
   const unchanged = () =>
@@ -352,14 +385,7 @@ export const inspectMainIncident = Effect.gen(function* () {
         reason: "verify-fix-on-new-reviewed-inputs" as const,
       },
     };
-  if (
-    decision?.status !== "stamped" ||
-    correction.serviceId !== opening.serviceId ||
-    correction.receipt !== opening.receipt ||
-    correction.history !== decision.history ||
-    correction.reviews !== decision.reviews
-  )
-    return yield* refused();
+  if (decision?.status !== "stamped") return yield* refused();
   return { ...incident, status: "corrected" as const, stamp: decision };
 }).pipe(
   Effect.mapError(refused),
