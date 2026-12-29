@@ -30,6 +30,7 @@ export const fixture = Effect.fnUntraced(function* (
   keys: Effect.Success<ReturnType<typeof identities>>,
   reviewerOffset: number = 10,
   initialStatus: 201 | 409 = 201,
+  additionalReader?: { principal: string; expires: number },
 ) {
   const expiry = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 35;
   const owner = yield* keys.token("user:owner", { exp: expiry });
@@ -44,6 +45,7 @@ export const fixture = Effect.fnUntraced(function* (
       [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
     }),
   });
+  if (additionalReader) registration.rules.expiries.push(additionalReader);
   const bucket = yield* runtime.bucket;
   for (const [key, value] of values)
     yield* Effect.promise(() => bucket.put(key, value));

@@ -10,6 +10,7 @@ import { gateway } from "../../src/hosts/gateway.ts";
 import { prepareProjectCommand } from "../../src/hosts/project-cli.ts";
 import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { manifestKey } from "./desired.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { destination, scope } from "./direct-folder-fixture.ts";
 import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
@@ -19,8 +20,11 @@ const app = destination.origin;
 const assertion = "Cf-Access-Jwt-Assertion";
 const execute = Schema.encodeEffect(Schema.fromJsonString(DirectExecution));
 const strict = { onExcessProperty: "error" } as const;
-const unavailable = () =>
-  Promise.reject(new Error("unexpected storage access"));
+const accessDenied = {
+  jsonrpc: "2.0",
+  id: 1,
+  error: { code: -32003, message: "Access denied" },
+};
 const rpc = (name: string, args: unknown = {}) => ({
   id: 1,
   jsonrpc: "2.0",
@@ -83,7 +87,15 @@ test(
   rehearsal((runtime, keys) =>
     Effect.gen(function* () {
       const { registration, owner, reviewer, send, reserve, approve, target } =
-        yield* fixture(runtime, keys);
+        yield* fixture(runtime, keys, 10, 201, {
+          principal: "user:prod",
+          expires: (yield* Clock.currentTimeMillis) + 120000,
+        });
+      let fallback = false;
+      const unavailable = () => {
+        fallback = true;
+        return Promise.reject(new Error("unexpected storage access"));
+      };
       expect(registration.binding.origin).toBe(app);
       const namespace = directNamespace(runtime);
       const worker = gateway(
@@ -121,8 +133,9 @@ test(
       const result = Effect.fnUntraced(function* (
         path: string,
         command: unknown,
+        token: string = owner,
       ) {
-        const response = yield* call(owner, path, command);
+        const response = yield* call(token, path, command);
         expect(response.status).toBe(200);
         expect(response.headers.get("Cache-Control")).toContain("no-store");
         return yield* Effect.promise<unknown>(() => response.json());
@@ -162,7 +175,6 @@ test(
           "/_direct-observe",
         )).status,
       ).toBe(200);
-      yield* runtime.restart;
       const snapshot = Effect.gen(function* () {
         const reply = yield* runtime.request(
           scope,
@@ -172,6 +184,8 @@ test(
         return yield* Effect.promise(() => reply.text());
       });
       const before = yield* snapshot;
+      yield* runtime.restart;
+      expect(yield* snapshot).toBe(before);
       const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
         yield* result("/p/project", query),
         strict,
@@ -211,17 +225,24 @@ test(
       const tool = Effect.fnUntraced(function* (
         name: string,
         args: unknown = {},
+        token: string = owner,
       ) {
-        const reply = yield* payload(yield* result("/p/mcp", rpc(name, args)));
+        const reply = yield* payload(
+          yield* result("/p/mcp", rpc(name, args), token),
+        );
         return reply.result.structuredContent;
       });
       expect(yield* tool("get_environment")).toEqual(view);
       const operation = target.operation;
-      const events = Effect.fnUntraced(function* (after?: string) {
+      const events = Effect.fnUntraced(function* (
+        after?: string,
+        token: string = owner,
+      ) {
         return yield* Schema.decodeUnknownEffect(PhasePage)(
           yield* tool(
             "get_environment_events",
             after ? { operation, after } : { operation },
+            token,
           ),
           strict,
         );
@@ -251,20 +272,7 @@ test(
         rpc("get_environment_events", { operation, after: first.cursor }),
       );
       expect(denied.status).toBe(200);
-      const problem = yield* Effect.promise(() => denied.text());
-      expect(problem).not.toContain(target.plan.release);
-      expect(problem).not.toContain(first.cursor);
-      expect(problem).not.toContain("structuredContent");
-      const error = yield* Schema.decodeEffect(
-        Schema.fromJsonString(
-          Schema.Struct({
-            jsonrpc: Schema.Literal("2.0"),
-            id: Schema.Literal(1),
-            error: Schema.Struct({ code: Schema.Literal(-32003) }),
-          }),
-        ),
-      )(problem);
-      expect(error.error.code).toBe(-32003);
+      expect(yield* Effect.promise(() => denied.json())).toEqual(accessDenied);
       expect(namespace.calls).toHaveLength(8);
       const action = {
         name: "act_environment",
@@ -279,14 +287,28 @@ test(
       expect(namespace.calls).toHaveLength(8);
       expect(yield* snapshot).toBe(before);
 
+      const other = yield* keys.token("user:prod");
+      const separate = yield* events(first.cursor, other);
+      expect(separate.cursor).not.toBe(first.cursor);
+      expect(separate).toEqual({
+        ...first,
+        cursor: separate.cursor,
+        mode: "snapshot",
+        events: [],
+      });
+      expect(yield* events(separate.cursor, other)).toEqual({
+        ...separate,
+        mode: "resumed",
+        events: [],
+      });
       // Make the coordinator's clock reach grant expiry even though the
       // gateway still accepts the token. Never return the prior snapshot.
-      const revoke = registration.rules.expiries.find(
+      const grant = registration.rules.expiries.find(
         (row) => row.principal === "user:owner",
       );
-      if (!revoke) return yield* Effect.die("Missing grant");
+      if (!grant) return yield* Effect.die("Missing grant");
       const reader = yield* keys.token("user:owner", {
-        exp: Math.floor(revoke.expires / 1000) + 60,
+        exp: Math.floor(grant.expires / 1000) + 60,
       });
       const advance = Effect.fnUntraced(function* (at: number) {
         const response = yield* runtime.request(
@@ -298,7 +320,7 @@ test(
         );
         expect(response.status).toBe(200);
       });
-      yield* advance(revoke.expires - 1);
+      yield* advance(grant.expires - 1);
       const late = yield* call(reader, "/p/project", query);
       expect(late.status).toBe(200);
       expect(yield* Effect.promise(() => late.json())).toEqual({
@@ -306,18 +328,50 @@ test(
         health: "unknown",
         blockers: ["The observation expired. Check the service independently."],
       });
-      yield* advance(revoke.expires);
+      yield* advance(grant.expires);
       const stopped = yield* snapshot;
       expect((yield* call(reader, "/p/environment")).status).toBe(403);
       expect((yield* call(reader, "/p/project", query)).status).toBe(403);
       const expired = yield* call(reader, "/p/mcp", rpc("get_environment"));
       expect(expired.status).toBe(200);
-      expect(yield* Effect.promise(() => expired.json())).toMatchObject({
-        id: 1,
-        error: { code: -32003 },
-      });
-      expect(namespace.calls).toHaveLength(12);
+      expect(yield* Effect.promise(() => expired.json())).toEqual(accessDenied);
+      expect(namespace.calls).toHaveLength(14);
       expect(yield* snapshot).toBe(stopped);
+
+      // The other reader still has a current grant. Lose only the settled
+      // manifest and demonstrate that no client falls back to the old view.
+      expect((yield* call(other, "/p/project", query)).status).toBe(200);
+      const bucket = yield* runtime.bucket;
+      const key = manifestKey(report.target);
+      expect(yield* Effect.promise(() => bucket.head(key))).not.toBeNull();
+      yield* Effect.promise(() => bucket.delete(key));
+      for (const response of [
+        yield* call(other, "/p/project", query),
+        yield* call(other, "/p/environment"),
+      ]) {
+        expect(response.status).toBe(503);
+        const text = yield* Effect.promise(() => response.text());
+        expect(text).not.toContain(target.plan.release);
+        expect(text).not.toContain(target.plan.id);
+      }
+      const lost = yield* call(
+        other,
+        "/p/mcp",
+        rpc("get_environment_events", { operation, after: separate.cursor }),
+      );
+      expect(lost.status).toBe(200);
+      expect(yield* Effect.promise(() => lost.json())).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: -32603,
+          message:
+            "Project operation unavailable. Recheck state before retrying.",
+        },
+      });
+      expect(yield* snapshot).toBe(stopped);
+      expect(namespace.calls).toHaveLength(18);
+      expect(fallback).toBe(false);
     }),
   ),
   30000,
