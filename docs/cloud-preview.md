@@ -47,6 +47,10 @@ The local store is `~/.laranja-builds-v1` under the operating system user's home
 
 The cache persists until the operator removes it. Stop builds before cache maintenance. After an interrupted build, remove only the empty directory named `<fingerprint>.ref.lock` once you know its builder has stopped. To prune builds or investigate corruption, preserve receipts and move the cache directory aside. Rebuild from trusted inputs. Keep any bytes you still need. There is no remote store, replicated backup or promotion step in this command.
 
+## Check two active private previews offline
+
+Run the [isolation rehearsal](preview-isolation.md) before the separate revocation trial. It compares seeded reads and an idempotent write across both candidates’ current Preview and Deployment URLs.
+
 ## Rehearse private preview revocation offline
 
 Run `bun test tests/preview-revocation.test.ts tests/preview-revocation-api.test.ts` with the pinned dependencies. The [advisory assessment](../src/hosts/preview-revocation.ts) checks synthetic evidence for the [private stack trial](architecture.md#delivery-and-operations). It makes no requests, changes no access and cannot approve cleanup or deployment.
