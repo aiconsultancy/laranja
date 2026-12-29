@@ -286,7 +286,7 @@ export const Report = Schema.Struct({
 });
 
 const SignedReport = Schema.Struct({ ...Report.fields, authority: Authority });
-const refreshKey = (target: typeof Target.Type) =>
+export const refreshKey = (target: typeof Target.Type) =>
   "refresh:" + target.operation;
 
 // Preserve the original Observe receipt. One replaceable timestamp per

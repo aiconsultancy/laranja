@@ -2,10 +2,16 @@ import { Effect, Option, Schema } from "effect";
 
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import {
+  deploymentHistory,
   reconciledRollback,
   SwitchReceipt,
 } from "../../src/hosts/gateway-update-history.ts";
-import { Deployment, Update } from "../../src/hosts/platform-receipts.ts";
+import { hash } from "../../src/hosts/import-site.ts";
+import {
+  current,
+  Deployment,
+  Update,
+} from "../../src/hosts/platform-receipts.ts";
 import {
   ProbeReport,
   projectLockoutIncident,
@@ -22,6 +28,10 @@ import {
   decisionKey,
   dispatchKey,
   GatewayDecision,
+  GatewayReservation,
+  GatewaySelection,
+  reconciliationKey as key,
+  type HoldRecord,
   Order,
 } from "./hold-contract.ts";
 import { Authority } from "./journal.ts";
@@ -43,12 +53,25 @@ export const RetainedIncident = Schema.Struct({
 export const Confirmation = Schema.Struct({
   dispatch: DispatchReceipt,
   receipt: SwitchReceipt,
+  // Keep the entire provider result. The ordinary updater needs just
+  // the latest three rows, but a fourth would contradict this genesis.
   history: Schema.Struct({
-    active: Deployment,
-    message: Schema.NonEmptyString,
-    parent: Deployment,
-    parentMessage: Schema.NonEmptyString,
-    predecessor: Deployment,
+    deployments: Schema.Tuple([
+      Schema.Struct({
+        ...Deployment.fields,
+        strategy: Schema.Literal("percentage"),
+        annotations: Schema.Struct({
+          "workers/message": Schema.NonEmptyString,
+        }),
+      }),
+      Schema.Struct({
+        ...Deployment.fields,
+        annotations: Schema.Struct({
+          "workers/message": Schema.NonEmptyString,
+        }),
+      }),
+      Deployment,
+    ]),
   }),
   ownerAfter: OwnerAfter,
   identity: OwnerObservation,
@@ -61,6 +84,7 @@ export const Reconcile = Schema.Struct({
 });
 export const Reconciled = Schema.Struct({
   command: Reconcile,
+  gateway: GatewaySelection,
   authority: Authority,
   appliedAt: Timestamp,
   recordedAt: Timestamp,
@@ -84,17 +108,43 @@ export const canonicalControl = Effect.fnUntraced(function* <
   if (canonical !== text) return yield* Effect.fail(deny());
   return value;
 });
+// The same incident must exist before consent, at dispatch, and on every
+// reconciliation attempt. A matching recovery alone cannot select an owner.
+export const verifyIncident = Effect.fnUntraced(function* (
+  bytes: Uint8Array,
+  { order, recordedAt }: typeof HoldRecord.Type,
+  issuer: Session["rules"]["policy"]["issuer"],
+) {
+  const retained = yield* canonicalControl(RetainedIncident, bytes);
+  const { target, failure, promotion, plan } = retained;
+  if (
+    hash(bytes) !== order.incidentEvidence ||
+    target.issuer !== issuer ||
+    failure.checks.publicHttp.verdict !== "pass" ||
+    failure.checks.protectedRoute.verdict !== "pass" ||
+    failure.checks.ownerSignIn.reason !== "gateway-denied" ||
+    failure.ownerAfter === null ||
+    Date.parse(failure.observedAt) > recordedAt
+  )
+    return yield* Effect.fail(deny(409));
+  const projection = yield* projectLockoutIncident({
+    target,
+    promotion,
+    failure,
+    deployment: order.deployment,
+    approval: order.approval,
+    planBytes: new TextEncoder().encode(plan),
+  });
+  if (projection.incident !== "confirmed") return yield* Effect.fail(deny(409));
+  return retained;
+});
 export const verifyConfirmation = Effect.fnUntraced(function* (
-  original: Uint8Array,
+  { plan, ...incident }: typeof RetainedIncident.Type,
   recovered: Uint8Array,
   order: typeof Order.Type,
 ) {
-  const { plan, ...incident } = yield* canonicalControl(
-    RetainedIncident,
-    original,
-  );
   const confirmation = yield* canonicalControl(Confirmation, recovered);
-  const { target, failure } = incident;
+  const { target } = incident;
   const { dispatch, identity, receipt, ownerAfter, probe } = confirmation;
   const update = yield* Schema.decodeEffect(Schema.fromJsonString(Update))(
     plan,
@@ -107,20 +157,14 @@ export const verifyConfirmation = Effect.fnUntraced(function* (
     planBytes: new TextEncoder().encode(plan),
     recovery: { receipt, ownerAfter, probe },
   });
+  const history = yield* deploymentHistory(confirmation.history).pipe(
+    Effect.mapError(() => deny(409)),
+  );
   if (
     projection.incident !== "confirmed" ||
     projection.recovery.status !== "verified" ||
-    reconciledRollback(
-      confirmation.history,
-      update,
-      order.approval,
-      order.deployment,
-    ) !== receipt.deployment ||
-    failure.checks.publicHttp.verdict !== "pass" ||
-    failure.checks.protectedRoute.verdict !== "pass" ||
-    failure.checks.ownerSignIn.reason !== "gateway-denied" ||
-    failure.ownerAfter === null ||
-    Date.parse(failure.observedAt) > dispatch.decision.hold.recordedAt ||
+    reconciledRollback(history, update, order.approval, order.deployment) !==
+      receipt.deployment ||
     ownerAfter < dispatch.recordedAt ||
     identity.kind !== "identity" ||
     !identity.read ||
@@ -146,8 +190,35 @@ const sameDecision = Schema.toEquivalence(GatewayDecision);
 const sameDispatch = Schema.toEquivalence(DispatchReceipt);
 const sameCommand = Schema.toEquivalence(Reconcile);
 const stored = Schema.decodeUnknownOption(Reconciled, strict);
-const key = "recovery:gateway-reconciliation";
 export const heldApplicationTime = "recovery:gateway-applied-at";
+// An explicit null is an emergency stop without timing evidence. It
+// permits independent restoration but cannot prove reconciliation. A
+// contradictory or damaged checkpoint cannot support either operation.
+export function applicationCheckpoint(
+  kv: { get(key: string): unknown },
+  hold: typeof HoldRecord.Type,
+  failure: typeof ProbeReport.Type,
+) {
+  const state = readState(kv.get("state"));
+  const { target } = hold.order;
+  if (
+    Option.isNone(state) ||
+    state.value.staticScope !== target.scope ||
+    (state.value._tag !== "idle" && state.value.scope !== target.scope) ||
+    !validApplied(kv, state.value, target) ||
+    failure.ownerAfter === null
+  )
+    return undefined;
+  const live = kv.get("appliedAt");
+  if (
+    Schema.is(Timestamp)(live) &&
+    (live > hold.recordedAt || live > failure.ownerAfter)
+  )
+    return undefined;
+  const saved = kv.get(heldApplicationTime);
+  if (saved === null) return null;
+  return Schema.is(Timestamp)(saved) && saved === live ? saved : undefined;
+}
 const readState = Schema.decodeUnknownOption(
   Environment.definition.state,
   strict,
@@ -164,6 +235,42 @@ export const freshConfirmation = (
   Date.parse(probe.observedAt) <= now &&
   now - ownerAfter <= observationWindowMs;
 
+// Selection is historical evidence for the reserved generation. It cannot
+// grant another switch. All three deployment identities must still agree.
+function restoredGateway(
+  command: typeof Reconcile.Type,
+  gateway: typeof GatewayReservation.Type,
+) {
+  const { dispatch, receipt, history } = command.confirmation;
+  const [active, parent, predecessor] = history.deployments;
+  const { promotion } = command.incident;
+  if (
+    !Schema.toEquivalence(GatewayReservation)(gateway, dispatch.gateway) ||
+    !dispatch.decision.hold.order.gatewayEvidence ||
+    !dispatch.decision.hold.order.incidentEvidence ||
+    gateway.retained.generation !== 0 ||
+    gateway.retained.deployment !== predecessor.id ||
+    gateway.retained.version !== current(predecessor) ||
+    gateway.base.generation !== gateway.retained.generation + 1 ||
+    gateway.generation !== gateway.base.generation + 1 ||
+    gateway.base.deployment !== promotion.deployment ||
+    gateway.base.version !== promotion.version ||
+    gateway.retained.version !== receipt.version ||
+    receipt.deployment !== active.id ||
+    receipt.version !== current(active) ||
+    parent.id !== promotion.deployment ||
+    current(parent) !== promotion.version ||
+    receipt.deployment === predecessor.id ||
+    receipt.deployment === parent.id
+  )
+    return;
+  return GatewaySelection.make({
+    generation: gateway.generation,
+    deployment: receipt.deployment,
+    version: receipt.version,
+  });
+}
+
 // Run only under the hold handler's transaction after it rechecks the
 // operator, staged records, active writer, release, approval and hold.
 export function recordRecovery(
@@ -172,18 +279,24 @@ export function recordRecovery(
     put(key: string, value: typeof Reconciled.Type): void;
   },
   command: typeof Reconcile.Type,
-  { rules, authority }: Pick<Session, "rules" | "authority">,
+  {
+    rules,
+    authority,
+    gateway,
+  }: Pick<Session, "rules" | "authority"> & {
+    readonly gateway: typeof GatewayReservation.Type;
+  },
   now: number,
 ) {
   const { dispatch } = command.confirmation;
-  const appliedAt = kv.get("appliedAt");
-  const state = readState(kv.get("state"));
+  const selection = restoredGateway(command, gateway);
   const decision = dispatch.decision;
   const approved = Schema.decodeUnknownOption(
     GatewayDecision,
     strict,
   )(kv.get(decisionKey));
   const { approver, hold } = decision;
+  const appliedAt = applicationCheckpoint(kv, hold, command.incident.failure);
   const { operator, policyVersion, target } = hold.order;
   const saved = Schema.decodeUnknownOption(
     DispatchReceipt,
@@ -192,18 +305,12 @@ export function recordRecovery(
   if (
     Option.isNone(saved) ||
     !sameDispatch(saved.value, dispatch) ||
+    !selection ||
     Option.isNone(approved) ||
     !sameDecision(approved.value, decision) ||
     command.incident.target.issuer !== rules.policy.issuer ||
-    !Schema.is(Timestamp)(appliedAt) ||
-    appliedAt !== kv.get(heldApplicationTime) ||
-    appliedAt > hold.recordedAt ||
-    Option.isNone(state) ||
-    state.value.staticScope !== target.scope ||
-    (state.value._tag !== "idle" && state.value.scope !== target.scope) ||
-    !validApplied(kv, state.value, target) ||
-    command.incident.failure.ownerAfter === null ||
-    appliedAt > command.incident.failure.ownerAfter ||
+    appliedAt === null ||
+    appliedAt === undefined ||
     !freshConfirmation(command.confirmation, now) ||
     approver === operator ||
     decision.recordedAt < hold.recordedAt ||
@@ -224,6 +331,10 @@ export function recordRecovery(
     if (
       Option.isNone(previous) ||
       !sameCommand(previous.value.command, command) ||
+      !Schema.toEquivalence(GatewaySelection)(
+        previous.value.gateway,
+        selection,
+      ) ||
       previous.value.appliedAt !== appliedAt ||
       !freshConfirmation(command.confirmation, previous.value.recordedAt) ||
       previous.value.recordedAt > now ||
@@ -239,6 +350,7 @@ export function recordRecovery(
   }
   const record = Reconciled.make({
     command,
+    gateway: selection,
     authority,
     appliedAt,
     recordedAt: Timestamp.make(now),

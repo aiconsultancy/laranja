@@ -215,7 +215,7 @@ const sameState = Schema.toEquivalence(Environment.definition.state);
 
 // KV order is lexical (1, 10, 11, 2). Count real slots in fixed pages,
 // then fetch by numeric position. Never iterate up to a stored count.
-function* slots(kv: JournalReader, prefix: string) {
+export function* slots(kv: JournalReader, prefix: string) {
   let startAfter: string | undefined;
   for (;;) {
     let size = 0;

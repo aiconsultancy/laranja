@@ -2,11 +2,23 @@ import { expect } from "bun:test";
 
 import { DateTime, Effect, Option, Schema } from "effect";
 
-import { OwnerAfter } from "../../tools/owner-probe-contract.ts";
+import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
+import { hash } from "../../src/hosts/import-site.ts";
+import { Update } from "../../src/hosts/platform-receipts.ts";
+import {
+  OwnerAfter,
+  OwnerTarget,
+  targetFingerprint,
+} from "../../tools/owner-probe-contract.ts";
 import type { Target } from "./delivery.ts";
 import type { Environment } from "./environment.ts";
-import { decisionKey, dispatchKey } from "./hold-contract.ts";
 import {
+  decisionKey,
+  dispatchKey,
+  GatewayGeneration,
+} from "./hold-contract.ts";
+import {
+  applicationCheckpoint,
   Confirmation,
   heldApplicationTime,
   Reconcile,
@@ -14,6 +26,7 @@ import {
   recordRecovery,
   RetainedIncident,
   verifyConfirmation,
+  verifyIncident,
   freshConfirmation,
 } from "./hold-reconcile.ts";
 import { gatewayKeys } from "./lockout-runtime-fixture.ts";
@@ -25,7 +38,7 @@ const strict = { onExcessProperty: "error" } as const;
 const json = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const bytes = (text: string) => new TextEncoder().encode(text);
 
-// Two independent, create-only publications by the fenced operator. The
+// The operator publishes these records alongside the gateway evidence. The
 // requester cannot publish evidence via the signed reconciliation command.
 export const retainIncident = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
@@ -51,7 +64,7 @@ export const retainIncident = Effect.fnUntraced(function* (
     Schema.fromJsonString(RetainedIncident),
   )(retained);
   yield* keep("incident", originalText);
-  return Effect.fnUntraced(function* (
+  const reconcileWriter = Effect.fnUntraced(function* (
     recovered: unknown,
     earlier: unknown,
     wrongProbe: unknown,
@@ -62,7 +75,13 @@ export const retainIncident = Effect.fnUntraced(function* (
       strict,
     );
     const { dispatch, receipt, ownerAfter, identity, probe } = confirmation;
-    const { order } = dispatch.decision.hold;
+    const { hold } = dispatch.decision;
+    const { order } = hold;
+    const checked = yield* verifyIncident(
+      bytes(originalText),
+      hold,
+      retained.target.issuer,
+    );
     const { target, promotion, failure } = retained;
     const incident = { target, promotion, failure };
     const command = Reconcile.make({
@@ -96,6 +115,22 @@ export const retainIncident = Effect.fnUntraced(function* (
     const confirmationText = Schema.encodeEffect(
       Schema.fromJsonString(Confirmation),
     );
+    const [active, parent, predecessor] = confirmation.history.deployments;
+    for (const deployments of [
+      [active, parent],
+      [
+        active,
+        parent,
+        predecessor,
+        { ...predecessor, id: "66666666-6666-4666-8666-666666666666" },
+      ],
+    ]) {
+      const bad = yield* json({ ...confirmation, history: { deployments } });
+      const rejected = yield* Effect.flip(
+        verifyConfirmation(checked, bytes(bad), order),
+      );
+      expect(rejected.status).toBe(403);
+    }
     for (const bad of [
       { ...confirmation, identity: earlier },
       { ...confirmation, identity: { ...identity, principal: reviewer } },
@@ -120,7 +155,16 @@ export const retainIncident = Effect.fnUntraced(function* (
       },
       {
         ...confirmation,
-        history: { ...confirmation.history, parentMessage: "other promotion" },
+        history: {
+          deployments: [
+            active,
+            {
+              ...parent,
+              annotations: { "workers/message": "other promotion" },
+            },
+            predecessor,
+          ],
+        },
       },
       {
         ...confirmation,
@@ -139,7 +183,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       );
       const error = yield* Effect.flip(
         verifyConfirmation(
-          bytes(originalText),
+          checked,
           bytes(yield* confirmationText(invalid)),
           order,
         ),
@@ -148,10 +192,96 @@ export const retainIncident = Effect.fnUntraced(function* (
     }
     const proof = yield* confirmationText(confirmation);
     const invalid = yield* Effect.flip(
-      verifyConfirmation(bytes(originalText + " "), bytes(proof), order),
+      verifyIncident(bytes(originalText + " "), hold, retained.target.issuer),
     );
     expect(invalid.status).toBe(403);
     yield* keep("confirmation", proof);
+    const replaceGateway = Effect.fnUntraced(function* () {
+      const control = yield* host.control;
+      const key = scope + "/recovery-gateway";
+      const stored = yield* Effect.promise(() => control.get(key));
+      if (!stored) return yield* Effect.die("Missing gateway evidence");
+      const text = yield* Effect.promise(() => stored.text());
+      yield* Effect.promise(() => control.put(key, text + " "));
+      expect((yield* submit(body)).status).toBe(409);
+      yield* Effect.promise(() => control.delete(key));
+      expect((yield* submit(body)).status).toBe(403);
+      yield* Effect.promise(() => control.put(key, text));
+    });
+    const replaceEvidence = Effect.fnUntraced(function* () {
+      // Model a mix-up between two targets for the same Worker. Both
+      // replacement probes and the identity agree with the other target.
+      const update = yield* Schema.decodeEffect(Schema.fromJsonString(Update))(
+        retained.plan,
+      );
+      const control = yield* host.control;
+      const replace = (key: string, text: string) =>
+        Effect.promise(() => control.put(scope + "/recovery-" + key, text));
+      for (const change of [
+        { owner: reviewer },
+        { origin: "https://other.example.com" },
+      ]) {
+        const other = yield* Schema.decodeEffect(OwnerTarget)({
+          ...target,
+          ...change,
+        });
+        const swapped = {
+          ...incident,
+          target: other,
+          failure: {
+            ...failure,
+            targetFingerprint: targetFingerprint({
+              ...other,
+              version: promotion.version,
+              digest: update.manifest.moduleDigest,
+            }),
+          },
+        };
+        const matching = {
+          ...confirmation,
+          identity: {
+            ...identity,
+            principal: other.owner,
+            origin: other.origin,
+          },
+          probe: {
+            ...probe,
+            targetFingerprint: targetFingerprint({
+              ...other,
+              version: receipt.version,
+              digest: update.recoveryDigest,
+            }),
+          },
+        };
+        const text = yield* json({ ...swapped, plan: retained.plan });
+        yield* replace("incident", text);
+        yield* replace("confirmation", yield* json(matching));
+        const otherBody = yield* json({
+          ...command,
+          incident: swapped,
+          confirmation: matching,
+        });
+        expect((yield* submit(otherBody)).status).toBe(409);
+        // Even a corresponding change to the staged order must fail
+        // against the original durable hold.
+        yield* replace(
+          "hold",
+          yield* json({ ...order, incidentEvidence: hash(text) }),
+        );
+        expect((yield* submit(otherBody)).status).toBe(409);
+        yield* replace("hold", yield* json(order));
+      }
+      yield* replace("incident", originalText);
+      yield* replace("confirmation", proof);
+      yield* replace(
+        "hold",
+        yield* json({ ...order, incidentEvidence: undefined }),
+      );
+      expect((yield* submit(body)).status).toBe(409);
+      yield* replace("hold", yield* json(order));
+      yield* replaceGateway();
+    });
+    if (!fault) yield* replaceEvidence();
     for (const actor of [reviewer, dispatch.decision.approver])
       expect((yield* submit(body, actor)).status).toBe(403);
     for (const patch of [
@@ -196,6 +326,24 @@ export const retainIncident = Effect.fnUntraced(function* (
         strict,
       )(yield* Effect.promise<unknown>(() => response.json()));
       expect(result.record.command).toEqual(command);
+      expect(dispatch.gateway).toEqual({
+        base: {
+          generation: GatewayGeneration.make(1),
+          deployment: promotion.deployment,
+          version: promotion.version,
+        },
+        retained: {
+          generation: GatewayGeneration.make(0),
+          deployment: predecessor.id,
+          version: receipt.version,
+        },
+        generation: GatewayGeneration.make(2),
+      });
+      expect(result.record.gateway).toEqual({
+        generation: GatewayGeneration.make(2),
+        deployment: receipt.deployment,
+        version: receipt.version,
+      });
       expect(result.record.authority.policyVersion).toBe(order.policyVersion);
       expect(result.record.recordedAt).toBeGreaterThan(ownerAfter);
       return result.record;
@@ -213,7 +361,15 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect(failed.headers.get("Cache-Control")).toBe("no-store");
       expect(yield* Effect.promise(() => failed.text())).toBe("");
     }
-    const first = yield* check("recorded");
+    // Discard the first successful receipt body in the interruption
+    // case. Only the exact authorised replay may supply the receipt.
+    if (!fault) {
+      expect((yield* submit(body)).status).toBe(200);
+      // Reopen coordinator storage before the very first receipt readback.
+      yield* host.restart;
+      yield* replaceEvidence();
+    }
+    const first = yield* check(fault ? "recorded" : "replay");
     checkTransaction(
       first,
       yield* Schema.decodeEffect(Rules)(policy, strict),
@@ -224,6 +380,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect((yield* submit(body, reviewer)).status).toBe(403);
     });
   });
+  return { incidentEvidence: hash(originalText), reconcileWriter };
 });
 
 // Isolate the commit checks using the exact command and authority from the
@@ -242,7 +399,7 @@ function checkTransaction(
     [decisionKey, decision],
     [dispatchKey, dispatch],
   ]);
-  const session = { authority, rules };
+  const session = { authority, rules, gateway: dispatch.gateway };
   const writes: string[] = [];
   const kv = {
     get: (name: string) => saved.get(name),
@@ -253,6 +410,26 @@ function checkTransaction(
   };
   const record = (now: number, current = session) =>
     recordRecovery(kv, command, current, now).status;
+  for (const gateway of [
+    { ...dispatch.gateway, generation: dispatch.gateway.base.generation },
+    {
+      ...dispatch.gateway,
+      retained: {
+        ...dispatch.gateway.retained,
+        version: dispatch.gateway.base.version,
+      },
+    },
+    {
+      ...dispatch.gateway,
+      base: {
+        ...dispatch.gateway.base,
+        deployment: command.confirmation.receipt.deployment,
+      },
+    },
+  ])
+    expect(record(recordedAt, { ...session, gateway })).toBe(409);
+  saved.set(dispatchKey, { ...dispatch, gateway: undefined });
+  expect(record(recordedAt)).toBe(409);
   saved.set(dispatchKey, { ...dispatch, expires: dispatch.expires - 1 });
   expect(record(recordedAt)).toBe(409);
   saved.set(dispatchKey, dispatch);
@@ -263,6 +440,10 @@ function checkTransaction(
   const { failure } = command.incident;
   if (failure.ownerAfter === null)
     throw new Error("Missing failure checkpoint");
+  const sameTime = Timestamp.make(failure.ownerAfter);
+  saved.set("appliedAt", sameTime);
+  saved.set(heldApplicationTime, sameTime);
+  expect(applicationCheckpoint(kv, decision.hold, failure)).toBe(sameTime);
   const afterFailure = failure.ownerAfter + 1;
   expect(afterFailure).toBeLessThanOrEqual(decision.hold.recordedAt);
   saved.set("appliedAt", afterFailure);
@@ -295,7 +476,7 @@ function checkTransaction(
   saved.set("state", state);
   expect(
     record(recordedAt, {
-      authority,
+      ...session,
       rules: { ...rules, revoked: [decision.approver] },
     }),
   ).toBe(409);
@@ -305,6 +486,17 @@ function checkTransaction(
   expect(writes).toHaveLength(1);
   const name = writes[0];
   if (!name) throw new Error("Missing recovery");
+  const recordBytes = saved.get(name);
+  if (!Schema.is(Reconciled)(recordBytes)) throw new Error("Missing record");
+  for (const gateway of [
+    { ...recordBytes.gateway, generation: dispatch.gateway.base.generation },
+    { ...recordBytes.gateway, deployment: dispatch.gateway.base.deployment },
+    { ...recordBytes.gateway, version: dispatch.gateway.base.version },
+    undefined,
+  ]) {
+    saved.set(name, { ...recordBytes, gateway });
+    expect(record(ownerAfter + 30_000)).toBe(409);
+  }
   saved.set(name, { command });
   expect(record(ownerAfter + 30_000)).toBe(409);
   expect(writes).toHaveLength(1);
