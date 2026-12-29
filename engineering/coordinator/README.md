@@ -658,6 +658,13 @@ decisions or external effects. Require a reviewed reconciliation and a
 verified clean coordinator installation before retrying signed Import.
 Never clear a seed on the strength of the counter alone.
 
+For both direct and imported installations, check the last applied
+generation against the retained admission, execution, health and signed
+observation records during frozen preflight. Include any later refresh,
+reconciliation and rollback takeover. If these records disagree, preserve
+both stores and reconcile independently before changing writers. A damaged
+predecessor can prevent both normal delivery and recovery.
+
 Active installations with up to 64 readable executions need no conversion.
 At exactly 64, a legacy installation can still Restore when otherwise
 eligible. This commits execution 65. Signed inspection then refuses even

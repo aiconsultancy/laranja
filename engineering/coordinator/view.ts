@@ -40,6 +40,7 @@ import {
   type ExecutionReader,
   journalKey,
   records,
+  reconcileKey,
   rollbackRecovery,
   started,
 } from "./journal.ts";
@@ -422,6 +423,7 @@ const options = Effect.fnUntraced(function* (
       state.executor === principal &&
       !applied &&
       afterPredecessor(kv, scope, target.generation, now) &&
+      kv.get(reconcileKey(execution(state))) === undefined &&
       started(kv, execution(state), state.executor) &&
       rollbackRecovery(kv, execution(state)) === undefined
     ) {

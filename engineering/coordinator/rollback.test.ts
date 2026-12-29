@@ -392,6 +392,32 @@ const rehearse = Effect.fnUntraced(function* (
     }
     yield* host.restart;
     if (refresh) {
+      const snapshot = inspect.pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Record(Schema.String, Schema.Unknown),
+          ),
+        ),
+      );
+      const load = Effect.fnUntraced(function* (rows: Record<string, unknown>) {
+        expect(
+          (yield* host.request(
+            scope,
+            new Request("https://coordinator.test/fixture-snapshot", {
+              method: "PUT",
+              body: yield* json(rows),
+            }),
+          )).status,
+        ).toBe(200);
+      });
+      const original = yield* snapshot;
+      const conflict = { ...original, [reconcileKey(restored)]: {} };
+      yield* load(conflict);
+      expect((yield* recover).status).toBe(409);
+      yield* host.restart;
+      expect(yield* snapshot).toEqual(conflict);
+      yield* load(original);
+
       const at = (yield* Clock.currentTimeMillis) + 60_000;
       yield* client.put(scope + "/fixture-time", { phase: "commit", at });
       expect((yield* recover).status).toBe(403);
@@ -430,25 +456,15 @@ const rehearse = Effect.fnUntraced(function* (
         applied: live,
         pending: restored,
       });
-      const snapshot = inspect.pipe(
-        Effect.flatMap(
-          Schema.decodeUnknownEffect(
-            Schema.Record(Schema.String, Schema.Unknown),
-          ),
-        ),
-      );
-      const load = Effect.fnUntraced(function* (rows: Record<string, unknown>) {
-        expect(
-          (yield* host.request(
-            scope,
-            new Request("https://coordinator.test/fixture-snapshot", {
-              method: "PUT",
-              body: yield* json(rows),
-            }),
-          )).status,
-        ).toBe(200);
-      });
       const pending = yield* snapshot;
+      yield* load({ ...pending, ["Start:" + live.operation]: undefined });
+      yield* host.restart;
+      yield* time(at + 3);
+      expect(
+        (yield* client.recovery(successor, "Reconcile", restored)).status,
+      ).toBe(409);
+      expect((yield* snapshot)["pending"]).toEqual(restored);
+
       for (const applied of [null, live, { ...live, generation: 1 }]) {
         yield* time(at + 3);
         yield* load({ ...pending, applied, appliedAt: undefined });

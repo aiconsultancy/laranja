@@ -191,7 +191,13 @@ function executedStages(
   for (const tag of ["Pause", "Activate"] as const) {
     const gate = transitions.get(tag);
     if (!gate) continue;
-    if (!exact(gate.approval.order.target, source.target)) return;
+    const { instruction, target } = gate.approval.order;
+    if (
+      instruction._tag !== tag ||
+      instruction.epoch !== (tag === "Pause" ? 1 : 2) ||
+      !exact(target, source.target)
+    )
+      return;
     gates.push(gate);
   }
   if (proposed) {

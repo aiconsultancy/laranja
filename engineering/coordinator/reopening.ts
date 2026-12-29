@@ -40,13 +40,9 @@ const strict = { onExcessProperty: "error" } as const;
 const PointerText = Schema.fromJsonString(State);
 const encodePointer = Schema.encodeEffect(PointerText);
 const decodePointer = Schema.decodeOption(PointerText, strict);
-const decodeConfirmed = (value: unknown) =>
-  Schema.decodeUnknownEffect(
-    Confirmation,
-    strict,
-  )(value).pipe(
-    Effect.map((record) => ("winner" in record ? record.winner : record)),
-  );
+const decodeConfirmed = Schema.decodeUnknownEffect(Confirmation, strict);
+const confirmedWinner = (record: typeof Confirmation.Type) =>
+  "winner" in record ? record.winner : record;
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
@@ -86,7 +82,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     return true;
   };
   if (saved !== undefined) {
-    const approval = yield* decodeConfirmed(saved).pipe(
+    const confirmed = yield* decodeConfirmed(saved).pipe(
       Effect.mapError(conflict),
     );
     const records = retainedReopenings(kv);
@@ -100,7 +96,10 @@ export const reopeningRecord = Effect.fnUntraced(function* (
       decisions,
       record: superseded
         ? ({ _tag: "Superseded" } as const)
-        : ({ _tag: "Confirmed", stamp: stampOf(approval) } as const),
+        : ({
+            _tag: "Confirmed",
+            stamp: stampOf(confirmedWinner(confirmed)),
+          } as const),
     };
   }
   if (!attempts) return { decisions, record: { _tag: "NoRecord" } as const };
@@ -145,9 +144,12 @@ export const findReopening = Effect.fnUntraced(function* (
   );
   const saved = kv.get(confirmedKey);
   if (saved !== undefined) {
-    const approval = yield* decodeConfirmed(saved).pipe(
+    const confirmed = yield* decodeConfirmed(saved).pipe(
       Effect.mapError(conflict),
     );
+    const approval = confirmedWinner(confirmed);
+    if ("winner" in confirmed && confirmed.history.fence === pilot.version)
+      return yield* Effect.fail(conflict());
     if (
       unchanged &&
       pilot.stamp !== undefined &&

@@ -487,6 +487,14 @@ test.each(["lose-reopening", "late-reopening"])(
           winner,
           history: attempts(uncertain),
         });
+        yield* site.loadSnapshot({
+          ...settled.storage,
+          ["handover:reopening"]: {
+            winner,
+            history: { fence: written.version, approvals: [admitted, newest] },
+          },
+        });
+        expect((yield* submit(operator, pin)).status).toBe(409);
         const truncated = {
           ...settled.storage,
           ["handover:reopening"]: {

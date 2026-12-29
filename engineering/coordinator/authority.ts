@@ -27,7 +27,6 @@ import {
   reconcileKey,
   RecoveryReceipt,
   rollbackRecovery,
-  type RollbackRecoveryReceipt,
 } from "./journal.ts";
 import {
   Delegation,
@@ -624,7 +623,7 @@ function rollbackWindow(
 // The applied operation and any open successor share these admission
 // checks. Bound Activate by the earliest authority expiry, not by whether
 // a grant remains current at acknowledgement or inspection.
-function admissionWindow(
+export function admissionWindow(
   kv: Reader,
   target: typeof Target.Type,
   phase: Phase,
@@ -777,7 +776,7 @@ const decodeRetainedReport = Schema.decodeUnknownOption(SignedReport, {
 
 // A refresh can only extend an already valid observation. Check both
 // decisions at their own timestamps, without reapplying today's policy.
-function observationTimes(
+export function observationTimes(
   kv: Reader,
   target: typeof Target.Type,
   since: number,
@@ -811,42 +810,6 @@ function observationTimes(
     refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
   };
-}
-
-// Do not acknowledge a successor before the last retained fact about
-// the predecessor. Imported pilot targets have no signed observation.
-// A refresh can follow a recorded claim, but must precede dispatch.
-export function predecessorWindow(
-  kv: Reader,
-  through: number,
-  claim?: typeof RollbackRecoveryReceipt.Type,
-) {
-  const claimAt = claim?.recordedAt ?? through;
-  if (claimAt > through) return false;
-  const previous = kv.get("applied");
-  const since = kv.get("appliedAt");
-  if (previous === null) return since === undefined;
-  if (!Schema.is(Target)(previous)) return false;
-  if (since === undefined)
-    return (
-      unobserved(kv, previous) &&
-      kv.get(reconcileKey(previous)) === undefined &&
-      // A legacy in-flight rollback can reuse the imported pilot label.
-      // Its validated claim belongs to the successor, not the pilot.
-      (claim?.target.operation === previous.operation ||
-        rollbackRecovery(kv, previous) === undefined)
-    );
-  if (!Schema.is(Schema.Natural)(since) || since > claimAt) return false;
-  const recovery = rollbackRecovery(kv, previous, since);
-  if (recovery === null) return false;
-  const settled = reconciliation(kv, previous, since, claimAt);
-  if (!settled) return false;
-  const times = observationTimes(kv, previous, since, settled, through);
-  return (
-    !!times &&
-    times.first.observedAt <= claimAt &&
-    recovery?.operator !== times.first.observer
-  );
 }
 
 // Keep the refresh separate until dated approvals and renewals are
@@ -896,7 +859,10 @@ export function journalChronology(
     const reconciled = reconciliation(kv, target, since, upper);
     if (!reconciled) return false;
     const times = observationTimes(kv, target, since, reconciled, upper);
-    if (!times || (latest && times.first.healthy === retained.failed))
+    if (
+      !times ||
+      (latest && times.first.healthy === (retained.failed === true))
+    )
       return false;
     const { first } = times;
     // Earlier acknowledgement times were overwritten. They must fit

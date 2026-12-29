@@ -15,6 +15,7 @@ import { Environment } from "./environment.ts";
 import { afterPredecessor } from "./handover.ts";
 import {
   executionEntry,
+  reconcileKey,
   matchesRollbackClaim,
   recoveryAttribution,
   rollbackRecovery,
@@ -94,6 +95,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       if (!(checked <= now) || !permitted(now))
         return yield* Effect.fail(deny());
       if (
+        kv.get(reconcileKey(target)) !== undefined ||
         !matchesRollbackClaim(kv, target, expected, now) ||
         !afterPredecessor(kv, scope, generation, now, expected)
       )
@@ -137,7 +139,10 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
       return reply(saved);
     }
-    if (!afterPredecessor(kv, scope, generation, checked, saved))
+    if (
+      kv.get(reconcileKey(target)) !== undefined ||
+      !afterPredecessor(kv, scope, generation, checked, saved)
+    )
       return deny(409);
     const provider = yield* bindings.PROVIDER.read(scope);
     if (
@@ -161,6 +166,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
         if (
           kv.get("pending") !== undefined ||
           kv.get(rollbackRecoveryKey(target)) !== undefined ||
+          kv.get(reconcileKey(target)) !== undefined ||
           !Schema.is(Target)(latest) ||
           !afterPredecessor(kv, scope, generation, checked) ||
           !sameTarget(latest, applied)
