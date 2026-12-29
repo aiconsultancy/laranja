@@ -25,7 +25,11 @@ import {
   ConfigPlanInput,
   projectConfig,
 } from "./project-config.ts";
-import { projectCall, type ProjectSession } from "./project-operations.ts";
+import {
+  projectCall,
+  type PipelineHandoff,
+  type ProjectSession,
+} from "./project-operations.ts";
 import { readEvidence } from "./release-evidence.ts";
 import type { Store } from "./store.ts";
 import type { verificationClock } from "./verification-clock.ts";
@@ -100,7 +104,9 @@ export function withPipeline(
     policy,
     assertion,
     verification,
+    retainHistoryCheck,
   }: {
+    retainHistoryCheck: typeof PipelineHandoff.Service;
     currentPolicy: () => string;
     policy: string;
     assertion: string | null;
@@ -158,9 +164,14 @@ export function withPipeline(
     deliver: (response: Response) => {
       if (!selected) return response;
       try {
-        return selected.current() && unchanged() && !failed
-          ? response
-          : error(403);
+        const current = () => !!selected?.current() && unchanged() && !failed;
+        if (!current()) return error(403);
+        if (
+          response.status === 200 &&
+          new URL(request.url).pathname === "/p/project"
+        )
+          retainHistoryCheck?.(response, current);
+        return response;
       } catch {
         return error(403);
       }

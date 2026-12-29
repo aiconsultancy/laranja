@@ -10,7 +10,11 @@ import {
   planPreferences,
 } from "./project-config-file.ts";
 import { ProjectConfig, ConfigPlan } from "./project-config.ts";
-import { operations, ProjectCall } from "./project-operations.ts";
+import {
+  operations,
+  ProjectCall,
+  PipelineHandoff,
+} from "./project-operations.ts";
 
 type Operation = (typeof operations)[number];
 export function projectRecovery(
@@ -96,13 +100,61 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
   return yield* Console.log(output);
 });
 
+type Operator = {
+  readonly pipeline: {
+    readonly post: (body: string) => Effect.Effect<Response>;
+  };
+};
+const readPipeline = Effect.fnUntraced(function* (
+  operator: Operator | undefined,
+  operation: Extract<Operation, { name: "get_pipeline" }>,
+  input: unknown,
+) {
+  // No HTTP configuration or credentials here. The operator owns the
+  // fixed local gateway, signed identity and fence for the entire call.
+  const denied = () => PlanError.make({ phase: "access" });
+  if (typeof operator?.pipeline?.post !== "function") return yield* denied();
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(ProjectCall))({
+    name: operation.name,
+    arguments: input,
+  }).pipe(Effect.mapError(invalid));
+  let captured:
+    | { readonly response: Response; readonly current: () => boolean }
+    | undefined;
+  const reply = yield* operator.pipeline.post(body).pipe(
+    Effect.provideService(PipelineHandoff, (response, current) => {
+      captured = { response, current };
+    }),
+  );
+  if (reply.status !== 200) return yield* denied();
+  if (!captured || captured.response !== reply) return yield* denied();
+  const { current } = captured;
+  const data: unknown = yield* Effect.tryPromise({
+    try: () => reply.json(),
+    catch: denied,
+  });
+  const history = yield* Schema.decodeUnknownEffect(operation.output)(
+    data,
+    strict,
+  ).pipe(Effect.mapError(denied));
+  const text = yield* Schema.encodeEffect(
+    Schema.fromJsonString(operation.output),
+  )(history).pipe(Effect.mapError(denied));
+  const logger = yield* Console.Console;
+  // The operator owns a synchronous local sink. Do not yield between
+  // the final authorization sample and handing the line to the sink.
+  return yield* Effect.try({
+    try: () => {
+      if (!current()) throw new Error("expired operator session");
+      logger.log(text);
+    },
+    catch: denied,
+  });
+});
+
 export const projectCommand = Effect.fn("cli.project")(function* (
   args: readonly string[],
-  operator?: {
-    readonly pipeline: {
-      readonly post: (body: string) => Effect.Effect<Response>;
-    };
-  },
+  operator?: Operator,
 ) {
   const get = invoke("get_project_config", ProjectConfig, {});
   if (args.length === 2 && args[0] === "config" && args[1] === "export")
@@ -110,24 +162,7 @@ export const projectCommand = Effect.fn("cli.project")(function* (
   const { operation, input, probe, preferences } =
     yield* prepareProjectCommand(args);
   if (operation.name === "get_pipeline") {
-    // No HTTP configuration or credentials here. The operator owns the
-    // fixed local gateway, signed identity and fence for the entire call.
-    const denied = () => PlanError.make({ phase: "access" });
-    if (typeof operator?.pipeline?.post !== "function") return yield* denied();
-    const body = yield* Schema.encodeEffect(Schema.fromJsonString(ProjectCall))(
-      { name: operation.name, arguments: input },
-    ).pipe(Effect.mapError(invalid));
-    const reply = yield* operator.pipeline.post(body);
-    if (reply.status !== 200) return yield* denied();
-    const data: unknown = yield* Effect.tryPromise({
-      try: () => reply.json(),
-      catch: denied,
-    });
-    return yield* write(
-      yield* Schema.decodeUnknownEffect(operation.output)(data, strict).pipe(
-        Effect.mapError(denied),
-      ),
-    );
+    return yield* readPipeline(operator, operation, input);
   }
   if (preferences) {
     const plan = yield* planPreferences(preferences, get, (edit) =>

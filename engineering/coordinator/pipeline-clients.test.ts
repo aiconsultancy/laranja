@@ -107,6 +107,20 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* tools()).toContain(name);
     expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
     const local = gatewayHandler(trackedAccess, undefined, selected);
+    let elapsed = 0;
+    const source = yield* Clock.Clock;
+    const clock: Clock.Clock = {
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+      currentTimeMillis: Effect.sync(
+        () => source.currentTimeMillisUnsafe() + elapsed,
+      ),
+      currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe() + elapsed,
+      sleep: (duration: Parameters<typeof source.sleep>[0]) =>
+        source.sleep(duration),
+    };
     let transport = local;
     const endpoint = {
       post: (body: string) => transport(projectRequest(body, reader), env),
@@ -146,6 +160,22 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(yield* signed(""), rpc)).toMatchObject({
       result: { structuredContent: history },
     });
+    transport = (request, env) =>
+      local(request, env).pipe(
+        Effect.tap((response) =>
+          Effect.sync(() => {
+            expect(response.status).toBe(200);
+            elapsed = 61_000;
+          }),
+        ),
+      );
+    expect(
+      (yield* Effect.flip(cli.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    expect(lines).toHaveLength(1);
+    transport = local;
+    elapsed = 0;
     const direct = yield* readPipeline(db, host, request(reader));
     expect<unknown>(yield* Effect.promise(() => direct.json())).toEqual(
       history,

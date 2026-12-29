@@ -1,4 +1,4 @@
-import { Effect, Equal, Schema, Struct } from "effect";
+import { Context, Effect, Equal, Schema, Struct } from "effect";
 
 import { RecordedOutcomeAcceptance } from "../release/index.ts";
 import type { verifier } from "./access.ts";
@@ -193,6 +193,11 @@ function operation<const N extends string, I, E, O, F>(
     },
   };
 }
+// A CLI invocation can receive the final grant check for its own
+// response. Ordinary gateway requests have no local output sink.
+export const PipelineHandoff = Context.Reference<
+  ((response: Response, current: () => boolean) => void) | undefined
+>("laranja/hosts/PipelineHandoff", { defaultValue: () => undefined });
 const PipelineQuery = Schema.Record(Schema.String, Schema.Never);
 const sameScope = Schema.toEquivalence(ManagedTestHistory.fields.scope);
 const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {

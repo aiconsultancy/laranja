@@ -85,6 +85,7 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
+import { PipelineHandoff } from "./project-operations.ts";
 import type { ProjectSession } from "./project-operations.ts";
 import {
   type PipelineReader,
@@ -859,7 +860,7 @@ export function gatewayHandler(
     return result.status === 303 ? result : releaseError(result.status);
   });
   const scopedInput = (path: string) =>
-    Boolean(preview) && projectPaths.includes(path);
+    Boolean(preview) && (path === "/p/project" || path === "/p/mcp");
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
@@ -903,6 +904,7 @@ export function gatewayHandler(
         preview,
         request,
         {
+          retainHistoryCheck: yield* PipelineHandoff,
           currentPolicy: () => env.ACCESS_POLICY,
           policy,
           assertion,
