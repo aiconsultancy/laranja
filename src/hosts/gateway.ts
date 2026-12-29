@@ -581,7 +581,7 @@ const sources = Effect.fn("gateway.sources")(function* (
   );
   return result;
 });
-export function gateway(
+export function gatewayHandler(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = makeGithubSource(),
 ) {
@@ -950,15 +950,20 @@ export function gateway(
       ? yield* commandRequest(request, env)
       : error(404);
   });
+  // Keep the request inside the caller's lifetime for in-process clients.
+  return (request: Request, env: Bindings) =>
+    handle(request, env).pipe(
+      Effect.catch((e) =>
+        Effect.succeed(e instanceof Response ? e : error(503)),
+      ),
+    );
+}
+
+export function gateway(...args: Parameters<typeof gatewayHandler>) {
+  const handle = gatewayHandler(...args);
   return {
     fetch(request: Request, env: Bindings) {
-      return Effect.runPromise(
-        handle(request, env).pipe(
-          Effect.catch((e) =>
-            Effect.succeed(e instanceof Response ? e : error(503)),
-          ),
-        ),
-      );
+      return Effect.runPromise(handle(request, env));
     },
   };
 }

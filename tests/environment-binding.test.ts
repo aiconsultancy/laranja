@@ -140,3 +140,60 @@ test("production files and an absent stylesheet identify their exact serving sna
   }
   expect(generation).toBe(14);
 });
+
+test("the exported gateway returns 503 when the coordinator resets after headers", async () => {
+  const request = new Request("https://example.com/");
+  const result = await worker.fetch(request, {
+    ...env(),
+    ENVIRONMENTS: {
+      getByName: () => ({
+        async fetch() {
+          let first = true;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!first) return controller.error(new Error("private-token"));
+                controller.enqueue(new TextEncoder().encode("{"));
+                first = false;
+              },
+            }),
+          );
+        },
+      }),
+    },
+  });
+  expect(result.status).toBe(503);
+  expect(await result.text()).not.toContain("private-token");
+});
+
+test("the gateway preserves a split UTF-8 character in a coordinator blocker", async () => {
+  const request = new Request("https://example.com/p/environment", {
+    headers: { "Cf-Access-Jwt-Assertion": owner },
+  });
+  const blocker = "revisão";
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({ ...environmentView, blockers: [blocker] }),
+  );
+  const split = bytes.indexOf(0xc3) + 1;
+  expect(split).toBeGreaterThan(0);
+  const response = await worker.fetch(request, {
+    ...env(),
+    ENVIRONMENTS: {
+      getByName: () => ({
+        async fetch() {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(bytes.subarray(0, split));
+                controller.enqueue(bytes.subarray(split));
+                controller.close();
+              },
+            }),
+          );
+        },
+      }),
+    },
+  });
+  expect(response.status).toBe(200);
+  expect(await response.text()).toContain(blocker);
+});
