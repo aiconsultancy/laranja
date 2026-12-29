@@ -275,6 +275,12 @@ function evidence(
   return structuredClone({ archive, policy, locked, tree, observed });
 }
 
+// One operator reservation per store and project, outside the local
+// projection. An interrupted or lost reservation needs reconciliation.
+const reservations = new WeakMap<
+  ReturnType<typeof fixture>["values"],
+  Set<string>
+>();
 const reserve = Effect.fnUntraced(function* (
   current: Fixture,
   storage: ReturnType<typeof fixture>,
@@ -296,6 +302,10 @@ const reserve = Effect.fnUntraced(function* (
     key: scopeKey,
     owner: "git",
   });
+  const keys = reservations.get(values) ?? new Set<string>();
+  if (keys.has(scopeKey)) return yield* PlanError.make({ phase: "conflict" });
+  keys.add(scopeKey);
+  reservations.set(values, keys);
   const owns = () => values.get(scopeKey) === marker;
   const reserved = yield* Effect.promise(() =>
     env.STORE.put(scopeKey, marker, { onlyIf: { etagDoesNotMatch: "*" } }),
@@ -747,6 +757,7 @@ const submitPatch = Effect.fnUntraced(function* (
     comparison: typeof Comparison.Type,
     policy = originPolicy,
     observation = observed,
+    refreshed = false,
   ) => {
     const view = structuredClone(comparison);
     return (initial?: unknown) => {
@@ -755,15 +766,26 @@ const submitPatch = Effect.fnUntraced(function* (
           throw new Error("Settings snapshot already initialized");
         if (project.ledger !== prior || !owns())
           throw new Error("Settings history changed");
+        // A standalone refresh can precede projection setup. Retain the
+        // actual move first, then append the authenticated comparison.
+        if (refreshed)
+          commit(project, moved, settingsArchive(moved), git.next, observed);
         // This one-time standalone setup also selects the simulated live
         // controls. Recovery on a shared handle cannot initialise them.
         project.operator.policy = structuredClone(policy);
         if (Schema.is(GitSettingsSnapshot)(initial))
           project.operator.locked = structuredClone(initial.locked);
-        const checked = moved.incoming
-          ? { ...moved, incoming: { ...moved.incoming, review: view } }
-          : moved;
-        commit(project, initial, settingsArchive(checked), git.next, observed);
+        const checked =
+          refreshed && moved.incoming
+            ? { ...moved, incoming: { ...moved.incoming, review: view } }
+            : moved;
+        commit(
+          project,
+          initial,
+          settingsArchive(checked),
+          git.next,
+          refreshed ? undefined : observed,
+        );
       }
       return {
         ...liveProject,
@@ -823,7 +845,7 @@ const submitPatch = Effect.fnUntraced(function* (
     }
     return {
       incoming: { ...incoming, review },
-      writer: bind(review, currentPolicy),
+      writer: bind(review, currentPolicy, observed, true),
     };
   });
   const report = (which: "all" | "alternative") =>

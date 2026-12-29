@@ -823,12 +823,12 @@ test("a journal write between approval and binding cannot authorise acceptance o
         ).toBe("conflict");
         expect(pending.current()).toEqual(initial);
       }
-      const { incoming, cleanup } = yield* submitted();
-      const latest = yield* cleanup;
-      const refreshed = latest.writer({
-        ...firstMove,
-        incoming: { ...incoming, review: latest.review },
-      });
+      const trial = yield* submitted();
+      trial.writer({ ...firstMove, incoming: trial.incoming });
+      const latest = yield* trial.cleanup;
+      const updated = yield* trial.refresh(access);
+      expect(updated.incoming.review).toEqual(latest.review);
+      const refreshed = updated.writer();
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(refreshed, request())))
           .phase,

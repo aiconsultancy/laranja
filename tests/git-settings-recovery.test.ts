@@ -15,6 +15,8 @@ import { configKey, projectConfig } from "../src/hosts/project-config.ts";
 import {
   access,
   gitMove,
+  firstMove,
+  submitted,
   loseReply,
   openProject,
   request,
@@ -112,6 +114,10 @@ test("one fenced project accepts two reviews then recovers forward after rejecti
       expect(entries[7]?.archive.rejected).toEqual([stale.incoming.head]);
       expect(entries[7]?.locked.warningHours).toBe(true);
       expect(entries[7]?.policy).toEqual(saved.policy);
+      const copy = entries[2]?.tree?.entries;
+      if (!(copy instanceof Map)) return yield* Effect.die("Missing tree");
+      copy.clear();
+      expect(project.history()[2]?.tree?.entries.size).toBeGreaterThan(0);
       entries.pop();
       expect(project.history().at(-1)?.archive.accepted).toEqual(restored);
       const effective = (yield* acceptedSettings(original, actor)).effective;
@@ -731,3 +737,30 @@ test("restoring the pending backup and tree cannot undo a later acceptance or mo
       }
     }),
   ));
+
+test("losing the local marker never creates a second settings owner", () =>
+  Effect.gen(function* () {
+    const { project, accepted } = yield* reviewed();
+    const key = configKey(yield* signed(owner), accepted.source.scope);
+    const before = project.history();
+    project.storage.values.delete(key);
+    const result = yield* Effect.result(openProject(project.storage));
+    expect(
+      result._tag === "Failure" &&
+        "phase" in result.failure &&
+        result.failure.phase,
+    ).toBe("conflict");
+    expect(project.storage.values.has(key)).toBe(false);
+    expect(project.history()).toEqual(before);
+  }).pipe(Effect.runPromise));
+
+test("standalone initialization preserves the original review until a recorded refresh", () =>
+  Effect.gen(function* () {
+    const { incoming, retireOther, refresh } = yield* submitted();
+    const { review, writer } = yield* retireOther;
+    const pending = writer({ ...firstMove, incoming });
+    expect(review.sequence).toBeGreaterThan(incoming.review.sequence);
+    expect(pending.retained()?.incoming?.review).toEqual(incoming.review);
+    const current = yield* refresh(access);
+    expect(current.writer().retained()?.incoming?.review).toEqual(review);
+  }).pipe(Effect.runPromise));
