@@ -3,13 +3,17 @@ import { Console, Effect, Schema } from "effect";
 import {
   CandidateId,
   CandidatePin,
-  ChangeScope,
   PlanError,
   Proposal,
 } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
 import { ExpectedSequence } from "./hosted-change-cli.ts";
-import { ChangeSequence, Comparison, ReviewDigest } from "./hosted-change.ts";
+import {
+  ChangeSequence,
+  Comparison,
+  ReviewDigest,
+  selectedPin,
+} from "./hosted-change.ts";
 import { agreement, candidate, publishSite } from "./preview.ts";
 import { Receipt } from "./release.ts";
 
@@ -29,53 +33,8 @@ const result = Schema.Struct({
   nextAction: Schema.Literal("verify-candidate"),
 });
 const sameProposal = Schema.toEquivalence(Proposal);
-const sameScope = Schema.toEquivalence(ChangeScope);
 const samePin = Schema.toEquivalence(CandidatePin);
 const failure = (phase: PlanError["phase"]) => PlanError.make({ phase });
-
-function selectedPin(
-  view: typeof Comparison.Type,
-  id: typeof CandidateId.Type,
-) {
-  const { selection } = view;
-  const rows = view.candidates.filter((r) => r.pin.candidateId === id);
-  const [row] = rows;
-  if (
-    !selection?.current ||
-    selection.candidateId !== id ||
-    rows.length !== 1 ||
-    !row?.available ||
-    row.approvalStatus !== "current"
-  )
-    return;
-  const { pin, approval } = row;
-  if (
-    !approval ||
-    approval.by === selection.by ||
-    approval.revision !== pin.revision ||
-    approval.generation !== pin.generation ||
-    selection.revision !== pin.revision ||
-    selection.generation !== pin.generation
-  )
-    return;
-  return matchesSource(pin, view) ? pin : undefined;
-}
-
-function matchesSource(
-  pin: typeof CandidatePin.Type,
-  { scope, proposal, proposalDigest }: typeof Comparison.Type,
-) {
-  return (
-    pin.changeId === proposal.changeId &&
-    pin.version === proposal.version &&
-    pin.proposalDigest === proposalDigest &&
-    pin.revision !== pin.base &&
-    pin.source !== null &&
-    pin.source.provider !== "local-git" &&
-    sameScope(scope, pin.scope) &&
-    sameScope(scope, pin.source.scope)
-  );
-}
 
 export const selectedPreview = Effect.fn("cli.selectedPreview")(function* (
   args: readonly string[],

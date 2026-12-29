@@ -7,9 +7,15 @@ import {
   type verifier,
 } from "../../src/hosts/access.ts";
 import { Scope as Destination } from "../../src/hosts/diagnostic-contract.ts";
+import { Comparison, selectedPin } from "../../src/hosts/hosted-change.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { verified } from "../../src/hosts/preview-receipt.ts";
-import { Bundle } from "../../src/hosts/release.ts";
+import {
+  Bundle,
+  type Command,
+  Report as PreviewReport,
+  submissionDigest,
+} from "../../src/hosts/release.ts";
 import {
   CandidatePin,
   ChangeScope,
@@ -384,7 +390,14 @@ export const loadExternal = Effect.fn("handover.loadExternal")(function* (
   host: Host,
   request: Request,
 ) {
-  const session = yield* authorize(host, request);
+  return yield* readPassing(storage, host, yield* authorize(host, request));
+});
+
+const readPassing = Effect.fnUntraced(function* (
+  storage: Reader,
+  host: Host,
+  session: Session,
+) {
   const report = yield* completed(host, session);
   if (report.result !== "passed") return yield* mismatch();
   const { bundle } = yield* archive(
@@ -394,4 +407,70 @@ export const loadExternal = Effect.fn("handover.loadExternal")(function* (
   );
   if (!bundle) return yield* unavailable();
   return { report, bundle, extraBuilds: 0 } as const;
+});
+
+// The host reads the current Change independently of both the producer
+// and its attestation. This prepares a private command for a separate
+// publisher. Never return the bytes or publisher authority to the producer.
+export const prepareExternalPreview = Effect.fn(
+  "handover.prepareExternalPreview",
+)(function* (
+  storage: Reader,
+  host: Host & {
+    readonly comparison: Effect.Effect<unknown, IntakeError>;
+  },
+  request: Request,
+) {
+  const session = yield* authorize(host, request);
+  const read = host.comparison.pipe(
+    Effect.flatMap((raw) =>
+      Schema.decodeUnknownEffect(Comparison)(raw, {
+        onExcessProperty: "error",
+      }),
+    ),
+    Effect.mapError(() => IntakeError.make({ reason: "unavailable" })),
+  );
+  const before = yield* read;
+  const { pin } = session.binding.inputs;
+  const selected = selectedPin(before, pin.candidateId);
+  if (
+    !selected ||
+    !samePin(selected, pin) ||
+    before.selection?.by === session.actor.principal ||
+    before.candidates.some(
+      (row) =>
+        row.pin.candidateId === pin.candidateId &&
+        row.approval?.by === session.actor.principal,
+    )
+  )
+    return yield* conflict();
+  const { report, bundle, extraBuilds } = yield* readPassing(
+    storage,
+    host,
+    session,
+  );
+  const current = yield* read;
+  if (!Schema.toEquivalence(Comparison)(before, current))
+    return yield* conflict();
+  const preview = yield* Schema.decodeEffect(PreviewReport)({
+    changeId: pin.changeId,
+    version: pin.version,
+    proposalDigest: pin.proposalDigest,
+    root: pin.root,
+    head: pin.revision,
+  }).pipe(Effect.mapError(mismatch));
+  yield* Effect.try({ try: session.current, catch: denied });
+  return {
+    report,
+    preview,
+    extraBuilds,
+    sequence: current.sequence,
+    review: current.review,
+    command: {
+      action: "preview",
+      artifactDigest: report.artifactDigest,
+      submission: submissionDigest(preview),
+      ...bundle,
+    } satisfies typeof Command.Type,
+  } as const;
 });

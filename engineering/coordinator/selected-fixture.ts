@@ -36,7 +36,7 @@ export const success = Effect.fnUntraced(function* (response: Response) {
 
 export type Keys = Effect.Success<ReturnType<typeof identities>>;
 
-const issueProof = Effect.fnUntraced(function* (
+export const choosePreview = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Keys,
 ) {
@@ -125,6 +125,16 @@ const issueProof = Effect.fnUntraced(function* (
     action: "select",
     reason: "Choose guide",
   });
+  return { access, worker, env, request, call, change, chosen, decide, sync };
+});
+const issueProof = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  keys: Keys,
+) {
+  const { access, worker, env, request, call, change, chosen, decide, sync } =
+    yield* choosePreview(host, keys);
+  const { proposal, proposalDigest } = chosen;
+  const { changeId } = proposal;
   const report = yield* Schema.decodeEffect(Report)({
     changeId,
     version: proposal.version,
