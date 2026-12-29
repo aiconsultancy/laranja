@@ -21,6 +21,7 @@ import { commandKey, JournalEntry, journalKey } from "./journal.ts";
 import { checkWriter, hasImport, type TrustedBindings } from "./migration.ts";
 import { decide } from "./worker.ts";
 
+export const directHold = "recovery:direct-hold";
 export const currentFolder = "direct:current";
 export const retainedFolder = "direct:reservation";
 const verify = verifier();
@@ -129,6 +130,7 @@ function isolated(kv: SyncKvStorage) {
     samePointer(original.value, initialState) &&
     kv.get("appliedAt") === undefined &&
     kv.get(recoveryHoldKey) === undefined &&
+    kv.get(directHold) === undefined &&
     currentHandover(kv) === null &&
     !hasImport(kv) &&
     kv.get("dispatch") === false &&

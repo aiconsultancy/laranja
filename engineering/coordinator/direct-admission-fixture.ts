@@ -6,6 +6,7 @@ import { initialState } from "../../src/release/index.ts";
 import { controlRecord, deny } from "./authority.ts";
 import {
   admitDirect,
+  directHold,
   currentFolder,
   installFolder,
   retainedFolder,
@@ -79,7 +80,9 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       approval: row(2),
       dispatch: kv.get("dispatch"),
       applied: kv.get("applied"),
-      held: kv.get(recoveryHoldKey) !== undefined,
+      held:
+        kv.get(recoveryHoldKey) !== undefined ||
+        kv.get(directHold) !== undefined,
     });
   }
   if (
@@ -95,6 +98,10 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     "state",
     "dispatch",
     "order:1",
+    "order:2",
+    currentFolder,
+    recoveryHoldKey,
+    directHold,
     "admit:ship",
     "Approve:ship",
   ].find((key) => request.url === "https://fixture.invalid/drop/" + key);
@@ -219,7 +226,12 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
           ? Effect.void
           : Effect.fail(deny(409));
       case "Hold":
-        return Effect.sync(() => kv.put(recoveryHoldKey, { damaged: true }));
+        return Effect.sync(() =>
+          storage.transactionSync(() => {
+            kv.put(recoveryHoldKey, { damaged: true });
+            kv.put(directHold, true);
+          }),
+        );
       case undefined:
         return Effect.void;
     }

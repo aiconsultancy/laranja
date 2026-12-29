@@ -733,6 +733,10 @@ for (const key of [
   "original",
   "dispatch",
   "order:1",
+  "order:2",
+  "direct:current",
+  "recovery:hold",
+  "recovery:direct-hold",
   "admit:ship",
   "Approve:ship",
 ])
@@ -749,7 +753,10 @@ for (const key of [
         const { reserve, approve } = yield* commands(next);
         if (key.includes(":")) {
           expect((yield* send(owner, reserve)).status).toBe(200);
-          expect((yield* send(reviewer, approve)).status).toBe(200);
+          if (key.startsWith("recovery:")) {
+            yield* install(next, { _tag: "Hold" });
+            expect((yield* send(reviewer, approve)).status).toBe(409);
+          } else expect((yield* send(reviewer, approve)).status).toBe(200);
         }
         const loss = yield* runtime.request(
           scope,
