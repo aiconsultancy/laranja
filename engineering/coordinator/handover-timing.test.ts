@@ -446,6 +446,21 @@ test(
         const { action } = row.input;
         if (action._tag !== "Rollback")
           return yield* Effect.die("Missing rollback");
+        yield* inspect(
+          site,
+          active,
+          {
+            ...storage,
+            ["recovery:resume-rollback:" + first.operation]: {
+              target: first,
+              original: "user:someone-else",
+              operator: "user:replacement",
+              recordedAt: observedAt,
+              authority: row.authority,
+            },
+          },
+          409,
+        );
         const proof = { ...action.proof, generation: site.first.generation };
         const changed = {
           ...row,
@@ -828,4 +843,58 @@ test(
       }),
     ),
   30_000,
+);
+
+test(
+  "a superseded cancellation after settlement still requires unexpired authority",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const observedAt = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: live,
+          healthy: true,
+          observedAt,
+        });
+        yield* send(observer, "Observe", live);
+        const { target } = yield* access(
+          host,
+          keys,
+          Generation.make(live.generation),
+          Target.fields.operation.make("early"),
+        );
+        yield* send(operator, "Request", target);
+        yield* send(operator, "Cancel", target);
+        const successor = {
+          ...target,
+          operation: Target.fields.operation.make("later"),
+        };
+        yield* send(operator, "Request", successor);
+        for (const cancelled of [false, true]) {
+          if (cancelled) yield* send(operator, "Cancel", successor);
+          const { storage } = yield* site.snapshot;
+          for (const key of ["admit:early", "Cancel:early"]) {
+            const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+              storage[key],
+            );
+            yield* inspect(
+              site,
+              active,
+              {
+                ...storage,
+                [key]: {
+                  ...row,
+                  authority: { ...row.authority, expires: observedAt },
+                },
+              },
+              409,
+            );
+          }
+          yield* inspect(site, active, storage, 200);
+        }
+      }),
+    ),
+  30000,
 );

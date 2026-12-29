@@ -19,6 +19,7 @@ import {
   executionEntry,
   JournalEntry,
   journalKey,
+  policyHistory,
   reconcileKey,
   RecoveryReceipt,
   rollbackRecovery,
@@ -738,7 +739,11 @@ export function journalChronology(
   activatedAfter: number,
   applied: typeof Target.Type,
   appliedAt: unknown,
+  now: number,
+  currentVersion: PolicyUse["policyVersion"],
 ) {
+  const policies = policyHistory(currentVersion);
+  let requested: PolicyUse["policyVersion"] | undefined;
   // A refresh may follow the next Start but must precede dispatch.
   // Distinguish the earliest next admission from the earliest next switch.
   let settledAfter = activatedAfter;
@@ -751,8 +756,16 @@ export function journalChronology(
       authority.delegation?.expires ?? Infinity,
     );
     if (until <= settledAfter) return false;
+    if (action._tag !== "Observe" && !policies.record(authority.policyVersion))
+      return false;
+    if (
+      (action._tag === "Approve" || action._tag === "Start") &&
+      requested !== authority.policyVersion
+    )
+      return false;
     switch (action._tag) {
       case "Request":
+        requested = authority.policyVersion;
         promotionUntil = until;
         break;
       case "Approve":
@@ -762,7 +775,8 @@ export function journalChronology(
         // Dispatch rechecked all three original grants.
         if (
           generation < applied.generation &&
-          Math.min(promotionUntil, until) <= appliedAfter
+          (Math.min(promotionUntil, until) <= appliedAfter ||
+            !policies.dispatched())
         )
           return false;
         break;
@@ -772,6 +786,8 @@ export function journalChronology(
         if (recovery === null) return false;
         if (recovery) {
           if (
+            recovery.original !== input.actor ||
+            !policies.record(recovery.authority.policyVersion) ||
             recovery.recordedAt < settledAfter ||
             recovery.recordedAt >= recovery.authority.expires
           )
@@ -781,20 +797,23 @@ export function journalChronology(
         break;
       }
       case "Observe": {
-        // The last target uses its exact acknowledgement below.
-        if (generation === applied.generation) break;
         if (!Schema.is(Schema.Natural)(appliedAt)) return false;
+        const latest = generation === applied.generation;
+        const lower = latest ? appliedAt : appliedAfter;
+        const upper = latest ? now : appliedAt;
         const target = { scope, operation, plan, generation };
-        const reconciled = reconciliation(kv, target, appliedAfter, appliedAt);
+        const reconciled = reconciliation(kv, target, lower, upper);
         if (!reconciled) return false;
-        const times = observationTimes(
-          kv,
-          target,
-          appliedAfter,
-          reconciled,
-          appliedAt,
-        );
-        if (!times) return false;
+        for (const step of reconciled.steps)
+          if (!policies.record(step.policyVersion)) return false;
+        const times = observationTimes(kv, target, lower, reconciled, upper);
+        if (
+          !times ||
+          !policies.record(authority.policyVersion) ||
+          !policies.dispatched() ||
+          !policies.refreshed(times.latest.authority.policyVersion)
+        )
+          return false;
         settledAfter = times.settledAfter;
         appliedAfter = times.restoreAfter;
         break;

@@ -770,6 +770,12 @@ test.each([false, true])(
         expect(refused.status).toBe(409);
         expect(yield* Effect.promise(() => refused.text())).toBe("");
         expect(yield* site.snapshot).toEqual(initial);
+        yield* site.loadSnapshot({
+          ...storage,
+          applied: { ...target, generation: target.generation + 1 },
+          appliedAt: yield* Clock.currentTimeMillis,
+        });
+        expect((yield* site.readReceipt(operator, active)).status).toBe(409);
       }),
     ),
   30_000,

@@ -287,7 +287,7 @@ function switchTimes(
     state,
     applied,
     stages,
-    journalChronology(kv, activatedAfter, applied, since),
+    journalChronology(kv, activatedAfter, applied, since, now, policyVersion),
   );
   if (
     !journal ||

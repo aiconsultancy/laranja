@@ -410,16 +410,16 @@ the same release model, comparing each position and reply, the count, the
 applied target and the final snapshot. Missing, duplicate or unindexed
 decisions prevent a successful read. Earlier acknowledgement times were
 overwritten. The reader checks the remaining time bounds on both successful
-and failed switches. Settlement must precede the next admission. A refresh
+and failed switches. Settlement must precede the next admission, including later cancelled attempts. A retained takeover must name the actual rollback operator. A policy displaced during a refresh cannot return to authorise promotion dispatch. A refresh
 can follow the next Start but must precede the next dispatch. These checks
 allow events in the same millisecond. If the last decision is Cancel, the
 signed Request, any approval and the Admin cancellation must fit between
 Activate and any Restore. The Admin may have cancelled under a replacement
 policy. Structural replay does not recheck every older grant, authenticate
-archived bytes or detect a wholesale replacement with consistent history.
+archived bytes or detect a wholesale replacement with consistent history. The reader checks auxiliary records attached to relevant switches. It does not inventory every unrelated storage key.
 
 Work grows linearly with retained rows. Inspection reads keys in fixed pages,
-retains one binding per distinct proof and tracks cancelled operation IDs
+retains each distinct policy version, one binding per distinct proof and tracks cancelled operation IDs
 until the generation advances. The 64-row projection limit does not truncate inspection. Measure the longest
 history and maximum cancellations per generation against the host budget
 before using this synchronous check on a live coordinator.
