@@ -222,7 +222,7 @@ const readAttempt = Effect.fn("pipeline.read")(
 
 // A cancelled reader must release its own pending verifier or source work.
 // Keep the final synchronous check too, including for non-yielding lookups.
-export function readPipeline(
+export function checkedPipeline(
   db: DatabaseSync,
   host: PipelineHost,
   request: Request,
@@ -237,11 +237,16 @@ export function readPipeline(
   return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
     Effect.flatMap(({ outcome, current }) => {
       if (!current()) return Effect.fail(denied());
-      if (Exit.isSuccess(outcome)) return Effect.succeed(outcome.value);
+      if (Exit.isSuccess(outcome))
+        return Effect.succeed({ response: outcome.value, current });
       if (Exit.hasInterrupts(outcome) || Exit.hasDies(outcome))
         return Effect.fail(unavailable());
       return Effect.failCause(outcome.cause);
     }),
     Effect.catchDefect(() => Effect.fail(denied())),
   );
+}
+
+export function readPipeline(...args: Parameters<typeof checkedPipeline>) {
+  return checkedPipeline(...args).pipe(Effect.map(({ response }) => response));
 }

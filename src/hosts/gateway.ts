@@ -86,7 +86,13 @@ import {
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
 import type { ProjectSession } from "./project-operations.ts";
-import { projectPaths, projectRoute, projectSession } from "./project-route.ts";
+import {
+  type PipelineReader,
+  withPipeline,
+  projectPaths,
+  projectRoute,
+  projectSession,
+} from "./project-route.ts";
 import {
   evidenceCodec,
   offerPath,
@@ -582,14 +588,6 @@ const sources = Effect.fn("gateway.sources")(function* (
   );
   return result;
 });
-// Only the trusted, in-process host can attach a selected managed preview.
-// No HTTP parameter or deployment binding resolves a reader.
-export type PipelineReader = (
-  actor: Actor,
-  request: Request,
-  policy: () => string,
-) => ProjectSession["pipeline"];
-
 export function gatewayHandler(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = makeGithubSource(),
@@ -651,8 +649,8 @@ export function gatewayHandler(
     request: Request,
     actor: Actor,
     environment: ConnectedEnvironment,
-  ) => {
-    const session = projectSession(
+  ) =>
+    projectSession(
       env.STORE,
       actor,
       {
@@ -680,15 +678,12 @@ export function gatewayHandler(
         return view;
       }),
     );
-    const pipeline = preview?.(actor, request, () => env.ACCESS_POLICY);
-    return pipeline ? { ...session, pipeline } : session;
-  };
   const mcpRequest = (
     request: Request,
     env: Bindings,
     actor: Actor,
-    canImport: boolean,
     environment: ConnectedEnvironment,
+    project: ProjectSession | undefined,
   ) =>
     mcp(
       request,
@@ -702,7 +697,7 @@ export function gatewayHandler(
               environment?.runner,
             )
         : undefined,
-      canImport
+      canPublish(actor)
         ? (input) =>
             importPreview(env, input).pipe(
               Effect.map(({ receipt }) => receipt),
@@ -722,7 +717,7 @@ export function gatewayHandler(
       environment
         ? undefined
         : { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
-      actor.changeScope ? session(env, request, actor, environment) : undefined,
+      actor.changeScope ? project : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -867,7 +862,9 @@ export function gatewayHandler(
     env: Bindings,
     path: string,
   ) {
-    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    const policy = env.ACCESS_POLICY;
+    const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
+    const actor = yield* authorize(policy, request);
     const { principal, allowed } = actor;
     if (path === "/p/identity" && request.method === "GET") {
       const response = json({
@@ -891,17 +888,26 @@ export function gatewayHandler(
     const environment = yield* environmentBinding(env, request);
     if (path === "/p/environment")
       return yield* environmentDashboard(request, actor, environment);
-    if (projectPaths.includes(path))
-      return yield* projectRoute(
-        path,
-        request,
-        session(env, request, actor, environment),
-      );
-    const canImport = canPublish(actor);
     if (path === "/p/import")
-      return yield* importRequest(request, env, canImport);
-    if (path === "/p/mcp")
-      return yield* mcpRequest(request, env, actor, canImport, environment);
+      return yield* importRequest(request, env, canPublish(actor));
+    if (projectPaths.includes(path)) {
+      const { project, deliver } = withPipeline(
+        session(env, request, actor, environment),
+        preview,
+        request,
+        {
+          currentPolicy: () => env.ACCESS_POLICY,
+          policy,
+          assertion,
+          clock: yield* Clock.Clock,
+        },
+      );
+      const response =
+        path === "/p/mcp"
+          ? yield* mcpRequest(request, env, actor, environment, project)
+          : yield* projectRoute(path, request, project);
+      return deliver(response);
+    }
     if (path === "/p/" && request.method === "POST")
       return yield* submitSite(request, env, actor, environment);
     if (request.method !== "GET") return error(405);
@@ -940,7 +946,6 @@ export function gatewayHandler(
         "/p/import",
         "/p/runner",
         "/p/",
-        "/p/mcp",
         "/p/identity",
         "/p/receipts",
       ].includes(path)

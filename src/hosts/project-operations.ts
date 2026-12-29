@@ -46,7 +46,9 @@ export interface ProjectSession {
   readonly environment?: EnvironmentSession;
   // A single trusted preview, already scoped to this request. The operator
   // checks destination and history permissions again at delivery.
-  readonly pipeline?: Effect.Effect<typeof ManagedTestHistory.Type, Response>;
+  readonly pipeline?: () =>
+    | Effect.Effect<typeof ManagedTestHistory.Type, Response>
+    | undefined;
   readonly config: ReturnType<typeof projectConfig>;
   readonly evidence: ReturnType<typeof observation>;
   readonly outcomes: ReturnType<typeof outcomeRecords>;
@@ -195,8 +197,9 @@ const PipelineQuery = Schema.Record(Schema.String, Schema.Never);
 const sameScope = Schema.toEquivalence(ManagedTestHistory.fields.scope);
 const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {
   const { changeScope } = session.actor;
-  if (!session.pipeline || !changeScope) return yield* Effect.fail(reject(403));
-  const history = yield* session.pipeline;
+  const read = session.pipeline?.();
+  if (!read || !changeScope) return yield* Effect.fail(reject(403));
+  const history = yield* read;
   if (!sameScope(changeScope, history.scope))
     return yield* Effect.fail(reject(403));
   return history;
@@ -209,7 +212,7 @@ export const operations = [
       cli: { words: ["pipeline", "get"] },
       description:
         "Read the selected preview service’s managed test history. Check the origin revision and preview readiness separately.",
-      allowed: (s) => !!s.pipeline && !!s.actor.changeScope && read(s),
+      allowed: (s) => !!s.actor.changeScope && read(s) && !!s.pipeline?.(),
       readOnlyHint: true,
     },
     PipelineQuery,

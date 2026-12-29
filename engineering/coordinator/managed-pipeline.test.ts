@@ -622,11 +622,21 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     const { db, reader, signed, host, run } = yield* fixture;
     const env = {
       ...site().env,
-      ACCESS_POLICY: JSON.stringify(binding.policy),
+      ACCESS_POLICY: yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(binding.policy),
     };
     let allowed = true;
+    let eligible = true;
     const selected = pipelineReader(db, {
       ...host,
+      reader(who) {
+        const source = host.reader(who);
+        return {
+          ...source,
+          eligible: (setup, entry) => eligible && source.eligible(setup, entry),
+        };
+      },
       canDiscloseHistory: (who, destination) =>
         allowed && host.canDiscloseHistory(who, destination),
     });
@@ -634,9 +644,11 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     const post = Effect.fnUntraced(function* (
       token: string,
       payload: unknown,
-      worker = app,
+      worker: ReturnType<typeof gateway> = app,
     ) {
-      const body = JSON.stringify(payload);
+      const body = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(payload);
       const input = new Request(origin + "/p/mcp", {
         method: "POST",
         body,
@@ -650,6 +662,10 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
         worker.fetch(input, env),
       );
       expect(reply.headers.get("Cache-Control")).toContain("no-store");
+      if (reply.status === 403) {
+        expect(yield* Effect.promise(() => reply.text())).toBe("");
+        return reply.status;
+      }
       return yield* Effect.promise<unknown>(() => reply.json());
     });
     const name = "get_pipeline";
@@ -660,7 +676,9 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       method: "tools/call",
       params: { name, arguments: {} },
     };
-    const tools = Effect.fnUntraced(function* (worker = app) {
+    const tools = Effect.fnUntraced(function* (
+      worker: ReturnType<typeof gateway> = app,
+    ) {
       const reply = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
           result: Schema.Struct({
@@ -673,18 +691,20 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* tools()).toContain(name);
     expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
     const endpoint = Object.assign(
-      async (url: unknown, init?: RequestInit) => {
+      (url: unknown, init?: RequestInit) => {
         const request = new Request(String(url), init);
         expect(request.url).toBe(origin + "/p/project");
         expect(request.headers.get("Cookie")).toBe(
           "CF_Authorization=" + reader,
         );
         request.headers.set("Cf-Access-Jwt-Assertion", reader);
-        request.headers.set(
-          "Content-Length",
-          String((await request.clone().arrayBuffer()).byteLength),
-        );
-        return app.fetch(request, env);
+        return request
+          .clone()
+          .arrayBuffer()
+          .then((bytes) => {
+            request.headers.set("Content-Length", String(bytes.byteLength));
+            return app.fetch(request, env);
+          });
       },
       { preconnect: fetch.preconnect },
     );
@@ -701,14 +721,15 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
           },
         }),
       ),
+      // Pinned Effect HTTP test transport, as in selected.test.ts.
+      // oxlint-disable-next-line effecttsgo/unstable-api-usage
       Effect.provideService(FetchHttpClient.Fetch, endpoint),
-      Effect.provide(
-        ConfigProvider.layer(
-          ConfigProvider.fromUnknown({
-            LARANJA_ACCESS_JWT: reader,
-            LARANJA_ORIGIN: origin,
-          }),
-        ),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          LARANJA_ACCESS_JWT: reader,
+          LARANJA_ORIGIN: origin,
+        }),
       ),
     );
     yield* cli;
@@ -737,6 +758,61 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(yield* signed("owner"), rpc)).toMatchObject({
       error: { code: -32003 },
     });
+    // Lose just this attempt after the signed result is decoded. The
+    // gateway must still withhold the finished MCP envelope.
+    const revoked = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      if (!access) return;
+      return {
+        ...access,
+        read: access.read.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              eligible = false;
+            }),
+          ),
+        ),
+      };
+    });
+    expect(yield* post(reader, rpc, revoked)).toBe(403);
+    expect(eligible).toBe(false);
+    eligible = true;
+    const other = gateway(
+      trackedAccess,
+      undefined,
+      pipelineReader(db, {
+        ...host,
+        current: () => ({
+          ...binding,
+          destination: {
+            ...binding.destination,
+            origin: "https://other.example.org",
+          },
+        }),
+      }),
+    );
+    expect(yield* tools(other)).not.toContain(name);
+    expect(yield* post(reader, rpc, other)).toMatchObject({
+      error: { code: -32003 },
+    });
+    let inspected = false;
+    const unrelated = gateway(trackedAccess, undefined, () => {
+      inspected = true;
+      throw new Error("private");
+    });
+    expect(
+      yield* post(
+        reader,
+        {
+          ...rpc,
+          params: { name: "get_project_config_schema", arguments: {} },
+        },
+        unrelated,
+      ),
+    ).toHaveProperty("result");
+    expect(inspected).toBe(false);
+    expect(yield* tools(unrelated)).not.toContain(name);
+    expect(inspected).toBe(true);
     allowed = false;
     expect(yield* tools()).not.toContain(name);
     expect(yield* post(reader, rpc)).toMatchObject({ error: { code: -32003 } });

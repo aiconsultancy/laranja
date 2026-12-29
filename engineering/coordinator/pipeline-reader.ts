@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import { Clock, Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { Policy } from "../../src/hosts/access.ts";
-import type { PipelineReader } from "../../src/hosts/gateway.ts";
 import { ManagedTestHistory } from "../../src/hosts/managed-run-contract.ts";
+import type { PipelineReader } from "../../src/hosts/project-route.ts";
 import { ChangeScope } from "../../src/preview-plan/index.ts";
-import { PipelineBinding, readPipeline } from "./managed-pipeline.ts";
+import { PipelineBinding, checkedPipeline } from "./managed-pipeline.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const binding = Schema.decodeUnknownOption(PipelineBinding, strict);
@@ -22,9 +22,9 @@ const denied = () =>
 // cookie, body or arbitrary headers to a selected service.
 export function pipelineReader(
   db: DatabaseSync,
-  host: Parameters<typeof readPipeline>[1],
+  host: Parameters<typeof checkedPipeline>[1],
 ): PipelineReader {
-  return (actor, request, currentPolicy) => {
+  return (actor, request, currentPolicy, clock) => {
     const endpoint = actor.requestOrigin;
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (
@@ -47,7 +47,10 @@ export function pipelineReader(
       expected.audience !== actor.audience
     )
       return;
+    let allowed = () => true;
+    const start = clock.currentTimeMillisUnsafe();
     const permitted = () =>
+      request.headers.get("Cf-Access-Jwt-Assertion") === token &&
       !request.signal.aborted &&
       Option.exists(policy(currentPolicy()), (live) =>
         samePolicy(expected, live),
@@ -57,35 +60,51 @@ export function pipelineReader(
       Option.exists(binding(host.current()), (live) =>
         sameBinding(saved.value, live),
       );
-    if (!permitted()) return;
-    return Effect.gen(function* () {
-      const clock = yield* Clock.Clock;
-      const start = clock.currentTimeMillisUnsafe();
-      if (!permitted() || !actor.sessionActiveAt(start))
-        return yield* Effect.fail(denied());
+    const current = () => {
+      if (!permitted() || !allowed()) return false;
+      const now = clock.currentTimeMillisUnsafe();
+      return (
+        now >= start &&
+        actor.sessionActiveAt(start) &&
+        actor.sessionActiveAt(now) &&
+        !request.signal.aborted
+      );
+    };
+    if (!current()) return;
+    const read = Effect.gen(function* () {
+      if (!current()) return yield* Effect.fail(denied());
       const query = new Request(endpoint + "/pipeline", {
         headers: { "Cf-Access-Jwt-Assertion": token },
         signal: request.signal,
       });
       const result = yield* Effect.result(
-        readPipeline(db, host, query).pipe(
-          Effect.flatMap((response) =>
-            Effect.tryPromise(() => response.json()),
-          ),
+        checkedPipeline(
+          db,
+          {
+            ...host,
+            permitted: (who, destination) =>
+              who === actor.principal &&
+              permitted() &&
+              host.permitted(who, destination),
+          },
+          query,
+        ).pipe(
+          Effect.flatMap(({ response, current }) => {
+            allowed = current;
+            return Effect.tryPromise({
+              try: () => response.json(),
+              catch: denied,
+            });
+          }),
           Effect.flatMap((data) =>
             Schema.decodeUnknownEffect(ManagedTestHistory)(data, strict),
           ),
         ),
       );
-      if (!permitted()) return yield* Effect.fail(denied());
-      const now = clock.currentTimeMillisUnsafe();
-      if (
-        now < start ||
-        !actor.sessionActiveAt(now) ||
-        result._tag === "Failure"
-      )
+      if (!current() || result._tag === "Failure")
         return yield* Effect.fail(denied());
       return result.success;
     }).pipe(Effect.catchDefect(() => Effect.fail(denied())));
+    return { read, current };
   };
 }

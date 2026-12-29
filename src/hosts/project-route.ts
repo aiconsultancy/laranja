@@ -1,4 +1,4 @@
-import { DateTime, Effect, Schema } from "effect";
+import { type Clock, DateTime, Effect, Schema } from "effect";
 
 import { outcomePath, outcomeUrl } from "./dashboard-outcome.ts";
 import {
@@ -38,6 +38,7 @@ const error = (status: number) => new Response(null, { status, headers });
 const redirect = (Location: string) =>
   new Response(null, { status: 303, headers: { ...headers, Location } });
 export const projectPaths = [
+  "/p/mcp",
   "/p/project",
   "/p/settings",
   "/p/events",
@@ -67,6 +68,66 @@ const currentOutcome = Effect.fn("project.currentOutcome")(function* (
 type DashboardSession = ProjectSession & {
   readonly currentOutcome: ReturnType<typeof currentOutcome>;
 };
+
+// Only the trusted, in-process host can attach a selected managed preview.
+// No HTTP parameter or deployment binding resolves a reader.
+export type PipelineReader = (
+  actor: ProjectSession["actor"],
+  request: Request,
+  policy: () => string,
+  clock: Clock.Clock,
+) =>
+  | {
+      readonly read: NonNullable<
+        ReturnType<NonNullable<ProjectSession["pipeline"]>>
+      >;
+      readonly current: () => boolean;
+    }
+  | undefined;
+
+// Delay private binding access until tool discovery or this read. The
+// final check runs after the project or MCP response has been encoded.
+export function withPipeline(
+  base: DashboardSession,
+  preview: PipelineReader | undefined,
+  request: Request,
+  {
+    currentPolicy,
+    policy,
+    assertion,
+    clock,
+  }: {
+    currentPolicy: () => string;
+    policy: string;
+    assertion: string | null;
+    clock: Clock.Clock;
+  },
+) {
+  let selected: ReturnType<PipelineReader>;
+  const unchanged = () =>
+    policy === currentPolicy() &&
+    assertion === request.headers.get("Cf-Access-Jwt-Assertion");
+  const pipeline = () => {
+    try {
+      if (!preview || !unchanged()) return;
+      selected ??= preview(base.actor, request, currentPolicy, clock);
+      return selected?.read;
+    } catch {
+      return;
+    }
+  };
+  return {
+    project: preview ? { ...base, pipeline } : base,
+    deliver: (response: Response) => {
+      if (!selected) return response;
+      try {
+        return selected.current() && unchanged() ? response : error(403);
+      } catch {
+        return error(403);
+      }
+    },
+  };
+}
 
 export function projectSession(
   store: Store,
