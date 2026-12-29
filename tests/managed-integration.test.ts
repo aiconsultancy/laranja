@@ -131,6 +131,16 @@ test("an unrelated service, different selection or stale approval cannot substit
       )).phase,
     ).toBe("grant");
     expect(reads).toBe(2);
+    expect(
+      (yield* Effect.flip(
+        planIntegratedTest({
+          ...host,
+          authorized: () => {
+            throw new Error("operator unavailable");
+          },
+        }),
+      )).phase,
+    ).toBe("grant");
     for (const phase of [1, 2, 3]) {
       let checks = 0;
       expect(
@@ -211,24 +221,32 @@ test.each(["passed", "failed"] as const)(
       const sameSetup = Schema.toEquivalence(ManagedTestSetup);
       const approved =
         yield* Schema.decodeUnknownEffect(ManagedTestSetup)(next);
+      const original = yield* Schema.decodeEffect(ManagedTestSetup)(preview);
       for (const expected of ["reused", "reserved", "waiting"] as const) {
         const changed = expected !== "reused";
         const files = changed ? { ...web, "bun.lock": script } : web;
         const sourceRead: Host["read"] = (input) =>
           trees(input.source.ref === source.ref ? files : web)(input);
+        let previewAllowed = true;
+        let mapped = true;
+        const currentPair = () => previewAllowed && mapped;
         const selection = yield* planIntegratedTest({
-          ...host,
+          authorized: (pair) =>
+            currentPair() &&
+            sameSetup(original, pair.preview) &&
+            sameSetup(approved, pair.integrated),
           current: Effect.succeed({ preview, integrated: next }),
           read: sourceRead,
         });
         if (selection.status === "held")
           return yield* Effect.die("Test was not planned");
         expect(selection.status).toBe(changed ? "replan" : "matching-inputs");
-        const reserve = (current: unknown) =>
-          reserveManagedTest(db, {
+        const reserve = (current: unknown, store = db) =>
+          reserveManagedTest(store, {
             current: Effect.succeed(current),
             read: sourceRead,
             eligible: (selected, entry) =>
+              currentPair() &&
               sameSetup(approved, selected) &&
               entry.run.key.fingerprint === selection.next.fingerprint &&
               (changed
@@ -237,7 +255,26 @@ test.each(["passed", "failed"] as const)(
                   entry.run.id === run.id &&
                   entry.result.result === outcome),
           });
+        previewAllowed = false;
+        expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
+        previewAllowed = true;
+        mapped = false;
+        expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
+        mapped = true;
         if (!changed) {
+          const missing = yield* open(yield* database);
+          expect((yield* Effect.flip(reserve(next, missing))).phase).toBe(
+            "grant",
+          );
+          expect(
+            missing.prepare("SELECT fingerprint FROM managed_tests").all(),
+          ).toHaveLength(0);
+          expect((yield* reserveManagedTest(missing, writer)).status).toBe(
+            "reserved",
+          );
+          expect((yield* Effect.flip(reserve(next, missing))).phase).toBe(
+            "grant",
+          );
           expect(
             (yield* Effect.flip(
               reserve({
