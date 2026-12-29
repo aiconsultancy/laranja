@@ -1,0 +1,197 @@
+import { DateTime, Effect, Option, Schema } from "effect";
+
+import { PlanError } from "../preview-plan/index.ts";
+import { hash } from "./import-site.ts";
+
+// File output of the Playwright 1.59.1 JSON reporter. Only a single,
+// unsharded project and one ordinary attempt per spec are supported.
+const metadata = [Schema.Record(Schema.String, Schema.Unknown)] as const;
+const Project = Schema.StructWithRest(
+  Schema.Struct({
+    id: Schema.String,
+    name: Schema.String,
+    repeatEach: Schema.Literal(1),
+    retries: Schema.Literal(0),
+  }),
+  metadata,
+);
+const startTime = Schema.String.check(
+  Schema.makeFilter((value) => {
+    const utc = DateTime.make(value);
+    return Option.isSome(utc) && DateTime.formatIso(utc.value) === value;
+  }),
+);
+const Report = Schema.Struct({
+  config: Schema.StructWithRest(
+    Schema.Struct({
+      version: Schema.Literal("1.59.1"),
+      reporter: Schema.Tuple([Schema.Tuple([Schema.Literal("json")])]),
+      shard: Schema.Null,
+      projects: Schema.Tuple([Project]),
+    }),
+    metadata,
+  ),
+  suites: Schema.NonEmptyArray(Schema.Unknown),
+  errors: Schema.Tuple([]),
+  stats: Schema.Struct({
+    startTime,
+    duration: Schema.Number.check(
+      Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+    ),
+    expected: Schema.Natural,
+    unexpected: Schema.Natural,
+    skipped: Schema.Literal(0),
+    flaky: Schema.Literal(0),
+  }),
+});
+const error = Schema.StructWithRest(
+  Schema.Struct({ message: Schema.NonEmptyString }),
+  metadata,
+);
+const opaque = Schema.Array(Schema.Unknown);
+const Attempt = Schema.Struct({
+  workerIndex: Schema.Natural,
+  parallelIndex: Schema.Natural,
+  status: Schema.Literals(["passed", "failed"]),
+  duration: Schema.Natural,
+  error: Schema.optionalKey(error),
+  errorLocation: Schema.optionalKey(Schema.Unknown),
+  errors: Schema.Array(error),
+  stdout: opaque,
+  stderr: opaque,
+  retry: Schema.Literal(0),
+  startTime,
+  annotations: opaque,
+  attachments: opaque,
+});
+const Test = Schema.Struct({
+  timeout: Schema.Natural,
+  annotations: opaque,
+  expectedStatus: Schema.Literal("passed"),
+  projectId: Schema.String,
+  projectName: Schema.String,
+  results: Schema.Tuple([Attempt]),
+  status: Schema.Literals(["expected", "unexpected"]),
+});
+const location = {
+  title: Schema.NonEmptyString,
+  file: Schema.NonEmptyString,
+  line: Schema.Natural,
+  column: Schema.Natural,
+};
+const Spec = Schema.Struct({
+  ...location,
+  id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{20}-[a-f0-9]{20}$/)),
+  ok: Schema.Boolean,
+  tags: Schema.Array(Schema.String),
+  tests: Schema.Tuple([Test]),
+});
+const Suite = Schema.Struct({
+  ...location,
+  specs: Schema.Array(Spec),
+  suites: Schema.Unknown.pipe(Schema.NonEmptyArray, Schema.optionalKey),
+}).check(
+  Schema.makeFilter(
+    ({ specs, suites }) => specs.length > 0 || suites !== undefined,
+  ),
+);
+export const PlaywrightReportDigest = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("PlaywrightReportDigest"));
+const strict = { onExcessProperty: "error" } as const;
+const suite = Schema.decodeUnknownOption(Suite, strict);
+const report = Schema.decodeUnknownOption(Report, strict);
+const json = Schema.fromJsonString(Schema.Unknown, { space: 2 });
+const read = Schema.decodeOption(json);
+const write = Schema.encodeOption(json);
+const invalid = () => PlanError.make({ phase: "evidence" });
+
+// Bound even unconsumed metadata before re-encoding with indentation.
+function shallow(value: unknown, depth = 0): boolean {
+  if (typeof value !== "object" || value === null) return true;
+  return (
+    depth < 32 &&
+    Object.values(value).every((child) => shallow(child, depth + 1))
+  );
+}
+
+function agrees(
+  spec: typeof Spec.Type,
+  project: typeof Project.Type,
+  duration: number,
+) {
+  const [test] = spec.tests;
+  const [attempt] = test.results;
+  const passed = attempt.status === "passed";
+  return (
+    test.projectId === project.id &&
+    test.projectName === project.name &&
+    passed === spec.ok &&
+    passed === (test.status === "expected") &&
+    passed === (attempt.error === undefined) &&
+    passed === (attempt.errors.length === 0) &&
+    (!passed || attempt.errorLocation === undefined) &&
+    attempt.duration <= Math.ceil(duration)
+  );
+}
+
+function corroborates(
+  { config, suites, stats }: typeof Report.Type,
+  code: 0 | 1,
+  durationMs: number,
+) {
+  const [project] = config.projects;
+  const seen = new Set<string>();
+  const pending = [...suites];
+  let failures = 0;
+  while (pending.length) {
+    const next = suite(pending.pop());
+    if (Option.isNone(next)) return false;
+    const { specs, suites: nested } = next.value;
+    if (nested) pending.push(...nested);
+    for (const spec of specs) {
+      if (
+        seen.size >= 256 ||
+        seen.has(spec.id) ||
+        !agrees(spec, project, stats.duration)
+      )
+        return false;
+      seen.add(spec.id);
+      if (!spec.ok) failures++;
+    }
+  }
+  return (
+    seen.size > 0 &&
+    stats.duration <= durationMs &&
+    stats.expected === seen.size - failures &&
+    stats.unexpected === failures &&
+    code === (failures ? 1 : 0)
+  );
+}
+
+// A single immutable UTF-8 snapshot drives both parsing and authentication.
+// Match the reporter's file encoding before projecting away any metadata.
+// Duplicate keys, noncanonical numbers and a leading BOM cannot disappear.
+export const checkPlaywright = Effect.fnUntraced(function* (
+  bytes: Uint8Array,
+  code: 0 | 1,
+  durationMs: number,
+) {
+  if (!bytes.byteLength || bytes.byteLength > 262144) return yield* invalid();
+  const text = yield* Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    catch: invalid,
+  });
+  const raw = read(text);
+  if (
+    Option.isNone(raw) ||
+    !shallow(raw.value) ||
+    Option.getOrUndefined(write(raw.value)) !== text
+  )
+    return yield* invalid();
+  const parsed = report(raw.value);
+  if (Option.isNone(parsed) || !corroborates(parsed.value, code, durationMs))
+    return yield* invalid();
+  return PlaywrightReportDigest.make(hash(text));
+});

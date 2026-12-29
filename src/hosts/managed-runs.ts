@@ -3,7 +3,15 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { Effect, Option, Schema } from "effect";
 
-import { CandidatePin, PlanError } from "../preview-plan/index.ts";
+import {
+  CandidatePin,
+  ManagedCatalog,
+  PlanError,
+} from "../preview-plan/index.ts";
+import {
+  checkPlaywright,
+  PlaywrightReportDigest,
+} from "./managed-playwright.ts";
 import {
   ManagedExecution,
   type ManagedTestHost,
@@ -30,6 +38,21 @@ export const ManagedCommandExit = Schema.Struct({
   exitCode: Schema.Literals([0, 1]),
   durationMs: ManagedTestResult.fields.durationMs,
 });
+const path =
+  ManagedCatalog.fields.test.fields.approved.value.fields.report.members[0].check(
+    Schema.isPattern(/\.json$/),
+  );
+const PlaywrightInput = Schema.Struct({
+  exit: ManagedCommandExit,
+  path,
+  bytes: Schema.Uint8Array,
+});
+export const ManagedPlaywrightEvidence = Schema.Struct({
+  exit: ManagedCommandExit,
+  path,
+  digest: PlaywrightReportDigest,
+});
+
 type CommandExit = typeof ManagedCommandExit.Type;
 type Run = typeof ManagedRun.Type;
 type Result = typeof ManagedTestResult.Type;
@@ -53,6 +76,12 @@ type CommandHost = Host & {
   readonly verified: (
     setup: typeof ManagedTestSetup.Type,
     exit: CommandExit,
+  ) => boolean;
+};
+type PlaywrightHost = Host & {
+  readonly verifiedReport: (
+    setup: typeof ManagedTestSetup.Type,
+    evidence: typeof ManagedPlaywrightEvidence.Type,
   ) => boolean;
 };
 const sameExecution = Schema.toEquivalence(ManagedExecution);
@@ -190,6 +219,33 @@ export const finishManagedCommand = Effect.fnUntraced(function* (
     input,
     strict,
   ).pipe(Effect.mapError(invalid));
+  return yield* finishExit(db, host, exit, null, (setup) =>
+    host.verified(setup, exit),
+  );
+});
+
+export const finishManagedPlaywright = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: PlaywrightHost,
+  input: unknown,
+) {
+  const { exit, path, bytes } = yield* Schema.decodeUnknownEffect(
+    PlaywrightInput,
+  )(input, strict).pipe(Effect.mapError(invalid));
+  const digest = yield* checkPlaywright(bytes, exit.exitCode, exit.durationMs);
+  const evidence = ManagedPlaywrightEvidence.make({ exit, path, digest });
+  return yield* finishExit(db, host, exit, path, (setup) =>
+    host.verifiedReport(setup, evidence),
+  );
+});
+
+function finishExit(
+  db: DatabaseSync,
+  host: Host,
+  exit: CommandExit,
+  report: typeof path.Type | null,
+  verified: (setup: typeof ManagedTestSetup.Type) => boolean,
+) {
   const { run, exitCode, durationMs } = exit;
   const result = ManagedTestResult.make({
     key: run.key,
@@ -197,13 +253,8 @@ export const finishManagedCommand = Effect.fnUntraced(function* (
     result: exitCode === 0 ? "passed" : "failed",
     durationMs,
   });
-  return yield* record(
-    db,
-    host,
-    { run, result },
-    { exit, verified: (setup, value) => host.verified(setup, value) },
-  );
-});
+  return record(db, host, { run, result }, { exit, report, verified });
+}
 
 const record = Effect.fnUntraced(function* (
   db: DatabaseSync,
@@ -211,14 +262,15 @@ const record = Effect.fnUntraced(function* (
   { run, result }: typeof Report.Type,
   command?: {
     readonly exit: CommandExit;
-    readonly verified: CommandHost["verified"];
+    readonly report: typeof path.Type | null;
+    readonly verified: (setup: typeof ManagedTestSetup.Type) => boolean;
   },
 ) {
   const planned = yield* prepareManagedTest(host);
   if (
     planned.status !== "needed" ||
     (command &&
-      (planned.report !== null ||
+      (planned.report !== command.report ||
         !planned.setup.execution ||
         !sameExecution(planned.setup.execution, command.exit.execution))) ||
     !samePin(run.pin, planned.setup.registration.pin) ||
@@ -234,7 +286,7 @@ const record = Effect.fnUntraced(function* (
     const before = encode({ run, result: null });
     const after = encode({ run, result });
     if (
-      (command && command.verified(planned.setup, command.exit) !== true) ||
+      (command && command.verified(planned.setup) !== true) ||
       host.eligible(planned.setup, { action: "finish", run, result }) !== true
     )
       return "denied";

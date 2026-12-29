@@ -1,8 +1,4 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 import { type Brand, Effect, Option, Schema } from "effect";
 
@@ -17,6 +13,7 @@ import {
 } from "../src/hosts/managed-runs.ts";
 import { pin, primary, common } from "./inputs-fixture.ts";
 import { setup, trees } from "./managed-fixture.ts";
+import { database, open } from "./managed-run-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 export type Contract = Has<"ManagedRunId", typeof ManagedRun.Type.id>;
@@ -41,28 +38,6 @@ const next: Host = {
   }),
 };
 
-const open = (path: string) =>
-  Effect.acquireRelease(
-    Effect.sync(() => new DatabaseSync(path)),
-    (db) => Effect.sync(() => db.close()),
-  ).pipe(
-    Effect.tap((db) =>
-      Effect.sync(() =>
-        db.exec(
-          "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON",
-        ),
-      ),
-    ),
-  );
-const database = Effect.gen(function* () {
-  const root = yield* Effect.acquireRelease(
-    Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-managed-"))),
-    (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
-  );
-  const path = join(root, "tests.sqlite");
-  yield* open(path).pipe(Effect.flatMap(initializeManagedRuns), Effect.scoped);
-  return path;
-});
 const reportFor = (
   run: typeof ManagedRun.Type,
   result: "passed" | "failed",
