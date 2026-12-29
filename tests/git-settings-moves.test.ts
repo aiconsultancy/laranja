@@ -22,7 +22,7 @@ import { Receipt } from "../src/release/index.ts";
 import {
   access,
   firstMove,
-  gitMove,
+  openProject,
   host,
   initialized,
   request,
@@ -256,14 +256,8 @@ test("Git and gateway writers compete for the same project object, including an 
       const key = configKey(actor, patch.current.scope);
       const before = store.get(key);
       expect(yield* Effect.promise(() => before)).toBeNull();
-      const { incoming, writer } = yield* submitted(
-        yaml,
-        state,
-        "normal",
-        undefined,
-        { storage },
-      );
-      const pending = writer({ ...firstMove, incoming });
+      const project = yield* openProject(storage);
+      const pending = (yield* project.next(yaml)).writer();
       const receipt = yield* verifySettingsAcceptance(pending, request());
       expect((yield* Effect.flip(gateway.plan(patch.next))).status).toBe(409);
       expect((yield* Effect.flip(gateway.apply(apply))).status).toBe(409);
@@ -302,9 +296,7 @@ test("Git and gateway writers compete for the same project object, including an 
       const other = fixture();
       const winner = projectConfig(other.env.STORE, actor);
       const saved = yield* winner.apply(apply);
-      const blocked = yield* Effect.flip(
-        submitted(yaml, state, "normal", undefined, { storage: other }),
-      );
+      const blocked = yield* Effect.flip(openProject(other));
       if (!("phase" in blocked))
         return yield* Effect.die("Expected ownership conflict");
       expect(blocked.phase).toBe("conflict");
@@ -317,20 +309,14 @@ test("losing ownership during verification prevents either decision", () =>
     Effect.gen(function* () {
       for (const warningHours of [true, false]) {
         const storage = fixture();
-        const { incoming, writer } = yield* submitted(
-          yaml,
-          state,
-          "normal",
-          undefined,
-          { storage },
+        const project = yield* openProject(storage);
+        const first = yield* project.next(yaml);
+        yield* first.locks({ ...state.locked, warningHours });
+        const key = configKey(
+          yield* signed(owner),
+          first.incoming.source.scope,
         );
-        const initial = {
-          ...firstMove,
-          incoming,
-          locked: { ...state.locked, warningHours },
-        };
-        const key = configKey(yield* signed(owner), incoming.source.scope);
-        const pending = writer(initial);
+        const pending = first.writer();
         const verify: typeof authorize = (raw, req) =>
           authorize(raw, req).pipe(
             Effect.tap(() => Effect.sync(() => storage.values.delete(key))),
@@ -840,141 +826,5 @@ test("incomplete comparisons and an impossible rejection history fail before any
         expect(pending.current()).toEqual(initial);
       }
       yield* verifySettingsAcceptance(pending, request());
-    }),
-  ));
-
-test("one fenced project accepts two reviews then recovers forward after rejection and cleanup", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const { storage, first, original, accepted } = yield* reviewed();
-      const key = configKey(yield* signed(owner), accepted.source.scope);
-      const marker = storage.values.get(key);
-      expect(marker).toBeDefined();
-
-      const text = yaml
-        .replace("expected: 0", "expected: 1")
-        .replace("Check navigation.", "Check links.");
-      const second = yield* first.next(text);
-      const actor = request(second.authorToken);
-      const pending = second.writer();
-      expect(original.current()).toEqual(pending.current());
-      expect(
-        (yield* Effect.flip(verifySettingsAcceptance(original, actor))).phase,
-      ).toBe("conflict");
-      yield* second.retireOther;
-      expect(
-        (yield* Effect.flip(verifySettingsAcceptance(pending, actor))).phase,
-      ).toBe("conflict");
-      const fresh = yield* second.refresh(access, second.authorToken);
-      const latest = yield* verifySettingsAcceptance(fresh.writer(), actor);
-      expect(latest.approvalSequence).toBe(second.incoming.approvalSequence);
-      expect(latest.review.sequence).toBeGreaterThan(latest.sequenceAtMove);
-      expect(latest.base).toBe(accepted.head);
-      yield* second.cleanup;
-      expect((yield* acceptedSettings(original, actor)).head).toBe(latest.head);
-
-      const replacement = text.replace("expected: 1", "expected: 2");
-      const stale = yield* first.next(
-        replacement.replace("warningHours: 4", "warningHours: 8"),
-      );
-      yield* stale.locks({ ...state.locked, warningHours: true });
-      expect(
-        (yield* Effect.flip(verifySettingsAcceptance(stale.writer(), actor)))
-          .phase,
-      ).toBe("evidence");
-      yield* stale.cleanup;
-      expect((yield* restart(original)).rejected).toEqual([
-        stale.incoming.head,
-      ]);
-      expect(original.retained()).toEqual(latest);
-      expect(
-        (yield* Effect.flip(acceptedSettings(original, actor))).phase,
-      ).toBe("conflict");
-
-      const repair = yield* first.next(
-        replacement.replace("Check links.", "Check labels."),
-      );
-      const restored = yield* verifySettingsAcceptance(repair.writer(), actor);
-      expect(restored.base).toBe(stale.incoming.head);
-      expect(restored.proposal.afterRejection).toBe(stale.incoming.head);
-      expect(restored.proposal.acceptedHead).toBe(latest.head);
-      yield* repair.cleanup;
-      const saved = yield* restart(original);
-      expect(saved.settled).toEqual([
-        accepted.head,
-        latest.head,
-        stale.incoming.head,
-        restored.head,
-      ]);
-      expect(saved.rejected).toEqual([stale.incoming.head]);
-      expect(saved.accepted).toEqual(original.retained());
-      expect(saved.accepted).toEqual(restored);
-      const effective = (yield* acceptedSettings(original, actor)).effective;
-      expect(Number(effective.revision)).toBe(3);
-      expect(String(effective.guidance)).toBe("Check labels.");
-      expect(Number(effective.warningHours)).toBe(4);
-      expect(
-        [...storage.values.keys()].filter((k) =>
-          k.startsWith("settings-changes/"),
-        ),
-      ).toHaveLength(4);
-      expect(storage.values.get(key)).toBe(marker);
-      storage.values.delete(key);
-      const blocked = yield* Effect.flip(
-        first.next(replacement.replace("expected: 2", "expected: 3")),
-      );
-      if (!("phase" in blocked))
-        return yield* Effect.die("Expected ownership conflict");
-      expect(blocked.phase).toBe("conflict");
-      expect(storage.values.has(key)).toBe(false);
-    }),
-  ));
-
-test("an undecidable tree remains the recovery parent even after a reviewed repeat closes", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      for (const rewind of [false, true]) {
-        const { first, original, accepted, storage } = yield* reviewed();
-        const key = configKey(yield* signed(owner), accepted.source.scope);
-        const marker = storage.values.get(key);
-        const text = yaml.replace("expected: 0", "expected: 1") + "\n";
-        const observed = gitMove(
-          yield* restart(original),
-          "c".repeat(40),
-          text,
-          rewind ? "normal" : "addition",
-          first.tree,
-        ).next;
-        yield* first.advanceRef(observed);
-        if (rewind) {
-          yield* first.advanceRef(first.tree);
-          const refused = yield* Effect.flip(first.next(text, "repeat-tip"));
-          if (!("phase" in refused))
-            return yield* Effect.die("Expected closed revision");
-          expect(refused.phase).toBe("conflict");
-        }
-        const closed = yield* restart(original);
-        expect(closed.head).toBe(observed.revision);
-        const pair = [accepted.head, observed.revision];
-        expect(closed.settled).toEqual(rewind ? [...pair, ...pair] : pair);
-        expect(closed.incoming).toBeUndefined();
-        expect(
-          (yield* Effect.flip(acceptedSettings(original, request()))).phase,
-        ).toBe("conflict");
-
-        const repair = yield* first.next(text + "\n");
-        expect(repair.tree.entries.size).toBe(observed.entries.size);
-        const receipt = yield* verifySettingsAcceptance(
-          repair.writer(),
-          request(),
-        );
-        expect(storage.values.get(key)).toBe(marker);
-        expect(storage.values.size).toBe(rewind ? 4 : 3);
-        expect(receipt.base).toBe(observed.revision);
-        expect(receipt.proposal.acceptedHead).toBe(accepted.head);
-        expect((yield* acceptedSettings(original, request())).head).toBe(
-          receipt.head,
-        );
-      }
     }),
   ));

@@ -149,13 +149,13 @@ type Fixture = Omit<
   rejected: readonly string[];
   accepted: typeof GitSettingsReceipt.Type | null;
 };
-function target(current: Fixture, text: string) {
-  if (current.refGeneration === 0)
+function target(current: Fixture, text: string, attempt: number) {
+  if (attempt === 1 && current.refGeneration === 0)
     return { changeId: "settings", revision: head };
-  if (current.refGeneration === 1)
+  if (attempt === 1 && current.refGeneration === 1)
     return { changeId: "restore", revision: "c".repeat(40) };
   return {
-    changeId: "patch-" + current.refGeneration,
+    changeId: "patch-" + attempt,
     revision: hash(current.head + text).slice(0, 40),
   };
 }
@@ -193,6 +193,15 @@ const emptyTree: RootEntry = `040000 tree ${hash("tree 0\0")}`;
 const blob = (text: string, mode = "100644") =>
   EntryIdentity.make(mode + " blob " + hash(text));
 
+function initialTree(current: Fixture): GitTree {
+  const entries = new Map<typeof RepositoryPath.Type, RootEntry>([
+    [readme, blob("Studio")],
+    [emptyPath, emptyTree],
+  ]);
+  if (current.accepted) entries.set(config, blob(current.accepted.yaml));
+  return { revision: Revision.make(current.head), entries };
+}
+
 // Model complete synthetic Git trees independently of the Change report.
 function gitMove(
   current: Fixture,
@@ -211,14 +220,7 @@ function gitMove(
   const parents = [parent];
   if (scenario === "merge") parents.push(unrelated);
   if (scenario === "orphan") parents.pop();
-  const before = new Map<typeof RepositoryPath.Type, RootEntry>(
-    priorTree?.entries ?? [
-      [readme, blob("Studio")],
-      [emptyPath, emptyTree],
-    ],
-  );
-  if (!priorTree && current.accepted)
-    before.set(config, blob(current.accepted.yaml));
+  const before = new Map((priorTree ?? initialTree(current)).entries);
   if (scenario === "unchanged") before.set(config, blob(text));
   const after = new Map(before);
   if (scenario === "empty-remove") after.delete(emptyPath);
@@ -276,9 +278,15 @@ const reserve = Effect.fnUntraced(function* (
     snapshot: undefined,
     archived: structuredClone(retained()),
   };
-  return { env, values, scopeKey, owns, ledger };
+  return { env, values, scopeKey, owns, ledger, attempts: 0 };
 });
 type Project = Effect.Success<ReturnType<typeof reserve>>;
+const projectReader = (project: Project) => ({
+  current: () =>
+    project.owns() ? structuredClone(project.ledger.snapshot) : undefined,
+  retained: () => structuredClone(project.ledger.archived),
+  verify: authorize,
+});
 function load(project: Project) {
   const { snapshot, archived } = project.ledger;
   const value = { snapshot, retained: archived };
@@ -325,17 +333,23 @@ const submitPatch = Effect.fnUntraced(function* (
   priorTree?: GitTree,
 ) {
   const { env, values, scopeKey, owns } = project;
-  const retained = () => structuredClone(project.ledger.archived);
+  const prior = project.ledger;
+  const liveProject = projectReader(project);
+  const reader =
+    prior.snapshot === undefined
+      ? host(current, liveProject.retained)
+      : liveProject;
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
   const replacement =
     current.accepted !== null &&
     current.policy.members.some(
       (member) => member.principal === "user:new-owner",
     );
-  const { changeId: id, revision } =
-    scenario === "repeat-tip"
-      ? { changeId: "repeat", revision: "c".repeat(40) }
-      : target(current, text);
+  // Failed attempts can leave a journal behind without advancing Git.
+  const attempt = target(current, text, ++project.attempts);
+  const id = attempt.changeId;
+  const revision =
+    scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
   const changeId = scenario === "reuse-change" ? "settings" : id;
   const git = gitMove(current, revision, text, scenario, priorTree);
   const authorToken = replacement
@@ -346,26 +360,18 @@ const submitPatch = Effect.fnUntraced(function* (
     sign(replacement ? "new-reviewer" : "reviewer"),
   );
   const reviewer = yield* signed(token, current.policy);
-  const intake = yield* proposeSettings(
-    host(current, retained),
-    request(authorToken),
-    text,
-  );
+  const intake = yield* proposeSettings(reader, request(authorToken), text);
   // A second eligible Admin can submit the same bytes. Even a genuine
   // approval for that other patch cannot stand in for the retained intake.
   const proposed =
     scenario === "other-intake"
       ? yield* proposeSettings(
-          host(current, retained),
+          reader,
           request(yield* Effect.promise(() => sign("reporter"))),
           text,
         )
       : structuredClone(intake);
-  const patch = yield* reviewSettingsPatch(
-    host(current, retained),
-    request(token),
-    proposed,
-  );
+  const patch = yield* reviewSettingsPatch(reader, request(token), proposed);
   const proposal = {
     changeId,
     version: 1,
@@ -434,6 +440,8 @@ const submitPatch = Effect.fnUntraced(function* (
         yield* Effect.promise(() => sign("reporter")),
         current.policy,
       );
+  if (!owns() || project.ledger !== prior)
+    return yield* PlanError.make({ phase: "conflict" });
   const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
@@ -493,6 +501,8 @@ const submitPatch = Effect.fnUntraced(function* (
     candidateId: candidate.candidateId,
     reason: "Checked the warning and guidance.",
   });
+  if (!owns() || project.ledger !== prior)
+    return yield* PlanError.make({ phase: "conflict" });
   const approved = yield* coordinateSettingsChange(
     env.STORE,
     scenario === "self-approval" ? author : reviewer,
@@ -523,9 +533,22 @@ const submitPatch = Effect.fnUntraced(function* (
   }
   const retire = (
     which: "all" | "alternative",
-    expected: typeof approved.sequence,
+    sequence?: typeof approved.sequence,
   ) =>
     Effect.gen(function* () {
+      const ledger = project.ledger;
+      const policy =
+        ledger.snapshot === undefined ? originPolicy : load(project)?.policy;
+      if (!owns() || !policy)
+        return yield* PlanError.make({ phase: "conflict" });
+      const actor = yield* signed(authorToken, policy);
+      const expected =
+        sequence ??
+        (yield* coordinateSettingsChange(env.STORE, actor, {
+          changeId: pin.changeId,
+        })).sequence;
+      if (!owns() || project.ledger !== ledger)
+        return yield* PlanError.make({ phase: "conflict" });
       // Removal can occur before the coordinator sees it.
       if (which === "all" && live.available) changeCandidate(null);
       const deleted = yield* Schema.decodeEffect(SyncChange)({
@@ -544,20 +567,17 @@ const submitPatch = Effect.fnUntraced(function* (
           ),
         },
       });
-      const latest = yield* coordinateSettingsChange(
-        env.STORE,
-        author,
-        deleted,
-      );
+      const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
       expect(latest.candidates[0].available).toBe(which === "alternative");
-      expect(latest.candidates[0].approvalStatus).toBe(
-        which === "all" ? "stale" : "current",
-      );
-      return latest;
+      if (which === "all" || samePolicy(originPolicy, policy))
+        expect(latest.candidates[0].approvalStatus).toBe(
+          which === "all" ? "stale" : "current",
+        );
+      return { review: latest, policy };
     });
   const atMove =
     scenario === "alternative-first"
-      ? yield* retire("alternative", approved.sequence)
+      ? (yield* retire("alternative", approved.sequence)).review
       : approved;
   const observed = structuredClone(early ?? (yield* move(atMove)));
   // Build the submitted claim separately. A later approval or another
@@ -584,17 +604,17 @@ const submitPatch = Effect.fnUntraced(function* (
   const bind = (comparison: typeof Comparison.Type, policy = originPolicy) => {
     const view = structuredClone(comparison);
     return (initial?: unknown) => {
-      if (project.ledger.snapshot === undefined && initial !== undefined)
+      if (initial !== undefined) {
+        if (project.ledger.snapshot !== undefined)
+          throw new Error("Settings snapshot already initialized");
         project.ledger = {
           ...project.ledger,
           snapshot: structuredClone(initial),
           tree: structuredClone(git.next),
         };
+      }
       return {
-        current: () =>
-          owns() ? structuredClone(project.ledger.snapshot) : undefined,
-        retained: () => structuredClone(project.ledger.archived),
-        verify: authorize,
+        ...liveProject,
         recordIfCurrent: (
           review: typeof Comparison.Type,
           expected: Snapshot,
@@ -661,11 +681,11 @@ const submitPatch = Effect.fnUntraced(function* (
     };
   });
   const report = (which: "all" | "alternative") =>
-    coordinateSettingsChange(env.STORE, author, {
-      changeId: pin.changeId,
-    }).pipe(
-      Effect.flatMap((current) => retire(which, current.sequence)),
-      Effect.map((review) => ({ review, writer: bind(review) })),
+    retire(which).pipe(
+      Effect.map(({ review, policy }) => ({
+        review,
+        writer: bind(review, policy),
+      })),
     );
   return {
     incoming,
@@ -684,21 +704,50 @@ const submitPatch = Effect.fnUntraced(function* (
   };
 });
 
+// Disposable fault-injection trials seed the pending snapshot explicitly.
+// Shared stores always use the resumable project handle below.
 const submitted = Effect.fnUntraced(function* (
   text: string = yaml,
   current: Fixture = state,
   scenario: Scenario = "normal",
   priorTree?: GitTree,
-  {
-    storage = fixture(),
-    retained = empty,
-  }: {
-    readonly storage?: ReturnType<typeof fixture>;
-    readonly retained?: Archive;
-  } = {},
+  { retained = empty }: { readonly retained?: Archive } = {},
 ) {
-  const project = yield* reserve(current, storage, retained);
-  const first = yield* submitPatch(project, text, current, scenario, priorTree);
+  const project = yield* reserve(current, fixture(), retained);
+  return yield* submitPatch(project, text, current, scenario, priorTree);
+});
+
+const openProject = Effect.fnUntraced(function* (
+  storage: ReturnType<typeof fixture> = fixture(),
+  current: Fixture = state,
+  retained: Archive = empty,
+) {
+  const { snapshot, retained: archived } = yield* Schema.decodeUnknownEffect(
+    GitSettingsLoad,
+  )({
+    snapshot: current,
+    retained: retained(),
+  });
+  if (snapshot.refGeneration && snapshot.head !== snapshot.acceptedHead)
+    return yield* PlanError.make({ phase: "conflict" });
+  const project = yield* reserve(snapshot, storage, () => archived);
+  project.ledger = {
+    ...project.ledger,
+    snapshot: structuredClone(snapshot),
+    tree: initialTree(snapshot),
+  };
+  const setPolicy = Effect.fnUntraced(function* (input: typeof Policy.Encoded) {
+    const policy = yield* Schema.decodeEffect(Policy)(input);
+    const snapshot = load(project);
+    if (
+      !project.owns() ||
+      !snapshot ||
+      !policy.changeScope ||
+      configKey(policy, policy.changeScope) !== project.scopeKey
+    )
+      return yield* PlanError.make({ phase: "conflict" });
+    project.ledger = { ...project.ledger, snapshot: { ...snapshot, policy } };
+  });
   const next = Effect.fnUntraced(function* (
     text: string,
     scenario: "normal" | "repeat-tip" = "normal",
@@ -717,7 +766,7 @@ const submitted = Effect.fnUntraced(function* (
     yield* observeTree(project, prior, patch.tree, patch.incoming);
     return patch;
   });
-  return { ...first, next };
+  return { ...projectReader(project), next, setPolicy, storage };
 });
 
 const reviewed = Effect.fnUntraced(function* (
@@ -725,17 +774,9 @@ const reviewed = Effect.fnUntraced(function* (
   current: Fixture = state,
   retained: Archive = empty,
 ) {
-  const storage = fixture();
-  const first = yield* submitted(text, current, "normal", undefined, {
-    retained,
-    storage,
-  });
-  const snapshot =
-    yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(current);
-  const { incoming } = first;
-  const durable = first.writer(
-    yield* observeSettingsMove(snapshot, incoming.head, incoming),
-  );
+  const project = yield* openProject(fixture(), current, retained);
+  const first = yield* project.next(text);
+  const durable = first.writer();
   yield* verifySettingsAcceptance(durable, request(first.authorToken));
   yield* first.cleanup;
   const { accepted } = yield* restart(durable);
@@ -745,7 +786,7 @@ const reviewed = Effect.fnUntraced(function* (
     retained: durable.retained,
     first,
     original: durable,
-    storage,
+    project,
   };
 });
 
@@ -759,6 +800,7 @@ export {
   host,
   initialized,
   loseReply,
+  openProject,
   prior,
   request,
   restart,

@@ -1,0 +1,320 @@
+import { expect, test } from "bun:test";
+
+import { Effect, Schema } from "effect";
+
+import {
+  acceptedSettings,
+  verifySettingsAcceptance,
+} from "../src/hosts/git-settings.ts";
+import { SyncChange } from "../src/hosts/hosted-change.ts";
+import { configKey, projectConfig } from "../src/hosts/project-config.ts";
+import {
+  access,
+  gitMove,
+  openProject,
+  request,
+  restart,
+  reviewed,
+  signed,
+  state,
+  yaml,
+} from "./git-settings-fixture.ts";
+import { owner } from "./site-fixture.ts";
+
+test("one fenced project accepts two reviews then recovers forward after rejection and cleanup", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { project, original, accepted } = yield* reviewed();
+      const { storage } = project;
+      const key = configKey(yield* signed(owner), accepted.source.scope);
+      const marker = storage.values.get(key);
+      expect(marker).toBeDefined();
+
+      const text = yaml
+        .replace("expected: 0", "expected: 1")
+        .replace("Check navigation.", "Check links.");
+      const second = yield* project.next(text);
+      const actor = request(second.authorToken);
+      const pending = second.writer();
+      expect(original.current()).toEqual(pending.current());
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(original, actor))).phase,
+      ).toBe("conflict");
+      yield* second.retireOther;
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, actor))).phase,
+      ).toBe("conflict");
+      const fresh = yield* second.refresh(access, second.authorToken);
+      const latest = yield* verifySettingsAcceptance(fresh.writer(), actor);
+      expect(latest.approvalSequence).toBe(second.incoming.approvalSequence);
+      expect(latest.review.sequence).toBeGreaterThan(latest.sequenceAtMove);
+      expect(latest.base).toBe(accepted.head);
+      yield* second.cleanup;
+      expect((yield* acceptedSettings(original, actor)).head).toBe(latest.head);
+
+      const replacement = text.replace("expected: 1", "expected: 2");
+      const stale = yield* project.next(
+        replacement.replace("warningHours: 4", "warningHours: 8"),
+      );
+      yield* stale.locks({ ...state.locked, warningHours: true });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(stale.writer(), actor)))
+          .phase,
+      ).toBe("evidence");
+      yield* stale.cleanup;
+      expect((yield* restart(original)).rejected).toEqual([
+        stale.incoming.head,
+      ]);
+      expect(original.retained()).toEqual(latest);
+      expect(
+        (yield* Effect.flip(acceptedSettings(original, actor))).phase,
+      ).toBe("conflict");
+
+      const repair = yield* project.next(
+        replacement.replace("Check links.", "Check labels."),
+      );
+      const restored = yield* verifySettingsAcceptance(repair.writer(), actor);
+      expect(restored.base).toBe(stale.incoming.head);
+      expect(restored.proposal.afterRejection).toBe(stale.incoming.head);
+      expect(restored.proposal.acceptedHead).toBe(latest.head);
+      yield* repair.cleanup;
+      const saved = yield* restart(original);
+      expect(saved.settled).toEqual([
+        accepted.head,
+        latest.head,
+        stale.incoming.head,
+        restored.head,
+      ]);
+      expect(saved.rejected).toEqual([stale.incoming.head]);
+      expect(saved.accepted).toEqual(original.retained());
+      expect(saved.accepted).toEqual(restored);
+      const effective = (yield* acceptedSettings(original, actor)).effective;
+      expect(Number(effective.revision)).toBe(3);
+      expect(String(effective.guidance)).toBe("Check labels.");
+      expect(Number(effective.warningHours)).toBe(4);
+      expect(
+        [...storage.values.keys()].filter((k) =>
+          k.startsWith("settings-changes/"),
+        ),
+      ).toHaveLength(4);
+      expect(storage.values.get(key)).toBe(marker);
+      storage.values.delete(key);
+      const blocked = yield* Effect.flip(
+        project.next(replacement.replace("expected: 2", "expected: 3")),
+      );
+      if (!("phase" in blocked))
+        return yield* Effect.die("Expected ownership conflict");
+      expect(blocked.phase).toBe("conflict");
+      expect(storage.values.has(key)).toBe(false);
+    }),
+  ));
+
+test("an undecidable tree remains the recovery parent even after a reviewed repeat closes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const rewind of [false, true]) {
+        const { first, original, accepted, project } = yield* reviewed();
+        const { storage } = project;
+        const key = configKey(yield* signed(owner), accepted.source.scope);
+        const marker = storage.values.get(key);
+        const text = yaml.replace("expected: 0", "expected: 1") + "\n";
+        const observed = gitMove(
+          yield* restart(original),
+          "c".repeat(40),
+          text,
+          rewind ? "normal" : "addition",
+          first.tree,
+        ).next;
+        yield* first.advanceRef(observed);
+        if (rewind) {
+          yield* first.advanceRef(first.tree);
+          const refused = yield* Effect.flip(project.next(text, "repeat-tip"));
+          if (!("phase" in refused))
+            return yield* Effect.die("Expected closed revision");
+          expect(refused.phase).toBe("conflict");
+        }
+        const closed = yield* restart(original);
+        expect(closed.head).toBe(observed.revision);
+        const pair = [accepted.head, observed.revision];
+        expect(closed.settled).toEqual(rewind ? [...pair, ...pair] : pair);
+        expect(closed.incoming).toBeUndefined();
+        expect(
+          (yield* Effect.flip(acceptedSettings(original, request()))).phase,
+        ).toBe("conflict");
+
+        const repair = yield* project.next(text + "\n");
+        expect(repair.tree.entries.size).toBe(observed.entries.size);
+        const receipt = yield* verifySettingsAcceptance(
+          repair.writer(),
+          request(),
+        );
+        expect(storage.values.get(key)).toBe(marker);
+        expect(storage.values.size).toBe(rewind ? 4 : 3);
+        expect(receipt.base).toBe(observed.revision);
+        expect(receipt.proposal.acceptedHead).toBe(accepted.head);
+        expect((yield* acceptedSettings(original, request())).head).toBe(
+          receipt.head,
+        );
+      }
+    }),
+  ));
+
+test("the project survives a failed first intake without releasing or reserving its fence again", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const { storage } = project;
+      const start = yield* restart(project);
+      const key = configKey(start.policy, start.source.scope);
+      const marker = storage.values.get(key);
+      expect(marker).toBeDefined();
+      const invalid = yield* Effect.flip(project.next(yaml + "\nowner: me"));
+      if (!("phase" in invalid))
+        return yield* Effect.die("Expected invalid YAML");
+      expect(invalid.phase).toBe("arguments");
+      expect(project.current()).toEqual(start);
+      expect(storage.values.size).toBe(1);
+      expect(storage.values.get(key)).toBe(marker);
+      const gateway = projectConfig(storage.env.STORE, yield* signed(owner));
+      expect((yield* Effect.flip(gateway.get({}))).status).toBe(409);
+      const patch = yield* project.next(yaml);
+      expect(() => patch.writer(start)).toThrow("already initialized");
+      const receipt = yield* verifySettingsAcceptance(
+        patch.writer(),
+        request(),
+      );
+      expect((yield* acceptedSettings(project, request())).head).toBe(
+        receipt.head,
+      );
+      expect(storage.values.get(key)).toBe(marker);
+    }),
+  ));
+
+test("a failed no-op replacement retains its journal and a corrected child gets a fresh review", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { project, first, accepted } = yield* reviewed();
+      const { values } = project.storage;
+      const key = configKey(yield* signed(owner), accepted.source.scope);
+      const marker = values.get(key);
+      const text = yaml.replace("expected: 0", "expected: 1");
+      const tree = gitMove(
+        yield* restart(project),
+        "c".repeat(40),
+        text,
+        "normal",
+        first.tree,
+      ).next;
+      yield* first.advanceRef(tree);
+      const before = yield* restart(project);
+      const priorKeys = new Set(values.keys());
+      const refused = yield* Effect.flip(project.next(text));
+      if (!("phase" in refused))
+        return yield* Effect.die("Expected identical file refusal");
+      expect(refused.phase).toBe("tree");
+      expect(project.current()).toEqual(before);
+      const journal = [...values].find(([name]) => !priorKeys.has(name));
+      if (!journal) return yield* Effect.die("Missing failed Change");
+      const [name, bytes] = journal;
+      const {
+        snapshot: { change },
+      } = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Schema.Struct({ snapshot: SyncChange })),
+      )(bytes);
+      const replacement = yield* project.next(text + "\n");
+      const receipt = yield* verifySettingsAcceptance(
+        replacement.writer(),
+        request(),
+      );
+      expect(receipt.pin.changeId).not.toBe(change.changeId);
+      expect(receipt.pin.source?.ref).not.toBe(
+        change.candidates[0]?.source?.ref,
+      );
+      expect(receipt.base).toBe(tree.revision);
+      expect(receipt.proposal.acceptedHead).toBe(accepted.head);
+      expect((yield* acceptedSettings(project, request())).head).toBe(
+        receipt.head,
+      );
+      expect(values.get(name)).toBe(bytes);
+      expect(values.get(key)).toBe(marker);
+    }),
+  ));
+
+test("an independently reviewed child overtakes a pending move after its candidate disappears", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const old = first.writer();
+      yield* first.cleanup;
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(old, request()))).phase,
+      ).toBe("conflict");
+      const child = yield* project.next(yaml + "\n");
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(old, request()))).phase,
+      ).toBe("conflict");
+      const receipt = yield* verifySettingsAcceptance(
+        child.writer(),
+        request(),
+      );
+      expect(receipt.base).toBe(first.incoming.head);
+      const saved = yield* restart(old);
+      expect(saved.settled).toEqual([first.incoming.head, receipt.head]);
+      expect(saved.rejected).toEqual([]);
+      expect(saved.accepted).toEqual(receipt);
+    }),
+  ));
+
+test("a changed policy requires a fresh comparison before deciding the pending move", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const current = first.writer();
+      const policy = {
+        ...access,
+        members: access.members.filter((m) => m.principal !== "user:reviewer"),
+      };
+      yield* project.setPolicy(policy);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(current, request())))
+          .phase,
+      ).toBe("conflict");
+      expect((yield* restart(project)).rejected).toEqual([]);
+      const fresh = yield* first.refresh(policy);
+      expect(fresh.incoming.review.candidates[0].approvalStatus).toBe(
+        "revoked",
+      );
+      expect(
+        (yield* Effect.flip(
+          verifySettingsAcceptance(fresh.writer(), request()),
+        )).phase,
+      ).toBe("evidence");
+      expect((yield* restart(project)).rejected).toEqual([first.incoming.head]);
+    }),
+  ));
+
+test("an earlier author cannot report candidate cleanup after losing access", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const before = new Map(project.storage.values);
+      yield* project.setPolicy({
+        ...access,
+        members: access.members.filter((m) => m.principal !== "user:owner"),
+      });
+      const refused = yield* Effect.flip(first.cleanup);
+      if (!("status" in refused))
+        return yield* Effect.die("Expected permission refusal");
+      expect(refused.status).toBe(403);
+      expect(project.storage.values).toEqual(before);
+      yield* project.setPolicy(access);
+      const receipt = yield* verifySettingsAcceptance(
+        first.writer(),
+        request(),
+      );
+      expect(receipt.head).toBe(first.incoming.head);
+    }),
+  ));
