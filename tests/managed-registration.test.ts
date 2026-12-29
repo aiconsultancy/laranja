@@ -13,12 +13,16 @@ import {
 } from "../src/hosts/managed-registration.ts";
 import {
   ManagedJUnitEvidence,
+  ManagedCommandExit,
+  finishManagedCommand,
   ManagedRun,
   ManagedRetry,
   retryManagedTest,
   finishManagedJUnit,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
+import { evidencePath, offerPath } from "../src/hosts/release-evidence.ts";
+import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Registered,
   Report,
@@ -427,11 +431,87 @@ test("an over-permissive host cannot replace receipt fields, run or service", ()
     ).toBe("grant");
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["passed", "failed"] as const)(
-  "a signed site registration after a %s managed test keeps the retained preview and production decisions separate",
+test("command-only proof is needed on the original run even when the test key matches", () =>
+  Effect.gen(function* () {
+    const { selected } = yield* rehearsal("passed");
+    const test = {
+      required: true,
+      approved: [{ command: "unit", report: null }],
+    };
+    const preview = { ...setup, catalog: { ...setup.catalog, test } };
+    const integrated = {
+      ...selected.integrated,
+      catalog: { ...selected.integrated.catalog, test },
+    };
+    const path = yield* database;
+    const writer = yield* open(path);
+    const host = {
+      current: Effect.succeed(preview),
+      read: unchanged,
+      eligible: () => true,
+    };
+    const job = yield* reserveManagedTest(writer, host);
+    if (job.status !== "reserved") return yield* Effect.die("Missing command");
+    const { run } = job;
+    const exit = yield* Schema.decodeEffect(ManagedCommandExit)({
+      run,
+      execution,
+      termination: "exited",
+      exitCode: 0,
+      durationMs: 507,
+    });
+    const exact = Schema.toEquivalence(ManagedCommandExit);
+    yield* finishManagedCommand(
+      writer,
+      { ...host, verified: (_, receipt) => exact(receipt, exit) },
+      exit,
+    );
+    const order = yield* Schema.decodeUnknownEffect(ManagedRegistrationCheck)({
+      ...selected,
+      preview,
+      integrated,
+      run,
+    });
+    const reader = yield* open(path);
+    reader.exec("PRAGMA query_only=ON");
+    let retained = true;
+    const check = (db: typeof reader) =>
+      checkManagedRegistration(db, {
+        current: Effect.succeed(order),
+        authorized: (value) =>
+          Schema.toEquivalence(ManagedRegistrationCheck)(order, value),
+        history: {
+          read: unchanged,
+          authorizedHistory: () => true,
+          confirmedHistory: () => true,
+          eligible: (_, attempt) =>
+            retained &&
+            attempt.action === "reuse" &&
+            sameRun(attempt.run, exit.run) &&
+            attempt.result.result === "passed" &&
+            attempt.result.durationMs === exit.durationMs,
+        },
+      });
+    expect((yield* check(reader)).history.test).toMatchObject({
+      runId: run.id,
+      status: "passed",
+    });
+    const empty = yield* open(yield* database);
+    empty.exec("PRAGMA query_only=ON");
+    expect((yield* Effect.flip(check(empty))).phase).toBe("grant");
+    retained = false;
+    expect((yield* Effect.flip(check(reader))).phase).toBe("grant");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+// The public example stands in for independently approved integrated
+// output. Simulate the publisher returning a different stylesheet too.
+test.each(["passed", "failed", "changed CSS"] as const)(
+  "a signed site registration keeps preview and production decisions separate (%s)",
   (result) =>
     Effect.gen(function* () {
-      const { verify, selected } = yield* rehearsal(result);
+      const { verify, selected } = yield* rehearsal(
+        result === "failed" ? "failed" : "passed",
+      );
       const site = fixture();
       const { values, env } = site;
       const signer = (name: string) => Effect.promise(() => sign(name));
@@ -505,14 +585,20 @@ test.each(["passed", "failed"] as const)(
         head: pin.revision,
         root: pin.root,
       });
-      const html = "Selected site";
+      const asset = (name: string) =>
+        readFileSync(new URL("../examples/welcome/" + name, import.meta.url));
+      const html = asset("index.html");
+      const css =
+        result === "changed CSS"
+          ? Buffer.from("body { color: red }")
+          : asset("styles.css");
       const published = yield* send(
         {
           action: "preview",
           submission: submissionDigest(report),
-          artifactDigest: bundleDigest(Buffer.from(html), null),
-          html: Buffer.from(html).toString("base64"),
-          css: null,
+          artifactDigest: bundleDigest(html, css),
+          html: html.toString("base64"),
+          css: css.toString("base64"),
         },
         operator,
       );
@@ -533,9 +619,13 @@ test.each(["passed", "failed"] as const)(
         );
       });
       const preview = "/p/" + ticket.key + "/";
-      expect(bundleDigest(yield* bytes(preview, verifier), null)).toBe(
-        receipt.artifactDigest,
-      );
+      const served = Effect.fnUntraced(function* (path: string, token: string) {
+        return bundleDigest(
+          yield* bytes(path, token),
+          yield* bytes(path + "styles.css", token),
+        );
+      });
+      expect(yield* served(preview, verifier)).toBe(receipt.artifactDigest);
       const verified = yield* change(
         { ...decide(chosen), action: "verify", receipt },
         verifier,
@@ -551,26 +641,37 @@ test.each(["passed", "failed"] as const)(
       if (!retained || !Schema.toEquivalence(CandidatePin)(retained, original))
         return yield* Effect.die("Missing selection");
       expect(verified.candidates[0].preview?.status).toBe("verified");
-      // This fixture supplies separately retained output for the integrated
+      // This fixture reads the expected output again for the integrated
       // service. The test fingerprint alone cannot establish byte equivalence.
-      const expected = bundleDigest(Buffer.from("Selected site"), null);
-      expect(bundleDigest(yield* bytes(preview, checker), null)).toBe(expected);
-      expect((yield* call(preview + "styles.css", checker)).status).toBe(404);
+      const expected = bundleDigest(asset("index.html"), asset("styles.css"));
+      const actual = yield* served(preview, checker);
+      expect(actual).toBe(receipt.artifactDigest);
       const before = new Map(values);
       const preflight = verify({
         current: Effect.succeed(order),
         authorized: (value) =>
           Schema.toEquivalence(ManagedRegistrationCheck)(order, value) &&
-          value.registration.receipt.artifactDigest === expected,
+          value.registration.receipt.artifactDigest === expected &&
+          actual === expected,
       });
-      if (result === "failed") {
-        expect((yield* Effect.flip(preflight)).phase).toBe("evidence");
+      if (result !== "passed") {
+        expect((yield* Effect.flip(preflight)).phase).toBe(
+          result === "failed" ? "evidence" : "grant",
+        );
         expect(values).toEqual(before);
         expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
         return;
       }
-      const { registration } = yield* preflight;
+      const { registration, destination } = yield* preflight;
+      expect(destination.origin).toBe(Origin.make("https://example.com"));
+      expect<unknown>(destination.scope).toEqual(pin.scope);
       expect(values).toEqual(before);
+      const writes: string[] = [];
+      const put = env.STORE.put.bind(env.STORE);
+      env.STORE.put = (key, value, options) => {
+        writes.push(key);
+        return put(key, value, options);
+      };
       const saved = yield* send(registration, checker);
       expect(saved.status).toBe(200);
       const proof = yield* Schema.decodeUnknownEffect(Registered)(
@@ -589,13 +690,20 @@ test.each(["passed", "failed"] as const)(
         candidateHead: registration.candidateHead,
         evidence: proof.evidence,
       });
+      expect(writes).toEqual([
+        evidencePath(proof.evidence),
+        offerPath(receipt, registration.generation),
+      ]);
+      writes.length = 0;
       expect((yield* send(action, checker)).status).toBe(403);
       expect((yield* send(action, owner)).status).toBe(200);
-      expect(bundleDigest(yield* bytes("/", owner), null)).toBe(expected);
+      expect(yield* served("/", owner)).toBe(expected);
       expect(
         (yield* send({ action: "rollback", generation: 2 }, owner)).status,
       ).toBe(200);
       expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
+      expect(writes).toEqual(["release", "release"]);
+      expect(yield* served(preview, verifier)).toBe(expected);
       const status = yield* send({ action: "status" }, owner);
       expect(yield* Effect.promise<unknown>(() => status.json())).toMatchObject(
         { generation: 3, current: prior.artifactDigest },
