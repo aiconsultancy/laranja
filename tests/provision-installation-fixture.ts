@@ -310,10 +310,22 @@ function verifyState(
   );
 }
 
-export function readReady(db: InstallationJournal) {
+export function readReady(
+  db: InstallationJournal,
+  validateRead?: (snapshot: typeof Snapshot.Type) => void,
+) {
   strictEqual(db.inTransaction, false);
   checkReady(db, true);
-  return load(db);
+  const snapshot = load(db);
+  // A committed contradiction with the retained receipt must stay blocked
+  // even if a later read appears consistent again.
+  try {
+    validateRead?.(snapshot);
+  } catch (error) {
+    quarantine(db);
+    throw error;
+  }
+  return snapshot;
 }
 
 // A single connection and synchronous dispatch model one installation lock.
@@ -335,27 +347,36 @@ export function beginDispatch(
 
   // Prepare the transaction before the final clock check. No workload change
   // is visible unless the complete result and journal are verified together.
-  const commit = db.transaction(
-    (mutation?: { submit: () => void; expected: typeof Snapshot.Type }) => {
-      mutation?.submit();
-      const expected = mutation?.expected ?? latest;
-      const seeded = Number(expected.control.invitation !== null);
-      strictEqual(
-        db.run(
-          "UPDATE dispatch_ready SET ready = 1, seeded = max(seeded, ?) WHERE id = 1 AND ready = 0",
-          [seeded],
-        ).changes,
-        1,
-      );
-      checkReady(db, true);
-      verifyState(db, expected, greatest);
-    },
-  );
+  type Mutation = { submit: () => void; expected: typeof Snapshot.Type };
+  const transaction = db.transaction((mutation?: Mutation) => {
+    mutation?.submit();
+    const expected = mutation?.expected ?? latest;
+    const seeded = Number(expected.control.invitation !== null);
+    strictEqual(
+      db.run(
+        "UPDATE dispatch_ready SET ready = 1, seeded = max(seeded, ?) WHERE id = 1 AND ready = 0",
+        [seeded],
+      ).changes,
+      1,
+    );
+    checkReady(db, true);
+    verifyState(db, expected, greatest);
+  });
+  // An unsuccessful advance or any commit consumes this dispatch. A
+  // caller catching its failure cannot retry with an empty transaction.
+  let open = true;
   return {
-    commit,
+    commit: (mutation?: Mutation) => {
+      ok(open);
+      open = false;
+      transaction(mutation);
+    },
     advance: (second: number) => {
+      ok(open);
       if (greatest === undefined) return undefined;
+      open = false;
       greatest = advance(db, latest, greatest, second);
+      open = true;
       return greatest;
     },
   };
@@ -407,11 +428,7 @@ export function operator(
   const writes: string[] = [];
   const release = options.release ?? { ...pin };
   const read = Effect.try({
-    try: () => {
-      const snapshot = readReady(db);
-      options.validateRead?.(snapshot);
-      return snapshot;
-    },
+    try: () => readReady(db, options.validateRead),
     catch: failure,
   });
   const layer = Layer.merge(

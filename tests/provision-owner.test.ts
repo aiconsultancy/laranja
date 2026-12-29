@@ -27,6 +27,7 @@ import {
   load,
   operator,
   readReady,
+  save,
 } from "./provision-installation-fixture.ts";
 import type { InstallationJournal } from "./provision-journal.ts";
 import { handoff } from "./provision-owner-fixture.ts";
@@ -72,7 +73,7 @@ const install = Effect.fnUntraced(function* (db: InstallationJournal) {
     // All other inputs are fixed. The only possible change is one
     // pending-to-terminal transition, persisted across reopen.
     const epoch = () =>
-      readReady(journal).control.invitation?.record.state === "pending" ? 1 : 2;
+      load(journal).control.invitation?.record.state === "pending" ? 1 : 2;
     return verifyInstallation(target).pipe(
       Effect.provideService(InstallationVerifier, {
         current: () => ({ ...expected, epoch: epoch() }),
@@ -232,7 +233,7 @@ test("a clock advance survives reopening, revocation settles the same invitation
     }).pipe(Effect.scoped),
   ));
 
-for (const fault of ["clock", "application"] as const)
+for (const fault of ["clock", "application", "record"] as const)
   test(
     "a changed " +
       fault +
@@ -241,24 +242,66 @@ for (const fault of ["clock", "application"] as const)
       Effect.runPromise(
         Effect.gen(function* () {
           using db = fresh();
-          const { original, now, at, login, provision } = yield* install(db);
-          if (fault === "clock")
+          const { original, now, clock, at, login, provision } =
+            yield* install(db);
+          const { invitation } = original.control;
+          ok(invitation);
+          if (fault === "clock") {
+            const { visitor } = yield* handoff(db, original);
+            const { expiresAt } = invitation.reservation;
+            yield* clock.setTime(expiresAt * 1000);
+            expect(
+              (yield* Effect.flip(
+                firstOwnerStatus.pipe(Effect.provide(visitor), at),
+              )).reason,
+            ).toBe("denied");
+            expect(load(db).control.invitation?.greatestSecond).toBe(
+              InvitationWatermark.make(expiresAt),
+            );
             db.run("UPDATE installation SET greatest = ?", [now - 45]);
-          else
+            yield* clock.setTime(now * 1000);
+          } else
             db.run(
-              `UPDATE installation SET data = json_set(data, '$.control.application.provider', 'other')`,
+              fault === "application"
+                ? `UPDATE installation SET data = json_set(data, '$.control.application.provider', 'other')`
+                : `UPDATE installation SET data = json_set(data, '$.control.invitation.record.reservation.ownerPrincipal', 'user:other')`,
             );
           using restarted = db.reopen();
-          const { visitor, recovery, time, installer } = yield* handoff(
-            restarted,
+          const first = yield* handoff(restarted, original);
+          const changed = load(restarted);
+          if (fault === "record")
+            expect(() => first.time.exclusive(() => true)).toThrow();
+          else if (fault === "application")
+            expect(
+              (yield* Effect.flip(
+                provision.pipe(Effect.provide(first.installer.layer)),
+              )).reason,
+            ).toBe("evidence");
+          else
+            expect(
+              (yield* Effect.flip(
+                operatorInvitationRecord.pipe(Effect.provide(first.recovery)),
+              )).reason,
+            ).toBe("unavailable");
+          expect(load(restarted)).toEqual(changed);
+          expect(restarted.query("SELECT id FROM quarantine").get()).toEqual({
+            id: 1,
+          });
+          if (fault === "clock")
+            restarted.run("UPDATE installation SET greatest = ?", [
+              invitation.greatestSecond,
+            ]);
+          else save(restarted, original);
+          using restored = restarted.reopen();
+          expect(load(restored)).toEqual(original);
+          expect(
+            restored.query("SELECT ready FROM dispatch_ready").get(),
+          ).toEqual({ ready: 0 });
+          const { visitor, time, installer } = yield* handoff(
+            restored,
             original,
           );
-          const writes = restarted.query("SELECT total_changes()").get();
-          expect(
-            (yield* Effect.flip(
-              operatorInvitationRecord.pipe(Effect.provide(recovery)),
-            )).reason,
-          ).toBe("unavailable");
+          const writes = restored.query("SELECT total_changes()").get();
           expect(
             (yield* Effect.flip(
               claimFirstOwner(request(yield* login(1))).pipe(
@@ -273,12 +316,41 @@ for (const fault of ["clock", "application"] as const)
               provision.pipe(Effect.provide(installer.layer)),
             )).reason,
           ).toBe("evidence");
-          expect(restarted.query("SELECT total_changes()").get()).toEqual(
+          expect(restored.query("SELECT total_changes()").get()).toEqual(
             writes,
           );
         }).pipe(Effect.scoped),
       ),
   );
+
+test("a retained terminal receipt cannot revert to pending", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { original, at } = yield* install(db);
+      const { recovery } = yield* handoff(db, original);
+      yield* revokeFirstOwnerInvitation.pipe(Effect.provide(recovery), at);
+      const receipt = readReady(db);
+      ok(receipt.control.invitation);
+      ok(original.control.invitation);
+      save(db, {
+        ...receipt,
+        control: {
+          ...receipt.control,
+          invitation: {
+            ...receipt.control.invitation,
+            record: original.control.invitation.record,
+          },
+        },
+      });
+      using reopened = db.reopen();
+      const resumed = yield* handoff(reopened, receipt);
+      expect(() => resumed.time.exclusive(() => true)).toThrow();
+      expect(reopened.query("SELECT id FROM quarantine").get()).toEqual({
+        id: 1,
+      });
+    }).pipe(Effect.scoped),
+  ));
 
 test("a changed second during the final guard keeps the watermark and permits a later claim", () =>
   Effect.runPromise(
@@ -305,7 +377,25 @@ test("a changed second during the final guard keeps the watermark and permits a 
     }).pipe(Effect.scoped),
   ));
 
-for (const handling of ["propagated", "caught"] as const)
+test("catching a clock write failure cannot restore dispatch after reopening", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { original, now } = yield* install(db);
+      const { time } = yield* handoff(db, original);
+      db.run(`CREATE TRIGGER lose_clock BEFORE UPDATE OF greatest ON installation
+        BEGIN SELECT RAISE(IGNORE); END`);
+      time.exclusive((advance) => {
+        expect(() => advance(now)).toThrow();
+      });
+      using reopened = db.reopen();
+      reopened.run("DROP TRIGGER lose_clock");
+      expect(() => readReady(reopened)).toThrow();
+      expect(load(reopened)).toEqual(original);
+    }).pipe(Effect.scoped),
+  ));
+
+for (const handling of ["propagated", "caught", "mismatched readback"] as const)
   test(
     "a " +
       handling +
@@ -317,9 +407,16 @@ for (const handling of ["propagated", "caught"] as const)
           const { original, now, at, login, clock, verify, provision, probes } =
             yield* install(db);
           const { visitor } = yield* handoff(db, original);
-          db.run(`CREATE TRIGGER lose_claim BEFORE UPDATE OF data ON installation
-        WHEN json_extract(NEW.data,'$.control.invitation.record.state') = 'claimed'
-        BEGIN SELECT RAISE(IGNORE); END`);
+          db.run(
+            handling === "mismatched readback"
+              ? `CREATE TRIGGER lose_claim AFTER UPDATE OF data ON installation
+               WHEN json_extract(OLD.data,'$.control.invitation.record.state') = 'pending'
+                 AND json_extract(NEW.data,'$.control.invitation.record.state') = 'claimed'
+               BEGIN UPDATE installation SET data = json_set(data, '$.control.application.provider', 'other'); END`
+              : `CREATE TRIGGER lose_claim BEFORE UPDATE OF data ON installation
+               WHEN json_extract(NEW.data,'$.control.invitation.record.state') = 'claimed'
+               BEGIN SELECT RAISE(IGNORE); END`,
+          );
           const claim = claimFirstOwner(request(yield* login(1)));
           const control = yield* OwnerControl.pipe(Effect.provide(visitor));
           let caught = false;
@@ -349,6 +446,9 @@ for (const handling of ["propagated", "caught"] as const)
           expect(caught).toBe(handling === "caught");
           const frozen = load(db);
           expect(frozen.control.invitation?.record.state).toBe("pending");
+          expect(frozen.control.application).toEqual(
+            original.control.application,
+          );
           expect(frozen.control.invitation?.greatestSecond).toBe(
             InvitationWatermark.make(now + 5),
           );
@@ -357,6 +457,17 @@ for (const handling of ["propagated", "caught"] as const)
           const resumed = yield* handoff(restarted, original);
           const again = Effect.provide(resumed.visitor);
           expect(() => resumed.time.exclusive(() => true)).toThrow();
+          ok(original.control.invitation);
+          expect(
+            yield* resumed.reader
+              .read(original.control.invitation.reservation.target)
+              .pipe(
+                Effect.match({
+                  onSuccess: () => null,
+                  onFailure: (error) => error.reason,
+                }),
+              ),
+          ).toBe("evidence");
           expect((yield* Effect.flip(claim.pipe(again, at))).reason).toBe(
             "unavailable",
           );

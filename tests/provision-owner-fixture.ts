@@ -39,15 +39,12 @@ function retained(snapshot: Snapshot, original: Snapshot) {
     },
   });
   deepStrictEqual(record.reservation, reservation);
+  const retainedRecord = original.control.invitation.record;
+  if (retainedRecord.state !== "pending")
+    deepStrictEqual(record, retainedRecord);
   ok(greatestSecond >= reservation.openedAt);
   ok(greatestSecond >= original.control.invitation.greatestSecond);
   if (record.state === "claimed") ok(greatestSecond >= record.boundAt);
-  return { snapshot, invitation };
-}
-
-function enter(db: InstallationJournal, original: Snapshot) {
-  const { snapshot, invitation } = retained(readReady(db), original);
-  return { snapshot, invitation, ...beginDispatch(db, snapshot) };
 }
 
 export const handoff = Effect.fnUntraced(function* (
@@ -57,16 +54,25 @@ export const handoff = Effect.fnUntraced(function* (
   strictEqual(original.control.checkpoint?.through, "complete");
   ok(original.control.invitation);
   const { reservation } = original.control.invitation;
-  const installer = operator(db, {
-    validateRead: (snapshot) => retained(snapshot, original),
-  });
+  const validateRead = (snapshot: Snapshot) => retained(snapshot, original);
+  const installer = operator(db, { validateRead });
+  const read = () => {
+    const snapshot = readReady(db, validateRead);
+    const { invitation } = snapshot.control;
+    ok(invitation);
+    return { snapshot, invitation };
+  };
+  const enter = () => {
+    const { snapshot, invitation } = read();
+    return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+  };
   const reader = yield* InstallationReader.pipe(
     Effect.provide(installer.layer),
   );
   let active: ReturnType<typeof enter> | undefined;
   const time = InvitationTime.of({
     exclusive(run) {
-      const session = enter(db, original);
+      const session = enter();
       active = session;
       try {
         const result = run((observed) => {
@@ -87,7 +93,7 @@ export const handoff = Effect.fnUntraced(function* (
   const store: typeof OwnerControl.Service.store = {
     async get(key) {
       strictEqual(key, firstOwnerKey);
-      const { invitation } = retained(readReady(db), original);
+      const { invitation } = read();
       const value = Option.getOrThrow(encode(invitation.record));
       const { buffer } = new TextEncoder().encode(value);
       return {
