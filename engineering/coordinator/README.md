@@ -478,9 +478,9 @@ Every rollback to coordinator-promoted evidence needs the exact Request
 proof, including the verifier and base generation. An imported target
 can predate the journal. Its proof must agree with the staged release and
 predate every staging that used it. Import does not verify the pilot manifest’s plan ID against that digest.
-The reply does not verify the current serving target. For a confirmed
-Restore, inspection also compares the retained decision with R2 as
-described below.
+The reply does not verify the current serving target. For pending or
+confirmed Restore attempts, inspection compares the retained evidence
+with R2 as described below.
 
 After a coordinator delivery, inspection needs `appliedAt` and the matching
 Observe once the operation settles. A pending observation stays readable.
@@ -694,9 +694,12 @@ eligible. This commits execution 65. Signed inspection then refuses even
 the Restore receipt. Before releasing the pilot, verify the SQLite Restore
 and reopening records and the stamped R2 pointer independently.
 
-A label lookup reads at most 64 executions plus one overflow row. Switch
-checks, including Rollback and Deliver offers, page through all retained
-executions. They check one policy history from the earliest retained Import
+Without a converted index, a label lookup reads at most 64 executions plus
+one overflow row. A live lookup on a converted installation replays the
+retained history once before probing the index. Losing a signed Import
+approval blocks new offers and admissions even when the index is intact.
+Switch checks, including Rollback and Deliver offers, page through all
+retained executions. They check one policy history from the earliest retained Import
 through Pause, Activate, the application journal and the current policy.
 Observation refresh, health projection and platform preflight also check
 that history, including the Admin grant for a retained Reconcile under
@@ -888,10 +891,13 @@ independently.
 
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the
-fence looks unchanged. Before returning a confirmed Restore, inspection
-requires the reopened pointer or a later pilot generation. A conflicting
-stamp on the original reopened bytes or a recorded fence matching the
-reopened R2 version blocks the receipt. An absent stamp or later release
+fence looks unchanged. For a pending or confirmed attempt, the recorded
+fence cannot name the R2 version containing the reopened bytes. Before
+returning a confirmed Restore, inspection requires the reopened pointer or
+a later pilot generation. A conflicting stamp on the original reopened bytes
+blocks the receipt. Closing the pilot again also makes that historical
+confirmation unavailable. Save it before applying a new fence.
+An absent stamp or later release
 cannot independently verify the winner. Account for outstanding writes
 and check R2 separately.
 
@@ -1031,7 +1037,7 @@ Use the private signed host. Keep the original account revoked. Read the executi
 
 1. Check the provider and desired state. If a switch may already have reached the provider, use Reconcile below. If its outcome is uncertain, keep the writer fenced until the provider confirms the target.
 2. In the trusted `<scope>/rules` record set `rollbackRecovery` to `{ target, successor, expires }`. Use the executing target, the chosen direct human production Admin principal and a short expiry in Unix milliseconds. Preserve the rest of the rules. Only the trusted policy operator can issue this nomination.
-3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, their own Access assertion and the current writer epoch for an imported site. The coordinator checks the journal, retained proof, serving predecessor, desired pointer, manifest and current permissions. The SQLite claim rechecks the signed session, grants and nomination. A refusal at this point leaves the claim open. An accepted claim records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
+3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, their own Access assertion and the current writer epoch for an imported site. The coordinator checks the journal and retained proof. After reading the archive it checks the serving predecessor, desired pointer and manifest inside the final ownership and policy checks. The SQLite claim rechecks the signed session, grants and nomination. A refusal at this point leaves the claim open. An accepted claim records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
 4. After a lost reply check for a completed switch first. Reconcile a pending switch against the live target. If no dispatch was attempted, retry the same nomination and target. A recorded successor cannot be replaced by editing the nomination. After acknowledgement, an independent observer verifies the served files and signs Observe. Remove the temporary nomination once settled.
 
 ResumeRollback and Reconcile check that the recorded claim still matches and the acknowledgement cannot predate it. If the clock moves backwards, verify the time, the saved claim and the provider before retrying. ResumeRollback rechecks the retained archive after dispatch. If the archive becomes unavailable and the switch is pending, use Reconcile against the exact confirmed target. A refusal can also arrive after dispatch if authority expires before acknowledgement. Check the actual target even after a 403. Save the private response with the incident record. It identifies the original operator, successor and claim time. History preserves the original decision and observer.

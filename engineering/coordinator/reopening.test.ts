@@ -240,6 +240,7 @@ test.each(["same order", "backup order"])(
         const written = yield* site.readRelease;
         expect(written.text).toBe(site.bytes + "\n");
         // A visible stamp proves the switch, but cannot authorise the caller.
+        yield* site.pinReceipt(restorePaused);
         const before = yield* site.snapshot;
         yield* site.loadSnapshot({
           ...before.storage,
@@ -248,7 +249,9 @@ test.each(["same order", "backup order"])(
             approvals: [admitted],
           },
         });
+        yield* host.restart;
         const damaged = yield* site.snapshot;
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
         expect((yield* site.submit(operator, pin)).status).toBe(409);
         expect(yield* site.snapshot).toEqual(damaged);
         yield* site.loadSnapshot(before.storage);

@@ -497,6 +497,9 @@ export function importedOperations(
         )?.labels;
   const index = Option.getOrUndefined(header(saved));
   if (!index || !sameBinding(index.binding, binding)) return;
+  // The frozen index proves label occupancy, never the continuing integrity
+  // of signed Import approvals. Replay once per live lookup, before probing.
+  if (check && !switchJournal(kv, scope, check.now, check.policy)) return;
   return {
     has(label: Operation) {
       // Only a proved open interval is free. If a boundary disappears,
@@ -682,12 +685,16 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const superseded = result?._tag === "Superseded";
   const reopening =
     !superseded && instruction._tag === "Restore" ? result : undefined;
-  if (reopening?._tag === "Confirmed") {
+  if (reopening?._tag === "Confirmed" || reopening?._tag === "Unconfirmed") {
     // Match the same R2 evidence as a Restore retry. Inspection never
     // confirms a pending attempt or writes either store.
     const pilot = yield* readPilot(bindings.STORE);
     const found = yield* findReopening(kv, pilot, receipt.fence.pointer);
-    if (!found || (!found.unchanged && !found.published)) return conflict();
+    if (
+      reopening._tag === "Confirmed" &&
+      (!found || (!found.unchanged && !found.published))
+    )
+      return conflict();
   }
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.

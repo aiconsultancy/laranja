@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import {
@@ -703,17 +703,27 @@ test.each(["refresh", "health"])(
   30000,
 );
 
-test(
-  "a competing Restore keeps the fence when its attempts fit but the confirmation cannot",
-  () =>
+test.each([true, false])(
+  "a competing Restore keeps the fence if only one winner fits (larger first %s)",
+  (largerFirst) =>
     drill((site, host) =>
       Effect.gen(function* () {
         yield* site.importPilot;
         yield* site.run(pause, site.paused);
-        const first = yield* site.stage(restorePaused);
-        expect((yield* site.approve(first)).status).toBe(200);
-        const next = yield* site.stage(restorePaused, covered);
-        expect((yield* site.approve(next, backup)).status).toBe(200);
+        const first = yield* site.stage(
+          restorePaused,
+          largerFirst ? covered : parties,
+        );
+        expect(
+          (yield* site.approve(first, largerFirst ? backup : reviewer)).status,
+        ).toBe(200);
+        const next = yield* site.stage(
+          restorePaused,
+          largerFirst ? parties : covered,
+        );
+        expect(
+          (yield* site.approve(next, largerFirst ? reviewer : backup)).status,
+        ).toBe(200);
         const { storage } = yield* site.snapshot;
         const admitted = yield* decodeRecord(
           storage["handover:approval:" + first],
@@ -726,6 +736,19 @@ test(
         const item = yield* Effect.promise(() => store.head("release"));
         if (!item) return yield* Effect.die("Missing fence");
         const attempts = { fence: fence.version, approvals: [admitted] };
+        // Model a value limit in UTF-8 bytes. The two valid winner names
+        // differ in length, so only one confirmation fits.
+        const encode = Schema.encodeOption(
+          Schema.fromJsonString(Schema.Unknown),
+        );
+        const size = (value: unknown) =>
+          new TextEncoder().encode(Option.getOrThrow(encode(value))).byteLength;
+        const history = { ...attempts, approvals: [admitted, approval] };
+        const smaller = largerFirst ? approval : admitted;
+        const larger = largerFirst ? admitted : approval;
+        const limit = size({ winner: smaller, history });
+        expect(size(history)).toBeLessThan(limit);
+        expect(size({ winner: larger, history })).toBeGreaterThan(limit);
         let rows = new Map<string, unknown>([
           [reopeningAttemptsKey, attempts],
           ["migration:source", storage["migration:source"]],
@@ -735,7 +758,7 @@ test(
             kv: {
               get: (key) => rows.get(key),
               put: (key, value) => {
-                if (key === reopeningKey)
+                if (size(value) > limit)
                   throw new RangeError("value too large");
                 rows.set(key, value);
               },
@@ -758,6 +781,7 @@ test(
         ).pipe(Effect.flip);
         expect(yield* site.readRelease).toEqual(fence);
         expect(rows.get(reopeningAttemptsKey)).toEqual(attempts);
+        expect(rows.has(reopeningKey)).toBe(false);
         expect(result).toMatchObject({ status: 409 });
       }),
     ),

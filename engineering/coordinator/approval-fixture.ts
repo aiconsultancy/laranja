@@ -141,14 +141,14 @@ export class TrustedHost extends Host {
         const active = yield* fault;
         if (active === "publish-pilot") yield* publishPilot;
         if (active === "occupy-during-proof") {
-          const { generation } = yield* Schema.decodeUnknownEffect(
-            Schema.Struct({ generation: Schema.Natural }),
+          const { _tag, generation } = yield* Schema.decodeUnknownEffect(
+            Schema.Struct({ _tag: Schema.String, generation: Schema.Natural }),
           )(kv.get("state")).pipe(Effect.orDie);
           const manifest =
             "coordinator/" +
             ctx.id.name +
             "/manifests/" +
-            (generation + 1) +
+            (_tag === "recovering" ? generation : generation + 1) +
             ".json";
           yield* Effect.promise(() => STORE.put(manifest, "{}"));
           yield* Effect.promise(() => CONTROL.delete(faultKey));

@@ -372,6 +372,93 @@ const archive = Effect.fnUntraced(function* (
   return { history, upgraded };
 });
 
+test.each(["Request", "Approve", "view"])(
+  "converted reservations still require the superseded Import approval for %s",
+  (action) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const first = yield* site.importPilot;
+        yield* activateSite(site, host);
+        const snapshot = yield* site.snapshot;
+        const earlier = yield* decodeRecord(execution(snapshot, first));
+        const rows = { ...snapshot.storage };
+        // Add 61 synthetic signed stagings to the four actual executions.
+        for (let i = 0; i < 61; i++) {
+          const digest = i.toString(16).padStart(64, "0");
+          const step = { ...earlier, digest };
+          rows["handover:execution:" + digest] = step;
+          rows["handover:approval:" + digest] = step;
+        }
+        const control = yield* host.control;
+        const rules = yield* Effect.promise(() =>
+          control.head(scope + "/rules"),
+        );
+        const policy = yield* Schema.decodeUnknownEffect(FrozenPolicy)({
+          rules: site.staffed,
+          policyVersion: rules?.version,
+          at: yield* Clock.currentTimeMillis,
+        });
+        const text = yield* encode(rows);
+        const converted = upgradeLegacyImport(
+          text,
+          scope,
+          FrozenImportDigest.make(hash(text)),
+          policy,
+        );
+        ok(converted);
+        yield* site.loadSnapshot(converted);
+        const { target, post } = site.candidate;
+        const request = post(
+          operator,
+          { action: "Request", target },
+          scope,
+          "3",
+        );
+        if (action === "Approve") expect((yield* request).status).toBe(200);
+        const intact = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...intact,
+          ["handover:approval:" + first]: undefined,
+        });
+        yield* host.restart;
+        if (action === "view") {
+          yield* site.configure({
+            ...site.staffed,
+            policy: {
+              ...site.staffed.policy,
+              changeScope: { organizationId: "example", projectId: "app" },
+            },
+          });
+          const response = yield* post(
+            operator,
+            {},
+            scope,
+            "3",
+            "/_environment",
+          );
+          expect(response.status).toBe(200);
+          const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+            yield* Effect.promise<unknown>(() => response.json()),
+          );
+          expect(view.blockers).toContain(
+            "Check the staging records and reserved operation labels.",
+          );
+          return;
+        }
+        const attempt =
+          action === "Request"
+            ? request
+            : post(reviewer, { action: "Approve", target }, scope, "3");
+        const before = yield* site.snapshot;
+        expect((yield* attempt).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.loadSnapshot(intact);
+        expect((yield* attempt).status).toBe(200);
+      }),
+    ),
+  30_000,
+);
+
 test.each([false, true])(
   "an upgraded history over a thousand executions retains signed Rollback after failure (distinct %s)",
   (distinct) =>

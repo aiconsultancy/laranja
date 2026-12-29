@@ -392,6 +392,13 @@ const rehearse = Effect.fnUntraced(function* (
       expect((yield* recover).status).toBe(409);
       expect(yield* inspect).toEqual(before);
       yield* Effect.promise(() => store.delete(manifestKey(restored)));
+      yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+      expect((yield* recover).status).toBe(409);
+      expect(yield* inspect).toEqual(before);
+      expect(
+        yield* Effect.promise(() => store.head(manifestKey(restored))),
+      ).not.toBeNull();
+      yield* Effect.promise(() => store.delete(manifestKey(restored)));
     }
     if (!lost && !refresh) {
       // The former executor lost its reply after advancing desired, before

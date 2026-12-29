@@ -87,14 +87,14 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     if (!permitted(checked)) return deny();
     const saved = rollbackRecovery(kv, target);
     let expected = saved ?? undefined;
-    const recheck = Effect.gen(function* () {
+    const recheck = Effect.fnUntraced(function* (admission: typeof writer) {
       yield* writer;
       const { now } = yield* checkRollback(
         bindings.CONTROL,
         bindings.STORE,
         session,
         generation,
-        writer,
+        admission,
       );
       if (!(checked <= now) || !permitted(now))
         return yield* Effect.fail(deny());
@@ -149,16 +149,25 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       !afterPredecessor(kv, scope, generation, checked, session, saved)
     )
       return deny(409);
-    const provider = yield* bindings.PROVIDER.read(scope);
-    if (
-      applied.scope !== scope ||
-      applied.generation !== generation ||
-      provider.target === null ||
-      !sameTarget(provider.target, applied) ||
-      !(yield* deliveryReady(bindings.STORE, target, applied))
-    )
+    if (applied.scope !== scope || applied.generation !== generation)
       return deny(409);
-    yield* recheck;
+    // The claim is durable. Check delivery readiness after the retained
+    // archive read and inside the final ownership and policy window.
+    const prepare = Effect.gen(function* () {
+      const provider = yield* bindings.PROVIDER.read(scope);
+      if (
+        !provider.target ||
+        !sameTarget(provider.target, applied) ||
+        !(yield* deliveryReady(bindings.STORE, target, applied))
+      )
+        return yield* Effect.fail(deny(409));
+      yield* writer;
+    }).pipe(
+      Effect.mapError((error) =>
+        error instanceof Response ? error : deny(503),
+      ),
+    );
+    yield* recheck(prepare);
     const commitTime = () => {
       const at = clock.currentTimeMillisUnsafe();
       return permitted(at) ? authorityTime(session, at, checked) : undefined;
@@ -199,7 +208,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       { _tag: "Deliver", target },
       {
         beforeWrite: Effect.gen(function* () {
-          yield* recheck;
+          yield* recheck(writer);
           const at = commitTime();
           if (at === undefined) return yield* Effect.fail(deny());
           checked = at;
@@ -208,7 +217,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
           const pending = kv.get("pending");
           if (!Schema.is(Target)(pending) || !sameTarget(pending, target))
             return yield* Effect.fail(deny(409));
-          yield* recheck;
+          yield* recheck(writer);
         }),
         acknowledgementTime: () =>
           afterPredecessor(kv, scope, generation, checked, session, receipt) &&
