@@ -1,0 +1,114 @@
+import { hash } from "../src/hosts/import-site.ts";
+import {
+  EntryIdentity,
+  RepositoryPath,
+  Revision,
+} from "../src/preview-plan/index.ts";
+
+interface Fixture {
+  readonly head: string;
+  readonly accepted: { readonly yaml: string } | null;
+}
+type Scenario =
+  | "normal"
+  | "late-approval"
+  | "wrong-parent"
+  | "wrong-file"
+  | "rewind"
+  | "merge"
+  | "orphan"
+  | "addition"
+  | "deletion"
+  | "empty-add"
+  | "empty-remove"
+  | "mode"
+  | "unchanged"
+  | "alternative-first"
+  | "repeat-tip"
+  | "reuse-change"
+  | "reuse-branch"
+  | "self-approval"
+  | "other-intake";
+const config = RepositoryPath.make("laranja.yaml");
+const readme = RepositoryPath.make("README.md");
+// Compare immediate root entries. Subtree identities cover every descendant
+// and preserve empty directories that a recursive file listing would omit.
+type RootEntry = typeof EntryIdentity.Type | `040000 tree ${string}`;
+interface GitTree {
+  readonly revision: typeof Revision.Type;
+  readonly entries: ReadonlyMap<typeof RepositoryPath.Type, RootEntry>;
+}
+const emptyPath = RepositoryPath.make("empty");
+const emptyTree: RootEntry = `040000 tree ${hash("tree 0\0")}`;
+const blob = (text: string, mode = "100644") =>
+  EntryIdentity.make(mode + " blob " + hash(text));
+
+function initialTree(current: Fixture): GitTree {
+  const entries = new Map<typeof RepositoryPath.Type, RootEntry>([
+    [readme, blob("Studio")],
+    [emptyPath, emptyTree],
+  ]);
+  if (current.accepted) entries.set(config, blob(current.accepted.yaml));
+  return { revision: Revision.make(current.head), entries };
+}
+
+// Model complete synthetic Git trees independently of the Change report.
+function gitMove(
+  current: Fixture,
+  revision: string | undefined,
+  text: string,
+  scenario: Scenario,
+  priorTree?: GitTree,
+) {
+  const unrelated = Revision.make("f".repeat(40));
+  const parent =
+    scenario === "wrong-parent" ? unrelated : Revision.make(current.head);
+  const previous =
+    scenario === "rewind" || scenario === "wrong-parent"
+      ? unrelated
+      : (priorTree?.revision ?? Revision.make(current.head));
+  const parents = [parent];
+  if (scenario === "merge") parents.push(unrelated);
+  if (scenario === "orphan") parents.pop();
+  const before = new Map((priorTree ?? initialTree(current)).entries);
+  if (scenario === "unchanged") before.set(config, blob(text));
+  const after = new Map(before);
+  if (scenario === "empty-remove") after.delete(emptyPath);
+  if (scenario === "empty-add")
+    after.set(RepositoryPath.make("extra"), emptyTree);
+  const file = scenario === "wrong-file" ? text + "\n" : text;
+  after.set(config, blob(file));
+  if (scenario === "deletion") after.delete(readme);
+  if (scenario === "mode") after.set(readme, blob("Studio", "100755"));
+  if (scenario === "addition")
+    after.set(RepositoryPath.make("other.txt"), blob("Other"));
+  // Explicit revisions identify fixed pilot fixtures and intentional
+  // rewinds. Hash all parents and the full sorted tree for later attempts.
+  const entries = [...after].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const commit =
+    revision ?? hash(JSON.stringify([parents, entries])).slice(0, 40);
+  return {
+    previous: { revision: previous, entries: before },
+    next: { revision: Revision.make(commit), entries: after },
+    file,
+    parents,
+  };
+}
+
+function onlySettings(previous: GitTree, next: GitTree) {
+  const paths = new Set([...previous.entries.keys(), ...next.entries.keys()]);
+  const changed = [...paths].filter(
+    (path) => previous.entries.get(path) !== next.entries.get(path),
+  );
+  return changed.length === 1 && changed[0] === config;
+}
+
+export {
+  type Scenario,
+  type GitTree,
+  config,
+  blob,
+  initialTree,
+  gitMove,
+  onlySettings,
+};

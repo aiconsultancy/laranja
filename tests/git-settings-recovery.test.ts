@@ -15,6 +15,7 @@ import { configKey, projectConfig } from "../src/hosts/project-config.ts";
 import {
   access,
   gitMove,
+  host,
   firstMove,
   submitted,
   loseReply,
@@ -26,7 +27,7 @@ import {
   state,
   yaml,
 } from "./git-settings-fixture.ts";
-import { authorize, owner } from "./site-fixture.ts";
+import { authorize, fixture, owner } from "./site-fixture.ts";
 
 test("one fenced project accepts two reviews then recovers forward after rejection and cleanup", () =>
   Effect.runPromise(
@@ -763,4 +764,74 @@ test("standalone initialization preserves the original review until a recorded r
     expect(pending.retained()?.incoming?.review).toEqual(incoming.review);
     const current = yield* refresh(access);
     expect(current.writer().retained()?.incoming?.review).toEqual(review);
+  }).pipe(Effect.runPromise));
+
+test("marker loss cannot admit an older gateway plan or advertise a free slot", () =>
+  Effect.gen(function* () {
+    const storage = fixture();
+    const actor = yield* signed(owner);
+    const gateway = projectConfig(storage.env.STORE, actor);
+    const patch = yield* proposeSettings(host(state), request(), yaml);
+    const { apply } = yield* gateway.plan(patch.next);
+    const project = yield* openProject(storage);
+    const key = configKey(actor, patch.current.scope);
+    storage.values.delete(key);
+    expect((yield* Effect.flip(gateway.apply(apply))).status).toBe(409);
+    expect((yield* Effect.flip(gateway.get({}))).status).toBe(409);
+    expect(storage.values.has(key)).toBe(false);
+    expect(project.current()).toBeUndefined();
+  }).pipe(Effect.runPromise));
+
+test("a caller cannot replace the original comparison before writer setup", () =>
+  Effect.gen(function* () {
+    const { incoming, writer } = yield* submitted();
+    const original = structuredClone(incoming.review);
+    Object.assign(incoming.review, { reportedBy: incoming.proposal.author });
+    expect(incoming.review).not.toEqual(original);
+    const pending = writer({ ...firstMove, incoming });
+    expect(pending.retained()?.incoming?.review).toEqual(original);
+    expect(
+      (yield* Effect.flip(verifySettingsAcceptance(pending, request()))).phase,
+    ).toBe("store");
+  }).pipe(Effect.runPromise));
+
+test("a late approval never replaces the comparison captured before it", () =>
+  Effect.gen(function* () {
+    const { incoming, writer, history } = yield* submitted(
+      yaml,
+      state,
+      "late-approval",
+    );
+    writer({ ...firstMove, incoming });
+    const original = history().at(-1);
+    expect(original?.comparison?.sequence).toBe(incoming.sequenceAtMove);
+    expect(original?.comparison?.candidates[0].approval).toBeNull();
+    expect(original?.observed?.approvalSequence).toBeNull();
+    expect(incoming.review.sequence).toBeGreaterThan(incoming.sequenceAtMove);
+  }).pipe(Effect.runPromise));
+
+test("an operator can revoke a review and tighten a lock while the projection is damaged", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const writer = first.writer();
+    const pending = yield* restart(writer);
+    project.restoreSnapshot(pending, null);
+    const policy = yield* Schema.decodeEffect(Policy)({
+      ...access,
+      members: access.members.filter((m) => m.principal !== "user:reviewer"),
+    });
+    const locked = { ...pending.locked, warningHours: true };
+    yield* project.setPolicy(policy);
+    yield* first.locks(locked);
+    const archived = settingsArchive(pending);
+    project.restoreSnapshot(pending, archived);
+    expect(project.current()).toBeUndefined();
+    project.restoreSnapshot({ ...pending, policy }, archived);
+    expect(project.current()).toBeUndefined();
+    project.restoreSnapshot({ ...pending, policy, locked }, archived);
+    expect((yield* restart(writer)).locked).toEqual(locked);
+    expect(
+      (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
+    ).toBe("conflict");
   }).pipe(Effect.runPromise));

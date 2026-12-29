@@ -28,12 +28,19 @@ import { hash } from "../src/hosts/import-site.ts";
 import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
 import {
   CandidatePin,
-  EntryIdentity,
   PlanError,
-  RepositoryPath,
   Revision,
   SourceAlias,
 } from "../src/preview-plan/index.ts";
+import {
+  type Scenario,
+  type GitTree,
+  config,
+  blob,
+  initialTree,
+  gitMove,
+  onlySettings,
+} from "./git-settings-tree.ts";
 import { candidate } from "./hosted-client-fixture.ts";
 import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
 
@@ -169,100 +176,6 @@ function target(current: Fixture, attempt: number) {
     revision: undefined,
   };
 }
-type Scenario =
-  | "normal"
-  | "late-approval"
-  | "wrong-parent"
-  | "wrong-file"
-  | "rewind"
-  | "merge"
-  | "orphan"
-  | "addition"
-  | "deletion"
-  | "empty-add"
-  | "empty-remove"
-  | "mode"
-  | "unchanged"
-  | "alternative-first"
-  | "repeat-tip"
-  | "reuse-change"
-  | "reuse-branch"
-  | "self-approval"
-  | "other-intake";
-const config = RepositoryPath.make("laranja.yaml");
-const readme = RepositoryPath.make("README.md");
-// Compare immediate root entries. Subtree identities cover every descendant
-// and preserve empty directories that a recursive file listing would omit.
-type RootEntry = typeof EntryIdentity.Type | `040000 tree ${string}`;
-interface GitTree {
-  readonly revision: typeof Revision.Type;
-  readonly entries: ReadonlyMap<typeof RepositoryPath.Type, RootEntry>;
-}
-const emptyPath = RepositoryPath.make("empty");
-const emptyTree: RootEntry = `040000 tree ${hash("tree 0\0")}`;
-const blob = (text: string, mode = "100644") =>
-  EntryIdentity.make(mode + " blob " + hash(text));
-
-function initialTree(current: Fixture): GitTree {
-  const entries = new Map<typeof RepositoryPath.Type, RootEntry>([
-    [readme, blob("Studio")],
-    [emptyPath, emptyTree],
-  ]);
-  if (current.accepted) entries.set(config, blob(current.accepted.yaml));
-  return { revision: Revision.make(current.head), entries };
-}
-
-// Model complete synthetic Git trees independently of the Change report.
-function gitMove(
-  current: Fixture,
-  revision: string | undefined,
-  text: string,
-  scenario: Scenario,
-  priorTree?: GitTree,
-) {
-  const unrelated = Revision.make("f".repeat(40));
-  const parent =
-    scenario === "wrong-parent" ? unrelated : Revision.make(current.head);
-  const previous =
-    scenario === "rewind" || scenario === "wrong-parent"
-      ? unrelated
-      : (priorTree?.revision ?? Revision.make(current.head));
-  const parents = [parent];
-  if (scenario === "merge") parents.push(unrelated);
-  if (scenario === "orphan") parents.pop();
-  const before = new Map((priorTree ?? initialTree(current)).entries);
-  if (scenario === "unchanged") before.set(config, blob(text));
-  const after = new Map(before);
-  if (scenario === "empty-remove") after.delete(emptyPath);
-  if (scenario === "empty-add")
-    after.set(RepositoryPath.make("extra"), emptyTree);
-  const file = scenario === "wrong-file" ? text + "\n" : text;
-  after.set(config, blob(file));
-  if (scenario === "deletion") after.delete(readme);
-  if (scenario === "mode") after.set(readme, blob("Studio", "100755"));
-  if (scenario === "addition")
-    after.set(RepositoryPath.make("other.txt"), blob("Other"));
-  // Explicit revisions identify fixed pilot fixtures and intentional
-  // rewinds. Hash all parents and the full sorted tree for later attempts.
-  const entries = [...after].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const commit =
-    revision ?? hash(JSON.stringify([parents, entries])).slice(0, 40);
-  return {
-    previous: { revision: previous, entries: before },
-    next: { revision: Revision.make(commit), entries: after },
-    file,
-    parents,
-  };
-}
-
-function onlySettings(previous: GitTree, next: GitTree) {
-  const paths = new Set([...previous.entries.keys(), ...next.entries.keys()]);
-  const changed = [...paths].filter(
-    (path) => previous.entries.get(path) !== next.entries.get(path),
-  );
-  return changed.length === 1 && changed[0] === config;
-}
-
 // Full retained records keep the pre-decision observation even when a move
 // is overtaken or closes without an acceptance. Never hand these to clients.
 function evidence(
@@ -271,20 +184,23 @@ function evidence(
   locked: Snapshot["locked"],
   tree: GitTree | undefined,
   observed?: typeof GitSettingsObservation.Type,
+  comparison?: typeof Comparison.Type,
 ) {
-  return structuredClone({ archive, policy, locked, tree, observed });
+  return structuredClone({
+    archive,
+    policy,
+    locked,
+    tree,
+    observed,
+    comparison,
+  });
 }
 
-// One operator reservation per store and project, outside the local
-// projection. An interrupted or lost reservation needs reconciliation.
-const reservations = new WeakMap<
-  ReturnType<typeof fixture>["values"],
-  Set<string>
->();
 const reserve = Effect.fnUntraced(function* (
   current: Fixture,
   storage: ReturnType<typeof fixture>,
   retained: Archive,
+  tree: GitTree = initialTree(current),
 ) {
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
   const initial = yield* Schema.decodeUnknownEffect(
@@ -302,21 +218,13 @@ const reserve = Effect.fnUntraced(function* (
     key: scopeKey,
     owner: "git",
   });
-  const keys = reservations.get(values) ?? new Set<string>();
-  if (keys.has(scopeKey)) return yield* PlanError.make({ phase: "conflict" });
-  keys.add(scopeKey);
-  reservations.set(values, keys);
   const owns = () => values.get(scopeKey) === marker;
-  const reserved = yield* Effect.promise(() =>
-    env.STORE.put(scopeKey, marker, { onlyIf: { etagDoesNotMatch: "*" } }),
-  );
-  if (!reserved) return yield* PlanError.make({ phase: "conflict" });
+  if (!storage.reserveKey(scopeKey, marker))
+    return yield* PlanError.make({ phase: "conflict" });
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
-    history: [
-      evidence(initial, originPolicy, current.locked, initialTree(current)),
-    ],
+    history: [evidence(initial, originPolicy, current.locked, tree)],
     policy: originPolicy,
     locked: structuredClone(current.locked),
   };
@@ -351,10 +259,11 @@ function commit(
   archive: typeof GitSettingsArchive.Type,
   tree = project.ledger.tree,
   observed?: typeof GitSettingsObservation.Type,
+  comparison?: typeof Comparison.Type,
 ) {
   const local = structuredClone({ snapshot, archived: archive, tree });
   const { history, policy, locked } = project.operator;
-  history.push(evidence(archive, policy, locked, tree, observed));
+  history.push(evidence(archive, policy, locked, tree, observed, comparison));
   project.ledger = local;
 }
 function currentControls({ ledger: { snapshot, tree }, operator }: Project) {
@@ -441,7 +350,14 @@ const observeTree = Effect.fnUntraced(function* (
   );
   if (!project.owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
-  commit(project, moved, settingsArchive(moved), observed, incoming);
+  commit(
+    project,
+    moved,
+    settingsArchive(moved),
+    observed,
+    incoming,
+    incoming?.review,
+  );
   if (incoming && !moved.incoming)
     return yield* PlanError.make({ phase: "conflict" });
 });
@@ -708,6 +624,7 @@ const submitPatch = Effect.fnUntraced(function* (
     scenario === "alternative-first"
       ? (yield* retire("alternative")).review
       : approved;
+  const originalReview = structuredClone(early ? pending : atMove);
   const observed = structuredClone(early ?? (yield* move(atMove)));
   // Build the submitted claim separately. A later approval or another
   // author cannot change the observation retained at the protected move.
@@ -730,20 +647,20 @@ const submitPatch = Effect.fnUntraced(function* (
       : {
           ...structuredClone(observed),
           approvalSequence: observed.approvalSequence,
-          review: atMove,
+          review: originalReview,
         };
   const moved = yield* observeSettingsMove(
     previous,
     git.next.revision,
-    authenticated,
+    structuredClone(authenticated),
   );
   const loseArchive = () => {
     project.ledger = { ...project.ledger, archived: null };
   };
   const locks = Effect.fnUntraced(function* (locked: Snapshot["locked"]) {
     const snapshot = load(project);
-    if (!snapshot) return yield* Effect.die("Missing snapshot");
     project.operator.locked = structuredClone(locked);
+    if (!snapshot) return;
     project.ledger = {
       ...project.ledger,
       snapshot: { ...snapshot, locked: structuredClone(locked) },
@@ -769,7 +686,14 @@ const submitPatch = Effect.fnUntraced(function* (
         // A standalone refresh can precede projection setup. Retain the
         // actual move first, then append the authenticated comparison.
         if (refreshed)
-          commit(project, moved, settingsArchive(moved), git.next, observed);
+          commit(
+            project,
+            moved,
+            settingsArchive(moved),
+            git.next,
+            observed,
+            originalReview,
+          );
         // This one-time standalone setup also selects the simulated live
         // controls. Recovery on a shared handle cannot initialise them.
         project.operator.policy = structuredClone(policy);
@@ -785,6 +709,7 @@ const submitPatch = Effect.fnUntraced(function* (
           settingsArchive(checked),
           git.next,
           refreshed ? undefined : observed,
+          refreshed ? undefined : originalReview,
         );
       }
       return {
@@ -867,6 +792,7 @@ const submitPatch = Effect.fnUntraced(function* (
     locks,
     cleanup: report("all"),
     retireOther: report("alternative"),
+    history: () => structuredClone(project.operator.history),
     writer: bind(atMove),
     misboundWriter: (other: typeof GitSettingsObservation.Type) =>
       bind(atMove, originPolicy, structuredClone(other))(),
@@ -884,7 +810,7 @@ const submitted = Effect.fnUntraced(function* (
   priorTree?: GitTree,
   { retained = empty }: { readonly retained?: Archive } = {},
 ) {
-  const project = yield* reserve(current, fixture(), retained);
+  const project = yield* reserve(current, fixture(), retained, priorTree);
   return yield* submitPatch(project, text, current, scenario, priorTree);
 });
 
@@ -912,13 +838,12 @@ const openProject = Effect.fnUntraced(function* (
     const policy = yield* Schema.decodeEffect(Policy)(input);
     const snapshot = load(project);
     if (
-      !project.owns() ||
-      !snapshot ||
       !policy.changeScope ||
       configKey(policy, policy.changeScope) !== project.scopeKey
     )
       return yield* PlanError.make({ phase: "conflict" });
     project.operator.policy = structuredClone(policy);
+    if (!snapshot) return;
     project.ledger = { ...project.ledger, snapshot: { ...snapshot, policy } };
   });
   const next = Effect.fnUntraced(function* (

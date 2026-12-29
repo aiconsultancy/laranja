@@ -73,14 +73,23 @@ function fixture(
   origin = Origin.make("https://example.com"),
 ) {
   const values = new Map<string, string>();
+  // Model an independently owned, immutable reservation. Damage to the
+  // local map cannot make that key available to a competing writer.
+  const reservations = new Map<string, string>();
+  const reserveKey = (key: string, marker: string) => {
+    if (values.has(key) || reservations.has(key)) return false;
+    reservations.set(key, marker);
+    values.set(key, marker);
+    return true;
+  };
   let releaseUploaded: Date | undefined;
   const STORE: Store = {
     async head(key) {
-      const v = values.get(key);
+      const v = reservations.get(key) ?? values.get(key);
       return v === undefined ? null : { etag: sha(v) };
     },
     async get(key) {
-      const value = values.get(key);
+      const value = reservations.get(key) ?? values.get(key);
       if (value === undefined) return null;
       const { buffer } = new TextEncoder().encode(value);
       return {
@@ -94,6 +103,7 @@ function fixture(
       };
     },
     async put(key, value, { onlyIf }) {
+      if (reservations.has(key)) return null;
       const old = values.get(key);
       if (
         old === undefined
@@ -195,6 +205,6 @@ function fixture(
       },
     };
   };
-  return { env, values, call, send, stage, verified };
+  return { env, values, reserveKey, call, send, stage, verified };
 }
 export { fixture, sign, issuer, audience, owner, worker, policy };
