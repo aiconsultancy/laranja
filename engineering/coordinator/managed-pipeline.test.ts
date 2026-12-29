@@ -1,8 +1,17 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema, ConfigProvider, Console } from "effect";
+import {
+  Clock,
+  Deferred,
+  Fiber,
+  Effect,
+  Schema,
+  ConfigProvider,
+  Console,
+} from "effect";
 import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
+import { customFetch } from "jose";
 
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
@@ -21,11 +30,13 @@ import {
   fixture as site,
   policy,
   sign,
-  trackedAccess,
+  trackedKeyOptions,
 } from "../../tests/site-fixture.ts";
 import { PipelineBinding, readPipeline } from "./managed-pipeline.ts";
+import { pipelineAccess } from "./pipeline-access.ts";
 import { pipelineReader } from "./pipeline-reader.ts";
 
+const trackedAccess = pipelineAccess(trackedKeyOptions[customFetch]);
 const origin = "https://preview.example.org";
 const url = origin + "/pipeline";
 const selected = {
@@ -898,3 +909,109 @@ test.each(["authorization", "project", "mcp"] as const)(
     }).pipe(Effect.scoped, Effect.runPromise);
   },
 );
+
+const discovery = (token: string, signal?: AbortSignal) =>
+  new Request(origin + "/p/mcp", {
+    method: "POST",
+    body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    headers: {
+      "Content-Type": "application/json",
+      "Cf-Access-Jwt-Assertion": token,
+    },
+    ...(signal ? { signal } : {}),
+  });
+const localEnv = Effect.gen(function* () {
+  return {
+    ...site().env,
+    ACCESS_POLICY: yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(binding.policy),
+  };
+});
+
+test("Pipeline discovery refuses a clock rewind after signed key verification", () =>
+  Effect.gen(function* () {
+    const { db, reader, host, now } = yield* fixture;
+    const env = yield* localEnv;
+    let at = now * 1000;
+    const access = pipelineAccess((url) => {
+      at += 1000;
+      return trackedKeyOptions[customFetch](url);
+    });
+    const check: typeof access = (...args) =>
+      access(...args).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            at -= 500;
+          }),
+        ),
+      );
+    const source = yield* Clock.Clock;
+    const clock: Clock.Clock = {
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+      currentTimeMillis: Effect.sync(() => at),
+      currentTimeMillisUnsafe: () => at,
+      sleep: (duration: Parameters<typeof source.sleep>[0]) =>
+        source.sleep(duration),
+    };
+    const handle = gatewayHandler(
+      check,
+      undefined,
+      pipelineReader(db, { ...host, verify: check }),
+    );
+    const response = yield* handle(discovery(reader), env).pipe(
+      Effect.provideService(Clock.Clock, clock),
+    );
+    const text = yield* Effect.promise(() => response.text());
+    expect(text).not.toContain("get_pipeline");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an aborted Pipeline key request drains alone while another session completes", () => {
+  const cancel = new AbortController();
+  return Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    const env = yield* localEnv;
+    const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+    let closed = false;
+    let calls = 0;
+    const started = yield* Deferred.make<void>();
+    const access = pipelineAccess((url, { signal }) => {
+      if (++calls > 1) return trackedKeyOptions[customFetch](url);
+      return execute(
+        Effect.gen(function* () {
+          yield* Deferred.succeed(started, undefined);
+          return yield* Effect.never;
+        }).pipe(
+          Effect.ensuring(
+            Effect.delay(
+              Effect.sync(() => {
+                closed = true;
+              }),
+              "10 millis",
+            ),
+          ),
+        ),
+        { signal },
+      );
+    });
+    const handle = gatewayHandler(
+      access,
+      undefined,
+      pipelineReader(db, { ...host, verify: access }),
+    );
+    const first = yield* Effect.forkChild(
+      handle(discovery(reader, cancel.signal), env),
+    );
+    yield* Deferred.await(started);
+    const second = yield* Effect.forkChild(handle(discovery(reader), env));
+    yield* Effect.yieldNow;
+    cancel.abort();
+    expect((yield* Fiber.join(first)).status).toBe(403);
+    expect(closed).toBe(true);
+    const reply = yield* Fiber.join(second);
+    expect(yield* Effect.promise(() => reply.text())).toContain("get_pipeline");
+  }).pipe(Effect.timeout("2 seconds"), Effect.scoped, Effect.runPromise);
+});

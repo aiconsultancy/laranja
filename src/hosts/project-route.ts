@@ -27,6 +27,7 @@ import {
 import { projectCall, type ProjectSession } from "./project-operations.ts";
 import { readEvidence } from "./release-evidence.ts";
 import type { Store } from "./store.ts";
+import type { verificationClock } from "./verification-clock.ts";
 import { watchEvents, WatchQuery } from "./watch-events.ts";
 
 const headers = {
@@ -95,22 +96,33 @@ export function withPipeline(
     currentPolicy,
     policy,
     assertion,
-    clock,
+    verification,
   }: {
     currentPolicy: () => string;
     policy: string;
     assertion: string | null;
-    clock: Clock.Clock;
+    verification: ReturnType<typeof verificationClock> | undefined;
   },
 ) {
   let selected: ReturnType<PipelineReader>;
   const unchanged = () =>
     policy === currentPolicy() &&
-    assertion === request.headers.get("Cf-Access-Jwt-Assertion");
+    assertion === request.headers.get("Cf-Access-Jwt-Assertion") &&
+    current();
+  const current = () => {
+    if (!verification) return false;
+    const now = verification.clock.currentTimeMillisUnsafe();
+    return verification.validAt(base.actor.sessionActiveAt, now, now);
+  };
   const pipeline = () => {
     try {
-      if (!preview || !unchanged()) return;
-      selected ??= preview(base.actor, request, currentPolicy, clock);
+      if (!preview || !verification || !unchanged()) return;
+      selected ??= preview(
+        base.actor,
+        request,
+        currentPolicy,
+        verification.clock,
+      );
       return selected?.read;
     } catch {
       return;

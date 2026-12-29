@@ -1,4 +1,6 @@
-import { Effect, Stream } from "effect";
+import { Clock, Effect, Stream } from "effect";
+
+import { verificationClock } from "./verification-clock.ts";
 const error = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 export const boundedBody = Effect.fn("gateway.boundedBody")(function* (
@@ -84,3 +86,19 @@ export function beforeDispatch<A, E, R>(
     ),
   );
 }
+
+export const projectAccess = Effect.fnUntraced(function* <A>(
+  request: Request,
+  enabled: boolean,
+  verify: Effect.Effect<A, Response>,
+) {
+  if (!enabled) return { actor: yield* verify, verification: undefined };
+  const verification = verificationClock(yield* Clock.Clock, 0);
+  yield* verification.clock.currentTimeMillis;
+  const actor = yield* beforeDispatch(
+    request,
+    true,
+    verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
+  );
+  return { actor, verification };
+});

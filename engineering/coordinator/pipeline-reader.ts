@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { Policy } from "../../src/hosts/access.ts";
 import { ManagedTestHistory } from "../../src/hosts/managed-run-contract.ts";
@@ -48,7 +48,6 @@ export function pipelineReader(
     )
       return;
     let allowed = () => true;
-    const start = clock.currentTimeMillisUnsafe();
     const permitted = () =>
       request.headers.get("Cf-Access-Jwt-Assertion") === token &&
       !request.signal.aborted &&
@@ -63,12 +62,7 @@ export function pipelineReader(
     const current = () => {
       if (!permitted() || !allowed()) return false;
       const now = clock.currentTimeMillisUnsafe();
-      return (
-        now >= start &&
-        actor.sessionActiveAt(start) &&
-        actor.sessionActiveAt(now) &&
-        !request.signal.aborted
-      );
+      return actor.sessionActiveAt(now) && !request.signal.aborted;
     };
     if (!current()) return;
     const read = Effect.gen(function* () {
@@ -89,6 +83,7 @@ export function pipelineReader(
           },
           query,
         ).pipe(
+          Effect.provideService(Clock.Clock, clock),
           Effect.flatMap(({ response, current }) => {
             allowed = current;
             return Effect.tryPromise({

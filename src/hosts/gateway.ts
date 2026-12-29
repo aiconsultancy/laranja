@@ -35,7 +35,7 @@ import {
   type ConnectedEnvironment,
   type EnvironmentBindings,
 } from "./environment-binding.ts";
-import { beforeDispatch, commandBody, form } from "./gateway-input.ts";
+import { projectAccess, commandBody, form } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
   gatewayVersionHeader,
@@ -866,7 +866,7 @@ export function gatewayHandler(
   ) {
     const policy = env.ACCESS_POLICY;
     const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
-    const actor = yield* beforeDispatch(
+    const { actor, verification } = yield* projectAccess(
       request,
       scopedInput(path),
       authorize(policy, request),
@@ -905,7 +905,7 @@ export function gatewayHandler(
           currentPolicy: () => env.ACCESS_POLICY,
           policy,
           assertion,
-          clock: yield* Clock.Clock,
+          verification,
         },
       );
       const response =
