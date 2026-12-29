@@ -939,7 +939,7 @@ export function gatewayHandler(
     env: Bindings,
   ) {
     const handoff = yield* PipelineHandoff;
-    if (handoff && !handoff.accept(request)) {
+    if (handoff && !handoff.accept(request, yield* Effect.fiber)) {
       yield* Effect.uninterruptible(handoff.release(request));
       return error(403);
     }

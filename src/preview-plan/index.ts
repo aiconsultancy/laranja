@@ -54,5 +54,6 @@ export {
   ManagedChoices,
   ManagedRecipe,
   ManagedReportPath,
+  managedSelection,
   planManaged,
 } from "./internal/managed.ts";

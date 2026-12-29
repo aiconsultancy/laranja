@@ -223,35 +223,38 @@ const readPipeline = Effect.fnUntraced(function* (
           if (!bound(input)) return Effect.fail(denied());
           const post = operator.pipeline.post(input);
           if (!bound(input)) return Effect.fail(denied());
-          return beforeDispatch(input, post).pipe(
-            Effect.mapError(denied),
-            Effect.provideService(PipelineHandoff, {
-              // A substituted request can tee the original body. Neither
-              // cancellation can settle until both readers are released.
-              release: (candidate) =>
-                candidate === input
-                  ? releaseUnread(input)
-                  : Effect.all(
-                      [releaseUnread(input), releaseUnread(candidate)],
-                      { concurrency: 2, discard: true },
-                    ),
-              current: () => accepted && bound(input),
-              accept(candidate) {
-                refused ||= accepted;
-                accepted = true;
-                return bound(candidate);
-              },
-              retain(candidate, response, current) {
-                refused ||= !accepted || captured !== undefined;
-                if (!bound(candidate)) return false;
-                captured = {
-                  response,
-                  current: () => current() && bound(candidate),
-                };
-                return true;
-              },
-            }),
+          // A child inherits services, but cannot take ownership of dispatch.
+          const local = Effect.withFiber((owner) =>
+            post.pipe(
+              Effect.provideService(PipelineHandoff, {
+                // A substituted request can tee the original body. Neither
+                // cancellation can settle until both readers are released.
+                release: (candidate) =>
+                  candidate === input
+                    ? releaseUnread(input)
+                    : Effect.all(
+                        [releaseUnread(input), releaseUnread(candidate)],
+                        { concurrency: 2, discard: true },
+                      ),
+                current: () => accepted && bound(input),
+                accept(candidate, caller) {
+                  refused ||= accepted || caller !== owner;
+                  accepted = true;
+                  return bound(candidate);
+                },
+                retain(candidate, response, current) {
+                  refused ||= !accepted || captured !== undefined;
+                  if (!bound(candidate)) return false;
+                  captured = {
+                    response,
+                    current: () => current() && bound(candidate),
+                  };
+                  return true;
+                },
+              }),
+            ),
           );
+          return beforeDispatch(input, local).pipe(Effect.mapError(denied));
         }),
       releaseUnread,
     );

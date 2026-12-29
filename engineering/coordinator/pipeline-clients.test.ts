@@ -261,6 +261,8 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
         request.headers.set("Cf-Access-Jwt-Assertion", substitute);
         return local(request, env);
       },
+      (request: Request, env: Parameters<typeof local>[1]) =>
+        local(request, env).pipe(Effect.forkChild, Effect.flatMap(Fiber.join)),
       () => Effect.succeed(new Response("{}")),
       () => Effect.die("private"),
       (request: Request, env: Parameters<typeof local>[1]) =>
@@ -420,6 +422,24 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       );
       expect(yield* tools(selection)).not.toContain(name);
     }
+    const stale = gateway(
+      trackedAccess,
+      undefined,
+      pipelineReader(db, {
+        ...host,
+        current: () => ({
+          ...binding,
+          setup: {
+            ...binding.setup,
+            choices: {
+              root: binding.setup.catalog.root,
+              head: "f".repeat(40),
+            },
+          },
+        }),
+      }),
+    );
+    expect(yield* tools(stale)).not.toContain(name);
     let inspected = false;
     const unrelated = gateway(trackedAccess, undefined, () => {
       inspected = true;

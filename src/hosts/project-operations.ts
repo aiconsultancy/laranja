@@ -206,7 +206,10 @@ function operation<const N extends string, I, E, O, F>(
 // response. Ordinary gateway requests have no local output sink.
 export const PipelineHandoff = Context.Reference<
   | {
-      accept: (request: Request) => boolean;
+      accept: (
+        request: Request,
+        caller: Effect.Success<typeof Effect.fiber>,
+      ) => boolean;
       release: (request: Request) => Effect.Effect<void>;
       current: () => boolean;
       retain: (
