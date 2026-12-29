@@ -641,6 +641,7 @@ export const approvedOrder = Effect.fnUntraced(function* (
       approval.digest,
       approval.order,
       now,
+      checked.session,
     )
       ? Effect.succeed(approval)
       : Effect.fail(conflict());
@@ -825,7 +826,35 @@ function reopeningSequence(kv: ReadStore, closing: Approval, now: number) {
   if (!window || since === undefined) return;
   const earliest = Math.max(closing.approvedAt, since);
   if (earliest > window.through) return;
-  return attemptOrder(kv, closing, earliest);
+  const ordered = attemptOrder(kv, closing, earliest);
+  const decisions: Decision[] = [window];
+  const uses: PolicyUse[] = [{ ...decisionUse(window), from: earliest }];
+  return {
+    append(row: Approval) {
+      // Missing approvals can be restaged but cannot extend a past attempt.
+      const saved = kv.get(approvalKey(row.digest));
+      const decision =
+        saved === undefined
+          ? { approval: row, through: row.authority.expires - 1, exact: true }
+          : decisionWindow(kv, row, now, closing);
+      if (!decision || !ordered(row, decision.through)) return false;
+      decisions.push(decision);
+      uses.push(decisionUse(decision));
+      return true;
+    },
+    valid(session: PolicySnapshot) {
+      return orderedPolicies(
+        {
+          prefix: [],
+          windows: [],
+          suffix: [...uses, policyUse(session.authority, now)],
+        },
+        [],
+        decisions,
+        session,
+      );
+    },
+  };
 }
 
 // Confirmation clears the entire attempts record, including backup orders.
@@ -836,6 +865,7 @@ function retainedDecisions(
   digest: Approval["digest"],
   order: Approval["order"],
   now: number,
+  session: PolicySnapshot,
 ) {
   const history = restoreHistory(kv, order);
   if (!history) return;
@@ -845,16 +875,7 @@ function retainedDecisions(
   const ordered = closing && reopeningSequence(kv, closing, now);
   if (closing && !ordered) return;
   for (const row of records) {
-    // A missing latest approval may be restaged from retained evidence.
-    // It never extends that attempt beyond its recorded authority.
-    const latest = Option.getOrUndefined(
-      decodeApproval(kv.get(approvalKey(row.digest))),
-    );
-    const through =
-      latest && latest.approvedAt > row.approvedAt
-        ? Math.min(latest.approvedAt, row.authority.expires - 1)
-        : row.authority.expires - 1;
-    if (!ordered?.(row, through)) return;
+    if (!ordered?.append(row)) return;
     const steps = attempts.get(row.digest) ?? [];
     const previous = steps.at(-1);
     if (previous && previous.approvedAt >= row.approvedAt) return;
@@ -862,6 +883,7 @@ function retainedDecisions(
     attempts.set(row.digest, steps);
   }
 
+  if (ordered && !ordered.valid(session)) return;
   let selected;
   let executed = false;
   for (const [id, steps] of attempts) {
@@ -919,7 +941,7 @@ export const approveOrder = Effect.fnUntraced(function* (
   const { storage } = ctx;
   const refused = storage.transactionSync(() => {
     const { kv } = storage;
-    const retained = retainedDecisions(kv, digest, order, since);
+    const retained = retainedDecisions(kv, digest, order, since, session);
     if (!retained) return conflict();
     const now = authorityTime(session, clock.currentTimeMillisUnsafe(), since);
     if (now === undefined || !partiesGranted(session.rules, order, now))

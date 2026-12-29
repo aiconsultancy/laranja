@@ -221,9 +221,9 @@ test(
   30000,
 );
 
-test(
-  "the Restore closing order must still cover the final observation before a backup can reopen",
-  () =>
+test.each(["JWT", "grant"])(
+  "the Restore closing %s must cover the final observation before a backup can reopen",
+  (boundary) =>
     drill((site, host) =>
       Effect.gen(function* () {
         const { live, send } = yield* deliverAfterActivate(site, host);
@@ -247,16 +247,34 @@ test(
         expect((yield* site.submit(operator, first)).status).toBe(409);
         const control = yield* host.control;
         yield* Effect.promise(() => control.delete(fault));
+        if (boundary === "grant")
+          yield* site.configure({
+            ...site.staffed,
+            expiries: site.staffed.expiries.map((row) =>
+              row.principal === parties.approver
+                ? { ...row, expires: observedAt }
+                : row,
+            ),
+          });
         const other = yield* site.stage(restore, covered, live);
         expect((yield* site.approve(other, backup)).status).toBe(200);
         const { storage } = yield* site.snapshot;
         const saved = yield* decodeRecord(
           storage["handover:execution:" + first],
         );
+        const current = yield* decodeRecord(
+          storage["handover:approval:" + other],
+        );
         const expired = {
           ...saved,
           approvedAt: observedAt - 1,
-          authority: { ...saved.authority, expires: observedAt },
+          authority:
+            boundary === "grant"
+              ? {
+                  ...saved.authority,
+                  policyVersion: current.authority.policyVersion,
+                }
+              : { ...saved.authority, expires: observedAt },
         };
         const intact = { ...storage };
         delete intact[reopeningAttemptsKey];
