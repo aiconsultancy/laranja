@@ -21,6 +21,7 @@ import {
   expectedMutation,
   expectedReceipt,
   gatewayProvider,
+  lostRollbackReply,
   operatorDirectory,
   promotionHistory,
   retained,
@@ -31,6 +32,7 @@ import {
   GatewayDecision,
   HoldRecord,
 } from "./hold-contract.ts";
+import { ownerLockout } from "./hold-signin-fixture.ts";
 import { identities } from "./identity-fixture.ts";
 import type { Rules } from "./permissions.ts";
 import { withRuntime } from "./runtime.ts";
@@ -91,6 +93,7 @@ test.each([
   "withdrawn",
   "expired",
   "lost dispatch",
+  "lost provider reply",
   "interrupted",
   "wrong mutation",
   "permit expired",
@@ -111,7 +114,7 @@ test.each([
     Effect.gen(function* () {
       const keys = yield* identities();
       const directory = yield* operatorDirectory;
-      publishPlan(directory);
+      const plan = publishPlan(directory);
       const shortSession =
         mode === "approval session expired"
           ? backup
@@ -131,7 +134,10 @@ test.each([
       const replacement = SwitchReceipt.fields.deployment.make(
         "66666666-6666-4666-8666-666666666666",
       );
+      const lost =
+        mode === "lost provider reply" ? yield* lostRollbackReply : undefined;
       const provider = gatewayProvider({
+        ...(lost ? { afterCommit: lost.afterCommit } : {}),
         initialHistory: history,
         beforeCommit: (body, signal) =>
           checkpoint ? checkpoint(body, signal) : Promise.resolve(() => false),
@@ -142,6 +148,9 @@ test.each([
         approval: expectedReceipt.approval,
         version: candidate.version,
       });
+      const recovery = lost
+        ? yield* ownerLockout(provider, directory, plan, promotion)
+        : undefined;
       expect(bind(candidate.bundle)).toBe(scope);
       expect(bind(retained.bundle)).toBe(scope);
       yield* withRuntime(
@@ -426,6 +435,25 @@ test.each([
               pinned.deployment,
               pinned.approval,
             );
+            if (lost && recovery) {
+              yield* lost.interrupt(rollback);
+              const { allowed, saved } = yield* Deferred.await(evaluated);
+              expect(allowed).toBe(true);
+              expect(provider.mutations).toEqual([expectedMutation]);
+              expect(provider.activeVersion()).toBe(retained.version);
+              expect(yield* status(runner, "Deliver")).toBe(409);
+              yield* host.restart;
+              expect((yield* start(human)).status).toBe(409);
+              expect((yield* confirm(backup)).status).toBe(409);
+              yield* recovery(saved);
+              expect(yield* status(agent, "Request")).toBe(409);
+              expect(yield* status(runner, "Deliver")).toBe(409);
+              expect((yield* start(human)).status).toBe(409);
+              expect(checkpoints).toEqual([200]);
+              expect(provider.mutations).toEqual([expectedMutation]);
+              expect(provider.unexpected).toEqual([]);
+              return;
+            }
             if (mode !== "approved" && mode !== "approved late") {
               if (mode === "interrupted") {
                 const attempt = yield* Effect.forkChild(rollback);

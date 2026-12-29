@@ -1,0 +1,182 @@
+import { expect } from "bun:test";
+import { readFileSync } from "node:fs";
+
+import { Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
+
+import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
+import { Version } from "../../src/hosts/gateway-version.ts";
+import {
+  candidate,
+  deploymentsUrl,
+  expectedReceipt,
+  type gatewayProvider,
+  retained,
+} from "../../tests/gateway-lockout-fixture.ts";
+import {
+  lockoutTarget,
+  observeOwner,
+  runLockoutProbe,
+} from "../../tests/lockout-probe-fixture.ts";
+import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
+import type { DispatchReceipt } from "./hold-contract.ts";
+
+const version = Schema.decodeUnknownEffect(Version);
+const decodeReceipt = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(SwitchReceipt),
+  {
+    onExcessProperty: "error",
+  },
+);
+
+// Collect the original denial before the operator freezes the writer.
+// The synthetic gateway checks signed Access assertions independently
+// of the Workerd coordinator and the operator's provider credentials.
+export const ownerLockout = Effect.fnUntraced(function* (
+  provider: ReturnType<typeof gatewayProvider>,
+  directory: string,
+  plan: string,
+  promotion: typeof SwitchReceipt.Type,
+) {
+  const promoted = yield* version(provider.activeVersion());
+  expect(promoted).toBe(promotion.version);
+  const failure = yield* runLockoutProbe(directory, {
+    expected: candidate,
+    servedVersion: promoted,
+    bundle: candidate.bundle,
+    observation: yield* observeOwner(promoted, "refused"),
+  });
+  expect(failure).toMatchObject({
+    outcome: "failed",
+    checks: {
+      publicHttp: { verdict: "pass" },
+      protectedRoute: { verdict: "pass" },
+      ownerSignIn: { verdict: "fail", reason: "gateway-denied" },
+    },
+  });
+  const incident = {
+    target: lockoutTarget,
+    approval: promotion.approval,
+    deployment: promotion.deployment,
+    promotion,
+    planBytes: readFileSync(plan),
+    failure,
+  };
+  expect(yield* projectLockoutIncident(incident)).toMatchObject({
+    incident: "confirmed",
+    nextAction: "verify-recovery",
+  });
+
+  return Effect.fnUntraced(function* (saved: typeof DispatchReceipt.Type) {
+    const { approval, deployment } = saved.decision.hold.order;
+    expect({ approval, deployment }).toEqual({
+      approval: promotion.approval,
+      deployment: promotion.deployment,
+    });
+    const servedVersion = yield* version(provider.activeVersion());
+    const stale = yield* observeOwner(servedVersion);
+    expect(stale).toMatchObject({
+      kind: "identity",
+      principal: lockoutTarget.owner,
+      read: true,
+      servedVersion,
+    });
+    const mismatch = yield* Effect.flip(
+      provider.run(
+        "reconcile-rollback-self",
+        directory,
+        expectedReceipt.deployment,
+        approval,
+      ),
+    );
+    expect(mismatch.phase).toBe("unconfirmed");
+    const reconcile = Effect.gen(function* () {
+      const first = provider.requests.length;
+      const response = yield* provider.run(
+        "reconcile-rollback-self",
+        directory,
+        deployment,
+        approval,
+      );
+      expect(provider.requests.slice(first)).toContainEqual({
+        method: "GET",
+        url: deploymentsUrl,
+      });
+      return yield* decodeReceipt(response);
+    });
+    const receipt = yield* reconcile;
+    const ownerAfter = yield* Clock.currentTimeMillis;
+    expect(ownerAfter).toBeGreaterThanOrEqual(saved.recordedAt);
+    expect(receipt).toEqual(
+      yield* Schema.decodeUnknownEffect(SwitchReceipt)(expectedReceipt),
+    );
+    expect(receipt.version).toBe(servedVersion);
+    expect(yield* reconcile).toEqual(receipt);
+    expect(provider.requests.filter(({ method }) => method !== "GET")).toEqual([
+      { url: deploymentsUrl, method: "POST" },
+    ]);
+    expect(readFileSync(plan)).toEqual(incident.planBytes);
+
+    // Advance only the simulated browser and probe past the checkpoint.
+    // The operator, JWT verifier and coordinator keep their own clocks.
+    const clock = yield* TestClock.make();
+    yield* clock.setTime(ownerAfter + 1);
+    const probe = (observation: typeof stale) =>
+      runLockoutProbe(directory, {
+        expected: retained,
+        servedVersion,
+        bundle: retained.bundle,
+        ownerAfter,
+        observation,
+      }).pipe(Effect.provideService(Clock.Clock, clock));
+    const observe = (id: typeof servedVersion) =>
+      observeOwner(id).pipe(Effect.provideService(Clock.Clock, clock));
+    const project = (report?: Effect.Success<ReturnType<typeof probe>>) =>
+      projectLockoutIncident({
+        ...incident,
+        recovery: { receipt, ownerAfter, probe: report },
+      });
+    const old = yield* probe(stale);
+    const wrong = yield* probe(yield* observe(promoted));
+    expect(old.checks.ownerSignIn.reason).toBe(
+      "owner-observation-outside-window",
+    );
+    expect(wrong.checks.ownerSignIn.reason).toBe(
+      "owner-observation-version-mismatch",
+    );
+    for (const report of [undefined, old, wrong]) {
+      expect(yield* project(report)).toMatchObject({
+        incident: "confirmed",
+        nextAction: "verify-recovery",
+        recovery: { status: "unknown", receipt },
+      });
+    }
+    const identity = yield* observe(servedVersion);
+    expect(identity).toMatchObject({
+      kind: "identity",
+      principal: lockoutTarget.owner,
+      read: true,
+      servedVersion: receipt.version,
+    });
+    expect(identity.observedAt).toBeGreaterThan(ownerAfter);
+    const fresh = yield* probe(identity);
+    expect(fresh).toMatchObject({
+      ownerAfter,
+      outcome: "passed",
+      checks: {
+        protectedRoute: { verdict: "pass" },
+        ownerSignIn: { verdict: "pass" },
+        moduleDigest: { verdict: "pass" },
+        servedVersion: { verdict: "pass" },
+      },
+    });
+    expect(yield* project(fresh)).toMatchObject({
+      advisory: true,
+      incident: "confirmed",
+      incidentId: deployment,
+      failure,
+      recovery: { status: "verified", receipt, probe: fresh },
+      nextAction: "reconcile-coordinator",
+    });
+  });
+});
