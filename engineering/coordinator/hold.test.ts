@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
@@ -64,9 +64,9 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
               const now = yield* Clock.currentTimeMillis;
               const order = {
                 target: live,
-                operator: human,
                 deployment: "11111111-2222-3333-4444-111111111111",
                 approval: "a".repeat(64),
+                operator: human,
                 policyVersion: policy.version,
                 expires: now + 120000,
               };
@@ -104,6 +104,11 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
                 yield* stage(invalid);
                 expect((yield* hold(invalid)).status).toBe(code);
               }
+              for (const operator of [agent, reviewer]) {
+                const alternate = { ...order, operator };
+                yield* stage(alternate);
+                expect((yield* hold(alternate, operator)).status).toBe(403);
+              }
               if (phase === "reserved" || phase === "approved") {
                 const successor = yield* access(
                   host,
@@ -131,6 +136,30 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
               expect(
                 yield* Effect.promise<unknown>(() => retry.json()),
               ).toEqual(record);
+              const encoded = yield* Schema.encodeEffect(
+                Schema.fromJsonString(Schema.Unknown),
+              )(order);
+              const reopened = yield* host.control;
+              for (const altered of [
+                "\uFEFF" + encoded,
+                encoded + " ",
+                encoded.replace("{", "{ "),
+              ]) {
+                yield* Effect.promise(() =>
+                  reopened.put(scope + "/recovery-hold", altered),
+                );
+                expect((yield* hold()).status).toBe(403);
+                const token = yield* keys.token(human);
+                const response = yield* host.request(
+                  scope,
+                  new Request("https://coordinator.test/_hold", {
+                    method: "POST",
+                    body: altered,
+                    headers: { "Cf-Access-Jwt-Assertion": token },
+                  }),
+                );
+                expect(response.status).toBe(403);
+              }
               const changed = { ...order, approval: "b".repeat(64) };
               yield* stage(changed);
               expect((yield* hold(changed)).status).toBe(409);

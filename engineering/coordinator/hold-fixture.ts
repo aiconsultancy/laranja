@@ -2,7 +2,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { Principal } from "../../src/hosts/access.ts";
 import { Deployment, approval } from "../../src/hosts/platform-receipts.ts";
-import { authorize, controlRecord, current, deny } from "./authority.ts";
+import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
@@ -34,6 +34,36 @@ const same = Schema.toEquivalence(Target);
 const sameOrder = Schema.toEquivalence(Order);
 const read = Schema.decodeUnknownOption(Record, strict);
 
+// Bound the stream and comparison. A stalled request cannot hold the
+// environment indefinitely. Reject extra bytes without buffering them.
+function exactBody(body: ReadableStream<Uint8Array>, expected: Uint8Array) {
+  return Effect.acquireUseRelease(
+    Effect.try({ try: () => body.getReader(), catch: () => deny() }),
+    (reader) =>
+      Effect.gen(function* () {
+        let offset = 0;
+        for (;;) {
+          const chunk = yield* Effect.tryPromise({
+            try: () => reader.read(),
+            catch: () => deny(),
+          });
+          if (chunk.done) return offset === expected.length;
+          if (
+            !chunk.value.length ||
+            chunk.value.length > expected.length - offset
+          )
+            return false;
+          for (const byte of chunk.value)
+            if (expected[offset++] !== byte) return false;
+        }
+      }),
+    (reader) => Effect.sync(() => reader.releaseLock()),
+  ).pipe(
+    Effect.timeout("1 second"),
+    Effect.mapError(() => deny()),
+  );
+}
+
 const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
@@ -41,22 +71,35 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
   const scope = id.name;
   if (!scope || request.method !== "POST") return deny();
   const key = scope + "/recovery-hold";
-  const staged = yield* controlRecord(bindings.CONTROL, key);
-  const raw = yield* Effect.tryPromise({
-    try: () => request.arrayBuffer(),
+  const staged = yield* Effect.tryPromise({
+    try: () => bindings.CONTROL.get(key),
     catch: () => deny(),
   });
-  const expected = new TextEncoder().encode(staged.text);
+  if (!staged || !request.body || staged.size < 1 || staged.size > 65536)
+    return deny();
+  const raw = yield* Effect.tryPromise({
+    try: () => staged.arrayBuffer(),
+    catch: () => deny(),
+  });
   const bytes = new Uint8Array(raw);
+  if (bytes.length !== staged.size || !(yield* exactBody(request.body, bytes)))
+    return deny();
+  const text = yield* Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    catch: () => deny(),
+  });
+  const codec = Schema.fromJsonString(Order);
+  const order = yield* Schema.decodeEffect(codec)(text, strict).pipe(
+    Effect.mapError(() => deny()),
+  );
+  // Exactly one encoding per order, including on an authorised retry.
   if (
-    bytes.length !== expected.length ||
-    !expected.every((byte, i) => bytes[i] === byte)
+    (yield* Schema.encodeEffect(codec)(order).pipe(
+      Effect.mapError(() => deny()),
+    )) !== text
   )
     return deny();
-  const order = yield* Schema.decodeEffect(Schema.fromJsonString(Order))(
-    staged.text,
-    strict,
-  ).pipe(Effect.mapError(() => deny()));
   const { target, operator, policyVersion } = order;
   if (target.scope !== scope || !scope.endsWith("/production")) return deny();
   // Reuse the direct human production Admin check. This does not roll back.
@@ -69,8 +112,11 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
     return deny();
   yield* checkWriter(kv, bindings, request, target.scope);
   const clock = yield* Clock.Clock;
-  if ((yield* controlRecord(bindings.CONTROL, key)).version !== staged.version)
-    return deny();
+  const latest = yield* Effect.tryPromise({
+    try: () => bindings.CONTROL.head(key),
+    catch: () => deny(),
+  });
+  if (latest?.version !== staged.version) return deny();
   const checkedAt = yield* current(bindings.CONTROL, session);
   return storage.transactionSync(() => {
     const saved = kv.get(recoveryHoldKey);
