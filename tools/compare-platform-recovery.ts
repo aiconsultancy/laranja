@@ -1,0 +1,74 @@
+import { type DateTime, Effect, Schema } from "effect";
+
+import { sha } from "../src/hosts/build.ts";
+import { PlatformApproval } from "../src/hosts/platform-evidence.ts";
+import { SelfManifest } from "../src/hosts/platform-receipts.ts";
+import {
+  comparePlatformStamp,
+  PlatformStampRecord,
+} from "../src/hosts/platform-stamp.ts";
+import {
+  RecoveryApproval,
+  RecoveryPlan,
+  verifyRecovery,
+} from "../src/hosts/recovery-pair.ts";
+import { PlanError } from "../src/preview-plan/index.ts";
+
+// The operator authenticates this association separately from both archives.
+// Never take a candidate's own plan digest as the approved recovery record.
+export const PlatformRecoveryRecord = Schema.Struct({
+  platform: PlatformApproval,
+  approval: RecoveryApproval,
+  plan: RecoveryPlan,
+});
+const samePlatform = Schema.toEquivalence(PlatformApproval);
+const sameManifest = Schema.toEquivalence(SelfManifest);
+const strict = { onExcessProperty: "error" } as const;
+const unavailable = () => PlanError.make({ phase: "evidence" });
+
+export const comparePlatformRecovery = Effect.fn("platform.compareRecovery")(
+  function* (
+    directory: string,
+    retained: unknown,
+    record: unknown,
+    reports: unknown,
+    capturedAt: DateTime.Utc,
+  ) {
+    const { platform, plan, approval } = yield* Schema.decodeUnknownEffect(
+      PlatformRecoveryRecord,
+    )(retained, strict);
+    const saved = yield* Schema.decodeUnknownEffect(PlatformStampRecord)(
+      record,
+      strict,
+    );
+    const pair = saved.main.inputs.pair;
+    const { coordinator, pilot } = plan;
+    if (
+      !pair ||
+      !samePlatform(platform, saved.approved) ||
+      !sameManifest(pair, pilot.manifest) ||
+      coordinator.manifest.cliDigest !== pair.cliDigest ||
+      sha(
+        yield* Schema.encodeEffect(Schema.fromJsonString(RecoveryPlan))(plan),
+      ) !== approval
+    )
+      return yield* unavailable();
+
+    const stamp = yield* comparePlatformStamp(saved, reports, capturedAt);
+    // Full verification re-encodes the same plan from the retained files.
+    // A pilot-only recovery cannot confirm a coordinator handover.
+    yield* verifyRecovery(directory, approval);
+    return {
+      ...stamp,
+      recovery: {
+        approval,
+        coordinatorDigest: coordinator.manifest.moduleDigest,
+      },
+    } as const;
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.mapError(unavailable),
+      Effect.catchDefect(() => Effect.fail(unavailable())),
+    ),
+);

@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import {
   type Brand,
@@ -45,12 +52,18 @@ import {
   comparePlatformStamp,
   PlatformStampRecord,
 } from "../src/hosts/platform-stamp.ts";
+import { planRecovery, verifyRecovery } from "../src/hosts/recovery-pair.ts";
+import { loadPair } from "../src/hosts/self-build.ts";
 import { CandidatePin, type SourceAlias } from "../src/preview-plan/index.ts";
 import { EvidenceId } from "../src/release/index.ts";
 import {
   compareInstallationSuccessor,
   InstalledBaseline,
 } from "../tools/compare-installation-successor.ts";
+import {
+  comparePlatformRecovery,
+  PlatformRecoveryRecord,
+} from "../tools/compare-platform-recovery.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
 import { setup } from "./installation-roles-fixture.ts";
 import {
@@ -63,6 +76,7 @@ import {
 } from "./integrated-stamp-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
 import { retireProvisioner } from "./provisioning-retirement-fixture.ts";
+import { archive } from "./recovery-pair-fixture.ts";
 import { fixture, owner, policy, sign } from "./site-fixture.ts";
 
 type Has<K extends string, T extends Brand.Brand<K>> = T;
@@ -905,4 +919,83 @@ test("bind a completed platform stamp to the claimed installation and the predec
     writeFileSync(cli, "damaged", { flag: "wx", mode: 0o500 });
     yield* denied(compare());
     expect(readReady(db)).toEqual(prior);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the recovery archive needs both exact profiles for the stamped platform pair", () =>
+  Effect.gen(function* () {
+    const { host, record, data, now } = yield* captureFor(registered);
+    const { pair } = record.main.inputs;
+    ok(pair);
+    const directory = yield* Effect.acquireRelease(
+      Effect.sync(() => mkdtempSync(join(tmpdir(), "platform-recovery-"))),
+      (path) =>
+        Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+    );
+    const pilot = join(directory, "pilot");
+    mkdirSync(pilot, { mode: 0o700 });
+    const { manifestPath, cliPath, workerPath } = yield* loadPair(
+      host.directory,
+      pair.head,
+      pair.fingerprint,
+    );
+    for (const path of [manifestPath, cliPath, workerPath])
+      copyFileSync(path, join(pilot, basename(path)));
+    const coordinator = archive(directory, "coordinator", { head: pair.head });
+    const recovery = yield* planRecovery(
+      directory,
+      pair.head,
+      pair.fingerprint,
+      coordinator.manifest.fingerprint,
+    );
+    const platform = record.approved;
+    const retained = PlatformRecoveryRecord.make({ platform, ...recovery });
+    expect(
+      yield* Schema.encodeEffect(PlatformRecoveryRecord)(retained),
+    ).toEqual(retained);
+    const compare = (pin: unknown = retained, reports: unknown = data) =>
+      comparePlatformRecovery(
+        directory,
+        pin,
+        record,
+        reports,
+        DateTime.makeUnsafe(now),
+      ).pipe(Effect.provideService(IntegratedMain, host));
+    const result = yield* compare();
+    expect(result.recovery).toEqual({
+      approval: recovery.approval,
+      coordinatorDigest: coordinator.manifest.moduleDigest,
+    });
+    expect(yield* encode(result)).not.toContain(directory);
+    expect(yield* encode(result)).not.toContain(platform.installation.account);
+    for (const patch of [
+      { platform: { ...platform, approval: sha("other") } },
+      { approval: sha("other") },
+      { plan: { ...retained.plan, version: 2 } },
+      { unexpected: true },
+    ])
+      expect(
+        (yield* Effect.flip(compare({ ...retained, ...patch }))).phase,
+      ).toBe("evidence");
+    expect(
+      (yield* Effect.flip(compare(retained, { ...data, report: null }))).phase,
+    ).toBe("evidence");
+    // A valid but different CLI can pass the generic recovery verifier.
+    const other = archive(directory, "coordinator", {
+      head: pair.head,
+      cli: Buffer.alloc(64, 1),
+    });
+    const changed = yield* planRecovery(
+      directory,
+      pair.head,
+      pair.fingerprint,
+      other.manifest.fingerprint,
+    );
+    yield* verifyRecovery(directory, changed.approval);
+    expect((yield* Effect.flip(compare({ platform, ...changed }))).phase).toBe(
+      "evidence",
+    );
+    archive(directory, "coordinator", { head: pair.head });
+    rmSync(coordinator.workerPath);
+    yield* verifyRecovery(directory, recovery.approval, "pilot-only");
+    expect((yield* Effect.flip(compare())).phase).toBe("evidence");
   }).pipe(Effect.scoped, Effect.runPromise));
