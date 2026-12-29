@@ -538,6 +538,7 @@ test("match the independently verified stamp to the selected site and both platf
     ok(integrated.source && pair);
     const preview = yield* Schema.decodeEffect(CandidatePin)({
       ...integrated,
+      base: "3".repeat(40),
       source: { ...integrated.source, ref: "refs/heads/candidate" },
       revision: "d".repeat(40),
     });
@@ -566,7 +567,7 @@ test("match the independently verified stamp to the selected site and both platf
         head: preview.revision,
       },
     });
-    const { data, now, target } = yield* capture(
+    const { data, now, target, update } = yield* capture(
       "studio/signup/production",
       evidence,
       pair,
@@ -634,6 +635,8 @@ test("match the independently verified stamp to the selected site and both platf
       { audience: "7".repeat(64) },
       { unexpected: true },
       { preview: { ...preview, revision: first } },
+      { preview: { ...preview, base: baseline } },
+      { preview: { ...preview, source: integrated.source } },
       { preview: { ...preview, contributor: "other" } },
       { main: { ...main, epoch: main.epoch + 1 } },
       { main: { ...main, inputs: { ...inputs, plan: sha("other") } } },
@@ -660,6 +663,27 @@ test("match the independently verified stamp to the selected site and both platf
       { offer: { ...data.offer, candidate: sha("other") } },
     ])
       yield* denied(compare(record, { ...data, ...patch }));
+    const plan = yield* Schema.encodeEffect(Schema.fromJsonString(Update))({
+      ...update,
+      recoveryDigest: SelfManifest.fields.moduleDigest.make(
+        sha("different recovery"),
+      ),
+    });
+    const alternate = sha(plan);
+    const reports = {
+      ...data,
+      plan,
+      promotion: { ...data.promotion, approval: alternate },
+      status: { ...data.status, message: "Laranja promote " + alternate },
+    };
+    const consistent = yield* verifyPlatformEvidence(
+      reports,
+      target,
+      installation,
+      DateTime.makeUnsafe(now),
+    );
+    expect(String(consistent.approval)).toEqual(alternate);
+    yield* denied(compare(record, reports));
     yield* denied(compare(record, data, now + 60000));
     yield* denied(compare(record, data, now - 1));
     yield* denied(compare(record, data, now, yield* operator([built])));
