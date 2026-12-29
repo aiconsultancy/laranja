@@ -652,6 +652,9 @@ can proceed, even under a backup order. A damaged order
 or conflicting attempt stops reopening. Preserve both stores for independent
 reconciliation. For a journal already closed by an older writer without
 this index, the fallback reads up to 65 executions plus one overflow row.
+Stop before upgrade if an interrupted legacy Restore lacks a readable
+closing execution. The index cannot reconstruct it. Keep the pilot fenced
+and preserve both stores until independent reconciliation.
 This limit applies to completed as well as interrupted older Restores.
 Beyond it, receipt replay and renewal refuse. Reconcile independently
 before upgrading.

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import {
   backup,
@@ -19,6 +19,7 @@ import {
   reopeningAttemptsKey,
   reopeningKey,
 } from "./handover-approval.ts";
+import { JournalEntry } from "./journal.ts";
 import { human as operator, scope, observer } from "./signed-fixture.ts";
 
 test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
@@ -98,7 +99,12 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
   30_000,
 );
 
-test.each(["source version", "closing decision", "legacy closing decision"])(
+test.each([
+  "source version",
+  "closing decision",
+  "legacy closing decision",
+  "missing legacy execution",
+])(
   "Restore keeps unresolved evidence after an interrupted close (%s)",
   (fault) =>
     drill((site, host) =>
@@ -140,8 +146,13 @@ test.each(["source version", "closing decision", "legacy closing decision"])(
               expires: admitted.authority.expires - 1,
             },
           };
-          if (fault === "legacy closing decision")
+          if (
+            fault === "legacy closing decision" ||
+            fault === "missing legacy execution"
+          )
             delete damaged["handover:restore-order"];
+          if (fault === "missing legacy execution")
+            delete damaged["handover:execution:" + pin];
         }
         yield* site.loadSnapshot(damaged);
         yield* host.restart;
@@ -221,7 +232,7 @@ test(
   30000,
 );
 
-test.each(["JWT", "grant", "policy"])(
+test.each(["JWT", "grant", "policy", "health", "backup"])(
   "the Restore closing %s must cover the final observation before a backup can reopen",
   (boundary) =>
     drill((site, host) =>
@@ -242,11 +253,33 @@ test.each(["JWT", "grant", "policy"])(
         );
         const first = yield* site.stage(restore, parties, live);
         expect((yield* site.approve(first)).status).toBe(200);
+        const key = "Observe:" + live.operation;
+        const open = (yield* site.snapshot).storage;
+        const report = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          open[key],
+        );
+        const unhealthy = {
+          ...report,
+          input: {
+            ...report.input,
+            action: { ...report.input.action, healthy: false },
+          },
+          receipt: { ...report.receipt, result: "failed" },
+        };
+        if (boundary === "health") {
+          yield* site.loadSnapshot({ ...open, [key]: unhealthy });
+          yield* host.restart;
+          const before = yield* site.snapshot;
+          expect((yield* site.submit(operator, first)).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+          yield* site.loadSnapshot(open);
+        }
         const fault = scope + "/approval-fault";
         yield* site.put(fault, "fail-reopening");
         expect((yield* site.submit(operator, first)).status).toBe(409);
         const control = yield* host.control;
         yield* Effect.promise(() => control.delete(fault));
+        if (boundary === "backup") yield* site.configure(site.staffed);
         if (boundary === "grant")
           yield* site.configure({
             ...site.staffed,
@@ -280,18 +313,31 @@ test.each(["JWT", "grant", "policy"])(
         };
         const intact = { ...storage };
         delete intact[reopeningAttemptsKey];
-        yield* site.loadSnapshot({
-          ...intact,
-          ["handover:execution:" + first]: expired,
-          [approvalKey(saved.digest)]: expired,
-        });
+        const patch =
+          boundary === "backup"
+            ? {
+                [approvalKey(current.digest)]: {
+                  ...current,
+                  approvedAt: observedAt - 1,
+                },
+              }
+            : boundary === "health"
+              ? { [key]: unhealthy }
+              : {
+                  ["handover:execution:" + first]: expired,
+                  [approvalKey(saved.digest)]: expired,
+                };
+        yield* site.loadSnapshot({ ...intact, ...patch });
         yield* site.pinReceipt(restore, live);
         yield* host.restart;
-        expect((yield* site.readReceipt(operator, first)).status).toBe(409);
+        expect((yield* site.readReceipt(operator, first)).status).toBe(
+          boundary === "backup" ? 200 : 409,
+        );
         const before = yield* site.snapshot;
         expect((yield* site.submit(operator, other)).status).toBe(409);
-        expect((yield* site.approve(other, backup)).status).toBe(409);
         expect(yield* site.snapshot).toEqual(before);
+        if (boundary !== "backup")
+          expect((yield* site.approve(other, backup)).status).toBe(409);
         yield* site.loadSnapshot(intact);
         expect((yield* site.submit(operator, other)).status).toBe(200);
       }),

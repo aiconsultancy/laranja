@@ -25,6 +25,7 @@ import { Scope } from "./environment.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import {
   currentHandover,
+  idlePointer,
   ImportSource,
   HandoverInstruction,
   type InspectionStore,
@@ -642,6 +643,7 @@ export const approvedOrder = Effect.fnUntraced(function* (
       approval.order,
       now,
       checked.session,
+      approval,
     )
       ? Effect.succeed(approval)
       : Effect.fail(conflict());
@@ -810,7 +812,12 @@ function settlement(kv: ReadStore, target: typeof Target.Type, now: number) {
       : undefined;
   if (!Schema.is(Schema.Natural)(since) || since > now) return;
   const acknowledged = reconciliation(kv, target, since, now);
-  return acknowledged && observationTimes(kv, target, since, acknowledged, now);
+  const reports =
+    acknowledged && observationTimes(kv, target, since, acknowledged, now);
+  // Only a healthy idle pointer can be handed back to the pilot.
+  return reports?.first.healthy && idlePointer(kv, target.scope)
+    ? reports
+    : undefined;
 }
 
 export function reopeningSequence(
@@ -864,6 +871,7 @@ function retainedDecisions(
   order: Approval["order"],
   now: number,
   session: PolicySnapshot,
+  prospective?: Approval,
 ) {
   const history = restoreHistory(kv, order);
   if (!history) return;
@@ -881,6 +889,16 @@ function retainedDecisions(
     attempts.set(row.digest, steps);
   }
 
+  // A new backup is still unused at admission. Include it before recording
+  // its first stamp. Exact retries keep their original place in the sequence.
+  if (
+    ordered &&
+    prospective &&
+    kv.get(reopeningKey) === undefined &&
+    !records.some((row) => sameDecision(row, prospective)) &&
+    !ordered.append(prospective)
+  )
+    return;
   if (ordered && !ordered.valid(session)) return;
   let selected;
   let executed = false;
