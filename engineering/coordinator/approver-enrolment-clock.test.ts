@@ -10,7 +10,7 @@ import {
   fresh,
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
-import { keyOptions } from "../../tests/site-fixture.ts";
+import { trackedKeyOptions } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import { enrolApprover } from "./approver-enrolment.ts";
 
@@ -87,8 +87,15 @@ test("matching edits to the live claim and registration cannot change the retain
         [now - 1],
       );
       const changed = confirm(yield* signIn());
-      expect((yield* Effect.flip(run(changed))).status).toBe(409);
+      expect((yield* Effect.flip(run(changed))).status).toBe(503);
       expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(db.query("SELECT id FROM quarantine").get()).toBeTruthy();
+      db.run(
+        "UPDATE installation SET data=json_set(data,'$.control.invitation.record.boundAt',?)",
+        [now],
+      );
+      using restart = db.reopen();
+      expect(() => readReady(restart)).toThrow();
     }).pipe(Effect.scoped),
   ));
 
@@ -152,22 +159,25 @@ test("signed time refusals retain the operator sample after delayed key lookup",
         let seconds = 5;
         const verify = verifier(
           {
-            timeoutDuration: 5000,
+            ...trackedKeyOptions,
             [customFetch]: (url) => {
               seconds = 95;
-              return keyOptions[customFetch](url);
+              return trackedKeyOptions[customFetch](url);
             },
           },
           "tracked",
         );
+        db.run("CREATE TEMP TABLE admissions (ready INTEGER)");
+        db.run(`CREATE TEMP TRIGGER count_admissions AFTER UPDATE OF ready ON dispatch_ready
+          BEGIN INSERT INTO admissions VALUES (NEW.ready); END`);
         const attempt = enrolApprover(
           {
             ...host,
             verify: (policy, request, retain) =>
-              verify(policy, request, (observed) => {
-                retain?.(observed);
-                // Roll back during the first journal callback.
+              verify(policy, request, (before, after) => {
+                // Both observations must precede the journal callback.
                 seconds = 5;
+                retain?.(before, after);
               }),
           },
           confirm(jwt),
@@ -176,6 +186,9 @@ test("signed time refusals retain the operator sample after delayed key lookup",
           withSamples(clock, () => (now + seconds) * 1000),
         );
         expect((yield* Effect.flip(attempt)).status).toBe(403);
+        expect(
+          db.query("SELECT ready FROM admissions ORDER BY rowid").all(),
+        ).toEqual([{ ready: 0 }, { ready: 1 }]);
         expect(readReady(db).control.invitation?.greatestSecond).toBe(
           InvitationWatermark.make(now + 95),
         );
@@ -186,6 +199,37 @@ test("signed time refusals retain the operator sample after delayed key lookup",
       }
     }).pipe(Effect.scoped),
   ));
+
+test(
+  "the bounded signing-key lookup aborts before any clock advance or insert",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run } = yield* setup(db);
+        const before = readReady(db);
+        const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+        let keyRequest: AbortSignal | undefined;
+        const verify = verifier(
+          {
+            ...trackedKeyOptions,
+            [customFetch]: (_, { signal }) => {
+              keyRequest = signal;
+              return execute(Effect.never, { signal });
+            },
+          },
+          "tracked",
+        );
+        expect((yield* Effect.flip(run(undefined, { verify }))).status).toBe(
+          403,
+        );
+        expect(keyRequest?.aborted).toBe(true);
+        expect(readReady(db)).toEqual(before);
+        expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      }).pipe(Effect.scoped),
+    ),
+  15_000,
+);
 
 test("cancellation during key retrieval preserves verified time but never submits", () =>
   Effect.runPromise(
@@ -198,7 +242,7 @@ test("cancellation during key retrieval preserves verified time but never submit
         const execute = Effect.runPromiseWith(yield* Effect.context<never>());
         const verify = verifier(
           {
-            timeoutDuration: 5000,
+            ...trackedKeyOptions,
             [customFetch]: (url, options) =>
               execute(
                 Effect.gen(function* () {
@@ -206,7 +250,7 @@ test("cancellation during key retrieval preserves verified time but never submit
                   yield* Deferred.await(release);
                   options.signal?.throwIfAborted();
                   return yield* Effect.promise(() =>
-                    keyOptions[customFetch](url),
+                    trackedKeyOptions[customFetch](url),
                   );
                 }),
               ),
@@ -277,6 +321,45 @@ test("expiry at SQLite write lock acquisition refuses the insert and retains the
           expect((yield* Effect.flip(run())).status).toBe(409);
           expect(recorded(db)).toBeNull();
         }
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a failed outer commit keeps readiness frozen even when the last guard sample rolls back", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const refused of [true, false]) {
+        using db = fresh();
+        const { now, clock, host, visitor, confirm, recorded } =
+          yield* setup(db);
+        // The deferred constraint permits the savepoint and fails COMMIT.
+        db.run("PRAGMA foreign_keys=ON");
+        db.run(
+          `CREATE TABLE fault (id INTEGER REFERENCES quarantine(id) DEFERRABLE INITIALLY DEFERRED)`,
+        );
+        const trigger = refused
+          ? `UPDATE OF greatest ON installation WHEN NEW.greatest = ${now + 90}`
+          : "INSERT ON enrolment";
+        db.run(`CREATE TRIGGER fail_commit AFTER ${trigger}
+          BEGIN INSERT INTO fault VALUES (1); END`);
+        const attempt = enrolApprover(host, confirm()).pipe(
+          Effect.provideContext(visitor),
+          atClaimDispatch(
+            clock,
+            now + 5,
+            () => now + (refused && db.inTransaction ? 90 : 5),
+          ),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        using restarted = db.reopen();
+        expect(
+          restarted.query("SELECT greatest FROM installation").get(),
+        ).toEqual({ greatest: now + 5 });
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+        expect(() => recorded(restarted)).toThrow();
       }
     }).pipe(Effect.scoped),
   ));

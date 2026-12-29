@@ -219,8 +219,10 @@ export const handoff = Effect.fnUntraced(function* (
         ok(active);
         const session = active;
         // Acquire the write lock before the final comparison and guard.
+        // The enrolment guard's advance is a savepoint until this outer
+        // commit. A failure can lose that sample but leaves readiness off.
         // On refusal, commit any later second before restoring readiness
-        // in the time-only commit. A pass cannot advance the second.
+        // separately. A pass cannot advance the second.
         return db
           .transaction(() => {
             if (!guard()) return false;

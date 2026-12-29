@@ -3,7 +3,7 @@ import { decodeJwt } from "jose";
 
 import { Policy, Principal } from "../../src/hosts/access.ts";
 import {
-  firstOwnerStatus,
+  verifiedFirstOwner,
   invitationSubmissionFailure,
   InvitationTime,
   OwnerControl,
@@ -13,6 +13,7 @@ import {
 } from "../../src/hosts/first-owner.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { InstallationPlan } from "../../src/hosts/installation.ts";
+import { VerificationPin } from "../../src/hosts/verify-installation.ts";
 import { deny } from "./authority.ts";
 import { Scope } from "./environment.ts";
 import { recoveryClock } from "./hold-clock.ts";
@@ -113,6 +114,9 @@ interface EnrolmentHost {
     time: typeof InvitationTime.Service,
     control: typeof OwnerControl.Service,
   ) => unknown;
+  // Independently retained after the protected Platform read. The pin
+  // is local to this operator and fenced through the synchronous insert.
+  readonly platformPin: () => unknown;
   readonly insertIfCurrent: (
     expected: Registration,
     receipt: Receipt,
@@ -125,6 +129,9 @@ const conflict = () => deny(409);
 const unavailable = () => deny(503);
 const refused = () => deny();
 const sameOwner = Schema.toEquivalence(OwnerReservation);
+const sameClaim = Schema.toEquivalence(ClaimedOwnerRecord);
+const samePin = Schema.toEquivalence(VerificationPin);
+const readPin = Schema.decodeUnknownOption(VerificationPin, strict);
 const sameReceipt = Schema.toEquivalence(EnrolmentReceipt);
 const makeReceipt = Schema.decodeOption(EnrolmentReceipt, strict);
 const readReceipt = Schema.decodeUnknownOption(EnrolmentReceipt, strict);
@@ -190,24 +197,29 @@ const confirmation = Effect.fnUntraced(function* (
   const tracked = recoveryClock(yield* Clock.Clock, 0);
   // Finish this single bounded signature check and retain verified time
   // even when interrupted during key lookup. All later work is interruptible.
-  let observedSamples = 0;
+  let retained = false;
   const actor = yield* verify(
     raw,
     new Request(request.url, { headers: { [header]: token } }),
-    (sampled) => {
-      observedSamples++;
-      const observed = time.exclusive((advance) =>
+    (sampled, checked) => {
+      // Never restore readiness between verification samples. Preserve
+      // either valid observation even if the other is out of range.
+      const observations = time.exclusive((advance) => [
         observeInvitationTime(advance, sampled),
-      );
-      if (typeof observed !== "number" && observed.reason === "unavailable")
-        throw observed;
+        observeInvitationTime(advance, checked),
+      ]);
+      for (const observed of observations)
+        if (typeof observed !== "number" && observed.reason === "unavailable")
+          throw observed;
+      if (retained) throw unavailable();
+      retained = true;
     },
   ).pipe(
     Effect.provideService(Clock.Clock, tracked.clock),
     Effect.uninterruptible,
   );
   // Both the validation instant and the issued-at check must be retained.
-  if (observedSamples !== 2) return yield* Effect.fail(unavailable());
+  if (!retained) return yield* Effect.fail(unavailable());
   // The coordinator's verifier grant excludes production Admins. There
   // is no release target yet and this operation cannot decide a Change.
   if (actor.principal !== nominee || !actor.allowed("register"))
@@ -241,6 +253,17 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       strict,
     ).pipe(Effect.mapError(conflict));
     const { nomination, rules } = expected;
+    const pin = Option.getOrUndefined(readPin(host.platformPin()));
+    const { reservation } = nomination.owner;
+    if (
+      !pin?.platform ||
+      Scope.make(pin.platform.scope) !== nomination.scope ||
+      pin.release.plan !== reservation.plan ||
+      pin.release.account !== reservation.target.account ||
+      pin.release.host !== reservation.target.host ||
+      pin.release.version !== reservation.target.version
+    )
+      return yield* Effect.fail(conflict());
     const { proof, actor, tracked } = yield* confirmation(
       expected,
       request,
@@ -259,13 +282,12 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       );
     if (!tracked.validAt(actor.sessionActiveAt, checkedAt, checkedAt))
       return yield* Effect.fail(conflict());
-    if (
-      (yield* firstOwnerStatus.pipe(
-        Effect.mapError((error) =>
-          error.reason === "unavailable" ? unavailable() : conflict(),
-        ),
-      )) !== "claimed"
-    )
+    const claim = yield* verifiedFirstOwner.pipe(
+      Effect.mapError((error) =>
+        error.reason === "unavailable" ? unavailable() : conflict(),
+      ),
+    );
+    if (claim.state !== "claimed" || !sameClaim(claim, nomination.owner))
       return yield* Effect.fail(conflict());
 
     const receipt = time.exclusive((advance) => {
@@ -308,7 +330,10 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
             return false;
           }
           open = false;
-          passed = current();
+          passed =
+            Option.exists(readPin(host.platformPin()), (live) =>
+              samePin(live, pin),
+            ) && current();
           return passed;
         });
         if (repeated || uncertain) return null;

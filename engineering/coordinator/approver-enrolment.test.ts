@@ -13,6 +13,7 @@ import {
 
 import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
 import { InstallationReader } from "../../src/hosts/installation.ts";
+import { VerificationPin } from "../../src/hosts/verify-installation.ts";
 import { atClaimDispatch } from "../../tests/first-owner-fixture.ts";
 import {
   fresh,
@@ -53,14 +54,15 @@ test("the signed nomination matches an independent fixed digest", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const nomination = yield* Schema.decodeEffect(ApproverNomination)({
-        id: "a".repeat(32),
+        // Deliberately vary both outer and nested input field order.
         owner: {
+          state: "claimed",
           reservation: {
             target: {
-              account: "a".repeat(32),
               host: "deploy.example.org",
               owner: "owner@example.org",
               version: "v1.2.3",
+              account: "a".repeat(32),
             },
             plan: "b".repeat(64),
             issuer: "https://test.cloudflareaccess.com",
@@ -70,11 +72,11 @@ test("the signed nomination matches an independent fixed digest", () =>
             openedAt: 1799999940,
             expiresAt: 1800000060,
           },
-          state: "claimed",
           authenticatedAt: 1799999999,
           boundAt: 1800000000,
         },
         scope: "studio/laranja/production",
+        id: "a".repeat(32),
         nominee: "user:check",
         openedAt: 1800000001,
         expires: 1800000120000,
@@ -104,6 +106,7 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
         signIn,
         confirm,
       } = yield* setup(db);
+      const retained = structuredClone(registration);
       const gate = yield* Deferred.make<void>();
       const arrivals = yield* Ref.make(0);
       const together = InstallationReader.of({
@@ -163,7 +166,17 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
             .status,
         ).toBe(409);
       }
-      expect(recorded(restarted)).toEqual(receipt);
+      const recovery = hostFor(restarted, retained, restart.receipts);
+      expect(recovery.recorded()).toEqual(receipt);
+      const replaced = hostFor(
+        restarted,
+        {
+          ...retained,
+          nomination: { ...retained.nomination, id: "c".repeat(32) },
+        },
+        restart.receipts,
+      );
+      expect(replaced.recorded).toThrow();
       expect(readReady(restarted).control.invitation?.record).toEqual(
         receipt.nomination.owner,
       );
@@ -172,7 +185,7 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
         ...saved,
         control: { ...saved.control, application: null },
       });
-      expect(() => recorded(restarted)).toThrow();
+      expect(recovery.recorded).toThrow();
     }).pipe(Effect.scoped),
   ));
 
@@ -248,8 +261,9 @@ test("a fresh human must explicitly confirm this nomination on this installation
           (yield* Effect.flip(run(invalid, { verify: unexpected }))).status,
         ).toBe(403);
       save(db, original);
-      expect((yield* Effect.flip(run())).status).toBe(409);
-      expect(recorded(db)).toBeNull();
+      expect((yield* Effect.flip(run())).status).toBe(503);
+      expect(() => recorded(db)).toThrow();
+      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));
 
@@ -348,6 +362,106 @@ test("the operator must retain the exact claim, project, nomination and active i
       ])
         yield* change({ rules: { ...rules, ...patch } });
       expect(recorded(db)).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("even a consistently signed registration cannot substitute the protected Platform scope", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { registration, signIn, confirm, run, hostFor } = yield* setup(db);
+      for (const changeScope of [
+        { organizationId: "studio", projectId: "other" },
+        { organizationId: "other", projectId: "laranja" },
+      ]) {
+        const scope = [
+          changeScope.organizationId,
+          changeScope.projectId,
+          "production",
+        ].join("/");
+        const nomination = { ...registration.nomination, scope };
+        const { rules, project } = registration;
+        const changed = hostFor(db, {
+          ...registration,
+          nomination,
+          project: { ...project, scope },
+          rules: { ...rules, scope, policy: { ...rules.policy, changeScope } },
+        });
+        const signed = confirm(yield* signIn({}, "check", nomination));
+        expect((yield* Effect.flip(run(signed, changed))).status).toBe(409);
+        expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("the verified Platform pin must cover this installation and survive the final lock", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run } = yield* setup(db);
+      const pin = yield* Schema.decodeUnknownEffect(VerificationPin)(
+        host.platformPin(),
+      );
+      const { platform, ...legacy } = pin;
+      ok(platform);
+      const other = {
+        ...pin,
+        platform: { ...platform, scope: "other/laranja/production" },
+      };
+      for (const changed of [
+        legacy,
+        other,
+        { ...pin, release: { ...pin.release, plan: "b".repeat(64) } },
+        { ...pin, release: { ...pin.release, host: "other.example.org" } },
+      ]) {
+        expect(
+          (yield* Effect.flip(run(undefined, { platformPin: () => changed })))
+            .status,
+        ).toBe(409);
+      }
+      for (const changed of [other, { ...pin, epoch: pin.epoch + 1 }]) {
+        let locked = false;
+        const result = run(undefined, {
+          platformPin: () => (locked ? changed : pin),
+          insertIfCurrent(expected, receipt, guard) {
+            return host.insertIfCurrent(expected, receipt, () => {
+              locked = true;
+              return guard();
+            });
+          },
+        });
+        expect((yield* Effect.flip(result)).status).toBe(409);
+        expect(locked).toBe(true);
+        expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a matching foreign receipt and retained nomination cannot replace the verified Platform on restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { original, registration, hostFor, run } = yield* setup(db);
+      const retained = structuredClone(registration);
+      yield* run();
+      const scope = "other/laranja/production";
+      db.run(
+        "UPDATE enrolment SET data=json_set(data,'$.nomination.scope',?)",
+        [scope],
+      );
+      using restarted = db.reopen();
+      const restart = yield* handoff(restarted, original);
+      const recovery = hostFor(
+        restarted,
+        {
+          ...retained,
+          nomination: { ...retained.nomination, scope },
+        },
+        restart.receipts,
+      );
+      expect(recovery.recorded).toThrow();
+      expect(restarted.query("SELECT id FROM quarantine").get()).toBeTruthy();
+      expect(hostFor(restarted, retained, restart.receipts).recorded).toThrow();
     }).pipe(Effect.scoped),
   ));
 

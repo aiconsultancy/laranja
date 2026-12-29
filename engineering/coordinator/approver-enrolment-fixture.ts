@@ -2,10 +2,14 @@ import { expect } from "bun:test";
 import { ok, strictEqual } from "node:assert";
 import { isDeepStrictEqual } from "node:util";
 
-import { Effect, Layer, Option, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import type { JWTPayload } from "jose";
 
-import { claimFirstOwner } from "../../src/hosts/first-owner.ts";
+import { claimFirstOwner, OwnerControl } from "../../src/hosts/first-owner.ts";
+import {
+  InstallationVerifier,
+  readInstalledPlatform,
+} from "../../src/hosts/verify-installation.ts";
 import { request } from "../../tests/first-owner-fixture.ts";
 import {
   type fresh,
@@ -18,6 +22,7 @@ import {
   retained,
 } from "../../tests/provision-owner-fixture.ts";
 import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
+import { observedInstallation } from "../../tests/verify-installation-fixture.ts";
 import {
   ApproverNomination,
   enrolApprover,
@@ -25,6 +30,7 @@ import {
   type EnrolmentRegistration,
   nominationDigest,
 } from "./approver-enrolment.ts";
+import { Scope } from "./environment.ts";
 
 type Registration = typeof EnrolmentRegistration.Encoded;
 type Database = ReturnType<typeof fresh>;
@@ -34,10 +40,16 @@ const encode = Schema.encodeOption(codec);
 const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 export const setup = Effect.fnUntraced(function* (db: Database) {
   const { original, now, clock, login, at } = yield* install(db);
-  const { visitor: services, reader, receipts } = yield* handoff(db, original);
+  const {
+    visitor: services,
+    reader,
+    receipts,
+    epoch,
+  } = yield* handoff(db, original);
   const visitor = yield* Layer.build(services);
+  const ownerToken = yield* login(1);
   expect(
-    yield* claimFirstOwner(request(yield* login(1))).pipe(
+    yield* claimFirstOwner(request(ownerToken)).pipe(
       Effect.provideContext(visitor),
       at,
     ),
@@ -49,7 +61,48 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
   );
   const nominee = "user:check";
-  const scope = "studio/laranja/production";
+  const platform = {
+    team: "Platform",
+    name: "Laranja",
+    scope: "studio/laranja/production",
+  };
+  const origin = "https://" + owner.reservation.target.host;
+  const { expected, measurement } = observedInstallation(
+    owner.reservation,
+    now * 1000,
+  );
+  const pin = { ...expected, platform, epoch: epoch() };
+  const verified = yield* readInstalledPlatform(
+    new Request(origin, {
+      headers: { Origin: origin, "Cf-Access-Jwt-Assertion": ownerToken },
+    }),
+    { scope: platform.scope },
+  ).pipe(
+    Effect.provideService(OwnerControl, {
+      ...Context.get(visitor, OwnerControl),
+      verify: trackedAccess,
+    }),
+    Effect.provideService(InstallationVerifier, {
+      current: () => pin,
+      probe: (_, probeId) =>
+        Effect.succeed({
+          ...measurement,
+          probeId,
+          epoch: epoch(),
+          project: {
+            ...measurement.project,
+            platform: {
+              team: "Platform",
+              name: "Laranja",
+              scope: "studio/laranja/production",
+            },
+          },
+        }),
+    }),
+    Effect.provideContext(visitor),
+    at,
+  );
+  const scope = Scope.make(verified.scope);
   const policyVersion = "policy-1";
   const id = "a".repeat(32);
   const changeScope = { organizationId: "studio", projectId: "laranja" };
@@ -78,6 +131,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     let found: typeof EnrolmentReceipt.Type | null = null;
     readReady(db, (snapshot) => {
       retained(snapshot, original);
+      ok(isDeepStrictEqual(snapshot.control.invitation?.record, owner));
       const row = db
         .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
         .get();
@@ -85,8 +139,8 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       const receipt = Option.getOrThrow(decode(row.data));
       const { invitation } = snapshot.control;
       ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
-      ok(isDeepStrictEqual(invitation.record, receipt.nomination.owner));
       ok(isDeepStrictEqual(receipt.nomination.owner, owner));
+      strictEqual(receipt.nomination.scope, scope);
       strictEqual(row.data, Option.getOrThrow(encode(receipt)));
       found = receipt;
     });
@@ -98,6 +152,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     writer = receipts,
   ): Host => ({
     verify: trackedAccess,
+    platformPin: () => structuredClone(pin),
     current: (time, control) => {
       writer.assertBound(db, time, control.store);
       recorded(db);
@@ -112,6 +167,8 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
           const live = load(db);
           return (
             isDeepStrictEqual(current, expected) &&
+            expected.nomination.scope === scope &&
+            isDeepStrictEqual(receipt.nomination, expected.nomination) &&
             isDeepStrictEqual(owner, expected.nomination.owner) &&
             isDeepStrictEqual(live.inventory, original.inventory) &&
             isDeepStrictEqual(live.control.invitation?.record, owner) &&
@@ -151,7 +208,6 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     );
   });
   const token = yield* signIn();
-  const origin = "https://" + owner.reservation.target.host;
   const confirm = (jwt = token, headers: Record<string, string> = {}) =>
     new Request(origin + "/_enrol-approver", {
       method: "POST",

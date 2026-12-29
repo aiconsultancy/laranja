@@ -152,7 +152,7 @@ export const verifier = (
   return Effect.fn("gateway.authorize")(function* (
     raw: string,
     request: Request,
-    onVerifiedTime?: (sampledMillis: number) => void,
+    onVerifiedTime?: (sampledMillis: number, checkedMillis: number) => void,
   ) {
     if (onVerifiedTime && time !== "tracked")
       return yield* Effect.fail(denied());
@@ -177,12 +177,11 @@ export const verifier = (
     // system clock. Tracked callers also check the session at commit.
     const sampled =
       time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
-    // Capture both ends of verification before either journal callback.
+    // Capture both ends of verification before a single journal callback.
     // A verified refusal can also finish after a grant has expired.
     const verifiedTimes = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
-      if (sampled !== undefined) onVerifiedTime?.(sampled);
-      onVerifiedTime?.(now);
+      if (sampled !== undefined) onVerifiedTime?.(sampled, now);
       return now;
     });
     const { payload } = yield* Effect.tryPromise({
