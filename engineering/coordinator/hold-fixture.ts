@@ -13,6 +13,7 @@ import {
   dispatchKey,
   reconciliationKey,
   type GatewayReservation,
+  RecoveryQuery,
   Consent,
   DispatchRequest,
   DispatchReceipt,
@@ -29,6 +30,7 @@ import {
   applicationCheckpoint,
   canonicalControl,
   heldApplicationTime,
+  recoveryStatus,
   recordRecovery,
   type RetainedIncident,
   verifyConfirmation,
@@ -174,6 +176,7 @@ const handleRecovery = Effect.fnUntraced(function* (
     | "/_hold"
     | "/_approve-recovery"
     | "/_dispatch-recovery"
+    | "/_recovery-status"
     | "/_reconcile-recovery",
   dispatchDelayMs: number,
   verificationLeadMs: number,
@@ -214,8 +217,11 @@ const handleRecovery = Effect.fnUntraced(function* (
       ? yield* stagedBytes(bindings, scope + "/recovery-consent")
       : undefined;
   const controls = consent ? [staged, consent] : [staged];
+  const inspect = path === "/_recovery-status";
   const final =
-    path === "/_dispatch-recovery" || path === "/_reconcile-recovery";
+    inspect ||
+    path === "/_dispatch-recovery" ||
+    path === "/_reconcile-recovery";
   const approved = final
     ? Option.getOrUndefined(readDecision(kv.get(decisionKey)))
     : undefined;
@@ -262,14 +268,22 @@ const handleRecovery = Effect.fnUntraced(function* (
       savedHold.value,
       rules.policy.issuer,
     );
-    if (path === "/_reconcile-recovery") {
+    if (inspect || path === "/_reconcile-recovery") {
       const confirmation = yield* stagedBytes(
         bindings,
         scope + "/recovery-confirmation",
       );
       controls.push(confirmation);
       recovery = yield* verifyConfirmation(incident, confirmation.bytes, order);
-      expectedBody = recovery.body;
+      expectedBody = inspect
+        ? new TextEncoder().encode(
+            yield* Schema.encodeEffect(Schema.fromJsonString(RecoveryQuery))({
+              action: "ReadGatewayRecovery",
+              target,
+              incidentEvidence: order.incidentEvidence,
+            }).pipe(Effect.mapError(() => deny())),
+          )
+        : recovery.body;
     } else if (approved) {
       expectedBody = new TextEncoder().encode(
         yield* Schema.encodeEffect(Schema.fromJsonString(DispatchRequest))({
@@ -395,14 +409,23 @@ const handleRecovery = Effect.fnUntraced(function* (
         if (!gateway) return deny(409);
         if (final) {
           if (!approved) return deny(409);
-          return recovery
-            ? reconcile(
-                kv,
-                recovery.command,
-                { ...session, gateway },
-                recordedAt,
-              )
-            : dispatch(host, approved, gateway, authority, rules, recordedAt);
+          if (path === "/_dispatch-recovery")
+            return dispatch(
+              host,
+              approved,
+              gateway,
+              authority,
+              rules,
+              recordedAt,
+            );
+          if (!recovery) return deny(409);
+          const finish = inspect ? recoveryStatus : reconcile;
+          return finish(
+            kv,
+            recovery.command,
+            { ...session, gateway },
+            recordedAt,
+          );
         }
         // Only the first successful approval returns a decision. A lost
         // reply requires independent reconciliation, never another dispatch.
@@ -466,7 +489,8 @@ const handleRecovery = Effect.fnUntraced(function* (
       headers: { "Cache-Control": "no-store" },
     });
   };
-  if (path !== "/_reconcile-recovery") return storage.transactionSync(commit);
+  if (!inspect && path !== "/_reconcile-recovery")
+    return storage.transactionSync(commit);
   return yield* Effect.try({
     try: () => storage.transactionSync(commit),
     catch: () => deny(503),
@@ -528,6 +552,7 @@ export class TrustedHost extends Host {
       path !== "/_hold" &&
       path !== "/_approve-recovery" &&
       path !== "/_dispatch-recovery" &&
+      path !== "/_recovery-status" &&
       path !== "/_reconcile-recovery"
     )
       return super.fetch(request);

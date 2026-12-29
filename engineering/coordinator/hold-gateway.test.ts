@@ -17,6 +17,8 @@ import {
   GatewayEvidencePin,
   GatewayGeneration,
   type DispatchReceipt,
+  type RecoveryStatus,
+  type RecoveryQuery,
   Order,
 } from "./hold-contract.ts";
 import {
@@ -27,6 +29,7 @@ import {
 import type { Reconciled } from "./hold-reconcile.ts";
 
 type GatewayOnly<T extends Brand.Brand<"GatewayGeneration">> = T;
+type IncidentOnly<T extends Brand.Brand<"IncidentEvidencePin">> = T;
 type GatewayPinOnly<T extends Brand.Brand<"GatewayEvidencePin">> = T;
 export type GatewayContract = [
   GatewayPinOnly<NonNullable<typeof Order.Type.gatewayEvidence>>,
@@ -35,6 +38,11 @@ export type GatewayContract = [
   GatewayOnly<typeof DispatchReceipt.Type.gateway.base.generation>,
   GatewayOnly<typeof DispatchReceipt.Type.gateway.generation>,
   GatewayOnly<typeof Reconciled.Type.gateway.generation>,
+  GatewayOnly<typeof RecoveryStatus.Type.gateway.restored.generation>,
+  IncidentOnly<typeof RecoveryQuery.Type.incidentEvidence>,
+  IncidentOnly<typeof RecoveryStatus.Type.incidentEvidence>,
+  // @ts-expect-error The gateway witness cannot identify an incident.
+  IncidentOnly<typeof GatewayEvidencePin.Type>,
 ];
 
 test("the held application must have a fresh writer with no handover or import", () => {

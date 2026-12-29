@@ -30,6 +30,7 @@ import {
   GatewayDecision,
   GatewayReservation,
   GatewaySelection,
+  RecoveryStatus,
   reconciliationKey as key,
   type HoldRecord,
   Order,
@@ -271,21 +272,17 @@ function restoredGateway(
   });
 }
 
+type RecoverySession = Pick<Session, "rules" | "authority"> & {
+  readonly gateway: typeof GatewayReservation.Type;
+};
+type Reader = { get(key: string): unknown };
+
 // Run only under the hold handler's transaction after it rechecks the
 // operator, staged records, active writer, release, approval and hold.
-export function recordRecovery(
-  kv: {
-    get(key: string): unknown;
-    put(key: string, value: typeof Reconciled.Type): void;
-  },
+function checkRecovery(
+  kv: Reader,
   command: typeof Reconcile.Type,
-  {
-    rules,
-    authority,
-    gateway,
-  }: Pick<Session, "rules" | "authority"> & {
-    readonly gateway: typeof GatewayReservation.Type;
-  },
+  { rules, authority, gateway }: RecoverySession,
   now: number,
 ) {
   const { dispatch } = command.confirmation;
@@ -343,16 +340,58 @@ export function recordRecovery(
       previous.value.authority.expires <= previous.value.recordedAt
     )
       return deny(409);
-    return Response.json(
-      { status: "replay", record: previous.value },
-      { headers: { "Cache-Control": "no-store" } },
-    );
+    return { status: "replay", record: previous.value } as const;
   }
+  return { status: "new", appliedAt, selection } as const;
+}
+
+// Read only from the same signed, isolated hold handler. No first write,
+// even when all of the operator's staged evidence is ready to reconcile.
+export function recoveryStatus(
+  kv: Reader,
+  command: typeof Reconcile.Type,
+  session: RecoverySession,
+  now: number,
+) {
+  const checked = checkRecovery(kv, command, session, now);
+  if (checked instanceof Response) return checked;
+  if (checked.status !== "replay") return deny(409);
+  const { record } = checked;
+  const { decision, gateway } = record.command.confirmation.dispatch;
+  const { target, incidentEvidence } = decision.hold.order;
+  if (!incidentEvidence) return deny(409);
+  return Response.json(
+    RecoveryStatus.make({
+      target,
+      incidentEvidence,
+      recordedAt: record.recordedAt,
+      gateway: {
+        installed: gateway.retained,
+        promoted: gateway.base,
+        restored: record.gateway,
+      },
+      writes: "held",
+      next: "independent-review",
+    }),
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+export function recordRecovery(
+  kv: Reader & { put(key: string, value: typeof Reconciled.Type): void },
+  command: typeof Reconcile.Type,
+  session: RecoverySession,
+  now: number,
+) {
+  const checked = checkRecovery(kv, command, session, now);
+  if (checked instanceof Response) return checked;
+  if (checked.status === "replay")
+    return Response.json(checked, { headers: { "Cache-Control": "no-store" } });
   const record = Reconciled.make({
     command,
-    gateway: selection,
-    authority,
-    appliedAt,
+    gateway: checked.selection,
+    authority: session.authority,
+    appliedAt: checked.appliedAt,
     recordedAt: Timestamp.make(now),
   });
   kv.put(key, record);

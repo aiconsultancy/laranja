@@ -16,6 +16,7 @@ import {
   decisionKey,
   dispatchKey,
   GatewayGeneration,
+  RecoveryStatus,
 } from "./hold-contract.ts";
 import {
   applicationCheckpoint,
@@ -24,13 +25,14 @@ import {
   Reconcile,
   Reconciled,
   recordRecovery,
+  recoveryStatus,
   RetainedIncident,
   verifyConfirmation,
   verifyIncident,
   freshConfirmation,
 } from "./hold-reconcile.ts";
 import { gatewayKeys } from "./lockout-runtime-fixture.ts";
-import { Rules } from "./permissions.ts";
+import { Expiry, Rules } from "./permissions.ts";
 import type { CoordinatorRuntime, HoldFault } from "./runtime.ts";
 import { human, reviewer } from "./signed-fixture.ts";
 
@@ -97,11 +99,12 @@ export const retainIncident = Effect.fnUntraced(function* (
     const submit = Effect.fnUntraced(function* (
       text: string,
       actor: string = human,
+      path = "/_reconcile-recovery",
     ) {
       const token = yield* keys.token(actor);
       return yield* host.request(
         scope,
-        new Request("https://coordinator.test/_reconcile-recovery", {
+        new Request("https://coordinator.test" + path, {
           method: "POST",
           body: text,
           headers: { "Cf-Access-Jwt-Assertion": token },
@@ -196,6 +199,19 @@ export const retainIncident = Effect.fnUntraced(function* (
     );
     expect(invalid.status).toBe(403);
     yield* keep("confirmation", proof);
+    const incidentEvidence = order.incidentEvidence;
+    if (!incidentEvidence) return yield* Effect.die("Missing incident digest");
+    expect(hash(originalText)).toBe(incidentEvidence);
+    const query = yield* json({
+      action: "ReadGatewayRecovery",
+      target: order.target,
+      incidentEvidence,
+    });
+    const read = (actor: string = human, text = query) =>
+      submit(text, actor, "/_recovery-status");
+    expect((yield* read()).status).toBe(409);
+    expect((yield* read(human, body)).status).toBe(403);
+    expect((yield* submit(query)).status).toBe(403);
     const replaceGateway = Effect.fnUntraced(function* () {
       const control = yield* host.control;
       const key = scope + "/recovery-gateway";
@@ -262,6 +278,7 @@ export const retainIncident = Effect.fnUntraced(function* (
           confirmation: matching,
         });
         expect((yield* submit(otherBody)).status).toBe(409);
+        expect((yield* read()).status).toBe(409);
         // Even a corresponding change to the staged order must fail
         // against the original durable hold.
         yield* replace(
@@ -360,6 +377,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect(failed.status).toBe(503);
       expect(failed.headers.get("Cache-Control")).toBe("no-store");
       expect(yield* Effect.promise(() => failed.text())).toBe("");
+      expect((yield* read()).status).toBe(409);
     }
     // Discard the first successful receipt body in the interruption
     // case. Only the exact authorised replay may supply the receipt.
@@ -367,15 +385,42 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect((yield* submit(body)).status).toBe(200);
       // Reopen coordinator storage before the very first receipt readback.
       yield* host.restart;
+      expect((yield* read()).status).toBe(200);
       yield* replaceEvidence();
     }
     const first = yield* check(fault ? "recorded" : "replay");
+    const checkStatus = Effect.fnUntraced(function* () {
+      const response = yield* read();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const status = yield* Schema.decodeUnknownEffect(
+        RecoveryStatus,
+        strict,
+      )(yield* Effect.promise<unknown>(() => response.json()));
+      expect(status).toEqual({
+        target: order.target,
+        incidentEvidence,
+        recordedAt: first.recordedAt,
+        gateway: {
+          installed: dispatch.gateway.retained,
+          promoted: dispatch.gateway.base,
+          restored: first.gateway,
+        },
+        writes: "held",
+        next: "independent-review",
+      });
+      for (const actor of [reviewer, dispatch.decision.approver])
+        expect((yield* read(actor)).status).toBe(403);
+      expect((yield* read(human, query + " ")).status).toBe(403);
+    });
+    yield* checkStatus();
     checkTransaction(
       first,
       yield* Schema.decodeEffect(Rules)(policy, strict),
       state,
     );
     return Effect.fnUntraced(function* () {
+      yield* checkStatus();
       expect(yield* check("replay")).toEqual(first);
       expect((yield* submit(body, reviewer)).status).toBe(403);
     });
@@ -482,12 +527,37 @@ function checkTransaction(
   ).toBe(409);
   expect(record(ownerAfter + 30_001)).toBe(409);
   expect(writes).toEqual([]);
+  const inspect = (now: number) =>
+    recoveryStatus({ get: kv.get }, command, session, now).status;
+  expect(inspect(ownerAfter + 30_000)).toBe(409);
   expect(record(ownerAfter + 30_000)).toBe(200);
+  expect(inspect(ownerAfter + 30_000)).toBe(200);
+  expect(inspect(ownerAfter + 30_001)).toBe(409);
+  expect(inspect(ownerAfter + 29_999)).toBe(409);
   expect(writes).toHaveLength(1);
   const name = writes[0];
   if (!name) throw new Error("Missing recovery");
   const recordBytes = saved.get(name);
   if (!Schema.is(Reconciled)(recordBytes)) throw new Error("Missing record");
+  // Exercise dispatch expiry independently of confirmation freshness.
+  const expires = Expiry.make(ownerAfter + 30_000);
+  const shorter = { ...dispatch, expires };
+  const query = {
+    ...command,
+    confirmation: { ...command.confirmation, dispatch: shorter },
+  };
+  saved.set(dispatchKey, shorter);
+  saved.set(name, {
+    ...recordBytes,
+    command: query,
+    recordedAt: Timestamp.make(expires - 1),
+  });
+  const status = (now: number) =>
+    recoveryStatus({ get: kv.get }, query, session, now).status;
+  expect(status(expires - 1)).toBe(200);
+  expect(status(expires)).toBe(409);
+  saved.set(dispatchKey, dispatch);
+  saved.set(name, recordBytes);
   for (const gateway of [
     { ...recordBytes.gateway, generation: dispatch.gateway.base.generation },
     { ...recordBytes.gateway, deployment: dispatch.gateway.base.deployment },
@@ -495,6 +565,7 @@ function checkTransaction(
     undefined,
   ]) {
     saved.set(name, { ...recordBytes, gateway });
+    expect(inspect(ownerAfter + 30_000)).toBe(409);
     expect(record(ownerAfter + 30_000)).toBe(409);
   }
   saved.set(name, { command });

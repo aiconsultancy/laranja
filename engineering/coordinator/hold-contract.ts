@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import { Principal } from "../../src/hosts/access.ts";
+import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { Version } from "../../src/hosts/gateway-version.ts";
 import { Deployment, approval } from "../../src/hosts/platform-receipts.ts";
 import { EvidenceId } from "../../src/release/index.ts";
@@ -69,6 +70,24 @@ export const DispatchReceipt = Schema.Struct({
   authority: Authority,
   recordedAt: Schema.Natural,
   expires: Expiry,
+});
+
+export const RecoveryQuery = Schema.Struct({
+  action: Schema.Literal("ReadGatewayRecovery"),
+  target: Target,
+  incidentEvidence: IncidentEvidencePin,
+});
+export const RecoveryStatus = Schema.Struct({
+  target: Target,
+  incidentEvidence: IncidentEvidencePin,
+  recordedAt: Timestamp,
+  gateway: Schema.Struct({
+    installed: GatewaySelection,
+    promoted: GatewaySelection,
+    restored: GatewaySelection,
+  }),
+  writes: Schema.Literal("held"),
+  next: Schema.Literal("independent-review"),
 });
 
 export const decisionKey = "recovery:gateway-approval";
