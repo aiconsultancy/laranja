@@ -18,8 +18,15 @@ import { database, open } from "./managed-run-fixture.ts";
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 export type Contract = Has<"ManagedRunId", typeof ManagedRun.Type.id>;
 type Host = Parameters<typeof reserveManagedTest>[1];
+const commandSetup = {
+  ...setup,
+  catalog: {
+    ...setup.catalog,
+    test: { required: true, approved: [{ command: "unit", report: null }] },
+  },
+};
 const host: Host = {
-  current: Effect.succeed(setup),
+  current: Effect.succeed(commandSetup),
   read: trees(),
   eligible: () => true,
 };
@@ -28,8 +35,8 @@ const nextHead = "f".repeat(40);
 const next: Host = {
   ...host,
   current: Effect.succeed({
-    ...setup,
-    catalog: { ...setup.catalog, head: nextHead },
+    ...commandSetup,
+    catalog: { ...commandSetup.catalog, head: nextHead },
     discovery: { ...setup.discovery, head: nextHead },
     registration: {
       pin: { ...pin, revision: nextHead, changeId: "C-25" },
@@ -146,7 +153,7 @@ test.each(["passed", "failed"] as const)(
       expect(
         (yield* reserveManagedTest(reader, {
           ...host,
-          current: Effect.succeed({ ...setup, serviceId: "other" }),
+          current: Effect.succeed({ ...commandSetup, serviceId: "other" }),
         })).status,
       ).toBe("reserved");
     }).pipe(Effect.scoped, Effect.runPromise),
@@ -254,17 +261,9 @@ test("an insert loser must qualify independently to read the winner", () =>
     expect((yield* reserveManagedTest(other, host)).status).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));
 
-const commandSetup = {
-  ...setup,
-  catalog: {
-    ...setup.catalog,
-    test: { required: true, approved: [{ command: "unit", report: null }] },
-  },
-};
 type CommandHost = Parameters<typeof finishManagedCommand>[1];
 const commands: CommandHost = {
   ...host,
-  current: Effect.succeed(commandSetup),
   verified: () => false,
 };
 
@@ -389,6 +388,12 @@ test("an exit cannot stand in for a selected report, even when the default is co
     };
     const job = yield* reserveManagedTest(db, source);
     if (job.status !== "reserved") return yield* Effect.die("expected job");
+    for (const outcome of ["passed", "failed"] as const)
+      expect(
+        (yield* Effect.flip(
+          finishManagedTest(db, source, reportFor(job.run, outcome)),
+        )).phase,
+      ).toBe("evidence");
     for (const exitCode of [0, 1])
       expect(
         (yield* Effect.flip(

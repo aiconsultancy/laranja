@@ -3,12 +3,16 @@ import { expect, test } from "bun:test";
 import { type Brand, Effect, Schema } from "effect";
 
 import { hash } from "../src/hosts/import-site.ts";
+import { checkPlaywright } from "../src/hosts/managed-playwright.ts";
 import {
   ManagedPlaywrightEvidence,
   finishManagedCommand,
+  finishManagedTest,
   finishManagedPlaywright,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
+import mixedExample from "./fixtures/playwright-mixed.json" with { type: "json" };
+import passExample from "./fixtures/playwright-passed.json" with { type: "json" };
 import { pin } from "./inputs-fixture.ts";
 import { setup, trees } from "./managed-fixture.ts";
 import { database, open } from "./managed-run-fixture.ts";
@@ -153,8 +157,20 @@ test.each([0, 1] as const)(
       expect(Schema.is(ManagedPlaywrightEvidence.fields.digest)("bad")).toBe(
         false,
       );
+      const eligibleWith =
+        (stored: typeof signed | undefined): Host["eligible"] =>
+        (_setup, check) =>
+          check.action !== "reuse" ||
+          (stored !== undefined &&
+            check.run.id === stored.exit.run.id &&
+            check.result.durationMs === stored.exit.durationMs &&
+            check.result.result ===
+              (stored.exit.exitCode ? "failed" : "passed") &&
+            stored.path === path &&
+            stored.digest === hash(input.bytes));
       const trusted: Host = {
         ...host,
+        eligible: eligibleWith(signed),
         verifiedReport: (setup, actual) =>
           setup.serviceId === job.run.key.serviceId &&
           Schema.toEquivalence(ManagedPlaywrightEvidence)(actual, signed),
@@ -188,6 +204,20 @@ test.each([0, 1] as const)(
           finishManagedCommand(db, { ...host, verified: () => true }, exit),
         )).phase,
       ).toBe("evidence");
+      expect(
+        (yield* Effect.flip(
+          finishManagedTest(db, trusted, {
+            run: job.run,
+            result: {
+              key: job.run.key,
+              head: job.run.pin.revision,
+              result: "passed",
+              durationMs: 507,
+            },
+          }),
+        )).phase,
+      ).toBe("evidence");
+      expect((yield* reserveManagedTest(db, host)).status).toBe("waiting");
       const permissive = { ...host, verifiedReport: () => true };
       for (const bad of [
         { ...input, path: "other.json" },
@@ -231,6 +261,14 @@ test.each([0, 1] as const)(
       expect(
         (yield* Effect.flip(finishManagedPlaywright(reopened, host, input)))
           .phase,
+      ).toBe("grant");
+      expect(
+        (yield* Effect.flip(
+          reserveManagedTest(reopened, {
+            ...trusted,
+            eligible: eligibleWith(undefined),
+          }),
+        )).phase,
       ).toBe("grant");
       expect(yield* reserveManagedTest(reopened, trusted)).toMatchObject({
         status: "reused",
@@ -332,3 +370,113 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
       yield* reject(yield* bytes(bad));
     expect((yield* reserveManagedTest(db, host)).status).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));
+
+// Generated offline with the 1.59.1 JSON reporter. Only checkout paths were
+// replaced. Restore the reporter's indentation after repository formatting.
+test("anonymous group and thrown string match the reporter files", () =>
+  Effect.gen(function* () {
+    for (const [example, code] of [
+      [passExample, 0],
+      [mixedExample, 1],
+    ] as const) {
+      const file = yield* bytes(example);
+      expect(String(yield* checkPlaywright(file, code, 5000))).toBe(hash(file));
+    }
+  }).pipe(Effect.runPromise));
+
+test("an authenticated failure still needs a valid error location", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const trusted = { ...host, verifiedReport: () => true };
+    const job = yield* reserveManagedTest(db, trusted);
+    if (job.status !== "reserved") return yield* Effect.die("expected job");
+    const exit = {
+      run: job.run,
+      execution: setup.execution,
+      termination: "exited",
+      exitCode: 1,
+      durationMs: 507,
+    };
+    const location = { file: "site.spec.ts", line: 3, column: 1 };
+    const submit = (errorLocation: unknown) => {
+      const test = {
+        ...item,
+        status: "unexpected",
+        results: [
+          {
+            ...attempt,
+            status: "failed",
+            error,
+            errors: [error],
+            errorLocation,
+          },
+        ],
+      };
+      const report = {
+        ...failure,
+        suites: [{ ...suite, specs: [spec, { ...failed, tests: [test] }] }],
+      };
+      return bytes(report).pipe(
+        Effect.flatMap((bytes) =>
+          finishManagedPlaywright(db, trusted, { exit, path, bytes }),
+        ),
+      );
+    };
+    for (const invalid of [
+      true,
+      { ...location, column: -1 },
+      { ...location, file: "" },
+      null,
+    ])
+      expect(yield* Effect.flip(submit(invalid))).toMatchObject({
+        phase: "evidence",
+      });
+    expect((yield* reserveManagedTest(db, trusted)).status).toBe("waiting");
+    expect((yield* submit(location)).result).toBe("failed");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("otherwise valid metadata respects the exact byte and depth bounds", () =>
+  Effect.gen(function* () {
+    const build = (extra: unknown) =>
+      bytes({ ...passed, config: { ...config, extra } });
+    const size = 262144 - (yield* build("")).byteLength;
+    const nest = (levels: number) =>
+      Array.from({ length: levels }).reduce<unknown>((inner) => [inner], null);
+    for (const extra of ["x".repeat(size), nest(30)]) {
+      const file = yield* build(extra);
+      expect(String(yield* checkPlaywright(file, 0, 507))).toBe(hash(file));
+    }
+    for (const extra of ["x".repeat(size + 1), nest(31)])
+      expect(
+        (yield* Effect.flip(checkPlaywright(yield* build(extra), 0, 507)))
+          .phase,
+      ).toBe("evidence");
+  }).pipe(Effect.runPromise));
+
+test("the spec limit is independent of the file size limit", () =>
+  Effect.gen(function* () {
+    const compact = { ...item, results: [{ ...attempt, stdout: [] }] };
+    const build = (count: number) =>
+      bytes({
+        ...passed,
+        stats: { ...stats, expected: count },
+        suites: [
+          {
+            ...suite,
+            specs: Array.from({ length: count }, (_, index) => ({
+              ...spec,
+              title: String(index),
+              id: "a".repeat(20) + "-" + index.toString(16).padStart(20, "0"),
+              tests: [compact],
+            })),
+          },
+        ],
+      });
+    const exact = yield* build(256);
+    expect(String(yield* checkPlaywright(exact, 0, 507))).toBe(hash(exact));
+    const extra = yield* build(257);
+    expect(extra.byteLength).toBeLessThan(262144);
+    expect((yield* Effect.flip(checkPlaywright(extra, 0, 507))).phase).toBe(
+      "evidence",
+    );
+  }).pipe(Effect.runPromise));

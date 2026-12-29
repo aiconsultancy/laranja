@@ -5,7 +5,7 @@ import { Effect, Option, Schema } from "effect";
 
 import {
   CandidatePin,
-  ManagedCatalog,
+  ManagedReportPath,
   PlanError,
 } from "../preview-plan/index.ts";
 import {
@@ -38,10 +38,7 @@ export const ManagedCommandExit = Schema.Struct({
   exitCode: Schema.Literals([0, 1]),
   durationMs: ManagedTestResult.fields.durationMs,
 });
-const path =
-  ManagedCatalog.fields.test.fields.approved.value.fields.report.members[0].check(
-    Schema.isPattern(/\.json$/),
-  );
+const path = ManagedReportPath.check(Schema.isPattern(/\.json$/));
 const PlaywrightInput = Schema.Struct({
   exit: ManagedCommandExit,
   path,
@@ -269,9 +266,9 @@ const record = Effect.fnUntraced(function* (
   const planned = yield* prepareManagedTest(host);
   if (
     planned.status !== "needed" ||
+    planned.report !== (command?.report ?? null) ||
     (command &&
-      (planned.report !== command.report ||
-        !planned.setup.execution ||
+      (!planned.setup.execution ||
         !sameExecution(planned.setup.execution, command.exit.execution))) ||
     !samePin(run.pin, planned.setup.registration.pin) ||
     !sameKey(run.key, planned.key) ||

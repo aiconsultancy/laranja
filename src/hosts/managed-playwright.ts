@@ -44,9 +44,31 @@ const Report = Schema.Struct({
     flaky: Schema.Literal(0),
   }),
 });
+const location = Schema.Struct({
+  file: Schema.NonEmptyString,
+  line: Schema.Natural,
+  column: Schema.Natural,
+});
 const error = Schema.StructWithRest(
-  Schema.Struct({ message: Schema.NonEmptyString }),
+  Schema.Struct({
+    message: Schema.NonEmptyString,
+    location: Schema.optionalKey(location),
+  }),
   metadata,
+);
+// Throwing a non-Error produces a raw value. The reporter still emits
+// formatted messages separately in errors[].
+const rawError = Schema.StructWithRest(
+  Schema.Struct({
+    location: Schema.optionalKey(location),
+    message: Schema.optionalKey(Schema.NonEmptyString),
+    value: Schema.optionalKey(Schema.NonEmptyString),
+  }),
+  metadata,
+).check(
+  Schema.makeFilter(
+    ({ message, value }) => (message === undefined) !== (value === undefined),
+  ),
 );
 const opaque = Schema.Array(Schema.Unknown);
 const Attempt = Schema.Struct({
@@ -54,8 +76,8 @@ const Attempt = Schema.Struct({
   parallelIndex: Schema.Natural,
   status: Schema.Literals(["passed", "failed"]),
   duration: Schema.Natural,
-  error: Schema.optionalKey(error),
-  errorLocation: Schema.optionalKey(Schema.Unknown),
+  error: Schema.optionalKey(rawError),
+  errorLocation: Schema.optionalKey(location),
   errors: Schema.Array(error),
   stdout: opaque,
   stderr: opaque,
@@ -73,21 +95,17 @@ const Test = Schema.Struct({
   results: Schema.Tuple([Attempt]),
   status: Schema.Literals(["expected", "unexpected"]),
 });
-const location = {
-  title: Schema.NonEmptyString,
-  file: Schema.NonEmptyString,
-  line: Schema.Natural,
-  column: Schema.Natural,
-};
 const Spec = Schema.Struct({
-  ...location,
+  ...location.fields,
+  title: Schema.NonEmptyString,
   id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{20}-[a-f0-9]{20}$/)),
   ok: Schema.Boolean,
   tags: Schema.Array(Schema.String),
   tests: Schema.Tuple([Test]),
 });
 const Suite = Schema.Struct({
-  ...location,
+  ...location.fields,
+  title: Schema.String,
   specs: Schema.Array(Spec),
   suites: Schema.Unknown.pipe(Schema.NonEmptyArray, Schema.optionalKey),
 }).check(
