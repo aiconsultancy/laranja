@@ -85,6 +85,8 @@ export function consistentPipeline({
     setup.discovery.head === destination.pin.revision &&
     setup.catalog.head === destination.pin.revision &&
     setup.catalog.root === destination.pin.root &&
+    setup.discovery.services.filter((row) => row.root === setup.catalog.root)
+      .length === 1 &&
     setup.installationId === destination.installationId &&
     setup.serviceId === destination.serviceId &&
     samePin(setup.registration.pin, destination.pin) &&

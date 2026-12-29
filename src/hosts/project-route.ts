@@ -120,11 +120,13 @@ export function withPipeline(
   const unchanged = () => {
     if (refused || !verification) return false;
     try {
+      const changed =
+        policy !== currentPolicy() ||
+        assertion !== request.headers.get("Cf-Access-Jwt-Assertion");
       const now = verification.clock.currentTimeMillisUnsafe();
       refused =
+        changed ||
         !verification.validAt(base.actor.sessionActiveAt, now, now) ||
-        policy !== currentPolicy() ||
-        assertion !== request.headers.get("Cf-Access-Jwt-Assertion") ||
         request.signal.aborted;
     } catch {
       refused = true;

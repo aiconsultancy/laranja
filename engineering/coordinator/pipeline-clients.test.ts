@@ -405,6 +405,21 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       }),
     );
     expect(yield* tools(inconsistent)).not.toContain(name);
+    const { discovery: catalog } = binding.setup;
+    for (const services of [[], [...catalog.services, ...catalog.services]]) {
+      const selection = gateway(
+        trackedAccess,
+        undefined,
+        pipelineReader(db, {
+          ...host,
+          current: () => ({
+            ...binding,
+            setup: { ...binding.setup, discovery: { ...catalog, services } },
+          }),
+        }),
+      );
+      expect(yield* tools(selection)).not.toContain(name);
+    }
     let inspected = false;
     const unrelated = gateway(trackedAccess, undefined, () => {
       inspected = true;
@@ -795,6 +810,14 @@ test.each(["project", "mcp"] as const)(
       let at = now * 1000;
       let cancelOnEdit = false;
       let editing = false;
+      let expireOnPolicy = false;
+      const policyText = env.ACCESS_POLICY;
+      Object.defineProperty(env, "ACCESS_POLICY", {
+        get() {
+          if (editing && expireOnPolicy) at = (now + 60) * 1000;
+          return policyText;
+        },
+      });
       const clock: Clock.Clock = {
         currentTimeNanos: source.currentTimeNanos,
         currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
@@ -884,6 +907,12 @@ test.each(["project", "mcp"] as const)(
       expect(values).toEqual(before);
       at = now * 1000;
       delay = 0;
+      expireOnPolicy = true;
+      expect((yield* send("apply_project_config", apply)).status).toBe(403);
+      expect(at).toBe((now + 60) * 1000);
+      expect(values).toEqual(before);
+      expireOnPolicy = false;
+      at = now * 1000;
       expireOnEdit = true;
       expect((yield* send("apply_project_config", apply)).status).toBe(403);
       expect(at).toBe((now + 60) * 1000);
