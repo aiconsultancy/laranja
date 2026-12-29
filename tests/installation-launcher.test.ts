@@ -1,0 +1,238 @@
+import { expect, test } from "bun:test";
+import { ok } from "node:assert";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+
+import { Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
+
+import { sha } from "../src/hosts/build.ts";
+import { claimFirstOwner } from "../src/hosts/first-owner.ts";
+import { inspectInstallation } from "../src/hosts/installation.ts";
+import { request } from "./first-owner-fixture.ts";
+import { empty, pin, reader, target } from "./installation-fixture.ts";
+import {
+  fresh,
+  readReady,
+  Snapshot,
+} from "./provision-installation-fixture.ts";
+import { handoff } from "./provision-owner-fixture.ts";
+import { sign } from "./site-fixture.ts";
+
+const prepare = Effect.fnUntraced(function* (root: string) {
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  // No fallback PATH or inherited credentials. The only download is local.
+  for (const name of [
+    "cat",
+    "chmod",
+    "dirname",
+    "jq",
+    "mktemp",
+    "rm",
+    "uname",
+    Bun.which("sha256sum") ? "sha256sum" : "shasum",
+  ]) {
+    const path = Bun.which(name);
+    ok(path);
+    symlinkSync(path, join(bin, name));
+  }
+  symlinkSync(process.execPath, join(bin, "bun"));
+  const platform = process.platform + "-" + process.arch;
+  const url =
+    "https://github.com/aiconsultancy/laranja/releases/download/" +
+    pin.version +
+    "/laranja-" +
+    platform;
+  writeFileSync(
+    join(bin, "curl"),
+    [
+      "#!/bin/bash",
+      "set -eu",
+      '[[ -z ${CLOUDFLARE_API_TOKEN:-} && "${!#}" == "' + url + '" ]]',
+      "exec cat release",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  copyFileSync(
+    join(import.meta.dir, "../bootstrap.sh"),
+    join(root, "bootstrap.sh"),
+  );
+  const built = yield* Effect.promise(() =>
+    Bun.build({
+      entrypoints: [join(import.meta.dir, "installation-launcher-fixture.ts")],
+      target: "bun",
+      banner: "#!/usr/bin/env bun",
+    }),
+  );
+  const [executable] = built.outputs;
+  ok(built.success && executable && built.outputs.length === 1);
+  const bytes = new Uint8Array(
+    yield* Effect.promise(() => executable.arrayBuffer()),
+  );
+  writeFileSync(join(root, "release"), bytes);
+  writeFileSync(
+    join(root, "bootstrap.lock"),
+    [pin.version, platform, sha(bytes)].join(" ") + "\n",
+  );
+  return bin;
+});
+
+test(
+  "the verified launcher resumes the same journal and reports only a verified owner state across processes",
+  () =>
+    Effect.gen(function* () {
+      using seed = fresh();
+      const root = dirname(seed.filename);
+      seed.close();
+      const bin = yield* prepare(root);
+      const measure = () => ({
+        ...pin,
+        cliDigest: sha(readFileSync(join(root, "release"))),
+      });
+      const proposed = yield* inspectInstallation(target).pipe(
+        Effect.provide(reader(empty, measure())),
+      );
+      ok(proposed.state === "new");
+      const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+      const run = (
+        scenario: "interrupt" | "denied" | "normal",
+        owner = target.owner,
+      ) => {
+        writeFileSync(join(root, "scenario"), scenario);
+        writeFileSync(
+          join(root, "clock"),
+          String((scenario === "interrupt" ? now - 60 : now) * 1000),
+        );
+        writeFileSync(join(root, "calls"), "");
+        const result = Bun.spawnSync(
+          [
+            "/bin/bash",
+            "./bootstrap.sh",
+            "install",
+            "--account",
+            target.account,
+            "--host",
+            target.host,
+            "--owner",
+            owner,
+          ],
+          {
+            cwd: root,
+            env: {
+              PATH: bin,
+              HOME: root,
+              TMPDIR: root,
+              TMP: root,
+              TEMP: root,
+              CLOUDFLARE_API_TOKEN: "synthetic-only",
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+            timeout: 15_000,
+          },
+        );
+        const calls = readFileSync(join(root, "calls"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split(" "));
+        expect(new Set(calls.map(([, pid]) => pid)).size).toBe(calls.length);
+        const output = result.stdout.toString() + result.stderr.toString();
+        expect(output).not.toContain("synthetic-only");
+        if (result.exitCode !== 0) expect(output).not.toContain("Sign in");
+        return {
+          output,
+          exit: result.exitCode,
+          calls: calls.map(([command]) => command),
+        };
+      };
+      const read = () => {
+        using db = seed.reopen();
+        return readReady(db);
+      };
+      const receipt = join(root, "original");
+      const interrupted = run("interrupt");
+      expect(interrupted.output).toContain("install failed");
+      expect(interrupted.exit).toBe(1);
+      expect(interrupted.calls).toEqual(["inspect", "install"]);
+      expect(existsSync(receipt)).toBe(false);
+      const partial = read();
+      const pending = partial.control.invitation;
+      ok(pending);
+      expect(pending.record.state).toBe("pending");
+      expect(pending.reservation.plan).toBe(proposed.plan);
+      expect(partial.inventory.journal?.phase).toBe("reserved");
+      const foreign = run("normal", "other@example.org");
+      expect(foreign.exit).toBe(1);
+      expect(foreign.calls).toEqual(["inspect"]);
+      expect(read()).toEqual(partial);
+
+      const denied = run("denied");
+      expect(denied.output).toContain("verify failed");
+      expect(denied.exit).toBe(1);
+      expect(denied.calls).toEqual(["inspect", "install", "verify"]);
+      const bytes = readFileSync(receipt, "utf8");
+      const original = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Snapshot),
+      )(bytes);
+      expect(original.inventory.journal?.phase).toBe("complete");
+      expect(original.control.invitation?.record).toEqual(pending.record);
+      expect(read()).toEqual(original);
+
+      const confirmed = (status: string) => {
+        const result = run("normal");
+        expect(result.output).toContain("Owner status: " + status);
+        expect(result.output).toContain(
+          "Sign in at https://" + target.host + "/",
+        );
+        expect(result.exit).toBe(0);
+        expect(result.calls).toEqual(["inspect", "verify"]);
+        expect(readFileSync(receipt, "utf8")).toBe(bytes);
+      };
+      confirmed("pending");
+      {
+        using db = seed.reopen();
+        const { visitor } = yield* handoff(db, original, measure);
+        const clock = yield* TestClock.make();
+        yield* clock.setTime(now * 1000);
+        const claim = (subject: string) =>
+          Effect.promise(() =>
+            sign(subject, {
+              identity_provider_id: pending.reservation.provider,
+              email_verified: true,
+              auth_time: now - 1,
+              iat: now,
+              exp: now + 600,
+            }),
+          ).pipe(
+            Effect.flatMap((token) => claimFirstOwner(request(token))),
+            Effect.provide(visitor),
+            Effect.provideService(Clock.Clock, clock),
+          );
+        expect((yield* Effect.flip(claim("other"))).reason).toBe("denied");
+        expect(readReady(db).control.invitation?.record).toEqual(
+          pending.record,
+        );
+        expect(yield* claim("owner")).toBe("claimed");
+      }
+      const claimed = read();
+      confirmed("claimed");
+      expect(read()).toEqual(claimed);
+      // The completed journal cannot stand in for the operator's receipt.
+      renameSync(receipt, join(root, "retained"));
+      const missing = run("normal");
+      expect(missing.exit).toBe(1);
+      expect(missing.calls).toEqual(["inspect", "verify"]);
+      expect(existsSync(receipt)).toBe(false);
+      expect(read()).toEqual(claimed);
+    }).pipe(Effect.scoped, Effect.runPromise),
+  60_000,
+);
