@@ -76,13 +76,32 @@ export function previewWarnings(
   });
 }
 
+// The synthetic Git host reserves the same object as the conditional
+// gateway writer. Neither a plan nor an apply can replace that reservation.
+export const GitConfigFence = Schema.Struct({
+  key: Schema.String,
+  owner: Schema.Literal("git"),
+});
 const stored = Schema.fromJsonString(
-  Schema.Struct({
-    key: Schema.String,
-    revision: Revision.check(Schema.isGreaterThan(0)),
-    ...preferences,
-  }),
+  Schema.Union([
+    GitConfigFence,
+    Schema.Struct({
+      key: Schema.String,
+      revision: Revision.check(Schema.isGreaterThan(0)),
+      ...preferences,
+    }),
+  ]),
 );
+export const configKey = (
+  application: Pick<Actor, "issuer" | "audience">,
+  scope: typeof ChangeScope.Type,
+) =>
+  [
+    "preview-config",
+    hash(application.issuer + "\0" + application.audience),
+    scope.organizationId,
+    scope.projectId,
+  ].join("/");
 const binding = Schema.fromJsonString(
   Schema.Struct({
     key: Schema.String,
@@ -113,6 +132,7 @@ const read = Effect.fn("config.read")(function* (store: Store, key: string) {
       )
     : null;
   if (saved && saved.key !== key) return yield* Effect.fail(unavailable());
+  if (saved && "owner" in saved) return yield* conflict();
   return { saved, etag: object?.etag };
 });
 
@@ -146,12 +166,7 @@ export function projectConfig(store: Store, actor: Actor) {
     const canEdit = actor.canApproveChange(actor.principal);
     if (!actor.allowed("read") || (edit && !canEdit))
       return yield* Effect.fail(reject(403));
-    const key = [
-      "preview-config",
-      hash(actor.issuer + "\0" + actor.audience),
-      scope.organizationId,
-      scope.projectId,
-    ].join("/");
+    const key = configKey(actor, scope);
     const { saved, etag } = yield* read(store, key);
     const current: typeof ProjectConfig.Type = {
       scope,

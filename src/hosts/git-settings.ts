@@ -49,8 +49,8 @@ interface Host {
 }
 interface AcceptanceHost extends Host {
   // Atomically compare settings, intake, protected move and the coordinator
-  // view under current policy. Fence both journal writes and candidate ref
-  // changes, including deletion and recreation, through either outcome.
+  // view under current policy. Fence ownership, journal writes and live
+  // changes to the exact incoming pin through either outcome.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,
@@ -265,6 +265,7 @@ function pending(snapshot: Snapshot, tip: Tip) {
     tip.head === snapshot.head &&
     tip.refGeneration === snapshot.refGeneration &&
     tip.refGeneration === snapshot.settled.length + 1 &&
+    tip.base === (snapshot.settled.at(-1) ?? snapshot.base) &&
     !snapshot.settled.includes(tip.head) &&
     !snapshot.rejected.includes(tip.head)
   );
@@ -275,7 +276,9 @@ function consistent(snapshot: Snapshot) {
   if (snapshot.acceptedHead !== (accepted?.head ?? null)) return false;
   if (
     accepted &&
-    (settled[accepted.refGeneration - 1] !== accepted.head ||
+    ((accepted.refGeneration > 1 &&
+      settled[accepted.refGeneration - 2] !== accepted.base) ||
+      settled[accepted.refGeneration - 1] !== accepted.head ||
       snapshot.rejected.includes(accepted.head))
   )
     return false;

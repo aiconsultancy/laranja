@@ -22,6 +22,7 @@ import {
   SyncChange,
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
+import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
 import {
   CandidatePin,
   EntryIdentity,
@@ -101,6 +102,7 @@ const sameProposal = Schema.toEquivalence(SettingsPatch);
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 const sameReview = Schema.toEquivalence(Comparison);
+const samePin = Schema.toEquivalence(CandidatePin);
 const sameSource = Schema.toEquivalence(CandidatePin.fields.source);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 const host = (snapshot: unknown) => ({
@@ -241,6 +243,7 @@ const submitted = Effect.fnUntraced(function* (
   current: Fixture = state,
   scenario: Scenario = "normal",
   priorTree?: GitTree,
+  storage: ReturnType<typeof fixture> = fixture(),
 ) {
   const second = current.accepted !== null;
   const { changeId, revision } =
@@ -249,6 +252,22 @@ const submitted = Effect.fnUntraced(function* (
       : target(current);
   const git = gitMove(current, revision, text, scenario, priorTree);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
+  const { env, values } = storage;
+  const scopeKey = configKey(
+    originPolicy,
+    yield* Schema.decodeEffect(SourceAlias.fields.scope)(current.source.scope),
+  );
+  const marker = yield* Schema.encodeEffect(
+    Schema.fromJsonString(GitConfigFence),
+  )({
+    key: scopeKey,
+    owner: "git",
+  });
+  const owns = () => values.get(scopeKey) === marker;
+  const reserved = yield* Effect.promise(() =>
+    env.STORE.put(scopeKey, marker, { onlyIf: { etagDoesNotMatch: "*" } }),
+  );
+  if (!reserved) return yield* PlanError.make({ phase: "conflict" });
   const authorToken = second
     ? yield* Effect.promise(() => sign("new-owner"))
     : owner;
@@ -338,19 +357,6 @@ const submitted = Effect.fnUntraced(function* (
       generation: CandidatePin.fields.generation.make(live.generation + 1),
     };
   };
-  const candidateMatches = (view: typeof Comparison.Type) => {
-    const row = view.candidates.find(
-      (row) => row.pin.candidateId === candidate.candidateId,
-    );
-    return (
-      row &&
-      row.available === live.available &&
-      row.pin.generation === live.generation &&
-      row.pin.revision === live.revision &&
-      sameSource(row.pin.source, live.source)
-    );
-  };
-  const { env, values } = fixture();
   const validate = () => Effect.die("No preview receipt");
   // The source operator can report a patch proposed by another Admin.
   const reporter = second
@@ -415,6 +421,25 @@ const submitted = Effect.fnUntraced(function* (
     pin.specification !== patch.digest
   )
     return yield* Effect.die("Missing signed approval for the patch");
+  // Keep the intended pin independent of the snapshot being decided.
+  const retained = structuredClone(pin);
+  function candidateMatches(
+    view: typeof Comparison.Type,
+    requested: typeof pin,
+  ) {
+    const row = view.candidates.find(
+      (row) => row.pin.candidateId === requested.candidateId,
+    );
+    return (
+      row?.available &&
+      live.available &&
+      samePin(requested, retained) &&
+      samePin(requested, row.pin) &&
+      requested.generation === live.generation &&
+      requested.revision === live.revision &&
+      sameSource(requested.source, live.source)
+    );
+  }
   const retire = (
     which: "all" | "alternative",
     expected: typeof approved.sequence,
@@ -467,7 +492,7 @@ const submitted = Effect.fnUntraced(function* (
   const bind = (comparison: typeof Comparison.Type, policy = originPolicy) => {
     const view = structuredClone(comparison);
     return (snapshot: unknown) => ({
-      current: () => snapshot,
+      current: () => (owns() ? snapshot : undefined),
       verify: authorize,
       recordIfCurrent: (
         review: typeof Comparison.Type,
@@ -475,6 +500,8 @@ const submitted = Effect.fnUntraced(function* (
         next: Snapshot,
       ) => {
         if (
+          !owns() ||
+          configKey(expected.policy, expected.source.scope) !== scopeKey ||
           !Schema.is(GitSettingsSnapshot)(snapshot) ||
           !sameSnapshot(expected, snapshot) ||
           !expected.incoming ||
@@ -482,7 +509,7 @@ const submitted = Effect.fnUntraced(function* (
           !sameProposal(expected.incoming.proposal, intake) ||
           !sameObservation(expected.incoming, observed) ||
           !sameReview(review, view) ||
-          !candidateMatches(view) ||
+          !candidateMatches(view, expected.incoming.pin) ||
           !journalMatches(view)
         )
           return false;

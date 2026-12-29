@@ -339,7 +339,7 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
           (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
             .phase,
         ).toBe("conflict");
-        expect((yield* restart(pending)).rejected.map(String)).toEqual([head]);
+        expect((yield* restart(pending)).rejected).toEqual([]);
       }
       for (const alias of [
         { ref: "HEAD" },
@@ -551,26 +551,28 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
         incoming,
       };
       const actor = request(authorToken);
-      for (const change of [
-        { locked: state.locked },
-        {
-          incoming: {
-            ...incoming,
-            pin: { ...incoming.pin, source: accepted.pin.source },
-          },
+      const swapped = {
+        ...first,
+        incoming: {
+          ...incoming,
+          pin: { ...incoming.pin, source: accepted.pin.source },
         },
-      ]) {
-        const pending = writer({ ...first, ...change });
-        expect(
-          (yield* Effect.flip(verifySettingsAcceptance(pending, actor))).phase,
-        ).toBe("conflict");
-        const saved = yield* restart(pending);
-        expect(saved.rejected.map(String)).toEqual([incoming.head]);
-        const retry = writer({ ...saved, incoming, locked: current.locked });
-        expect(
-          (yield* Effect.flip(verifySettingsAcceptance(retry, actor))).phase,
-        ).toBe("conflict");
-      }
+      };
+      const wrongRef = writer(swapped);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(wrongRef, actor))).phase,
+      ).toBe("conflict");
+      expect(wrongRef.current()).toBe(swapped);
+      const pending = writer({ ...first, locked: state.locked });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, actor))).phase,
+      ).toBe("conflict");
+      const saved = yield* restart(pending);
+      expect(saved.rejected.map(String)).toEqual([incoming.head]);
+      const retry = writer({ ...saved, incoming, locked: current.locked });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(retry, actor))).phase,
+      ).toBe("conflict");
       for (const locked of [current.locked, state.locked]) {
         const changed = writer(current);
         const race = { ...changed, current: () => ({ ...first, locked }) };
@@ -761,8 +763,8 @@ test("a journal write between approval and binding cannot authorise acceptance o
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(refreshed, request())))
           .phase,
-      ).toBe("evidence");
-      expect((yield* restart(refreshed)).rejected.map(String)).toEqual([head]);
+      ).toBe("conflict");
+      expect((yield* restart(refreshed)).rejected).toEqual([]);
     }),
   ));
 
@@ -805,7 +807,9 @@ test("the observed Git parent and file must match, with approval already recorde
           expect(failure.phase).toBe("conflict");
         }
         const saved = yield* restart(pending);
-        expect(saved.rejected.map(String)).toEqual([head]);
+        expect(saved.rejected.map(String)).toEqual(
+          scenario === "wrong-parent" ? [] : [head],
+        );
         expect(saved.accepted).toBeNull();
         const forged = {
           ...firstMove,
