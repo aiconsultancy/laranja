@@ -5,7 +5,6 @@ import { randomBytes } from "node:crypto";
 import {
   type Brand,
   Clock,
-  Context,
   Deferred,
   Effect,
   Fiber,
@@ -18,7 +17,6 @@ import type { JWTPayload } from "jose";
 import {
   claimFirstOwner,
   InvitationWatermark,
-  OwnerControl,
 } from "../src/hosts/first-owner.ts";
 import {
   InstallationIdentities,
@@ -32,7 +30,7 @@ import { request } from "./first-owner-fixture.ts";
 import { target } from "./installation-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
 import { handoff, install } from "./provision-owner-fixture.ts";
-import { sign, trackedAccess } from "./site-fixture.ts";
+import { sign, signingKeys } from "./site-fixture.ts";
 import { observedInstallation } from "./verify-installation-fixture.ts";
 
 type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
@@ -162,17 +160,16 @@ const setup = Effect.fnUntraced(function* (
         return response;
       });
   const prove = challenge((role) => role);
-  const owner = OwnerControl.of({
-    ...Context.get(visitor, OwnerControl),
-    verify: trackedAccess,
-  });
+  const fetchKeys: Verifier["fetchKeys"] = async (url) => {
+    expect(url).toBe(invitation.reservation.issuer + "/cdn-cgi/access/certs");
+    return Response.json(signingKeys);
+  };
   const run = (
     changes: Partial<Verifier> = {},
     installation: Partial<typeof InstallationVerifier.Service> = {},
     source: Clock.Clock = clock,
   ) =>
     verifyInstallationRoles.pipe(
-      Effect.provideService(OwnerControl, owner),
       Effect.provideService(InstallationVerifier, {
         current,
         probe,
@@ -183,13 +180,28 @@ const setup = Effect.fnUntraced(function* (
           ...inventory,
           greatestSecond: readReady(db).control.invitation?.greatestSecond,
         }),
+        fetchKeys,
         challenge: prove,
         ...changes,
       }),
       Effect.provideContext(visitor),
       Effect.provideService(Clock.Clock, source),
     );
-  return { calls, run, challenge, prove, inventory, now, probe, pin, clock };
+  return {
+    calls,
+    run,
+    challenge,
+    prove,
+    inventory,
+    now,
+    probe,
+    pin,
+    clock,
+    original,
+    login,
+    at,
+    fetchKeys,
+  };
 });
 const refused = Effect.fnUntraced(function* (
   read: ReturnType<Effect.Success<ReturnType<typeof setup>>["run"]>,
@@ -489,6 +501,66 @@ test("an unanswered challenge expires without a partial result or a write", () =
     }).pipe(Effect.scoped),
   ));
 
+function sampledClock(
+  clock: Clock.Clock,
+  wall: () => number,
+  monotonic = () => clock.monotonicTimeNanosUnsafe(),
+): Clock.Clock {
+  return {
+    currentTimeMillis: Effect.sync(wall),
+    currentTimeMillisUnsafe: wall,
+    currentTimeNanos: clock.currentTimeNanos,
+    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: Effect.sync(monotonic),
+    monotonicTimeNanosUnsafe: monotonic,
+    sleep: (duration) => clock.sleep(duration),
+  };
+}
+
+test.each([1, 31_000])(
+  "a pending clock rollback of %i ms leaves the same invitation claimable after restart",
+  (step) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { clock, now, run, calls, original, login, at } = yield* setup(
+          db,
+          true,
+        );
+        const before = readReady(db).control.invitation;
+        ok(before);
+        let readings = 0;
+        const source = sampledClock(
+          clock,
+          () => now * 1000 - (++readings === 1 ? 0 : step),
+        );
+        yield* refused(run({}, {}, source));
+        expect(readings).toBeGreaterThan(1);
+        expect(calls).toHaveLength(0);
+        using restarted = db.reopen();
+        expect(readReady(restarted).control.invitation).toEqual({
+          ...before,
+          greatestSecond: InvitationWatermark.make(
+            Math.max(
+              before.greatestSecond,
+              Math.floor((now * 1000 - step) / 1000),
+            ),
+          ),
+        });
+        const instance = yield* handoff(restarted, original);
+        expect(
+          yield* claimFirstOwner(request(yield* login(1))).pipe(
+            Effect.provide(instance.visitor),
+            at,
+          ),
+        ).toBe("claimed");
+        expect(readReady(restarted).control.invitation?.record.state).toBe(
+          "claimed",
+        );
+      }).pipe(Effect.scoped),
+    ),
+);
+
 test.each(["first", "last"] as const)(
   "a clock rollback after the %s installation check cannot hide expiry",
   (stage) =>
@@ -506,15 +578,7 @@ test.each(["first", "last"] as const)(
           if (wall === expiry) observed = true;
           return wall;
         };
-        const source: Clock.Clock = {
-          currentTimeMillis: Effect.sync(sample),
-          currentTimeMillisUnsafe: sample,
-          currentTimeNanos: clock.currentTimeNanos,
-          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-          monotonicTimeNanos: clock.monotonicTimeNanos,
-          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-          sleep: (duration) => clock.sleep(duration),
-        };
+        const source = sampledClock(clock, sample);
         yield* refused(
           run(
             {
@@ -619,3 +683,82 @@ test.each(["inventory", "pin"] as const)(
       }).pipe(Effect.scoped),
     ),
 );
+
+test("the signature verifier samples the ordered wall clock before fetching the issuer keys", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, now, run, calls, fetchKeys } = yield* setup(db);
+      let sampled = false;
+      let fetched = false;
+      const source = sampledClock(clock, () => {
+        if (calls.length && !fetched) {
+          sampled = true;
+          return now * 1000 + 1;
+        }
+        return now * 1000;
+      });
+      yield* refused(
+        run(
+          {
+            fetchKeys: (url, options) => {
+              fetched = sampled;
+              return fetchKeys(url, options);
+            },
+          },
+          {},
+          source,
+        ),
+      );
+      expect(fetched).toBe(true);
+      expect((yield* run()).roles).toEqual(roles);
+    }).pipe(Effect.scoped),
+  ));
+
+test("an active backing credential must last through the 30-second assertion", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, inventory, now, challenge, prove } = yield* setup(db);
+      const check = (remaining: number) => {
+        const builder = {
+          ...inventory.builder,
+          expiresAt: now * 1000 + remaining,
+        };
+        const signBuilder = challenge((role) => role, { access: builder });
+        return run({
+          current: () => ({ ...inventory, builder }),
+          challenge: (role, id) =>
+            role === "builder" ? signBuilder(role, id) : prove(role, id),
+        });
+      };
+      expect((yield* check(30_000)).roles).toEqual(roles);
+      yield* refused(check(29_999));
+    }).pipe(Effect.scoped),
+  ));
+
+test("a monotonic reversal or a full 30 seconds stops delivery even with fixed wall time", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, now, calls, run } = yield* setup(db);
+      let reads = 0;
+      const wall = () => now * 1000;
+      const reversal = sampledClock(clock, wall, () =>
+        ++reads === 1 ? 1n : 0n,
+      );
+      yield* refused(run({}, {}, reversal));
+      expect(reads).toBeGreaterThan(1);
+      expect(calls).toHaveLength(0);
+      const wait = (duration: bigint) => {
+        const before = calls.length;
+        const delayed = sampledClock(clock, wall, () =>
+          calls.length === before + 4 ? duration : 0n,
+        );
+        return run({}, {}, delayed);
+      };
+      expect((yield* wait(29_999_999_999n)).roles).toEqual(roles);
+      yield* refused(wait(30_000_000_000n));
+      expect(calls).toHaveLength(8);
+    }).pipe(Effect.scoped),
+  ));

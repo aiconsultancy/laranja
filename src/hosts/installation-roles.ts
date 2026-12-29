@@ -1,12 +1,11 @@
 import { randomBytes } from "node:crypto";
 
 import { Clock, Context, Effect, Option, Redacted, Schema } from "effect";
-import { decodeJwt } from "jose";
+import { customFetch, decodeJwt, type RemoteJWKSetOptions } from "jose";
 
-import { Policy, Principal } from "./access.ts";
+import { Policy, Principal, verifier as accessVerifier } from "./access.ts";
 import {
   InvitationWatermark,
-  OwnerControl,
   OwnerRecord,
   verifiedFirstOwner,
 } from "./first-owner.ts";
@@ -126,6 +125,7 @@ export class InstallationRoleVerifier extends Context.Service<
   InstallationRoleVerifier,
   {
     readonly current: () => unknown;
+    readonly fetchKeys: NonNullable<RemoteJWKSetOptions[typeof customFetch]>;
     readonly challenge: (
       role: Role,
       id: typeof probeId.Type,
@@ -144,22 +144,26 @@ const sameAccess = Schema.toEquivalence(RoleAccess);
 
 // Include the readings inside both installation probes and Access checks.
 // All concurrent challenges share this request's ordered observations.
-function orderedClock(source: Clock.Clock): Clock.Clock {
+function orderedClock(source: Clock.Clock) {
+  // A pending invitation samples wall time inside its durable transaction.
+  // Never throw on a bad reading and strand that transaction without readiness.
+  let ordered = true;
   let latest: typeof time.Type | undefined;
   let previous: bigint | undefined;
+  const isTime = Schema.is(time);
   function wall(value: number) {
-    const now = time.make(value);
-    if (latest !== undefined && now < latest) throw unavailable();
-    latest = now;
-    return now;
+    if (!isTime(value) || (latest !== undefined && value < latest))
+      ordered = false;
+    else latest = value;
+    return value;
   }
   function monotonic(now: bigint) {
-    if (typeof now !== "bigint" || (previous !== undefined && now < previous))
-      throw unavailable();
+    ordered &&=
+      typeof now === "bigint" && (previous === undefined || now >= previous);
     previous = now;
     return now;
   }
-  return {
+  const clock: Clock.Clock = {
     currentTimeMillis: Effect.map(source.currentTimeMillis, wall),
     currentTimeMillisUnsafe: () => wall(source.currentTimeMillisUnsafe()),
     currentTimeNanos: source.currentTimeNanos,
@@ -169,18 +173,23 @@ function orderedClock(source: Clock.Clock): Clock.Clock {
       monotonic(source.monotonicTimeNanosUnsafe()),
     sleep: (duration) => source.sleep(duration),
   };
+  return { clock, ordered: () => ordered };
 }
 
-const checkRoles = Effect.gen(function* () {
+const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   const clock = yield* Clock.Clock;
   const sample = () => time.make(clock.currentTimeMillisUnsafe());
   const entered = sample();
   const began = clock.monotonicTimeNanosUnsafe();
   const roles = yield* InstallationRoleVerifier;
   const verifier = yield* InstallationVerifier;
-  const { verify } = yield* OwnerControl;
   const owner = yield* verifiedFirstOwner;
-  if (owner.state !== "claimed") return yield* unavailable();
+  const { fetchKeys } = roles;
+  if (owner.state !== "claimed" || typeof fetchKeys !== "function")
+    return yield* unavailable();
+  // The host supplies only trusted keys. JOSE must sample the same ordered
+  // clock as both installation probes and the other concurrent assertions.
+  const verify = accessVerifier({ [customFetch]: fetchKeys }, "tracked");
   const { target, issuer, audience } = owner.reservation;
   const registry = Option.getOrUndefined(readRegistry(roles.current()));
   if (
@@ -200,6 +209,7 @@ const checkRoles = Effect.gen(function* () {
       sameRegistry(registry, latest),
     ) && pinned();
   const valid = (now: typeof time.Type) =>
+    ordered() &&
     now - entered < 30_000 &&
     Role.literals.every((role) => registry[role].expiresAt > now);
   const installed = verifyInstallation(target).pipe(
@@ -283,9 +293,10 @@ const checkRoles = Effect.gen(function* () {
   });
 });
 
-export const verifyInstallationRoles = Effect.flatMap(Clock.Clock, (source) =>
-  Effect.provideService(checkRoles, Clock.Clock, orderedClock(source)),
-).pipe(
+export const verifyInstallationRoles = Effect.flatMap(Clock.Clock, (source) => {
+  const { clock, ordered } = orderedClock(source);
+  return Effect.provideService(checkRoles(ordered), Clock.Clock, clock);
+}).pipe(
   Effect.timeoutOrElse({
     duration: "30 seconds",
     orElse: () => Effect.fail(unavailable()),
