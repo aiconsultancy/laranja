@@ -114,24 +114,31 @@ export const trial = Effect.fnUntraced(function* (
   });
   const { target } = hold.order;
   if (!target.plan.evidence) return yield* Effect.die("expected static target");
+  const previous =
+    mode === "rollback"
+      ? { release: target.plan.release, evidence: target.plan.evidence }
+      : undefined;
+  const prior = {
+    generation: target.generation - 1,
+    current: hash("R41"),
+    currentEvidence: hash("prior"),
+    previous: previous?.release ?? null,
+    ...(previous ? { previousEvidence: previous.evidence } : {}),
+  };
   const state = yield* Schema.decodeEffect(Environment.definition.state)({
     ...target,
     staticScope: owner,
+    live: prior.current,
+    liveEvidence: prior.currentEvidence,
     verifier: primary,
     ...(mode === "rollback"
       ? {
           _tag: "recovering",
           executor: human,
-          live: hash("R41"),
-          liveEvidence: hash("prior"),
-          previous: {
-            release: target.plan.release,
-            evidence: target.plan.evidence,
-          },
+          ...(previous ? { previous } : {}),
         }
       : {
           _tag: "executing",
-          live: null,
           requester: human,
           approver: primary,
           executor: runner,
@@ -174,19 +181,72 @@ export const trial = Effect.fnUntraced(function* (
     authority: hold.authority,
   });
   const startKey = journalKey(input.action._tag, target.operation);
+  const admission = {
+    ...target,
+    generation: prior.generation,
+    allowed: true,
+    _tag: "Change",
+  };
+  const requestEntry = {
+    input: {
+      ...admission,
+      actor: human,
+      action: {
+        _tag: "Request",
+        compatible: true,
+        proof: {
+          promotionId: target.plan.id,
+          id: target.plan.evidence,
+          release: target.plan.release,
+          generation: prior.generation,
+          verifier: primary,
+        },
+      },
+    },
+    receipt: {
+      operation: target.operation,
+      generation: prior.generation,
+      result: "reserved",
+    },
+    authority: hold.authority,
+  };
+  const approved = {
+    input: {
+      ...admission,
+      actor: primary,
+      action: { _tag: "Approve", fresh: true },
+    },
+    receipt: {
+      operation: target.operation,
+      generation: prior.generation,
+      result: "approved",
+    },
+    authority: hold.authority,
+  };
   store.transactionSync(() => {
+    store.kv.put("original", prior);
+    if (mode !== "rollback") {
+      store.kv.put(journalKey("Request", target.operation), requestEntry);
+      store.kv.put(journalKey("Approve", target.operation), approved);
+    }
     store.kv.put("state", state);
     store.kv.put(startKey, start);
     store.kv.put("dispatch", true);
     store.kv.put(recoveryHoldKey, hold);
   });
+  // Separate operator custody, independent of the current delivery controls.
+  const codec = Schema.fromJsonString(Escalation.fields.nomination);
+  const retained = yield* Schema.decodeEffect(codec)(
+    yield* Schema.encodeEffect(codec)(staged.nomination),
+  );
   const login = yield* request(backup);
   const poll = (
     current: () => unknown = () => staged,
     source = store,
     actor: Request = login,
+    nomination = retained,
   ) =>
-    missedApproval(source, owner, current, verify, actor).pipe(
+    missedApproval(source, owner, nomination, current, verify, actor).pipe(
       Effect.provideService(Clock.Clock, clock),
     );
   const refuse = Effect.fnUntraced(function* (
@@ -194,7 +254,17 @@ export const trial = Effect.fnUntraced(function* (
     actor: Request = login,
   ) {
     const writes = store.writes();
-    const response = yield* Effect.flip(poll(current, store, actor));
+    // Give each negative case its own matching initial assignment, so the
+    // retained nomination check cannot mask an invalid authority or time.
+    const assignment = current();
+    const response = yield* Effect.flip(
+      poll(
+        current,
+        store,
+        actor,
+        Schema.is(Escalation)(assignment) ? assignment.nomination : retained,
+      ),
+    );
     expect(response.status).toBe(403);
     expect(response.body).toBeNull();
     expect(response.headers.get("Cache-Control")).toBe("no-store");

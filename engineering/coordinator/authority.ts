@@ -16,6 +16,7 @@ import {
 import { authenticatedActor } from "./identity.ts";
 import {
   Authority,
+  type ExecutionReader as Reader,
   executionEntry,
   JournalEntry,
   journalKey,
@@ -128,8 +129,6 @@ export const current = Effect.fnUntraced(function* (
     return yield* Effect.fail(deny());
   return now;
 });
-
-type Reader = Pick<SyncKvStorage, "get">;
 
 function savedEntry(
   kv: Reader,
@@ -651,7 +650,7 @@ function cancelledWindow(
   return window;
 }
 
-function openWindow(
+export function openWindow(
   kv: Reader,
   state: State,
   through: number,

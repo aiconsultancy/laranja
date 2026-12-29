@@ -73,7 +73,7 @@ export const rollbackRecoveryKey = (target: typeof Target.Type) =>
   "recovery:resume-rollback:" + target.operation;
 
 export function rollbackRecovery(
-  kv: Pick<SyncKvStorage, "get">,
+  kv: ExecutionReader,
   target: typeof Target.Type,
 ) {
   const saved = kv.get(rollbackRecoveryKey(target));

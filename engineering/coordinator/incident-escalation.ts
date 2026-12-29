@@ -3,14 +3,10 @@ import { Effect, Option, Schema } from "effect";
 import { grantsFor, Principal, type verifier } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
-import { deny } from "./authority.ts";
+import { State } from "../../src/release/index.ts";
+import { deny, openWindow } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import {
-  Environment,
-  inFlight,
-  isRollback,
-  type Scope,
-} from "./environment.ts";
+import { Environment, inFlight, type Scope } from "./environment.ts";
 import {
   decisionKey,
   dispatchKey,
@@ -21,9 +17,10 @@ import {
 import { recoveryHoldKey } from "./host.ts";
 import { IncidentId, Subject, type Storage } from "./incident-journal.ts";
 import { Inbox, withNotice } from "./incident-notice.ts";
-import { started } from "./journal.ts";
+import { reconcileKey } from "./journal.ts";
 import { Expiry, grant } from "./permissions.ts";
-import { validApplied } from "./view.ts";
+import { possibleSnapshot } from "./snapshot.ts";
+import { execution } from "./worker.ts";
 
 // The trusted operator retains this nomination with the original pending
 // consent. A missed deadline cannot create or change an approval request.
@@ -63,36 +60,43 @@ export const ApprovalReminder = Schema.Struct({
 const strict = { onExcessProperty: "error" } as const;
 const decode = Schema.decodeUnknownOption(Escalation, strict);
 const same = Schema.toEquivalence(Escalation);
+const sameNomination = Schema.toEquivalence(Nomination);
 const readHold = Schema.decodeUnknownOption(HoldRecord, strict);
 const sameHold = Schema.toEquivalence(HoldRecord);
 const readState = Schema.decodeUnknownOption(
   Environment.definition.state,
   strict,
 );
+const readOriginal = Schema.decodeUnknownOption(State, strict);
 const readTarget = Schema.decodeUnknownOption(Target, strict);
 const sameTarget = Schema.toEquivalence(Target);
 const orderText = Schema.encodeEffect(Schema.fromJsonString(Order));
 const consentText = Schema.encodeEffect(Schema.fromJsonString(Consent));
 
-// A reminder requires the current applied generation. The serving view
-// checks the in-flight target or the settled pointer, including a failed
-// observation that retained the last verified release.
-function appliedExecution(kv: Storage["kv"], target: typeof Target.Type) {
+// Limit this reader to an acknowledged switch awaiting observation. The
+// coordinator's open admission binds the executor and any rollback takeover.
+// A settled pointer needs a full journal replay under independent inspection.
+function appliedExecution(
+  kv: Storage["kv"],
+  { target, appliedAt }: typeof Inbox.Type.registration,
+) {
   const state = readState(kv.get("state"));
   const applied = readTarget(kv.get("applied"));
+  const original = readOriginal(kv.get("original"));
   return (
+    Option.isSome(original) &&
+    original.value.generation + 1 === target.generation &&
     Option.isSome(state) &&
     Option.isSome(applied) &&
     sameTarget(applied.value, target) &&
     state.value.staticScope === target.scope &&
-    state.value.generation === target.generation &&
-    (state.value._tag === "idle" || state.value.scope === target.scope) &&
-    (!inFlight(state.value) ||
-      (state.value._tag === "recovering") === isRollback(target.plan)) &&
-    validApplied(kv, state.value, target) &&
+    inFlight(state.value) &&
+    sameTarget(execution(state.value), target) &&
+    possibleSnapshot(original.value, state.value, target) &&
     kv.get("dispatch") === true &&
     kv.get("pending") === undefined &&
-    started(kv, target)
+    kv.get(reconcileKey(target)) === undefined &&
+    openWindow(kv, state.value, appliedAt, original.value) !== undefined
   );
 }
 
@@ -105,7 +109,7 @@ function pending({ kv }: Storage, snapshot: Escalation) {
   return (
     Option.isSome(saved) &&
     sameHold(saved.value, hold) &&
-    appliedExecution(kv, target) &&
+    appliedExecution(kv, inbox.registration) &&
     kv.get("appliedAt") === appliedAt &&
     kv.get(decisionKey) === undefined &&
     kv.get(dispatchKey) === undefined &&
@@ -157,6 +161,7 @@ function eligible(
 export const missedApproval = Effect.fn("incident.missedApproval")(function* (
   storage: Storage,
   owner: typeof Scope.Type,
+  retained: typeof Nomination.Type,
   current: () => unknown,
   verify: ReturnType<typeof verifier>,
   request: Request,
@@ -181,6 +186,7 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
     if (
       Option.isSome(latest) &&
       same(snapshot, latest.value) &&
+      sameNomination(retained, snapshot.nomination) &&
       pending(storage, snapshot)
     )
       return snapshot.inbox;

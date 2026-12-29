@@ -1,4 +1,7 @@
-import type { DurableObjectState } from "@cloudflare/workers-types";
+import type {
+  DurableObjectState,
+  SyncKvStorage,
+} from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import {
@@ -29,12 +32,7 @@ import {
   Scope,
 } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
-import {
-  type ExecutionReader,
-  records,
-  rollbackRecovery,
-  started,
-} from "./journal.ts";
+import { records, rollbackRecovery, started } from "./journal.ts";
 import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
 import { platformProjection } from "./platform.ts";
@@ -64,8 +62,8 @@ const decodeApplied = Schema.decodeUnknownEffect(Schema.NullOr(Target), strict);
 const decodePending = Schema.decodeUnknownEffect(Target, strict);
 const json = (value: unknown) =>
   Response.json(value, { headers: { "Cache-Control": "no-store" } });
-export function validApplied(
-  kv: ExecutionReader,
+function validApplied(
+  kv: SyncKvStorage,
   state: Model,
   applied: Delivery | null,
 ) {

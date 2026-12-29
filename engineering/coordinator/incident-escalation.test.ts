@@ -15,6 +15,7 @@ import {
 } from "./incident-escalation-fixture.ts";
 import { ApprovalReminder } from "./incident-escalation.ts";
 import { owner, storage } from "./incident-fixture.ts";
+import { journalKey, rollbackRecoveryKey } from "./journal.ts";
 import { agent, human } from "./signed-fixture.ts";
 
 export type ReminderContract<
@@ -87,6 +88,13 @@ test("one scoped reminder survives ordinary acknowledgement, repeated polls, new
       expect(restarted.writes()).toBe(0);
       yield* clock.setTime(nomination.until);
       yield* refuse(() => staged);
+      const extended = {
+        ...staged,
+        nomination: { ...nomination, until: nomination.until + 1 },
+      };
+      expect((yield* Effect.flip(poll(() => extended, restarted))).status).toBe(
+        403,
+      );
     }).pipe(Effect.scoped),
   ));
 
@@ -174,6 +182,15 @@ test("only the exact held order and eligible nominated human can receive an esca
         yield* refuse(() => (db.inTransaction ? revoked : staged));
       }
       yield* refuse(() => (db.inTransaction ? undefined : staged));
+      for (const revised of [
+        { ...staged, nomination: { ...nomination, due: nomination.due + 1 } },
+        {
+          ...staged,
+          nomination: { ...nomination, until: nomination.until + 1 },
+        },
+        { ...staged, stagedAt: staged.stagedAt - 1 },
+      ])
+        yield* refuse(() => (db.inTransaction ? revised : staged));
       yield* refuse(() => changed({ ...rules, scope: "studio/shop/staging" }));
       for (const [principal, expires] of [
         [backup, staged.stagedAt],
@@ -248,32 +265,42 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
       const { nomination } = staged;
       const { hold } = replacement;
       const { operation, generation, plan } = hold.order.target;
-      for (const authority of [
-        { ...hold.authority, expires: nomination.until - 1 },
+      const { appliedAt } = staged.inbox.registration;
+      for (const changes of [
+        { actor: backup },
+        { recordedAt: appliedAt - 1 },
+        { recordedAt: appliedAt },
+        { authority: { ...hold.authority, expires: nomination.until - 1 } },
         {
-          ...hold.authority,
-          delegation: {
-            id: "delegated",
-            delegator: human,
-            agent,
-            team,
-            operation,
-            generation,
-            plan,
-            expires: nomination.until,
+          authority: {
+            ...hold.authority,
+            delegation: {
+              id: "delegated",
+              delegator: human,
+              agent,
+              team,
+              operation,
+              generation,
+              plan,
+              expires: nomination.until,
+            },
           },
         },
       ]) {
         const revised = yield* Schema.decodeEffect(HoldRecord)({
           ...hold,
-          authority,
+          ...changes,
         });
         const consent = yield* canonical({ ...replacement, hold: revised });
         const primary = { ...nomination.primary, hold: revised };
         store.transactionSync(() => store.kv.put(recoveryHoldKey, revised));
         yield* refuse(() => ({
           ...staged,
-          nomination: { ...nomination, primary },
+          nomination: {
+            ...nomination,
+            primary,
+            requestedAt: revised.recordedAt,
+          },
           consent,
         }));
       }
@@ -289,6 +316,19 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
         ["state", { ...state, generation: state.generation + 1 }],
         ["state", { ...state, staticScope: "studio/other/production" }],
         ["state", { ...state, operation: "other" }],
+        [journalKey("Observe", operation), {}],
+        [journalKey("Request", operation), undefined],
+        [journalKey("Approve", operation), undefined],
+        ["original", undefined],
+        [
+          "original",
+          {
+            generation: state.generation - 2,
+            current: hash("R41"),
+            currentEvidence: hash("prior"),
+            previous: null,
+          },
+        ],
         [startKey, undefined],
         [startKey, { ...start, authority: undefined }],
         [
@@ -340,77 +380,64 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
   ));
 
 test.each(["promotion", "rollback"] as const)(
-  "a settled %s must agree with the live pointer unless observation failed",
+  "a %s must have the admitted executor and still await observation",
   (action) =>
     Effect.gen(function* () {
       using db = new Database();
-      const { staged, poll, refuse, clock, store } = yield* trial(
+      const { staged, poll, refuse, clock, store, state } = yield* trial(
         db,
         action === "rollback" ? action : undefined,
       );
       yield* clock.setTime(staged.stagedAt);
       const first = yield* poll();
-      const { generation, plan, scope } = staged.inbox.registration.target;
-      const target = staged.inbox.registration.target;
-      const wrongPhase = {
-        ...target,
-        staticScope: owner,
-        live: null,
-        verifier: primary,
-        ...(action === "rollback"
-          ? {
-              _tag: "executing",
-              executor: human,
-              requester: human,
-              approver: primary,
-            }
-          : { _tag: "recovering", executor: human }),
-      };
-      store.transactionSync(() => store.kv.put("state", wrongPhase));
-      yield* refuse(() => staged);
+      const { target } = staged.inbox.registration;
       const settled = {
+        _tag: "idle",
         staticScope: owner,
-        generation,
-        live: plan.release,
-        liveEvidence: plan.evidence,
+        generation: target.generation,
+        live: target.plan.release,
+        liveEvidence: target.plan.evidence,
       };
-      const successor = {
-        scope,
-        operation: "next",
-        requester: human,
-        verifier: primary,
-        plan: {
-          ...plan,
-          id: hash("next"),
-          release: hash("R43"),
-          evidence: hash("new"),
-        },
-      };
-      for (const phase of [
-        { _tag: "idle" },
-        { ...successor, _tag: "reserved" },
-        { ...successor, _tag: "approved", approver: primary },
-      ]) {
-        const state = { ...settled, ...phase };
-        const set = (value: unknown) =>
-          store.transactionSync(() => store.kv.put("state", value));
-        for (const changed of [
-          { ...state, live: null, liveEvidence: undefined },
-          { ...state, live: hash("R41") },
-          { ...state, liveEvidence: hash("prior") },
-        ]) {
-          set(changed);
-          yield* refuse(() => staged);
-        }
-        set(state);
-        expect(yield* poll()).toEqual(first);
-        set({
+      for (const changed of [
+        {
           ...state,
+          executor: action === "rollback" ? backup : "service:other.access",
+        },
+        { ...state, live: hash("changed") },
+        { ...state, failed: true },
+        settled,
+        {
+          ...settled,
           failed: true,
           live: hash("R41"),
           liveEvidence: hash("prior"),
-        });
-        expect(yield* poll()).toEqual(first);
+        },
+        { ...settled, live: null, liveEvidence: undefined },
+      ]) {
+        store.transactionSync(() => store.kv.put("state", changed));
+        yield* refuse(() => staged);
       }
+      store.transactionSync(() => store.kv.put("state", state));
+      expect(yield* poll()).toEqual(first);
+      const takeover = {
+        target,
+        original: human,
+        operator: backup,
+        recordedAt: staged.inbox.registration.appliedAt,
+        authority: staged.nomination.primary.hold.authority,
+      };
+      store.transactionSync(() =>
+        store.kv.put(rollbackRecoveryKey(target), takeover),
+      );
+      if (action === "rollback") {
+        expect(yield* poll()).toEqual(first);
+        store.transactionSync(() =>
+          store.kv.put(rollbackRecoveryKey(target), {
+            ...takeover,
+            original: primary,
+          }),
+        );
+      }
+      yield* refuse(() => staged);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
