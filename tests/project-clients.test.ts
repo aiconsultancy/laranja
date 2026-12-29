@@ -441,6 +441,46 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
   });
   const [reservation, other] = environmentView.history;
   if (!reservation || !other) throw new Error("Missing history");
+  expect(Schema.is(PhasePage)({ ...first, events: [reservation] })).toBe(false);
+  expect(
+    Schema.is(PhasePage)({ ...first, mode: "resumed", events: [other] }),
+  ).toBe(false);
+  const prior = { ...other, result: "executing" as const };
+  const earlier = await get(
+    environmentSite({ ...environmentView, history: [prior] }),
+    { operation },
+  );
+  const interim = await get(
+    environmentSite({ ...environmentView, history: [other, prior] }),
+    { operation, after: earlier.cursor },
+  );
+  expect(interim).toMatchObject({ mode: "resumed", events: [] });
+  expect(interim.cursor).not.toBe(earlier.cursor);
+  const following = environmentSite({
+    ...environmentView,
+    history: [reservation, other, prior],
+  });
+  for (const after of [earlier.cursor, interim.cursor]) {
+    expect(await get(following, { operation, after })).toMatchObject({
+      mode: "resumed",
+      events: [reservation],
+    });
+  }
+  const body = JSON.stringify(command(name, query));
+  const alternate = await worker.fetch(
+    new Request("https://another.example.com/p/project", {
+      method: "POST",
+      body,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+        "Cf-Access-Jwt-Assertion": owner,
+        "X-Laranja-Command": "1",
+      },
+    }),
+    initial.bindings,
+  );
+  expect(read(await alternate.json()).mode).toBe("snapshot");
   const approved = {
     ...reservation,
     result: "approved" as const,

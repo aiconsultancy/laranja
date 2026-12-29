@@ -19,7 +19,13 @@ export const PhasePage = Schema.Struct({
   cursor: Cursor,
   events: history,
   snapshot: EnvironmentView,
-});
+}).check(
+  Schema.makeFilter(({ operation, mode, events }) =>
+    mode === "snapshot"
+      ? events.length === 0
+      : events.every((row) => row.operation === operation),
+  ),
+);
 
 type Reader = Pick<
   Effect.Success<ReturnType<ReturnType<typeof verifier>>>,
