@@ -700,7 +700,7 @@ test(
 );
 
 test(
-  "an unreadable index after fencing permits Pause retry and Restore but blocks Activate",
+  "after fencing a damaged reservation index permits Restore but an unreadable execution blocks it",
   () =>
     drill((site) =>
       Effect.gen(function* () {
@@ -713,7 +713,6 @@ test(
         expect(marker.text).not.toBe(site.bytes);
         yield* site.loadSnapshot({
           ...(yield* site.snapshot).storage,
-          ["handover:execution:" + "a".repeat(64)]: {},
           "migration:reservations:stale": {},
         });
         yield* site.run(pause, site.paused);
@@ -721,6 +720,18 @@ test(
         const pin = yield* site.stage(activate);
         expect((yield* site.approve(pin)).status).toBe(200);
         expect((yield* site.submit(operator, pin)).status).toBe(409);
+        const recover = yield* site.stage(restorePaused);
+        expect((yield* site.approve(recover)).status).toBe(200);
+        const intact = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...intact,
+          ["handover:execution:" + "a".repeat(64)]: {},
+        });
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(operator, recover)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        expect(yield* site.readRelease).toEqual(marker);
+        yield* site.loadSnapshot(intact);
         yield* site.run(restorePaused, {
           epoch: 3,
           writer: "pilot",

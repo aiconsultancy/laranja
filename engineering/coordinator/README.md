@@ -649,7 +649,13 @@ and reopening records and the stamped R2 pointer independently.
 
 Label admission and projection read at most 64 executions plus one overflow
 row. Restore records the digest of the closing order in the same transaction
-as its execution. A retry or backup order checks that execution and every
+as its execution. Before closing or reopening, Restore pages through all
+retained executions, including converted histories. It checks signed
+decisions when present, release and recovery records, and policy order.
+Legacy transitions can lack signed approvals. A malformed execution blocks
+Restore even if the pilot remains fenced. Damage confined to the label
+reservation index need not prevent Restore.
+A retry or backup order checks the closing execution and every
 retained attempt, including the original fence version and the order
 of attempts across separate approvals. The closing approval must cover the
 last applicable observation, refresh and reconciliation before reopening
@@ -664,7 +670,7 @@ This limit applies to completed as well as interrupted older Restores.
 Beyond it, receipt replay and renewal refuse. Reconcile independently
 before upgrading.
 Before installation,
-measure Restore with the longest expected list of attempts and Deliver with
+measure Restore with the longest expected histories and attempts and Deliver with
 the largest supported bundles against the host time limit.
 Signed receipt inspection keeps its 64-execution limit even after conversion.
 A remaining reservation header or boundary proves the history exceeded the

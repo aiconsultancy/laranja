@@ -232,6 +232,68 @@ test(
   30000,
 );
 
+test.each(["recurring activation", "orphan refresh", "orphan reconciliation"])(
+  "Restore rejects %s before closing or reopening without disturbing either writer",
+  (fault) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { live, send } = yield* deliverAfterActivate(site, host);
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", live);
+        const store = yield* host.bucket;
+        yield* site.stageBundle(live.plan.release, site.candidate.html);
+        yield* Effect.promise(() =>
+          store.put("verified/" + live.plan.evidence, site.candidate.bytes),
+        );
+        const first = yield* site.stage(restore, parties, live);
+        expect((yield* site.approve(first)).status).toBe(200);
+        const open = (yield* site.snapshot).storage;
+        const patch: Record<string, unknown> = {};
+        if (fault === "recurring activation") {
+          for (const prefix of ["admit:", "Approve:", "Start:"]) {
+            const key = prefix + live.operation;
+            const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(
+              open[key],
+            );
+            patch[key] = {
+              ...entry,
+              authority: { ...entry.authority, policyVersion: "intervening" },
+            };
+          }
+        } else
+          patch[
+            fault === "orphan refresh"
+              ? "refresh:missing"
+              : "recovery:reconcile:missing"
+          ] = {};
+        const reject = Effect.fnUntraced(function* (intact: typeof open) {
+          yield* site.loadSnapshot({ ...intact, ...patch });
+          yield* host.restart;
+          const before = yield* site.snapshot;
+          expect((yield* site.submit(operator, first)).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+          yield* site.loadSnapshot(intact);
+        });
+        yield* reject(open);
+        const key = scope + "/approval-fault";
+        yield* site.put(key, "fail-reopening");
+        expect((yield* site.submit(operator, first)).status).toBe(409);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(key));
+        const closed = (yield* site.snapshot).storage;
+        expect(closed["handover:execution:" + first]).toBeDefined();
+        yield* reject(closed);
+        expect((yield* site.submit(operator, first)).status).toBe(200);
+      }),
+    ),
+  60000,
+);
+
 test.each(["JWT", "grant", "policy", "health", "backup", "recurrence"])(
   "the Restore closing %s must cover the final observation before a backup can reopen",
   (boundary) =>

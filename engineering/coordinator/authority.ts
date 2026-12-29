@@ -940,8 +940,9 @@ export function signedObservation(
   now: number,
 ) {
   const accepted = acceptedReport(kv, target);
-  const recovery = rollbackRecovery(kv, target);
   const since = kv.get("appliedAt");
+  if (!Schema.is(Schema.Natural)(since)) return;
+  const recovery = rollbackRecovery(kv, target, since);
   if (
     !accepted ||
     recovery === null ||
@@ -950,7 +951,6 @@ export function signedObservation(
     accepted.observedAt !== report.observedAt ||
     accepted.healthy !== report.healthy ||
     !sameTarget(target, report.target) ||
-    !Schema.is(Schema.Natural)(since) ||
     report.observedAt < since ||
     report.observedAt > now ||
     now - report.observedAt > observationWindowMs ||
@@ -971,10 +971,10 @@ export const observation = Effect.fnUntraced(function* (
   } = session;
   const since = kv.get("appliedAt");
   const applied = kv.get("applied");
-  const recovery = rollbackRecovery(kv, target);
+  if (!Schema.is(Schema.Natural)(since)) return yield* Effect.fail(deny(409));
+  const recovery = rollbackRecovery(kv, target, since);
   if (
     !Schema.is(Target)(applied) ||
-    !Schema.is(Schema.Natural)(since) ||
     !sameTarget(applied, target) ||
     recovery === null ||
     recovery?.operator === principal

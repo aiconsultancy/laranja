@@ -24,12 +24,13 @@ import {
   currentHandover,
   idlePointer,
   transitionReceipts,
-  switchTimes,
+  inspectTransfer,
+  decodeSource,
   ImportSource,
   HandoverInstruction,
   type InspectionStore,
 } from "./handover.ts";
-import { Authority } from "./journal.ts";
+import { Authority, slots } from "./journal.ts";
 import {
   grant,
   compatibleGrants,
@@ -474,16 +475,22 @@ export const receiptExecutionLimit = 64;
 
 // Keep the execution index separate from approvals. An unused or
 // renewed order alone says nothing about an occupied provider label.
+function* executionRows(kv: InspectionStore, limit: number | "restore") {
+  if (limit !== "restore") {
+    yield* kv.list({ prefix: executionPrefix, limit: limit + 1 });
+    return;
+  }
+  for (const key of slots(kv, executionPrefix))
+    yield [key, kv.get(key)] as const;
+}
+
 export function* handoverExecutions(
   kv: InspectionStore,
   scope: typeof Scope.Type,
-  limit: number,
+  limit: number | "restore",
 ) {
   let count = 0;
-  for (const [key, value] of kv.list({
-    prefix: executionPrefix,
-    limit: limit + 1,
-  })) {
+  for (const [key, value] of executionRows(kv, limit)) {
     const entry = Option.getOrUndefined(decodeApproval(value));
     if (
       count === limit ||
@@ -504,7 +511,7 @@ export function executionWindows(
   kv: InspectionStore,
   scope: typeof Scope.Type,
   now: number,
-  limit: number,
+  limit: number | "restore",
 ) {
   const transitions = new Map<typeof HandoverInstruction.Type._tag, Decision>();
   const imports: Decision[] = [];
@@ -799,30 +806,33 @@ export function reopeningSequence(
   now: number,
 ) {
   const { target } = closing.order;
-  const source = kv.get("migration:source");
+  const source = Option.getOrUndefined(
+    decodeSource(kv.get("migration:source")),
+  );
   const history = transitionReceipts(kv, target.scope);
   if (
     !history ||
-    !Schema.is(ImportSource)(source) ||
-    !sameInstruction(source.instruction, history.instruction) ||
+    !source ||
     !sameTarget(target, history.applied) ||
     !idlePointer(kv, target.scope)
   )
     return;
-  const window = decisionWindow(kv, closing, now, closing);
-  const settled = switchTimes(
-    kv,
-    source.target,
-    history,
-    [source.instruction.original],
-    now,
+  const saved = executionWindows(kv, target.scope, now, "restore");
+  const audit =
+    saved && inspectTransfer(kv, source, history, saved, now, "restore");
+  if (!saved || !audit) return;
+  const committed = saved.transitions.get("Restore");
+  if (committed && !sameDecision(closing, committed.approval)) return;
+  const window = committed ?? decisionWindow(kv, closing, now, closing);
+  const gates = audit.gates.filter((gate) => gate !== committed);
+  const earliest = Math.max(
+    closing.approvedAt,
+    audit.earliest,
+    audit.times.restoreAfter,
   );
-  if (!window || !settled) return;
-  const { restoreAfter, windows } = settled;
-  const earliest = Math.max(closing.approvedAt, restoreAfter);
-  if (earliest > window.through) return;
+  if (!window || earliest > window.through) return;
   const ordered = attemptOrder(kv, closing, earliest);
-  const decisions: Decision[] = [window];
+  const decisions: Decision[] = [...gates, window];
   const uses: PolicyUse[] = [{ ...decisionUse(window), from: earliest }];
   return {
     append(row: Approval) {
@@ -840,11 +850,11 @@ export function reopeningSequence(
     valid(session: PolicySnapshot) {
       return orderedPolicies(
         {
-          prefix: [],
-          windows,
+          prefix: gates.map(decisionUse),
+          windows: audit.times.windows,
           suffix: [...uses, policyUse(session.authority, now)],
         },
-        [],
+        saved.imports,
         decisions,
         session,
       );

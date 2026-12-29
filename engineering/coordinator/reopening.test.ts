@@ -628,8 +628,6 @@ test(
             "3",
           )).status,
         ).toBe(200);
-        yield* site.configure(site.staffed);
-        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const { storage } = yield* site.snapshot;
         const recoveryKey = rollbackRecoveryKey(restored);
         const recovery = yield* Schema.decodeUnknownEffect(
@@ -638,6 +636,32 @@ test(
         const acknowledged = yield* Schema.decodeUnknownEffect(Schema.Natural)(
           storage["appliedAt"],
         );
+        const resume = site.candidate.recovery(
+          requester,
+          "ResumeRollback",
+          restored,
+          "3",
+        );
+        expect((yield* resume).status).toBe(200);
+        yield* site.loadSnapshot({
+          ...storage,
+          [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 },
+        });
+        const changed = yield* site.snapshot;
+        expect((yield* resume).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(changed);
+        yield* site.loadSnapshot(storage);
+        yield* site.configure(site.staffed);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const conflict = { ...recovery, original: backup };
+        yield* site.loadSnapshot({ ...storage, [recoveryKey]: conflict });
+        const untouched = yield* site.snapshot;
+        expect(
+          (yield* site.candidate.recovery(operator, "Reconcile", restored, "3"))
+            .status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(untouched);
+        yield* site.loadSnapshot(storage);
         const replay = site.candidate.recovery(
           operator,
           "Reconcile",
@@ -647,6 +671,11 @@ test(
         expect((yield* replay).status).toBe(200);
         const acknowledgedStorage = (yield* site.snapshot).storage;
         expect((yield* replay).status).toBe(200);
+        yield* site.loadSnapshot({
+          ...acknowledgedStorage,
+          [recoveryKey]: conflict,
+        });
+        expect((yield* replay).status).toBe(409);
         yield* site.loadSnapshot({
           ...acknowledgedStorage,
           [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 },

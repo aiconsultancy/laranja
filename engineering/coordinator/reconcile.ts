@@ -83,7 +83,12 @@ export const reconcile = Effect.fnUntraced(function* (
 
   const ack = acknowledgement(kv, target);
   const recovery = rollbackRecovery(kv, target);
-  if (!ack || recovery === null) return deny(409);
+  if (
+    !ack ||
+    recovery === null ||
+    (recovery && recovery.original !== state.executor)
+  )
+    return deny(409);
   const key = reconcileKey(target);
   const saved = kv.get(key);
   if (saved !== undefined) {

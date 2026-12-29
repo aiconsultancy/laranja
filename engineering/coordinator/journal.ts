@@ -77,6 +77,7 @@ export const rollbackRecoveryKey = (target: typeof Target.Type) =>
 export function rollbackRecovery(
   kv: ExecutionReader,
   target: typeof Target.Type,
+  through = Number.MAX_SAFE_INTEGER,
 ) {
   const saved = kv.get(rollbackRecoveryKey(target));
   if (saved === undefined) return undefined;
@@ -85,6 +86,10 @@ export function rollbackRecovery(
     Option.isNone(receipt) ||
     !sameTarget(receipt.value.target, target) ||
     receipt.value.authority.delegation ||
+    !isRollback(target.plan) ||
+    receipt.value.original !== executionEntry(kv, target)?.input.actor ||
+    receipt.value.recordedAt > through ||
+    receipt.value.recordedAt >= receipt.value.authority.expires ||
     !receipt.value.original.startsWith("user:") ||
     !receipt.value.operator.startsWith("user:") ||
     receipt.value.original === receipt.value.operator
@@ -103,14 +108,9 @@ export function matchesRollbackClaim(
   expected: typeof RollbackRecoveryReceipt.Type | undefined,
   through: number,
 ) {
-  const saved = rollbackRecovery(kv, target);
+  const saved = rollbackRecovery(kv, target, through);
   if (!expected) return saved === undefined;
-  return (
-    !!saved &&
-    saved.recordedAt <= through &&
-    saved.recordedAt < saved.authority.expires &&
-    sameClaim(saved, expected)
-  );
+  return !!saved && sameClaim(saved, expected);
 }
 
 export function recoveryAttribution(

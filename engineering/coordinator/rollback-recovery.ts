@@ -115,7 +115,15 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
         { headers: { "Cache-Control": "no-store" } },
       );
     if (sameTarget(applied, target)) {
-      if (!saved || !(yield* confirmed(bindings, target))) return deny(409);
+      const since = kv.get("appliedAt");
+      if (
+        !saved ||
+        !Schema.is(Schema.Natural)(since) ||
+        since > checked ||
+        !matchesRollbackClaim(kv, target, saved, since) ||
+        !(yield* confirmed(bindings, target))
+      )
+        return deny(409);
       yield* writer;
       if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
       return reply(saved);
