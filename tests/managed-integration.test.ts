@@ -614,6 +614,7 @@ test("an integrated insert loser must retain the winner's wait grant through del
       "70000000-0000-4000-8000-000000000001",
     );
     const calls: string[] = [];
+    const winners: (typeof winner)[] = [];
     const result = yield* Effect.flip(
       reserveIntegratedTest(db, {
         ...host,
@@ -639,13 +640,14 @@ test("an integrated insert loser must retain the winner's wait grant through del
               .run(run.key.fingerprint, bytes);
             return true;
           }
-          expect(entry.run.id).toBe(winner);
+          winners.push(entry.run.id);
           return calls.length === 2;
         },
       }),
     );
     expect(result.phase).toBe("grant");
     expect(calls).toEqual(["reserve", "wait", "wait"]);
+    expect(winners).toEqual([winner, winner]);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("an integrated wait cannot outlive verification of the original timeout", () =>
@@ -707,3 +709,54 @@ test("an integrated wait cannot outlive verification of the original timeout", (
     expect(verified).toBe(true);
     expect(failure.phase).toBe("grant");
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["replacement", "withdrawal", "lost wait"])(
+  "an integrated handoff refuses %s during the journal read",
+  (fault) =>
+    Effect.gen(function* () {
+      const path = yield* database;
+      const db = yield* open(path);
+      const other = yield* open(path);
+      let allowed = true;
+      const operator: Parameters<typeof reserveIntegratedTest>[1] = {
+        ...host,
+        read: (input) =>
+          trees(
+            input.source.ref === source.ref
+              ? { ...web, "bun.lock": script }
+              : web,
+          )(input),
+        eligible: () => allowed,
+        verifiedJUnit: () => true,
+      };
+      if (fault !== "replacement")
+        expect(
+          (yield* reserveIntegratedTest(other, operator)).attempt?.status,
+        ).toBe("reserved");
+      const prepare = db.prepare.bind(db);
+      let reads = 0;
+      let replaced = 0;
+      db.prepare = (sql) => {
+        if (
+          sql.startsWith("SELECT entry") &&
+          ++reads === (fault === "withdrawal" ? 3 : 2)
+        ) {
+          if (fault === "withdrawal") allowed = false;
+          else
+            replaced = Number(
+              other
+                .prepare(
+                  "UPDATE managed_tests SET entry = json_set(entry, '$.run.id', ?)",
+                )
+                .run("70000000-0000-4000-8000-000000000003").changes,
+            );
+        }
+        return prepare(sql);
+      };
+      expect(
+        (yield* Effect.flip(reserveIntegratedTest(db, operator))).phase,
+      ).toBe("grant");
+      expect(allowed).toBe(fault !== "withdrawal");
+      expect(replaced).toBe(fault === "withdrawal" ? 0 : 1);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);

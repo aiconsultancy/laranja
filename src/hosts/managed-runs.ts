@@ -429,7 +429,7 @@ const reserve = Effect.fnUntraced(function* (
       if (insert.run(key.fingerprint, bytes).changes === 1)
         return {
           state: { status: "reserved", run },
-          original: undefined,
+          original: bytes,
         } as const;
       // A competing writer won between lookup and insertion. Recheck the
       // stored origin under the reader's grants.
@@ -516,10 +516,7 @@ export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
     );
     const deliver = yield* Effect.try({
       try: () => {
-        if (
-          attempt._tag === "Failure" ||
-          attempt.success.original === undefined
-        )
+        if (attempt._tag === "Failure")
           return selected ? permitted(integrated.setup, selected) : allowed();
         // Reconfirm the exact winning row, including any previous timeout,
         // under its own action grant at handoff.
@@ -527,11 +524,14 @@ export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
         const { setup, report, key } = integrated;
         const row = read(db, key);
         if (!row || encode(row) !== original) return false;
+        if (attempt.success.attempt.status === "reserved")
+          return permitted(setup, { action: "reserve", run: row.run });
         const checked = inspectReservation(host, setup, report, row, permitted);
         return (
           !!checked &&
           checked !== "unverified" &&
-          matches(read(db, key), original)
+          matches(read(db, key), original) &&
+          permitted(setup, permission(row))
         );
       },
       catch: denied,
