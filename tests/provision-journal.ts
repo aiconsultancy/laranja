@@ -1,5 +1,11 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +13,7 @@ type Supervisor = {
   readonly root: string;
   readonly removeAdmission: (path: string) => void;
   retired: boolean;
+  readonly release?: () => void;
 };
 
 // A private temporary directory models the separately trusted supervisor.
@@ -38,6 +45,50 @@ export class InstallationJournal extends Database {
       true,
     );
   }
+  // Move the closed journal and its existing admission together. The
+  // operator owns the only mutable copy. Each attach constructs a fresh
+  // supervisor with no connection to the previous in-memory retirement bit.
+  transfer() {
+    if (!this.owner || !this.admitted() || this.inTransaction)
+      throw new Error("cannot transfer installation");
+    this.supervisor.retired = true;
+    this.close();
+    const directory = mkdtempSync(join(tmpdir(), "laranja-operator-"));
+    const root = join(directory, "retained");
+    try {
+      renameSync(this.supervisor.root, root);
+    } catch (error) {
+      rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+    const removeAdmission = (path: string) => rmSync(path, { force: true });
+    let active: Supervisor | undefined;
+    return {
+      attach() {
+        if (active) throw new Error("operator journal in use");
+        const supervisor: Supervisor = {
+          root,
+          retired: false,
+          removeAdmission,
+          release() {
+            if (active === supervisor) active = undefined;
+          },
+        };
+        try {
+          const connection = new InstallationJournal(supervisor, false);
+          active = supervisor;
+          return connection;
+        } catch (error) {
+          // A surviving admission file cannot resolve loss of the journal.
+          removeAdmission(join(root, "admitted"));
+          throw error;
+        }
+      },
+      [Symbol.dispose]() {
+        rmSync(directory, { recursive: true, force: true });
+      },
+    };
+  }
   admitted() {
     return !this.supervisor.retired && existsSync(this.admission);
   }
@@ -50,7 +101,13 @@ export class InstallationJournal extends Database {
       this.close();
     }
   }
+  override close(throwOnError?: boolean) {
+    super.close(throwOnError);
+    this.supervisor.release?.();
+  }
   reopen() {
+    if (this.supervisor.release)
+      throw new Error("operator comparison required");
     this.close();
     return new InstallationJournal(this.supervisor, false);
   }
