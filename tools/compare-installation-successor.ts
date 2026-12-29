@@ -16,7 +16,7 @@ import { ProvisioningRetirement } from "../src/hosts/provisioning-retirement.ts"
 import { VerificationPin } from "../src/hosts/verify-installation.ts";
 import { PlanError, SourceAlias } from "../src/preview-plan/index.ts";
 
-// Retain these together at installation verification, independently of the
+// Retain these together after verified retirement, independently of the
 // successor. The installer pin alone cannot identify a deployment or repository.
 const { worker, name, bucket } = Update.fields;
 export const InstalledBaseline = Schema.Struct({

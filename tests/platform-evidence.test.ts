@@ -813,7 +813,26 @@ test("bind a completed platform stamp to the claimed installation and the predec
     ) {
       expect((yield* Effect.flip(read)).phase).toBe("evidence");
     });
+    // Both installation records agree. Only the platform record differs.
+    for (const fields of [
+      { account: "8".repeat(32) },
+      { host: "another.example.org" },
+    ]) {
+      const other = yield* Schema.decodeEffect(InstalledBaseline)({
+        ...original,
+        pin: { ...pin, release: { ...pin.release, ...fields } },
+        owner: {
+          ...owner,
+          reservation: {
+            ...owner.reservation,
+            target: { ...owner.reservation.target, ...fields },
+          },
+        },
+      });
+      yield* denied(compare(other));
+    }
     for (const patch of [
+      { retirement: { ...retirement, version: "v2.0.0" } },
       { worker: "7".repeat(32) },
       { name: "laranja-other" },
       { bucket: "other-store" },
