@@ -96,6 +96,7 @@ test.each([
   "permit expired",
   "deployment drift",
   "clock moved backwards",
+  "coordinator clock regressed",
   "order expired",
   "dispatch session expired",
   "approval session expired",
@@ -104,7 +105,7 @@ test.each([
   "operator grant expired",
   "policy replaced",
   "policy replaced to revoke approver",
-])(
+] as const)(
   "independent gateway rollback requires a separate decision on a durable hold (%s)",
   (mode) =>
     Effect.gen(function* () {
@@ -124,6 +125,7 @@ test.each([
         shortSession !== undefined ||
         mode === "approver grant expired" ||
         mode === "operator grant expired";
+      const rewind = mode === "coordinator clock regressed";
       let checkpoint: Checkpoint | undefined;
       const history = [...promotionHistory];
       const replacement = SwitchReceipt.fields.deployment.make(
@@ -148,15 +150,16 @@ test.each([
             const now = yield* Clock.currentTimeMillis;
             const shortExpiry = now + 60_000;
             let expiring = shortSession;
+            let dispatchIat: number | undefined;
             const signed = {
               ...keys,
               token: (id: string) =>
-                keys.token(
-                  id,
-                  id === expiring
+                keys.token(id, {
+                  ...(id === expiring
                     ? { exp: Math.floor(shortExpiry / 1000) }
-                    : {},
-                ),
+                    : {}),
+                  ...(dispatchIat && id === human ? { iat: dispatchIat } : {}),
+                }),
             };
             const {
               rules,
@@ -294,6 +297,8 @@ test.each([
             expect(acceptedDecision).toMatchObject(decision);
             // Dispatch always uses a fresh operator token, even in the late profile.
             expiring = mode === "dispatch session expired" ? human : undefined;
+            // Valid at verification (+90 s), before iat at both later samples.
+            if (rewind) dispatchIat = Math.floor(shortExpiry / 1000);
             if (shortSession) {
               const session = shortSession === human ? hold : acceptedDecision;
               expect(Number(session.authority.expires)).toBe(
@@ -510,7 +515,7 @@ test.each([
           }),
         keys.jwks,
         undefined,
-        delayed ? "late-hold" : "hold",
+        rewind ? "rewind-hold" : delayed ? "late-hold" : "hold",
       );
     }).pipe(Effect.scoped, Effect.runPromise),
   30000,

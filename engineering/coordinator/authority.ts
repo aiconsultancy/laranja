@@ -76,7 +76,13 @@ export const authorize = Effect.fnUntraced(function* (
     policyVersion: policy.version,
     ...(allowed.delegation ? { delegation: allowed.delegation } : {}),
   }).pipe(Effect.mapError(refused));
-  return { rules, authority, principal: caller.principal, intent };
+  return {
+    rules,
+    authority,
+    principal: caller.principal,
+    intent,
+    sessionActiveAt: caller.sessionActiveAt,
+  };
 });
 export type Session = Effect.Success<ReturnType<typeof authorize>>;
 

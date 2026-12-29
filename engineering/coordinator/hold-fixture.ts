@@ -3,6 +3,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
+import { recoveryClock } from "./hold-clock.ts";
 import {
   Consent,
   DispatchRequest,
@@ -147,6 +148,7 @@ const handleRecovery = Effect.fnUntraced(function* (
   request: Request,
   path: "/_hold" | "/_approve-recovery" | "/_dispatch-recovery",
   dispatchDelayMs: number,
+  verificationLeadMs: number,
 ) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
@@ -175,11 +177,12 @@ const handleRecovery = Effect.fnUntraced(function* (
     return deny();
   const { target, operator, policyVersion } = order;
   if (target.scope !== scope || !scope.endsWith("/production")) return deny();
-  // Reuse the direct human production Admin check. This does not roll back.
+  const clock = yield* Clock.Clock;
+  const verification = recoveryClock(clock, verificationLeadMs);
   const session = yield* authorize(bindings.CONTROL, request, {
     action: "Rollback",
     target,
-  });
+  }).pipe(Effect.provideService(Clock.Clock, verification.clock));
   const { principal: actor, authority, rules } = session;
   if (
     (path === "/_approve-recovery" ? actor === operator : actor !== operator) ||
@@ -226,7 +229,6 @@ const handleRecovery = Effect.fnUntraced(function* (
       return deny();
   }
   yield* checkWriter(kv, bindings, request, target.scope);
-  const clock = yield* Clock.Clock;
   for (const record of consent ? [staged, consent] : [staged]) {
     const latest = yield* Effect.tryPromise({
       try: () => bindings.CONTROL.head(record.key),
@@ -263,11 +265,9 @@ const handleRecovery = Effect.fnUntraced(function* (
     const recordedAt =
       clock.currentTimeMillisUnsafe() + (approved ? dispatchDelayMs : 0);
     if (
-      !(
-        recordedAt >= checkedAt &&
-        recordedAt < authority.expires &&
-        recordedAt < order.expires
-      ) ||
+      !verification.validAt(session.sessionActiveAt, checkedAt, recordedAt) ||
+      recordedAt >= authority.expires ||
+      recordedAt >= order.expires ||
       !grant(rules, actor, "Rollback", target, recordedAt)
     )
       return deny();
@@ -347,6 +347,7 @@ const handleRecovery = Effect.fnUntraced(function* (
 
 export class TrustedHost extends Host {
   protected readonly dispatchDelayMs: number = 0;
+  protected readonly verificationLeadMs: number = 0;
   override fetch(request: Request) {
     const path = new URL(request.url).pathname;
     if (
@@ -357,9 +358,13 @@ export class TrustedHost extends Host {
       return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
       Effect.runPromise(
-        handleRecovery(this, request, path, this.dispatchDelayMs).pipe(
-          Effect.orElseSucceed((error) => error),
-        ),
+        handleRecovery(
+          this,
+          request,
+          path,
+          this.dispatchDelayMs,
+          path === "/_dispatch-recovery" ? this.verificationLeadMs : 0,
+        ).pipe(Effect.orElseSucceed((error) => error)),
       ),
     );
   }
