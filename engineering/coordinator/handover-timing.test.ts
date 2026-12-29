@@ -291,6 +291,173 @@ const inspect = Effect.fnUntraced(function* (
   expect(yield* site.snapshot).toEqual(before);
 });
 
+test.each([false, true])(
+  "an acknowledgement must follow every earlier signed observation (refresh %s)",
+  (refreshed) =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const initial = yield* site.snapshot;
+        const activated = yield* decodeRecord(execution(initial, active));
+        const first = yield* Clock.currentTimeMillis;
+        expect(first - 1).toBeGreaterThan(activated.approvedAt);
+        const report = {
+          target: live,
+          observer,
+          observedAt: first,
+          healthy: true,
+        };
+        yield* site.put(scope + "/observation", report);
+        yield* send(observer, "Observe", live);
+
+        const { target, post } = yield* access(
+          host,
+          keys,
+          Generation.make(live.generation),
+          Target.fields.operation.make("second"),
+        );
+        yield* send(agent, "Request", target);
+        yield* send(reviewer, "Approve", target);
+        yield* send(runner, "Start", target);
+        const refresh = refreshed ? yield* Clock.currentTimeMillis : first;
+        if (refreshed) {
+          expect(refresh).toBeGreaterThan(first);
+          yield* site.put(scope + "/observation", {
+            ...report,
+            observedAt: refresh,
+          });
+          expect(
+            (yield* post(
+              observer,
+              { target: live, observedAt: refresh },
+              scope,
+              "3",
+              "/_observation",
+            )).status,
+          ).toBe(200);
+        }
+        yield* send(runner, "Deliver", target);
+        const waiting = (yield* site.snapshot).storage;
+        const second = yield* Schema.decodeEffect(Target)({
+          ...target,
+          generation: target.generation + 1,
+        });
+        yield* site.put(scope + "/observation", {
+          ...report,
+          target: second,
+          observedAt: yield* Clock.currentTimeMillis,
+        });
+        yield* send(observer, "Observe", second);
+        const settled = (yield* site.snapshot).storage;
+        for (const storage of [waiting, settled]) {
+          yield* inspect(
+            site,
+            active,
+            { ...storage, appliedAt: refresh - 1 },
+            409,
+          );
+          yield* inspect(site, active, { ...storage, appliedAt: refresh }, 200);
+          yield* inspect(site, active, storage, 200);
+        }
+        // After another delivery, appliedAt alone can no longer reveal
+        // a reversal between two superseded observations.
+        const { target: third } = yield* access(
+          host,
+          keys,
+          Generation.make(second.generation),
+          Target.fields.operation.make("third"),
+        );
+        yield* send(agent, "Request", third);
+        yield* send(reviewer, "Approve", third);
+        yield* send(runner, "Start", third);
+        yield* send(runner, "Deliver", third);
+        const { storage } = yield* site.snapshot;
+        const key = "Observe:" + second.operation;
+        const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          storage[key],
+        );
+        const { input } = row;
+        const reversed = {
+          ...row,
+          input: {
+            ...input,
+            action: { ...input.action, observedAt: refresh - 1 },
+          },
+        };
+        yield* inspect(site, active, { ...storage, [key]: reversed }, 409);
+        yield* inspect(site, active, storage, 200);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a rollback uses evidence older than both stagings and its failed observation bounds the next acknowledgement",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        const { active, send } = yield* activateSite(site, host);
+        const recover = Effect.fnUntraced(function* (
+          operation: string,
+          generation: number,
+          { plan }: typeof Target.Type,
+        ) {
+          if (!plan.evidence)
+            return yield* Effect.die("Missing imported evidence");
+          const reserved = yield* Schema.decodeEffect(Target)({
+            scope,
+            operation,
+            generation,
+            plan: { ...plan, id: plan.evidence },
+          });
+          yield* send(operator, "Rollback", reserved);
+          yield* send(operator, "Deliver", reserved);
+          return yield* Schema.decodeEffect(Target)({
+            ...reserved,
+            generation: generation + 1,
+          });
+        });
+        const first = yield* recover(
+          "return",
+          site.state.generation,
+          site.earlier,
+        );
+        const observedAt = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: first,
+          healthy: false,
+          observedAt,
+        });
+        yield* send(observer, "Observe", first);
+        yield* recover("retry", first.generation, site.applied);
+        const { storage } = yield* site.snapshot;
+        yield* inspect(
+          site,
+          active,
+          { ...storage, appliedAt: observedAt - 1 },
+          409,
+        );
+        const key = "admit:" + first.operation;
+        const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          storage[key],
+        );
+        const { action } = row.input;
+        if (action._tag !== "Rollback")
+          return yield* Effect.die("Missing rollback");
+        const proof = { ...action.proof, generation: site.first.generation };
+        const changed = {
+          ...row,
+          input: { ...row.input, action: { ...action, proof } },
+        };
+        yield* inspect(site, active, { ...storage, [key]: changed }, 409);
+        yield* inspect(site, active, storage, 200);
+      }),
+    ),
+  30_000,
+);
+
 test(
   "a signed cancellation needs an active writer even when Restore follows Pause",
   () =>

@@ -384,6 +384,8 @@ Compare the returned order digest, approval time, instruction, epoch, phase
 and pointer with your records. Pause and Activate receipts may be historical.
 The coordinator checks the chain of SQLite receipts up to the current gate.
 A 200 requires an Import execution with the same instruction and target.
+Older stagings may have left no execution. A successful response cannot
+establish that the retained list includes every Import or pilot label.
 Executions do not record the R2 version or ETag. If identical bytes were
 staged twice, inspection cannot establish which approval staged a particular
 version. A staged generation cannot exceed the final Import generation.
@@ -406,7 +408,11 @@ decisions for the last applied operation and any open reservation or switch.
 Inspection replays the signed journal from the imported pointer through
 the same release model, comparing each position and reply, the count, the
 applied target and the final snapshot. Missing, duplicate or unindexed
-decisions prevent a successful read. If the last decision is Cancel, the
+decisions prevent a successful read. Earlier acknowledgement times were
+overwritten. The reader checks the remaining time bounds on both successful
+and failed switches. Settlement must precede the next admission. A refresh
+can follow the next Start but must precede the next dispatch. These checks
+allow events in the same millisecond. If the last decision is Cancel, the
 signed Request, any approval and the Admin cancellation must fit between
 Activate and any Restore. The Admin may have cancelled under a replacement
 policy. Structural replay does not recheck every older grant, authenticate

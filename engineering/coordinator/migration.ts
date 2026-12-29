@@ -11,6 +11,7 @@ import {
   cancelledWindow,
   deny,
   inspectedObservation,
+  journalChronology,
   openWindow,
   type PolicyUse,
   policyUse,
@@ -249,7 +250,7 @@ function matchesImport(
     )
       found = true;
   }
-  return found || !imports.length ? pointers.values() : undefined;
+  return found || !imports.length ? [...pointers.values()] : undefined;
 }
 
 // Pause clears the acknowledgement time. A later applied generation
@@ -260,6 +261,7 @@ function switchTimes(
   original: typeof Target.Type,
   history: NonNullable<ReturnType<typeof transitionReceipts>>,
   stages: Iterable<typeof State.Type>,
+  activatedAfter: number,
   now: number,
   policyVersion: PolicyUse["policyVersion"],
 ) {
@@ -285,6 +287,7 @@ function switchTimes(
     state,
     applied,
     stages,
+    journalChronology(kv, activatedAfter, applied, since),
   );
   if (
     !journal ||
@@ -412,6 +415,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     source.target,
     history,
     staging,
+    Math.max(
+      earliest,
+      transitions.get("Pause")?.approval.approvedAt ?? 0,
+      transitions.get("Activate")?.approval.approvedAt ?? 0,
+    ),
     now,
     checked.session.authority.policyVersion,
   );

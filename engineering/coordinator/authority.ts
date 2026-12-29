@@ -702,14 +702,12 @@ const decodeRetainedReport = Schema.decodeUnknownOption(SignedReport, {
 
 // A refresh can only extend an already valid observation. Check both
 // decisions at their own timestamps, without reapplying today's policy.
-export function inspectedObservation(
+function observationTimes(
   kv: Reader,
   target: typeof Target.Type,
   since: number,
   reconciled: NonNullable<ReturnType<typeof reconciliation>>,
   now: number,
-  state: State,
-  original: typeof Pilot.Type,
 ) {
   const history = reportHistory(kv, target);
   if (!history) return;
@@ -725,6 +723,101 @@ export function inspectedObservation(
     Math.max(settledAfter, latest.observedAt) >= latest.authority.expires
   )
     return;
+  return {
+    first,
+    latest,
+    settledAfter,
+    restoreAfter: Math.max(settledAfter, latest.observedAt),
+  };
+}
+
+// Earlier acknowledgements were overwritten. Every earlier settlement
+// must fit before the latest acknowledgement. Replay each time bound once.
+export function journalChronology(
+  kv: Reader,
+  activatedAfter: number,
+  applied: typeof Target.Type,
+  appliedAt: unknown,
+) {
+  // A refresh may follow the next Start but must precede dispatch.
+  // Distinguish the earliest next admission from the earliest next switch.
+  let settledAfter = activatedAfter;
+  let appliedAfter = activatedAfter;
+  let promotionUntil = Infinity;
+  return (input: Change, authority: typeof Authority.Type, after: State) => {
+    const { action, generation, scope, operation, plan } = input;
+    const until = Math.min(
+      authority.expires,
+      authority.delegation?.expires ?? Infinity,
+    );
+    if (until <= settledAfter) return false;
+    switch (action._tag) {
+      case "Request":
+        promotionUntil = until;
+        break;
+      case "Approve":
+        promotionUntil = Math.min(promotionUntil, until);
+        break;
+      case "Start":
+        // Dispatch rechecked all three original grants.
+        if (
+          generation < applied.generation &&
+          Math.min(promotionUntil, until) <= appliedAfter
+        )
+          return false;
+        break;
+      case "Rollback": {
+        if (after._tag !== "recovering") return false;
+        const recovery = rollbackRecovery(kv, after);
+        if (recovery === null) return false;
+        if (recovery) {
+          if (
+            recovery.recordedAt < settledAfter ||
+            recovery.recordedAt >= recovery.authority.expires
+          )
+            return false;
+          appliedAfter = Math.max(appliedAfter, recovery.recordedAt);
+        }
+        break;
+      }
+      case "Observe": {
+        // The last target uses its exact acknowledgement below.
+        if (generation === applied.generation) break;
+        if (!Schema.is(Schema.Natural)(appliedAt)) return false;
+        const target = { scope, operation, plan, generation };
+        const reconciled = reconciliation(kv, target, appliedAfter, appliedAt);
+        if (!reconciled) return false;
+        const times = observationTimes(
+          kv,
+          target,
+          appliedAfter,
+          reconciled,
+          appliedAt,
+        );
+        if (!times) return false;
+        settledAfter = times.settledAfter;
+        appliedAfter = times.restoreAfter;
+        break;
+      }
+      case "Cancel":
+        break;
+    }
+    return true;
+  };
+}
+
+export function inspectedObservation(
+  kv: Reader,
+  target: typeof Target.Type,
+  since: number,
+  reconciled: NonNullable<ReturnType<typeof reconciliation>>,
+  now: number,
+  state: State,
+  original: typeof Pilot.Type,
+) {
+  const times = observationTimes(kv, target, since, reconciled, now);
+  if (!times) return;
+  const { first, latest, settledAfter, restoreAfter } = times;
   const admission = admissionWindow(
     kv,
     target,
@@ -743,7 +836,7 @@ export function inspectedObservation(
   return {
     steps: [...admission.steps, ...reconciled.steps, observation(first)],
     refresh: first === latest ? undefined : observation(latest),
-    restoreAfter: Math.max(settledAfter, latest.observedAt),
+    restoreAfter,
     healthy: first.healthy,
   };
 }

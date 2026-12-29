@@ -224,8 +224,8 @@ function* slots(kv: JournalReader, prefix: string) {
   }
 }
 
-// Reuse the aggregate's pure prediction and reply. This checks structural
-// agreement only. Historical authority is checked separately by the reader.
+// Reuse the aggregate's pure prediction and reply. The receipt reader
+// supplies the same report checks used for the last applied target.
 export function inspectJournal(
   kv: JournalReader,
   original: typeof State.Type,
@@ -233,6 +233,11 @@ export function inspectJournal(
   retained: typeof Environment.definition.state.Type,
   applied: typeof Target.Type,
   stages: Iterable<typeof State.Type>,
+  chronological: (
+    input: Change,
+    authority: typeof Authority.Type,
+    after: typeof Environment.definition.state.Type,
+  ) => boolean,
 ) {
   const count = kv.get("count");
   if (!Schema.is(counter)(count)) return;
@@ -275,6 +280,7 @@ export function inspectJournal(
     const outcome = Environment.predict(state, input, { now, commandId: key });
     if (
       outcome._tag !== "Accepted" ||
+      !chronological(input, authority, outcome.state) ||
       outcome.state.generation !== receipt.generation ||
       Environment.definition.reply?.Change(outcome.state, outcome.events)
         ?.result !== receipt.result
