@@ -219,6 +219,7 @@ test.each([
             yield* approve;
             yield* accepted(runner, "Start", "executing");
             expect(yield* status(runner, "Deliver")).toBe(200);
+            if (lost) expect(yield* status(runner, "Deliver")).toBe(200);
             const control = yield* host.control;
             const policy = yield* Effect.promise(() =>
               control.head(scope + "/rules"),
@@ -446,6 +447,8 @@ test.each([
               expect((yield* start(human)).status).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);
               yield* recovery(saved);
+              expect(yield* status(agent, "Request")).toBe(409);
+              expect(yield* status(runner, "Deliver")).toBe(409);
               yield* host.restart;
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);

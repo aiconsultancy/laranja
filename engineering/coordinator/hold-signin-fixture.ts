@@ -40,12 +40,18 @@ export const ownerLockout = Effect.fnUntraced(function* (
 ) {
   const promoted = yield* version(provider.activeVersion());
   expect(promoted).toBe(promotion.version);
+  const promotedAt = yield* Clock.currentTimeMillis;
+  const denied = yield* TestClock.make();
+  yield* denied.setTime(promotedAt + 1);
   const failure = yield* runLockoutProbe(directory, {
+    ownerAfter: promotedAt,
     expected: candidate,
     servedVersion: promoted,
     bundle: candidate.bundle,
-    observation: yield* observeOwner(promoted, "refused"),
-  });
+    observation: yield* observeOwner(promoted, "refused").pipe(
+      Effect.provideService(Clock.Clock, denied),
+    ),
+  }).pipe(Effect.provideService(Clock.Clock, denied));
   expect(failure).toMatchObject({
     outcome: "failed",
     checks: {
@@ -183,6 +189,46 @@ export const ownerLockout = Effect.fnUntraced(function* (
         ownerSignIn: { verdict: "pass" },
         moduleDigest: { verdict: "pass" },
         servedVersion: { verdict: "pass" },
+      },
+    });
+    for (const missing of [
+      { ownerAfter, probe: fresh },
+      { ownerAfter, probe: fresh, receipt: promotion },
+      {
+        ownerAfter,
+        probe: fresh,
+        receipt: { ...receipt, deployment: promotion.deployment },
+      },
+      { ownerAfter, probe: fresh, receipt: { ...receipt, version: promoted } },
+      {
+        ownerAfter,
+        probe: fresh,
+        receipt: { ...receipt, approval: "0".repeat(64) },
+      },
+    ]) {
+      expect(
+        yield* projectLockoutIncident({ ...incident, recovery: missing }),
+      ).toMatchObject({
+        incident: "confirmed",
+        failure,
+        nextAction: "verify-recovery",
+        recovery: {
+          status: "unknown",
+          reason: "rollback-unconfirmed",
+          receipt: null,
+        },
+      });
+    }
+    expect(
+      yield* projectLockoutIncident({
+        ...incident,
+        recovery: { receipt, probe: fresh },
+      }),
+    ).toMatchObject({
+      nextAction: "verify-recovery",
+      recovery: {
+        status: "unknown",
+        reason: "recovery-checkpoint-unconfirmed",
       },
     });
     expect(yield* project(fresh)).toMatchObject({
