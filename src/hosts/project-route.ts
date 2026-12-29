@@ -162,7 +162,13 @@ export function withPipeline(
       return;
     }
   };
+  let dispatchRefused = false;
+  const dispatchCurrent = () => {
+    dispatchRefused ||= !unchanged();
+    return !dispatchRefused;
+  };
   const handoff = (response: Response) => {
+    if (dispatchRefused) return error(403);
     if (!requested) return response;
     try {
       if (!selected) return unchanged() ? response : error(403);
@@ -179,8 +185,9 @@ export function withPipeline(
     }
   };
   return {
-    current: preview && verification ? unchanged : undefined,
-    project: preview ? { ...base, pipeline } : base,
+    current: preview && verification ? dispatchCurrent : undefined,
+    project:
+      preview && verification ? { ...base, pipeline, dispatchCurrent } : base,
     deliver: <E>(response: Effect.Effect<Response, E>) =>
       Effect.mapBoth(response, {
         onSuccess: handoff,

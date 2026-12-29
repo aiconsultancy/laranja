@@ -2,6 +2,7 @@ import { Clock, Effect, Fiber } from "effect";
 import { customFetch, type RemoteJWKSetOptions } from "jose";
 
 import { verifier } from "../../src/hosts/access.ts";
+import { verificationClock } from "../../src/hosts/verification-clock.ts";
 
 // Offline host only. Give each verification its own key lookup. Aborting
 // that request cannot tear down another caller's in-flight operation.
@@ -30,19 +31,19 @@ export function pipelineAccess(
           );
           // Close the signal scope first, then join the verification in the
           // outer scope. Never report cancellation with a key read in flight.
-          const began = yield* Clock.currentTimeMillis;
+          const samples = verificationClock(yield* Clock.Clock, 0);
+          yield* samples.clock.currentTimeMillis;
           const verifying = yield* Effect.forkIn(
-            verify(raw, request, onVerifiedTime).pipe(Effect.uninterruptible),
+            verify(raw, request, onVerifiedTime).pipe(
+              Effect.provideService(Clock.Clock, samples.clock),
+              Effect.uninterruptible,
+            ),
             pending,
           );
           const actor = yield* Fiber.join(verifying);
-          const now = yield* Clock.currentTimeMillis;
+          const now = yield* samples.clock.currentTimeMillis;
           if (
-            !Number.isSafeInteger(began) ||
-            !Number.isSafeInteger(now) ||
-            now < began ||
-            !actor.sessionActiveAt(began) ||
-            !actor.sessionActiveAt(now) ||
+            !samples.validAt(actor.sessionActiveAt, now, now) ||
             request.signal.aborted
           )
             return yield* Effect.fail(

@@ -43,6 +43,7 @@ import { WatchQuery, type watchEvents } from "./watch-events.ts";
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 export interface ProjectSession {
   readonly actor: Actor;
+  readonly dispatchCurrent?: () => boolean;
   readonly environment?: EnvironmentSession;
   // A single trusted preview, already scoped to this request. The operator
   // checks destination and history permissions again at delivery.
@@ -168,6 +169,8 @@ function operation<const N extends string, I, E, O, F>(
   ) {
     if (!allowed(session)) return yield* Effect.fail(reject(403));
     const parsed = yield* decode(args).pipe(Effect.mapError(() => reject(400)));
+    if (session.dispatchCurrent && !session.dispatchCurrent())
+      return yield* Effect.fail(reject(403));
     const result = yield* execute(session, parsed);
     return yield* Schema.encodeEffect(output)(result).pipe(
       Effect.mapError(() => reject(503)),

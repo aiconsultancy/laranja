@@ -385,11 +385,22 @@ const dispatchRunner = Effect.fn("mcp.runner")(function* (
     return toolError(-32603, "Check runner_status before retrying");
   return yield* structured({ runner: row.value });
 });
+function decodeTool(params: unknown) {
+  const strict = { onExcessProperty: "error" } as const;
+  const hosted = Schema.decodeUnknownOption(changeToolCall)(params, strict);
+  if (hosted._tag === "Some")
+    return { kind: "change", value: hosted.value } as const;
+  const parsed = Schema.decodeUnknownOption(toolCall)(params, strict);
+  if (parsed._tag === "Some")
+    return { kind: "gateway", value: parsed.value } as const;
+  return undefined;
+}
 const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
   params: unknown,
   endpoint: URL,
   {
     active,
+    local,
     runner,
     publish,
     handover,
@@ -397,6 +408,7 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release,
     project,
   }: {
+    local: (() => boolean) | undefined;
     active: Effect.Effect<typeof Recent.Type, E>;
     runner: Runner | undefined;
     publish: Publisher | undefined;
@@ -408,15 +420,11 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
 ) {
   if (project && isProjectCall(project, params))
     return yield* dispatchProject(project, params);
-  const hosted = Schema.decodeUnknownOption(changeToolCall)(params, {
-    onExcessProperty: "error",
-  });
-  if (hosted._tag === "Some")
-    return yield* dispatchChange(hosted.value, change);
-  const parsed = Schema.decodeUnknownOption(toolCall)(params, {
-    onExcessProperty: "error",
-  });
-  if (parsed._tag === "None") return invalidTool;
+  const parsed = decodeTool(params);
+  if (!parsed) return invalidTool;
+  if (!permitted(local)) return toolError(-32003, "Access denied");
+  if (parsed.kind === "change")
+    return yield* dispatchChange(parsed.value, change);
   const op = parsed.value;
   switch (op.name) {
     case "promote_preview":
@@ -440,9 +448,11 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     }
   }
 });
-const deliverDiscovery = (response: Response, current?: () => boolean) =>
-  current && !current() ? reject(403) : response;
+const permitted = (current?: () => boolean) =>
+  current === undefined || current();
 
+const finishDiscovery = (response: Response, current?: () => boolean) =>
+  permitted(current) ? response : reject(403);
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
@@ -505,7 +515,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
             : []),
         ],
       });
-      return deliverDiscovery(discovery, local);
+      return finishDiscovery(discovery, local);
     }
     case "tools/call":
       return reply({
@@ -513,6 +523,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
         id,
         ...(yield* dispatch(params, endpoint, {
           active,
+          local,
           runner,
           publish,
           handover,

@@ -718,8 +718,19 @@ test.each(["project", "mcp"] as const)(
         at += delay;
         return trackedKeyOptions[customFetch](url);
       });
+      let expireOnEdit = false;
       const handle = gatewayHandler(
-        access,
+        (...args) =>
+          access(...args).pipe(
+            Effect.map((actor) => ({
+              ...actor,
+              canApproveChange(principal) {
+                const allowed = actor.canApproveChange(principal);
+                if (expireOnEdit) at = (now + 60) * 1000;
+                return allowed;
+              },
+            })),
+          ),
         undefined,
         pipelineReader(db, host),
       );
@@ -759,8 +770,45 @@ test.each(["project", "mcp"] as const)(
       expect((yield* send("apply_project_config", apply)).status).toBe(403);
       expect(values).toEqual(before);
       at = now * 1000;
+      delay = 0;
+      expireOnEdit = true;
+      expect((yield* send("apply_project_config", apply)).status).toBe(403);
+      expect(at).toBe((now + 60) * 1000);
+      expect(values).toEqual(before);
+      expireOnEdit = false;
+      at = now * 1000;
       delay = 59_999;
       expect((yield* send("apply_project_config", apply)).status).toBe(200);
       expect(values).not.toEqual(before);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("local verification remembers expiry at key completion across a clock rewind", () =>
+  Effect.gen(function* () {
+    const { reader, now } = yield* fixture;
+    const { ACCESS_POLICY } = yield* localEnv;
+    const source = yield* Clock.Clock;
+    let at = now * 1000;
+    const access = pipelineAccess((url) => {
+      at = (now + 60) * 1000;
+      return trackedKeyOptions[customFetch](url);
+    });
+    let completed = false;
+    const checked = access(ACCESS_POLICY, request(reader), (_, end) => {
+      expect(end).toBe((now + 60) * 1000);
+      completed = true;
+      at = now * 1000;
+    }).pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        currentTimeMillis: Effect.sync(() => at),
+        currentTimeMillisUnsafe: () => at,
+        sleep: (duration) => source.sleep(duration),
+      }),
+    );
+    expect((yield* Effect.flip(checked)).status).toBe(403);
+    expect(completed).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise));
