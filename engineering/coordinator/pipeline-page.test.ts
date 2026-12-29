@@ -106,7 +106,7 @@ test("Pipeline separates held, optional, waiting and verified outcomes", () =>
     });
     for (const text of [
       "Passed",
-      "Matching inputs",
+      "Another candidate · Matching inputs",
       head,
       pin.revision,
       "1501 ms",

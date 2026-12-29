@@ -67,13 +67,11 @@ const unavailable = () => PlanError.make({ phase: "store" });
 
 const attempt = Effect.fnUntraced(function* (
   db: DatabaseSync,
-  host: PipelineHost,
-  principal: typeof Principal.Type,
+  reader: ReturnType<PipelineHost["reader"]>,
   setup: typeof ManagedTestSetup.Type,
   current: () => boolean,
   page: boolean,
 ) {
-  const reader = host.reader(principal);
   const history = yield* readManagedTestHistory(db, {
     ...reader,
     current: Effect.succeed(setup),
@@ -168,15 +166,34 @@ const readAttempt = Effect.fn("pipeline.read")(
     if (!current()) return yield* denied();
     // Hold both data and history-dependent errors until the cancellation
     // listener has been released and the same grant is checked again.
+    const reader = host.reader(actor.principal);
+    // A read selects at most one history key and one attempt. Recheck
+    // their grants after rendering and listener cleanup, even on failure.
+    let originAllowed = () => true;
+    let attemptAllowed = () => true;
     const outcome = yield* attempt(
       db,
-      host,
-      actor.principal,
+      {
+        ...reader,
+        eligible(candidate, entry) {
+          attemptAllowed = () => reader.eligible(candidate, entry) === true;
+          return attemptAllowed();
+        },
+        authorizedHistory(candidate, key) {
+          originAllowed = () =>
+            reader.authorizedHistory(candidate, key) === true;
+          return originAllowed();
+        },
+      },
       setup,
       current,
       page,
     ).pipe(Effect.exit);
-    return { outcome, current };
+    return {
+      outcome,
+      current: () =>
+        current() && originAllowed() && attemptAllowed() && current(),
+    };
   },
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );

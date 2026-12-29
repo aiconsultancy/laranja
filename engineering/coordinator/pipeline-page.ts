@@ -154,7 +154,7 @@ function pipeline(h: Tags, history: typeof ManagedTestHistory.Type) {
                         .children(
                           attempt.match === "same-candidate"
                             ? "Same candidate"
-                            : "Matching inputs",
+                            : "Another candidate · Matching inputs",
                           " · ",
                           h.code(attempt.originHead.slice(0, 12)),
                         )

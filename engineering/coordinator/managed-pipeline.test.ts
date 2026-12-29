@@ -353,12 +353,25 @@ test("an aborted Pipeline read interrupts and joins a pending source read", () =
   }).pipe(Effect.scoped, Effect.runPromise);
 });
 
-test.each(["result", "store", "defect", "interruption"] as const)(
-  "revoking only history disclosure at the final handoff withholds the %s",
+test.each([
+  "result",
+  "store",
+  "defect",
+  "interruption",
+  "HTML attempt",
+  "JSON attempt",
+  "HTML origin",
+  "JSON origin",
+] as const)(
+  "revoking one grant at the final handoff withholds the %s",
   (mode) =>
     Effect.gen(function* () {
       const { db, reader, host } = yield* fixture;
-      const input = request(reader);
+      const input = request(
+        reader,
+        mode.startsWith("HTML") ? url + "/view" : url,
+      );
+      const specific = mode.endsWith("attempt") || mode.endsWith("origin");
       let disclose = true;
       let entered = false;
       const signal = input.signal;
@@ -373,11 +386,17 @@ test.each(["result", "store", "defect", "interruption"] as const)(
       const changed: Host = {
         ...host,
         canDiscloseHistory: (who, destination) =>
-          disclose && host.canDiscloseHistory(who, destination),
+          (specific || disclose) && host.canDiscloseHistory(who, destination),
         reader(who) {
           const source = host.reader(who);
           return {
             ...source,
+            eligible: (setup, entry) =>
+              (disclose || !mode.endsWith("attempt")) &&
+              source.eligible(setup, entry),
+            authorizedHistory: (setup, key) =>
+              (disclose || !mode.endsWith("origin")) &&
+              source.authorizedHistory(setup, key),
             read(input) {
               entered = true;
               if (mode === "interruption") return Effect.interrupt;
