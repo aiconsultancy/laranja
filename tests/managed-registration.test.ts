@@ -11,6 +11,7 @@ import {
   checkManagedRegistration,
   ManagedRegistrationCheck,
 } from "../src/hosts/managed-registration.ts";
+import { ManagedTestSetup } from "../src/hosts/managed-results.ts";
 import {
   ManagedJUnitEvidence,
   ManagedCommandExit,
@@ -20,6 +21,7 @@ import {
   retryManagedTest,
   finishManagedJUnit,
   reserveManagedTest,
+  reserveIntegratedTest,
 } from "../src/hosts/managed-runs.ts";
 import {
   evidencePath,
@@ -72,21 +74,90 @@ const rehearsal = Effect.fnUntraced(function* (
     input.source.repositoryId === pin.source.repositoryId
       ? changedTree(input)
       : unchanged(input);
-  let proof: typeof ManagedJUnitEvidence.Type | undefined;
+  const proofs: (typeof ManagedJUnitEvidence.Type)[] = [];
   const writerHost: Parameters<typeof finishManagedJUnit>[1] = {
     read,
     current: Effect.succeed(changed ? integrated : setup),
     eligible: () => true,
-    verifiedJUnit: (_, evidence) => !!proof && sameEvidence(proof, evidence),
+    verifiedJUnit: (_, evidence) =>
+      proofs.some((proof) => sameEvidence(proof, evidence)),
   };
-  const entry = yield* reserveManagedTest(writer, writerHost);
-  if (entry.status !== "reserved") return yield* Effect.die("Missing test");
-  let { run } = entry;
   let timeout: typeof ManagedRetry.Type | undefined;
   const verifiedTimeout: NonNullable<Host["history"]["verifiedTimeout"]> = (
     _,
     evidence,
   ) => !!timeout && Schema.toEquivalence(ManagedRetry)(timeout, evidence);
+  const finish = Effect.fnUntraced(function* (
+    run: typeof ManagedRun.Type,
+    result: "passed" | "failed",
+    preview: boolean,
+  ) {
+    const bytes = readFileSync(
+      new URL(
+        result === "passed"
+          ? "./fixtures/junit-green.xml.raw"
+          : "./fixtures/junit-red.xml.raw",
+        import.meta.url,
+      ),
+    );
+    const exit = {
+      run,
+      execution,
+      termination: "exited",
+      exitCode: result === "passed" ? 0 : 1,
+      durationMs: 507,
+    };
+    proofs.push(
+      yield* Schema.decodeUnknownEffect(ManagedJUnitEvidence)({
+        exit,
+        path: check.report,
+        digest: hash(bytes),
+      }),
+    );
+    yield* finishManagedJUnit(
+      writer,
+      {
+        ...writerHost,
+        current: preview ? Effect.succeed(setup) : writerHost.current,
+        verifiedTimeout,
+      },
+      {
+        exit,
+        path: check.report,
+        bytes,
+      },
+    );
+  });
+  const first = yield* reserveManagedTest(writer, {
+    ...writerHost,
+    current: Effect.succeed(setup),
+  });
+  if (first.status !== "reserved")
+    return yield* Effect.die("Missing preview test");
+  let { run } = first;
+  const sameSetup = Schema.toEquivalence(ManagedTestSetup);
+  const from = yield* Schema.decodeEffect(ManagedTestSetup)(setup);
+  const to = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(integrated);
+  const compare: Parameters<typeof reserveIntegratedTest>[1] = {
+    ...writerHost,
+    current: Effect.succeed({ preview: setup, integrated }),
+    authorized: (pair) =>
+      sameSetup(pair.preview, from) && sameSetup(pair.integrated, to),
+    verifiedTimeout,
+  };
+  if (changed) {
+    yield* finish(first.run, "passed", true);
+    const replacement = yield* reserveIntegratedTest(writer, compare);
+    expect(replacement.plan).toMatchObject({
+      status: "replan",
+      reason: "changed-inputs",
+    });
+    if (replacement.attempt?.status !== "reserved")
+      return yield* Effect.die("Missing integrated test");
+    run = replacement.attempt.run;
+    expect(run.key.fingerprint).not.toBe(first.run.key.fingerprint);
+    expect(run.pin.revision).toBe(to.registration.pin.revision);
+  }
   if (retry) {
     timeout = yield* Schema.decodeEffect(ManagedRetry)({
       run,
@@ -104,35 +175,14 @@ const rehearsal = Effect.fnUntraced(function* (
     )).run;
   }
   if (result !== "pending") {
-    const bytes = readFileSync(
-      new URL(
-        result === "passed"
-          ? "./fixtures/junit-green.xml.raw"
-          : "./fixtures/junit-red.xml.raw",
-        import.meta.url,
-      ),
-    );
-    const exit = {
-      run,
-      execution,
-      termination: "exited",
-      exitCode: result === "passed" ? 0 : 1,
-      durationMs: 507,
-    };
-    proof = yield* Schema.decodeUnknownEffect(ManagedJUnitEvidence)({
-      exit,
-      path: check.report,
-      digest: hash(bytes),
+    yield* finish(run, result, false);
+    const replay = yield* reserveIntegratedTest(writer, compare);
+    expect(replay.plan.status).toBe(changed ? "replan" : "matching-inputs");
+    expect(replay.attempt).toMatchObject({
+      status: "reused",
+      result,
+      origin: { head: run.pin.revision, key: run.key },
     });
-    yield* finishManagedJUnit(
-      writer,
-      { ...writerHost, verifiedTimeout },
-      {
-        exit,
-        path: check.report,
-        bytes,
-      },
-    );
   }
   const now = yield* Clock.currentTimeMillis;
   const receipt = {
@@ -302,12 +352,40 @@ test("a lost operator grant during verification withholds the result", () =>
     expect(current).toBe(false);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["history", "attempt", "operator", "expired", "rewind"] as const)(
+test("an unresolved preview review holds registration even with green integrated evidence", () =>
+  Effect.gen(function* () {
+    const { verify, selected } = yield* rehearsal("passed", true);
+    const order = {
+      ...selected,
+      preview: { ...setup, catalog: { ...setup.catalog, images: [] } },
+    };
+    const refusal = yield* Effect.flip(
+      verify({
+        authorized: () => true,
+        current: Effect.succeed(order),
+      }),
+    );
+    expect(refusal.phase).toBe("mismatch");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([
+  "history",
+  "attempt",
+  "operator",
+  "expired",
+  "rewind",
+  "report",
+  "timeout",
+  "chain",
+] as const)(
   "a late %s refusal withholds passing evidence after the last selection read",
   (failure) =>
     Effect.gen(function* () {
-      const { verify, host, history, selected, receipt } =
-        yield* rehearsal("passed");
+      const { verify, host, history, selected, receipt } = yield* rehearsal(
+        "passed",
+        true,
+        true,
+      );
       let reads = 0;
       const active = (kind: typeof failure) => failure !== kind || reads < 2;
       const source = yield* Clock.Clock;
@@ -333,6 +411,12 @@ test.each(["history", "attempt", "operator", "expired", "rewind"] as const)(
           authorized: (value) => active("operator") && host.authorized(value),
           history: {
             ...history,
+            verifiedJUnit: (...args) =>
+              active("report") && history.verifiedJUnit?.(...args) === true,
+            verifiedTimeout: (...args) =>
+              active("timeout") && history.verifiedTimeout?.(...args) === true,
+            confirmedHistory: (...args) =>
+              active("chain") && history.confirmedHistory(...args),
             eligible: (...args) =>
               active("attempt") && history.eligible(...args),
             authorizedHistory: (...args) =>
@@ -523,13 +607,29 @@ test("command-only proof is needed on the original run even when the test key ma
 
 // The public example stands in for independently approved integrated
 // output. Simulate the publisher returning a different stylesheet too.
-test.each(["passed", "failed", "changed HTML", "changed CSS"] as const)(
+test.each([
+  "passed",
+  "failed",
+  "changed HTML",
+  "changed CSS",
+  "new inputs",
+  "red integration",
+] as const)(
   "a signed site registration keeps preview and production decisions separate (%s)",
   (result) =>
     Effect.gen(function* () {
-      const { verify, selected } = yield* rehearsal(
-        result === "failed" ? "failed" : "passed",
+      const changed = result === "new inputs" || result === "red integration";
+      const failed = result === "failed" || result === "red integration";
+      const { verify, selected, db } = yield* rehearsal(
+        failed ? "failed" : "passed",
+        changed,
       );
+      const rows = () =>
+        db
+          .prepare("SELECT entry FROM managed_tests ORDER BY fingerprint")
+          .all();
+      const originalRows = rows();
+      expect(originalRows).toHaveLength(changed ? 2 : 1);
       const site = fixture();
       const { values, env } = site;
       const signer = (name: string) => Effect.promise(() => sign(name));
@@ -709,10 +809,11 @@ test.each(["passed", "failed", "changed HTML", "changed CSS"] as const)(
         };
       });
       const outcome = yield* Effect.result(register);
-      if (result !== "passed") {
+      expect(rows()).toEqual(originalRows);
+      if (result !== "passed" && result !== "new inputs") {
         expect(outcome).toMatchObject({
           _tag: "Failure",
-          failure: { phase: result === "failed" ? "evidence" : "grant" },
+          failure: { phase: failed ? "evidence" : "grant" },
         });
         expect(registrations).toBe(0);
         expect(writes).toEqual([]);
@@ -799,6 +900,7 @@ test.each(["passed", "failed", "changed HTML", "changed CSS"] as const)(
       expect((yield* send(rollback, owner)).status).toBe(200);
       expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
       expect(writes).toEqual(["release", "release"]);
+      expect(rows()).toEqual(originalRows);
       expect(yield* served(preview, verifier)).toBe(expected);
       const status = yield* send({ action: "status" }, owner);
       expect(yield* Effect.promise<unknown>(() => status.json())).toEqual({

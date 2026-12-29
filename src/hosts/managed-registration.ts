@@ -4,9 +4,13 @@ import { Clock, Effect, Schema } from "effect";
 
 import { ChangeScope, PlanError } from "../preview-plan/index.ts";
 import { Registration } from "../release/index.ts";
-import { planIntegratedTest } from "./managed-integration.ts";
+import { prepareIntegration } from "./managed-integration.ts";
 import { ManagedTestSetup } from "./managed-results.ts";
-import { ManagedRun, readManagedTestHistory } from "./managed-runs.ts";
+import {
+  ManagedRun,
+  ManagedTestHistory,
+  readManagedTestHistory,
+} from "./managed-runs.ts";
 import { Origin } from "./release-origin.ts";
 
 // Private input from the operator, never from the proposed Change. The
@@ -27,6 +31,7 @@ export const ManagedRegistrationCheck = Schema.Struct({
 type Selected = typeof ManagedRegistrationCheck.Type;
 type Reader = Parameters<typeof readManagedTestHistory>[1];
 const same = Schema.toEquivalence(ManagedRegistrationCheck);
+const sameHistory = Schema.toEquivalence(ManagedTestHistory);
 const sameRun = Schema.toEquivalence(ManagedRun);
 const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
 const conflict = () => PlanError.make({ phase: "mismatch" });
@@ -113,15 +118,19 @@ export const checkManagedRegistration = Effect.fn("managed.registration")(
     let attemptAllowed = () => true;
     let historyAllowed = () => true;
     const verify = Effect.gen(function* () {
-      const plan = yield* planIntegratedTest({
+      const { plan, previewStatus } = yield* prepareIntegration({
         current: Effect.succeed({ preview, integrated }),
         read,
         authorized: allowed,
       });
-      if (plan.status === "held" || !sameKey(plan.next, run.key))
+      if (
+        previewStatus === "review" ||
+        plan.status === "held" ||
+        !sameKey(plan.next, run.key)
+      )
         return yield* conflict();
       yield* requireReader;
-      const history = yield* readManagedTestHistory(db, {
+      const inspect = readManagedTestHistory(db, {
         current: Effect.succeed(integrated),
         read,
         authorizedHistory(setup, key) {
@@ -157,9 +166,20 @@ export const checkManagedRegistration = Effect.fn("managed.registration")(
           verifiedTimeout: reader.verifiedTimeout.bind(reader),
         }),
       });
-      if (history.test.status !== "passed" || history.test.runId !== run.id)
-        return yield* PlanError.make({ phase: "evidence" });
+      const passing = inspect.pipe(
+        Effect.filterOrFail(
+          (history) =>
+            history.test.status === "passed" && history.test.runId === run.id,
+          () => PlanError.make({ phase: "evidence" }),
+        ),
+      );
+      const first = yield* passing;
       if (!same(selected, yield* current)) return yield* conflict();
+      // The final selection can suspend. Verify the journal, original
+      // report, previous timeout and independent confirmation again.
+      yield* requireReader;
+      const history = yield* passing;
+      if (!sameHistory(first, history)) return yield* conflict();
       yield* requireReader;
       return { advisory: true, destination, registration, history } as const;
     });
