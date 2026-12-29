@@ -79,6 +79,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
     request: Request,
     { action, target }: typeof DirectExecution.Type,
     stop?: "manifest" | "pointer" | "provider",
+    beforeCommit: Effect.Effect<void> = Effect.void,
   ) {
     const { storage } = ctx;
     const { kv } = storage;
@@ -155,7 +156,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
     )
       return deny(409);
 
-    const authorized = () => {
+    const authorized = (at?: number) => {
       const current = executionRegistration(kv);
       if (!current || !sameRegistration(current, folder) || !phase(kv, state))
         return false;
@@ -165,7 +166,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
         state._tag === "executing"
           ? savedExpiry(kv, start, authority)
           : runner.expires;
-      const now = clock.currentTimeMillisUnsafe();
+      const now = at ?? clock.currentTimeMillisUnsafe();
       if (
         !requested ||
         !approved ||
@@ -175,6 +176,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
         !runner.sessionActiveAt(now) ||
         !grant(rules, original.actor, "Request", target, now) ||
         !grant(rules, reviewer, "Approve", target, now) ||
+        !grant(rules, rules.observer, "Observe", target, now) ||
         !grant(rules, actor, action, target, now)
       )
         return false;
@@ -208,13 +210,17 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
           return deny(409);
         yield* recheck;
       }
-      return storage.transactionSync(() => {
-        if (!authorized()) return deny();
-        const reply = decide(kv, state, start, authority, previous);
-        if (!reply.ok || kv.get(commandKey(start)) === undefined)
-          return deny(409);
-        if (state._tag === "approved") kv.put("dispatch", true);
-        return reply;
+      return yield* Effect.try({
+        try: () =>
+          storage.transactionSync(() => {
+            if (!authorized()) return deny();
+            const reply = decide(kv, state, start, authority, previous);
+            if (!reply.ok || kv.get(commandKey(start)) === undefined)
+              return deny(409);
+            if (state._tag === "approved") kv.put("dispatch", true);
+            return reply;
+          }),
+        catch: unavailable,
       });
     }
     if (state._tag !== "executing") return deny(409);
@@ -227,7 +233,11 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
         target: execution(state),
         ...(stop ? { stop } : {}),
       },
-      { beforeWrite: recheck, beforeAcknowledge: recheck },
+      {
+        beforeWrite: recheck,
+        beforeAcknowledge: Effect.andThen(recheck, beforeCommit),
+        canAcknowledge: authorized,
+      },
     );
     return response.ok && !authorized() ? deny() : response;
   },

@@ -2,14 +2,37 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
-import { pointerKey } from "./desired.ts";
+import { Target } from "./delivery.ts";
+import { manifestKey, pointerKey } from "./desired.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { scope } from "./direct-folder-fixture.ts";
 import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
+import type { CoordinatorRuntime } from "./runtime.ts";
 import { originKey } from "./static-origin.ts";
 
 const encode = Schema.encodeEffect(Schema.fromJsonString(DirectExecution));
 const path = "/_direct-run";
+const deliveryState = Schema.Struct({
+  pending: Schema.optionalKey(Target),
+  applied: Schema.NullOr(Target),
+  appliedAt: Schema.optionalKey(Schema.Natural),
+});
+const firstTarget = (target: typeof Target.Type) =>
+  Target.make({
+    ...target,
+    generation: Target.fields.generation.make(1),
+  });
+const inspectDelivery = Effect.fnUntraced(function* (
+  runtime: CoordinatorRuntime,
+) {
+  const reply = yield* runtime.request(
+    scope,
+    new Request("https://fixture.invalid/inspect"),
+  );
+  return yield* Schema.decodeEffect(Schema.fromJsonString(deliveryState))(
+    yield* Effect.promise(() => reply.text()),
+  );
+});
 test(
   "only the runner starts and delivers the independently approved archive through the static origin",
   rehearsal((runtime, keys) =>
@@ -21,15 +44,15 @@ test(
       const deliver = yield* encode({ action: "Deliver", target });
       const begin = send(runner, start, path);
       expect((yield* send(owner, reserve)).status).toBe(200);
-      expect((yield* begin).ok).toBe(false);
+      expect((yield* begin).status).toBe(409);
       expect((yield* send(reviewer, approve)).status).toBe(200);
       for (const token of [
         owner,
         reviewer,
         yield* keys.token("service:another.access"),
       ])
-        expect((yield* send(token, start, path)).ok).toBe(false);
-      expect((yield* send(runner, deliver, path)).ok).toBe(false);
+        expect((yield* send(token, start, path)).status).toBe(403);
+      expect((yield* send(runner, deliver, path)).status).toBe(409);
       expect(
         (yield* send(
           runner,
@@ -38,8 +61,8 @@ test(
             target: { ...target, operation: "other" },
           }),
           path,
-        )).ok,
-      ).toBe(false);
+        )).status,
+      ).toBe(403);
       const accepted = yield* begin;
       expect(accepted.status).toBe(200);
       expect(yield* Effect.promise<unknown>(() => accepted.json())).toEqual({
@@ -54,7 +77,7 @@ test(
       expect(
         yield* Effect.promise(() => origin.head(originKey(scope))),
       ).toBeNull();
-      expect((yield* send(owner, deliver, path)).ok).toBe(false);
+      expect((yield* send(owner, deliver, path)).status).toBe(409);
       expect(
         yield* Effect.promise(() => store.head(pointerKey(scope))),
       ).toBeNull();
@@ -161,6 +184,11 @@ for (const fault of [
         ))?.version;
         expect(Boolean(pointer)).toBe(fault !== "manifest");
         expect(Boolean(switched)).toBe(fault === "provider");
+        expect(yield* inspectDelivery(runtime)).toEqual(
+          switched
+            ? { pending: firstTarget(target), applied: null }
+            : { applied: null },
+        );
         yield* runtime.restart;
         yield* control("stop/none");
         expect((yield* send(runner, deliver, path)).status).toBe(200);
@@ -175,6 +203,10 @@ for (const fault of [
           generation: 1,
         });
         if (switched) expect(current.version).toBe(switched);
+        const acknowledged = yield* inspectDelivery(runtime);
+        expect(acknowledged.applied).toEqual(firstTarget(target));
+        expect(acknowledged.pending).toBeUndefined();
+        expect(acknowledged.appliedAt).toBeGreaterThan(0);
         if (pointer)
           expect(
             (yield* Effect.promise(() => desired.head(pointerKey(scope))))
@@ -228,3 +260,89 @@ test(
   ),
   30000,
 );
+
+test(
+  "Start refuses an existing pilot, desired pointer, first manifest or origin",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const { owner, reviewer, send, reserve, approve, target, inspect } =
+        yield* fixture(runtime, keys);
+      const runner = yield* keys.token("service:runner.access");
+      const start = yield* encode({ action: "Start", target });
+      expect((yield* send(owner, reserve)).status).toBe(200);
+      expect((yield* send(reviewer, approve)).status).toBe(200);
+      const store = yield* runtime.bucket;
+      const origin = yield* runtime.origin;
+      const first = firstTarget(target);
+      const bytes = yield* json(first);
+      for (const [bucket, key] of [
+        [store, "release"],
+        [store, pointerKey(scope)],
+        [store, manifestKey(first)],
+        [origin, originKey(scope)],
+      ] as const) {
+        const saved = yield* Effect.promise(() => bucket.put(key, bytes));
+        expect((yield* send(runner, start, path)).status).toBe(409);
+        expect((yield* inspect).state._tag).toBe("approved");
+        expect((yield* Effect.promise(() => bucket.head(key)))?.version).toBe(
+          saved?.version,
+        );
+        yield* Effect.promise(() => bucket.delete(key));
+      }
+      expect((yield* send(runner, start, path)).status).toBe(200);
+    }),
+  ),
+  30000,
+);
+
+for (const interruption of ["late-commit", "freeze"] as const)
+  test(
+    "retain a pending switch across " + interruption,
+    rehearsal((runtime, keys) =>
+      Effect.gen(function* () {
+        const { owner, reviewer, send, reserve, approve, target, expiry } =
+          yield* fixture(runtime, keys);
+        const exp = expiry - 5;
+        const runner = yield* keys.token("service:runner.access", { exp });
+        const start = yield* encode({ action: "Start", target });
+        const deliver = yield* encode({ action: "Deliver", target });
+        const control = (name: string, body = "") =>
+          runtime.request(
+            scope,
+            new Request("https://fixture.invalid/" + name, {
+              method: "POST",
+              body,
+            }),
+          );
+        expect((yield* send(owner, reserve)).status).toBe(200);
+        expect((yield* send(reviewer, approve)).status).toBe(200);
+        expect((yield* send(runner, start, path)).status).toBe(200);
+        if (interruption === "late-commit") {
+          expect(
+            (yield* control("late-commit", String(exp * 1000))).status,
+          ).toBe(200);
+          expect((yield* send(runner, deliver, path)).status).toBe(403);
+        } else {
+          expect((yield* control("stop/provider")).status).toBe(200);
+          expect((yield* send(runner, deliver, path)).status).toBe(503);
+          expect((yield* control("stop/none")).status).toBe(200);
+          expect((yield* control("freeze")).status).toBe(200);
+        }
+        const before = yield* runtime.origin;
+        const version = (yield* Effect.promise(() =>
+          before.head(originKey(scope)),
+        ))?.version;
+        expect(version).toBeDefined();
+        yield* runtime.restart;
+        const pending = { pending: firstTarget(target), applied: null };
+        expect(yield* inspectDelivery(runtime)).toEqual(pending);
+        expect((yield* send(runner, deliver, path)).status).toBe(403);
+        expect(yield* inspectDelivery(runtime)).toEqual(pending);
+        const after = yield* runtime.origin;
+        expect(
+          (yield* Effect.promise(() => after.head(originKey(scope))))?.version,
+        ).toBe(version);
+      }),
+    ),
+    30000,
+  );

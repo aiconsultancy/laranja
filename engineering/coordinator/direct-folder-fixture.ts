@@ -90,7 +90,7 @@ export const setup = Effect.fnUntraced(function* (
     expiries: [
       reviewer,
       view.principal,
-      ...(identity.runner ? [identity.runner] : []),
+      ...(identity.runner ? [identity.runner, "service:observer.access"] : []),
     ].map((principal) => ({
       principal,
       expires: now + 60000,

@@ -82,6 +82,8 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       approval: row(2),
       dispatch: kv.get("dispatch"),
       applied: kv.get("applied"),
+      pending: kv.get("pending"),
+      appliedAt: kv.get("appliedAt"),
       held:
         kv.get(recoveryHoldKey) !== undefined ||
         kv.get(directHold) !== undefined,
@@ -176,13 +178,19 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     else kv.put("fixture:stop", interruption);
     return new Response(null);
   }
-  if (request.url === "https://fixture.invalid/late") {
+  if (
+    request.url === "https://fixture.invalid/late" ||
+    request.url === "https://fixture.invalid/late-commit"
+  ) {
     const at = yield* Schema.decodeEffect(
       Schema.fromJsonString(Schema.Natural),
     )(
       yield* Effect.tryPromise({ try: () => request.text(), catch: failed }),
     ).pipe(Effect.mapError(failed));
-    kv.put("fixture:at", at);
+    kv.put(
+      request.url.endsWith("-commit") ? "fixture:commit" : "fixture:at",
+      at,
+    );
     return new Response(null);
   }
   const url = new URL(request.url);
@@ -210,16 +218,26 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     const stop = yield* Schema.decodeUnknownEffect(
       Schema.UndefinedOr(Schema.Literals(["manifest", "pointer", "provider"])),
     )(kv.get("fixture:stop")).pipe(Effect.mapError(failed));
-    const operation = executeDirect(ctx, bindings, request, intent, stop);
+    const commit = kv.get("fixture:commit");
     const at = kv.get("fixture:at");
     const clock = yield* Clock.Clock;
-    const time =
-      typeof at === "number"
-        ? yield* TestClock.make().pipe(Effect.tap((c) => c.setTime(at)))
-        : clock;
-    const response = yield* operation.pipe(
-      Effect.provideService(Clock.Clock, time),
-    );
+    const fake =
+      typeof at === "number" || typeof commit === "number"
+        ? yield* TestClock.make()
+        : undefined;
+    if (fake)
+      yield* fake.setTime(
+        typeof at === "number" ? at : clock.currentTimeMillisUnsafe(),
+      );
+    const time = fake ?? clock;
+    const response = yield* executeDirect(
+      ctx,
+      bindings,
+      request,
+      intent,
+      stop,
+      fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void,
+    ).pipe(Effect.provideService(Clock.Clock, time));
     response.headers.set("Cache-Control", "no-store");
     return response;
   }
