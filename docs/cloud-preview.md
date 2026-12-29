@@ -19,6 +19,14 @@ The build command exits after printing its receipt. Run it twice and compare the
 - `build.fingerprint` hashes the pinned image reference, compiler command and generated source with NUL separators. Identical inputs share a build across branches and proposals for this local user. A change to the site or recipe misses the cache.
 - `build.moduleDigest` identifies the compiled module by SHA-256. `build.reused` indicates a verified cache hit. Neither grants release authority.
 
+## Compare a selected preview across accounts offline
+
+Run `bun test tests/preview-transfer.test.ts` for the [synthetic comparison](../tests/preview-transfer-fixture.ts). It takes three independent records from the operator. Supply the current Change and approval for two named non-production previews, the passing test record with its exact module and assets, and the second account's authenticated readback. The operator must establish account eligibility, ownership, the complete binding inventory and test provenance independently. Keep them stable throughout the check.
+
+Both registrations must identify the selected candidate, generation and service. Check each installation, Worker, Preview ID, origin, operation, backend and store against its own registration. The two accounts must use separate previews, origins, operations, backends and stores. The comparison recomputes both SHA-256 digests, checks the exact module bytes and compares the canonical static bundle. This profile covers a single module up to 4 MiB, `index.html` and optional `styles.css` up to 2 MiB combined. Missing CSS differs from an empty file.
+
+The fixture rereads the approval before reporting a match. It has no compiler, credentials, upload or release action. It cannot prove a live transfer, provider isolation or that an external system skipped a rebuild. The public URL command below uses a separate binding-free Worker.
+
 ## Publish a temporary public URL
 
 Use a dedicated Cloudflare account with an existing workers.dev subdomain. Supply `CLOUDFLARE_ACCOUNT_ID` and a restricted `CLOUDFLARE_API_TOKEN` with Workers Scripts edit access through the operator environment. Do not put credentials in the checkout or command line. Only use this with content approved for public access. Anyone with the URL can view the site.
