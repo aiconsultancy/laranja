@@ -1,0 +1,203 @@
+import type { DatabaseSync } from "node:sqlite";
+
+import { Clock, Effect, Exit, Option, Schema } from "effect";
+
+import {
+  Policy,
+  type Principal,
+  type verifier,
+} from "../../src/hosts/access.ts";
+import { ManagedTestSetup } from "../../src/hosts/managed-results.ts";
+import {
+  ManagedTestHistory,
+  readManagedTestHistory,
+} from "../../src/hosts/managed-runs.ts";
+import { Origin } from "../../src/hosts/release-origin.ts";
+import {
+  CandidatePin,
+  ChangeScope,
+  PlanError,
+} from "../../src/preview-plan/index.ts";
+import { recoveryClock } from "./hold-clock.ts";
+
+const { installationId, serviceId } = ManagedTestSetup.fields;
+const Destination = Schema.Struct({
+  origin: Origin,
+  installationId,
+  serviceId,
+  environment: Schema.Literal("preview"),
+  pin: CandidatePin,
+});
+export const PipelineBinding = Schema.Struct({
+  policy: Policy,
+  destination: Destination,
+  setup: ManagedTestSetup,
+});
+
+type HistoryReader = Parameters<typeof readManagedTestHistory>[1];
+interface PipelineHost {
+  // Trusted private installation. Never resolve a destination, source or
+  // supervisor from request data. The operator fences the binding throughout.
+  readonly current: () => unknown;
+  // Supply the tracked verifier so key lookup shares the sampled request clock.
+  readonly verify: ReturnType<typeof verifier>;
+  readonly permitted: (
+    actor: typeof Principal.Type,
+    destination: typeof Destination.Type,
+  ) => boolean;
+  // Independent of any journal lookup. Covers existence and absence across
+  // all origins and attempts with matching inputs for this candidate.
+  readonly canDiscloseHistory: (
+    actor: typeof Principal.Type,
+    destination: typeof Destination.Type,
+  ) => boolean;
+  readonly reader: (
+    actor: typeof Principal.Type,
+  ) => Omit<HistoryReader, "current">;
+}
+
+const strict = { onExcessProperty: "error" } as const;
+const binding = Schema.decodeUnknownOption(PipelineBinding, strict);
+const sameBinding = Schema.toEquivalence(PipelineBinding);
+const samePin = Schema.toEquivalence(CandidatePin);
+const sameScope = Schema.toEquivalence(ChangeScope);
+const denied = () => PlanError.make({ phase: "grant" });
+const unavailable = () => PlanError.make({ phase: "store" });
+
+const attempt = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: PipelineHost,
+  principal: typeof Principal.Type,
+  setup: typeof ManagedTestSetup.Type,
+  current: () => boolean,
+) {
+  const reader = host.reader(principal);
+  const history = yield* readManagedTestHistory(db, {
+    ...reader,
+    current: Effect.succeed(setup),
+    read: (input) =>
+      Effect.suspend(() =>
+        current() ? reader.read(input) : Effect.fail(denied()),
+      ),
+    authorizedHistory: (candidate, key) =>
+      current() &&
+      reader.authorizedHistory(candidate, key) === true &&
+      current(),
+  }).pipe(
+    Effect.mapError((error) =>
+      error.phase === "grant" || !current() ? denied() : unavailable(),
+    ),
+  );
+  const bytes = yield* Schema.encodeEffect(
+    Schema.fromJsonString(ManagedTestHistory),
+  )(history).pipe(Effect.mapError(unavailable));
+  return new Response(bytes, {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    },
+  });
+});
+
+// One already selected preview service. The query accepts no caller-supplied
+// registration, source, lookup key or run ID. It never schedules a job.
+const readAttempt = Effect.fn("pipeline.read")(
+  function* (db: DatabaseSync, host: PipelineHost, request: Request) {
+    const snapshot = yield* Effect.try({
+      try: () => Option.getOrThrow(binding(host.current())),
+      catch: unavailable,
+    });
+    const { policy, destination, setup } = snapshot;
+    const { origin, pin } = destination;
+    if (
+      request.signal.aborted ||
+      request.method !== "GET" ||
+      request.body !== null ||
+      request.url !== origin + "/pipeline" ||
+      setup.installationId !== destination.installationId ||
+      setup.serviceId !== destination.serviceId ||
+      !samePin(setup.registration.pin, pin) ||
+      !policy.changeScope ||
+      !sameScope(policy.changeScope, pin.scope)
+    )
+      return yield* denied();
+
+    const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
+      policy,
+    ).pipe(Effect.mapError(unavailable));
+    const verification = recoveryClock(yield* Clock.Clock, 0);
+    yield* verification.clock.currentTimeMillis;
+    const actor = yield* host
+      .verify(raw, request)
+      .pipe(
+        Effect.provideService(Clock.Clock, verification.clock),
+        Effect.mapError(denied),
+      );
+    if (
+      !actor.allowed("read") ||
+      actor.requestOrigin !== origin ||
+      actor.issuer !== policy.issuer ||
+      actor.audience !== policy.audience ||
+      !actor.changeScope ||
+      !sameScope(actor.changeScope, pin.scope)
+    )
+      return yield* denied();
+
+    const current = () => {
+      if (
+        request.signal.aborted ||
+        host.permitted(actor.principal, destination) !== true ||
+        host.canDiscloseHistory(actor.principal, destination) !== true ||
+        !Option.exists(binding(host.current()), (live) =>
+          sameBinding(snapshot, live),
+        )
+      )
+        return false;
+      const now = verification.clock.currentTimeMillisUnsafe();
+      return (
+        !request.signal.aborted &&
+        verification.validAt(actor.sessionActiveAt, now, now)
+      );
+    };
+    if (!current()) return yield* denied();
+    // Hold both data and history-dependent errors until the cancellation
+    // listener has been released and the same grant is checked again.
+    const outcome = yield* attempt(
+      db,
+      host,
+      actor.principal,
+      setup,
+      current,
+    ).pipe(Effect.exit);
+    return { outcome, current };
+  },
+  Effect.catchDefect(() => Effect.fail(unavailable())),
+);
+
+// A cancelled reader must release its own pending verifier or source work.
+// Keep the final synchronous check too, including for non-yielding lookups.
+export function readPipeline(
+  db: DatabaseSync,
+  host: PipelineHost,
+  request: Request,
+) {
+  const { signal } = request;
+  const cancelled = Effect.callback<never, PlanError>((resume) => {
+    const stop = () => resume(Effect.fail(denied()));
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", stop));
+  });
+  return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
+    Effect.flatMap(({ outcome, current }) => {
+      if (!current()) return Effect.fail(denied());
+      if (Exit.isSuccess(outcome)) return Effect.succeed(outcome.value);
+      if (Exit.hasInterrupts(outcome) || Exit.hasDies(outcome))
+        return Effect.fail(unavailable());
+      return Effect.failCause(outcome.cause);
+    }),
+    Effect.catchDefect(() => Effect.fail(denied())),
+  );
+}

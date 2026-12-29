@@ -1,0 +1,409 @@
+import { expect, test } from "bun:test";
+
+import { Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
+
+import {
+  ManagedTestHistory,
+  finishManagedTest,
+  reserveManagedTest,
+} from "../../src/hosts/managed-runs.ts";
+import { PlanError } from "../../src/preview-plan/index.ts";
+import { common, pin, primary } from "../../tests/inputs-fixture.ts";
+import { setup, trees } from "../../tests/managed-fixture.ts";
+import { database, open } from "../../tests/managed-run-fixture.ts";
+import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
+import { PipelineBinding, readPipeline } from "./managed-pipeline.ts";
+
+const origin = "https://preview.example.org";
+const url = origin + "/pipeline";
+const selected = {
+  ...setup,
+  catalog: {
+    ...setup.catalog,
+    test: { required: true, approved: [{ command: "unit", report: null }] },
+  },
+};
+const binding = {
+  destination: {
+    origin,
+    installationId: setup.installationId,
+    serviceId: setup.serviceId,
+    environment: "preview",
+    pin,
+  },
+  policy: { ...policy, changeScope: pin.scope },
+  setup: selected,
+} satisfies typeof PipelineBinding.Encoded;
+type Host = Parameters<typeof readPipeline>[1];
+const request = (token: string, address = url) =>
+  new Request(address, { headers: { "Cf-Access-Jwt-Assertion": token } });
+const decode = Schema.decodeUnknownEffect(ManagedTestHistory, {
+  onExcessProperty: "error",
+});
+
+const fixture = Effect.gen(function* () {
+  const file = yield* database;
+  const run = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const writer = yield* open(file);
+      const host = {
+        current: Effect.succeed(selected),
+        read: trees(),
+        eligible: () => true,
+      };
+      const first = yield* reserveManagedTest(writer, host);
+      if (first.status !== "reserved")
+        return yield* Effect.die("Missing reservation");
+      const { run } = first;
+      yield* finishManagedTest(writer, host, {
+        run,
+        result: {
+          key: run.key,
+          head: run.pin.revision,
+          result: "failed",
+          durationMs: 412,
+        },
+      });
+      return run;
+    }),
+  );
+  const db = yield* open(file);
+  db.exec("PRAGMA query_only=ON");
+  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  const claims = { iat: now, exp: now + 60 };
+  const signed = (id: string) => Effect.promise(() => sign(id, claims));
+  const reader = yield* signed("reader");
+  const users: string[] = [];
+  const host: Host = {
+    current: () => binding,
+    verify: trackedAccess,
+    permitted: (who, target) =>
+      (who === "user:reader" || who === "service:bot.access") &&
+      target.serviceId === binding.destination.serviceId &&
+      target.installationId === binding.destination.installationId,
+    canDiscloseHistory: (who, target) =>
+      (who === "user:reader" || who === "service:bot.access") &&
+      target.installationId === binding.destination.installationId &&
+      target.serviceId === binding.destination.serviceId,
+    reader: (who) => {
+      users.push(who);
+      return {
+        read: trees(),
+        eligible: (_, entry) =>
+          entry.action === "reuse" &&
+          entry.run.id === run.id &&
+          entry.result.durationMs === 412 &&
+          entry.result.result === "failed",
+        authorizedHistory: (_, key) => key?.fingerprint === run.key.fingerprint,
+        confirmedHistory: (_, _key, chain) =>
+          chain.run?.id === run.id &&
+          chain.previous === null &&
+          chain.result?.result === "failed",
+      };
+    },
+  };
+  return { db, now, signed, reader, users, host, run };
+});
+
+test("signed preview reader and service see the same redacted failed attempt after restart", () =>
+  Effect.gen(function* () {
+    const { db, signed, reader, host, users, run } = yield* fixture;
+    for (const token of [reader, yield* signed("")]) {
+      const response = yield* readPipeline(db, host, request(token));
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.get("Cross-Origin-Resource-Policy")).toBe(
+        "same-origin",
+      );
+      const history = yield* decode(
+        yield* Effect.promise<unknown>(() => response.json()),
+      );
+      expect<unknown>(history).toEqual({
+        installationId: setup.installationId,
+        serviceId: setup.serviceId,
+        scope: pin.scope,
+        changeId: pin.changeId,
+        version: pin.version,
+        generation: pin.generation,
+        candidateId: pin.candidateId,
+        head: pin.revision,
+        advisory: true,
+        test: {
+          runId: run.id,
+          originHead: pin.revision,
+          required: true,
+          status: "failed",
+          durationMs: 412,
+          match: "same-candidate",
+        },
+      });
+    }
+    expect(users).toEqual(["user:reader", "service:bot.access"]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an invalid assertion, wrong service, crossed scope or stale candidate cannot open the history reader", () =>
+  Effect.gen(function* () {
+    const { db, signed, reader, host, users } = yield* fixture;
+    for (const input of [
+      new Request(url),
+      request(reader + "x"),
+      request(yield* signed("owner")),
+      request(yield* signed("unknown")),
+      request(reader, url + "?run=latest"),
+      request(reader, "https://other.example.org/pipeline"),
+      new Request(url, { method: "POST" }),
+    ])
+      expect((yield* Effect.flip(readPipeline(db, host, input))).phase).toBe(
+        "grant",
+      );
+    const { destination, policy } = binding;
+    for (const patch of [
+      { destination: { ...destination, pin: { ...pin, generation: 2 } } },
+      { destination: { ...destination, installationId: "other" } },
+      { destination: { ...destination, serviceId: "other" } },
+      {
+        policy: {
+          ...policy,
+          changeScope: { ...pin.scope, projectId: "other" },
+        },
+      },
+      { policy: { ...policy, audience: "b".repeat(64) } },
+      { policy: { ...policy, grants: [] } },
+    ]) {
+      const current = () => ({ ...binding, ...patch });
+      expect(
+        (yield* Effect.flip(
+          readPipeline(db, { ...host, current }, request(reader)),
+        )).phase,
+      ).toBe("grant");
+    }
+    expect(users).toEqual([]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([
+  "expiry",
+  "rewind",
+  "abort",
+  "moved",
+  "policy",
+  "reader",
+  "supervisor",
+] as const)(
+  "a signed history read stops before disclosing a result after %s",
+  (fault) => {
+    const cancel = new AbortController();
+    return Effect.gen(function* () {
+      const { db, now, reader, host } = yield* fixture;
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(now * 1000 + 500);
+      const input = new Request(request(reader), { signal: cancel.signal });
+      let current: unknown = binding;
+      let active = true;
+      let confirmed = false;
+      const checked: Host = {
+        ...host,
+        current: () => current,
+        permitted: (who, target) => active && host.permitted(who, target),
+        reader(who) {
+          const original = host.reader(who);
+          return {
+            ...original,
+            read: (source) =>
+              original
+                .read(source)
+                .pipe(
+                  Effect.tap(() =>
+                    fault === "expiry"
+                      ? clock.setTime((now + 60) * 1000)
+                      : fault === "rewind"
+                        ? clock.setTime(now * 1000 + 499)
+                        : Effect.void,
+                  ),
+                ),
+            confirmedHistory(...args) {
+              confirmed = true;
+              if (fault === "reader") active = false;
+              if (fault === "abort") cancel.abort();
+              if (fault === "moved")
+                current = {
+                  ...binding,
+                  setup: {
+                    ...selected,
+                    execution: {
+                      ...selected.execution,
+                      policyDigest: "7".repeat(64),
+                    },
+                  },
+                };
+              if (fault === "policy")
+                current = {
+                  ...binding,
+                  policy: { ...binding.policy, members: [] },
+                };
+              return (
+                original.confirmedHistory(...args) && fault !== "supervisor"
+              );
+            },
+          };
+        },
+      };
+      const refusal = yield* Effect.flip(
+        readPipeline(db, checked, input).pipe(
+          Effect.provideService(Clock.Clock, clock),
+        ),
+      );
+      expect(refusal.phase).toBe("grant");
+      expect(confirmed).toBe(fault !== "expiry" && fault !== "rewind");
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);
+
+test("matching history requires disclosure permission even when no run exists", () =>
+  Effect.gen(function* () {
+    const { db, reader, host, run } = yield* fixture;
+    const empty = yield* open(yield* database);
+    empty.exec("PRAGMA query_only=ON");
+    const head = "f".repeat(40);
+    const candidate = { ...pin, revision: head, changeId: "C-25" };
+    const next = {
+      ...binding,
+      destination: { ...binding.destination, pin: candidate },
+      setup: {
+        ...selected,
+        catalog: { ...selected.catalog, head },
+        discovery: { ...selected.discovery, head },
+        registration: {
+          pin: candidate,
+          contributions: [common, { ...primary, revision: head }],
+        },
+      },
+    } satisfies typeof PipelineBinding.Encoded;
+    let visible = false;
+    let reads = 0;
+    const restricted: Host = {
+      ...host,
+      current: () => next,
+      canDiscloseHistory: (actor, target) =>
+        visible &&
+        host.canDiscloseHistory(actor, target) &&
+        target.pin.revision === head,
+      reader(who) {
+        reads++;
+        const source = host.reader(who);
+        return {
+          ...source,
+          eligible: (setup, entry) => visible && source.eligible(setup, entry),
+          confirmedHistory: (_, _key, chain) =>
+            chain.run === null || chain.run.id === run.id,
+        };
+      },
+    };
+    for (const journal of [empty, db])
+      expect(
+        (yield* Effect.flip(readPipeline(journal, restricted, request(reader))))
+          .phase,
+      ).toBe("grant");
+    expect(reads).toBe(0);
+    visible = true;
+    for (const journal of [empty, db]) {
+      const result = yield* readPipeline(journal, restricted, request(reader));
+      const history = yield* decode(
+        yield* Effect.promise<unknown>(() => result.json()),
+      );
+      expect(history.test).toMatchObject(
+        journal === db
+          ? {
+              status: "failed",
+              match: "matching-inputs",
+              originHead: pin.revision,
+            }
+          : { status: "held", reason: "unreserved" },
+      );
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an aborted Pipeline read interrupts and joins a pending source read", () => {
+  const cancel = new AbortController();
+  return Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    let closed = false;
+    const pending: Host = {
+      ...host,
+      reader: (who) => ({
+        ...host.reader(who),
+        read: () =>
+          Effect.callback<never>(() => {
+            cancel.abort();
+            return Effect.delay(
+              Effect.sync(() => {
+                closed = true;
+              }),
+              "10 millis",
+            );
+          }),
+      }),
+    };
+    const input = new Request(request(reader), { signal: cancel.signal });
+    const error = yield* Effect.flip(
+      readPipeline(db, pending, input).pipe(Effect.timeout("2 seconds")),
+    );
+    expect(error).toMatchObject({ phase: "grant" });
+    expect(closed).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise);
+});
+
+test.each(["result", "store", "defect", "interruption"] as const)(
+  "revoking only history disclosure at the final handoff withholds the %s",
+  (mode) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const input = request(reader);
+      let disclose = true;
+      let entered = false;
+      const signal = input.signal;
+      const remove = signal.removeEventListener.bind(signal);
+      // Listener cleanup runs as the abort race joins, after the lookup.
+      signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        remove(...args);
+        if (args[0] === "abort") disclose = false;
+      };
+      const changed: Host = {
+        ...host,
+        canDiscloseHistory: (who, destination) =>
+          disclose && host.canDiscloseHistory(who, destination),
+        reader(who) {
+          const source = host.reader(who);
+          return {
+            ...source,
+            read(input) {
+              entered = true;
+              if (mode === "interruption") return Effect.interrupt;
+              if (mode === "defect") throw new Error("private");
+              if (mode === "store")
+                return Effect.fail(PlanError.make({ phase: "store" }));
+              return source.read(input);
+            },
+          };
+        },
+      };
+      const error = yield* Effect.flip(readPipeline(db, changed, input));
+      expect(entered).toBe(true);
+      expect(disclose).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test("a reader interruption with continuing authority withholds the result as unavailable", () =>
+  Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    const halted: Host = {
+      ...host,
+      reader: (who) => ({ ...host.reader(who), read: () => Effect.interrupt }),
+    };
+    expect(
+      (yield* Effect.flip(readPipeline(db, halted, request(reader)))).phase,
+    ).toBe("store");
+  }).pipe(Effect.scoped, Effect.runPromise));
