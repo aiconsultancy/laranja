@@ -286,7 +286,8 @@ test.each(["matching", "red", "different lock"] as const)(
           runId: selected.id,
         });
       else expect((yield* Effect.flip(verify)).phase).toBe("evidence");
-      proofs.length = 0;
+      proofs.splice(proofs.indexOf(proof), 1);
+      expect(proofs).toHaveLength(changed ? 1 : 0);
       expect((yield* Effect.flip(verify)).phase).toBe("grant");
       expect(
         (yield* Effect.flip(reserveIntegratedTest(db, compare))).phase,

@@ -21,11 +21,12 @@ const failure =
   /^      <failure type="AssertionError" message="([^"]+)">AssertionError: \1&#10;      at ([A-Za-z0-9_.-]+):([1-9]\d{0,6}):[1-9]\d{0,6}&#10;<\/failure>$/;
 const invalid = () => PlanError.make({ phase: "evidence" });
 
-// Compare durations as integer microseconds, without floating-point rounding.
-function micros(text: string | undefined) {
-  if (!text || !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,6})?$/.test(text)) return;
+// Bun can emit nanosecond precision on Linux. A duration is below 10^15 ns.
+// Bound the running sum by the suite before adding another case.
+function nanos(text: string | undefined) {
+  if (!text || !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,9})?$/.test(text)) return;
   const [whole, fraction = ""] = text.split(".");
-  return Number(whole) * 1_000_000 + Number(fraction.padEnd(6, "0"));
+  return Number(whole) * 1_000_000_000 + Number(fraction.padEnd(9, "0"));
 }
 
 const comparison =
@@ -40,13 +41,13 @@ function assertion(raw: string, file: string, line: string) {
 
 function parseCase(raw: string, file: string) {
   const [, name, time, source, line, count, ending] = testCase.exec(raw) ?? [];
-  const duration = micros(time);
+  const duration = nanos(time);
   if (!name || !line || !count || source !== file || duration === undefined)
     return;
   return { name, line, duration, count: Number(count), failed: ending === ">" };
 }
 
-function cases(lines: string[], file: string) {
+function cases(lines: string[], file: string, limit: number) {
   const names = new Set<string>();
   let assertions = 0;
   let failures = 0;
@@ -57,6 +58,7 @@ function cases(lines: string[], file: string) {
     names.add(item.name);
     assertions += item.count;
     elapsed += item.duration;
+    if (elapsed > limit) return;
     if (item.failed) {
       if (
         !assertion(lines[i + 1] ?? "", file, item.line) ||
@@ -69,7 +71,7 @@ function cases(lines: string[], file: string) {
   }
   if (names.size === 0) return;
   const totals = `tests="${names.size}" assertions="${assertions}" failures="${failures}" skipped="0"`;
-  return { totals, elapsed, code: failures ? 1 : 0 };
+  return { totals, code: failures ? 1 : 0 };
 }
 
 function envelope(text: string) {
@@ -104,21 +106,18 @@ function corroborates(text: string, code: 0 | 1, durationMs: number) {
   const report = header(text);
   if (!report) return false;
   const { lines, file, overall, runTime, suiteTime } = report;
-  const total = micros(runTime);
-  const elapsed = micros(suiteTime);
+  const total = nanos(runTime);
+  const elapsed = nanos(suiteTime);
   if (
     total === undefined ||
     elapsed === undefined ||
-    total > durationMs * 1000 ||
+    total > durationMs * 1_000_000 ||
     elapsed > total
   )
     return false;
-  const result = cases(lines, file);
+  const result = cases(lines, file, elapsed);
   return (
-    result !== undefined &&
-    result.totals === overall &&
-    result.code === code &&
-    result.elapsed <= elapsed
+    result !== undefined && result.totals === overall && result.code === code
   );
 }
 
