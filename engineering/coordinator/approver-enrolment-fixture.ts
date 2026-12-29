@@ -153,6 +153,11 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     current = registration,
     writer = receipts,
   ): Host => ({
+    exclusive: writer.exclusive,
+    beginVerification: (time, control) => {
+      writer.assertBound(db, time, control.store, original);
+      return writer.beginVerification(db);
+    },
     verify: trackedAccess,
     platformPin: () => structuredClone(pin),
     current: (time, control) => {

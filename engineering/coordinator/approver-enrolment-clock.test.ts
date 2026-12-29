@@ -445,7 +445,8 @@ test("a verifier omitting its time observations cannot confirm enrolment", () =>
         verify: (raw, request) => host.verify(raw, request),
       });
       expect((yield* Effect.flip(attempt)).status).toBe(503);
-      expect(recorded(db)).toBeNull();
+      expect(() => recorded(db)).toThrow();
+      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));
 
@@ -553,3 +554,157 @@ for (const stage of [
       ),
   );
 }
+
+test("an invalid initial clock stops even an unsigned or stalled lookup before any key retrieval", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const token of ["bad", "stalled"]) {
+        for (const sample of [
+          999_999_999_999, 10_000_000_000_000, 1_900_000_000_000.5,
+        ]) {
+          using db = fresh();
+          const { clock, visitor, host, confirm, now, signIn } =
+            yield* setup(db);
+          let keys = false;
+          const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+          const verify = verifier(
+            {
+              ...trackedKeyOptions,
+              [customFetch]: (url, options) => {
+                keys = true;
+                if (token === "stalled")
+                  return execute(Effect.never, {
+                    signal: options.signal,
+                  });
+                return trackedKeyOptions[customFetch](url);
+              },
+            },
+            "tracked",
+          );
+          const valid = yield* signIn();
+          const attempt = enrolApprover(
+            { ...host, verify },
+            confirm(token === "bad" ? valid + "a" : valid),
+          ).pipe(
+            Effect.provideContext(visitor),
+            withSamples(clock, () => sample),
+          );
+          expect((yield* Effect.flip(attempt)).status).toBe(503);
+          expect(keys).toBe(false);
+          using restart = db.reopen();
+          expect(
+            restart.query("SELECT ready FROM dispatch_ready").get(),
+          ).toEqual({ ready: 0 });
+          expect(
+            restart.query("SELECT greatest FROM installation").get(),
+          ).toEqual({ greatest: now });
+          expect(restart.query("SELECT id FROM enrolment").get()).toBeNull();
+        }
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a lost verification before durable retention leaves the prior watermark unusable on restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const stage of ["key", "sampled", "advanced"]) {
+        using db = fresh();
+        const { clock, visitor, host, hostFor, confirm, now, original, at } =
+          yield* setup(db);
+        let stopped = false;
+        const stop = () => {
+          expect(db.inTransaction).toBe(false);
+          expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+            ready: 0,
+          });
+          stopped = true;
+          throw new Error("lost operator");
+        };
+        let seconds = 5;
+        const verify = verifier(
+          {
+            ...trackedKeyOptions,
+            [customFetch]: (url) => {
+              if (stage === "key") {
+                expect(db.inTransaction).toBe(false);
+                expect(
+                  db.query("SELECT ready FROM dispatch_ready").get(),
+                ).toEqual({ ready: 0 });
+                stopped = true;
+                db.close();
+                throw new Error("lost connection");
+              }
+              seconds = 95;
+              return trackedKeyOptions[customFetch](url);
+            },
+          },
+          "tracked",
+        );
+        const attempt = enrolApprover(
+          {
+            ...host,
+            verify: (policy, request, retain) =>
+              verify(policy, request, (before, after) => {
+                expect(after).toBe((now + 95) * 1000);
+                if (stage === "sampled") stop();
+                retain?.(before, after);
+                stop();
+              }),
+          },
+          confirm(),
+        ).pipe(
+          Effect.provideContext(visitor),
+          withSamples(clock, () => {
+            expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+              ready: 0,
+            });
+            return (now + seconds) * 1000;
+          }),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(stopped).toBe(true);
+        using restarted = db.reopen();
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(
+          restarted.query("SELECT greatest FROM installation").get(),
+        ).toEqual({ greatest: stage === "advanced" ? now + 95 : now });
+        const resumed = yield* handoff(restarted, original);
+        const retry = enrolApprover(
+          hostFor(restarted, undefined, resumed.receipts),
+          confirm(),
+        ).pipe(Effect.provideContext(yield* Layer.build(resumed.visitor)), at);
+        expect((yield* Effect.flip(retry)).status).toBe(503);
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a stalled inventory read releases the operator gate after thirty seconds", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, reader, visitor, host, confirm, at, run, recorded } =
+        yield* setup(db);
+      const entered = yield* Deferred.make<void>();
+      const attempt = enrolApprover(host, confirm()).pipe(
+        Effect.provideService(InstallationReader, {
+          ...reader,
+          read: () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Effect.never),
+            ),
+        }),
+        Effect.provideContext(visitor),
+        at,
+        Effect.flip,
+      );
+      const task = yield* Effect.forkChild(attempt);
+      yield* Deferred.await(entered);
+      yield* clock.adjust(30_000);
+      expect((yield* Fiber.join(task)).status).toBe(503);
+      expect(recorded(db)).toBeNull();
+      expect((yield* run()).action).toBe("EnrolApprover");
+    }).pipe(Effect.scoped),
+  ));

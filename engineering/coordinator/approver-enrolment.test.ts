@@ -97,7 +97,6 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
         recorded,
         now,
         original,
-        reader,
         visitor,
         at,
         host,
@@ -109,21 +108,20 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
       const retained = structuredClone(registration);
       const gate = yield* Deferred.make<void>();
       const arrivals = yield* Ref.make(0);
-      const together = InstallationReader.of({
-        ...reader,
-        read: (input) =>
+      const together: typeof host = {
+        ...host,
+        exclusive: (effect) =>
           Effect.gen(function* () {
             if ((yield* Ref.updateAndGet(arrivals, (n) => n + 1)) === 2)
               yield* Deferred.succeed(gate, undefined);
             yield* Deferred.await(gate);
-            return yield* reader.read(input);
+            return yield* host.exclusive(effect);
           }),
-      });
+      };
       const outcomes = yield* Effect.forEach(
         [confirm(), confirm()],
         (input) =>
-          enrolApprover(host, input).pipe(
-            Effect.provideService(InstallationReader, together),
+          enrolApprover(together, input).pipe(
             Effect.provideContext(visitor),
             at,
             Effect.match({
@@ -536,11 +534,11 @@ test("the original signed session must still be valid after inspecting the insta
         read: (input) =>
           reader
             .read(input)
-            .pipe(Effect.tap(() => clock.setTime((now + 60) * 1000))),
+            .pipe(Effect.tap(() => clock.setTime((now + 15) * 1000))),
       });
       const attempt = enrolApprover(
         host,
-        confirm(yield* signIn({ nbf: now + 5, exp: now + 60 })),
+        confirm(yield* signIn({ nbf: now + 5, exp: now + 15 })),
       ).pipe(
         Effect.provideService(InstallationReader, delayed),
         Effect.provideContext(visitor),
@@ -549,7 +547,7 @@ test("the original signed session must still be valid after inspecting the insta
       expect((yield* Effect.flip(attempt)).status).toBe(409);
       expect(recorded(db)).toBeNull();
       expect(readReady(db).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(now + 60),
+        InvitationWatermark.make(now + 15),
       );
     }).pipe(Effect.scoped),
   ));
@@ -688,7 +686,12 @@ test("quarantine during the final guard rolls back the insert and blocks recover
 test("an invalid receipt writer response leaves dispatch frozen after restart", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const mode of ["skipped", "repeated", "malformed"]) {
+      for (const mode of [
+        "skipped",
+        "repeated",
+        "malformed",
+        "false-after-pass",
+      ]) {
         using db = fresh();
         const { run } = yield* setup(db);
         const guards: boolean[] = [];
@@ -697,6 +700,10 @@ test("an invalid receipt writer response leaves dispatch frozen after restart", 
           "insertIfCurrent"
         > = {
           insertIfCurrent(_, __, guard) {
+            if (mode === "false-after-pass") {
+              guards.push(guard());
+              return false;
+            }
             if (mode === "repeated") guards.push(guard(), guard());
             return true;
           },
@@ -704,7 +711,8 @@ test("an invalid receipt writer response leaves dispatch frozen after restart", 
         if (mode === "malformed")
           Object.assign(writer, { insertIfCurrent: () => "accepted" });
         expect((yield* Effect.flip(run(undefined, writer))).status).toBe(503);
-        expect(guards).toEqual(mode === "repeated" ? [true, false] : []);
+        if (mode === "false-after-pass") expect(guards).toEqual([true]);
+        else expect(guards).toEqual(mode === "repeated" ? [true, false] : []);
         using restarted = db.reopen();
         expect(() => readReady(restarted)).toThrow();
         expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
@@ -783,7 +791,8 @@ test("a second matching journal cannot pair its insert with the original dispatc
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { hostFor, run, recorded, now, signIn, confirm } = yield* setup(db);
+      const { hostFor, original, run, recorded, now, signIn, confirm } =
+        yield* setup(db);
       using other = fresh();
       save(other, readReady(db));
       other.run("UPDATE dispatch_ready SET seeded=1");
@@ -791,6 +800,11 @@ test("a second matching journal cannot pair its insert with the original dispatc
         "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
       );
       const before = readReady(db);
+      const foreign = yield* handoff(other, original);
+      const { beginVerification } = hostFor(other, undefined, foreign.receipts);
+      expect(
+        (yield* Effect.flip(run(undefined, { beginVerification }))).status,
+      ).toBe(503);
       for (const input of [
         confirm(),
         confirm(yield* signIn({ exp: now + 5 })),

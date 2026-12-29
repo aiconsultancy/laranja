@@ -1,4 +1,4 @@
-import { Clock, DateTime, Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Result, Schema } from "effect";
 import { decodeJwt } from "jose";
 
 import { Policy, Principal } from "../../src/hosts/access.ts";
@@ -6,6 +6,7 @@ import {
   verifiedFirstOwner,
   invitationSubmissionFailure,
   InvitationTime,
+  InvitationWatermark,
   OwnerControl,
   ClaimedOwnerRecord,
   observeInvitationTime,
@@ -98,8 +99,10 @@ type Receipt = typeof EnrolmentReceipt.Type;
 
 // Before any read, current must assert the same journal owns the clock,
 // owner store and writer. Use a tracked Access verifier with bounded signing
-// key retrieval. For a verified principal and well-formed session window,
-// take both samples before journal I/O, even on a time-based denial.
+// key retrieval. Serialize enrolments through readback. Durably clear
+// dispatch readiness before verification and restore only after retaining
+// verified time or establishing a definite denial. Hold no transaction
+// over key retrieval. A lost session must leave the journal stopped.
 // The operator resolves project, policy and version independently of the
 // nomination. Fence the registration, actual installation and
 // terminal owner record under the installation lock. Every owner and
@@ -111,6 +114,16 @@ type Receipt = typeof EnrolmentReceipt.Type;
 // inserted. Throw on uncertainty. Only read back from an admitted, ready
 // installation with the same retained claim and intact clock.
 interface EnrolmentHost {
+  readonly exclusive: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
+  readonly beginVerification: (
+    time: typeof InvitationTime.Service,
+    control: typeof OwnerControl.Service,
+  ) => {
+    readonly advance: Parameters<typeof observeInvitationTime>[0];
+    readonly commit: () => void;
+  };
   readonly verify: typeof OwnerControl.Service.verify;
   readonly current: (
     time: typeof InvitationTime.Service,
@@ -164,19 +177,24 @@ function bound({ project, rules, nomination, policyVersion }: Registration) {
   );
 }
 
-// A clock fault must unwind the exclusive callback. A normal return
-// restores readiness even when the caller later translates it to a 503.
+// A clock fault must unwind the dispatch without restoring readiness.
 function milliseconds(sample: number) {
-  if (!Number.isSafeInteger(sample)) throw unavailable();
+  if (
+    !Number.isSafeInteger(sample) ||
+    !Schema.is(InvitationWatermark)(Math.floor(sample / 1000))
+  )
+    throw unavailable();
   return sample;
 }
 
-function enrolmentClock(
-  source: Clock.Clock,
-  time: typeof InvitationTime.Service,
+const verifyAccess = Effect.fnUntraced(function* (
+  host: EnrolmentHost,
+  raw: string,
+  request: Request,
 ) {
+  const source = yield* Clock.Clock;
   const tracked = recoveryClock(source, 0);
-  let first: number | undefined;
+  const samples: number[] = [];
   const clock: Clock.Clock = {
     currentTimeNanos: source.currentTimeNanos,
     currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
@@ -185,33 +203,47 @@ function enrolmentClock(
     sleep: (duration) => source.sleep(duration),
     currentTimeMillisUnsafe: () =>
       milliseconds(source.currentTimeMillisUnsafe()),
-    currentTimeMillis: tracked.clock.currentTimeMillis.pipe(
-      Effect.map((sample) => {
-        if (first === undefined) {
-          // A non-date would otherwise fail inside JOSE before verification.
-          if (Option.isNone(DateTime.make(sample))) throw unavailable();
-          first = sample;
-        }
-        return sample;
-      }),
-      Effect.catchDefect(() =>
-        Effect.sync(() =>
-          time.exclusive((advance) => {
-            // Access takes its second sample only after signed verification.
-            if (first !== undefined) observeInvitationTime(advance, first);
-            throw unavailable();
-          }),
-        ),
-      ),
-    ),
+    currentTimeMillis: Effect.map(tracked.clock.currentTimeMillis, (sample) => {
+      samples.push(milliseconds(sample));
+      return sample;
+    }),
   };
-  return { ...tracked, clock };
-}
+  // Arm before invoking the verifier. On process loss even the first
+  // observation may have seen expiry, so never restore in a finalizer.
+  const session = host.beginVerification(
+    yield* InvitationTime,
+    yield* OwnerControl,
+  );
+  let retained = false;
+  const auth = yield* host
+    .verify(raw, request, (before, after) => {
+      if (retained || samples[0] !== before || samples[1] !== after)
+        throw unavailable();
+      for (const sample of [before, after]) {
+        const observed = observeInvitationTime(session.advance, sample);
+        if (typeof observed !== "number" && observed.reason === "unavailable")
+          throw observed;
+      }
+      retained = true;
+    })
+    .pipe(Effect.provideService(Clock.Clock, clock), Effect.result);
+  // A bad signature or timed-out key lookup has no verified observations.
+  // A successful verification or a second sample requires the exact pair.
+  if (
+    retained
+      ? samples.length !== 2
+      : Result.isSuccess(auth) || samples.length > 1
+  )
+    return yield* Effect.fail(unavailable());
+  session.commit();
+  if (Result.isFailure(auth)) return yield* Effect.fail(auth.failure);
+  return { actor: auth.success, tracked: { ...tracked, clock } };
+});
 
 const confirmation = Effect.fnUntraced(function* (
   expected: Registration,
   request: Request,
-  verify: EnrolmentHost["verify"],
+  host: EnrolmentHost,
 ) {
   const control = yield* OwnerControl;
   const { nomination, rules } = expected;
@@ -236,42 +268,15 @@ const confirmation = Effect.fnUntraced(function* (
     request.headers.get("X-Laranja-Nomination") !== nomination.id
   )
     return yield* Effect.fail(refused());
-  // Access samples the operator clock before fetching the signing key.
-  // Only after verification do we retain those observations under lock.
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     rules.policy,
   ).pipe(Effect.mapError(unavailable));
-  const time = yield* InvitationTime;
-  const tracked = enrolmentClock(yield* Clock.Clock, time);
-  // Finish this single bounded signature check and retain verified time
-  // even when interrupted during key lookup. All later work is interruptible.
-  let retained = false;
-  const actor = yield* verify(
+  // Delay cancellation only through bounded verification and retention.
+  const { actor, tracked } = yield* verifyAccess(
+    host,
     raw,
     new Request(request.url, { headers: { [header]: token } }),
-    (sampled, checked) => {
-      // Never restore readiness between verification samples. Preserve
-      // either valid observation even if the other is out of range.
-      time.exclusive((advance) => {
-        const observations = [
-          observeInvitationTime(advance, sampled),
-          observeInvitationTime(advance, checked),
-        ];
-        for (const observed of observations)
-          if (typeof observed !== "number" && observed.reason === "unavailable")
-            throw observed;
-        milliseconds(sampled);
-        milliseconds(checked);
-        if (retained) throw unavailable();
-        retained = true;
-      });
-    },
-  ).pipe(
-    Effect.provideService(Clock.Clock, tracked.clock),
-    Effect.uninterruptible,
-  );
-  // Both the validation instant and the issued-at check must be retained.
-  if (!retained) return yield* Effect.fail(unavailable());
+  ).pipe(Effect.uninterruptible);
   // The coordinator's verifier grant excludes production Admins. There
   // is no release target yet and this operation cannot decide a Change.
   if (actor.principal !== nominee || !actor.allowed("register"))
@@ -319,7 +324,7 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
     const { proof, actor, tracked } = yield* confirmation(
       expected,
       request,
-      host.verify,
+      host,
     );
     const { clock } = tracked;
     // Retain a trusted observation across the asynchronous inventory read.
@@ -337,6 +342,10 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       Effect.mapError((error) =>
         error.reason === "unavailable" ? unavailable() : conflict(),
       ),
+      Effect.timeoutOrElse({
+        duration: "30 seconds",
+        orElse: () => Effect.fail(unavailable()),
+      }),
     );
     if (claim.state !== "claimed" || !sameClaim(claim, nomination.owner))
       return yield* Effect.fail(conflict());
@@ -395,7 +404,7 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
           repeated ||
           uncertain ||
           typeof applied !== "boolean" ||
-          (applied && !passed)
+          applied !== Boolean(passed)
         )
           throw unavailable();
         if (passed === null) return null;
@@ -411,5 +420,6 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       return yield* Effect.fail(unavailable());
     return receipt;
   },
+  (effect, host) => Effect.suspend(() => host.exclusive(effect)),
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );

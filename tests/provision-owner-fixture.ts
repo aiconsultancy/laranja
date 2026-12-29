@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 
-import { Clock, Effect, Layer, Option, Ref, Schema } from "effect";
+import { Clock, Effect, Layer, Option, Ref, Schema, Semaphore } from "effect";
 import { TestClock } from "effect/testing";
 
 import { sha } from "../src/hosts/build.ts";
@@ -122,23 +122,13 @@ export const handoff = Effect.fnUntraced(function* (
     return { snapshot, invitation };
   };
   const enter = () => {
-    try {
-      const { snapshot, invitation } = read();
-      return { snapshot, invitation, ...beginDispatch(db, snapshot) };
-    } catch (error) {
-      // After claim the operator can already hold verified Access samples.
-      // Failing to acquire the clock must not silently lose an expiry.
-      if (
-        original.control.invitation?.record.state === "claimed" &&
-        db.admitted()
-      )
-        quarantine(db);
-      throw error;
-    }
+    const { snapshot, invitation } = read();
+    return { snapshot, invitation, ...beginDispatch(db, snapshot) };
   };
   const reader = yield* InstallationReader.pipe(
     Effect.provide(installer.layer),
   );
+  const operatorGate = yield* Semaphore.make(1);
   let active: ReturnType<typeof enter> | undefined;
   const time = InvitationTime.of({
     exclusive(run) {
@@ -215,6 +205,23 @@ export const handoff = Effect.fnUntraced(function* (
     // A trusted operator receipt shares the active dispatch transaction
     // and its final readiness checks. Never expose this to a visitor.
     receipts: {
+      // One operator per handed-off journal. No SQLite transaction stays
+      // open across verification. A dead operator leaves readiness off.
+      exclusive: operatorGate.withPermits(1),
+      beginVerification(journal: InstallationJournal) {
+        ok(
+          db === journal &&
+            original.control.invitation?.record.state === "claimed",
+        );
+        try {
+          const { advance, commit } = enter();
+          return { advance, commit: () => commit() };
+        } catch (error) {
+          // Uncertain admission to enrolment is an operator fault.
+          if (db.admitted()) quarantine(db);
+          throw error;
+        }
+      },
       assertBound(
         journal: InstallationJournal,
         clock: typeof time,
