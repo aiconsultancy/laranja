@@ -16,6 +16,7 @@ import {
   OwnerTarget,
 } from "../../tools/owner-probe-contract.ts";
 import { deny, observationWindowMs, type Session } from "./authority.ts";
+import { Environment } from "./environment.ts";
 import {
   DispatchReceipt,
   decisionKey,
@@ -25,6 +26,7 @@ import {
 } from "./hold-contract.ts";
 import { Authority } from "./journal.ts";
 import { grant } from "./permissions.ts";
+import { validApplied } from "./view.ts";
 
 // The independent operator retains the original incident before the hold.
 // Only a checked updater readback and independent probe supply the second
@@ -145,6 +147,11 @@ const sameDispatch = Schema.toEquivalence(DispatchReceipt);
 const sameCommand = Schema.toEquivalence(Reconcile);
 const stored = Schema.decodeUnknownOption(Reconciled, strict);
 const key = "recovery:gateway-reconciliation";
+export const heldApplicationTime = "recovery:gateway-applied-at";
+const readState = Schema.decodeUnknownOption(
+  Environment.definition.state,
+  strict,
+);
 
 // Match the signed observation window, starting at independent provider
 // confirmation. The owner's response and probe must both follow it.
@@ -170,6 +177,7 @@ export function recordRecovery(
 ) {
   const { dispatch } = command.confirmation;
   const appliedAt = kv.get("appliedAt");
+  const state = readState(kv.get("state"));
   const decision = dispatch.decision;
   const approved = Schema.decodeUnknownOption(
     GatewayDecision,
@@ -188,6 +196,12 @@ export function recordRecovery(
     !sameDecision(approved.value, decision) ||
     command.incident.target.issuer !== rules.policy.issuer ||
     !Schema.is(Timestamp)(appliedAt) ||
+    appliedAt !== kv.get(heldApplicationTime) ||
+    appliedAt > hold.recordedAt ||
+    Option.isNone(state) ||
+    state.value.staticScope !== target.scope ||
+    (state.value._tag !== "idle" && state.value.scope !== target.scope) ||
+    !validApplied(kv, state.value, target) ||
     command.incident.failure.ownerAfter === null ||
     appliedAt > command.incident.failure.ownerAfter ||
     !freshConfirmation(command.confirmation, now) ||

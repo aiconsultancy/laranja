@@ -2,6 +2,7 @@ import type { Fetcher } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
+import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
@@ -18,6 +19,7 @@ import {
 } from "./hold-contract.ts";
 import {
   canonicalControl,
+  heldApplicationTime,
   recordRecovery,
   verifyConfirmation,
 } from "./hold-reconcile.ts";
@@ -358,10 +360,20 @@ const handleRecovery = Effect.fnUntraced(function* (
       kv.get(dispatchKey) !== undefined
     )
       return deny(409);
+    const appliedAt = kv.get("appliedAt");
+    if (
+      !Schema.is(Timestamp)(appliedAt) ||
+      appliedAt > recordedAt ||
+      kv.get(heldApplicationTime) !== undefined
+    )
+      return deny(409);
+    // Keep this coordinator-only checkpoint outside the signed wire format.
+    kv.put(heldApplicationTime, appliedAt);
     const record = HoldRecord.make({ order, actor, authority, recordedAt });
     kv.put(recoveryHoldKey, record);
     const result = read(kv.get(recoveryHoldKey));
     if (
+      kv.get(heldApplicationTime) !== appliedAt ||
       Option.isNone(result) ||
       !Schema.toEquivalence(HoldRecord)(record, result.value)
     )

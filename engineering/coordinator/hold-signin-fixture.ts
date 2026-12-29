@@ -169,12 +169,18 @@ export const ownerLockout = Effect.fnUntraced(function* (
     nextAction: "verify-recovery",
   });
 
-  const reconcileWriter = yield* retainIncident(host, target.scope, rules, {
-    target: incident.target,
-    promotion,
-    failure,
-    plan: incident.planBytes.toString("utf8"),
-  });
+  const reconcileWriter = yield* retainIncident(
+    host,
+    target.scope,
+    { ...rules, policy: { ...rules.policy, changeScope: gatewayProject } },
+    state,
+    {
+      target: incident.target,
+      promotion,
+      failure,
+      plan: incident.planBytes.toString("utf8"),
+    },
+  );
   return Effect.fnUntraced(function* (saved: typeof DispatchReceipt.Type) {
     const { approval, deployment } = saved.decision.hold.order;
     expect({ approval, deployment }).toEqual({

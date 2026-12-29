@@ -3,9 +3,11 @@ import { expect } from "bun:test";
 import { DateTime, Effect, Option, Schema } from "effect";
 
 import type { Target } from "./delivery.ts";
+import type { Environment } from "./environment.ts";
 import { decisionKey, dispatchKey } from "./hold-contract.ts";
 import {
   Confirmation,
+  heldApplicationTime,
   Reconcile,
   Reconciled,
   recordRecovery,
@@ -28,6 +30,7 @@ export const retainIncident = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   scope: typeof Target.Type.scope,
   policy: typeof Rules.Encoded,
+  state: typeof Environment.definition.state.Type,
   original: unknown,
 ) {
   const keep = Effect.fnUntraced(function* (name: string, body: string) {
@@ -196,7 +199,11 @@ export const retainIncident = Effect.fnUntraced(function* (
       return result.record;
     });
     const first = yield* check("recorded");
-    checkTransaction(first, yield* Schema.decodeEffect(Rules)(policy, strict));
+    checkTransaction(
+      first,
+      yield* Schema.decodeEffect(Rules)(policy, strict),
+      state,
+    );
     return Effect.fnUntraced(function* () {
       expect(yield* check("replay")).toEqual(first);
       expect((yield* submit(body, reviewer)).status).toBe(403);
@@ -209,11 +216,14 @@ export const retainIncident = Effect.fnUntraced(function* (
 function checkTransaction(
   { command, authority, appliedAt, recordedAt }: typeof Reconciled.Type,
   rules: typeof Rules.Type,
+  state: typeof Environment.definition.state.Type,
 ) {
   const { dispatch, ownerAfter } = command.confirmation;
   const { decision } = dispatch;
   const saved = new Map<string, unknown>([
     ["appliedAt", appliedAt],
+    [heldApplicationTime, appliedAt],
+    ["state", state],
     [decisionKey, decision],
     [dispatchKey, dispatch],
   ]);
@@ -236,7 +246,17 @@ function checkTransaction(
   saved.set(decisionKey, decision);
   saved.set("appliedAt", recordedAt);
   expect(record(recordedAt)).toBe(409);
+  saved.set("appliedAt", appliedAt - 1);
+  expect(record(recordedAt)).toBe(409);
   saved.set("appliedAt", appliedAt);
+  saved.delete(heldApplicationTime);
+  expect(record(recordedAt)).toBe(409);
+  saved.set(heldApplicationTime, appliedAt);
+  saved.set("state", { ...state, live: "a".repeat(64) });
+  expect(record(recordedAt)).toBe(409);
+  saved.set("state", { ...state, liveEvidence: "b".repeat(64) });
+  expect(record(recordedAt)).toBe(409);
+  saved.set("state", state);
   expect(
     record(recordedAt, {
       authority,
