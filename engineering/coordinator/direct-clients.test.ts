@@ -151,7 +151,7 @@ test(
         if (!response.ok) {
           const text = yield* Effect.promise(() => response.clone().text());
           if (path === "/p/environment") {
-            expect(text).not.toContain(target.plan.release);
+            expect(text).not.toContain(target.plan.release.slice(0, 12));
             expect(text).not.toContain(target.plan.id);
           } else expect(text).toBe("");
         }
@@ -345,10 +345,13 @@ test(
       const reader = yield* keys.token("user:owner", {
         exp: Math.floor(grant.expires / 1000) + 60,
       });
-      const advance = Effect.fnUntraced(function* (at: number) {
+      const advance = Effect.fnUntraced(function* (
+        at: number,
+        when: "late" | "late-return" = "late",
+      ) {
         const response = yield* runtime.request(
           scope,
-          new Request("https://fixture.invalid/late", {
+          new Request("https://fixture.invalid/" + when, {
             method: "POST",
             body: String(at),
           }),
@@ -373,7 +376,9 @@ test(
         "Health unknown",
       );
       expect(yield* snapshot).toBe(stale);
-      yield* advance(grant.expires);
+      // Admit with 1 ms remaining and expire only when delivering the
+      // prepared response. Keep admission fixed for the proof faults too.
+      yield* advance(grant.expires, "late-return");
       const stopped = yield* snapshot;
       expect((yield* call(reader, "/p/environment")).status).toBe(403);
       expect((yield* call(reader, "/p/project", query)).status).toBe(403);
@@ -437,11 +442,14 @@ test(
         },
       });
       expect(yield* snapshot).toBe(stopped);
-      expect(namespace.calls).toEqual(Array<string>(23).fill(scope));
+      // Even the missing-manifest error is private at the return boundary.
+      expect((yield* call(reader, "/p/project", query)).status).toBe(403);
+      expect(yield* snapshot).toBe(stopped);
+      expect(namespace.calls).toEqual(Array<string>(24).fill(scope));
       expect(namespace.lookups).toEqual(namespace.calls);
-      expect(namespace.responses).toHaveLength(22);
-      expect(namespace.responses.slice(-6)).toEqual([
-        200, 503, 200, 503, 503, 503,
+      expect(namespace.responses).toHaveLength(23);
+      expect(namespace.responses.slice(-7)).toEqual([
+        200, 503, 200, 503, 503, 503, 403,
       ]);
       expect(fallback).toBe(false);
     }),
