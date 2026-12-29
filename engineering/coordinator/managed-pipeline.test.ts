@@ -789,11 +789,26 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(reader, rpc, revoked)).toBe(403);
     expect(eligible).toBe(false);
     eligible = true;
+    const unavailable = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      return (
+        access && {
+          ...access,
+          read: Effect.fail(new Response("private", { status: 503 })),
+        }
+      );
+    });
+    expect(yield* post(reader, rpc, unavailable)).toBe(403);
+    let checked = false;
     transport = gateway(trackedAccess, undefined, (...args) => {
       const access = selected(...args);
       if (!access) return;
       return {
         ...access,
+        current: () => {
+          if (!eligible) checked = true;
+          return access.current();
+        },
         read: access.read.pipe(
           Effect.flatMap(() => {
             eligible = false;
@@ -804,6 +819,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     });
     expect((yield* Effect.flip(cli)).phase).toBe("access");
     expect(eligible).toBe(false);
+    expect(checked).toBe(true);
     expect(lines).toHaveLength(1);
     eligible = true;
     transport = app;
@@ -850,7 +866,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(lines).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["authorization", "project", "mcp"] as const)(
+test.each(["authorization", "project", "mcp", "unscoped"] as const)(
   "abort before dispatch joins %s cleanup",
   (phase) => {
     const controller = new AbortController();
@@ -862,6 +878,7 @@ test.each(["authorization", "project", "mcp"] as const)(
           Schema.fromJsonString(Schema.Unknown),
         )(binding.policy),
       };
+      if (phase === "unscoped") env.ACCESS_POLICY = site().env.ACCESS_POLICY;
       let closed = false;
       const stalled = Effect.callback<never>(() => {
         controller.abort();
@@ -878,7 +895,9 @@ test.each(["authorization", "project", "mcp"] as const)(
         pipelineReader(db, host),
       );
       const input = new Request(
-        origin + "/p/" + (phase === "mcp" ? "mcp" : "project"),
+        origin +
+          "/p/" +
+          (phase === "mcp" || phase === "unscoped" ? "mcp" : "project"),
         {
           method: "POST",
           signal: controller.signal,

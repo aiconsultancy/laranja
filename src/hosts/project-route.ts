@@ -106,6 +106,7 @@ export function withPipeline(
   },
 ) {
   let selected: ReturnType<PipelineReader>;
+  let failed = false;
   const unchanged = () =>
     policy === currentPolicy() &&
     assertion === request.headers.get("Cf-Access-Jwt-Assertion") &&
@@ -125,7 +126,13 @@ export function withPipeline(
         verification.clock,
         unchanged,
       );
-      return selected?.read;
+      return selected?.read.pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            failed = true;
+          }),
+        ),
+      );
     } catch {
       return;
     }
@@ -135,7 +142,9 @@ export function withPipeline(
     deliver: (response: Response) => {
       if (!selected) return response;
       try {
-        return selected.current() && unchanged() ? response : error(403);
+        return selected.current() && unchanged() && !failed
+          ? response
+          : error(403);
       } catch {
         return error(403);
       }

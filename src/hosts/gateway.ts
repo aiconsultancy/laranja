@@ -718,6 +718,7 @@ export function gatewayHandler(
         ? undefined
         : { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
       actor.changeScope ? project : undefined,
+      Boolean(preview),
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -910,11 +911,15 @@ export function gatewayHandler(
       );
       const response =
         path === "/p/mcp"
-          ? yield* mcpRequest(request, env, actor, environment, project)
-          : yield* projectRoute(path, request, project).pipe(
-              Effect.mapError(deliver),
-            );
-      return deliver(response);
+          ? mcpRequest(request, env, actor, environment, project)
+          : projectRoute(path, request, project);
+      return deliver(
+        yield* response.pipe(
+          Effect.mapError((e) =>
+            deliver(e instanceof Response ? e : error(503)),
+          ),
+        ),
+      );
     }
     if (path === "/p/" && request.method === "POST")
       return yield* submitSite(request, env, actor, environment);

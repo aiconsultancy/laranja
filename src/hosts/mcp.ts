@@ -198,8 +198,8 @@ function validate(request: Request, origin: string) {
   if (requested !== null && requested !== version) return reject(400);
   return undefined;
 }
-const projectInput = (request: Request, project?: ProjectSession) =>
-  beforeDispatch(request, Boolean(project?.pipeline), readBody(request.body));
+const projectInput = (request: Request, local: boolean) =>
+  beforeDispatch(request, local, readBody(request.body));
 const readBody = Effect.fn("mcp.body")(function* (
   body: ReadableStream<Uint8Array> | null,
 ) {
@@ -446,17 +446,18 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   active: Effect.Effect<typeof Recent.Type, E>,
   runner?: Runner,
   publish?: Publisher,
-  ...[handover, change, release, project]: [
+  ...[handover, change, release, project, local]: [
     handover?: Effect.Effect<typeof Handover.Type, F>,
     change?: ChangeCall,
     release?: ApplicationRelease,
     project?: ProjectSession,
+    local?: boolean,
   ]
 ) {
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;
-  const body = yield* projectInput(request, project);
+  const body = yield* projectInput(request, Boolean(local));
   const reply = (value: unknown) => Response.json(value, { headers });
   const decoded = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
     body,
