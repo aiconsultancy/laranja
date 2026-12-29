@@ -107,12 +107,37 @@ const bundle = Effect.fnUntraced(function* (entry: string) {
 
 export const holdFaults = [
   "untimed-hold",
+  "missing-live-hold",
   "invalid-hold",
   "future-hold",
   "stray-hold",
   "readback-hold",
 ] as const;
-export type HoldFault = (typeof holdFaults)[number];
+export const admissionFaults = [
+  "early incident",
+  "later application",
+  "later null",
+  "inconsistent live",
+  "inconsistent evidence",
+  "inconsistent executing",
+  "inconsistent failed",
+  "missing journal",
+  "untimed observation",
+  "contradictory time",
+  "early cancellation",
+  "orphan successor",
+  "orphan reconciliation",
+  "orphan rollback",
+  "orphan refresh",
+  "still future",
+  "orphan before approval",
+  "noninitial writer",
+  "orphan import",
+  "stray reconciliation",
+] as const;
+export type HoldFault =
+  | (typeof holdFaults)[number]
+  | (typeof admissionFaults)[number];
 
 type Profile =
   | "direct"
@@ -126,7 +151,7 @@ type Profile =
   | "origin";
 
 export const holdFault = (profile?: string) =>
-  holdFaults.find((fault) => profile === fault);
+  [...holdFaults, ...admissionFaults].find((fault) => profile === fault);
 
 function hostEntry(trusted: boolean, profile?: Profile) {
   if (profile === "direct") return "./direct-admission-fixture.ts";

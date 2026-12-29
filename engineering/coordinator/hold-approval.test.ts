@@ -1,19 +1,25 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 
 import {
   Cause,
   Clock,
+  DateTime,
   Deferred,
   Duration,
   Effect,
   Exit,
   Fiber,
+  Option,
   Schema,
 } from "effect";
 import { TestClock } from "effect/testing";
 
 import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
+import { hash } from "../../src/hosts/import-site.ts";
+import { Update } from "../../src/hosts/platform-receipts.ts";
+import { Generation } from "../../src/release/index.ts";
 import {
   type candidate,
   standardPair,
@@ -23,17 +29,30 @@ import {
   lostRollbackReply,
   operatorDirectory,
 } from "../../tests/gateway-lockout-fixture.ts";
+import { lockoutTarget } from "../../tests/lockout-probe-fixture.ts";
+import {
+  OwnerTarget,
+  targetFingerprint,
+} from "../../tools/owner-probe-contract.ts";
+import { Target } from "./delivery.ts";
 import { Scope } from "./environment.ts";
 import {
   DispatchReceipt,
   GatewayDecision,
   HoldRecord,
 } from "./hold-contract.ts";
+import { GatewayEvidence } from "./hold-gateway.ts";
+import { RetainedIncident } from "./hold-reconcile.ts";
 import { ownerLockout } from "./hold-signin-fixture.ts";
 import { identities } from "./identity-fixture.ts";
 import { executablePair, gatewayKeys } from "./lockout-runtime-fixture.ts";
 import type { Rules } from "./permissions.ts";
-import { holdFault, holdFaults, withRuntime } from "./runtime.ts";
+import {
+  admissionFaults,
+  holdFault,
+  holdFaults,
+  withRuntime,
+} from "./runtime.ts";
 import {
   access,
   human,
@@ -48,6 +67,61 @@ const backup = "user:backup";
 const scope = Scope.make("studio/welcome/production");
 const bind = (bundle: typeof candidate.bundle) =>
   bundle.bindings.find((item) => item.name === "ENVIRONMENT_SCOPE")?.text;
+
+// The dispatch-only profiles use a synthetic denial. The interrupted
+// switch exercises the actual gateway and the independent owner probe.
+const denial = Effect.fnUntraced(function* (
+  { plan, promotion, observedAt }: typeof GatewayEvidence.Type,
+  issuer: string,
+  ownerAfter: number = observedAt - 1,
+) {
+  const update = yield* Schema.decodeEffect(Schema.fromJsonString(Update))(
+    plan,
+  );
+  const target = yield* Schema.decodeEffect(OwnerTarget)({
+    ...lockoutTarget,
+    issuer,
+  });
+  const pass = (status: number | null) => ({
+    status,
+    verdict: "pass" as const,
+    reason: null,
+  });
+  const retained = yield* Schema.decodeEffect(RetainedIncident)({
+    target,
+    promotion,
+    plan,
+    failure: {
+      advisory: true,
+      observedAt: DateTime.make(observedAt).pipe(
+        Option.getOrThrow,
+        DateTime.formatIso,
+      ),
+      ownerAfter,
+      targetFingerprint: targetFingerprint({
+        ...target,
+        version: promotion.version,
+        digest: update.manifest.moduleDigest,
+      }),
+      outcome: "failed",
+      checks: {
+        publicHttp: pass(200),
+        protectedRoute: pass(302),
+        servedVersion: pass(200),
+        moduleDigest: pass(null),
+        ownerSignIn: {
+          status: 403,
+          verdict: "fail",
+          reason: "gateway-denied",
+          method: "manual-browser",
+        },
+      },
+    },
+  });
+  return yield* Schema.encodeEffect(Schema.fromJsonString(RetainedIncident))(
+    retained,
+  );
+});
 
 function matchesDecision(
   saved: typeof DispatchReceipt.Type,
@@ -95,15 +169,26 @@ const unconfirmed = Effect.fnUntraced(function* (
 test.each([
   "approved",
   "approved late",
+  "prior observation",
+  "prior reconciliation",
   "withdrawn",
   "expired",
   "lost dispatch",
+  "unwitnessed gateway",
+  "stale gateway",
+  "unwitnessed incident",
+  "missing incident",
+  "missing gateway",
+  "incident proof replaced",
+  "gateway proof replaced",
   "lost provider reply",
   ...holdFaults,
+  ...admissionFaults,
   "interrupted",
   "wrong mutation",
   "permit expired",
   "deployment drift",
+  "version drift",
   "clock moved backwards",
   "coordinator clock regressed",
   "order expired",
@@ -119,7 +204,11 @@ test.each([
   (mode) =>
     Effect.gen(function* () {
       const fault = holdFault(mode);
-      const interrupted = mode === "lost provider reply" || fault !== undefined;
+      const interrupted =
+        mode === "early cancellation" ||
+        mode === "orphan successor" ||
+        mode === "lost provider reply" ||
+        holdFaults.some((profile) => profile === mode);
       const keys = interrupted ? yield* gatewayKeys : yield* identities();
       const directory = yield* operatorDirectory;
       const pair = interrupted ? yield* executablePair : standardPair;
@@ -184,6 +273,45 @@ test.each([
                   ...(dispatchIat && id === human ? { iat: dispatchIat } : {}),
                 }),
             };
+            const previous =
+              mode === "prior observation" || mode === "prior reconciliation";
+            if (previous) {
+              const first = yield* access(
+                host,
+                signed,
+                Generation.make(0),
+                Target.fields.operation.make("initial"),
+                scope,
+              );
+              yield* first.approve;
+              yield* first.accepted(runner, "Start", "executing");
+              expect(yield* first.status(runner, "Deliver")).toBe(200);
+              const applied = Target.make({
+                ...first.target,
+                generation: Target.fields.generation.make(1),
+              });
+              const reconcile = first.recovery(human, "Reconcile", applied);
+              if (mode === "prior reconciliation")
+                expect((yield* reconcile).status).toBe(200);
+              yield* first.put(scope + "/observation", {
+                target: applied,
+                observer,
+                observedAt: yield* Clock.currentTimeMillis,
+                healthy: true,
+              });
+              if (mode === "prior observation") {
+                yield* Effect.sleep("10 millis");
+                expect((yield* reconcile).status).toBe(200);
+              }
+              // Reconcile after sampling is valid with the original appliedAt.
+              expect(
+                (yield* first.post(observer, {
+                  action: "Observe",
+                  target: applied,
+                })).status,
+              ).toBe(200);
+              yield* host.restart;
+            }
             const {
               rules,
               configure,
@@ -193,7 +321,13 @@ test.each([
               accepted,
               approve,
               target,
-            } = yield* access(host, signed, undefined, undefined, scope);
+            } = yield* access(
+              host,
+              signed,
+              Generation.make(previous ? 1 : 0),
+              undefined,
+              scope,
+            );
             const backupExpires =
               mode === "expired"
                 ? now - 1
@@ -220,7 +354,7 @@ test.each([
                 { principal: backup, expires: backupExpires },
               ],
             };
-            // Single trusted control writer. Freeze all three records before
+            // Single trusted control writer. Freeze the records before
             // dispatch, retaining the fence even on a lost response.
             let frozen = false;
             const edit = (key: string, value: unknown) =>
@@ -234,14 +368,21 @@ test.each([
             yield* accepted(runner, "Start", "executing");
             expect(yield* status(runner, "Deliver")).toBe(200);
             const live = { ...target, generation: target.generation + 1 };
-            if (lost) {
+            if (
+              lost ||
+              mode === "inconsistent live" ||
+              mode === "untimed observation" ||
+              mode === "contradictory time" ||
+              mode === "inconsistent failed" ||
+              mode === "inconsistent evidence"
+            ) {
               expect(yield* status(runner, "Deliver")).toBe(200);
               expect(yield* status(agent, "Request")).toBe(200);
               yield* put(scope + "/observation", {
                 target: live,
                 observer,
                 observedAt: yield* Clock.currentTimeMillis,
-                healthy: true,
+                healthy: mode !== "inconsistent failed",
               });
               expect(
                 (yield* post(observer, { action: "Observe", target: live }))
@@ -266,10 +407,62 @@ test.each([
               control.head(scope + "/rules"),
             );
             if (!policy) return yield* Effect.die("Missing control policy");
+            // Leave room for the synthetic owner check one millisecond before the observation.
+            if (!recovery) yield* Effect.sleep("10 millis");
+            const deployments = provider.activeHistory();
+            const evidence = yield* Schema.decodeUnknownEffect(GatewayEvidence)(
+              {
+                installation: pair.installationReceipt,
+                plan: readFileSync(plan, "utf8"),
+                promotion,
+                deployments,
+                observedAt:
+                  (yield* Clock.currentTimeMillis) -
+                  (mode === "stale gateway" ? 30_001 : 0),
+              },
+              { onExcessProperty: "error" },
+            );
+            const bytes = yield* Schema.encodeEffect(
+              Schema.fromJsonString(GatewayEvidence),
+            )(evidence);
+            const publish = Effect.fnUntraced(function* (
+              name: "gateway" | "incident",
+              text: string,
+            ) {
+              if (mode !== "missing " + name) {
+                const saved = yield* Effect.promise(() =>
+                  control.put(scope + "/recovery-" + name, text, {
+                    onlyIf: { etagDoesNotMatch: "*" },
+                  }),
+                );
+                expect(saved).not.toBeNull();
+              }
+              return hash(text);
+            });
+            const gatewayEvidence = yield* publish("gateway", bytes);
+            const incidentEvidence =
+              recovery?.incidentEvidence ??
+              (yield* publish(
+                "incident",
+                yield* denial(
+                  mode === "stale gateway"
+                    ? {
+                        ...evidence,
+                        observedAt: GatewayEvidence.fields.observedAt.make(
+                          yield* Clock.currentTimeMillis,
+                        ),
+                      }
+                    : evidence,
+                  keys.issuer,
+                  mode === "early incident" ? now - 1 : undefined,
+                ),
+              ));
             const order = {
               target: live,
               deployment: promotion.deployment,
               approval: promotion.approval,
+              ...(mode === "unwitnessed gateway" ? {} : { gatewayEvidence }),
+              ...(mode === "unwitnessed incident" ? {} : { incidentEvidence }),
               operator: human,
               policyVersion: policy.version,
               expires: mode === "order expired" ? shortExpiry : now + 300_000,
@@ -277,7 +470,10 @@ test.each([
             expect(yield* edit("recovery-hold", order)).toBe(true);
             const first = yield* post(human, order, scope, undefined, "/_hold");
             expect(first.status).toBe(200);
-            if (fault && fault !== "readback-hold")
+            if (
+              holdFaults.some((profile) => profile === mode) &&
+              fault !== "readback-hold"
+            )
               expect(first.headers.get("X-Test-Checkpoint")).toBe("null");
             const hold = yield* Schema.decodeUnknownEffect(HoldRecord)(
               yield* Effect.promise<unknown>(() => first.json()),
@@ -308,9 +504,57 @@ test.each([
             };
             yield* stage(wrong);
             expect((yield* confirm(backup, wrong)).status).toBe(403);
+            const otherIncident = {
+              ...decision,
+              hold: {
+                ...hold,
+                order: { ...order, incidentEvidence: "e".repeat(64) },
+              },
+            };
+            yield* stage(otherIncident);
+            expect((yield* confirm(backup, otherIncident)).status).toBe(403);
             yield* stage(decision);
             expect((yield* confirm(alternate)).status).toBe(403);
             expect((yield* confirm(backup, wrong)).status).toBe(403);
+            if (
+              mode === "prior observation" ||
+              mode === "early incident" ||
+              mode === "untimed observation" ||
+              mode === "contradictory time" ||
+              mode === "early cancellation" ||
+              mode === "orphan successor" ||
+              mode === "orphan reconciliation" ||
+              mode === "orphan rollback" ||
+              mode === "orphan refresh" ||
+              mode === "still future" ||
+              mode === "orphan before approval" ||
+              mode === "noninitial writer" ||
+              mode === "orphan import" ||
+              mode === "unwitnessed gateway" ||
+              mode === "stale gateway" ||
+              mode === "unwitnessed incident" ||
+              mode === "missing incident" ||
+              mode === "missing gateway"
+            ) {
+              const code =
+                mode === "missing incident" || mode === "missing gateway"
+                  ? 403
+                  : 409;
+              const refused = Effect.fnUntraced(function* () {
+                const reply = yield* confirm(backup);
+                expect(reply.status).toBe(code);
+                if (fault) {
+                  expect(reply.headers.get("X-Test-Approval")).toBe("empty");
+                  expect(reply.headers.get("X-Test-Dispatch")).toBe("empty");
+                }
+              });
+              yield* refused();
+              yield* host.restart;
+              yield* refused();
+              expect(yield* status(agent, "Request")).toBe(409);
+              expect(provider.requests).toEqual([]);
+              return;
+            }
             const revoke = edit("rules", { ...staffed, revoked: [human] });
             if (mode === "withdrawn") expect(yield* revoke).toBe(true);
             frozen = true;
@@ -367,6 +611,63 @@ test.each([
             };
             const start = (who: string, body: unknown = dispatch) =>
               post(who, body, scope, undefined, "/_dispatch-recovery");
+            if (
+              mode === "later application" ||
+              mode === "later null" ||
+              mode === "inconsistent live" ||
+              mode === "inconsistent evidence" ||
+              mode === "inconsistent executing" ||
+              mode === "inconsistent failed" ||
+              mode === "missing journal" ||
+              mode === "stray reconciliation"
+            ) {
+              const refused = Effect.fnUntraced(function* () {
+                const reply = yield* start(human);
+                expect(reply.status).toBe(409);
+                expect(reply.headers.get("X-Test-Dispatch")).toBe("empty");
+              });
+              yield* refused();
+              yield* host.restart;
+              yield* refused();
+              expect(yield* status(agent, "Request")).toBe(409);
+              expect(provider.requests).toEqual([]);
+              return;
+            }
+            if (
+              mode === "gateway proof replaced" ||
+              mode === "incident proof replaced"
+            ) {
+              // Bypass the operator fence, keeping the replacement canonical.
+              const reopened = yield* host.control;
+              const changed = GatewayEvidence.make({
+                ...evidence,
+                observedAt: GatewayEvidence.fields.observedAt.make(
+                  evidence.observedAt - 1,
+                ),
+              });
+              if (mode === "gateway proof replaced") {
+                const other = yield* Schema.encodeEffect(
+                  Schema.fromJsonString(GatewayEvidence),
+                )(changed);
+                yield* Effect.promise(() =>
+                  reopened.put(scope + "/recovery-gateway", other),
+                );
+              } else {
+                const other = yield* denial(changed, keys.issuer);
+                yield* Effect.promise(() =>
+                  reopened.put(scope + "/recovery-incident", other),
+                );
+              }
+              expect((yield* start(human)).status).toBe(409);
+              yield* host.restart;
+              expect((yield* start(human)).status).toBe(409);
+              expect(yield* status(agent, "Request")).toBe(409);
+              expect(provider.requests).toEqual([]);
+              return;
+            }
+            expect(
+              (yield* start(human, { ...dispatch, generation: 2 })).status,
+            ).toBe(403);
             expect((yield* start(backup)).status).toBe(403);
             expect((yield* start(alternate)).status).toBe(403);
             expect(
@@ -411,6 +712,7 @@ test.each([
             const switchFault =
               mode === "permit expired" ||
               mode === "deployment drift" ||
+              mode === "version drift" ||
               mode === "clock moved backwards";
             const boundary =
               switchFault || mode === "approved late"
@@ -434,7 +736,19 @@ test.each([
                     onExcessProperty: "error",
                   });
                   if (
-                    !matchesDecision(saved, acceptedDecision, staffed.expiries)
+                    !matchesDecision(
+                      saved,
+                      acceptedDecision,
+                      staffed.expiries,
+                    ) ||
+                    saved.gateway.retained.generation !== 0 ||
+                    saved.gateway.retained.deployment !==
+                      pair.installationReceipt.deployment.id ||
+                    saved.gateway.base.generation !== 1 ||
+                    saved.gateway.base.deployment !== promotion.deployment ||
+                    saved.gateway.base.version !== candidate.version ||
+                    saved.gateway.generation !== 2 ||
+                    saved.gateway.retained.version !== retained.version
                   )
                     return () => false;
                   if (mode === "interrupted") {
@@ -451,6 +765,17 @@ test.each([
                       ],
                     });
                   }
+                  if (mode === "version drift") {
+                    // Same ID but a contradictory provider version.
+                    const active = history[0];
+                    if (!active) return yield* Effect.die("Missing promotion");
+                    history[0] = {
+                      ...active,
+                      versions: [
+                        { version_id: retained.version, percentage: 100 },
+                      ],
+                    };
+                  }
                   if (boundary) {
                     let sendAt = saved.recordedAt;
                     if (mode === "clock moved backwards") sendAt--;
@@ -461,6 +786,10 @@ test.each([
                     const sendAt = clock.currentTimeMillisUnsafe();
                     const allowed =
                       frozen &&
+                      isDeepStrictEqual(
+                        provider.activeHistory(),
+                        deployments,
+                      ) &&
                       active === pinned.deployment &&
                       saved.recordedAt <= sendAt &&
                       sendAt < saved.expires;
@@ -485,7 +814,7 @@ test.each([
               expect(allowed).toBe(true);
               expect(provider.mutations).toEqual([expectedMutation]);
               expect(provider.activeVersion()).toBe(retained.version);
-              const restartAndCheckHold = yield* recovery(saved);
+              const restartAndCheckHold = yield* recovery.recover(saved);
               expect(yield* status(runner, "Deliver")).toBe(409);
               yield* restartAndCheckHold();
               expect((yield* start(human)).status).toBe(409);
@@ -512,7 +841,11 @@ test.each([
               expect(provider.unexpected).toEqual([]);
               return;
             }
-            if (mode !== "approved" && mode !== "approved late") {
+            if (
+              mode !== "approved" &&
+              mode !== "approved late" &&
+              mode !== "prior reconciliation"
+            ) {
               if (mode === "interrupted") {
                 const attempt = yield* Effect.forkChild(rollback);
                 const signal = yield* Deferred.await(waiting);
@@ -539,9 +872,9 @@ test.each([
                   expect(sendAt).toBe(saved.expires);
                 } else {
                   expect(sendAt).toBe(
-                    mode === "deployment drift"
-                      ? saved.recordedAt
-                      : saved.recordedAt - 1,
+                    mode === "clock moved backwards"
+                      ? saved.recordedAt - 1
+                      : saved.recordedAt,
                   );
                   expect(sendAt).toBeLessThan(saved.expires);
                 }
@@ -560,7 +893,9 @@ test.each([
                 provider.requests.filter((r) => r.method === "POST"),
               ).toHaveLength(1);
               expect(provider.mutations).toEqual([]);
-              expect(provider.activeVersion()).toBe(candidate.version);
+              expect(provider.activeVersion()).toBe(
+                mode === "version drift" ? retained.version : candidate.version,
+              );
               expect(provider.unexpected).toEqual([]);
               expect(yield* status(agent, "Request")).toBe(409);
               return;

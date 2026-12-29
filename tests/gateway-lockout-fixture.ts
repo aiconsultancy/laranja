@@ -47,6 +47,17 @@ export function gatewayPair(recoveryModule: string, candidateModule: string) {
     { version_id: version, percentage: 100 },
   ];
   const previous = { id: priorDeployment, versions: traffic(priorVersion) };
+  // Retained at installation, independently of any later history listing.
+  const installationReceipt = {
+    kind: "FreshGatewayInstallation",
+    scope: "studio/welcome/production",
+    account,
+    worker,
+    name,
+    bucket,
+    deployment: structuredClone(previous),
+    digest: sha(recoveryModule),
+  };
   const plan = Schema.decodeUnknownSync(Update)({
     account,
     worker,
@@ -155,6 +166,7 @@ export function gatewayPair(recoveryModule: string, candidateModule: string) {
   }
 
   return {
+    installationReceipt,
     promotionHistory,
     rollbackHistory,
     expectedReceipt,
@@ -280,6 +292,7 @@ export function gatewayProvider({
     mutations,
     unexpected,
     lastDeploymentRead: () => structuredClone(readback),
+    activeHistory: () => structuredClone(deployments),
     activeVersion: () => deployments[0]?.versions[0]?.version_id,
     activeBundle: () => {
       const current = deployments[0]?.versions;

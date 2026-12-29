@@ -9,10 +9,7 @@ import {
   EnvironmentInput,
   EnvironmentView,
 } from "../../src/hosts/environment-contract.ts";
-import {
-  deploymentHistory,
-  SwitchReceipt,
-} from "../../src/hosts/gateway-update-history.ts";
+import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
 import { Version } from "../../src/hosts/gateway-version.ts";
 import { Generation } from "../../src/release/index.ts";
 import {
@@ -170,7 +167,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
     nextAction: "verify-recovery",
   });
 
-  const reconcileWriter = yield* retainIncident(
+  const { incidentEvidence, reconcileWriter } = yield* retainIncident(
     host,
     target.scope,
     { ...rules, policy: { ...rules.policy, changeScope: gatewayProject } },
@@ -182,7 +179,9 @@ export const ownerLockout = Effect.fnUntraced(function* (
       plan: incident.planBytes.toString("utf8"),
     },
   );
-  return Effect.fnUntraced(function* (saved: typeof DispatchReceipt.Type) {
+  const recover = Effect.fnUntraced(function* (
+    saved: typeof DispatchReceipt.Type,
+  ) {
     const { approval, deployment } = saved.decision.hold.order;
     expect({ approval, deployment }).toEqual({
       approval: promotion.approval,
@@ -412,7 +411,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
         ownerAfter,
         identity,
         probe: fresh,
-        history: yield* deploymentHistory(provider.lastDeploymentRead()),
+        history: provider.lastDeploymentRead(),
       },
       stale,
       wrong,
@@ -423,4 +422,5 @@ export const ownerLockout = Effect.fnUntraced(function* (
       yield* replay();
     });
   });
+  return { incidentEvidence, recover };
 });

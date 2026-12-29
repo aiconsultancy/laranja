@@ -3,13 +3,16 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
-import { authorize, current, deny } from "./authority.ts";
+import { authorize, current, deny, policyUse } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
+import { orderedPolicies } from "./handover-approval.ts";
 import { recoveryClock } from "./hold-clock.ts";
 import {
   decisionKey,
   dispatchKey,
+  reconciliationKey,
+  type GatewayReservation,
   Consent,
   DispatchRequest,
   DispatchReceipt,
@@ -18,14 +21,22 @@ import {
   GatewayDecision,
 } from "./hold-contract.ts";
 import {
+  freshApplicationWriter,
+  gatewayReservation,
+  replayHeldApplication,
+} from "./hold-gateway.ts";
+import {
+  applicationCheckpoint,
   canonicalControl,
   heldApplicationTime,
   recordRecovery,
+  type RetainedIncident,
   verifyConfirmation,
+  verifyIncident,
 } from "./hold-reconcile.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { started } from "./journal.ts";
-import { checkWriter } from "./migration.ts";
+import { checkWriter, hasImport } from "./migration.ts";
 import { grant, Expiry, type Rules } from "./permissions.ts";
 import { TrustedHost as Host } from "./trusted-fixture.ts";
 import { execution } from "./worker.ts";
@@ -95,6 +106,7 @@ const sameHold = Schema.toEquivalence(HoldRecord);
 function dispatch(
   host: Host,
   decision: typeof GatewayDecision.Type,
+  gateway: typeof GatewayReservation.Type,
   authority: typeof GatewayDecision.Type.authority,
   rules: typeof Rules.Type,
   recordedAt: number,
@@ -106,7 +118,8 @@ function dispatch(
   if (
     Option.isNone(saved) ||
     !sameDecision(saved.value, decision) ||
-    kv.get(dispatchKey) !== undefined
+    kv.get(dispatchKey) !== undefined ||
+    kv.get(reconciliationKey) !== undefined
   )
     return deny(409);
   if (
@@ -136,6 +149,7 @@ function dispatch(
   const receipt = DispatchReceipt.make({
     action: "DispatchGatewayRollback",
     decision,
+    gateway,
     authority,
     recordedAt,
     expires,
@@ -206,36 +220,18 @@ const handleRecovery = Effect.fnUntraced(function* (
     ? Option.getOrUndefined(readDecision(kv.get(decisionKey)))
     : undefined;
   if (final && !approved) return deny(409);
+  let gateway: typeof GatewayReservation.Type | undefined;
+  let incident: typeof RetainedIncident.Type | undefined;
   let expectedBody = consent?.bytes ?? bytes;
   let recovery:
     | Effect.Success<ReturnType<typeof verifyConfirmation>>
     | undefined;
-  if (path === "/_reconcile-recovery") {
-    const incident = yield* stagedBytes(bindings, scope + "/recovery-incident");
-    const confirmation = yield* stagedBytes(
-      bindings,
-      scope + "/recovery-confirmation",
-    );
-    controls.push(incident, confirmation);
-    recovery = yield* verifyConfirmation(
-      incident.bytes,
-      confirmation.bytes,
-      order,
-    );
-    expectedBody = recovery.body;
-  } else if (approved) {
-    expectedBody = new TextEncoder().encode(
-      yield* Schema.encodeEffect(Schema.fromJsonString(DispatchRequest))({
-        action: "DispatchGatewayRollback",
-        decision: approved,
-      }).pipe(Effect.mapError(() => deny())),
-    );
-  }
-  if (!(yield* exactBody(request.body, expectedBody))) return deny();
+  if (!final && !(yield* exactBody(request.body, expectedBody))) return deny();
   const savedHold = read(kv.get(recoveryHoldKey));
   if (consent) {
     if (
       Option.isNone(savedHold) ||
+      !sameOrder(savedHold.value.order, order) ||
       (approved && !sameHold(approved.hold, savedHold.value))
     )
       return deny(409);
@@ -252,7 +248,38 @@ const handleRecovery = Effect.fnUntraced(function* (
       !canonical.every((byte, i) => consent.bytes[i] === byte)
     )
       return deny();
+    if (!order.gatewayEvidence || !order.incidentEvidence) return deny(409);
+    const evidence = yield* stagedBytes(bindings, scope + "/recovery-gateway");
+    const original = yield* stagedBytes(bindings, scope + "/recovery-incident");
+    controls.push(evidence, original);
+    gateway = yield* gatewayReservation(
+      evidence.bytes,
+      order,
+      savedHold.value.recordedAt,
+    );
+    incident = yield* verifyIncident(
+      original.bytes,
+      savedHold.value,
+      rules.policy.issuer,
+    );
+    if (path === "/_reconcile-recovery") {
+      const confirmation = yield* stagedBytes(
+        bindings,
+        scope + "/recovery-confirmation",
+      );
+      controls.push(confirmation);
+      recovery = yield* verifyConfirmation(incident, confirmation.bytes, order);
+      expectedBody = recovery.body;
+    } else if (approved) {
+      expectedBody = new TextEncoder().encode(
+        yield* Schema.encodeEffect(Schema.fromJsonString(DispatchRequest))({
+          action: "DispatchGatewayRollback",
+          decision: approved,
+        }).pipe(Effect.mapError(() => deny())),
+      );
+    }
   }
+  if (final && !(yield* exactBody(request.body, expectedBody))) return deny();
   yield* checkWriter(kv, bindings, request, target.scope);
   for (const record of controls) {
     const latest = yield* Effect.tryPromise({
@@ -287,6 +314,54 @@ const handleRecovery = Effect.fnUntraced(function* (
       !started(kv, target)
     )
       return deny(409);
+    if (consent) {
+      if (
+        Option.isNone(previous) ||
+        !incident ||
+        !freshApplicationWriter(kv, hasImport(kv), bindings.HANDOVER) ||
+        target.generation === 0
+      )
+        return deny(409);
+      const checkpoint = applicationCheckpoint(
+        kv,
+        previous.value,
+        incident.failure,
+      );
+      if (
+        checkpoint === undefined ||
+        (checkpoint === null && target.generation !== 1)
+      )
+        return deny(409);
+      // A null checkpoint cannot reconcile or erase a known live time.
+      // Only a genuinely unknown acknowledgement has a zero lower bound.
+      const liveTime = kv.get("appliedAt");
+      const times = replayHeldApplication(
+        kv,
+        state.value,
+        target,
+        checkpoint ?? (Schema.is(Timestamp)(liveTime) ? liveTime : undefined),
+        previous.value.recordedAt,
+      );
+      const held = previous.value;
+      if (
+        !times ||
+        !orderedPolicies(
+          {
+            prefix: [],
+            windows: times.windows,
+            suffix: [
+              policyUse(held.authority, held.recordedAt, held.recordedAt, [
+                { action: "Rollback", principal: operator, target },
+              ]),
+            ],
+          },
+          [],
+          [],
+          session,
+        )
+      )
+        return deny(409);
+    }
     const recordedAt =
       clock.currentTimeMillisUnsafe() +
       (path === "/_dispatch-recovery" ? dispatchDelayMs : 0);
@@ -317,17 +392,24 @@ const handleRecovery = Effect.fnUntraced(function* (
           !grant(rules, operator, "Rollback", target, recordedAt)
         )
           return deny();
-        if (path === "/_reconcile-recovery")
-          return approved && recovery
-            ? reconcile(kv, recovery.command, session, recordedAt)
-            : deny(409);
-        if (approved)
-          return dispatch(host, approved, authority, rules, recordedAt);
+        if (!gateway) return deny(409);
+        if (final) {
+          if (!approved) return deny(409);
+          return recovery
+            ? reconcile(
+                kv,
+                recovery.command,
+                { ...session, gateway },
+                recordedAt,
+              )
+            : dispatch(host, approved, gateway, authority, rules, recordedAt);
+        }
         // Only the first successful approval returns a decision. A lost
         // reply requires independent reconciliation, never another dispatch.
         if (
           kv.get(decisionKey) !== undefined ||
-          kv.get(dispatchKey) !== undefined
+          kv.get(dispatchKey) !== undefined ||
+          kv.get(reconciliationKey) !== undefined
         )
           return deny(409);
         const decision = GatewayDecision.make({
