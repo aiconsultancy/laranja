@@ -464,7 +464,7 @@ test("the final TRX test retains the same drift allowance at run finish", () =>
   }).pipe(Effect.runPromise));
 
 // Expand one real passing result, definition and entry together. Keep
-// each duration below a millisecond and independently identify every case.
+// each duration at one millisecond and independently identify every case.
 function passing(count: number) {
   const lines = pass.toString().split("\n");
   const repeat = (from: number, until: number) =>
@@ -540,7 +540,14 @@ test("whole-second TRX durations omit fractional ticks", () =>
       .replace("00.0025710", "01");
     const report = encode(xml);
     expect(hash(report)).toBe(yield* checkTRX(report, 0, 2000));
-    for (const duration of ["00", "02", "01.", "01.0", "01.000000"])
+    for (const duration of [
+      "00",
+      "02",
+      "01.",
+      "01.0",
+      "01.000000",
+      "01.0000000",
+    ])
       expect(
         (yield* checkTRX(
           encode(xml.replace("00:00:01", "00:00:" + duration)),
@@ -548,4 +555,37 @@ test("whole-second TRX durations omit fractional ticks", () =>
           2000,
         ).pipe(Effect.flip)).phase,
       ).toBe("evidence");
+  }).pipe(Effect.runPromise));
+
+test("the parser resumes after an NUnit failure and accepts 128 failed cases", () =>
+  Effect.gen(function* () {
+    const lines = fail.toString().split("\n");
+    const first = encode(
+      [
+        ...lines.slice(0, 7),
+        ...lines.slice(8, 23),
+        lines[7],
+        ...lines.slice(23),
+      ].join("\n"),
+    );
+    const block = lines.slice(9, 23).join("\n");
+    const full = encode(
+      new TextDecoder("utf-8", { ignoreBOM: true })
+        .decode(passing(128))
+        .replace(
+          /^    <UnitTestResult .*testName="(Case\d+)".* \/>$/gm,
+          (line: string, name: string) =>
+            line.replace('outcome="Passed"', 'outcome="Failed"').slice(0, -3) +
+            ">\n" +
+            block.replaceAll(".Two()", "." + name + "()"),
+        )
+        .replace('outcome="Completed"', 'outcome="Failed"')
+        .replace('passed="128" failed="0"', 'passed="0" failed="128"'),
+    );
+    for (const report of [first, full]) {
+      expect(hash(report)).toBe(yield* checkTRX(report, 1, 1200));
+      expect((yield* checkTRX(report, 0, 1200).pipe(Effect.flip)).phase).toBe(
+        "evidence",
+      );
+    }
   }).pipe(Effect.runPromise));

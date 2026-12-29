@@ -56,6 +56,7 @@ function interval(
     start === undefined ||
     end === undefined ||
     end <= start ||
+    time.endsWith(".0000000") ||
     !/^00:[0-5]\d:[0-5]\d(?:\.\d{7})?$/.test(time)
   )
     return;
