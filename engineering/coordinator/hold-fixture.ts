@@ -5,6 +5,8 @@ import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
 import {
   Consent,
+  DispatchRequest,
+  DispatchReceipt,
   HoldRecord,
   Order,
   GatewayDecision,
@@ -12,12 +14,13 @@ import {
 import { recoveryHoldKey } from "./host.ts";
 import { started } from "./journal.ts";
 import { checkWriter } from "./migration.ts";
-import { grant } from "./permissions.ts";
+import { grant, Expiry, type Rules } from "./permissions.ts";
 import { TrustedHost as Host } from "./trusted-fixture.ts";
 import { execution } from "./worker.ts";
 export { TrialProvider } from "./trusted-fixture.ts";
 
 const decisionKey = "recovery:gateway-approval";
+const dispatchKey = "recovery:gateway-dispatch";
 const strict = { onExcessProperty: "error" } as const;
 const same = Schema.toEquivalence(Target);
 const sameOrder = Schema.toEquivalence(Order);
@@ -72,10 +75,77 @@ const stagedBytes = Effect.fnUntraced(function* (
   return { bytes, version: staged.version, key };
 });
 
+const readDecision = Schema.decodeUnknownOption(GatewayDecision, strict);
+const sameDecision = Schema.toEquivalence(GatewayDecision);
+const sameHold = Schema.toEquivalence(HoldRecord);
+
+// Called inside the same transaction as the release, writer and hold
+// checks. A failed readback consumes the slot. Never issue a second permit.
+function dispatch(
+  host: Host,
+  decision: typeof GatewayDecision.Type,
+  authority: typeof GatewayDecision.Type.authority,
+  rules: typeof Rules.Type,
+  recordedAt: number,
+) {
+  const { kv } = host.ctx.storage;
+  const saved = readDecision(kv.get(decisionKey));
+  const { hold, approver } = decision;
+  const { operator, target, policyVersion } = hold.order;
+  if (
+    Option.isNone(saved) ||
+    !sameDecision(saved.value, decision) ||
+    kv.get(dispatchKey) !== undefined
+  )
+    return deny(409);
+  if (
+    approver === operator ||
+    decision.authority.delegation ||
+    decision.authority.policyVersion !== policyVersion ||
+    decision.recordedAt < hold.recordedAt ||
+    decision.recordedAt > recordedAt ||
+    decision.authority.expires <= recordedAt ||
+    !grant(rules, approver, "Rollback", target, recordedAt)
+  )
+    return deny();
+  const expires = Expiry.make(
+    rules.expiries.reduce(
+      (end, row) =>
+        row.principal === operator || row.principal === approver
+          ? Math.min(end, row.expires)
+          : end,
+      Math.min(
+        hold.order.expires,
+        hold.authority.expires,
+        decision.authority.expires,
+        authority.expires,
+      ),
+    ),
+  );
+  const receipt = DispatchReceipt.make({
+    action: "DispatchGatewayRollback",
+    decision,
+    authority,
+    recordedAt,
+    expires,
+  });
+  kv.put(dispatchKey, receipt);
+  const stored = Schema.decodeUnknownOption(
+    DispatchReceipt,
+    strict,
+  )(kv.get(dispatchKey));
+  if (
+    Option.isNone(stored) ||
+    !Schema.toEquivalence(DispatchReceipt)(receipt, stored.value)
+  )
+    return deny(503);
+  return Response.json(receipt, { headers: { "Cache-Control": "no-store" } });
+}
+
 const handleRecovery = Effect.fnUntraced(function* (
   host: Host,
   request: Request,
-  approve: boolean,
+  path: "/_hold" | "/_approve-recovery" | "/_dispatch-recovery",
 ) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
@@ -111,22 +181,40 @@ const handleRecovery = Effect.fnUntraced(function* (
   });
   const { principal: actor, authority, rules } = session;
   if (
-    (approve ? actor === operator : actor !== operator) ||
+    (path === "/_approve-recovery" ? actor === operator : actor !== operator) ||
     authority.policyVersion !== policyVersion
   )
     return deny();
-  const consent = approve
-    ? yield* stagedBytes(bindings, scope + "/recovery-consent")
-    : undefined;
-  if (!(yield* exactBody(request.body, consent?.bytes ?? bytes))) return deny();
+  const consent =
+    path !== "/_hold"
+      ? yield* stagedBytes(bindings, scope + "/recovery-consent")
+      : undefined;
+  const approved =
+    path === "/_dispatch-recovery"
+      ? Option.getOrUndefined(readDecision(kv.get(decisionKey)))
+      : undefined;
+  if (path === "/_dispatch-recovery" && !approved) return deny(409);
+  const expectedBody = approved
+    ? new TextEncoder().encode(
+        yield* Schema.encodeEffect(Schema.fromJsonString(DispatchRequest))({
+          action: "DispatchGatewayRollback",
+          decision: approved,
+        }).pipe(Effect.mapError(() => deny())),
+      )
+    : (consent?.bytes ?? bytes);
+  if (!(yield* exactBody(request.body, expectedBody))) return deny();
   const savedHold = read(kv.get(recoveryHoldKey));
   if (consent) {
-    if (Option.isNone(savedHold)) return deny(409);
+    if (
+      Option.isNone(savedHold) ||
+      (approved && !sameHold(approved.hold, savedHold.value))
+    )
+      return deny(409);
     const expected = yield* Schema.encodeEffect(Schema.fromJsonString(Consent))(
       {
         action: "ApproveGatewayRollback",
         hold: savedHold.value,
-        approver: actor,
+        approver: approved?.approver ?? actor,
       },
     ).pipe(Effect.mapError(() => deny()));
     const canonical = new TextEncoder().encode(expected);
@@ -196,14 +284,20 @@ const handleRecovery = Effect.fnUntraced(function* (
       if (consent) {
         if (
           Option.isNone(savedHold) ||
-          !Schema.toEquivalence(HoldRecord)(savedHold.value, previous.value) ||
+          !sameHold(savedHold.value, previous.value) ||
           recordedAt >= previous.value.authority.expires ||
           !grant(rules, operator, "Rollback", target, recordedAt)
         )
           return deny();
+        if (approved)
+          return dispatch(host, approved, authority, rules, recordedAt);
         // Only the first successful approval returns a decision. A lost
         // reply requires independent reconciliation, never another dispatch.
-        if (kv.get(decisionKey) !== undefined) return deny(409);
+        if (
+          kv.get(decisionKey) !== undefined ||
+          kv.get(dispatchKey) !== undefined
+        )
+          return deny(409);
         const decision = GatewayDecision.make({
           action: "ApproveGatewayRollback",
           hold: previous.value,
@@ -229,7 +323,12 @@ const handleRecovery = Effect.fnUntraced(function* (
         headers: { "Cache-Control": "no-store" },
       });
     }
-    if (consent || kv.get(decisionKey) !== undefined) return deny(409);
+    if (
+      consent ||
+      kv.get(decisionKey) !== undefined ||
+      kv.get(dispatchKey) !== undefined
+    )
+      return deny(409);
     const record = HoldRecord.make({ order, actor, authority, recordedAt });
     kv.put(recoveryHoldKey, record);
     const result = read(kv.get(recoveryHoldKey));
@@ -247,11 +346,15 @@ const handleRecovery = Effect.fnUntraced(function* (
 export class TrustedHost extends Host {
   override fetch(request: Request) {
     const path = new URL(request.url).pathname;
-    const approve = path === "/_approve-recovery";
-    if (path !== "/_hold" && !approve) return super.fetch(request);
+    if (
+      path !== "/_hold" &&
+      path !== "/_approve-recovery" &&
+      path !== "/_dispatch-recovery"
+    )
+      return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
       Effect.runPromise(
-        handleRecovery(this, request, approve).pipe(
+        handleRecovery(this, request, path).pipe(
           Effect.orElseSucceed((error) => error),
         ),
       ),

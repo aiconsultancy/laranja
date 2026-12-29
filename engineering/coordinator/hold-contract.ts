@@ -32,3 +32,13 @@ export const GatewayDecision = Schema.Struct({
   authority: Authority,
   recordedAt: Schema.Natural,
 });
+export const DispatchRequest = Schema.Struct({
+  action: Schema.Literal("DispatchGatewayRollback"),
+  decision: GatewayDecision,
+});
+export const DispatchReceipt = Schema.Struct({
+  ...DispatchRequest.fields,
+  authority: Authority,
+  recordedAt: Schema.Natural,
+  expires: Expiry,
+});

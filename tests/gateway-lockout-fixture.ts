@@ -167,11 +167,13 @@ export function gatewayProvider({
   initialHistory = promotionHistory,
   retainedBundle = retained.bundle,
   promotedBundle = candidate.bundle,
+  beforeCommit,
   afterCommit,
 }: {
   readonly initialHistory?: readonly (typeof promotionHistory)[number][];
   readonly retainedBundle?: typeof retained.bundle;
   readonly promotedBundle?: typeof candidate.bundle;
+  readonly beforeCommit?: (body: unknown) => Promise<() => boolean>;
   readonly afterCommit?: (signal: AbortSignal) => Promise<Response>;
 } = {}) {
   let deployments = initialHistory;
@@ -206,6 +208,10 @@ export function gatewayProvider({
         }
         if (request.url === deploymentsUrl && request.method === "POST") {
           const body: unknown = await request.json();
+          if (beforeCommit) {
+            const permit = await beforeCommit(body);
+            if (permit() !== true) return new Response(null, { status: 403 });
+          }
           mutations.push(body);
           const parsed = switchInput(body);
           if (parsed._tag === "None")

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { isDeepStrictEqual } from "node:util";
 
 import { Clock, Effect, Schema } from "effect";
 
@@ -14,7 +15,11 @@ import {
   retained,
 } from "../../tests/gateway-lockout-fixture.ts";
 import { Scope } from "./environment.ts";
-import { GatewayDecision, HoldRecord } from "./hold-contract.ts";
+import {
+  DispatchReceipt,
+  GatewayDecision,
+  HoldRecord,
+} from "./hold-contract.ts";
 import { identities } from "./identity-fixture.ts";
 import { withRuntime } from "./runtime.ts";
 import { access, human, agent, reviewer, runner } from "./signed-fixture.ts";
@@ -25,14 +30,18 @@ const scope = Scope.make("studio/welcome/production");
 const bind = (bundle: typeof candidate.bundle) =>
   bundle.bindings.find((item) => item.name === "ENVIRONMENT_SCOPE")?.text;
 
-test.each(["approved", "withdrawn", "expired"])(
+test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
   "independent gateway rollback requires a separate decision on a durable hold (%s)",
   (mode) =>
     Effect.gen(function* () {
       const keys = yield* identities();
       const directory = yield* operatorDirectory;
       publishPlan(directory);
-      const provider = gatewayProvider();
+      let checkpoint: ((body: unknown) => Promise<() => boolean>) | undefined;
+      const provider = gatewayProvider({
+        beforeCommit: (body) =>
+          checkpoint ? checkpoint(body) : Promise.resolve(() => false),
+      });
       const promotion = yield* Schema.decodeUnknownEffect(SwitchReceipt)({
         action: "promoted",
         deployment: promotionHistory[0]?.id,
@@ -140,7 +149,7 @@ test.each(["approved", "withdrawn", "expired"])(
             frozen = true;
             expect(yield* status(agent, "Request")).toBe(409);
             expect(provider.requests).toEqual([]);
-            if (mode !== "approved") {
+            if (mode === "withdrawn" || mode === "expired") {
               expect((yield* confirm(backup)).status).toBe(403);
               yield* host.restart;
               expect(yield* status(agent, "Request")).toBe(409);
@@ -175,6 +184,76 @@ test.each(["approved", "withdrawn", "expired"])(
             const pinned = acceptedDecision.hold.order;
             expect(pinned.approval).toBe(promotion.approval);
             expect(pinned.deployment).toBe(promotion.deployment);
+            const dispatch = {
+              action: "DispatchGatewayRollback",
+              decision: acceptedDecision,
+            };
+            const start = (who: string, body: unknown = dispatch) =>
+              post(who, body, scope, undefined, "/_dispatch-recovery");
+            expect((yield* start(backup)).status).toBe(403);
+            expect((yield* start(alternate)).status).toBe(403);
+            expect(
+              (yield* start(human, {
+                ...dispatch,
+                decision: { ...acceptedDecision, approver: alternate },
+              })).status,
+            ).toBe(403);
+            if (mode === "lost dispatch") {
+              // Consume the checkpoint, then discard the response before the
+              // operator can use it. Nothing can grant a second attempt.
+              expect((yield* start(human)).status).toBe(200);
+              yield* host.restart;
+              expect((yield* start(human)).status).toBe(409);
+              expect((yield* confirm(backup)).status).toBe(409);
+              expect(yield* status(agent, "Request")).toBe(409);
+              expect(provider.requests).toEqual([]);
+              return;
+            }
+            const clock = yield* Clock.Clock;
+            const runCheckpoint = Effect.runPromiseWith(
+              yield* Effect.context<never>(),
+            );
+            const checkpoints: number[] = [];
+            checkpoint = (body) =>
+              runCheckpoint(
+                Effect.gen(function* () {
+                  if (!isDeepStrictEqual(body, expectedMutation))
+                    return () => false;
+                  const response = yield* start(human);
+                  checkpoints.push(response.status);
+                  if (response.status !== 200) return () => false;
+                  const saved = yield* Schema.decodeUnknownEffect(
+                    DispatchReceipt,
+                  )(yield* Effect.promise<unknown>(() => response.json()), {
+                    onExcessProperty: "error",
+                  });
+                  if (
+                    !Schema.toEquivalence(GatewayDecision)(
+                      saved.decision,
+                      acceptedDecision,
+                    ) ||
+                    saved.authority.policyVersion !== pinned.policyVersion ||
+                    saved.authority.delegation ||
+                    saved.recordedAt < acceptedDecision.recordedAt ||
+                    saved.expires >
+                      Math.min(
+                        pinned.expires,
+                        hold.authority.expires,
+                        acceptedDecision.authority.expires,
+                        saved.authority.expires,
+                      )
+                  )
+                    return () => false;
+                  return () => {
+                    const sendAt = clock.currentTimeMillisUnsafe();
+                    return (
+                      frozen &&
+                      saved.recordedAt <= sendAt &&
+                      sendAt < saved.expires
+                    );
+                  };
+                }),
+              );
             // The test operator owns the immutable directory and the provider lock.
             const receipt = yield* provider.run(
               "rollback-self",
@@ -204,6 +283,8 @@ test.each(["approved", "withdrawn", "expired"])(
             ).toBe(receipt);
             expect(provider.mutations).toEqual([expectedMutation]);
             expect(provider.unexpected).toEqual([]);
+            expect(checkpoints).toEqual([200]);
+            expect((yield* start(human)).status).toBe(409);
             expect(yield* status(agent, "Request")).toBe(409);
             expect(yield* revoke).toBe(false);
           }),
