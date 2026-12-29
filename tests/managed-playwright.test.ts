@@ -63,6 +63,13 @@ test.each([0, 1] as const)(
     Effect.gen(function* () {
       const file = yield* database;
       const db = yield* open(file);
+      const { verifiedReport: _absent, ...missingVerifier } = host;
+      expect(
+        (yield* Effect.flip(reserveManagedTest(db, missingVerifier))).phase,
+      ).toBe("grant");
+      expect(
+        db.prepare("SELECT entry FROM managed_tests").get(),
+      ).toBeUndefined();
       const job = yield* reserveManagedTest(db, host);
       if (job.status !== "reserved") return yield* Effect.die("expected job");
       const exit = {
@@ -211,6 +218,24 @@ test.each([0, 1] as const)(
       expect(
         (yield* Effect.flip(reserveManagedTest(reopened, unavailable))).phase,
       ).toBe("store");
+      // Reuse authority must precede provenance and remain current after it.
+      const refused = { ...unavailable, eligible: () => false };
+      expect(
+        (yield* Effect.flip(reserveManagedTest(reopened, refused))).phase,
+      ).toBe("grant");
+      let permitted = true;
+      const withdrawn = {
+        ...trusted,
+        eligible: () => permitted,
+        verifiedReport: () => {
+          permitted = false;
+          return true;
+        },
+      };
+      expect(
+        (yield* Effect.flip(reserveManagedTest(reopened, withdrawn))).phase,
+      ).toBe("grant");
+      expect(permitted).toBe(false);
       const head = "f".repeat(40);
       const next = {
         ...trusted,
@@ -253,6 +278,9 @@ test.each([0, 1] as const)(
         "UPDATE managed_tests SET entry=json_remove(entry,'$.digest')",
       );
       const prior = yield* open(file);
+      expect(
+        (yield* Effect.flip(reserveManagedTest(prior, refused))).phase,
+      ).toBe("grant");
       expect(
         (yield* Effect.flip(reserveManagedTest(prior, permissive))).phase,
       ).toBe("evidence");
@@ -372,11 +400,12 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
 
 // Generated offline with the 1.59.1 JSON reporter. Only checkout paths were
 // replaced. Check the original bytes without re-encoding the fixtures.
-test("anonymous group and thrown string match the reporter files", () =>
+test("anonymous group, thrown string and assertion match the reporter files", () =>
   Effect.gen(function* () {
     for (const [example, code] of [
       ["passed", 0],
       ["mixed", 1],
+      ["assertion", 1],
     ] as const) {
       const file = readFileSync(
         new URL(`./fixtures/playwright-${example}.json.raw`, import.meta.url),
@@ -385,7 +414,7 @@ test("anonymous group and thrown string match the reporter files", () =>
     }
   }).pipe(Effect.runPromise));
 
-test("an authenticated failure still needs a valid error location", () =>
+test("authenticated failures require matching errors, stack frames and locations", () =>
   Effect.gen(function* () {
     const db = yield* open(yield* database);
     const trusted = { ...host, verifiedReport: () => true };
@@ -396,22 +425,27 @@ test("an authenticated failure still needs a valid error location", () =>
       execution: setup.execution,
       termination: "exited",
       exitCode: 1,
-      durationMs: 507,
+      durationMs: 5000,
     };
     const location = { file: "site.spec.ts", line: 3, column: 1 };
-    const submit = (errorLocation: unknown) => {
+    const frame = "\n    at site.spec.ts:3:1";
+    const raw = {
+      ...error,
+      stack: error.message + frame,
+      location,
+      snippet: "line",
+    };
+    const formatted = { location, message: error.message + "\n\nline" + frame };
+    const details = {
+      error: raw,
+      errors: [formatted],
+      errorLocation: location,
+    };
+    const submit = (changes: object) => {
       const test = {
         ...item,
         status: "unexpected",
-        results: [
-          {
-            ...attempt,
-            status: "failed",
-            error,
-            errors: [error],
-            errorLocation,
-          },
-        ],
+        results: [{ ...attempt, status: "failed", ...details, ...changes }],
       };
       const report = {
         ...failure,
@@ -423,17 +457,45 @@ test("an authenticated failure still needs a valid error location", () =>
         ),
       );
     };
+    const changed = { ...location, line: 4 };
     for (const invalid of [
-      true,
-      { ...location, column: -1 },
-      { ...location, file: "" },
-      null,
-    ])
+      {
+        error: { value: "one" },
+        errors: [{ message: "two" }],
+        errorLocation: undefined,
+      },
+      { error: { value: "one" }, errors: [{ message: "one" }] },
+      { error, errors: [error] },
+      { error, errors: [{ message: "other" }], errorLocation: undefined },
+      { errors: [formatted, formatted] },
+      { error: { ...raw, value: "extra" } },
+      { errors: [{ ...formatted, message: "other" }] },
+      { errors: [{ ...formatted, location: changed }] },
+      { errors: [{ message: formatted.message }] },
+      { error: { ...raw, location: changed } },
+      { error: { ...raw, snippet: "other" } },
+      { error: { ...raw, message: "other" } },
+      { error: { ...raw, stack: "other" } },
+      {
+        error: { ...raw, location: changed },
+        errors: [{ ...formatted, location: changed }],
+        errorLocation: changed,
+      },
+      ...[
+        true,
+        null,
+        undefined,
+        changed,
+        { ...location, column: -1 },
+        { ...location, file: "" },
+      ].map((errorLocation) => ({ errorLocation })),
+    ]) {
       expect(yield* Effect.flip(submit(invalid))).toMatchObject({
         phase: "evidence",
       });
+    }
     expect((yield* reserveManagedTest(db, trusted)).status).toBe("waiting");
-    expect((yield* submit(location)).result).toBe("failed");
+    expect((yield* submit({})).result).toBe("failed");
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("otherwise valid metadata respects the exact byte and depth bounds", () =>

@@ -205,15 +205,21 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       existing = read(db, key);
       if (!existing) throw new Error("unconfirmed reservation");
     }
-    if (existing.result && report !== null) {
-      const evidence = originalEvidence(setup, report, existing);
-      if (!evidence) return "unverified";
-      if (host.verifiedReport?.(setup, evidence) !== true) return null;
-    } else if (existing.digest !== undefined) return "unverified";
     const check: Check = existing.result
       ? { action: "reuse", run: existing.run, result: existing.result }
       : { action: "wait", run: existing.run };
     if (host.eligible(setup, check) !== true) return null;
+    // A denied caller must not trigger provenance checks or discover a
+    // legacy row. Recheck authority after consulting the trusted verifier.
+    if (existing.result && report !== null) {
+      const evidence = originalEvidence(setup, report, existing);
+      if (!evidence) return "unverified";
+      if (
+        host.verifiedReport?.(setup, evidence) !== true ||
+        host.eligible(setup, check) !== true
+      )
+        return null;
+    } else if (existing.digest !== undefined) return "unverified";
     return existing.result
       ? ({
           status: "reused",

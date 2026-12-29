@@ -101,6 +101,7 @@ test("a report check never reuses a summary-only advisory receipt", () =>
       );
       if (structured.status !== "needed")
         return yield* Effect.die("expected report host");
+      expect(structured).toMatchObject({ report });
       if (report === "reports/unit.xml")
         expect(String(structured.key.fingerprint)).toBe(
           "9db4758585dc922addd3b2a391361a22bc72d3084b89242d56d4b81b10b81359",

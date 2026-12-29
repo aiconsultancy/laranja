@@ -49,27 +49,22 @@ const location = Schema.Struct({
   line: Schema.Natural,
   column: Schema.Natural,
 });
-const error = Schema.StructWithRest(
-  Schema.Struct({
-    message: Schema.NonEmptyString,
-    location: Schema.optionalKey(location),
-  }),
-  metadata,
-);
-// Throwing a non-Error produces a raw value. The reporter still emits
-// formatted messages separately in errors[].
-const rawError = Schema.StructWithRest(
-  Schema.Struct({
-    location: Schema.optionalKey(location),
-    message: Schema.optionalKey(Schema.NonEmptyString),
-    value: Schema.optionalKey(Schema.NonEmptyString),
-  }),
-  metadata,
-).check(
-  Schema.makeFilter(
-    ({ message, value }) => (message === undefined) !== (value === undefined),
-  ),
-);
+const error = Schema.Struct({
+  message: Schema.NonEmptyString,
+  location: Schema.optionalKey(location),
+});
+const locatedError = Schema.Struct({
+  message: Schema.NonEmptyString,
+  stack: Schema.NonEmptyString,
+  snippet: Schema.optionalKey(Schema.NonEmptyString),
+  location,
+});
+// One failure per attempt. Keep unsupported diagnostics out of this profile.
+const rawError = Schema.Union([
+  Schema.Struct({ value: Schema.NonEmptyString }),
+  Schema.Struct({ message: Schema.NonEmptyString }),
+  locatedError,
+]);
 const opaque = Schema.Array(Schema.Unknown);
 const Attempt = Schema.Struct({
   workerIndex: Schema.Natural,
@@ -133,6 +128,52 @@ function shallow(value: unknown, depth = 0): boolean {
   );
 }
 
+const sameLocation = Schema.toEquivalence(location);
+function consistentErrors({
+  status,
+  error: raw,
+  errors,
+  errorLocation,
+}: typeof Attempt.Type) {
+  if (status === "passed") return !raw && errors.length === 0 && !errorLocation;
+  const [formatted] = errors;
+  if (!raw || !formatted || errors.length !== 1) return false;
+  if (!("stack" in raw))
+    return (
+      !errorLocation &&
+      !formatted.location &&
+      formatted.message === ("value" in raw ? raw.value : raw.message)
+    );
+  return (
+    !!errorLocation &&
+    !!formatted.location &&
+    sameLocation(raw.location, errorLocation) &&
+    sameLocation(raw.location, formatted.location) &&
+    matchesStack(raw, formatted.message)
+  );
+}
+
+// The ordinary reporter inserts the source snippet between the original
+// message and stack. Compare text only. Never resolve a reported file.
+function matchesStack(raw: typeof locatedError.Type, formatted: string) {
+  const {
+    message,
+    stack,
+    snippet,
+    location: { file, line, column },
+  } = raw;
+  const frames = stack.slice(message.length);
+  const marker = "\n    at ";
+  if (!stack.startsWith(message) || stack.indexOf(marker) !== message.length)
+    return false;
+  const [first] = frames.slice(marker.length).split("\n", 1);
+  const source = file + ":" + line + ":" + column;
+  return (
+    (first === source || first?.endsWith(" (" + source + ")") === true) &&
+    formatted === message + (snippet ? "\n\n" + snippet : "") + frames
+  );
+}
+
 function agrees(
   spec: typeof Spec.Type,
   project: typeof Project.Type,
@@ -149,9 +190,7 @@ function agrees(
     test.projectName === project.name &&
     passed === spec.ok &&
     passed === (test.status === "expected") &&
-    passed === (attempt.error === undefined) &&
-    passed === (attempt.errors.length === 0) &&
-    (!passed || attempt.errorLocation === undefined) &&
+    consistentErrors(attempt) &&
     offset >= 0 &&
     offset <= Math.ceil(stats.duration) - attempt.duration
   );
