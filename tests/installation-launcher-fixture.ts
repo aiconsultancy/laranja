@@ -1,18 +1,23 @@
 import { ok, strictEqual } from "node:assert";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { basename, dirname } from "node:path";
 
 import { Clock, Config, Effect, Exit, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import { sha } from "../src/hosts/build.ts";
 import { installationCommand } from "../src/hosts/installation-command.ts";
 import { InstallationReader } from "../src/hosts/installation.ts";
 import { InstallationVerifier } from "../src/hosts/verify-installation.ts";
@@ -26,15 +31,45 @@ import { InstallationJournal } from "./provision-journal.ts";
 import { handoff } from "./provision-owner-fixture.ts";
 import { observedInstallation } from "./verify-installation-fixture.ts";
 
+// The installer remeasures synchronously before each write. Avoid retaining
+// a full copy of the native executable on every check.
+export function launcherDigest(file: string) {
+  using source = {
+    fd: openSync(file, "r"),
+    [Symbol.dispose]() {
+      closeSync(this.fd);
+    },
+  };
+  const hash = createHash("sha256");
+  const buffer = Buffer.alloc(256 * 1024);
+  for (;;) {
+    const n = readSync(source.fd, buffer);
+    if (!n) return hash.digest("hex");
+    hash.update(buffer.subarray(0, n));
+  }
+}
+
 const receipt = Schema.fromJsonString(Snapshot);
 const launch = Effect.gen(function* () {
   strictEqual(realpathSync(tmpdir()), process.cwd());
   ok((yield* Config.String("CLOUDFLARE_API_TOKEN")) === "synthetic-only");
-  const file = process.argv[1];
+  const native = Bun.isStandaloneExecutable;
+  const file = native ? process.execPath : process.argv[1];
   ok(file);
-  const measure = () => ({ ...pin, cliDigest: sha(readFileSync(file)) });
+  strictEqual(basename(file), "laranja");
+  strictEqual(statSync(dirname(file)).mode & 0o077, 0);
+  if (native) strictEqual(Bun.which("bun"), null);
+  const measure = () => ({ ...pin, cliDigest: launcherDigest(file) });
   const command = installationCommand(process.argv.slice(2));
-  appendFileSync("calls", command.operation + " " + process.pid + "\n");
+  appendFileSync(
+    "calls",
+    [
+      command.operation,
+      process.pid,
+      native ? "native" : "bundle",
+      measure().cliDigest,
+    ].join(" ") + "\n",
+  );
   if (command.operation === "invalid") return yield* command.run;
   const mode = yield* Schema.decodeUnknownEffect(
     Schema.Literals(["interrupt", "denied", "normal"]),
@@ -81,7 +116,7 @@ const launch = Effect.gen(function* () {
             const { measurement } = observedInstallation(
               live.reservation,
               at,
-              sha(readFileSync("release")),
+              launcherDigest("release"),
             );
             return {
               ...measurement,

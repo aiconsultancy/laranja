@@ -1,13 +1,16 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -15,11 +18,11 @@ import { dirname, join } from "node:path";
 import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import { sha } from "../src/hosts/build.ts";
 import { claimFirstOwner } from "../src/hosts/first-owner.ts";
 import { inspectInstallation } from "../src/hosts/installation.ts";
 import { request } from "./first-owner-fixture.ts";
 import { empty, pin, reader, target } from "./installation-fixture.ts";
+import { launcherDigest } from "./installation-launcher-fixture.ts";
 import {
   fresh,
   readReady,
@@ -28,7 +31,7 @@ import {
 import { handoff } from "./provision-owner-fixture.ts";
 import { sign } from "./site-fixture.ts";
 
-const prepare = Effect.fnUntraced(function* (root: string) {
+const prepare = Effect.fnUntraced(function* (root: string, native: boolean) {
   const bin = join(root, "bin");
   mkdirSync(bin);
   // No fallback PATH or inherited credentials. The only download is local.
@@ -46,13 +49,15 @@ const prepare = Effect.fnUntraced(function* (root: string) {
     ok(path);
     symlinkSync(path, join(bin, name));
   }
-  symlinkSync(process.execPath, join(bin, "bun"));
-  const observer = join(bin, "observe.ts");
-  copyFileSync(
-    join(import.meta.dir, "installation-signal-fixture.ts"),
-    observer,
-  );
-  chmodSync(observer, 0o700);
+  if (!native) {
+    symlinkSync(process.execPath, join(bin, "bun"));
+    const observer = join(bin, "observe.ts");
+    copyFileSync(
+      join(import.meta.dir, "installation-signal-fixture.ts"),
+      observer,
+    );
+    chmodSync(observer, 0o700);
+  }
   const platform = process.platform + "-" + process.arch;
   const url =
     "https://github.com/aiconsultancy/laranja/releases/download/" +
@@ -73,37 +78,56 @@ const prepare = Effect.fnUntraced(function* (root: string) {
     join(import.meta.dir, "../bootstrap.sh"),
     join(root, "bootstrap.sh"),
   );
+  const release = join(root, "release");
   const built = yield* Effect.promise(() =>
     Bun.build({
       entrypoints: [join(import.meta.dir, "installation-launcher-fixture.ts")],
       target: "bun",
-      banner: "#!/usr/bin/env observe.ts",
+      ...(native
+        ? {
+            compile: {
+              outfile: release,
+              executablePath: process.execPath,
+              autoloadDotenv: false,
+              autoloadBunfig: false,
+            },
+          }
+        : { banner: "#!/usr/bin/env observe.ts" }),
     }),
   );
   const [executable] = built.outputs;
   ok(built.success && executable && built.outputs.length === 1);
-  const bytes = new Uint8Array(
-    yield* Effect.promise(() => executable.arrayBuffer()),
-  );
-  writeFileSync(join(root, "release"), bytes);
+  if (!native)
+    writeFileSync(
+      release,
+      new Uint8Array(yield* Effect.promise(() => executable.arrayBuffer())),
+    );
+  // For a native compile Bun's build output describes the embedded code.
+  // Pin the complete executable on disk, including the host runtime.
+  const digest = launcherDigest(release);
   writeFileSync(
     join(root, "bootstrap.lock"),
-    [pin.version, platform, sha(bytes)].join(" ") + "\n",
+    [pin.version, platform, digest].join(" ") + "\n",
   );
-  return bin;
+  return { bin, digest };
 });
 
-test(
-  "the verified launcher resumes the same journal and reports only a verified owner state across processes",
-  () =>
+const builds =
+  process.env["LARANJA_TEST_NATIVE_BOOTSTRAP"] === "1"
+    ? ["bundle", "native"]
+    : ["bundle"];
+test.each(builds)(
+  "the verified launcher resumes the same journal and reports only a verified owner state across processes (%s)",
+  (build) =>
     Effect.gen(function* () {
       const seed = yield* Effect.acquireDisposable(Effect.sync(() => fresh()));
       const root = dirname(seed.filename);
       seed.close();
-      const bin = yield* prepare(root);
+      const native = build === "native";
+      const { bin, digest } = yield* prepare(root, native);
       const measure = () => ({
         ...pin,
-        cliDigest: sha(readFileSync(join(root, "release"))),
+        cliDigest: launcherDigest(join(root, "release")),
       });
       const proposed = yield* inspectInstallation(target).pipe(
         Effect.provide(reader(empty, measure())),
@@ -150,7 +174,7 @@ test(
           },
         );
         expect(readFileSync(join(root, "signals"), "utf8")).toBe(
-          scenario === "interrupt" ? "install SIGKILL\n" : "",
+          !native && scenario === "interrupt" ? "install SIGKILL\n" : "",
         );
         const calls = readFileSync(join(root, "calls"), "utf8")
           .trim()
@@ -158,6 +182,10 @@ test(
           .filter(Boolean)
           .map((line) => line.split(" "));
         expect(new Set(calls.map(([, pid]) => pid)).size).toBe(calls.length);
+        for (const [, , kind, measured] of calls) {
+          expect(kind).toBe(build);
+          expect(measured).toBe(digest);
+        }
         const output = result.stdout.toString() + result.stderr.toString();
         expect(output).not.toContain("synthetic-only");
         if (result.exitCode !== 0) expect(output).not.toContain("Sign in");
@@ -173,13 +201,13 @@ test(
       };
       const receipt = join(root, "original");
       const release = join(root, "release");
-      const bytesOnDisk = readFileSync(release);
-      writeFileSync(release, Buffer.concat([bytesOnDisk, Buffer.from("\n")]));
+      const { size } = statSync(release);
+      appendFileSync(release, "\n");
       const bad = run("normal");
       expect(bad.exit).toBe(1);
       expect(bad.output).toContain("release checksum mismatch");
       expect(bad.calls).toEqual([]);
-      writeFileSync(release, bytesOnDisk);
+      truncateSync(release, size);
       const interrupted = run("interrupt");
       expect(interrupted.output).toContain("install failed");
       expect(interrupted.exit).toBe(1);

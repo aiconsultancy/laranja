@@ -25,6 +25,14 @@ Run `bun test tests/installation-launcher.test.ts` with the same Bash tools to [
 
 The test operator keeps the journal, admission and original installation receipt outside the replaced process. Repeat verification sees the pending invitation, then the signed owner claim, without rerunning installation. A different signed visitor cannot claim it. Losing the receipt blocks verification even with an intact journal. The rehearsal assumes a trusted local Bun runtime, serial commands, reliable private storage, controlled time and synthetic provider observations. It tests neither a packaged release nor live sign-in. If the journal, receipt or admission is missing or uncertain, stop and reconcile independently. Do not recreate them. The real release list remains empty.
 
+To repeat the same checks with a standalone executable on a supported host, run the opt-in test with the pinned Bun version.
+
+```bash
+LARANJA_TEST_NATIVE_BOOTSTRAP=1 bun test tests/installation-launcher.test.ts
+```
+
+This runs the bundle test first. It then compiles the fixture with the local Bun executable for the current host only. The temporary lock file pins the SHA-256 digest of the complete executable. The Bash launcher checks the staged file. Each native command runs without Bun on its search path. The test compares each command’s own measurement with the pinned digest. Only the bundle run uses the separate signal observer. Both runs check the interrupted installation’s durable state and the signed claim. The Worker, coordinator and provider observations are synthetic. A release still needs independently verified builds for every supported platform and the matching control plane.
+
 ## Rehearse inspection offline
 
 Run `bun test tests/installation.test.ts` with the pinned dependencies. The [inspection code](../src/hosts/installation.ts) uses a synthetic read-only provider in these tests. It has no live CLI binding yet. The plan binds the requested account, hostname, owner and version to the verified CLI digest, active zone, Access issuer, human subject and intended policy digest. Retry on the same platform with the same verified binary. A change to any of these inputs invalidates the plan.
