@@ -76,13 +76,32 @@ export function previewWarnings(
   });
 }
 
+// The synthetic Git host reserves the same object as the conditional
+// gateway writer. Neither a plan nor an apply can replace that reservation.
+export const GitConfigFence = Schema.Struct({
+  key: Schema.String,
+  owner: Schema.Literal("git"),
+});
 const stored = Schema.fromJsonString(
-  Schema.Struct({
-    key: Schema.String,
-    revision: Revision.check(Schema.isGreaterThan(0)),
-    ...preferences,
-  }),
+  Schema.Union([
+    GitConfigFence,
+    Schema.Struct({
+      key: Schema.String,
+      revision: Revision.check(Schema.isGreaterThan(0)),
+      ...preferences,
+    }),
+  ]),
 );
+export const configKey = (
+  application: Pick<Actor, "issuer" | "audience">,
+  scope: typeof ChangeScope.Type,
+) =>
+  [
+    "preview-config",
+    hash(application.issuer + "\0" + application.audience),
+    scope.organizationId,
+    scope.projectId,
+  ].join("/");
 const binding = Schema.fromJsonString(
   Schema.Struct({
     key: Schema.String,
@@ -113,7 +132,29 @@ const read = Effect.fn("config.read")(function* (store: Store, key: string) {
       )
     : null;
   if (saved && saved.key !== key) return yield* Effect.fail(unavailable());
+  if (saved && "owner" in saved) return yield* conflict();
   return { saved, etag: object?.etag };
+});
+
+// Canonicalise both plans from explicitly named fields. Each owner supplies
+// a distinct key. The digest confirms a reviewed plan, never an access grant.
+export const prepareConfigPlan = Effect.fnUntraced(function* (
+  key: string,
+  by: typeof Principal.Type,
+  current: typeof ProjectConfig.Type,
+  { expected, guidance, warningHours }: typeof ConfigPlanInput.Type,
+) {
+  if (current.revision !== expected || expected === Number.MAX_SAFE_INTEGER)
+    return yield* conflict();
+  const next = { expected, guidance, warningHours };
+  const encoded = yield* Schema.encodeEffect(binding)({
+    key,
+    by,
+    current,
+    next,
+  }).pipe(Effect.mapError(unavailable));
+  const apply = { ...next, digest: Digest.make(hash(encoded)) };
+  return { current, apply };
 });
 
 // Only advisory preview preferences live here. Access grants, approval rules
@@ -125,12 +166,7 @@ export function projectConfig(store: Store, actor: Actor) {
     const canEdit = actor.canApproveChange(actor.principal);
     if (!actor.allowed("read") || (edit && !canEdit))
       return yield* Effect.fail(reject(403));
-    const key = [
-      "preview-config",
-      hash(actor.issuer + "\0" + actor.audience),
-      scope.organizationId,
-      scope.projectId,
-    ].join("/");
+    const key = configKey(actor, scope);
     const { saved, etag } = yield* read(store, key);
     const current: typeof ProjectConfig.Type = {
       scope,
@@ -143,25 +179,18 @@ export function projectConfig(store: Store, actor: Actor) {
     return { current, key, etag };
   });
 
-  // Canonicalise both requests from explicitly named fields. The digest is
-  // a confirmation of the reviewed plan, never an access grant.
   const prepare = Effect.fn("config.prepare")(function* ({
     expected,
     guidance,
     warningHours,
   }: typeof ConfigPlanInput.Type) {
     const { current, key, etag } = yield* load(true);
-    if (current.revision !== expected || expected === Number.MAX_SAFE_INTEGER)
-      return yield* conflict();
-    const next = { expected, guidance, warningHours };
-    const encoded = yield* Schema.encodeEffect(binding)({
-      key,
-      by: actor.principal,
-      current,
-      next,
-    }).pipe(Effect.mapError(unavailable));
-    const apply = { ...next, digest: Digest.make(hash(encoded)) };
-    return { plan: { current, apply }, key, etag };
+    const plan = yield* prepareConfigPlan(key, actor.principal, current, {
+      expected,
+      guidance,
+      warningHours,
+    });
+    return { plan, key, etag };
   });
   return {
     get: (_input: typeof ConfigQuery.Type) =>
