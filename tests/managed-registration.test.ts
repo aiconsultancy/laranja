@@ -519,6 +519,8 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       const reviewer = yield* signer("approver");
       const verifier = yield* signer("reader");
       const checker = yield* signer("check");
+      const unrelated = yield* signer("prod");
+      const readers = [operator, reviewer, verifier, checker, unrelated];
       const send = (body: unknown, token: string) =>
         Effect.promise(() => site.send(body, token));
       const call = (path: string, token: string, body?: unknown) =>
@@ -532,8 +534,14 @@ test.each(["passed", "failed", "changed CSS"] as const)(
         changeScope: pin.scope,
         verifiers: ["user:reader", "user:check"],
         members: [
-          ...policy.members,
-          { principal: "user:approver", team: "ops" },
+          ...policy.members.filter(
+            ({ principal }) => principal !== "user:prod",
+          ),
+          { principal: "user:approver", team: "approval" },
+        ],
+        grants: [
+          ...policy.grants.filter(({ team }) => team !== "prod"),
+          { team: "approval", preview: "Admin", production: null },
         ],
       });
       const change = Effect.fnUntraced(function* (
@@ -640,7 +648,10 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       const retained = selectedPin(verified, original.candidateId);
       if (!retained || !Schema.toEquivalence(CandidatePin)(retained, original))
         return yield* Effect.die("Missing selection");
-      expect(verified.candidates[0].preview?.status).toBe("verified");
+      expect(verified.candidates[0].preview).toMatchObject({
+        status: "verified",
+        ticket,
+      });
       // This fixture reads the expected output again for the integrated
       // service. The test fingerprint alone cannot establish byte equivalence.
       const expected = bundleDigest(asset("index.html"), asset("styles.css"));
@@ -654,25 +665,36 @@ test.each(["passed", "failed", "changed CSS"] as const)(
           value.registration.receipt.artifactDigest === expected &&
           actual === expected,
       });
-      if (result !== "passed") {
-        expect((yield* Effect.flip(preflight)).phase).toBe(
-          result === "failed" ? "evidence" : "grant",
-        );
-        expect(values).toEqual(before);
-        expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
-        return;
-      }
-      const { registration, destination } = yield* preflight;
-      expect(destination.origin).toBe(Origin.make("https://example.com"));
-      expect<unknown>(destination.scope).toEqual(pin.scope);
-      expect(values).toEqual(before);
       const writes: string[] = [];
       const put = env.STORE.put.bind(env.STORE);
       env.STORE.put = (key, value, options) => {
         writes.push(key);
         return put(key, value, options);
       };
-      const saved = yield* send(registration, checker);
+      let registrations = 0;
+      const register = Effect.gen(function* () {
+        const { registration, destination } = yield* preflight;
+        expect(destination.origin).toBe(Origin.make("https://example.com"));
+        expect<unknown>(destination.scope).toEqual(pin.scope);
+        expect(values).toEqual(before);
+        registrations++;
+        return { registration, saved: yield* send(registration, checker) };
+      });
+      const outcome = yield* Effect.result(register);
+      if (result !== "passed") {
+        expect(outcome).toMatchObject({
+          _tag: "Failure",
+          failure: { phase: result === "failed" ? "evidence" : "grant" },
+        });
+        expect(registrations).toBe(0);
+        expect(writes).toEqual([]);
+        expect(values).toEqual(before);
+        expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
+        return;
+      }
+      if (outcome._tag === "Failure") return yield* outcome.failure;
+      const { registration, saved } = outcome.success;
+      expect(registrations).toBe(1);
       expect(saved.status).toBe(200);
       const proof = yield* Schema.decodeUnknownEffect(Registered)(
         yield* Effect.promise(() => saved.json()),
@@ -695,12 +717,16 @@ test.each(["passed", "failed", "changed CSS"] as const)(
         offerPath(receipt, registration.generation),
       ]);
       writes.length = 0;
-      expect((yield* send(action, checker)).status).toBe(403);
+      for (const token of readers)
+        expect((yield* send(action, token)).status).toBe(403);
+      expect(writes).toEqual([]);
       expect((yield* send(action, owner)).status).toBe(200);
       expect(yield* served("/", owner)).toBe(expected);
-      expect(
-        (yield* send({ action: "rollback", generation: 2 }, owner)).status,
-      ).toBe(200);
+      const rollback = { action: "rollback", generation: 2 };
+      for (const token of readers)
+        expect((yield* send(rollback, token)).status).toBe(403);
+      expect(writes).toEqual(["release"]);
+      expect((yield* send(rollback, owner)).status).toBe(200);
       expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
       expect(writes).toEqual(["release", "release"]);
       expect(yield* served(preview, verifier)).toBe(expected);
