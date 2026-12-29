@@ -39,6 +39,7 @@ interface PipelineHost {
   // Trusted private installation. Never resolve a destination, source or
   // supervisor from request data. The operator fences the binding throughout.
   readonly current: () => unknown;
+  // Supply the tracked verifier so key lookup shares the sampled request clock.
   readonly verify: ReturnType<typeof verifier>;
   readonly permitted: (
     actor: typeof Principal.Type,
@@ -62,6 +63,43 @@ const samePin = Schema.toEquivalence(CandidatePin);
 const sameScope = Schema.toEquivalence(ChangeScope);
 const denied = () => PlanError.make({ phase: "grant" });
 const unavailable = () => PlanError.make({ phase: "store" });
+
+const attempt = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: PipelineHost,
+  principal: typeof Principal.Type,
+  setup: typeof ManagedTestSetup.Type,
+  current: () => boolean,
+) {
+  const reader = host.reader(principal);
+  const history = yield* readManagedTestHistory(db, {
+    ...reader,
+    current: Effect.succeed(setup),
+    read: (input) =>
+      Effect.suspend(() =>
+        current() ? reader.read(input) : Effect.fail(denied()),
+      ),
+    authorizedHistory: (candidate, key) =>
+      current() &&
+      reader.authorizedHistory(candidate, key) === true &&
+      current(),
+  }).pipe(
+    Effect.mapError((error) =>
+      error.phase === "grant" || !current() ? denied() : unavailable(),
+    ),
+  );
+  const bytes = yield* Schema.encodeEffect(
+    Schema.fromJsonString(ManagedTestHistory),
+  )(history).pipe(Effect.mapError(unavailable));
+  return new Response(bytes, {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    },
+  });
+});
 
 // One already selected preview service. The query accepts no caller-supplied
 // registration, source, lookup key or run ID. It never schedules a job.
@@ -124,35 +162,19 @@ const readAttempt = Effect.fn("pipeline.read")(
       );
     };
     if (!current()) return yield* denied();
-    const reader = host.reader(actor.principal);
-    const history = yield* readManagedTestHistory(db, {
-      ...reader,
-      current: Effect.succeed(setup),
-      read: (input) =>
-        Effect.suspend(() =>
-          current() ? reader.read(input) : Effect.fail(denied()),
-        ),
-      authorizedHistory: (candidate, key) =>
-        current() &&
-        reader.authorizedHistory(candidate, key) === true &&
-        current(),
-    }).pipe(
-      Effect.mapError((error) =>
-        error.phase === "grant" || !current() ? denied() : unavailable(),
-      ),
+    // Hold both data and history-dependent errors until the cancellation
+    // listener has been released and the same grant is checked again.
+    const outcome = yield* attempt(
+      db,
+      host,
+      actor.principal,
+      setup,
+      current,
+    ).pipe(
+      Effect.catchDefect(() => Effect.fail(unavailable())),
+      Effect.result,
     );
-    const bytes = yield* Schema.encodeEffect(
-      Schema.fromJsonString(ManagedTestHistory),
-    )(history).pipe(Effect.mapError(unavailable));
-    const response = new Response(bytes, {
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        "Cross-Origin-Resource-Policy": "same-origin",
-      },
-    });
-    return { response, current };
+    return { outcome, current };
   },
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );
@@ -172,8 +194,8 @@ export function readPipeline(
     return Effect.sync(() => signal.removeEventListener("abort", stop));
   });
   return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
-    Effect.flatMap(({ response, current }) =>
-      current() ? Effect.succeed(response) : Effect.fail(denied()),
+    Effect.flatMap(({ outcome, current }) =>
+      current() ? Effect.fromResult(outcome) : Effect.fail(denied()),
     ),
     Effect.catchDefect(() => Effect.fail(denied())),
   );

@@ -8,6 +8,7 @@ import {
   finishManagedTest,
   reserveManagedTest,
 } from "../../src/hosts/managed-runs.ts";
+import { PlanError } from "../../src/preview-plan/index.ts";
 import { common, pin, primary } from "../../tests/inputs-fixture.ts";
 import { setup, trees } from "../../tests/managed-fixture.ts";
 import { database, open } from "../../tests/managed-run-fixture.ts";
@@ -195,7 +196,7 @@ test.each([
     return Effect.gen(function* () {
       const { db, now, reader, host } = yield* fixture;
       const clock = yield* TestClock.make();
-      yield* clock.setTime(now * 1000);
+      yield* clock.setTime(now * 1000 + 500);
       const input = new Request(request(reader), { signal: cancel.signal });
       let current: unknown = binding;
       let active = true;
@@ -216,7 +217,7 @@ test.each([
                     fault === "expiry"
                       ? clock.setTime((now + 60) * 1000)
                       : fault === "rewind"
-                        ? clock.setTime(now * 1000 - 1)
+                        ? clock.setTime(now * 1000 + 499)
                         : Effect.void,
                   ),
                 ),
@@ -348,3 +349,45 @@ test("an aborted Pipeline read interrupts and joins a pending source read", () =
     expect(closed).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise);
 });
+
+test.each(["result", "store", "defect"] as const)(
+  "revoking only history disclosure at the final handoff withholds the %s",
+  (mode) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const input = request(reader);
+      let disclose = true;
+      let entered = false;
+      const signal = input.signal;
+      const remove = signal.removeEventListener.bind(signal);
+      // Listener cleanup runs as the abort race joins, after the lookup.
+      signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        remove(...args);
+        if (args[0] === "abort") disclose = false;
+      };
+      const changed: Host = {
+        ...host,
+        canDiscloseHistory: (who, destination) =>
+          disclose && host.canDiscloseHistory(who, destination),
+        reader(who) {
+          const source = host.reader(who);
+          return {
+            ...source,
+            read(input) {
+              entered = true;
+              if (mode === "defect") throw new Error("private");
+              if (mode === "store")
+                return Effect.fail(PlanError.make({ phase: "store" }));
+              return source.read(input);
+            },
+          };
+        },
+      };
+      const error = yield* Effect.flip(readPipeline(db, changed, input));
+      expect(entered).toBe(true);
+      expect(disclose).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
