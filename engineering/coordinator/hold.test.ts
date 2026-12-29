@@ -1,0 +1,159 @@
+import { expect, test } from "bun:test";
+
+import { Clock, Effect } from "effect";
+
+import { identities } from "./identity-fixture.ts";
+import { withRuntime } from "./runtime.ts";
+import {
+  access,
+  agent,
+  human,
+  observer,
+  reviewer,
+  runner,
+  scope,
+} from "./signed-fixture.ts";
+
+test.each(["pending", "observed"])(
+  "the signed environment retains a write hold without the gateway (observation %s)",
+  (phase) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime(
+          (host) =>
+            Effect.gen(function* () {
+              const {
+                post,
+                put,
+                approve,
+                accepted,
+                status,
+                target,
+                rules,
+                configure,
+              } = yield* access(host, keys);
+              yield* approve;
+              yield* accepted(runner, "Start", "executing");
+              const live = { ...target, generation: 1 };
+              const control = yield* host.control;
+              const policy = yield* Effect.promise(() =>
+                control.head(scope + "/rules"),
+              );
+              if (!policy) return yield* Effect.die("missing policy");
+              const now = yield* Clock.currentTimeMillis;
+              const order = {
+                target: live,
+                operator: human,
+                deployment: "11111111-2222-3333-4444-111111111111",
+                approval: "a".repeat(64),
+                policyVersion: policy.version,
+                expires: now + 120000,
+              };
+              const stage = (value: unknown) =>
+                put(scope + "/recovery-hold", value);
+              const hold = (value: unknown = order, who: string = human) =>
+                post(who, value, scope, undefined, "/_hold");
+              yield* stage(order);
+              expect((yield* hold()).status).toBe(409);
+              expect(yield* status(runner, "Deliver")).toBe(200);
+              if (phase === "observed") {
+                yield* put(scope + "/observation", {
+                  target: live,
+                  observer,
+                  healthy: true,
+                  observedAt: yield* Clock.currentTimeMillis,
+                });
+                expect(
+                  (yield* post(observer, { action: "Observe", target: live }))
+                    .status,
+                ).toBe(200);
+              }
+              for (const who of [agent, reviewer, observer, runner])
+                expect((yield* hold(order, who)).status).toBe(403);
+              expect(
+                (yield* hold({ ...order, operator: reviewer })).status,
+              ).toBe(403);
+              for (const [invalid, code] of [
+                [{ ...order, expires: now }, 403],
+                [{ ...order, policyVersion: "former" }, 403],
+                [{ ...order, target }, 409],
+                [{ ...order, target: { ...live, operation: "other" } }, 409],
+                [{ ...order, execute: true }, 403],
+              ] as const) {
+                yield* stage(invalid);
+                expect((yield* hold(invalid)).status).toBe(code);
+              }
+              yield* stage(order);
+              const first = yield* hold();
+              expect(first.status).toBe(200);
+              const record = yield* Effect.promise<unknown>(() => first.json());
+              expect(record).toMatchObject({ order, actor: human });
+              yield* host.restart;
+              const retry = yield* hold();
+              expect(retry.status).toBe(200);
+              expect(
+                yield* Effect.promise<unknown>(() => retry.json()),
+              ).toEqual(record);
+              const changed = { ...order, approval: "b".repeat(64) };
+              yield* stage(changed);
+              expect((yield* hold(changed)).status).toBe(409);
+              yield* stage(order);
+              yield* configure({ ...rules, revoked: [human] });
+              expect((yield* hold()).status).toBe(403);
+              const latest = yield* host.control;
+              yield* Effect.promise(() =>
+                latest.delete(scope + "/recovery-hold"),
+              );
+              yield* host.restart;
+              yield* put(scope + "/observation", {
+                target: live,
+                observer,
+                healthy: true,
+                observedAt: yield* Clock.currentTimeMillis,
+              });
+              for (const [who, action] of [
+                [runner, "Deliver"],
+                [agent, "Request"],
+                [runner, "Start"],
+                [human, "Rollback"],
+                [observer, "Observe"],
+              ] as const) {
+                const result = yield* post(who, {
+                  action,
+                  target: who === observer ? live : target,
+                });
+                expect(result.status).toBe(409);
+                expect(result.headers.get("Cache-Control")).toBe("no-store");
+              }
+              for (const path of [
+                "/_environment",
+                "/_recovery",
+                "/_handover",
+                "/_handover-approval",
+                "/_platform",
+                "/_observation",
+                "/other",
+              ]) {
+                expect(
+                  (yield* post(
+                    agent,
+                    { action: "Request", target },
+                    scope,
+                    undefined,
+                    path,
+                  )).status,
+                ).toBe(409);
+              }
+              expect(
+                (yield* post(agent, {}, scope, undefined, "/_serving")).status,
+              ).toBe(200);
+            }),
+          keys.jwks,
+          undefined,
+          "hold",
+        );
+      }),
+    ),
+  30000,
+);

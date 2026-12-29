@@ -99,9 +99,15 @@ const bundle = Effect.fnUntraced(function* (entry: string) {
   return yield* attempt("bundle", () => output.text());
 });
 
-type Profile = "approval" | "lose-provider-reply" | "serving" | "origin";
+type Profile =
+  | "hold"
+  | "approval"
+  | "lose-provider-reply"
+  | "serving"
+  | "origin";
 
 function hostEntry(trusted: boolean, profile?: Profile) {
+  if (profile === "hold") return "./hold-fixture.ts";
   if (profile === "approval") return "./approval-fixture.ts";
   const host =
     profile === "origin"
