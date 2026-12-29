@@ -211,7 +211,14 @@ test(
       const callback = "/_direct-observe";
       const read = (token: string, body = "{}") =>
         send(token, body, "/_direct-view");
-      expect((yield* read(owner)).status).toBe(403);
+      const executing = yield* read(owner);
+      expect(executing.status).toBe(200);
+      expect(yield* Effect.promise(() => executing.json())).toMatchObject({
+        phase: "executing",
+        current: first.plan.release,
+        health: "unknown",
+        actions: [],
+      });
       for (const token of [
         owner,
         reviewer,

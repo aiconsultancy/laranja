@@ -109,7 +109,14 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
     return deny();
 
   const snapshot = () =>
-    directSnapshot(kv, folder, target, original, input, settled);
+    directSnapshot(
+      kv,
+      folder,
+      target,
+      original,
+      observedAt,
+      settled ? input : undefined,
+    );
   if (!snapshot()) return conflict();
   if (!settled) {
     yield* checkWriter(kv, bindings, request, scope);
@@ -165,19 +172,25 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
 });
 
 // Replay only this exact reservation, including all three original
-// authorities. Later expiry never undoes a completed dispatch.
+// authorities. Later expiry never undoes a completed dispatch. Bound
+// application by the observation time or, while awaiting one, the read.
+// Require the exact observation only when it is already in the journal.
 export function directSnapshot(
   kv: SyncKvStorage,
   folder: typeof DirectRegistration.Type,
   target: typeof Target.Type,
   original: Change,
-  input: Change,
-  settled: boolean,
+  through: number,
+  recorded?: Change,
 ) {
   const { policyVersion, rules, reviewer } = folder;
-  if (input.action._tag !== "Observe") return;
-  const { observedAt } = input.action;
-  if (observedAt === undefined) return;
+  const settled = recorded !== undefined;
+  if (
+    recorded &&
+    (recorded.action._tag !== "Observe" ||
+      recorded.action.observedAt !== through)
+  )
+    return;
 
   const current = observationRegistration(kv, target, settled);
   const state = stateOf(kv.get("state"));
@@ -192,7 +205,7 @@ export function directSnapshot(
     !sameTarget(live.value, target) ||
     !Schema.is(Schema.Natural)(since) ||
     since === 0 ||
-    since > observedAt ||
+    since > through ||
     Option.isNone(state) ||
     state.value._tag !== (settled ? "idle" : "executing")
   )
@@ -207,7 +220,7 @@ export function directSnapshot(
     (command, saved) => {
       if (saved.delegation || saved.policyVersion !== policyVersion)
         return false;
-      const at = command.action._tag === "Observe" ? observedAt : since;
+      const at = command.action._tag === "Observe" ? through : since;
       if (
         saved.expires <= at ||
         !grant(rules, command.actor, command.action._tag, original, at)
@@ -221,7 +234,7 @@ export function directSnapshot(
         case "Start":
           return command.actor === rules.policy.runner;
         case "Observe":
-          return sameCommand(command, input);
+          return recorded !== undefined && sameCommand(command, recorded);
         case "Cancel":
         case "Rollback":
           return false;

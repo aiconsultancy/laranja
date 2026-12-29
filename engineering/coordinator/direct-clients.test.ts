@@ -13,8 +13,12 @@ import { Target } from "./delivery.ts";
 import { manifestKey } from "./desired.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { destination, scope } from "./direct-folder-fixture.ts";
-import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
-import type { CoordinatorRuntime } from "./runtime.ts";
+import {
+  directNamespace,
+  fixture,
+  json,
+  rehearsal,
+} from "./direct-test-fixture.ts";
 
 const app = destination.origin;
 const assertion = "Cf-Access-Jwt-Assertion";
@@ -43,60 +47,6 @@ const payload = Schema.decodeUnknownEffect(
     }),
   }),
 );
-
-// Isolated service binding for this one synthetic installation. Preserve
-// the signed caller. Translate only the gateway's empty environment read.
-function directNamespace(host: CoordinatorRuntime) {
-  const calls: string[] = [];
-  const lookups: string[] = [];
-  const responses: number[] = [];
-  return {
-    calls,
-    lookups,
-    responses,
-    getByName: (name: string) => {
-      lookups.push(name);
-      return {
-        fetch: (request: Request) =>
-          Effect.runPromise(
-            Effect.gen(function* () {
-              calls.push(name);
-              const token = request.headers.get(assertion);
-              if (
-                name !== scope ||
-                request.url !== "https://coordinator.invalid/_environment" ||
-                request.method !== "POST" ||
-                request.headers.has("X-Laranja-Epoch") ||
-                request.headers.get("content-type") !== "application/json" ||
-                !token
-              )
-                return new Response(null, { status: 403 });
-              const data = new Uint8Array(
-                yield* Effect.promise(() => request.arrayBuffer()),
-              );
-              if (data.length !== 2 || data[0] !== 123 || data[1] !== 125)
-                return new Response(null, { status: 409 });
-              const response = yield* host.request(
-                scope,
-                new Request(app + "/_direct-view", {
-                  method: "POST",
-                  body: "{}",
-                  headers: {
-                    [assertion]: token,
-                    "Content-Type": "application/json",
-                    "Content-Length": "2",
-                    "X-Laranja-Command": "1",
-                  },
-                }),
-              );
-              responses.push(response.status);
-              return response;
-            }),
-          ),
-      };
-    },
-  };
-}
 
 test(
   "the signed direct journal reaches the dashboard, CLI operation and MCP after restart",
@@ -175,7 +125,7 @@ test(
       const runner = yield* keys.token("service:runner.access");
       expect((yield* send(owner, reserve)).status).toBe(200);
       expect((yield* send(reviewer, approve)).status).toBe(200);
-      for (const action of ["Start", "Deliver"] as const)
+      for (const action of ["Start", "Deliver"] as const) {
         expect(
           (yield* send(
             runner,
@@ -183,7 +133,9 @@ test(
             "/_direct-run",
           )).status,
         ).toBe(200);
-      expect((yield* call(owner, "/p/project", query)).status).toBe(403);
+        if (action === "Start")
+          expect((yield* call(owner, "/p/project", query)).status).toBe(403);
+      }
       const observer = registration.rules.observer;
       const report = yield* Schema.decodeEffect(Report)({
         observer,
