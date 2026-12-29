@@ -162,11 +162,14 @@ const command = Effect.fnUntraced(function* (
     if (
       !state ||
       !inFlight(state) ||
+      kv.get("pending") !== undefined ||
       !(yield* confirmed(bindings, execution(state)))
     )
       return deny(409);
     const report = yield* observation(kv, control, session);
     now = report.now;
+    if (!switchJournal(kv, target.scope, now, session)?.acknowledged)
+      return deny(409);
     facts = {
       _tag: "Observe",
       healthy: report.healthy,
@@ -318,7 +321,7 @@ const refresh = Effect.fnUntraced(function* (
     if (at === undefined) return deny();
     if (
       at - report.observedAt > observationWindowMs ||
-      !refreshObservation(kv, session, report)
+      !refreshObservation(kv, session, report, at)
     )
       return deny(409);
     return Response.json(input, { headers: { "Cache-Control": "no-store" } });

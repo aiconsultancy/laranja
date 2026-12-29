@@ -404,10 +404,6 @@ function reportHistory(kv: Reader, target: typeof Target.Type) {
   return { first, latest };
 }
 
-function acceptedReport(kv: SyncKvStorage, target: typeof Target.Type) {
-  return reportHistory(kv, target)?.latest;
-}
-
 export function unobserved(kv: Reader, target: typeof Target.Type) {
   return (
     kv.get(journalKey("Observe", target.operation)) === undefined &&
@@ -806,6 +802,7 @@ export function observationTimes(
     );
   return {
     first,
+    latest,
     after: [...reconciled.steps, observation(first)],
     refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
@@ -929,13 +926,26 @@ export function journalChronology(
   return { record, finish };
 }
 
+function acceptedReport(
+  kv: Reader,
+  target: typeof Target.Type,
+  since: number,
+  now: number,
+) {
+  const saved = reconciliation(kv, target, since, now);
+  return saved && observationTimes(kv, target, since, saved, now)?.latest;
+}
+
 export function refreshObservation(
   kv: SyncKvStorage,
   session: Session,
   report: typeof Report.Type,
+  now: number,
 ) {
   const { target } = session.intent;
-  const prior = acceptedReport(kv, target);
+  const since = kv.get("appliedAt");
+  if (!Schema.is(Schema.Natural)(since)) return false;
+  const prior = acceptedReport(kv, target, since, now);
   if (
     !prior ||
     prior.observer !== session.principal ||
@@ -956,13 +966,12 @@ export function signedObservation(
   report: typeof Report.Type,
   now: number,
 ) {
-  const accepted = acceptedReport(kv, target);
   const since = kv.get("appliedAt");
   if (!Schema.is(Schema.Natural)(since)) return;
+  const accepted = acceptedReport(kv, target, since, now);
   const recovery = rollbackRecovery(kv, target, since);
   if (
     !accepted ||
-    !reconciliation(kv, target, since, now) ||
     recovery === null ||
     recovery?.operator === report.observer ||
     accepted.observer !== report.observer ||

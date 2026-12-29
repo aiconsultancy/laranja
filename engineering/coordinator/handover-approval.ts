@@ -485,8 +485,8 @@ export const receiptExecutionLimit = 64;
 
 // Keep the execution index separate from approvals. An unused or
 // renewed order alone says nothing about an occupied provider label.
-function* executionRows(kv: InspectionStore, limit: number | "restore") {
-  if (limit !== "restore") {
+function* executionRows(kv: InspectionStore, limit: number | "all") {
+  if (limit !== "all") {
     yield* kv.list({ prefix: executionPrefix, limit: limit + 1 });
     return;
   }
@@ -497,7 +497,7 @@ function* executionRows(kv: InspectionStore, limit: number | "restore") {
 export function* handoverExecutions(
   kv: InspectionStore,
   scope: typeof Scope.Type,
-  limit: number | "restore",
+  limit: number | "all",
 ) {
   let count = 0;
   for (const [key, value] of executionRows(kv, limit)) {
@@ -521,7 +521,7 @@ export function executionWindows(
   kv: InspectionStore,
   scope: typeof Scope.Type,
   now: number,
-  limit: number | "restore",
+  limit: number | "all",
 ) {
   const transitions = new Map<typeof HandoverInstruction.Type._tag, Decision>();
   const imports: Decision[] = [];
@@ -834,7 +834,7 @@ export function reopeningSequence(
     !idlePointer(kv, target.scope)
   )
     return;
-  const saved = executionWindows(kv, target.scope, now, "restore");
+  const saved = executionWindows(kv, target.scope, now, "all");
   const audit =
     saved && inspectTransfer(kv, source, history, saved, now, "restore");
   if (!saved || !audit) return;

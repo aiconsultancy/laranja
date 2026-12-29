@@ -534,7 +534,8 @@ When multiple Restore attempts compete, the coordinator now saves them
 with the winner. Confirm reader compatibility before an upgrade or downgrade.
 An older winner-only record cannot establish earlier attempts. Superseded
 attempts without independent confirmation can leave inspection inconclusive
-even after a different attempt succeeds. Check R2 and the operator records.
+even after a different attempt succeeds. This includes repeated renewals
+of the same Restore order. Check R2 and the operator records.
 
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
@@ -561,6 +562,10 @@ Cancel, Observe and observation refresh check their own session and grant
 inside SQLite. These three commands check ownership once before the decision,
 so keep the writer stable through commit. Cancel needs no promotion proof.
 Observation reports must still be within the 30-second window at that sample.
+Observe checks the acknowledged switch and replays both release slots
+before settlement. Refresh and health projection check the original signed
+observation against reconciliation. A later report cannot extend the
+original deadline for acknowledging that switch.
 R2 and SQLite cannot commit atomically. Repeated reads cannot establish
 exclusive custody or prevent a delayed publication. If custody is uncertain,
 stop and reconcile the actual writer independently.
@@ -671,8 +676,13 @@ eligible. This commits execution 65. Signed inspection then refuses even
 the Restore receipt. Before releasing the pilot, verify the SQLite Restore
 and reopening records and the stamped R2 pointer independently.
 
-Label admission and projection read at most 64 executions plus one overflow
-row. Restore records the digest of the closing order in the same transaction
+A label lookup reads at most 64 executions plus one overflow row. Switch
+checks, including Rollback and Deliver offers, page through all retained
+executions. They check one policy history from the earliest retained Import
+through Pause, Activate, the application journal and the current policy.
+Measure the longest retained history before hosting, including repeated
+reads through dispatch and acknowledgement.
+Restore records the digest of the closing order in the same transaction
 as its execution. Before closing or reopening, Restore pages through all
 retained executions, including converted histories. It checks signed
 decisions when present, release and recovery records, and policy order.
@@ -794,7 +804,8 @@ A substituted snapshot or lost custody requires independent reconciliation.
 Exact retries and Cancel retain their checks. Cancel a colliding reservation
 before Start. If an old Start or Rollback already committed, an operation-keyed
 provider may refuse Deliver or ResumeRollback after desired state advances.
-Reconcile cannot accept the old switch. Preserve pending evidence for
+Before either command, verify that the provider can still execute this
+exact operation. Reconcile cannot accept the old switch. Preserve pending evidence for
 independent repair.
 An unreadable index after activation can also block Rollback while a failed
 observation prevents Restore. Keep the independent recovery route available.
@@ -805,7 +816,11 @@ retained staging label, inspection returns an empty 409. Keep writes paused
 and verify the actual provider history independently. A later 200 after
 another release cannot resolve the earlier ambiguity. If Restore leaves that
 acknowledgement in place, the conflict persists. During an operator
-recovery hold even receipt reads return 409.
+recovery hold even receipt reads return 409. Preserve the hold and all
+associated records, including `recovery:gateway-applied-at`,
+`recovery:gateway-approval`, `recovery:gateway-dispatch` and
+`recovery:gateway-reconciliation`. Any one of these records blocks
+switches and Restore. There is no automatic unfreeze.
 
 A rules version identifies one write to the scoped policy. The approvals
 and renewals for executed or attempted orders, retained release decisions

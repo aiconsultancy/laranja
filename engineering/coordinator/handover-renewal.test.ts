@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
+import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import {
+  activateSite,
   backup,
   parties,
   deliverAfterActivate,
@@ -14,13 +16,20 @@ import {
   pause,
   restorePaused,
 } from "./approval-site-fixture.ts";
+import { Target } from "./delivery.ts";
 import {
   approvalKey,
   reopeningAttemptsKey,
   reopeningKey,
 } from "./handover-approval.ts";
-import { JournalEntry } from "./journal.ts";
-import { human as operator, scope, observer } from "./signed-fixture.ts";
+import { JournalEntry, reconcileKey } from "./journal.ts";
+import {
+  human as operator,
+  scope,
+  observer,
+  reviewer,
+  runner,
+} from "./signed-fixture.ts";
 
 test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
   "a contradictory Restore cannot be renewed or completed (%s)",
@@ -451,6 +460,191 @@ test(
           expect(replacement.digest).toBe(original.digest);
         }
         expect((yield* site.submit(operator, pin)).status).toBe(200);
+      }),
+    ),
+  30000,
+);
+
+test.each([
+  ["Start", runner, "recurring activation"],
+  ["Rollback", operator, "recurring activation"],
+  ["Deliver", runner, "recurring activation"],
+  ["Observe", observer, "recurring activation"],
+  ["Observe", observer, "damaged slot"],
+  ["Rollback", operator, "superseded Import"],
+] as const)(
+  "%s by %s checks the whole signed handover and journal (%s)",
+  (action, actor, fault) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const legacy = fault === "superseded Import";
+        const earlier = legacy ? yield* site.importPilot : undefined;
+        if (legacy) yield* site.configure(site.staffed);
+        const { send, live } = yield* activateSite(site, host);
+        const { post, target } = site.candidate;
+        const prior = {
+          ...target,
+          operation: Target.fields.operation.make("cancelled"),
+        };
+        yield* send(operator, "Request", prior);
+        yield* send(operator, "Cancel", prior);
+        if (action !== "Rollback") {
+          yield* send(operator, "Request");
+          yield* send(reviewer, "Approve");
+        }
+        if (action === "Deliver" || action === "Observe")
+          yield* send(runner, "Start");
+        if (action === "Observe") {
+          yield* send(runner, "Deliver");
+          yield* site.put(scope + "/observation", {
+            target: live,
+            observer,
+            healthy: true,
+            observedAt: yield* Clock.currentTimeMillis,
+          });
+        }
+        const saved = yield* site.snapshot;
+        const storage = { ...saved.storage };
+        const version = earlier
+          ? (yield* decodeRecord(execution(saved, earlier))).authority
+              .policyVersion
+          : "intervening";
+        if (earlier) {
+          // A legacy writer recorded both Imports but neither gate approval.
+          // A, B, A, C is possible only if the first Import is ignored.
+          yield* site.configure(site.staffed);
+          for (const [key, value] of Object.entries(storage)) {
+            if (!key.startsWith("handover:execution:")) continue;
+            const record = yield* decodeRecord(value);
+            if (record.order.instruction._tag === "Import") continue;
+            delete storage[key];
+            delete storage[approvalKey(record.digest)];
+          }
+        }
+        const rows = { ...storage };
+        if (fault === "damaged slot") {
+          const state = yield* Schema.decodeUnknownEffect(Schema.JsonObject)(
+            rows["state"],
+          );
+          rows["state"] = { ...state, live: "d".repeat(64) };
+        } else {
+          // A policy version cannot recur after an intervening replacement.
+          for (const prefix of ["admit:", "Cancel:"]) {
+            const key = prefix + prior.operation;
+            const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(
+              rows[key],
+            );
+            rows[key] = {
+              ...entry,
+              authority: { ...entry.authority, policyVersion: version },
+            };
+          }
+        }
+        yield* site.loadSnapshot(rows);
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        const { plan } = site.earlier;
+        const rollback = { ...target, plan: { ...plan, id: plan.evidence } };
+        const proposal = action === "Rollback" ? rollback : target;
+        const command = post(
+          actor,
+          { action, target: action === "Observe" ? live : proposal },
+          scope,
+          "3",
+        );
+        expect((yield* command).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.loadSnapshot(storage);
+        const accepted = yield* command;
+        expect(accepted.status).toBe(200);
+        expect(
+          yield* Effect.promise<unknown>(() => accepted.json()),
+        ).toMatchObject({ operation: target.operation });
+      }),
+    ),
+  30000,
+);
+
+test.each(["refresh", "health"])(
+  "%s checks reconciliation against the first observation even after a refresh",
+  (path) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { send, live } = yield* deliverAfterActivate(site, host);
+        const { post } = site.candidate;
+        const first = yield* Clock.currentTimeMillis;
+        const observe = (observedAt: number) =>
+          site.put(scope + "/observation", {
+            observer,
+            target: live,
+            observedAt,
+            healthy: true,
+          });
+        yield* observe(first);
+        yield* send(observer, "Observe", live);
+        yield* site.configure({
+          ...site.staffed,
+          policy: {
+            ...site.staffed.policy,
+            changeScope: { organizationId: "example", projectId: "app" },
+          },
+        });
+        const refresh = Effect.fnUntraced(function* (observedAt: number) {
+          yield* observe(observedAt);
+          yield* site.time(observedAt);
+          return (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status;
+        });
+        const now = first + 31_000;
+        expect(yield* refresh(now)).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const report = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          storage["Observe:" + live.operation],
+        );
+        const admission = {
+          target: live,
+          operator,
+          authority: report.authority,
+        };
+        for (const elapsed of [30_001, 30_000]) {
+          yield* site.loadSnapshot({
+            ...storage,
+            [reconcileKey(live)]: {
+              ...admission,
+              acknowledgedAt: first + elapsed,
+            },
+          });
+          const before = (yield* site.snapshot).storage;
+          const valid = elapsed === 30_000;
+          if (path === "refresh") {
+            expect(yield* refresh(now + 1)).toBe(valid ? 200 : 409);
+            if (!valid) expect((yield* site.snapshot).storage).toEqual(before);
+          } else {
+            yield* site.time(now);
+            const response = yield* post(
+              operator,
+              {},
+              scope,
+              "3",
+              "/_environment",
+            );
+            expect(response.status).toBe(200);
+            const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+              yield* Effect.promise<unknown>(() => response.json()),
+            );
+            expect(view.health).toBe(valid ? "healthy" : "unknown");
+            expect(view.observedAt).toBe(
+              valid
+                ? EnvironmentView.fields.observedAt.schema.make(now)
+                : undefined,
+            );
+          }
+        }
       }),
     ),
   30000,

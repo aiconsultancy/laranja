@@ -43,7 +43,7 @@ import {
   savedHandover,
   transitionReceipts,
   transitionChain,
-  switchTimeline,
+  directTimeline,
   inspectTransfer,
   matchesImport,
   matchesTarget,
@@ -172,23 +172,50 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
+// A signed switch must preserve the same route back to the pilot as
+// Restore. Replay all retained decisions, including superseded stagings,
+// without requiring signatures that predate the approval protocol.
+function importedTimeline(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+  through: number,
+) {
+  const source = readSource(kv);
+  const history = transitionReceipts(kv, scope);
+  if (!source || !history || currentHandover(kv)?.writer !== "coordinator")
+    return;
+  const saved = executionWindows(kv, scope, through, "all");
+  if (!saved) return;
+  const audit = inspectTransfer(kv, source, history, saved, through, "restore");
+  if (!audit) return;
+  return {
+    applied: history.applied,
+    ...audit.times,
+    gates: audit.gates,
+    imports: saved.imports,
+  };
+}
+
 export function switchJournal(
   kv: InspectionStore,
   scope: typeof Scope.Type,
   through: number,
   policy: PolicySnapshot,
 ) {
-  const result = switchTimeline(kv, scope, through);
+  const result =
+    kv.get(backup) === undefined
+      ? directTimeline(kv, scope, through)
+      : importedTimeline(kv, scope, through);
   if (
     result &&
     orderedPolicies(
       {
-        prefix: [],
+        prefix: result.gates.map(decisionUse),
         windows: result.windows,
         suffix: [policyUse(policy.authority, through)],
       },
-      [],
-      [],
+      result.imports,
+      result.gates,
       policy,
     )
   )

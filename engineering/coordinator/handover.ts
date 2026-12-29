@@ -418,44 +418,54 @@ export function handover(
   return reply(fence);
 }
 
-// Pause clears the acknowledgement time. A later applied generation
-// requires an acknowledgement after Activate. Observe settles that switch
-// atomically, even when a later operation has already been reserved.
+// Replay from the original pilot or the empty direct seed. Observe moves
+// live into rollback, so both slots must match before it can settle.
 function switchTimes(
   kv: InspectionStore,
-  original: typeof Target.Type,
-  history: NonNullable<ReturnType<typeof transitionReceipts>>,
-  stages: Iterable<typeof State.Type>,
+  state: typeof model.Type,
+  applied: typeof Target.Type | null,
   now: number,
+  pilot?: {
+    source: typeof ImportSource.Type;
+    stages: Iterable<typeof State.Type>;
+    activated: boolean;
+  },
 ) {
   if (!linkedJournalEvidence(kv)) return;
-  const { state, applied, pending, instruction } = history;
   const since = kv.get("appliedAt");
+  const source = pilot?.source.target;
+  const original = pilot?.source.instruction.original ?? initialState;
   if (
-    applied.scope !== original.scope ||
-    applied.generation < original.generation
+    source &&
+    (!applied ||
+      applied.scope !== source.scope ||
+      applied.generation < source.generation)
   )
-    return undefined;
+    return;
   const acknowledged =
-    inFlight(state) && state.generation === applied.generation;
+    inFlight(state) && state.generation === applied?.generation;
   if (
     state._tag !== "idle" &&
     !acknowledged &&
     kv.get(reconcileKey(state)) !== undefined
   )
-    return undefined;
-  if (applied.generation === original.generation) {
+    return;
+  // Pause clears the acknowledgement time. Only coordinator switches
+  // have a dated acknowledgement and an observation.
+  if (!applied || source?.generation === applied.generation) {
     if (
       since !== undefined ||
-      !sameTarget(applied, original) ||
-      kv.get(reconcileKey(applied)) !== undefined ||
-      !unobserved(kv, applied)
+      (applied &&
+        (!source ||
+          !sameTarget(applied, source) ||
+          kv.get(reconcileKey(applied)) !== undefined ||
+          !unobserved(kv, applied)))
     )
       return;
   } else if (!Schema.is(Schema.Natural)(since) || since > now) return;
   const chronology = journalChronology(
     kv,
-    instruction.original,
+    original,
     state,
     applied,
     since,
@@ -463,28 +473,25 @@ function switchTimes(
   );
   const journal = inspectJournal(
     kv,
-    instruction.original,
     original,
+    source ?? null,
     state,
     applied,
-    stages,
+    pilot?.stages ?? [],
     chronology.record,
   );
-  if (
-    !journal ||
-    (journal.count > 0 &&
-      !history.receipts.some((step) => step.instruction._tag === "Activate"))
-  )
-    return;
-  return chronology.finish(acknowledged, pending !== undefined);
+  if (!journal || (journal.count > 0 && pilot && !pilot.activated)) return;
+  const times = chronology.finish(
+    acknowledged,
+    kv.get("pending") !== undefined,
+  );
+  return times && { ...times, acknowledged };
 }
 
 export const legacyKey = "migration:legacy-source";
 export const decodeSource = Schema.decodeUnknownOption(ImportSource, {
   onExcessProperty: "error",
 });
-// Only the first delivery starts empty. A pilot has no coordinator
-// acknowledgement, so require its exact imported target instead.
 const decodeAppliedTarget = Schema.decodeUnknownOption(Schema.NullOr(Target), {
   onExcessProperty: "error",
 });
@@ -492,9 +499,7 @@ const decodeModel = Schema.decodeUnknownOption(model, {
   onExcessProperty: "error",
 });
 
-// Rebuild both the live and rollback slots. A matching last execution
-// alone cannot establish what an observation would move into rollback.
-export function switchTimeline(
+export function directTimeline(
   kv: InspectionStore,
   scope: typeof Scope.Type,
   through: number,
@@ -502,70 +507,17 @@ export function switchTimeline(
   const state = Option.getOrUndefined(decodeModel(kv.get("state")));
   const applied = Option.getOrUndefined(decodeAppliedTarget(kv.get("applied")));
   const original = Option.getOrUndefined(decodePointer(kv.get("original")));
-  const raw = kv.get("migration:source");
-  const source = Option.getOrUndefined(decodeSource(raw));
   if (
     !state ||
     state.staticScope !== scope ||
     applied === undefined ||
     !original ||
-    kv.get("dispatch") !== true ||
-    !linkedJournalEvidence(kv)
+    !samePointer(original, initialState) ||
+    kv.get("dispatch") !== true
   )
     return;
-  if (raw === undefined) {
-    if (!samePointer(original, initialState)) return;
-  } else if (
-    !source ||
-    !applied ||
-    source.instruction.scope !== scope ||
-    !samePointer(original, source.instruction.original) ||
-    !samePointer(original, source.instruction.expected) ||
-    !matchesTarget(original, source.target)
-  )
-    return;
-  const since = kv.get("appliedAt");
-  const acknowledged =
-    inFlight(state) && state.generation === applied?.generation;
-  if (
-    !acknowledged &&
-    state._tag !== "idle" &&
-    kv.get(reconcileKey(state)) !== undefined
-  )
-    return;
-  if (!applied || source?.target.generation === applied.generation) {
-    if (
-      since !== undefined ||
-      (applied &&
-        (!unobserved(kv, applied) ||
-          kv.get(reconcileKey(applied)) !== undefined))
-    )
-      return;
-  } else if (!Schema.is(Schema.Natural)(since) || since > through) return;
-  const chronology = journalChronology(
-    kv,
-    original,
-    state,
-    applied,
-    since,
-    through,
-  );
-  const journal = inspectJournal(
-    kv,
-    original,
-    source?.target ?? null,
-    state,
-    applied,
-    source ? [original] : [],
-    chronology.record,
-  );
-  if (!journal) return;
-  const times = chronology.finish(
-    acknowledged,
-    kv.get("pending") !== undefined,
-  );
-  if (times) return { applied, acknowledged, windows: times.windows };
-  return undefined;
+  const times = switchTimes(kv, state, applied, through);
+  return times && { applied, ...times, gates: [], imports: [] };
 }
 
 export function matchesTarget(
@@ -708,7 +660,11 @@ export function inspectTransfer<Decision extends TransferWindow>(
     staging.labels.has(applied.operation)
   )
     return;
-  const times = switchTimes(kv, source.target, history, staging.pointers, now);
+  const times = switchTimes(kv, history.state, applied, now, {
+    source,
+    stages: staging.pointers,
+    activated: receipts.some((step) => step.instruction._tag === "Activate"),
+  });
   if (!times) return;
   const gates: Decision[] = [];
   for (const step of receipts) {
