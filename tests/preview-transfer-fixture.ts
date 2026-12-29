@@ -95,7 +95,7 @@ const readApproval = Effect.fnUntraced(function* (read: Read) {
   const { change, source, destination } = approval;
   const selection = currentSelection(change);
   if (
-    !selection?.pin.source ||
+    !selection ||
     !samePin(selection.pin, source.pin) ||
     !samePin(source.pin, destination.pin) ||
     source.serviceId !== destination.serviceId ||
@@ -140,11 +140,21 @@ export const compareTransfer = Effect.gen(function* () {
   )
     return yield* mismatch();
   const { source, destination, moduleDigest, artifactDigest } = approved;
-  const { scope, changeId, candidateId, generation, revision } = source.pin;
+  const {
+    scope,
+    changeId,
+    version,
+    proposalDigest,
+    candidateId,
+    generation,
+    revision,
+  } = source.pin;
   return {
     advisory: true,
     scope,
     changeId,
+    version,
+    proposalDigest,
     candidateId,
     generation,
     revision,

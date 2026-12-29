@@ -123,6 +123,8 @@ test("the selected module and assets match at a second approved preview with ind
       advisory: true,
       scope,
       changeId,
+      version,
+      proposalDigest,
       candidateId: pin.candidateId,
       generation: pin.generation,
       revision: pin.revision,
@@ -130,6 +132,40 @@ test("the selected module and assets match at a second approved preview with ind
       source: source.operation,
       destination: destination.operation,
       ...digests,
+    });
+  }).pipe(Effect.runPromise));
+
+test("the selected revision can have no provider alias when both registrations match", () =>
+  Effect.gen(function* () {
+    const local = { ...pin, source: null, generation: 0 };
+    const from = { ...source, pin: local };
+    const to = { ...destination, pin: local };
+    const records = {
+      approvedNonProduction: Effect.succeed({
+        ...approval,
+        source: from,
+        destination: to,
+        change: {
+          ...change,
+          candidates: [
+            { ...change.candidates[0], source: null, generation: 0 },
+          ],
+          selections: [{ ...change.selections[0], pin: local }],
+        },
+      }),
+      tested: Effect.succeed({ ...tested, registration: from }),
+      observed: Effect.succeed({ ...observed, registration: to }),
+    };
+    expect(yield* compare(records)).toMatchObject({
+      revision: pin.revision,
+      generation: 0,
+    });
+    yield* mismatch({
+      ...records,
+      observed: Effect.succeed({
+        ...observed,
+        registration: { ...to, pin: { ...local, source: pin.source } },
+      }),
     });
   }).pipe(Effect.runPromise));
 
@@ -182,8 +218,10 @@ test("each authenticated observation must identify exactly its own registered ta
       { operation: "other" },
       { pin: { ...pin, revision: "e".repeat(40) } },
       { pin: { ...pin, scope: { ...scope, projectId: "outside" } } },
-      { bindings: { ...destination.bindings, backend: "other" } },
-      { bindings: { ...source.bindings, storeId: "other" } },
+      ...[source, destination].flatMap(({ bindings }) => [
+        { bindings: { ...bindings, backend: "other" } },
+        { bindings: { ...bindings, storeId: "other" } },
+      ]),
     ]) {
       yield* mismatch({
         tested: Effect.succeed({
@@ -245,6 +283,65 @@ test("recompute both digests, including optional asset presence, on both sides",
     });
   }).pipe(Effect.runPromise));
 
+test("the full 4 MiB module and two independently padded assets fit exactly at the decoded limit", () =>
+  Effect.gen(function* () {
+    const mib = 1024 * 1024;
+    const module = Buffer.alloc(4 * mib, 65);
+    const page = Buffer.alloc(mib, 66);
+    // One byte over needs the same encoded length. Three over also
+    // exercises the pre-decode bound.
+    for (const extra of [0, 1, 3]) {
+      const style = Buffer.alloc(mib + extra, 67);
+      const assets = {
+        html: page.toString("base64"),
+        css: style.toString("base64"),
+      };
+      expect(assets.html).toEndWith("==");
+      expect(assets.css).toEndWith(extra === 1 ? "=" : "==");
+      const expected = {
+        moduleDigest: hash(module),
+        artifactDigest: bundleDigest(page, style),
+      };
+      const records = {
+        approvedNonProduction: Effect.succeed({ ...approval, ...expected }),
+        tested: Effect.succeed({ ...tested, ...expected, module, assets }),
+        observed: Effect.succeed({
+          ...observed,
+          ...expected,
+          module: Uint8Array.from(module),
+          assets,
+        }),
+      };
+      if (extra === 0) expect(yield* compare(records)).toMatchObject(expected);
+      else if (extra === 1) yield* mismatch(records);
+      else
+        expect((yield* Effect.flip(compare(records))).phase).toBe("evidence");
+    }
+  }).pipe(Effect.runPromise));
+
+test("account IDs and HTTPS origins reject alternate spellings of the source", () =>
+  Effect.gen(function* () {
+    for (const patch of [
+      { account: source.account.toUpperCase() },
+      { origin: "https://FIRST.example.org" },
+      { origin: source.origin + ":443" },
+      { origin: source.origin + "/" },
+      { origin: source.origin + "." },
+    ]) {
+      const expected = {
+        ...approval,
+        destination: { ...destination, ...patch },
+      };
+      const error = yield* Effect.flip(
+        compare({
+          approvedNonProduction: Effect.succeed(expected),
+          tested: Effect.die("unexpected source access"),
+        }),
+      );
+      expect(error.phase).toBe("evidence");
+    }
+  }).pipe(Effect.runPromise));
+
 test("malformed evidence, additional bindings or assets and failed tests stay private", () =>
   Effect.gen(function* () {
     for (const host of [
@@ -285,7 +382,7 @@ test("malformed evidence, additional bindings or assets and failed tests stay pr
     }
   }).pipe(Effect.runPromise));
 
-test("neither the test nor the readback can select an account, and late withdrawal stops comparison", () =>
+test("denied or withdrawn approval stops the comparison", () =>
   Effect.gen(function* () {
     const denied = Effect.fail(PlanError.make({ phase: "grant" }));
     expect(
