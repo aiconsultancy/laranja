@@ -12,12 +12,12 @@ import {
   retainedFolder,
   revisionKey,
 } from "./direct-admission.ts";
+import { DirectExecution, executeDirect } from "./direct-execution.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
 import { Scope } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { TrustedHost as Host } from "./trusted-fixture.ts";
+import { TrustedHost as Host } from "./trusted.ts";
 import { seed } from "./worker.ts";
-export { TrialProvider } from "./trial-provider.ts";
 
 // Only the isolated Workerd harness can reach this stub. CONTROL transports
 // synthetic installation data and faults. The SQLite copy alone is current.
@@ -54,7 +54,9 @@ const fixture = Schema.Struct({
   beforeAdmission: Schema.optionalKey(fault),
 });
 const injection = "fixture:before-admission";
-const codec = Schema.fromJsonString(DirectIntent);
+const codec = Schema.fromJsonString(
+  Schema.Union([DirectIntent, DirectExecution]),
+);
 const failed = () => deny(400);
 
 const run = Effect.fnUntraced(function* (host: Host, request: Request) {
@@ -80,6 +82,8 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       approval: row(2),
       dispatch: kv.get("dispatch"),
       applied: kv.get("applied"),
+      pending: kv.get("pending"),
+      appliedAt: kv.get("appliedAt"),
       held:
         kv.get(recoveryHoldKey) !== undefined ||
         kv.get(directHold) !== undefined,
@@ -159,8 +163,42 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       return initialized;
     });
   }
+  if (request.url === "https://fixture.invalid/freeze") {
+    storage.transactionSync(() => {
+      kv.put(recoveryHoldKey, { frozen: true });
+      kv.put(directHold, true);
+    });
+    return new Response(null);
+  }
+  const interruption = ["manifest", "pointer", "provider", "none"].find(
+    (point) => request.url === "https://fixture.invalid/stop/" + point,
+  );
+  if (interruption) {
+    if (interruption === "none") kv.delete("fixture:stop");
+    else kv.put("fixture:stop", interruption);
+    return new Response(null);
+  }
+  if (
+    request.url === "https://fixture.invalid/late" ||
+    request.url === "https://fixture.invalid/late-commit"
+  ) {
+    const at = yield* Schema.decodeEffect(
+      Schema.fromJsonString(Schema.Natural),
+    )(
+      yield* Effect.tryPromise({ try: () => request.text(), catch: failed }),
+    ).pipe(Effect.mapError(failed));
+    kv.put(
+      request.url.endsWith("-commit") ? "fixture:commit" : "fixture:at",
+      at,
+    );
+    return new Response(null);
+  }
   const url = new URL(request.url);
-  if (url.pathname !== "/_direct" || url.search) return deny(404);
+  if (
+    (url.pathname !== "/_direct" && url.pathname !== "/_direct-run") ||
+    url.search
+  )
+    return deny(404);
   const raw = yield* commandBody(request, 4096);
   // The target grammar is ASCII. Refuse a stripped UTF-8 BOM too.
   if (raw.length !== Number(request.headers.get("content-length")))
@@ -175,6 +213,35 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   )
     return failed();
 
+  if (Schema.is(DirectExecution)(intent)) {
+    if (url.pathname !== "/_direct-run") return failed();
+    const stop = yield* Schema.decodeUnknownEffect(
+      Schema.UndefinedOr(Schema.Literals(["manifest", "pointer", "provider"])),
+    )(kv.get("fixture:stop")).pipe(Effect.mapError(failed));
+    const commit = kv.get("fixture:commit");
+    const at = kv.get("fixture:at");
+    const clock = yield* Clock.Clock;
+    const fake =
+      typeof at === "number" || typeof commit === "number"
+        ? yield* TestClock.make()
+        : undefined;
+    if (fake)
+      yield* fake.setTime(
+        typeof at === "number" ? at : clock.currentTimeMillisUnsafe(),
+      );
+    const time = fake ?? clock;
+    const response = yield* executeDirect(
+      ctx,
+      bindings,
+      request,
+      intent,
+      stop,
+      fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void,
+    ).pipe(Effect.provideService(Clock.Clock, time));
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
+  if (url.pathname !== "/_direct") return failed();
   const beforeAdmission = yield* Schema.decodeUnknownEffect(
     Schema.NullOr(fault),
   )(kv.get(injection), strict).pipe(Effect.mapError(failed));

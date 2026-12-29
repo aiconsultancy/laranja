@@ -215,7 +215,7 @@ export function withRuntime<A, E, R>(
         directory,
         jwks,
         handoverScope,
-        profile === "origin",
+        profile === "origin" || profile === "direct",
         relay,
       ).pipe(Effect.asSome);
     const active = yield* ScopedRef.fromAcquire(open());
