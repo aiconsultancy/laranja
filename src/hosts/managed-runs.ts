@@ -8,6 +8,7 @@ import {
   ManagedReportPath,
   PlanError,
 } from "../preview-plan/index.ts";
+import { Principal } from "../release/index.ts";
 import { checkJUnit, JUnitReportDigest } from "./managed-junit.ts";
 import {
   checkPlaywright,
@@ -26,6 +27,19 @@ export const ManagedRun = Schema.Struct({
   id: Schema.String.check(Schema.isUUID(4)).pipe(Schema.brand("ManagedRunId")),
   key: ManagedTestResult.fields.key,
   pin: CandidatePin,
+});
+export const ManagedRetry = Schema.Struct({
+  run: ManagedRun,
+  execution: ManagedExecution,
+  operator: Principal,
+  reason: Schema.Literal("timeout"),
+  worker: Schema.Literal("stopped"),
+  durationMs: ManagedTestResult.fields.durationMs.check(
+    Schema.isGreaterThan(0),
+  ),
+  digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
+    Schema.brand("ManagedTimeoutDigest"),
+  ),
 });
 const Report = Schema.Struct({
   run: ManagedRun,
@@ -77,14 +91,19 @@ type Check =
       readonly run: Run;
       readonly result: Result;
     };
-type VerifyReport<Evidence> = (
+type VerifyEvidence<Evidence> = (
   setup: typeof ManagedTestSetup.Type,
   evidence: Evidence,
 ) => boolean;
 type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
-  readonly verifiedReport?: VerifyReport<typeof ManagedPlaywrightEvidence.Type>;
-  readonly verifiedJUnit?: VerifyReport<typeof ManagedJUnitEvidence.Type>;
-  readonly verifiedTRX?: VerifyReport<typeof ManagedTRXEvidence.Type>;
+  readonly verifiedReport?: VerifyEvidence<
+    typeof ManagedPlaywrightEvidence.Type
+  >;
+  readonly verifiedJUnit?: VerifyEvidence<typeof ManagedJUnitEvidence.Type>;
+  readonly verifiedTRX?: VerifyEvidence<typeof ManagedTRXEvidence.Type>;
+  // Historical proof includes the operator request and independently
+  // confirmed terminal timeout with the original worker fenced off.
+  readonly verifiedTimeout?: VerifyEvidence<typeof ManagedRetry.Type>;
   // A trusted synchronous gate under the host's policy and registration
   // fence. Verify the origin even when the requesting pin has changed.
   readonly eligible: (
@@ -93,6 +112,10 @@ type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
   ) => boolean;
 };
 
+type RetryHost = Host &
+  Required<Pick<Host, "verifiedTimeout">> & {
+    readonly authorizedRetry: VerifyEvidence<typeof ManagedRetry.Type>;
+  };
 type CommandHost = Host & {
   readonly verified: (
     setup: typeof ManagedTestSetup.Type,
@@ -102,6 +125,7 @@ type CommandHost = Host & {
 type PlaywrightHost = Host & Required<Pick<Host, "verifiedReport">>;
 type JUnitHost = Host & Required<Pick<Host, "verifiedJUnit">>;
 type TRXHost = Host & Required<Pick<Host, "verifiedTRX">>;
+const sameRun = Schema.toEquivalence(ManagedRun);
 const sameExecution = Schema.toEquivalence(ManagedExecution);
 const strict = { onExcessProperty: "error" } as const;
 const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
@@ -122,6 +146,7 @@ type Capture = {
 const StoredEntry = Schema.Struct({
   run: ManagedRun,
   result: Schema.NullOr(ManagedTestResult),
+  retry: Schema.optionalKey(ManagedRetry),
   digest: Schema.optionalKey(PlaywrightReportDigest),
   junitDigest: Schema.optionalKey(JUnitReportDigest),
   junitPath: Schema.optionalKey(xmlPath),
@@ -142,6 +167,13 @@ const Stored = Schema.fromJsonString(
         (trxDigest === undefined) === (trxPath === undefined),
     ),
     Schema.makeFilter((entry) => digestCount(entry) <= (entry.result ? 1 : 0)),
+    Schema.makeFilter(
+      ({ run, retry }) =>
+        !retry ||
+        (retry.run.id !== run.id &&
+          sameKey(retry.run.key, run.key) &&
+          samePin(retry.run.pin, run.pin)),
+    ),
   ),
 );
 const encode = (entry: typeof Stored.Type) =>
@@ -200,6 +232,10 @@ function read(db: DatabaseSync, key: Run["key"]) {
   )
     throw new Error("invalid managed test record");
   return entry;
+}
+
+function matches(entry: typeof Stored.Type | undefined, bytes: string) {
+  return entry !== undefined && encode(entry) === bytes;
 }
 
 function verifierFor(path: typeof ManagedReportPath.Type) {
@@ -262,27 +298,119 @@ function verifyOriginal(
   return;
 }
 
+const prepareReservation = Effect.fnUntraced(function* (host: Host) {
+  const planned = yield* prepareManagedTest(host);
+  if (planned.status === "needed" && planned.report !== null) {
+    const verifier = verifierFor(planned.report);
+    if (!verifier) return yield* invalid();
+    if (typeof host[verifier] !== "function") return yield* denied();
+  }
+  return planned;
+});
+
+function verifyRetryHistory(
+  host: Host,
+  setup: typeof ManagedTestSetup.Type,
+  retry: typeof ManagedRetry.Type | undefined,
+) {
+  if (!retry) return true;
+  return (
+    setup.execution &&
+    sameExecution(setup.execution, retry.execution) &&
+    host.verifiedTimeout?.(setup, retry) === true
+  );
+}
+
+const newRun = (key: Run["key"], pin: Run["pin"]) =>
+  ManagedRun.make({ id: ManagedRun.fields.id.make(randomUUID()), key, pin });
+
+const prepareReplacement = (db: DatabaseSync) =>
+  db.prepare(
+    "UPDATE main.managed_tests SET entry = ? WHERE fingerprint = ? AND entry = ?",
+  );
+
+export const retryManagedTest = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: RetryHost,
+  input: unknown,
+) {
+  const retry = yield* Schema.decodeUnknownEffect(ManagedRetry)(
+    input,
+    strict,
+  ).pipe(Effect.mapError(invalid));
+  const planned = yield* prepareReservation(host);
+  if (
+    planned.status !== "needed" ||
+    !sameKey(retry.run.key, planned.key) ||
+    !samePin(retry.run.pin, planned.setup.registration.pin)
+  )
+    return yield* invalid();
+  const { setup, report: _report, ...target } = planned;
+  const decision = yield* store(db, () => {
+    const run = newRun(target.key, setup.registration.pin);
+    const allowed = () =>
+      host.authorizedRetry(setup, retry) === true &&
+      host.eligible(setup, { action: "reserve", run }) === true;
+    if (!allowed()) return "denied";
+    // Only the exact first, pending reservation can be exchanged. A
+    // completion or another retry changes the row and wins the race.
+    const before = encode({ run: retry.run, result: null });
+    const pending = read(db, target.key);
+    if (!matches(pending, before) || run.id === retry.run.id) return "conflict";
+    const after = encode({ run, result: null, retry });
+    const update = prepareReplacement(db);
+    if (!verifyRetryHistory(host, setup, retry) || !allowed()) return "denied";
+    return update.run(after, target.key.fingerprint, before).changes === 1
+      ? run
+      : "conflict";
+  });
+  if (decision === "denied") return yield* denied();
+  if (decision === "conflict") return yield* invalid();
+  return { ...target, status: "reserved", run: decision } as const;
+});
+
+function inspectReservation(
+  host: Host,
+  setup: typeof ManagedTestSetup.Type,
+  report: typeof ManagedReportPath.Type | null,
+  existing: typeof Stored.Type,
+) {
+  const check: Check = existing.result
+    ? { action: "reuse", run: existing.run, result: existing.result }
+    : { action: "wait", run: existing.run };
+  if (host.eligible(setup, check) !== true) return null;
+  // A denied caller must not trigger provenance checks or discover a
+  // legacy row. Recheck authority after consulting the trusted verifier.
+  if (!verifyRetryHistory(host, setup, existing.retry)) return null;
+  const needsReport = existing.result !== null && report !== null;
+  if (needsReport) {
+    const verified = verifyOriginal(host, setup, report, existing);
+    if (verified === undefined) return "unverified";
+    if (!verified) return null;
+  } else if (digestCount(existing) > 0) return "unverified";
+  if ((needsReport || existing.retry) && host.eligible(setup, check) !== true)
+    return null;
+  return existing.result
+    ? ({
+        status: "reused",
+        result: existing.result.result,
+        origin: existing.result,
+      } as const)
+    : ({ status: "waiting" } as const);
+}
+
 export const reserveManagedTest = Effect.fnUntraced(function* (
   db: DatabaseSync,
   host: Host,
 ) {
-  const planned = yield* prepareManagedTest(host);
+  const planned = yield* prepareReservation(host);
   if (planned.status !== "needed") return planned;
   const { setup, report, ...target } = planned;
-  if (report !== null) {
-    const verifier = verifierFor(report);
-    if (!verifier) return yield* invalid();
-    if (typeof host[verifier] !== "function") return yield* denied();
-  }
   const { key } = target;
   const state = yield* store(db, () => {
     let existing = read(db, key);
     if (!existing) {
-      const run = ManagedRun.make({
-        id: ManagedRun.fields.id.make(randomUUID()),
-        key,
-        pin: setup.registration.pin,
-      });
+      const run = newRun(key, setup.registration.pin);
       const bytes = encode({ run, result: null });
       const insert = db.prepare(
         "INSERT INTO main.managed_tests (fingerprint,entry) VALUES (?, ?) ON CONFLICT(fingerprint) DO NOTHING",
@@ -296,24 +424,7 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       existing = read(db, key);
       if (!existing) throw new Error("unconfirmed reservation");
     }
-    const check: Check = existing.result
-      ? { action: "reuse", run: existing.run, result: existing.result }
-      : { action: "wait", run: existing.run };
-    if (host.eligible(setup, check) !== true) return null;
-    // A denied caller must not trigger provenance checks or discover a
-    // legacy row. Recheck authority after consulting the trusted verifier.
-    if (existing.result && report !== null) {
-      const verified = verifyOriginal(host, setup, report, existing);
-      if (verified === undefined) return "unverified";
-      if (!verified || host.eligible(setup, check) !== true) return null;
-    } else if (digestCount(existing) > 0) return "unverified";
-    return existing.result
-      ? ({
-          status: "reused",
-          result: existing.result.result,
-          origin: existing.result,
-        } as const)
-      : ({ status: "waiting" } as const);
+    return inspectReservation(host, setup, report, existing);
   });
   if (!state) return yield* denied();
   if (state === "unverified") return yield* invalid();
@@ -446,17 +557,19 @@ const record = Effect.fnUntraced(function* (
   )
     return yield* invalid();
   const outcome = yield* store(db, () => {
-    const update = db.prepare(
-      "UPDATE main.managed_tests SET entry = ? WHERE fingerprint = ? AND entry = ?",
-    );
-    const before = encode({ run, result: null });
-    const after = encode({ run, result, ...command?.report?.proof });
     const check: Check = { action: "finish", run, result };
     if (host.eligible(planned.setup, check) !== true) return "denied";
+    if (command && command.verified(planned.setup) !== true) return "denied";
+    const entry = read(db, run.key);
+    if (!entry || !sameRun(entry.run, run)) return "conflict";
+    const audit = entry.retry ? { retry: entry.retry } : {};
+    const before = encode({ run, result: null, ...audit });
+    const after = encode({ run, result, ...audit, ...command?.report?.proof });
+    const update = prepareReplacement(db);
+    if (!verifyRetryHistory(host, planned.setup, entry.retry)) return "denied";
     if (
-      command &&
-      (command.verified(planned.setup) !== true ||
-        host.eligible(planned.setup, check) !== true)
+      (entry.retry || command) &&
+      host.eligible(planned.setup, check) !== true
     )
       return "denied";
     if (update.run(after, run.key.fingerprint, before).changes === 1)
@@ -464,7 +577,7 @@ const record = Effect.fnUntraced(function* (
     const saved = read(db, run.key);
     // read() requires canonical encoding. Compare the entire original
     // reservation, outcome and any report evidence on an ambiguous retry.
-    return saved && encode(saved) === after ? "recorded" : "conflict";
+    return matches(saved, after) ? "recorded" : "conflict";
   });
   if (outcome === "denied") return yield* denied();
   if (outcome === "conflict") return yield* invalid();
