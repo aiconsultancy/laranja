@@ -343,7 +343,7 @@ export const firstOwnerSession = Effect.fnUntraced(function* (
       denied,
     ),
   );
-  return { owner, deadline, sample };
+  return { owner, sample };
 });
 
 function submissionFailure(

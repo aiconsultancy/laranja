@@ -332,6 +332,8 @@ export const readInstalledPlatform = Effect.fn("installation.readPlatform")(
     });
     const host = yield* InstallationVerifier;
     const journal = yield* InvitationTime;
+    // The owner sample at checkedAt passed both whole-second deadlines.
+    // Keep that same second through the guard, commit and delivery.
     const second = Math.floor(checkedAt / 1000);
     const failure = journal.exclusive((advance) =>
       invitationSubmissionFailure(clock, advance, {
@@ -354,7 +356,6 @@ export const readInstalledPlatform = Effect.fn("installation.readPlatform")(
     if (
       !Option.exists(latest, (value) => samePin(value, pin)) ||
       now < checkedAt ||
-      now >= session.deadline * 1000 ||
       now - entered >= 30_000 ||
       !beforeDeadline(clock.monotonicTimeNanosUnsafe() - began)
     )

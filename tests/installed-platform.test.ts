@@ -381,14 +381,22 @@ test("a fresh owner sign-in still works after the original invitation expires", 
     }).pipe(Effect.scoped),
   ));
 
-test("the owner check refuses a wrong method, a different subject and a stale sign-in directly", () =>
+test("the owner check refuses each wrong request field, a different subject or a stale sign-in", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
       const { now, check, token, clock, signIn } = yield* setup(db);
-      expect((yield* check(resource(token))).owner.state).toBe("claimed");
+      const valid = resource(token);
+      expect((yield* check(valid)).owner.state).toBe("claimed");
+      const missing = resource(token);
+      missing.headers.delete("Origin");
+      const foreign = resource(token);
+      foreign.headers.set("Origin", "https://other.example.org");
       for (const input of [
-        request(token),
+        new Request(valid, { method: "POST" }),
+        missing,
+        foreign,
+        new Request(origin + "/other", { headers: valid.headers }),
         resource(yield* signIn({}, "other")),
       ]) {
         expect((yield* Effect.flip(check(input))).reason).toBe("denied");
@@ -400,7 +408,29 @@ test("the owner check refuses a wrong method, a different subject and a stale si
     }).pipe(Effect.scoped),
   ));
 
-test("recheck the pin, admission and both signed deadlines after the last clock transaction closes", () =>
+test("the owner clock sample refuses the exact assertion and sign-in cutoffs independently", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const expires of [30, 600]) {
+        using db = fresh();
+        const { now, check, signIn, clock, instance, at } = yield* setup(db);
+        const token = yield* signIn({ exp: now + expires });
+        const session = yield* check(resource(token));
+        const sample = session.sample.pipe(
+          Effect.provideService(InvitationTime, instance.time),
+          at,
+        );
+        // The signed authentication time is one second before the claim.
+        const deadline = (now + (expires === 30 ? 30 : 299)) * 1000;
+        yield* clock.setTime(deadline - 1);
+        expect(yield* sample).toBe(deadline - 1);
+        yield* clock.setTime(deadline);
+        expect((yield* Effect.flip(sample)).reason).toBe("denied");
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("delivery requires the same pin, readiness and a nondecreasing clock within the checked second", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       for (const change of [
@@ -409,6 +439,7 @@ test("recheck the pin, admission and both signed deadlines after the last clock 
         "before-second",
         "epoch",
         "freeze",
+        "rollback",
         "second",
         "assertion",
         "sign-in",
@@ -416,7 +447,7 @@ test("recheck the pin, admission and both signed deadlines after the last clock 
         using db = fresh();
         const { now, run, current, instance, clock, signIn } = yield* setup(db);
         const age = change === "sign-in" ? 298 : 0;
-        yield* clock.setTime((now + age) * 1000);
+        yield* clock.setTime((now + age) * 1000 + 500);
         const token = yield* signIn({
           exp: now + age + (change === "assertion" ? 1 : 600),
         });
@@ -434,6 +465,7 @@ test("recheck the pin, admission and both signed deadlines after the last clock 
               if (change === "freeze")
                 db.run("INSERT INTO quarantine VALUES(1)");
               if (change === "epoch") epoch++;
+              if (change === "rollback") offset = -1;
               if (["second", "assertion", "sign-in"].includes(change))
                 offset = 1000;
             }
@@ -467,7 +499,29 @@ test("recheck the pin, admission and both signed deadlines after the last clock 
         else yield* refused(read);
         expect(sessions).toBe(2);
         expect(pins).toBe(change === "before-second" ? 2 : 3);
-        if (offset !== 0) yield* refused(run(resource(token)));
+        if (offset > 0) yield* refused(run(resource(token)));
       }
+    }).pipe(Effect.scoped),
+  ));
+
+test("an interrupted clock transaction during the owner read blocks a restarted journal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, instance } = yield* setup(db);
+      const interrupted = InvitationTime.of({
+        exclusive(run) {
+          return instance.time.exclusive((advance) => {
+            run(advance);
+            throw new Error("interrupted before restoring readiness");
+          });
+        },
+      });
+      yield* refused(run(undefined, undefined, {}, interrupted));
+      using restarted = db.reopen();
+      expect(() => readReady(restarted)).toThrow();
+      expect(restarted.query("SELECT ready FROM dispatch_ready").get()).toEqual(
+        { ready: 0 },
+      );
     }).pipe(Effect.scoped),
   ));
