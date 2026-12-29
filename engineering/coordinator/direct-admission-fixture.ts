@@ -222,11 +222,17 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   if (url.pathname === "/_direct-view") {
     if (raw !== "{}") return failed();
     const at = kv.get("fixture:at");
-    const read = directView(ctx, bindings, request);
-    if (typeof at !== "number") return yield* read;
+    if (typeof at !== "number")
+      return yield* directView(ctx, bindings, request);
+    const returned = kv.get("fixture:return");
     const fake = yield* TestClock.make();
     yield* fake.setTime(at);
-    return yield* read.pipe(Effect.provideService(Clock.Clock, fake));
+    return yield* directView(
+      ctx,
+      bindings,
+      request,
+      typeof returned === "number" ? fake.setTime(returned) : Effect.void,
+    ).pipe(Effect.provideService(Clock.Clock, fake));
   }
   const intent = yield* Schema.decodeEffect(codec)(raw, strict).pipe(
     Effect.mapError(failed),

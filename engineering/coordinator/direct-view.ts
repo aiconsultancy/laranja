@@ -28,6 +28,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
   request: Request,
+  beforeReturn: Effect.Effect<void> = Effect.void,
 ) {
   const { kv } = ctx.storage;
   const live = applied(kv.get("applied"));
@@ -112,7 +113,6 @@ export const directView = Effect.fn("coordinator.directView")(function* (
     !active(rules, reader.principal, at)
   )
     return deny();
-  const fresh = at - observedAt < observationWindowMs;
   const view = yield* Schema.decodeEffect(EnvironmentView)(
     {
       scope,
@@ -129,13 +129,10 @@ export const directView = Effect.fn("coordinator.directView")(function* (
       evidence: plan.evidence,
       phase: state._tag,
       observedAt,
-      health: fresh ? (healthy ? "healthy" : "unhealthy") : "unknown",
-      blockers: [
-        ...(!healthy
-          ? ["The independent check failed. Investigate before recovery."]
-          : []),
-        ...(!fresh ? ["A new independent observation is required."] : []),
-      ],
+      health: healthy ? "healthy" : "unhealthy",
+      blockers: healthy
+        ? []
+        : ["The independent check failed. Investigate before recovery."],
       actions: [],
       history: rows
         .reverse()
@@ -148,16 +145,25 @@ export const directView = Effect.fn("coordinator.directView")(function* (
     },
     strict,
   ).pipe(Effect.mapError(unavailable));
-  const response = Response.json(view, {
-    headers: { "Cache-Control": "no-store" },
+  // Prepare both representations before the last authority and time check.
+  // Expiry changes the health claim only, never the recorded observation.
+  const reply = (result: typeof EnvironmentView.Type) =>
+    Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  const measured = reply(view);
+  const stale = reply({
+    ...view,
+    health: "unknown",
+    blockers: [
+      ...view.blockers,
+      "The observation expired. Check the service independently.",
+    ],
   });
+  yield* beforeReturn;
   const returned = source.currentTimeMillisUnsafe();
   if (
     !window.validAt(reader.sessionActiveAt, at, returned) ||
     !active(rules, reader.principal, returned)
   )
     return deny();
-  if (fresh && returned - observedAt >= observationWindowMs)
-    return unavailable();
-  return response;
+  return returned - observedAt < observationWindowMs ? measured : stale;
 });
