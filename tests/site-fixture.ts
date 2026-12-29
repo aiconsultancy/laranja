@@ -56,10 +56,11 @@ const sign = (sub: string, claims: JWTPayload = {}) =>
     .setProtectedHeader({ alg: "RS256", kid: "test" })
     .sign(keys.privateKey);
 const owner = await sign("owner");
+export const signingKeys = { keys: [{ ...jwk, kid: "test" }] };
 const keyOptions = {
   [customFetch]: async (url: string) => {
     expect(url).toBe(issuer + "/cdn-cgi/access/certs");
-    return Response.json({ keys: [{ ...jwk, kid: "test" }] });
+    return Response.json(signingKeys);
   },
 };
 export const authorize = verifier(keyOptions);

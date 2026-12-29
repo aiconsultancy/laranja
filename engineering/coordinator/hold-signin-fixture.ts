@@ -8,12 +8,9 @@ import { TestClock } from "effect/testing";
 import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
 import { Version } from "../../src/hosts/gateway-version.ts";
 import {
-  candidate,
+  type gatewayPair,
   deploymentsUrl,
-  expectedReceipt,
   type gatewayProvider,
-  promotionHistory,
-  retained,
 } from "../../tests/gateway-lockout-fixture.ts";
 import {
   lockoutTarget,
@@ -22,6 +19,7 @@ import {
 } from "../../tests/lockout-probe-fixture.ts";
 import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
 import type { DispatchReceipt } from "./hold-contract.ts";
+import { activeGateway } from "./lockout-runtime-fixture.ts";
 
 const version = Schema.decodeUnknownEffect(Version);
 const decodeReceipt = Schema.decodeUnknownEffect(
@@ -39,7 +37,10 @@ export const ownerLockout = Effect.fnUntraced(function* (
   directory: string,
   plan: string,
   promotion: typeof SwitchReceipt.Type,
+  pair: ReturnType<typeof gatewayPair>,
 ) {
+  const { candidate, retained, promotionHistory, expectedReceipt } = pair;
+  const broken = yield* activeGateway(provider, candidate);
   const promoted = yield* version(provider.activeVersion());
   expect(promoted).toBe(promotion.version);
   const promotedAt = yield* Clock.currentTimeMillis;
@@ -49,8 +50,9 @@ export const ownerLockout = Effect.fnUntraced(function* (
     ownerAfter: promotedAt,
     expected: candidate,
     servedVersion: promoted,
-    bundle: candidate.bundle,
-    observation: yield* observeOwner(promoted, "refused").pipe(
+    bundle: broken.bundle,
+    fetch: broken.fetch,
+    observation: yield* broken.observe.pipe(
       Effect.provideService(Clock.Clock, denied),
     ),
   }).pipe(Effect.provideService(Clock.Clock, denied));
@@ -82,7 +84,8 @@ export const ownerLockout = Effect.fnUntraced(function* (
       deployment: promotion.deployment,
     });
     const servedVersion = yield* version(provider.activeVersion());
-    const stale = yield* observeOwner(servedVersion);
+    const restored = yield* activeGateway(provider, retained);
+    const stale = yield* restored.observe;
     expect(stale).toMatchObject({
       kind: "identity",
       principal: lockoutTarget.owner,
@@ -148,7 +151,8 @@ export const ownerLockout = Effect.fnUntraced(function* (
       runLockoutProbe(directory, {
         expected: retained,
         servedVersion,
-        bundle: retained.bundle,
+        bundle: restored.bundle,
+        fetch: restored.fetch,
         ownerAfter,
         observation,
       }).pipe(Effect.provideService(Clock.Clock, clock));
@@ -193,7 +197,9 @@ export const ownerLockout = Effect.fnUntraced(function* (
         },
       });
     }
-    const identity = yield* observe(yield* version(provider.activeVersion()));
+    const identity = yield* restored.observe.pipe(
+      Effect.provideService(Clock.Clock, clock),
+    );
     expect(identity).toMatchObject({
       kind: "identity",
       principal: lockoutTarget.owner,

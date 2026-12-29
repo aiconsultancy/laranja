@@ -15,17 +15,13 @@ import { TestClock } from "effect/testing";
 
 import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
 import {
-  approve as publishPlan,
-  candidate,
+  type candidate,
+  standardPair,
   type Checkpoint,
   deploymentsUrl,
-  expectedMutation,
-  expectedReceipt,
   gatewayProvider,
   lostRollbackReply,
   operatorDirectory,
-  promotionHistory,
-  retained,
 } from "../../tests/gateway-lockout-fixture.ts";
 import { Scope } from "./environment.ts";
 import {
@@ -35,6 +31,7 @@ import {
 } from "./hold-contract.ts";
 import { ownerLockout } from "./hold-signin-fixture.ts";
 import { identities } from "./identity-fixture.ts";
+import { executablePair } from "./lockout-runtime-fixture.ts";
 import type { Rules } from "./permissions.ts";
 import { withRuntime } from "./runtime.ts";
 import { access, human, agent, reviewer, runner } from "./signed-fixture.ts";
@@ -115,7 +112,16 @@ test.each([
     Effect.gen(function* () {
       const keys = yield* identities();
       const directory = yield* operatorDirectory;
-      const plan = publishPlan(directory);
+      const pair =
+        mode === "lost provider reply" ? yield* executablePair : standardPair;
+      const {
+        candidate,
+        retained,
+        promotionHistory,
+        expectedReceipt,
+        expectedMutation,
+      } = pair;
+      const plan = pair.approve(directory);
       const shortSession =
         mode === "approval session expired"
           ? backup
@@ -140,6 +146,8 @@ test.each([
       const provider = gatewayProvider({
         ...(lost ? { afterCommit: lost.afterCommit } : {}),
         initialHistory: history,
+        retainedBundle: retained.bundle,
+        promotedBundle: candidate.bundle,
         beforeCommit: (body, signal) =>
           checkpoint ? checkpoint(body, signal) : Promise.resolve(() => false),
       });
@@ -150,7 +158,7 @@ test.each([
         version: candidate.version,
       });
       const recovery = lost
-        ? yield* ownerLockout(provider, directory, plan, promotion)
+        ? yield* ownerLockout(provider, directory, plan, promotion, pair)
         : undefined;
       expect(bind(candidate.bundle)).toBe(scope);
       expect(bind(retained.bundle)).toBe(scope);

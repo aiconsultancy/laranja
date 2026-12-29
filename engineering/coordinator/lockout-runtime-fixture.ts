@@ -1,0 +1,147 @@
+import { expect } from "bun:test";
+import { join } from "node:path";
+
+import { Effect, Schema } from "effect";
+import {
+  Miniflare,
+  CoreHeaders,
+  fetch as miniflareFetch,
+  convertV4MiniflareOptions,
+  Response as MiniflareResponse,
+} from "miniflare";
+
+import { sha } from "../../src/hosts/build.ts";
+import { gatewayVersionBinding } from "../../src/hosts/gateway-version.ts";
+import {
+  gatewayPair,
+  type gatewayProvider,
+} from "../../tests/gateway-lockout-fixture.ts";
+import {
+  lockoutTarget,
+  readOwner,
+  transport,
+} from "../../tests/lockout-probe-fixture.ts";
+import { issuer, policy, sign, signingKeys } from "../../tests/site-fixture.ts";
+
+const compile = Effect.fnUntraced(function* (broken: boolean) {
+  const built = yield* Effect.promise(() =>
+    Bun.build({
+      entrypoints: [join(import.meta.dir, "lockout-gateway-fixture.ts")],
+      target: "browser",
+      external: ["node:*"],
+      format: "esm",
+      minify: true,
+      define: { BROKEN_IDENTITY: String(broken) },
+    }),
+  );
+  const [output] = built.outputs;
+  if (!built.success || !output || built.outputs.length !== 1)
+    return yield* Effect.die("expected a single gateway module");
+  return yield* Effect.promise(() => output.text());
+});
+
+export const executablePair = Effect.gen(function* () {
+  const retained = yield* compile(false);
+  const promoted = yield* compile(true);
+  expect(retained).not.toBe(promoted);
+  return gatewayPair(retained, promoted);
+});
+
+// Only the locally built synthetic provider exports can reach Workerd.
+// The deployment, not the probe, selects the module and its version binding.
+export const activeGateway = Effect.fnUntraced(function* (
+  provider: ReturnType<typeof gatewayProvider>,
+  expected: ReturnType<typeof gatewayPair>["candidate"],
+) {
+  const bundle = provider.activeBundle();
+  const entry = bundle?.modules[0];
+  if (
+    bundle?.modules.length !== 1 ||
+    !entry ||
+    bundle.main_module !== entry.name ||
+    bundle.id !== expected.version ||
+    bundle.id !== provider.activeVersion()
+  )
+    return yield* Effect.die("unexpected active version");
+  const bytes = Buffer.from(entry.content_base64, "base64");
+  const script = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  expect(sha(bytes)).toBe(expected.digest);
+  expect(sha(script)).toBe(expected.digest);
+  const access = yield* Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Unknown),
+  )(policy);
+  const runtime = yield* Effect.acquireRelease(
+    Effect.sync(
+      () =>
+        new Miniflare(
+          convertV4MiniflareOptions({
+            host: "127.0.0.1",
+            cf: false,
+            workers: [
+              {
+                modules: true,
+                script,
+                compatibilityDate: bundle.compatibility_date,
+                compatibilityFlags: bundle.compatibility_flags,
+                bindings: {
+                  ACCESS_POLICY: access,
+                  [gatewayVersionBinding]: { id: bundle.id },
+                },
+                r2Buckets: ["STORE"],
+                outboundService: (request) =>
+                  request.method === "GET" &&
+                  request.url === issuer + "/cdn-cgi/access/certs"
+                    ? MiniflareResponse.json(signingKeys)
+                    : new MiniflareResponse(null, { status: 403 }),
+              },
+            ],
+          }),
+        ),
+    ),
+    (worker) => Effect.promise(() => worker.dispose()),
+  );
+  const request = Effect.fnUntraced(function* (
+    url: string,
+    assertion?: string,
+  ) {
+    if (
+      provider.activeBundle() !== bundle ||
+      new URL(url).origin !== lockoutTarget.origin
+    )
+      return yield* Effect.die("active deployment changed");
+    const site = new URL(url);
+    const listener = new URL(yield* Effect.promise(() => runtime.ready));
+    listener.pathname = site.pathname;
+    listener.search = site.search;
+    if (listener.hostname !== "127.0.0.1")
+      return yield* Effect.die("expected loopback");
+    const result = yield* Effect.promise((signal) =>
+      miniflareFetch(listener, {
+        signal,
+        headers: {
+          [CoreHeaders.ORIGINAL_URL]: url,
+          ...(assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {}),
+        },
+        redirect: "manual",
+      }),
+    );
+    if (provider.activeBundle() !== bundle)
+      return yield* Effect.die("deployment changed during request");
+    return new Response(yield* Effect.promise(() => result.arrayBuffer()), {
+      status: result.status,
+      headers: Object.fromEntries(result.headers),
+    });
+  });
+  const run = Effect.runPromiseWith(yield* Effect.context<never>());
+  const dispatch = (url: string, assertion?: string) =>
+    run(request(url, assertion));
+  const observe = Effect.gen(function* () {
+    const token = yield* Effect.promise(() => sign("owner"));
+    const response = yield* request(
+      lockoutTarget.origin + "/p/identity",
+      token,
+    );
+    return yield* readOwner(response);
+  });
+  return { observe, fetch: transport(bundle.id, dispatch), bundle };
+});
