@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { type Brand, Effect, Schema } from "effect";
+import { type Brand, Effect, Option, Schema } from "effect";
 
 import { ManagedTestResult } from "../src/hosts/managed-results.ts";
 import {
@@ -43,6 +43,14 @@ const open = (path: string) =>
   Effect.acquireRelease(
     Effect.sync(() => new DatabaseSync(path)),
     (db) => Effect.sync(() => db.close()),
+  ).pipe(
+    Effect.tap((db) =>
+      Effect.sync(() =>
+        db.exec(
+          "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON",
+        ),
+      ),
+    ),
   );
 const database = Effect.gen(function* () {
   const root = yield* Effect.acquireRelease(
@@ -179,7 +187,19 @@ test("unavailable, ambiguous, denied or damaged storage never authorizes another
     expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
       "store",
     );
-    db.exec("PRAGMA synchronous=FULL");
+    for (const settings of [
+      "PRAGMA synchronous=FULL",
+      "PRAGMA synchronous=EXTRA; PRAGMA fullfsync=OFF",
+      "PRAGMA fullfsync=ON; PRAGMA journal_mode=WAL",
+    ]) {
+      db.exec(settings);
+      expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
+        "store",
+      );
+    }
+    db.exec(
+      "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON",
+    );
     expect((yield* Effect.flip(reserveManagedTest(db, denied))).phase).toBe(
       "grant",
     );
@@ -220,4 +240,39 @@ test("a competing writer leaves no authority on busy and a retry observes the wi
         eligible: (_setup, check) => check.action === "wait",
       })).status,
     ).toBe("waiting");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an insert loser must qualify independently to read the winner", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const writer = yield* open(path);
+    const other = yield* open(path);
+    const calls: string[] = [];
+    const race: Host = {
+      ...host,
+      eligible: (_setup, check) => {
+        calls.push(check.action);
+        if (check.action !== "reserve") return false;
+        // Interleave a competing connection exactly after the empty lookup.
+        const run = {
+          ...check.run,
+          id: ManagedRun.fields.id.make("70000000-0000-4000-8000-000000000001"),
+        };
+        const entry = Option.getOrThrow(
+          Schema.encodeOption(Schema.fromJsonString(Schema.Unknown))({
+            run,
+            result: null,
+          }),
+        );
+        writer
+          .prepare("INSERT INTO managed_tests VALUES(?,?)")
+          .run(run.key.fingerprint, entry);
+        return true;
+      },
+    };
+    expect((yield* Effect.flip(reserveManagedTest(other, race))).phase).toBe(
+      "grant",
+    );
+    expect(calls).toEqual(["reserve", "wait"]);
+    expect((yield* reserveManagedTest(other, host)).status).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));

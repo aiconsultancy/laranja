@@ -63,11 +63,9 @@ const store = <A>(db: DatabaseSync, action: () => A) =>
       ];
       if (
         db.isTransaction !== false ||
-        (sync !== 2 && sync !== 3) ||
-        (mode !== "delete" &&
-          mode !== "truncate" &&
-          mode !== "persist" &&
-          mode !== "wal")
+        sync !== 3 ||
+        mode !== "delete" ||
+        db.prepare("PRAGMA fullfsync").get()?.["fullfsync"] !== 1
       )
         throw new Error("durable autocommit connection required");
       return action();
