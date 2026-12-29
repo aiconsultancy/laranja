@@ -8,13 +8,14 @@ import { pin, target } from "./installation-fixture.ts";
 export function observedInstallation(
   reservation: typeof OwnerReservation.Encoded,
   at: number,
+  cliDigest = pin.cliDigest,
 ) {
   const release = {
     account: target.account,
     host: target.host,
     version: target.version,
     plan: reservation.plan,
-    cliDigest: pin.cliDigest,
+    cliDigest,
     moduleDigest: "e".repeat(64),
     coordinatorDigest: "f".repeat(64),
     revision: "c".repeat(40),

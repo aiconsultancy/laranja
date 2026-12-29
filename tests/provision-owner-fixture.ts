@@ -19,7 +19,7 @@ import {
   InstallationVerifier,
   verifyInstallation,
 } from "../src/hosts/verify-installation.ts";
-import { target } from "./installation-fixture.ts";
+import { pin, target } from "./installation-fixture.ts";
 import {
   beginDispatch,
   initial,
@@ -107,12 +107,13 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
 export const handoff = Effect.fnUntraced(function* (
   db: InstallationJournal,
   original: Snapshot,
+  measure: () => typeof pin = () => pin,
 ) {
   strictEqual(original.control.checkpoint?.through, "complete");
   ok(original.control.invitation);
   const { reservation } = original.control.invitation;
   const validateRead = (snapshot: Snapshot) => retained(snapshot, original);
-  const installer = operator(db, { validateRead });
+  const installer = operator(db, { validateRead, release: measure(), measure });
   const read = () => {
     const snapshot = readReady(db, validateRead);
     const { invitation } = snapshot.control;

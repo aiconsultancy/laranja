@@ -45,6 +45,18 @@ export class InstallationJournal extends Database {
       true,
     );
   }
+  // The launcher test owns one private working directory and runs children
+  // serially. Only its parent creates the database and grants admission.
+  static forLauncher() {
+    return new InstallationJournal(
+      {
+        root: process.cwd(),
+        retired: false,
+        removeAdmission: (path) => rmSync(path, { force: true }),
+      },
+      false,
+    );
+  }
   // Move the closed journal and its existing admission together. The
   // operator owns the only mutable copy. Each attach constructs a fresh
   // supervisor with no connection to the previous in-memory retirement bit.
