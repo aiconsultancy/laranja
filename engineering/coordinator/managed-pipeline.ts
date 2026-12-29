@@ -174,6 +174,7 @@ const readAttempt = Effect.fn("pipeline.read")(
       actor.principal,
       setup,
       current,
+      page,
     ).pipe(Effect.exit);
     return { outcome, current };
   },
