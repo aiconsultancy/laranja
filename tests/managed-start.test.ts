@@ -112,14 +112,14 @@ const fixture = Effect.gen(function* () {
     base: typeof Revision.Type;
     head: typeof Revision.Type | null;
     allowed: boolean;
-    fenced: boolean;
+    epoch: number;
     reads: number;
     trees: number;
   } = {
     base: plan.base,
     head: Revision.make(pin.revision),
     allowed: true,
-    fenced: true,
+    epoch: 0,
     reads: 0,
     trees: 0,
   };
@@ -159,29 +159,52 @@ const fixture = Effect.gen(function* () {
       ],
     },
   });
+  const operator = {
+    current: yield* Schema.decodeEffect(ManagedTestSetup)(approved),
+  };
+  const epoch = refs.epoch;
+  let closed = false;
+  let saved = workspace;
+  const held = () =>
+    refs.allowed &&
+    refs.epoch === epoch &&
+    sameSetup(operator.current, approved);
   const admit = Effect.fnUntraced(function* (
     event: ReturnType<typeof push>,
     options: {
-      saved?: typeof GithubWorkspace.Type;
+      loseReply?: boolean;
       registration?: unknown;
       afterHint?: () => void;
       afterTree?: () => void;
     } = {},
   ) {
-    if (!refs.allowed) return yield* stale();
+    // Serialize this one request. A refused or interrupted observation
+    // leaves it closed, even if the original SHA becomes current again.
+    if (closed) return yield* stale();
+    closed = true;
+    if (!held()) return yield* stale();
     const observed = yield* receiveGithub(
       binding,
-      options.saved ?? workspace,
+      saved,
       Redacted.make(secret),
       event,
-    ).pipe(Effect.provide(layer));
+    ).pipe(
+      Effect.provide(layer),
+      // A rejected delivery never reached the provider read.
+      Effect.tapErrorTag("GithubPushError", () =>
+        Effect.sync(() => {
+          closed = false;
+        }),
+      ),
+    );
     if (
       observed.lastDelivery === "duplicate" ||
       observed.lastDelivery === "ignored"
-    )
+    ) {
+      closed = false;
       return { status: observed.lastDelivery };
+    }
     options.afterHint?.();
-    const held = () => refs.fenced && refs.allowed;
     if (!held()) return yield* stale();
     const current = yield* refreshGithub(binding, observed).pipe(
       Effect.provide(layer),
@@ -227,7 +250,18 @@ const fixture = Effect.gen(function* () {
         sameSetup(currentSetup, approved) &&
         samePin(run.pin, queued),
     });
-    return { ...result, saved: current };
+    // Mark the delivery complete only after SQLite confirms the reservation.
+    if (result.status !== "reserved" && result.status !== "waiting")
+      return yield* stale();
+    if (options.loseReply) {
+      closed = false;
+      return yield* PlanError.make({ phase: "store" });
+    }
+    saved = yield* Schema.decodeEffect(receipt)(
+      yield* Schema.encodeEffect(receipt)(current),
+    );
+    closed = false;
+    return result;
   }, Effect.scoped);
   const rows = open(path).pipe(
     Effect.map((db) =>
@@ -235,7 +269,7 @@ const fixture = Effect.gen(function* () {
     ),
     Effect.scoped,
   );
-  return { approved, refs, admit, rows };
+  return { approved, operator, refs, admit, rows };
 });
 
 test("signed pushes hint at a fresh lookup and one reservation survives lost replies and replay", () =>
@@ -246,38 +280,42 @@ test("signed pushes hint at a fresh lookup and one reservation survives lost rep
     if (first.status !== "reserved") return yield* stale();
     expect(first.run.pin).toEqual(approved.registration.pin);
     expect(refs.reads).toBe(3);
-    const saved = yield* Schema.decodeEffect(receipt)(
-      yield* Schema.encodeEffect(receipt)(first.saved),
-    );
     for (const deliveryId of [
       event.deliveryId,
       "12345678-9abc-4def-89ab-000000000002",
     ])
-      expect((yield* admit({ ...event, deliveryId }, { saved })).status).toBe(
-        "duplicate",
-      );
-    expect(yield* Effect.flip(admit(push(), { saved }))).toMatchObject({
+      expect((yield* admit({ ...event, deliveryId })).status).toBe("duplicate");
+    expect(yield* Effect.flip(admit(push()))).toMatchObject({
       _tag: "GithubPushError",
       reason: "conflicting-delivery",
     });
     expect(refs.reads).toBe(3);
-    // Even if receipt persistence failed, reopen the same database.
+    expect(yield* rows).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("lost reservation reply before saving delivery history reopens the existing pending job", () =>
+  Effect.gen(function* () {
+    const { admit, rows } = yield* fixture;
+    const event = push();
+    expect(yield* Effect.flip(admit(event, { loseReply: true }))).toMatchObject(
+      { phase: "store" },
+    );
+    const pending = yield* rows;
+    expect(pending).toHaveLength(1);
     expect((yield* admit(event)).status).toBe("waiting");
-    const records = yield* rows;
-    expect(records).toHaveLength(1);
-    expect(records[0]?.["entry"]).toContain(first.run.id);
+    expect((yield* admit(event)).status).toBe("duplicate");
+    expect(yield* rows).toEqual(pending);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("an invalid signature, foreign connection or unrelated branch cannot trigger reads or work", () =>
   Effect.gen(function* () {
     const { admit, refs, rows } = yield* fixture;
     expect(
-      (yield* Effect.flip(admit({ ...push(), body: push(moved).body })))._tag,
-    ).toBe("GithubPushError");
+      yield* Effect.flip(admit({ ...push(), body: push(moved).body })),
+    ).toMatchObject({ _tag: "GithubPushError", reason: "invalid-signature" });
     expect(
-      (yield* Effect.flip(admit(push(pin.revision, "refs/heads/signup", 99))))
-        ._tag,
-    ).toBe("GithubPushError");
+      yield* Effect.flip(admit(push(pin.revision, "refs/heads/signup", 99))),
+    ).toMatchObject({ _tag: "GithubPushError", reason: "scope-mismatch" });
     expect((yield* admit(push(pin.revision, "refs/heads/other"))).status).toBe(
       "ignored",
     );
@@ -290,29 +328,58 @@ test("a stale base, replaced or unavailable branch, and observed movement back a
   Effect.gen(function* () {
     for (const patch of [{ base: moved }, { head: moved }, { head: null }]) {
       const { admit, refs, rows } = yield* fixture;
-      yield* Effect.flip(
-        admit(push(), { afterHint: () => Object.assign(refs, patch) }),
-      );
+      expect(
+        yield* Effect.flip(
+          admit(push(), { afterHint: () => Object.assign(refs, patch) }),
+        ),
+      ).toMatchObject({ phase: "changed" });
       expect(refs.reads).toBe(3);
       expect(refs.trees).toBe(0);
       expect(yield* rows).toEqual([]);
     }
     const { admit, refs, rows } = yield* fixture;
     refs.head = moved;
-    yield* Effect.flip(
-      admit(push(), {
-        afterHint: () => {
-          refs.head = Revision.make(pin.revision);
-        },
-      }),
-    );
+    expect(
+      yield* Effect.flip(
+        admit(push(), {
+          afterHint: () => {
+            refs.head = Revision.make(pin.revision);
+          },
+        }),
+      ),
+    ).toMatchObject({ phase: "changed" });
+    expect(yield* Effect.flip(admit(push()))).toMatchObject({
+      phase: "changed",
+    });
+    expect(refs.trees).toBe(0);
+    expect(yield* rows).toEqual([]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a refusal survives the original delivery, a changed delivery ID and a fresh push back", () =>
+  Effect.gen(function* () {
+    const { admit, refs, rows } = yield* fixture;
+    refs.head = moved;
+    const event = push(moved);
+    expect(yield* Effect.flip(admit(event))).toMatchObject({
+      phase: "changed",
+    });
+    refs.head = Revision.make(pin.revision);
+    for (const replay of [
+      event,
+      { ...event, deliveryId: "12345678-9abc-4def-89ab-000000000002" },
+      { ...push(), deliveryId: "12345678-9abc-4def-89ab-000000000003" },
+    ]) {
+      expect(yield* Effect.flip(admit(replay))).toMatchObject({
+        phase: "changed",
+      });
+    }
     expect(refs.trees).toBe(0);
     expect(yield* rows).toEqual([]);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("an unapproved contribution or different pin cannot borrow this service's access", () =>
   Effect.gen(function* () {
-    const { admit, refs, approved, rows } = yield* fixture;
+    const { approved } = yield* fixture;
     const {
       pin: registered,
       contributions: [primary],
@@ -333,12 +400,14 @@ test("an unapproved contribution or different pin cannot borrow this service's a
         pin: registered,
         contributions: [{ ...primary, source: foreign }],
       },
-    ])
+    ]) {
+      const { admit, refs, rows } = yield* fixture;
       expect(yield* Effect.flip(admit(push(), { registration }))).toMatchObject(
         { phase: "changed" },
       );
-    expect(refs.trees).toBe(0);
-    expect(yield* rows).toEqual([]);
+      expect(refs.trees).toBe(0);
+      expect(yield* rows).toEqual([]);
+    }
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("loss of the grant or ref fence during planning refuses the final insert", () =>
@@ -347,7 +416,7 @@ test("loss of the grant or ref fence during planning refuses the final insert", 
       { base: moved },
       { head: moved },
       { allowed: false },
-      { fenced: false },
+      { epoch: 1 },
     ]) {
       const { admit, refs, rows } = yield* fixture;
       expect(
@@ -355,6 +424,41 @@ test("loss of the grant or ref fence during planning refuses the final insert", 
           admit(push(), { afterTree: () => Object.assign(refs, patch) }),
         ),
       ).toMatchObject({ _tag: "PlanError", phase: "grant" });
+      expect(refs.trees).toBe(1);
+      expect(yield* rows).toEqual([]);
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the final gate checks the independent selectors and execution again", () =>
+  Effect.gen(function* () {
+    for (const kind of ["paths", "execution"]) {
+      const { admit, operator, approved, rows, refs } = yield* fixture;
+      const {
+        pin,
+        contributions: [primary],
+      } = approved.registration;
+      const replacement = yield* Schema.decodeEffect(ManagedTestSetup)({
+        ...approved,
+        ...(kind === "paths"
+          ? {
+              registration: {
+                pin,
+                contributions: [{ ...primary, paths: [pin.root] }],
+              },
+            }
+          : {
+              execution: { ...setup.execution, policyDigest: "9".repeat(64) },
+            }),
+      });
+      expect(
+        yield* Effect.flip(
+          admit(push(), {
+            afterTree: () => {
+              operator.current = replacement;
+            },
+          }),
+        ),
+      ).toMatchObject({ phase: "grant" });
       expect(refs.trees).toBe(1);
       expect(yield* rows).toEqual([]);
     }
