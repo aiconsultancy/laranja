@@ -238,6 +238,8 @@ const authorize = Effect.fnUntraced(function* (host: Host, request: Request) {
     binding.policy,
   ).pipe(Effect.mapError(unavailable));
   const verification = recoveryClock(yield* Clock.Clock, 0);
+  // Include key retrieval even if a host supplies the system clock verifier.
+  yield* verification.clock.currentTimeMillis;
   const actor = yield* host
     .verify(raw, request)
     .pipe(
@@ -261,23 +263,33 @@ const authorize = Effect.fnUntraced(function* (host: Host, request: Request) {
   return { binding, actor, current };
 });
 
+type Session = Effect.Success<ReturnType<typeof authorize>>;
+function matchesBinding(report: Report, { binding, actor }: Session) {
+  return (
+    report.checks.length === binding.requiredChecks.length &&
+    binding.requiredChecks.every((id) =>
+      report.checks.some((c) => c.id === id),
+    ) &&
+    sameRun(report, binding) &&
+    samePin(report.pin, binding.inputs.pin) &&
+    report.issuer === actor.issuer &&
+    report.audience === actor.audience
+  );
+}
+
 const completed = Effect.fnUntraced(function* (
   host: Host,
-  { binding, actor }: Effect.Success<ReturnType<typeof authorize>>,
+  session: Session,
+  submitted?: Report,
 ) {
+  const { binding } = session;
   const report = Option.getOrUndefined(
-    readReport(yield* host.completed(binding)),
+    readReport(yield* host.completed(structuredClone(binding))),
   );
   if (
     !report ||
-    report.checks.length !== binding.requiredChecks.length ||
-    !binding.requiredChecks.every((id) =>
-      report.checks.some((c) => c.id === id),
-    ) ||
-    !sameRun(report, binding) ||
-    !samePin(report.pin, binding.inputs.pin) ||
-    report.issuer !== actor.issuer ||
-    report.audience !== actor.audience
+    !matchesBinding(report, session) ||
+    (submitted && !sameReport(report, submitted))
   )
     return yield* mismatch();
   if (report.testedInputs !== (yield* testedInputs(binding.inputs, host.read)))
@@ -348,9 +360,9 @@ export const acceptExternal = Effect.fn("handover.acceptExternal")(function* (
     submitted,
     strict,
   ).pipe(Effect.mapError(mismatch));
+  if (!matchesBinding(report, session)) return yield* mismatch();
   const bundle = yield* checkBundle(upload, report);
-  if (!sameReport(report, yield* completed(host, session)))
-    return yield* mismatch();
+  yield* completed(host, session, report);
   yield* archive(
     {
       action: "submit",

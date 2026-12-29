@@ -785,3 +785,64 @@ test.each([null, ""] as const)(
       expect(store.writes()).toBe(1);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("incorrect submissions cannot trigger unnecessary provider and tree lookups during outages", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { report, host, accept, store } = yield* fixture(db);
+    let lookups = 0;
+    const provider = {
+      ...host,
+      completed: () => {
+        lookups++;
+        return Effect.fail(IntakeError.make({ reason: "unavailable" }));
+      },
+    };
+    const trees = {
+      ...host,
+      read: () => {
+        lookups++;
+        return Effect.fail(PlanError.make({ phase: "tree" }));
+      },
+    };
+    const wrongRun = yield* Effect.flip(
+      accept({ ...report, run: report.run + 1 }, provider),
+    );
+    const wrongResults = yield* Effect.flip(
+      accept({ ...report, passed: 1 }, trees),
+    );
+    expect([wrongRun.reason, wrongResults.reason]).toEqual([
+      "mismatch",
+      "mismatch",
+    ]);
+    expect(lookups).toBe(0);
+    expect(store.writes()).toBe(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("archive refuses oversized storage failures and destination changes while writing", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { report, host, accept, store, token } = yield* fixture(db);
+    const failed = {
+      ...store,
+      kv: {
+        ...store.kv,
+        put: () => {
+          throw new Error("storage limit");
+        },
+      },
+    };
+    expect(
+      (yield* Effect.flip(accept(report, host, bundle, token, failed))).reason,
+    ).toBe("unavailable");
+    const moved = {
+      ...host,
+      get destination() {
+        return store.kv.list({ prefix: "external-run:", limit: 1 }).length
+          ? { ...host.destination, serviceId: "other" }
+          : host.destination;
+      },
+    };
+    expect((yield* Effect.flip(accept(report, moved))).reason).toBe("denied");
+    expect(store.kv.list({ prefix: "external-run:", limit: 1 })).toEqual([]);
+  }).pipe(Effect.scoped, Effect.runPromise));
