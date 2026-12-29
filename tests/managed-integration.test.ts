@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
 import { planIntegratedTest } from "../src/hosts/managed-integration.ts";
+import { ManagedTestSetup } from "../src/hosts/managed-results.ts";
 import {
   finishManagedTest,
   reserveManagedTest,
@@ -80,6 +81,9 @@ test("an unrelated service, different selection or stale approval cannot substit
       { serviceId: "other" },
       ...[
         { version: 2 },
+        { root: "apps/other" },
+        { scope: { ...pin.scope, projectId: "foreign" } },
+        { proposalDigest: "a".repeat(64) },
         { candidateId: "other" },
         { generation: 2 },
         { source: { ...source, repositoryId: "foreign" } },
@@ -113,6 +117,20 @@ test("an unrelated service, different selection or stale approval cannot substit
         }),
       )).phase,
     ).toBe("changed");
+    reads = 0;
+    expect(
+      (yield* Effect.flip(
+        planIntegratedTest({
+          ...host,
+          current: Effect.sync(() => {
+            reads++;
+            return pair;
+          }),
+          authorized: () => reads < 2,
+        }),
+      )).phase,
+    ).toBe("grant");
+    expect(reads).toBe(2);
     for (const phase of [1, 2, 3]) {
       let checks = 0;
       expect(
@@ -190,7 +208,11 @@ test.each(["passed", "failed"] as const)(
           durationMs: 100,
         },
       });
-      for (const changed of [false, true, true]) {
+      const sameSetup = Schema.toEquivalence(ManagedTestSetup);
+      const approved =
+        yield* Schema.decodeUnknownEffect(ManagedTestSetup)(next);
+      for (const expected of ["reused", "reserved", "waiting"] as const) {
+        const changed = expected !== "reused";
         const files = changed ? { ...web, "bun.lock": script } : web;
         const sourceRead: Host["read"] = (input) =>
           trees(input.source.ref === source.ref ? files : web)(input);
@@ -202,20 +224,36 @@ test.each(["passed", "failed"] as const)(
         if (selection.status === "held")
           return yield* Effect.die("Test was not planned");
         expect(selection.status).toBe(changed ? "replan" : "matching-inputs");
-        const result = yield* reserveManagedTest(db, {
-          current: Effect.succeed(next),
-          read: sourceRead,
-          eligible: (_, entry) =>
-            entry.run.key.fingerprint === selection.next.fingerprint &&
-            (changed
-              ? entry.action === "reserve" || entry.action === "wait"
-              : entry.action === "reuse" &&
-                entry.run.id === run.id &&
-                entry.result.result === outcome),
-        });
+        const reserve = (current: unknown) =>
+          reserveManagedTest(db, {
+            current: Effect.succeed(current),
+            read: sourceRead,
+            eligible: (selected, entry) =>
+              sameSetup(approved, selected) &&
+              entry.run.key.fingerprint === selection.next.fingerprint &&
+              (changed
+                ? entry.action === "reserve" || entry.action === "wait"
+                : entry.action === "reuse" &&
+                  entry.run.id === run.id &&
+                  entry.result.result === outcome),
+          });
+        if (!changed) {
+          expect(
+            (yield* Effect.flip(
+              reserve({
+                ...next,
+                registration: {
+                  ...next.registration,
+                  pin: { ...next.registration.pin, generation: 2 },
+                },
+              }),
+            )).phase,
+          ).toBe("grant");
+        }
+        const result = yield* reserve(next);
+        expect(result.status).toBe(expected);
         if (!changed)
           expect(result).toMatchObject({ status: "reused", result: outcome });
-        else expect(["reserved", "waiting"]).toContain(result.status);
       }
       expect(
         db.prepare("SELECT fingerprint FROM managed_tests").all(),

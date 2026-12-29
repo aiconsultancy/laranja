@@ -50,7 +50,7 @@ export const planIntegratedTest = Effect.fn("managed.integration")(
     const check = Effect.gen(function* () {
       const allowed = yield* Effect.try({
         try: () => host.authorized(approved) === true,
-        catch: changed,
+        catch: () => PlanError.make({ phase: "grant" }),
       });
       if (!allowed) return yield* PlanError.make({ phase: "grant" });
     });
