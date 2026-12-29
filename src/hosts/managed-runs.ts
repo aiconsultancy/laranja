@@ -438,7 +438,7 @@ const reserve = Effect.fnUntraced(function* (
     }
     const original = encode(existing);
     const state = inspectReservation(host, setup, report, existing, eligible);
-    return { state, original };
+    return { state, original } as const;
   });
   if (!decision?.state) return yield* denied();
   if (decision.state === "unverified") return yield* invalid();
