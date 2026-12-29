@@ -17,7 +17,13 @@ import { pin } from "./inputs-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 type Dispatch = typeof ReviewDispatch.Type;
+type Agent = Extract<Dispatch["role"], { _tag: "agent" }>;
+const dispatchId = (name: string) =>
+  ReviewDispatch.fields.dispatchId.make(hash(name));
 export type Contract = [
+  Has<"ReviewModel", NonNullable<Agent["model"]>>,
+  Has<"ReviewEffort", NonNullable<Agent["effort"]>>,
+  Has<"ReviewDispatchId", Dispatch["dispatchId"]>,
   Has<"ReviewIdentity", Dispatch["identity"]>,
   Has<"ReviewAuthorityDigest", Dispatch["authority"]>,
   Has<"ReviewProvenanceDigest", Dispatch["provenance"]>,
@@ -31,6 +37,7 @@ const receipt = {
   principal: "service:one.access",
   receivedAt: 200,
   identity: hash("one"),
+  dispatchId: dispatchId("one"),
   role: { _tag: "agent", model: "gpt-6.2-sol", effort: "xhigh" },
   authority: hash("authority"),
   provenance: hash("dispatch"),
@@ -40,6 +47,7 @@ const human = Schema.decodeSync(ReviewDispatch)({
   ...receipt,
   principal: "user:two",
   identity: hash("two"),
+  dispatchId: dispatchId("two"),
   role: { _tag: "human" },
   provenance: hash("other"),
 });
@@ -83,7 +91,7 @@ const database = Effect.gen(function* () {
   return path;
 });
 const attempts = (db: DatabaseSync) =>
-  db.prepare("SELECT * FROM main.review_attempts ORDER BY sequence").all();
+  db.prepare("SELECT * FROM main.review_attempts_v1 ORDER BY sequence").all();
 
 test("authenticated records require independent identities, authority and exact reviewer roles", () => {
   expect(Schema.encodeSync(ReviewDispatch)(ticket)).toEqual(receipt);
@@ -92,8 +100,9 @@ test("authenticated records require independent identities, authority and exact 
     { authority: "missing" },
     { provenance: "none" },
     { identity: "user:one" },
-    { role: { ...receipt.role, effort: "low" } },
-    { role: { ...receipt.role, model: "unverified" } },
+    { role: { ...receipt.role, effort: 5 } },
+    { dispatchId: "bad" },
+    { role: { ...receipt.role, model: true } },
   ]) {
     expect(
       Option.isNone(
@@ -122,6 +131,7 @@ test("record every verdict, refuse repeat principal, canonical identity or prove
       const proof = yield* Schema.decodeEffect(ReviewDispatch)({
         ...receipt,
         identity: hash("actor" + index),
+        dispatchId: dispatchId("actor" + index),
         principal: "service:agent" + index + ".access",
         provenance: hash("run" + index),
       });
@@ -134,6 +144,7 @@ test("record every verdict, refuse repeat principal, canonical identity or prove
       {
         ...ticket,
         identity: human.identity,
+        dispatchId: dispatchId("new-principal"),
         provenance: ReviewDispatch.fields.provenance.make(
           hash("repeat-principal"),
         ),
@@ -141,11 +152,16 @@ test("record every verdict, refuse repeat principal, canonical identity or prove
       {
         ...human,
         identity: ticket.identity,
+        dispatchId: dispatchId("new-identity"),
         provenance: ReviewDispatch.fields.provenance.make(
           hash("repeat-identity"),
         ),
       },
-      { ...human, provenance: ticket.provenance },
+      {
+        ...human,
+        dispatchId: dispatchId("new-id"),
+        provenance: ticket.provenance,
+      },
     ]) {
       expect(yield* run(other, body)).toBe("refused");
     }
@@ -161,6 +177,8 @@ test("record every verdict, refuse repeat principal, canonical identity or prove
     ]);
     expect(rows[8]).toMatchObject({
       sequence: 9,
+      subject:
+        '{"candidate":{"candidateId":"resume","contributor":"writer","specification":"Resume on sign-in","root":"apps/web","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source":{"scope":{"organizationId":"studio","projectId":"signup"},"provider":"artifacts","connectionId":"studio","repositoryId":"web","ref":"refs/heads/signup"},"scope":{"organizationId":"studio","projectId":"signup"},"changeId":"C-24","version":1,"proposalDigest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","generation":1},"diff":"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad","policy":"823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812"}',
       body_digest: hash(body),
       submission: textOf(approved),
       dispatch: yield* Schema.encodeEffect(
@@ -301,11 +319,73 @@ test("reject nested writes, unsafe connections, missing tables and ignored inser
     db.exec("ROLLBACK; PRAGMA synchronous=NORMAL");
     expect((yield* failed()).phase).toBe("store");
     db.exec(
-      "PRAGMA synchronous=EXTRA; CREATE TRIGGER ignore_entry BEFORE INSERT ON review_attempts BEGIN SELECT RAISE(IGNORE); END;",
+      "PRAGMA synchronous=EXTRA; CREATE TRIGGER ignore_entry BEFORE INSERT ON review_attempts_v1 BEGIN SELECT RAISE(IGNORE); END;",
     );
     expect((yield* failed()).phase).toBe("store");
     expect(attempts(db)).toHaveLength(0);
-    db.exec("DROP TABLE review_attempts");
+    db.exec("DROP TABLE review_attempts_v1");
     expect((yield* failed()).phase).toBe("store");
     expect(db.isTransaction).toBe(false);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("retain actual ineligible agent runs and refuse dispatch reuse with different bytes", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const db = yield* open(path);
+    for (const [index, fields] of [
+      { effort: "high" },
+      { effort: null },
+      { model: "another" },
+      { model: null },
+    ].entries()) {
+      const proof = yield* Schema.decodeEffect(ReviewDispatch)({
+        ...receipt,
+        role: { ...receipt.role, ...fields },
+        dispatchId: dispatchId("bad" + index),
+        provenance: hash("proof" + index),
+      });
+      expect(yield* submitReview(db, verified, proof, body)).toBe("refused");
+      expect(attempts(db).at(-1)).toMatchObject({
+        disposition: "ineligible",
+        dispatch: yield* Schema.encodeEffect(
+          Schema.fromJsonString(ReviewDispatch),
+        )(proof),
+      });
+    }
+    const again = { ...ticket, dispatchId: dispatchId("bad0") };
+    expect(
+      yield* submitReview(
+        db,
+        verified,
+        again,
+        bytes(textOf({ ...approved, findings: hash("changed") })),
+      ),
+    ).toBe("refused");
+    expect(attempts(db).at(-1)?.["disposition"]).toBe("duplicate");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an independent reader can block commit without leaving a partial record", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    yield* Effect.gen(function* () {
+      const db = yield* open(path);
+      const reader = yield* open(path);
+      db.exec("PRAGMA busy_timeout=0");
+      reader.exec("BEGIN");
+      expect(attempts(reader)).toHaveLength(0);
+      let reads = 0;
+      const host = {
+        current: (dispatch: Dispatch) => {
+          reads++;
+          return verified.current(dispatch);
+        },
+      };
+      expect(
+        (yield* submitReview(db, host, ticket, body).pipe(Effect.flip)).phase,
+      ).toBe("store");
+      expect(reads).toBe(1);
+      expect(db.isTransaction).toBe(false);
+      reader.exec("ROLLBACK");
+    }).pipe(Effect.scoped);
+    expect(attempts(yield* open(path))).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));

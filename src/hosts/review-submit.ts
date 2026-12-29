@@ -9,11 +9,12 @@ import { ReviewSubject } from "./review-floor.ts";
 
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const Identity = digest.pipe(Schema.brand("ReviewIdentity"));
+const descriptor = Schema.String.check(Schema.isMaxLength(256));
 const role = Schema.TaggedUnion({
   human: {},
   agent: {
-    model: Schema.Literals(["claude-opus-5-6", "gpt-6.2-sol"]),
-    effort: Schema.Literal("xhigh"),
+    model: Schema.NullOr(descriptor.pipe(Schema.brand("ReviewModel"))),
+    effort: Schema.NullOr(descriptor.pipe(Schema.brand("ReviewEffort"))),
   },
 });
 
@@ -26,6 +27,7 @@ export const ReviewDispatch = Schema.Struct({
     Schema.brand("ReviewReceivedAt"),
   ),
   identity: Identity,
+  dispatchId: digest.pipe(Schema.brand("ReviewDispatchId")),
   role,
   authority: digest.pipe(Schema.brand("ReviewAuthorityDigest")),
   provenance: digest.pipe(Schema.brand("ReviewProvenanceDigest")),
@@ -83,15 +85,16 @@ export const initializeReviewJournal = (db: DatabaseSync) =>
     try: () =>
       write(db, () =>
         db.exec(`
-      CREATE TABLE main.review_attempts (
+      CREATE TABLE main.review_attempts_v1 (
         sequence INTEGER PRIMARY KEY,
         subject TEXT NOT NULL, principal TEXT NOT NULL, identity TEXT NOT NULL,
-        provenance TEXT NOT NULL, dispatch TEXT NOT NULL, body_digest TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL, provenance TEXT NOT NULL, dispatch TEXT NOT NULL, body_digest TEXT NOT NULL,
         submission TEXT, disposition TEXT NOT NULL
       ) STRICT;
-      CREATE UNIQUE INDEX main.review_identity ON review_attempts(subject,identity) WHERE disposition='recorded';
-      CREATE UNIQUE INDEX main.review_principal ON review_attempts(subject,principal) WHERE disposition='recorded';
-      CREATE INDEX main.review_provenance ON review_attempts(provenance);
+      CREATE UNIQUE INDEX main.review_identity ON review_attempts_v1(subject,identity) WHERE disposition='recorded';
+      CREATE UNIQUE INDEX main.review_principal ON review_attempts_v1(subject,principal) WHERE disposition='recorded';
+      CREATE INDEX main.review_dispatch ON review_attempts_v1(dispatch_id);
+      CREATE INDEX main.review_provenance ON review_attempts_v1(provenance);
       `),
       ),
     catch: store,
@@ -113,6 +116,13 @@ function classify(
   if (!sameSubject(ticket.subject, value.subject)) return "stale";
   if (ticket.principal.startsWith("user:") !== (ticket.role._tag === "human"))
     return "role";
+  if (
+    ticket.role._tag === "agent" &&
+    (ticket.role.effort !== "xhigh" ||
+      (ticket.role.model !== "claude-opus-5-6" &&
+        ticket.role.model !== "gpt-6.2-sol"))
+  )
+    return "ineligible";
   const now = Option.getOrUndefined(
     authority(host.current(structuredClone(ticket), bytes.slice())),
   );
@@ -152,7 +162,7 @@ export const submitReview = (
       const fingerprint = hash(bytes);
       const canonical = submitted(bytes);
       return write(db, () => {
-        const { principal, identity, provenance } = ticket;
+        const { principal, identity, dispatchId, provenance } = ticket;
         let disposition:
           | ReturnType<typeof classify>
           | "unavailable"
@@ -166,19 +176,20 @@ export const submitReview = (
           disposition === "recorded" &&
           db
             .prepare(
-              "SELECT 1 FROM main.review_attempts WHERE provenance=? OR (disposition='recorded' AND subject=? AND (identity=? OR principal=?)) LIMIT 1",
+              "SELECT 1 FROM main.review_attempts_v1 WHERE dispatch_id=? OR provenance=? OR (disposition='recorded' AND subject=? AND (identity=? OR principal=?)) LIMIT 1",
             )
-            .get(provenance, subject, identity, principal)
+            .get(dispatchId, provenance, subject, identity, principal)
         )
           disposition = "duplicate";
         const insert = db
           .prepare(
-            "INSERT INTO main.review_attempts (subject,principal,identity,provenance,dispatch,body_digest,submission,disposition) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO main.review_attempts_v1 (subject,principal,identity,dispatch_id,provenance,dispatch,body_digest,submission,disposition) VALUES (?,?,?,?,?,?,?,?,?)",
           )
           .run(
             subject,
             principal,
             identity,
+            dispatchId,
             provenance,
             dispatch,
             fingerprint,
