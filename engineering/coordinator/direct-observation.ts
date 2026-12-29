@@ -165,7 +165,8 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
     if (!settled && now - observedAt >= observationWindowMs) throw conflict();
   }
   yield* beforeCommit;
-  return yield* Effect.try({
+  let decidedAt = received;
+  const response = yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
         const state = snapshot();
@@ -175,9 +176,23 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
         const result = decide(kv, state, input, authority, now);
         if (!result.ok || kv.get(commandKey(input)) === undefined)
           throw conflict();
-        checkTime(clock.currentTimeMillisUnsafe(), now);
+        // Authorization is decided here under the write lock. Storage
+        // finalization may finish later and cannot be undone by this caller.
+        decidedAt = clock.currentTimeMillisUnsafe();
+        checkTime(decidedAt, now);
         return result;
       }),
     catch: (error) => (error instanceof Response ? error : deny(503)),
   });
+  if (!response.ok) return response;
+  // Never acknowledge a late return as a timely success. As with a dropped
+  // reply, the caller must recover the exact decision under current grants.
+  const returned = clock.currentTimeMillisUnsafe();
+  if (
+    returned < decidedAt ||
+    !allowed(returned) ||
+    (!settled && returned - observedAt >= observationWindowMs)
+  )
+    return deny(503);
+  return response;
 });

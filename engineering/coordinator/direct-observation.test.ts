@@ -31,6 +31,8 @@ test.each([
   "hold",
   "desired",
   "manifest",
+  "return",
+  "pilot",
   "staged",
   "staged session",
   "rewind",
@@ -110,6 +112,7 @@ test.each([
         const validity = Math.floor(observedAt / 1000) + 20;
         const token = yield* keys.token(observer, {
           iat: Math.floor(before / 1000) - 1,
+          exp: validity + 3600,
           ...(scenario === "session" ||
           scenario === "staged session" ||
           scenario === "failure"
@@ -199,6 +202,15 @@ test.each([
             yield* Effect.promise(() => store.delete(pointerKey(scope)));
             break;
           }
+          case "pilot": {
+            const store = yield* runtime.bucket;
+            yield* Effect.promise(() => store.put("release", "{}"));
+            break;
+          }
+          case "return":
+            yield* command("late-commit", String(observedAt + 29999));
+            yield* command("late-return", String(observedAt + 30000));
+            break;
           case "manifest": {
             const store = yield* runtime.bucket;
             yield* Effect.promise(() => store.delete(manifestKey(first)));
@@ -245,6 +257,25 @@ test.each([
         }
         yield* runtime.restart;
         const reply = yield* submit;
+        if (scenario === "return") {
+          expect(reply.status).toBe(503);
+          expect(yield* Effect.promise(() => reply.text())).toBe("");
+          yield* runtime.restart;
+          expect((yield* inspect).count).toBe(4);
+          yield* command("late", String(observedAt + 30000));
+          yield* command("late-commit", String(observedAt + 30000));
+          const recovered = yield* submit;
+          expect(recovered.status).toBe(200);
+          expect(
+            yield* Effect.promise<unknown>(() => recovered.json()),
+          ).toEqual({
+            operation: target.operation,
+            generation: 1,
+            result: "failed",
+          });
+          expect((yield* inspect).count).toBe(4);
+          return;
+        }
         if (scenario === "last millisecond") {
           expect(reply.status).toBe(200);
           expect((yield* inspect).count).toBe(4);

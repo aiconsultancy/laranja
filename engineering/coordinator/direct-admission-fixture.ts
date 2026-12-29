@@ -182,6 +182,7 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   if (
     request.url === "https://fixture.invalid/late" ||
+    request.url === "https://fixture.invalid/late-return" ||
     request.url === "https://fixture.invalid/late-staged" ||
     request.url === "https://fixture.invalid/late-commit"
   ) {
@@ -191,11 +192,13 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       yield* Effect.tryPromise({ try: () => request.text(), catch: failed }),
     ).pipe(Effect.mapError(failed));
     kv.put(
-      request.url.endsWith("-staged")
-        ? "fixture:staged"
-        : request.url.endsWith("-commit")
-          ? "fixture:commit"
-          : "fixture:at",
+      request.url.endsWith("-return")
+        ? "fixture:return"
+        : request.url.endsWith("-staged")
+          ? "fixture:staged"
+          : request.url.endsWith("-commit")
+            ? "fixture:commit"
+            : "fixture:at",
       at,
     );
     return new Response(null);
@@ -240,16 +243,26 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       );
     const source = fake ?? clock;
     const staged = kv.get("fixture:staged");
-    // Make time move only once the decision is visible inside SQLite.
+    const returned = kv.get("fixture:return");
+    let stagedOnce = false;
+    // The test can cross a deadline while staging or after the SQLite
+    // callback. Neither fault affects the original authorization sample.
     const time: Clock.Clock =
-      typeof staged === "number" && observing
+      (typeof staged === "number" || typeof returned === "number") && observing
         ? {
             currentTimeMillis: source.currentTimeMillis,
-            currentTimeMillisUnsafe: () =>
-              kv.get(journalKey("Observe", intent.target.operation)) ===
-              undefined
-                ? source.currentTimeMillisUnsafe()
-                : staged,
+            currentTimeMillisUnsafe: () => {
+              if (
+                kv.get(journalKey("Observe", intent.target.operation)) ===
+                undefined
+              )
+                return source.currentTimeMillisUnsafe();
+              if (stagedOnce && typeof returned === "number") return returned;
+              stagedOnce = true;
+              return typeof staged === "number"
+                ? staged
+                : source.currentTimeMillisUnsafe();
+            },
             currentTimeNanos: source.currentTimeNanos,
             currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
             monotonicTimeNanos: source.monotonicTimeNanos,

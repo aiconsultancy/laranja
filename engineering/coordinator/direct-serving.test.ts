@@ -214,22 +214,27 @@ test(
       ])
         expect((yield* send(token, body, callback)).status).toBe(403);
       expect(yield* inspect).toBe(before);
+      // Drop the reply without reading it. Recover the exact decision
+      // twice across independent restarts, including its wire bytes.
+      yield* send(identity, body, callback);
+      const settled = yield* inspect;
+      expect(settled).not.toBe(before);
       const responseBody = Effect.gen(function* () {
+        yield* runtime.restart;
         const accepted = yield* send(identity, body, callback);
         expect(accepted.status).toBe(200);
         expect(accepted.headers.get("Cache-Control")).toBe("no-store");
-        return yield* Effect.promise<unknown>(() => accepted.json());
+        return yield* Effect.promise(() => accepted.text());
       });
       const receipt = yield* responseBody;
-      expect(receipt).toEqual({
-        operation: target.operation,
-        generation: 1,
-        result: "verified",
-      });
-      const settled = yield* inspect;
-      expect(settled).not.toBe(before);
-      yield* runtime.restart;
-      expect(yield* responseBody).toEqual(receipt);
+      expect(receipt).toBe(
+        yield* json({
+          result: "verified",
+          generation: 1,
+          operation: target.operation,
+        }),
+      );
+      expect(yield* responseBody).toBe(receipt);
       expect(
         (yield* send(
           identity,
