@@ -179,12 +179,20 @@ test("record every verdict, refuse repeat principal, canonical identity or prove
       sequence: 9,
       subject:
         '{"candidate":{"candidateId":"resume","contributor":"writer","specification":"Resume on sign-in","root":"apps/web","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source":{"scope":{"organizationId":"studio","projectId":"signup"},"provider":"artifacts","connectionId":"studio","repositoryId":"web","ref":"refs/heads/signup"},"scope":{"organizationId":"studio","projectId":"signup"},"changeId":"C-24","version":1,"proposalDigest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","generation":1},"diff":"df087996d45b03e7eb8c133c0298fd98d35113fca26aaba58612fef3cc212cad","policy":"823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812"}',
-      body_digest: hash(body),
-      submission: textOf(approved),
-      dispatch: yield* Schema.encodeEffect(
-        Schema.fromJsonString(ReviewDispatch),
-      )(ticket),
+      body_digest:
+        "fed37d8c41f89071bce73ed4e11b202155ee8f78d6053f52fd9075aece1c2740",
     });
+    const saved = rows[8];
+    const dispatch = saved?.["dispatch"];
+    const submission = saved?.["submission"];
+    if (typeof dispatch !== "string" || typeof submission !== "string")
+      return yield* Effect.die("Missing v1 row");
+    expect(hash(dispatch)).toBe(
+      "e8a9c80008811ded83e1aa1f94105c4bd09c9527f3fb7557796bded48f29d80a",
+    );
+    expect(hash(submission)).toBe(
+      "fed37d8c41f89071bce73ed4e11b202155ee8f78d6053f52fd9075aece1c2740",
+    );
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("bind role, complete author set, signed authority and exact current source before recording", () =>
@@ -388,4 +396,53 @@ test("an independent reader can block commit without leaving a partial record", 
       reader.exec("ROLLBACK");
     }).pipe(Effect.scoped);
     expect(attempts(yield* open(path))).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("snapshot the authenticated handoff before returning the lazy effect to a pooled caller", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const pooled = Buffer.from(body);
+    const input = { ...ticket };
+    let observed: Uint8Array | undefined;
+    const host = {
+      current: (dispatch: Dispatch, raw: Uint8Array) => {
+        observed = raw;
+        return verified.current(dispatch);
+      },
+    };
+    const pending = submitReview(db, host, input, pooled);
+    pooled.fill(0);
+    input.identity = human.identity;
+    expect(attempts(db)).toHaveLength(0);
+    expect(yield* pending).toBe("recorded");
+    expect(observed).toEqual(body);
+    const invalid = Buffer.alloc(body.length);
+    const refusal = submitReview(db, host, human, invalid);
+    invalid.set(body);
+    expect(yield* refusal).toBe("refused");
+    expect(
+      attempts(db).map((row) => [
+        row["identity"],
+        row["body_digest"],
+        row["disposition"],
+      ]),
+    ).toEqual([
+      [ticket.identity, hash(body), "recorded"],
+      [human.identity, hash(new Uint8Array(body.length)), "invalid"],
+    ]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a host callback that drops the transaction cannot cause an autocommit", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const host = {
+      current: (dispatch: Dispatch) => {
+        db.exec("ROLLBACK");
+        return verified.current(dispatch);
+      },
+    };
+    expect(
+      (yield* submitReview(db, host, ticket, body).pipe(Effect.flip)).phase,
+    ).toBe("store");
+    expect(attempts(db)).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));

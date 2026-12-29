@@ -145,6 +145,13 @@ function submitted(bytes: Uint8Array) {
   return undefined;
 }
 
+// The caller may immediately reuse its receive buffer. Only the snapshot
+// happens eagerly. Even the verifier receives separate copies.
+const snapshot = Option.liftThrowable((ticket: Dispatch, raw: Uint8Array) => ({
+  bytes: new Uint8Array(raw),
+  ticket: structuredClone(ticket),
+}));
+
 // A single, pre-authenticated request at the operator boundary. Keep the
 // host fence stable through COMMIT. A row is evidence, never permission.
 export const submitReview = (
@@ -152,13 +159,16 @@ export const submitReview = (
   host: Host,
   authenticated: Dispatch,
   raw: Uint8Array,
-) =>
-  Effect.try({
+) => {
+  const saved = snapshot(authenticated, raw);
+  if (Option.isNone(saved)) return Effect.fail(store());
+  const { bytes, ticket: input } = saved.value;
+  return Effect.try({
     try: () => {
-      const ticket = Option.getOrThrow(ticketFrom(authenticated));
+      const ticket = Option.getOrThrow(ticketFrom(input));
       const dispatch = Option.getOrThrow(record(ticket));
       const subject = Option.getOrThrow(scope(ticket.subject));
-      const bytes = new Uint8Array(raw);
+
       const fingerprint = hash(bytes);
       const canonical = submitted(bytes);
       return write(db, () => {
@@ -172,6 +182,7 @@ export const submitReview = (
         } catch {
           disposition = "unavailable";
         }
+        if (!db.isTransaction) throw new Error("review transaction lost");
         if (
           disposition === "recorded" &&
           db
@@ -204,3 +215,4 @@ export const submitReview = (
     },
     catch: store,
   });
+};
