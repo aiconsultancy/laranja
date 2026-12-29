@@ -108,6 +108,9 @@ export class EnvironmentStdio extends Context.Service<
     // it through submission to write, with coherent suspension-aware time.
     readonly current: () => boolean;
     readonly post: (body: string) => Effect.Effect<Response, PlanError>;
+    // Wait for the local reader to be ready before the final grant check.
+    // Submission transfers a complete frame to that reader synchronously.
+    readonly writable: Effect.Effect<void, PlanError>;
     readonly write: (frame: Uint8Array) => undefined;
   }
 >()("laranja/hosts/EnvironmentStdio") {}
@@ -337,19 +340,25 @@ const session = Effect.gen(function* () {
   const seen = new Set<Id>();
   let phase: "new" | "initializing" | "ready" = "new";
   const send = (requestId: Id | null, value: object, check = false) =>
-    Effect.try({
-      try: () => {
-        const frame = line(requestId, value);
-        const ready =
-          check && !active()
-            ? line(requestId, denied)
-            : (frame ?? line(requestId, unavailable));
-        if (!ready) throw failed();
-        host.write(ready);
-        return ready === frame;
-      },
-      catch: failed,
-    });
+    host.writable.pipe(
+      Effect.timeout("10 seconds"),
+      Effect.mapError(failed),
+      Effect.andThen(
+        Effect.try({
+          try: () => {
+            const frame = line(requestId, value);
+            const ready =
+              check && !active()
+                ? line(requestId, denied)
+                : (frame ?? line(requestId, unavailable));
+            if (!ready) throw failed();
+            host.write(ready);
+            return ready === frame;
+          },
+          catch: failed,
+        }),
+      ),
+    );
   function notify(message: typeof Message.Type) {
     if (
       message.method === "notifications/initialized" &&

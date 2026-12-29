@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { Effect, Schema, Stream } from "effect";
 
+import { EnvironmentView } from "../src/hosts/environment-contract.ts";
 import {
   phasePage,
   PhaseQuery,
@@ -138,6 +139,7 @@ test.each([
   "expire",
   "rollback",
   "reverse",
+  "expire-under-backpressure",
   "suspend",
   "suspend-in-grant",
   "revoke",
@@ -276,6 +278,7 @@ const client = Effect.fnUntraced(function* (
     Effect.provideService(EnvironmentStdio, {
       actor,
       current: () => true,
+      writable: Effect.void,
       input: Stream.fromIterable(Array.from(input, (n) => Uint8Array.of(n))),
       post: (body) =>
         Effect.sync(() => {
@@ -401,10 +404,15 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
           },
         },
       };
+      const other = yield* phasePage(
+        actor,
+        yield* Schema.decodeEffect(EnvironmentView)(foreign),
+        query,
+      );
       const accessDenied = () => Response.json({ jsonrpc, id: 3, error });
       for (const response of [
         () => view(get.id, foreign),
-        () => view(events.id, { ...page, snapshot: foreign }),
+        () => view(events.id, other),
         (row: unknown) => Response.json({ ...fields(row), jsonrpc, id: 4 }),
         () =>
           view(get.id, {

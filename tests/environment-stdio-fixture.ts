@@ -1,5 +1,3 @@
-import { writeSync } from "node:fs";
-
 import { Clock, Effect, Schema, Stream } from "effect";
 import { customFetch, exportJWK, generateKeyPair, SignJWT } from "jose";
 
@@ -165,7 +163,32 @@ const rehearsal = Effect.gen(function* () {
         ),
       catch: failed,
     });
-  yield* serveEnvironmentStdio.pipe(
+  // The authenticated reader lives here. Transfer a complete frame to its
+  // pending read, with no intervening IO, queue or partial writes. Only
+  // the test harness sees the synthetic transcript on process stdout.
+  let receive: ((frame: Uint8Array) => void) | undefined;
+  let previous: Promise<boolean> = Promise.resolve(true);
+  let deliveries = 0;
+  const drained = Effect.tryPromise({
+    try: () => previous,
+    catch: failed,
+  }).pipe(Effect.flatMap((ok) => (ok ? Effect.void : Effect.fail(failed()))));
+  const writable = Effect.gen(function* () {
+    yield* drained;
+    const pending = new Promise<Uint8Array>((resolve) => {
+      receive = resolve;
+    });
+    previous = pending
+      .then(
+        async (frame) => (await Bun.write(Bun.stdout, frame)) === frame.length,
+      )
+      .catch(() => false);
+    if (mode === "expire-under-backpressure" && deliveries === 2) {
+      yield* Effect.yieldNow;
+      expired = true;
+    }
+  });
+  const result = yield* serveEnvironmentStdio.pipe(
     Effect.provideService(EnvironmentStdio, {
       input: Stream.fromReadableStream({
         evaluate: () => Bun.stdin.stream(),
@@ -181,12 +204,20 @@ const rehearsal = Effect.gen(function* () {
         );
       },
       post,
+      writable,
       write(frame) {
-        if (writeSync(1, frame) !== frame.length) throw failed();
+        if (!receive) throw failed();
+        const take = receive;
+        receive = undefined;
+        take(frame);
+        deliveries++;
       },
     }),
     Effect.provideService(Clock.Clock, time),
+    Effect.result,
   );
+  if (!receive) yield* drained.pipe(Effect.timeout("10 seconds"));
+  if (result._tag === "Failure") return yield* result.failure;
 });
 
 const exit = await Effect.runPromiseExit(rehearsal);
