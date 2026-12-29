@@ -55,6 +55,12 @@ interface Host {
   readonly retained: () => unknown;
   readonly verify: ReturnType<typeof verifier>;
 }
+export interface GitSettingsDecision {
+  readonly next: Snapshot;
+  readonly archive: ReturnType<typeof settingsArchive>;
+  // Sample after all projection reads, immediately before the trusted fence.
+  readonly sessionActive: () => boolean;
+}
 interface AcceptanceHost extends Host {
   // Fence ownership, refs and journal. Compare the snapshot and observation
   // against the independent archive, live locks, policy and comparison.
@@ -63,8 +69,7 @@ interface AcceptanceHost extends Host {
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,
-    next: Snapshot,
-    archive: ReturnType<typeof settingsArchive>,
+    decision: GitSettingsDecision,
   ) => boolean;
 }
 const read = (host: Host) =>
@@ -426,10 +431,15 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     const clock = yield* Clock.Clock;
     const refusal = yield* Effect.try({
       try: () => {
-        if (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
-          return access();
-        if (host.recordIfCurrent(tip.review, snapshot, next, archive) !== true)
-          return conflict();
+        let expired = false;
+        const sessionActive = () => {
+          expired ||= !actor.sessionActiveAt(clock.currentTimeMillisUnsafe());
+          return !expired;
+        };
+        if (!sessionActive()) return access();
+        const decision = { next, archive, sessionActive };
+        if (host.recordIfCurrent(tip.review, snapshot, decision) !== true)
+          return expired ? access() : conflict();
         return undefined;
       },
       catch: unavailable,

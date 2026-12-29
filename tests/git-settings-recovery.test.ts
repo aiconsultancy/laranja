@@ -21,7 +21,7 @@ import {
   loseReply,
   openProject,
   request,
-  restart,
+  localSnapshot,
   reviewed,
   signed,
   state,
@@ -70,7 +70,7 @@ test("one fenced project accepts two reviews then recovers forward after rejecti
           .phase,
       ).toBe("evidence");
       yield* stale.cleanup;
-      expect((yield* restart(original)).rejected).toEqual([
+      expect((yield* localSnapshot(original)).rejected).toEqual([
         stale.incoming.head,
       ]);
       expect(original.retained()?.accepted).toEqual(latest);
@@ -86,7 +86,7 @@ test("one fenced project accepts two reviews then recovers forward after rejecti
       expect(restored.proposal.afterRejection).toBe(stale.incoming.head);
       expect(restored.proposal.acceptedHead).toBe(latest.head);
       yield* repair.cleanup;
-      const saved = yield* restart(original);
+      const saved = yield* localSnapshot(original);
       expect(saved.settled).toEqual([
         accepted.head,
         latest.head,
@@ -152,7 +152,7 @@ test("an undecidable tree remains the recovery parent even after a reviewed repe
         const marker = storage.values.get(key);
         const text = yaml.replace("expected: 0", "expected: 1") + "\n";
         const observed = gitMove(
-          yield* restart(original),
+          yield* localSnapshot(original),
           "c".repeat(40),
           text,
           rewind ? "normal" : "addition",
@@ -166,7 +166,7 @@ test("an undecidable tree remains the recovery parent even after a reviewed repe
             return yield* Effect.die("Expected closed revision");
           expect(refused.phase).toBe("conflict");
         }
-        const closed = yield* restart(original);
+        const closed = yield* localSnapshot(original);
         expect(closed.head).toBe(observed.revision);
         const pair = [accepted.head, observed.revision];
         expect(closed.settled).toEqual(rewind ? [...pair, ...pair] : pair);
@@ -198,7 +198,7 @@ test("the project survives a failed first intake without releasing or reserving 
     Effect.gen(function* () {
       const project = yield* openProject();
       const { storage } = project;
-      const start = yield* restart(project);
+      const start = yield* localSnapshot(project);
       const key = configKey(start.policy, start.source.scope);
       const marker = storage.values.get(key);
       expect(marker).toBeDefined();
@@ -253,14 +253,14 @@ test("a failed no-op replacement retains its journal and a corrected child gets 
       const marker = values.get(key);
       const text = yaml.replace("expected: 0", "expected: 1");
       const tree = gitMove(
-        yield* restart(project),
+        yield* localSnapshot(project),
         "c".repeat(40),
         text,
         "normal",
         first.tree,
       ).next;
       yield* first.advanceRef(tree);
-      const before = yield* restart(project);
+      const before = yield* localSnapshot(project);
       const priorKeys = new Set(values.keys());
       const refused = yield* Effect.flip(project.next(text));
       if (!("phase" in refused))
@@ -319,7 +319,7 @@ test("an independently reviewed child overtakes a pending move after its candida
         request(),
       );
       expect(receipt.base).toBe(first.incoming.head);
-      const saved = yield* restart(old);
+      const saved = yield* localSnapshot(old);
       expect(saved.settled).toEqual([first.incoming.head, receipt.head]);
       const retained = project.history();
       expect(retained[1]?.archive.incoming).toEqual(first.incoming);
@@ -345,7 +345,7 @@ test("a changed policy requires a fresh comparison before deciding the pending m
         (yield* Effect.flip(verifySettingsAcceptance(current, request())))
           .phase,
       ).toBe("conflict");
-      expect((yield* restart(project)).rejected).toEqual([]);
+      expect((yield* localSnapshot(project)).rejected).toEqual([]);
       const fresh = yield* first.refresh(policy);
       expect(fresh.incoming.review.candidates[0].approvalStatus).toBe(
         "revoked",
@@ -355,7 +355,9 @@ test("a changed policy requires a fresh comparison before deciding the pending m
           verifySettingsAcceptance(fresh.writer(), request()),
         )).phase,
       ).toBe("evidence");
-      expect((yield* restart(project)).rejected).toEqual([first.incoming.head]);
+      expect((yield* localSnapshot(project)).rejected).toEqual([
+        first.incoming.head,
+      ]);
     }),
   ));
 
@@ -421,7 +423,7 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
       );
       const actor = request(second.authorToken);
       const writer = second.writer();
-      const pending = yield* restart(writer);
+      const pending = yield* localSnapshot(writer);
       const early = writer.retained();
       yield* second.locks({ ...state.locked, warningHours: true });
       expect(
@@ -429,7 +431,7 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
           .phase,
       ).toBe("store");
       yield* second.locks(state.locked);
-      const closed = yield* restart(writer);
+      const closed = yield* localSnapshot(writer);
       expect(closed.rejected).toEqual([second.incoming.head]);
       expect(closed.accepted).toEqual(accepted);
       const archive = writer.retained();
@@ -448,7 +450,7 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
         expect(
           (yield* Effect.flip(proposeSettings(writer, actor, text))).phase,
         ).toBe("store");
-        expect(yield* restart(writer)).toEqual(restored);
+        expect(yield* localSnapshot(writer)).toEqual(restored);
         const before = new Map(project.storage.values);
         const blocked = yield* Effect.flip(project.next(text));
         if (!("phase" in blocked))
@@ -469,12 +471,12 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
         entry.archive,
         entry.tree,
       );
-      expect(yield* restart(writer)).toEqual(closed);
+      expect(yield* localSnapshot(writer)).toEqual(closed);
       const repair = yield* project.next(text);
       const fixed = yield* verifySettingsAcceptance(repair.writer(), actor);
       expect(fixed.proposal.afterRejection).toBe(second.incoming.head);
       expect((yield* acceptedSettings(writer, actor)).head).toBe(fixed.head);
-      const latest = yield* restart(writer);
+      const latest = yield* localSnapshot(writer);
       expect(latest.rejected).toEqual(closed.rejected);
       project.restoreSnapshot({ ...latest, rejected: [] });
       expect((yield* Effect.flip(acceptedSettings(writer, actor))).phase).toBe(
@@ -533,7 +535,7 @@ test("a restore cannot replace a pending approval or undo a current lock or gran
       const project = yield* openProject();
       const first = yield* project.next(yaml);
       const writer = first.writer();
-      const pending = yield* restart(writer);
+      const pending = yield* localSnapshot(writer);
       const { incoming } = first;
       for (const altered of [
         { ...incoming, yaml: yaml + "\n" },
@@ -553,13 +555,13 @@ test("a restore cannot replace a pending approval or undo a current lock or gran
         ...access,
         members: access.members.filter((m) => m.principal !== "user:reviewer"),
       });
-      const live = yield* restart(writer);
+      const live = yield* localSnapshot(writer);
       project.restoreSnapshot(pending);
       expect(
         (yield* Effect.flip(proposeSettings(writer, request(), yaml))).phase,
       ).toBe("store");
       project.restoreSnapshot(live);
-      const restored = yield* restart(writer);
+      const restored = yield* localSnapshot(writer);
       expect(restored.locked.warningHours).toBe(true);
       expect(restored.policy.members).toHaveLength(access.members.length - 1);
       expect(
@@ -569,7 +571,7 @@ test("a restore cannot replace a pending approval or undo a current lock or gran
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
       ).toBe("evidence");
-      expect((yield* restart(writer)).rejected).toEqual([incoming.head]);
+      expect((yield* localSnapshot(writer)).rejected).toEqual([incoming.head]);
     }),
   ));
 
@@ -581,7 +583,7 @@ test("live grant and lock divergence each stop reads and commits during verifica
         const first = yield* project.next(yaml);
         const writer = first.writer();
         const before = project.history();
-        const pending = yield* restart(writer);
+        const pending = yield* localSnapshot(writer);
         const diverge = Effect.gen(function* () {
           if (change === "policy")
             yield* project.setPolicy({
@@ -624,18 +626,17 @@ test("a decision must append one closure and retain its matching archive", () =>
         const recordIfCurrent: typeof writer.recordIfCurrent = (
           review,
           expected,
-          next,
-          archive,
+          { next, archive, sessionActive },
         ) => {
           const truncated = { ...next, settled: [next.head] };
-          return writer.recordIfCurrent(
-            review,
-            expected,
-            fault === "drop" ? truncated : next,
-            fault === "drop"
-              ? settingsArchive(truncated)
-              : { ...archive, rejected: [next.head] },
-          );
+          return writer.recordIfCurrent(review, expected, {
+            next: fault === "drop" ? truncated : next,
+            archive:
+              fault === "drop"
+                ? settingsArchive(truncated)
+                : { ...archive, rejected: [next.head] },
+            sessionActive,
+          });
         };
         expect(
           (yield* Effect.flip(
@@ -661,9 +662,8 @@ test("a fresh comparison beside a stale pending review cannot authorise the stal
       const recordIfCurrent: typeof live.recordIfCurrent = (
         _,
         expected,
-        next,
-        archive,
-      ) => live.recordIfCurrent(review, expected, next, archive);
+        decision,
+      ) => live.recordIfCurrent(review, expected, decision);
       expect(
         (yield* Effect.flip(
           verifySettingsAcceptance({ ...live, recordIfCurrent }, request()),
@@ -683,7 +683,7 @@ test("a missing or altered local tree stops reads even with the current archive"
   Effect.runPromise(
     Effect.gen(function* () {
       const { project, original, first, accepted } = yield* reviewed();
-      const snapshot = yield* restart(original);
+      const snapshot = yield* localSnapshot(original);
       const history = project.history();
       const saved = original.retained();
       const altered = gitMove(
@@ -719,7 +719,7 @@ test("restoring the pending backup and tree cannot undo a later acceptance or mo
         const project = yield* openProject();
         const first = yield* project.next(yaml);
         const writer = first.writer();
-        const pending = yield* restart(writer);
+        const pending = yield* localSnapshot(writer);
         const backup = writer.retained();
         if (outcome === "accepted")
           yield* verifySettingsAcceptance(writer, request());
@@ -815,7 +815,7 @@ test("an operator can revoke a review and tighten a lock while the projection is
     const project = yield* openProject();
     const first = yield* project.next(yaml);
     const writer = first.writer();
-    const pending = yield* restart(writer);
+    const pending = yield* localSnapshot(writer);
     project.restoreSnapshot(pending, null);
     const policy = yield* Schema.decodeEffect(Policy)({
       ...access,
@@ -830,7 +830,7 @@ test("an operator can revoke a review and tighten a lock while the projection is
     project.restoreSnapshot({ ...pending, policy }, archived);
     expect(project.current()).toBeUndefined();
     project.restoreSnapshot({ ...pending, policy, locked }, archived);
-    expect((yield* restart(writer)).locked).toEqual(locked);
+    expect((yield* localSnapshot(writer)).locked).toEqual(locked);
     expect(
       (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
     ).toBe("conflict");
@@ -856,5 +856,5 @@ test("a shared project preserves undecidable evidence before a late approval", (
     expect(original?.comparison?.sequence).toBe(patch.incoming.sequenceAtMove);
     expect(original?.comparison?.candidates[0].approval).toBeNull();
     expect(original?.archive.incoming).toBeUndefined();
-    expect((yield* restart(patch.writer())).incoming).toBeUndefined();
+    expect((yield* localSnapshot(patch.writer())).incoming).toBeUndefined();
   }).pipe(Effect.runPromise));

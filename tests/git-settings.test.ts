@@ -24,7 +24,7 @@ import {
   loseReply,
   prior,
   request,
-  restart,
+  localSnapshot,
   retain,
   reviewed,
   signed,
@@ -325,7 +325,7 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
           (yield* Effect.flip(verifySettingsAcceptance(stale, request(jwt))))
             .phase,
         ).toBe("conflict");
-        expect((yield* restart(stale)).rejected).toEqual([]);
+        expect((yield* localSnapshot(stale)).rejected).toEqual([]);
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(pending, request(jwt))))
             .phase,
@@ -351,7 +351,7 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
           (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
             .phase,
         ).toBe("conflict");
-        expect((yield* restart(pending)).rejected).toEqual([]);
+        expect((yield* localSnapshot(pending)).rejected).toEqual([]);
       }
       for (const alias of [
         { ref: "HEAD" },
@@ -491,7 +491,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(durable, actor))).phase,
       ).toBe("evidence");
-      const saved = yield* restart(durable);
+      const saved = yield* localSnapshot(durable);
       expect(saved.accepted).toEqual(accepted);
       expect(saved.rejected.map(String)).toEqual([incoming.head]);
       expect(saved.incoming).toBeUndefined();
@@ -502,7 +502,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(retry, actor))).phase,
       ).toBe("store");
-      expect((yield* restart(retry)).accepted).toEqual(accepted);
+      expect((yield* localSnapshot(retry)).accepted).toEqual(accepted);
       const closed = host(saved, durable.retained);
       expect((yield* Effect.flip(acceptedSettings(closed, actor))).phase).toBe(
         "conflict",
@@ -552,7 +552,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       expect(repaired.base).toBe(patch.base);
       expect(repaired.proposal).toEqual(patch);
       yield* child.cleanup;
-      const restored = yield* restart(recovery);
+      const restored = yield* localSnapshot(recovery);
       expect(restored.rejected).toEqual(saved.rejected);
       const replay = {
         ...child.writer(),
@@ -566,7 +566,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(replay, actor))).phase,
       ).toBe("store");
-      expect((yield* restart(replay)).accepted).toEqual(repaired);
+      expect((yield* localSnapshot(replay)).accepted).toEqual(repaired);
       const result = yield* acceptedSettings(
         host(restored, recovery.retained),
         actor,
@@ -623,7 +623,7 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, actor))).phase,
       ).toBe("conflict");
-      const saved = yield* restart(pending);
+      const saved = yield* localSnapshot(pending);
       expect(saved.rejected.map(String)).toEqual([incoming.head]);
       const retry = {
         ...writer(),
@@ -704,7 +704,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(lost, request()))).phase,
       ).toBe("store");
-      const saved = yield* restart(durable);
+      const saved = yield* localSnapshot(durable);
       expect(saved.rejected.map(String)).toEqual([head]);
       const current = host({ ...saved, policy: access }, durable.retained);
       const recovery = yield* proposeSettings(current, request(), yaml);
@@ -718,7 +718,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(retry, request()))).phase,
       ).toBe("store");
-      expect((yield* restart(retry)).accepted).toBeNull();
+      expect((yield* localSnapshot(retry)).accepted).toBeNull();
       const identical = yield* Effect.flip(
         submitted(
           yaml,
@@ -761,7 +761,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
           (yield* Effect.flip(verifySettingsAcceptance(blocked, request())))
             .phase,
         ).toBe("evidence");
-        expect((yield* restart(blocked)).rejected).toEqual([
+        expect((yield* localSnapshot(blocked)).rejected).toEqual([
           ...rejected,
           child.incoming.head,
         ]);
@@ -842,7 +842,7 @@ test("a journal write between approval and binding cannot authorise acceptance o
         (yield* Effect.flip(verifySettingsAcceptance(refreshed, request())))
           .phase,
       ).toBe("conflict");
-      expect((yield* restart(refreshed)).rejected).toEqual([]);
+      expect((yield* localSnapshot(refreshed)).rejected).toEqual([]);
     }),
   ));
 
@@ -883,7 +883,7 @@ test("the observed Git parent and file must match, with approval already recorde
           );
         }
         expect(failure.phase).toBe("conflict");
-        const saved = yield* restart(pending);
+        const saved = yield* localSnapshot(pending);
         expect(saved.rejected.map(String)).toEqual(
           scenario === "wrong-file" ? [head] : [],
         );
@@ -916,14 +916,14 @@ test("a lost acceptance acknowledgement leaves one readable receipt", () =>
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(lost, request()))).phase,
       ).toBe("store");
-      const saved = yield* restart(durable);
+      const saved = yield* localSnapshot(durable);
       expect(saved.acceptedHead).toBe(incoming.head);
       const pending = { ...writer(), current: () => ({ ...saved, incoming }) };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
           .phase,
       ).toBe("store");
-      expect((yield* restart(pending)).accepted).toEqual(saved.accepted);
+      expect((yield* localSnapshot(pending)).accepted).toEqual(saved.accepted);
       yield* cleanup;
       const result = yield* acceptedSettings(
         host(saved, durable.retained),
@@ -987,7 +987,7 @@ test("an unrelated candidate removal preserves the original pre-move approval on
           .phase,
       ).toBe("conflict");
       const fresh = yield* refresh(access);
-      expect((yield* restart(pending)).incoming?.review).toEqual(
+      expect((yield* localSnapshot(pending)).incoming?.review).toEqual(
         fresh.incoming.review,
       );
       const receipt = yield* verifySettingsAcceptance(
@@ -996,6 +996,6 @@ test("an unrelated candidate removal preserves the original pre-move approval on
       );
       expect(receipt.approvalSequence).toBe(incoming.approvalSequence);
       expect(receipt.review.review).toBe(review.review);
-      expect((yield* restart(pending)).accepted).toEqual(receipt);
+      expect((yield* localSnapshot(pending)).accepted).toEqual(receipt);
     }),
   ));

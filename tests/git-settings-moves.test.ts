@@ -27,7 +27,7 @@ import {
   initialized,
   loseReply,
   request,
-  restart,
+  localSnapshot,
   retain,
   reviewed,
   signed,
@@ -64,7 +64,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(rejected, actor))).phase,
       ).toBe("conflict");
-      const saved = yield* restart(rejected);
+      const saved = yield* localSnapshot(rejected);
       expect(saved.settled.length).toBe(Number(saved.refGeneration));
       const undecidable = yield* observeSettingsMove(start, incoming.head);
       const backfill = (yield* submitted(text, current, "normal", undefined, {
@@ -73,7 +73,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(backfill, actor))).phase,
       ).toBe("store");
-      expect((yield* restart(backfill)).accepted).toEqual(accepted);
+      expect((yield* localSnapshot(backfill)).accepted).toEqual(accepted);
       for (const history of [undecidable, saved]) {
         const rewind = yield* observeSettingsMove(
           { ...history, locked: state.locked },
@@ -86,7 +86,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
           rejected: rewind.rejected,
         };
         const closed = retain(rewind);
-        const read = host(yield* restart(host(restored, closed)), closed);
+        const read = host(yield* localSnapshot(host(restored, closed)), closed);
         expect((yield* Effect.flip(acceptedSettings(read, actor))).phase).toBe(
           "conflict",
         );
@@ -227,7 +227,7 @@ test("a restored observation and receipt must follow the actual settled parent",
         incoming: second.incoming,
       };
       const unrelated = "e".repeat(40);
-      const bad = yield* restart(host({ ...next, settled: [unrelated] }));
+      const bad = yield* localSnapshot(host({ ...next, settled: [unrelated] }));
       const blocked = { ...second.writer(bad), retained: retain(bad) };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(blocked, request())))
@@ -245,7 +245,7 @@ test("a restored observation and receipt must follow the actual settled parent",
         archive,
       )).writer(next);
       yield* verifySettingsAcceptance(valid, request());
-      const saved = yield* restart(valid);
+      const saved = yield* localSnapshot(valid);
       const damaged = { ...saved, settled: [unrelated, saved.head] };
       const broken = host(damaged, retain(damaged));
       expect(
@@ -388,7 +388,7 @@ test("an overtaken pending move is settled before processing its successor", () 
       ).toBe("store");
       const writer = second.writer(next);
       yield* verifySettingsAcceptance(writer, request());
-      expect((yield* restart(writer)).settled).toEqual(closed.settled);
+      expect((yield* localSnapshot(writer)).settled).toEqual(closed.settled);
     }),
   ));
 
@@ -406,7 +406,7 @@ test("an earlier approval still counts after an unrelated journal change before 
       const pending = writer({ ...firstMove, incoming });
       const receipt = yield* verifySettingsAcceptance(pending, request());
       expect(receipt.approvalSequence).toBe(incoming.approvalSequence);
-      const saved = yield* restart(pending);
+      const saved = yield* localSnapshot(pending);
       const future = host(
         {
           ...saved,
@@ -450,8 +450,8 @@ test("the first decision across handles survives a concurrent change of locks", 
             verifySettingsAcceptance({ ...first, verify }, request()),
           )).phase,
         ).toBe("conflict");
-        const saved = yield* restart(first);
-        expect(saved).toEqual(yield* restart(other));
+        const saved = yield* localSnapshot(first);
+        expect(saved).toEqual(yield* localSnapshot(other));
         expect(saved.acceptedHead).toBe(warningHours ? incoming.head : null);
         expect(saved.rejected).toEqual(warningHours ? [] : [incoming.head]);
         expect(saved.settled).toEqual([incoming.head]);
@@ -478,11 +478,11 @@ test("a successor move invalidates all prior handles during verification", () =>
           verifySettingsAcceptance({ ...first, verify }, request()),
         )).phase,
       ).toBe("conflict");
-      const saved = yield* restart(second);
+      const saved = yield* localSnapshot(second);
       expect(saved.settled).toEqual([incoming.head, successor]);
       expect(saved.accepted).toBeNull();
       expect(saved.rejected).toEqual([]);
-      expect(saved).toEqual(yield* restart(first));
+      expect(saved).toEqual(yield* localSnapshot(first));
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(second, request()))).phase,
       ).toBe("conflict");
@@ -588,7 +588,9 @@ test("genuine approval cannot reuse the last Change or candidate branch", () =>
             verifySettingsAcceptance(pending, request(authorToken)),
           )).phase,
         ).toBe("conflict");
-        expect((yield* restart(pending)).rejected).toEqual([incoming.head]);
+        expect((yield* localSnapshot(pending)).rejected).toEqual([
+          incoming.head,
+        ]);
       }
     }),
   ));
@@ -655,7 +657,7 @@ test("a real approval by the author still records a settings rejection", () =>
         (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
           .phase,
       ).toBe("evidence");
-      expect((yield* restart(pending)).rejected).toEqual([incoming.head]);
+      expect((yield* localSnapshot(pending)).rejected).toEqual([incoming.head]);
     }),
   ));
 
@@ -873,7 +875,7 @@ test("a newer operator archive prevents commit even if the whole local pair rewi
       const project = yield* openProject();
       const first = yield* project.next(yaml);
       const writer = first.writer();
-      const pending = yield* restart(writer);
+      const pending = yield* localSnapshot(writer);
       const early = writer.retained();
       const rejectAndRestore = Effect.gen(function* () {
         yield* first.locks({ ...state.locked, warningHours: true });

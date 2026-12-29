@@ -2,13 +2,14 @@ import { expect } from "bun:test";
 
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Policy, Principal } from "../src/hosts/access.ts";
+import { changeAuthority, Policy, Principal } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
   coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
 import {
   GitSettingsArchive,
+  type GitSettingsDecision,
   GitSettingsLoad,
   settingsArchive,
   GitSettingsObservation,
@@ -138,7 +139,10 @@ const loseReply = (
     throw new Error("Lost response");
   },
 });
-const restart = Effect.fnUntraced(function* (from: ReturnType<typeof host>) {
+// Inspect only the projection, including during simulated archive damage.
+const localSnapshot = Effect.fnUntraced(function* (
+  from: ReturnType<typeof host>,
+) {
   const snapshot = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(
     from.current(),
   );
@@ -245,8 +249,8 @@ const reserve = Effect.fnUntraced(function* (
     ledger,
     operator,
     attempts: 0,
-    matchesJournal: (key: string, bytes: string) =>
-      projected() && reservation.matches(key, bytes),
+    projected,
+    matchesJournal: reservation.matches,
   };
 });
 type Project = Effect.Success<ReturnType<typeof reserve>>;
@@ -403,7 +407,7 @@ const observeTree = Effect.fnUntraced(function* (
   evidence?: {
     observed: typeof GitSettingsObservation.Type;
     comparison: typeof Comparison.Type;
-    journalMatches: (view: typeof Comparison.Type) => boolean;
+    current: () => boolean;
   },
 ) {
   const snapshot = load(project);
@@ -415,9 +419,7 @@ const observeTree = Effect.fnUntraced(function* (
     observed.revision,
     incoming,
   );
-  const current = evidence
-    ? evidence.journalMatches(evidence.comparison)
-    : project.owns();
+  const current = evidence ? evidence.current() : project.owns();
   if (!current || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
   commit(
@@ -442,9 +444,11 @@ const submitPatch = Effect.fnUntraced(function* (
   const prior = project.ledger;
   const reader = projectReader(project);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
-  const replacement = current.policy.members.some(
-    (member) => member.principal === "user:new-owner",
-  );
+  const substitute = Principal.make("user:new-owner");
+  const replacement = changeAuthority(
+    originPolicy,
+    substitute,
+  ).canApproveChange(substitute);
   // Failed attempts can leave a journal behind without advancing Git.
   const attempt = target(current, ++project.attempts);
   const id = attempt.changeId;
@@ -534,21 +538,23 @@ const submitPatch = Effect.fnUntraced(function* (
   const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
-  const journalMatches = (view: typeof Comparison.Type) => {
-    const bytes = values.get(key);
-    return (
-      view.streamId === pending.streamId &&
-      bytes !== undefined &&
-      changeReviewDigest(originPolicy, bytes) === view.review &&
-      project.matchesJournal(key, bytes)
-    );
-  };
-  // Only the reservation can confirm the projected marker and journal
-  // together. A concurrent ledger restore must also invalidate the review.
-  const currentReview = (
+  // Complete every projection lookup before sampling session time. The
+  // returned check uses only trusted storage and the exact prior ledger.
+  const prepareReview = (
     ledger: Project["ledger"],
     view: typeof Comparison.Type,
-  ) => journalMatches(view) && project.ledger === ledger;
+  ) => {
+    const bytes = values.get(key);
+    if (
+      view.streamId !== pending.streamId ||
+      bytes === undefined ||
+      changeReviewDigest(originPolicy, bytes) !== view.review ||
+      !project.projected()
+    )
+      return undefined;
+    return () =>
+      project.matchesJournal(key, bytes) && project.ledger === ledger;
+  };
   const move = Effect.fnUntraced(function* (view: typeof Comparison.Type) {
     const { parents, previous, next, file } = git;
     if (
@@ -596,10 +602,17 @@ const submitPatch = Effect.fnUntraced(function* (
           };
     // Persist the observation at the move. No later approval, lost reply
     // or standalone projection setup can supply or alter this evidence.
+    const clock = yield* Clock.Clock;
     const moved = yield* observeTree(project, prior, next, authenticated, {
       observed,
       comparison: view,
-      journalMatches,
+      current: () => {
+        const confirm = prepareReview(prior, view);
+        return (
+          author.sessionActiveAt(clock.currentTimeMillisUnsafe()) &&
+          confirm?.() === true
+        );
+      },
     });
     if (kind === "shared" && authenticated && !moved.incoming)
       return yield* PlanError.make({ phase: "conflict" });
@@ -658,15 +671,16 @@ const submitPatch = Effect.fnUntraced(function* (
           ),
         },
       });
-      const now = yield* Clock.currentTimeMillis;
+      const clock = yield* Clock.Clock;
+      const confirm = prepareReview(ledger, view);
       if (
         !view.settings?.canReport ||
         actor.principal !== intake.author ||
-        !actor.sessionActiveAt(now)
+        !actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
       )
         return yield* Effect.fail(new Response(null, { status: 403 }));
       if (
-        !currentReview(ledger, view) ||
+        !confirm?.() ||
         !candidateMatches(view, pin) ||
         !alternative.matches(view) ||
         !alternative.removable()
@@ -677,8 +691,10 @@ const submitPatch = Effect.fnUntraced(function* (
       if (which === "all") primary.remove();
       alternative.remove();
       const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
+      const confirmed = prepareReview(ledger, latest);
       if (
-        !currentReview(ledger, latest) ||
+        !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
+        !confirmed?.() ||
         !primary.matches(latest) ||
         !alternative.matches(latest)
       )
@@ -742,10 +758,9 @@ const submitPatch = Effect.fnUntraced(function* (
         recordIfCurrent: (
           review: typeof Comparison.Type,
           expected: Snapshot,
-          next: Snapshot,
-          archive: typeof GitSettingsArchive.Type,
+          { next, archive, sessionActive }: GitSettingsDecision,
         ) => {
-          if (!currentReview(project.ledger, view)) return false;
+          const confirm = prepareReview(project.ledger, view);
           const snapshot = load(project);
           if (
             configKey(expected.policy, expected.source.scope) !== scopeKey ||
@@ -757,6 +772,8 @@ const submitPatch = Effect.fnUntraced(function* (
             !closesTip(expected, next, archive) ||
             !sameReview(review, view) ||
             !sameReview(expected.incoming.review, view) ||
+            !sessionActive() ||
+            !confirm?.() ||
             !candidateMatches(view, expected.incoming.pin)
           )
             return false;
@@ -779,15 +796,16 @@ const submitPatch = Effect.fnUntraced(function* (
     const review = yield* coordinateSettingsChange(env.STORE, actor, {
       changeId: pin.changeId,
     });
-    const now = yield* Clock.currentTimeMillis;
+    const clock = yield* Clock.Clock;
+    const confirm = prepareReview(prior, review);
     const snapshot = load(project);
     if (
-      !actor.sessionActiveAt(now) ||
-      !currentReview(prior, review) ||
       !snapshot?.incoming ||
       !sameObservation(snapshot.incoming, observed) ||
       !samePolicy(snapshot.policy, live) ||
-      !continuesReview(snapshot.incoming, review)
+      !continuesReview(snapshot.incoming, review) ||
+      !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
+      !confirm?.()
     )
       return yield* PlanError.make({ phase: "conflict" });
     const updated = {
@@ -905,7 +923,7 @@ const reviewed = Effect.fnUntraced(function* (
   const durable = first.writer();
   yield* verifySettingsAcceptance(durable, request(first.authorToken));
   yield* first.cleanup;
-  const { accepted } = yield* restart(durable);
+  const { accepted } = yield* localSnapshot(durable);
   if (!accepted) return yield* Effect.die("Missing accepted receipt");
   return {
     accepted,
@@ -931,7 +949,7 @@ export {
   openProject,
   prior,
   request,
-  restart,
+  localSnapshot,
   reviewed,
   signed,
   source,

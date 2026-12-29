@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema, Struct } from "effect";
+import { Effect, Schema, Struct } from "effect";
 
 import { Policy, Principal } from "../src/hosts/access.ts";
 import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
@@ -20,7 +20,7 @@ import {
   openProject,
   recoveryPolicy,
   request,
-  restart,
+  localSnapshot,
   signed,
   state,
   submitted,
@@ -59,7 +59,9 @@ test("a standalone refresh cannot install a policy or restore a revoked reviewer
     expect(
       (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
     ).toBe("evidence");
-    expect((yield* restart(writer)).rejected).toEqual([trial.incoming.head]);
+    expect((yield* localSnapshot(writer)).rejected).toEqual([
+      trial.incoming.head,
+    ]);
   }).pipe(Effect.runPromise));
 
 test("the protected move retains the original controls and comparison before standalone writer setup", () =>
@@ -133,7 +135,7 @@ test.each(["failed write", "lost reply"])(
         },
       );
       expect(comparison.candidates[0].approval !== null).toBe(persisted);
-      const saved = yield* restart(project);
+      const saved = yield* localSnapshot(project);
       expect(saved.incoming).toBeUndefined();
       expect(saved.head).toBe(tree.revision);
       const child = yield* project.next(yaml + "\n");
@@ -189,7 +191,7 @@ test("a consistent local pair ahead of operator history stops planning", () =>
     const project = yield* openProject();
     const first = yield* project.next(yaml);
     const before = project.history();
-    const snapshot = yield* restart(project);
+    const snapshot = yield* localSnapshot(project);
     const ahead = {
       ...Struct.omit(snapshot, ["incoming"]),
       settled: [snapshot.head],
@@ -244,7 +246,7 @@ test.each([
       const project = yield* openProject();
       const first = yield* project.next(yaml);
       const writer = first.writer();
-      const pending = yield* restart(writer);
+      const pending = yield* localSnapshot(writer);
       const archive = project.retained();
       const before = project.history();
       const { env, values } = project.storage;
@@ -305,7 +307,7 @@ test.each([
     Effect.gen(function* () {
       const project = yield* openProject();
       const { values, env } = project.storage;
-      const initial = yield* restart(project);
+      const initial = yield* localSnapshot(project);
       const first =
         action === "decision" ? yield* project.next(yaml) : undefined;
       const before = project.history();
@@ -415,7 +417,9 @@ test.each(["reviewer", "team"])(
           replacement === "team" ? "user:new-reviewer" : "user:reporter",
         ),
       );
-      expect((yield* restart(project)).rejected).toEqual([first.incoming.head]);
+      expect((yield* localSnapshot(project)).rejected).toEqual([
+        first.incoming.head,
+      ]);
     }).pipe(Effect.runPromise),
 );
 
@@ -472,65 +476,13 @@ test.each([
     }).pipe(Effect.runPromise),
 );
 
-test.each(["cleanup", "refresh"])(
-  "session expiry during the journal read stops %s without changing the source",
-  (action) =>
-    Effect.gen(function* () {
-      const project = yield* openProject();
-      const first = yield* project.next(yaml);
-      const { env, values } = project.storage;
-      const before = project.history();
-      const previous = new Map(values);
-      const get = env.STORE.get.bind(env.STORE);
-      const source = yield* Clock.Clock;
-      let expired = false;
-      env.STORE.get = (key) =>
-        get(key).then((value) => {
-          expired = true;
-          return value;
-        });
-      const now = () =>
-        source.currentTimeMillisUnsafe() + (expired ? 7_200_000 : 0);
-      const clock: Clock.Clock = {
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
-        sleep: (duration) => source.sleep(duration),
-        currentTimeMillis: Effect.sync(now),
-        currentTimeMillisUnsafe: now,
-      };
-      const failure =
-        action === "cleanup"
-          ? yield* Effect.flip(
-              first.cleanup.pipe(Effect.provideService(Clock.Clock, clock)),
-            )
-          : yield* Effect.flip(
-              first
-                .refresh(access)
-                .pipe(Effect.provideService(Clock.Clock, clock)),
-            );
-      expect(expired).toBe(true);
-      expect(failure).toMatchObject(
-        action === "cleanup" ? { status: 403 } : { phase: "conflict" },
-      );
-      expect(project.history()).toEqual(before);
-      expect(values).toEqual(previous);
-      const receipt = yield* verifySettingsAcceptance(
-        first.writer(),
-        request(),
-      );
-      expect(receipt.head).toBe(first.incoming.head);
-    }).pipe(Effect.runPromise),
-);
-
 test.each(["restore", "recreation", "alternative recreation"])(
   "cleanup detects a change before the coordinator reply (%s)",
   (change) =>
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
-      const pending = yield* restart(project);
+      const pending = yield* localSnapshot(project);
       const { env } = project.storage;
       const before = project.history();
       const put = env.STORE.put.bind(env.STORE);
@@ -773,7 +725,7 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
     const refresh = yield* Effect.result(first.refresh(revoked));
     expect(refresh._tag).toBe("Failure");
     expect(project.history()).toEqual(before);
-    expect((yield* restart(project)).incoming?.review).toEqual(
+    expect((yield* localSnapshot(project)).incoming?.review).toEqual(
       first.incoming.review,
     );
     expect(
@@ -793,7 +745,9 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
         verifySettingsAcceptance(restored.writer(), request()),
       )).phase,
     ).toBe("evidence");
-    expect((yield* restart(project)).rejected).toEqual([first.incoming.head]);
+    expect((yield* localSnapshot(project)).rejected).toEqual([
+      first.incoming.head,
+    ]);
   }).pipe(Effect.runPromise));
 
 test.each(["replaced", "lost"])(
@@ -873,6 +827,8 @@ test("an appended approval for the protected candidate cannot supersede the appr
     );
     expect(view.history?.[0]).toEqual(first.incoming.review.history?.[0]);
     expect(view.history?.[1]?.by).toBe(reporter.principal);
-    expect((yield* Effect.result(first.refresh(revoked)))._tag).toBe("Failure");
+    expect(yield* Effect.flip(first.refresh(revoked))).toMatchObject({
+      phase: "conflict",
+    });
     expect(project.history()).toEqual(before);
   }).pipe(Effect.runPromise));

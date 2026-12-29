@@ -652,15 +652,21 @@ const persist = Effect.fn("change.persist")(function* (
   if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
   const view = yield* compare(next, actor, encoded);
+  const clock =
+    next.purpose === "git-settings" ? yield* Clock.Clock : undefined;
+  const expired = Symbol();
   const saved = yield* Effect.tryPromise({
-    try: () =>
-      store.put(key, encoded, {
+    try: () => {
+      if (clock && !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
+        throw expired;
+      return store.put(key, encoded, {
         onlyIf:
           etag !== undefined
             ? { etagMatches: etag }
             : { etagDoesNotMatch: "*" },
-      }),
-    catch: unavailable,
+      });
+    },
+    catch: (error) => (error === expired ? reject(403) : unavailable()),
   });
   if (!saved) return yield* Effect.fail(reject(409));
   return yield* projectPreviews(view, next, actor, validate);
