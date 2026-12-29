@@ -5,8 +5,13 @@ import { join } from "node:path";
 import { Cause, Clock, Effect, Exit, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
+import {
+  EnvironmentInput,
+  EnvironmentView,
+} from "../../src/hosts/environment-contract.ts";
 import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
 import { Version } from "../../src/hosts/gateway-version.ts";
+import { Generation } from "../../src/release/index.ts";
 import {
   type gatewayPair,
   deploymentsUrl,
@@ -18,8 +23,17 @@ import {
   runLockoutProbe,
 } from "../../tests/lockout-probe-fixture.ts";
 import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
+import { Target } from "./delivery.ts";
+import { Environment } from "./environment.ts";
 import type { DispatchReceipt } from "./hold-contract.ts";
-import { activeGateway } from "./lockout-runtime-fixture.ts";
+import {
+  activeGateway,
+  gatewayKeys,
+  gatewayProject,
+} from "./lockout-runtime-fixture.ts";
+import type { Rules } from "./permissions.ts";
+import type { CoordinatorRuntime } from "./runtime.ts";
+import { access, human } from "./signed-fixture.ts";
 
 const version = Schema.decodeUnknownEffect(Version);
 const decodeReceipt = Schema.decodeUnknownEffect(
@@ -28,6 +42,65 @@ const decodeReceipt = Schema.decodeUnknownEffect(
     onExcessProperty: "error",
   },
 );
+
+const view = Effect.fnUntraced(function* (response: Response) {
+  expect(response.status).toBe(200);
+  return yield* Schema.decodeUnknownEffect(EnvironmentView)(
+    yield* Effect.promise<unknown>(() => response.json()),
+  );
+});
+
+// Exercise the ordinary Admin path before holding this same release.
+// Leave a second offered cancellation outstanding across the rollback.
+const pendingCancellation = Effect.fnUntraced(function* (
+  host: CoordinatorRuntime,
+  gateway: Effect.Success<ReturnType<typeof activeGateway>>,
+  target: typeof Target.Type,
+  rules: typeof Rules.Encoded,
+) {
+  const keys = yield* gatewayKeys;
+  const { scope } = target;
+  const generation = Generation.make(target.generation + 1);
+  const reserve = Effect.fnUntraced(function* (operation: string) {
+    const next = yield* access(
+      host,
+      keys,
+      generation,
+      Target.fields.operation.make(operation),
+      scope,
+    );
+    yield* next.accepted(human, "Request", "reserved");
+    yield* next.configure({
+      ...rules,
+      policy: { ...rules.policy, changeScope: gatewayProject },
+    });
+    const reserved = yield* view(yield* gateway.environment());
+    expect(reserved).toMatchObject({
+      scope,
+      generation,
+      phase: "reserved",
+      current: target.plan.release,
+    });
+    const cancel = reserved.actions.find((input) => input.action === "Cancel");
+    if (!cancel) return yield* Effect.die("Missing cancellation");
+    expect(cancel).toMatchObject({
+      operation,
+      generation,
+      planId: next.target.plan.id,
+    });
+    return cancel;
+  });
+  const positive = yield* reserve("control");
+  const cancelled = yield* view(yield* gateway.environment(positive));
+  expect(cancelled.phase).toBe("idle");
+  expect(cancelled.history[0]).toMatchObject({
+    operation: "control",
+    result: "cancelled",
+    actor: human,
+    generation,
+  });
+  return yield* reserve("successor");
+});
 
 // Collect the original denial before the operator freezes the writer.
 // The synthetic gateway checks signed Access assertions independently
@@ -38,9 +111,25 @@ export const ownerLockout = Effect.fnUntraced(function* (
   plan: string,
   promotion: typeof SwitchReceipt.Type,
   pair: ReturnType<typeof gatewayPair>,
+  host: CoordinatorRuntime,
+  target: typeof Target.Type,
+  rules: typeof Rules.Encoded,
 ) {
   const { candidate, retained, promotionHistory, expectedReceipt } = pair;
-  const broken = yield* activeGateway(provider, candidate);
+  const broken = yield* activeGateway(provider, candidate, host);
+  const pending = yield* pendingCancellation(host, broken, target, rules);
+  const { state } = yield* Schema.decodeUnknownEffect(
+    Schema.Struct({ state: Environment.definition.state }),
+  )(broken.trace().at(-1), { onExcessProperty: "error" });
+  expect(state).toMatchObject({
+    _tag: "reserved",
+    operation: pending.operation,
+    generation: pending.generation,
+    requester: human,
+    plan: { id: pending.planId },
+    scope: target.scope,
+    live: target.plan.release,
+  });
   const promoted = yield* version(provider.activeVersion());
   expect(promoted).toBe(promotion.version);
   const promotedAt = yield* Clock.currentTimeMillis;
@@ -87,7 +176,31 @@ export const ownerLockout = Effect.fnUntraced(function* (
     if (!Exit.isFailure(inactive))
       return yield* Effect.die("old runtime still active");
     expect(Cause.squash(inactive.cause)).toBe("active deployment changed");
-    const restored = yield* activeGateway(provider, retained);
+    const restored = yield* activeGateway(provider, retained, host);
+    const held = Effect.fnUntraced(function* (gateway: typeof restored) {
+      expect((yield* gateway.environment(pending)).status).toBe(409);
+      const calls = gateway.trace();
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toEqual({
+        scope: target.scope,
+        path: "/_environment",
+        method: "POST",
+      });
+      expect(calls[1]).toStrictEqual({
+        assertionPresent: true,
+        status: 409,
+        command: yield* Schema.encodeEffect(
+          Schema.fromJsonString(EnvironmentInput),
+        )(pending),
+        hold: saved.decision.hold,
+        state,
+      });
+    });
+    yield* held(restored);
+    expect(
+      (yield* restored.environment(pending, "wrong audience")).status,
+    ).toBe(403);
+    expect(restored.trace()).toEqual([]);
     const stale = yield* restored.observe;
     expect(stale).toMatchObject({
       kind: "identity",
@@ -210,6 +323,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
     });
     expect(identity.observedAt).toBeGreaterThan(ownerAfter);
     const fresh = yield* probe(identity);
+    yield* held(restored);
     expect(fresh).toMatchObject({
       ownerAfter,
       outcome: "passed",
@@ -273,5 +387,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
       recovery: { status: "verified", receipt, probe: fresh },
       nextAction: "reconcile-coordinator",
     });
+    return () =>
+      activeGateway(provider, retained, host).pipe(Effect.flatMap(held));
   });
 });

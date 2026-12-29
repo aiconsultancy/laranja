@@ -1,3 +1,4 @@
+import type { Fetcher } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
@@ -355,7 +356,52 @@ const handleRecovery = Effect.fnUntraced(function* (
 export class TrustedHost extends Host {
   protected readonly dispatchDelayMs: number = 0;
   protected readonly verificationLeadMs: number = 0;
+  declare readonly bindings: Host["bindings"] & { TRACE?: Fetcher };
   override fetch(request: Request) {
+    const { TRACE } = this.bindings;
+    if (!TRACE) return this.handle(request);
+    const { kv } = this.ctx.storage;
+    const path = new URL(request.url).pathname;
+    const record = (event: unknown) =>
+      Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(event).pipe(
+        Effect.orDie,
+        Effect.flatMap((body) =>
+          Effect.promise(() =>
+            TRACE.fetch("https://trace.invalid/", { method: "POST", body }),
+          ),
+        ),
+        Effect.flatMap((response) =>
+          response.ok ? Effect.void : Effect.die("trace unavailable"),
+        ),
+      );
+    // Observe every object and path before dispatch. Include the outcome
+    // of a held environment command, never the Access assertion.
+    const scope = this.ctx.id.name;
+    const handle = () => Promise.resolve(this.handle(request));
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        yield* record({ scope, path, method: request.method });
+        if (path !== "/_environment") return yield* Effect.promise(handle);
+        if (kv.get(recoveryHoldKey) === undefined) {
+          const response = yield* Effect.promise(handle);
+          yield* record({ state: kv.get("state") });
+          return response;
+        }
+        if (request.method !== "POST") return yield* Effect.promise(handle);
+        const copy = request.clone();
+        const response = yield* Effect.promise(handle);
+        yield* record({
+          command: yield* Effect.promise(() => copy.text()),
+          assertionPresent: request.headers.has("Cf-Access-Jwt-Assertion"),
+          status: response.status,
+          hold: kv.get(recoveryHoldKey),
+          state: kv.get("state"),
+        });
+        return response;
+      }),
+    );
+  }
+  private handle(request: Request) {
     const path = new URL(request.url).pathname;
     if (
       path !== "/_hold" &&

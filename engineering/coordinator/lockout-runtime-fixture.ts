@@ -1,16 +1,17 @@
 import { expect } from "bun:test";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { Effect, Schema } from "effect";
 import {
-  Miniflare,
   CoreHeaders,
   fetch as miniflareFetch,
-  convertV4MiniflareOptions,
   Response as MiniflareResponse,
 } from "miniflare";
 
+import { Principal } from "../../src/hosts/access.ts";
 import { sha } from "../../src/hosts/build.ts";
+import type { EnvironmentInput } from "../../src/hosts/environment-contract.ts";
 import { gatewayVersionBinding } from "../../src/hosts/gateway-version.ts";
 import {
   gatewayPair,
@@ -21,7 +22,47 @@ import {
   readOwner,
   transport,
 } from "../../tests/lockout-probe-fixture.ts";
-import { issuer, policy, sign, signingKeys } from "../../tests/site-fixture.ts";
+import {
+  issuer,
+  audience,
+  policy,
+  sign,
+  signingKeys,
+} from "../../tests/site-fixture.ts";
+import type { identities } from "./identity-fixture.ts";
+import type { CoordinatorRuntime } from "./runtime.ts";
+
+export const gatewayProject = {
+  organizationId: "studio",
+  projectId: "welcome",
+};
+const production = [
+  gatewayProject.organizationId,
+  gatewayProject.projectId,
+  "production",
+].join("/");
+const json = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+// Identity and version probes and the production action all use this
+// synthetic issuer. Both workers independently verify its signed tokens.
+export const gatewayKeys = Effect.gen(function* () {
+  const keys: Effect.Success<ReturnType<typeof identities>> = {
+    issuer,
+    audience,
+    jwks: yield* json(signingKeys),
+    token: Effect.fnUntraced(function* (principal, claims = {}) {
+      const id = yield* Schema.decodeEffect(Principal)(principal);
+      const service = id.startsWith("service:");
+      return yield* Effect.promise(() =>
+        sign(service ? "" : id.slice("user:".length), {
+          ...(service ? { common_name: id.slice("service:".length) } : {}),
+          ...claims,
+        }),
+      );
+    }),
+  };
+  return keys;
+});
 
 const compile = Effect.fnUntraced(function* (broken: boolean) {
   const built = yield* Effect.promise(() =>
@@ -77,6 +118,7 @@ export function readGatewayResponse(
 export const activeGateway = Effect.fnUntraced(function* (
   provider: ReturnType<typeof gatewayProvider>,
   expected: ReturnType<typeof gatewayPair>["candidate"],
+  host: CoordinatorRuntime,
 ) {
   const bundle = provider.activeBundle();
   const entry = bundle?.modules[0];
@@ -93,9 +135,7 @@ export const activeGateway = Effect.fnUntraced(function* (
   const script = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   expect(sha(bytes)).toBe(expected.digest);
   expect(sha(script)).toBe(expected.digest);
-  const access = yield* Schema.encodeEffect(
-    Schema.fromJsonString(Schema.Unknown),
-  )(policy);
+  const access = yield* json({ ...policy, changeScope: gatewayProject });
   const declares = (name: string, type: string) => {
     const entries = bundle.bindings.filter((item) => item.name === name);
     return entries.length === 1 && entries[0]?.type === type;
@@ -105,43 +145,51 @@ export const activeGateway = Effect.fnUntraced(function* (
     !declares("STORE", "r2_bucket")
   )
     return yield* Effect.die("missing gateway bindings");
-  // The identity and version requests use no coordinator binding. This
-  // harness cannot verify enforcement of the hold through that binding.
-  const runtime = yield* Effect.acquireRelease(
-    Effect.sync(
-      () =>
-        new Miniflare(
-          convertV4MiniflareOptions({
-            host: "127.0.0.1",
-            cf: false,
-            workers: [
-              {
-                modules: true,
-                script,
-                compatibilityDate: bundle.compatibility_date,
-                compatibilityFlags: bundle.compatibility_flags,
-                bindings: {
-                  ACCESS_POLICY: access,
-                  ...(declares(gatewayVersionBinding, "version_metadata")
-                    ? { [gatewayVersionBinding]: { id: bundle.id } }
-                    : {}),
-                },
-                r2Buckets: ["STORE"],
-                outboundService: (request) =>
-                  request.method === "GET" &&
-                  request.url === issuer + "/cdn-cgi/access/certs"
-                    ? MiniflareResponse.json(signingKeys)
-                    : new MiniflareResponse(null, { status: 403 }),
-              },
-            ],
-          }),
-        ),
-    ),
-    (worker) => Effect.promise(() => worker.dispose()),
+  const scope = bundle.bindings.find(
+    (item) => item.name === "ENVIRONMENT_SCOPE",
+  )?.text;
+  const namespaces = bundle.bindings.filter(
+    (item) => item.name === "ENVIRONMENTS",
   );
+  if (
+    !declares("ENVIRONMENT_SCOPE", "plain_text") ||
+    scope !== production ||
+    !isDeepStrictEqual(namespaces, [
+      {
+        name: "ENVIRONMENTS",
+        type: "durable_object_namespace",
+        class_name: "TrustedHost",
+        script_name: "synthetic-coordinator",
+      },
+    ]) ||
+    bundle.bindings.some((item) => item.name === "ENVIRONMENT_EPOCH")
+  )
+    return yield* Effect.die("unexpected synthetic coordinator binding");
+  const { address, trace } = yield* host.restartWithGateway({
+    name: "gateway",
+    routes: [lockoutTarget.origin + "/*"],
+    modules: true,
+    script,
+    compatibilityDate: bundle.compatibility_date,
+    compatibilityFlags: bundle.compatibility_flags,
+    bindings: {
+      ACCESS_POLICY: access,
+      ENVIRONMENT_SCOPE: scope,
+      ...(declares(gatewayVersionBinding, "version_metadata")
+        ? { [gatewayVersionBinding]: { id: bundle.id } }
+        : {}),
+    },
+    r2Buckets: { STORE: "synthetic-gateway-store" },
+    outboundService: (request) =>
+      request.method === "GET" &&
+      request.url === issuer + "/cdn-cgi/access/certs"
+        ? MiniflareResponse.json(signingKeys)
+        : new MiniflareResponse(null, { status: 403 }),
+  });
   const request = Effect.fnUntraced(function* (
     url: string,
     assertion?: string,
+    body?: string,
   ) {
     if (
       provider.activeBundle() !== bundle ||
@@ -149,7 +197,7 @@ export const activeGateway = Effect.fnUntraced(function* (
     )
       return yield* Effect.die("active deployment changed");
     const site = new URL(url);
-    const listener = new URL(yield* Effect.promise(() => runtime.ready));
+    const listener = new URL(address);
     listener.pathname = site.pathname;
     listener.search = site.search;
     if (listener.hostname !== "127.0.0.1")
@@ -158,8 +206,12 @@ export const activeGateway = Effect.fnUntraced(function* (
       (signal) =>
         miniflareFetch(listener, {
           signal,
+          ...(body ? { method: "POST", body } : {}),
           headers: {
             [CoreHeaders.ORIGINAL_URL]: url,
+            ...(body
+              ? { "Content-Type": "application/json", "X-Laranja-Command": "1" }
+              : {}),
             ...(assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {}),
           },
           redirect: "manual",
@@ -178,5 +230,22 @@ export const activeGateway = Effect.fnUntraced(function* (
     );
     return yield* readOwner(response);
   });
-  return { observe, fetch: transport(dispatch), bundle };
+  const environment = Effect.fnUntraced(function* (
+    action?: typeof EnvironmentInput.Type,
+    fault?: "wrong audience",
+  ) {
+    const jwt = yield* Effect.promise(() =>
+      sign("owner", fault ? { aud: "incorrect-synthetic-audience" } : {}),
+    );
+    return yield* request(
+      lockoutTarget.origin + "/p/project",
+      jwt,
+      yield* json(
+        action
+          ? { name: "act_environment", arguments: action }
+          : { name: "get_environment" },
+      ),
+    );
+  });
+  return { observe, fetch: transport(dispatch), bundle, environment, trace };
 });
