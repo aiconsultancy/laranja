@@ -3,10 +3,7 @@ import { Schema } from "effect";
 import { ChangeScope } from "../preview-plan/index.ts";
 import { Generation, Receipt } from "../release/index.ts";
 import { EnvironmentInput } from "./environment-contract.ts";
-
-const ServiceId = Schema.String.check(
-  Schema.isPattern(/^[a-z][a-z0-9-]{0,31}$/),
-).pipe(Schema.brand("DiagnosticServiceId"));
+import { ServiceId } from "./environment-scope.ts";
 
 export const Scope = Schema.Struct({
   ...ChangeScope.fields,

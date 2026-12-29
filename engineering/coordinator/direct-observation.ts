@@ -1,4 +1,7 @@
-import type { DurableObjectState } from "@cloudflare/workers-types";
+import type {
+  DurableObjectState,
+  SyncKvStorage,
+} from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
@@ -67,7 +70,7 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
     request.url !== folder.binding.origin + "/_direct-observe"
   )
     return deny();
-  const { rules, reviewer, policyVersion } = folder;
+  const { rules, policyVersion } = folder;
   const clock = yield* Clock.Clock;
   const verification = recoveryClock(clock, 0);
   const received = verification.clock.currentTimeMillisUnsafe();
@@ -105,60 +108,8 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
   )
     return deny();
 
-  // Replay only this exact reservation, including all three original
-  // authorities. Later expiry never undoes a completed dispatch.
-  const snapshot = () => {
-    const current = observationRegistration(kv, target, settled);
-    const state = stateOf(kv.get("state"));
-    const live = applied(kv.get("applied"));
-    const since = kv.get("appliedAt");
-    if (
-      !current ||
-      !sameRegistration(current, folder) ||
-      kv.get("dispatch") !== true ||
-      kv.get("pending") !== undefined ||
-      Option.isNone(live) ||
-      !sameTarget(live.value, target) ||
-      !Schema.is(Schema.Natural)(since) ||
-      since === 0 ||
-      since > observedAt ||
-      Option.isNone(state) ||
-      state.value._tag !== (settled ? "idle" : "executing")
-    )
-      return;
-    const valid = inspectJournal(
-      kv,
-      initialState,
-      target,
-      state.value,
-      target,
-      [],
-      (command, saved) => {
-        if (saved.delegation || saved.policyVersion !== policyVersion)
-          return false;
-        const at = command.action._tag === "Observe" ? observedAt : since;
-        if (
-          saved.expires <= at ||
-          !grant(rules, command.actor, command.action._tag, original, at)
-        )
-          return false;
-        switch (command.action._tag) {
-          case "Request":
-            return sameCommand(command, original);
-          case "Approve":
-            return command.actor === reviewer;
-          case "Start":
-            return command.actor === rules.policy.runner;
-          case "Observe":
-            return sameCommand(command, input);
-          case "Cancel":
-          case "Rollback":
-            return false;
-        }
-      },
-    );
-    return valid ? state.value : undefined;
-  };
+  const snapshot = () =>
+    directSnapshot(kv, folder, target, original, input, settled);
   if (!snapshot()) return conflict();
   if (!settled) {
     yield* checkWriter(kv, bindings, request, scope);
@@ -212,3 +163,70 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
   response.headers.set("Cache-Control", "no-store");
   return response;
 });
+
+// Replay only this exact reservation, including all three original
+// authorities. Later expiry never undoes a completed dispatch.
+export function directSnapshot(
+  kv: SyncKvStorage,
+  folder: typeof DirectRegistration.Type,
+  target: typeof Target.Type,
+  original: Change,
+  input: Change,
+  settled: boolean,
+) {
+  const { policyVersion, rules, reviewer } = folder;
+  if (input.action._tag !== "Observe") return;
+  const { observedAt } = input.action;
+  if (observedAt === undefined) return;
+
+  const current = observationRegistration(kv, target, settled);
+  const state = stateOf(kv.get("state"));
+  const live = applied(kv.get("applied"));
+  const since = kv.get("appliedAt");
+  if (
+    !current ||
+    !sameRegistration(current, folder) ||
+    kv.get("dispatch") !== true ||
+    kv.get("pending") !== undefined ||
+    Option.isNone(live) ||
+    !sameTarget(live.value, target) ||
+    !Schema.is(Schema.Natural)(since) ||
+    since === 0 ||
+    since > observedAt ||
+    Option.isNone(state) ||
+    state.value._tag !== (settled ? "idle" : "executing")
+  )
+    return;
+  const valid = inspectJournal(
+    kv,
+    initialState,
+    target,
+    state.value,
+    target,
+    [],
+    (command, saved) => {
+      if (saved.delegation || saved.policyVersion !== policyVersion)
+        return false;
+      const at = command.action._tag === "Observe" ? observedAt : since;
+      if (
+        saved.expires <= at ||
+        !grant(rules, command.actor, command.action._tag, original, at)
+      )
+        return false;
+      switch (command.action._tag) {
+        case "Request":
+          return sameCommand(command, original);
+        case "Approve":
+          return command.actor === reviewer;
+        case "Start":
+          return command.actor === rules.policy.runner;
+        case "Observe":
+          return sameCommand(command, input);
+        case "Cancel":
+        case "Rollback":
+          return false;
+      }
+    },
+  );
+  return valid ? state.value : undefined;
+}

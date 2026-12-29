@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
+import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { manifestKey, pointerKey } from "./desired.ts";
@@ -169,6 +170,46 @@ test.each([
             applied: first,
             state: { _tag: "idle", generation: 1, failed: true, live: null },
           });
+          const longer = yield* keys.token("user:owner", {
+            iat: Math.floor(observedAt / 1000) - 1,
+          });
+          const view = send(longer, "{}", "/_direct-view");
+          const check = Effect.fnUntraced(function* (
+            health: "unknown" | "unhealthy",
+          ) {
+            const response = yield* view;
+            expect(response.status).toBe(200);
+            const result = yield* Schema.decodeEffect(
+              Schema.fromJsonString(EnvironmentView),
+            )(yield* Effect.promise(() => response.text()));
+            expect(result).toMatchObject({
+              observedAt,
+              health,
+              current: target.plan.release,
+              actions: [],
+              direct: { tests: "Not run" },
+            });
+            expect(result.history[0]?.result).toBe("failed");
+            expect(result.blockers).toContain(
+              "The independent check failed. Investigate before recovery.",
+            );
+            expect(
+              result.blockers.includes(
+                "The observation expired. Check the service independently.",
+              ),
+            ).toBe(health === "unknown");
+          });
+          yield* check("unhealthy");
+          yield* command("late", String(observedAt + 29999));
+          yield* check("unhealthy");
+          yield* command("late-return", String(observedAt + 30000));
+          yield* check("unknown");
+          yield* command("late", String(observedAt + 30000));
+          yield* check("unknown");
+          yield* command("late-return", String(observedAt + 60000));
+          expect((yield* view).status).toBe(403);
+          yield* command("late-return", String(observedAt + 30001));
+          expect(yield* inspect).toEqual(settled);
           // A new signed request can recover the old decision, even after
           // this sample would be too stale for a new observation.
           yield* command("late", String(observedAt + 30001));
@@ -193,8 +234,24 @@ test.each([
               path,
             )).status,
           ).toBe(409);
+          yield* command("journal-fault");
+          expect((yield* view).status).toBe(503);
+          yield* command("late-return", String(observedAt + 60000));
+          expect((yield* view).status).toBe(403);
+          yield* command("journal-fault");
+          yield* command("late-return", String(observedAt + 30001));
+          const bucket = yield* runtime.bucket;
+          yield* Effect.promise(() => bucket.put("release", "{}"));
+          expect((yield* view).status).toBe(409);
+          yield* Effect.promise(() => bucket.delete("release"));
+          yield* Effect.promise(() => bucket.delete(manifestKey(first)));
+          expect((yield* view).status).toBe(503);
+          yield* command("late-return", String(observedAt + 60000));
+          expect((yield* view).status).toBe(403);
+          yield* command("late-return", String(observedAt + 30001));
           yield* command("freeze");
           expect((yield* send(fresh, body, path)).status).toBe(403);
+          expect((yield* view).status).toBe(403);
           expect(yield* inspect).toEqual(settled);
           return;
         }
