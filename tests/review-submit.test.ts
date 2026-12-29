@@ -1,0 +1,311 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { type Brand, Effect, Option, Schema } from "effect";
+
+import { hash } from "../src/hosts/import-site.ts";
+import {
+  initializeReviewJournal,
+  ReviewDispatch,
+  ReviewSubmission,
+  submitReview,
+} from "../src/hosts/review-submit.ts";
+import { pin } from "./inputs-fixture.ts";
+
+type Has<K extends string, V extends Brand.Brand<K>> = V;
+type Dispatch = typeof ReviewDispatch.Type;
+export type Contract = [
+  Has<"ReviewIdentity", Dispatch["identity"]>,
+  Has<"ReviewAuthorityDigest", Dispatch["authority"]>,
+  Has<"ReviewProvenanceDigest", Dispatch["provenance"]>,
+  Has<"ReviewReceivedAt", Dispatch["receivedAt"]>,
+  Has<"ReviewFindingsDigest", typeof ReviewSubmission.Type.findings>,
+];
+
+const subject = { candidate: pin, diff: hash("diff"), policy: hash("policy") };
+const receipt = {
+  subject,
+  principal: "service:one.access",
+  receivedAt: 200,
+  identity: hash("one"),
+  role: { _tag: "agent", model: "gpt-6.2-sol", effort: "xhigh" },
+  authority: hash("authority"),
+  provenance: hash("dispatch"),
+} satisfies typeof ReviewDispatch.Encoded;
+const ticket = Schema.decodeSync(ReviewDispatch)(receipt);
+const human = Schema.decodeSync(ReviewDispatch)({
+  ...receipt,
+  principal: "user:two",
+  identity: hash("two"),
+  role: { _tag: "human" },
+  provenance: hash("other"),
+});
+const approved = {
+  action: "review.submit",
+  subject,
+  verdict: "approved",
+  findings: hash("findings"),
+} satisfies typeof ReviewSubmission.Encoded;
+const textOf = (value: typeof ReviewSubmission.Encoded) =>
+  Schema.encodeSync(Schema.fromJsonString(ReviewSubmission))(
+    Schema.decodeSync(ReviewSubmission)(value),
+  );
+const bytes = (value: string) => new TextEncoder().encode(value);
+const body = bytes(textOf(approved));
+const authors = [hash("writer")];
+const verified = { current: (dispatch: Dispatch) => ({ dispatch, authors }) };
+const open = (path: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => new DatabaseSync(path)),
+    (db) => Effect.sync(() => db.close()),
+  ).pipe(
+    Effect.tap((db) =>
+      Effect.sync(() =>
+        db.exec(
+          "PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON",
+        ),
+      ),
+    ),
+  );
+const database = Effect.gen(function* () {
+  const root = yield* Effect.acquireRelease(
+    Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-review-"))),
+    (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+  );
+  const path = join(root, "review.sqlite");
+  yield* open(path).pipe(
+    Effect.flatMap(initializeReviewJournal),
+    Effect.scoped,
+  );
+  return path;
+});
+const attempts = (db: DatabaseSync) =>
+  db.prepare("SELECT * FROM main.review_attempts ORDER BY sequence").all();
+
+test("authenticated records require independent identities, authority and exact reviewer roles", () => {
+  expect(Schema.encodeSync(ReviewDispatch)(ticket)).toEqual(receipt);
+  for (const fields of [
+    { receivedAt: 0 },
+    { authority: "missing" },
+    { provenance: "none" },
+    { identity: "user:one" },
+    { role: { ...receipt.role, effort: "low" } },
+    { role: { ...receipt.role, model: "unverified" } },
+  ]) {
+    expect(
+      Option.isNone(
+        Schema.decodeUnknownOption(ReviewDispatch)({ ...receipt, ...fields }),
+      ),
+    ).toBe(true);
+  }
+});
+
+test("record every verdict, refuse repeat principal, canonical identity or provenance after reopen", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const run = (proof: Dispatch, data: Uint8Array) =>
+      open(path).pipe(
+        Effect.flatMap((db) => submitReview(db, verified, proof, data)),
+        Effect.scoped,
+      );
+    for (const [index, verdict] of (
+      [
+        "approved",
+        "approved-with-observations",
+        "inconclusive",
+        "changes-requested",
+      ] as const
+    ).entries()) {
+      const proof = yield* Schema.decodeEffect(ReviewDispatch)({
+        ...receipt,
+        identity: hash("actor" + index),
+        principal: "service:agent" + index + ".access",
+        provenance: hash("run" + index),
+      });
+      const value = bytes(textOf({ ...approved, verdict }));
+      expect(yield* run(proof, value)).toBe("recorded");
+      expect(yield* run(proof, value)).toBe("refused");
+    }
+    expect(yield* run(ticket, body)).toBe("recorded");
+    for (const other of [
+      {
+        ...ticket,
+        identity: human.identity,
+        provenance: ReviewDispatch.fields.provenance.make(
+          hash("repeat-principal"),
+        ),
+      },
+      {
+        ...human,
+        identity: ticket.identity,
+        provenance: ReviewDispatch.fields.provenance.make(
+          hash("repeat-identity"),
+        ),
+      },
+      { ...human, provenance: ticket.provenance },
+    ]) {
+      expect(yield* run(other, body)).toBe("refused");
+    }
+    expect(yield* run(human, body)).toBe("recorded");
+    const rows = attempts(yield* open(path));
+    expect(rows.map((row) => row["disposition"])).toEqual([
+      ...Array<string[]>(4).fill(["recorded", "duplicate"]).flat(),
+      "recorded",
+      "duplicate",
+      "duplicate",
+      "duplicate",
+      "recorded",
+    ]);
+    expect(rows[8]).toMatchObject({
+      sequence: 9,
+      body_digest: hash(body),
+      submission: textOf(approved),
+      dispatch: yield* Schema.encodeEffect(
+        Schema.fromJsonString(ReviewDispatch),
+      )(ticket),
+    });
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("bind role, complete author set, signed authority and exact current source before recording", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const current = (dispatch: unknown) => ({
+      current: () => ({ dispatch, authors }),
+    });
+    for (const changed of [
+      { role: human.role },
+      { principal: human.principal },
+      { provenance: human.provenance },
+      { receivedAt: ticket.receivedAt + 1 },
+      { identity: human.identity },
+      { authority: hash("revoked") },
+      { subject: { ...subject, diff: hash("amend") } },
+      { subject: { ...subject, policy: hash("policy2") } },
+      ...[
+        { revision: "d".repeat(40) },
+        { base: "d".repeat(40) },
+        { source: { ...pin.source, repositoryId: "other" } },
+      ].map((fields) => ({
+        subject: { ...subject, candidate: { ...pin, ...fields } },
+      })),
+    ]) {
+      expect(
+        yield* submitReview(
+          db,
+          current({ ...ticket, ...changed }),
+          ticket,
+          body,
+        ),
+      ).toBe("refused");
+    }
+    const changed = bytes(
+      textOf({ ...approved, subject: { ...subject, policy: hash("old") } }),
+    );
+    expect(yield* submitReview(db, verified, ticket, changed)).toBe("refused");
+    expect(
+      yield* submitReview(db, verified, { ...ticket, role: human.role }, body),
+    ).toBe("refused");
+    expect(
+      yield* submitReview(
+        db,
+        {
+          current: () => ({
+            dispatch: ticket,
+            authors: [...authors, ticket.identity],
+          }),
+        },
+        ticket,
+        body,
+      ),
+    ).toBe("refused");
+    expect(
+      yield* submitReview(
+        db,
+        { current: () => ({ dispatch: ticket, authors: [] }) },
+        ticket,
+        body,
+      ),
+    ).toBe("refused");
+    expect(
+      yield* submitReview(
+        db,
+        {
+          current: () => {
+            throw new Error("unavailable");
+          },
+        },
+        ticket,
+        body,
+      ),
+    ).toBe("refused");
+    expect(yield* submitReview(db, verified, ticket, body)).toBe("refused");
+    expect(attempts(db).map((r) => r["disposition"])).toEqual([
+      ...Array<string>(11).fill("denied"),
+      "stale",
+      "role",
+      "author",
+      "denied",
+      "unavailable",
+      "duplicate",
+    ]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("record only the digest of malformed bytes without calling the authority adapter", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    let calls = 0;
+    const host = {
+      current: () => {
+        calls++;
+        return null;
+      },
+    };
+    const text = textOf(approved);
+    const values = [
+      new Uint8Array(65537),
+      new Uint8Array([0xff]),
+      bytes("\uFEFF" + text),
+      bytes(" " + text),
+      bytes(text.replace("{", '{"verdict":"changes-requested",')),
+      bytes(text.replace("{", '{"role":"human",')),
+      bytes(text.replace("approved", "pass")),
+      bytes(text.replace(approved.findings, "bad")),
+    ];
+    for (const raw of values)
+      expect(yield* submitReview(db, host, ticket, raw)).toBe("refused");
+    expect(calls).toBe(0);
+    expect(
+      attempts(db).map((row) => [
+        row["body_digest"],
+        row["submission"],
+        row["disposition"],
+      ]),
+    ).toEqual(values.map((value) => [hash(value), null, "invalid"]));
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("reject nested writes, unsafe connections, missing tables and ignored inserts", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const failed = () =>
+      submitReview(db, verified, ticket, body).pipe(Effect.flip);
+    expect((yield* initializeReviewJournal(db).pipe(Effect.flip)).phase).toBe(
+      "store",
+    );
+    expect(db.isTransaction).toBe(false);
+    db.exec("BEGIN");
+    expect((yield* failed()).phase).toBe("store");
+    expect(db.isTransaction).toBe(true);
+    db.exec("ROLLBACK; PRAGMA synchronous=NORMAL");
+    expect((yield* failed()).phase).toBe("store");
+    db.exec(
+      "PRAGMA synchronous=EXTRA; CREATE TRIGGER ignore_entry BEFORE INSERT ON review_attempts BEGIN SELECT RAISE(IGNORE); END;",
+    );
+    expect((yield* failed()).phase).toBe("store");
+    expect(attempts(db)).toHaveLength(0);
+    db.exec("DROP TABLE review_attempts");
+    expect((yield* failed()).phase).toBe("store");
+    expect(db.isTransaction).toBe(false);
+  }).pipe(Effect.scoped, Effect.runPromise));
