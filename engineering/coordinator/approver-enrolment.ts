@@ -96,6 +96,7 @@ export const EnrolmentRegistration = Schema.Struct({
 });
 type Registration = typeof EnrolmentRegistration.Type;
 type Receipt = typeof EnrolmentReceipt.Type;
+type Advance = Parameters<typeof observeInvitationTime>[0];
 
 // Before any read, current must assert the same journal owns the clock,
 // owner store and writer. Use a tracked Access verifier with bounded signing
@@ -121,7 +122,7 @@ interface EnrolmentHost {
     time: typeof InvitationTime.Service,
     control: typeof OwnerControl.Service,
   ) => {
-    readonly advance: Parameters<typeof observeInvitationTime>[0];
+    readonly advance: Advance;
     readonly commit: () => void;
   };
   // Forward the third argument to the tracked verifier, including on
@@ -137,10 +138,14 @@ interface EnrolmentHost {
   // Read synchronously, including inside the open transaction. Do not
   // use a journal reader that requires readiness or starts another lock.
   readonly platformPin: () => unknown;
-  // Pin the exact receipt independently of the writer. On a guard pass
-  // require its confirmation by this dispatch's own journal transaction
-  // before readiness can be restored, even if the writer reports success.
-  readonly prepareReceipt: (expected: Receipt) => () => void;
+  // Independently stop the admitted journal, even after a writer commits.
+  readonly stop: () => void;
+  // Pin the exact receipt independently of the writer. After inserting,
+  // run confirmTime inside the transaction before restoring readiness.
+  readonly prepareReceipt: (
+    expected: Receipt,
+    confirmTime: () => void,
+  ) => () => void;
   readonly insertIfCurrent: (
     expected: Registration,
     receipt: Receipt,
@@ -414,14 +419,17 @@ export const enrolApprover = Effect.fnUntraced(
     const { checkedAt, inventory } = inspection;
     if (!tracked.validAt(actor.sessionActiveAt, checkedAt, checkedAt))
       return yield* Effect.fail(conflict());
-    const claim = yield* verifiedFirstOwner.pipe(
+    const inspect = verifiedFirstOwner.pipe(
       Effect.mapError((error) =>
         error.reason === "unavailable" ? unavailable() : conflict(),
       ),
       inventory.timeout,
       Effect.result,
     );
-    const receipt = time.exclusive((advance) => {
+    const dispatch = (
+      claim: Effect.Success<typeof inspect>,
+      advance: Advance,
+    ) => {
       const late = inventory.expired();
       // Retain the final observation even after a late or failed inspection.
       const sampled = clock.currentTimeMillisUnsafe();
@@ -461,7 +469,13 @@ export const enrolApprover = Effect.fnUntraced(
         !active(rules, nomination.nominee, last)
       )
         return;
-      const requireInsert = host.prepareReceipt(decoded.value);
+      const requireInsert = host.prepareReceipt(decoded.value, () => {
+        // The guard covers the whole second. If even the uncommitted
+        // insert crossed that boundary, roll it back and keep stopped.
+        const written = clock.currentTimeMillisUnsafe();
+        if (written < sampled || Math.floor(written / 1000) !== recordedAt)
+          throw unavailable();
+      });
       let open = true;
       let uncertain = false;
       let passed: boolean | null = false;
@@ -488,14 +502,27 @@ export const enrolApprover = Effect.fnUntraced(
           uncertain ||
           typeof applied !== "boolean" ||
           applied !== Boolean(passed)
-        )
+        ) {
+          host.stop();
           throw unavailable();
+        }
         if (passed === null) return null;
         return applied ? decoded.value : undefined;
       } finally {
         open = false;
       }
-    });
+    };
+    // An ordinary inventory refusal or timeout still reaches dispatch to
+    // retain the final samples. A defect or interruption has no result.
+    // Close the cancellation gap between inspection and synchronous dispatch.
+    const receipt = yield* Effect.uninterruptibleMask((restore) =>
+      restore(inspect).pipe(
+        Effect.onError(() => Effect.sync(() => host.stop())),
+        Effect.map((claim) =>
+          time.exclusive((advance) => dispatch(claim, advance)),
+        ),
+      ),
+    );
     if (receipt === null) return yield* Effect.fail(unavailable());
     if (!receipt) return yield* Effect.fail(conflict());
     const saved = readReceipt(host.recorded());

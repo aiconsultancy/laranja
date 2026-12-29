@@ -148,6 +148,7 @@ export const handoff = Effect.fnUntraced(function* (
   type Prepared = {
     readonly prior: string | undefined;
     readonly data: string;
+    readonly confirmTime: () => void;
     passed: boolean;
   };
   type Session = ReturnType<typeof enter> & { receipt?: Prepared };
@@ -257,12 +258,17 @@ export const handoff = Effect.fnUntraced(function* (
         assertJournal(journal, expected);
         ok(clock === time && binding === store);
       },
-      prepareReceipt(journal: InstallationJournal, data: string) {
+      prepareReceipt(
+        journal: InstallationJournal,
+        data: string,
+        confirmTime: () => void,
+      ) {
         ok(db === journal && claimed && active && !active.receipt);
         const session = active;
         const receipt: Prepared = {
           prior: enrolmentSlot(db),
           data,
+          confirmTime,
           passed: false,
         };
         session.receipt = receipt;
@@ -287,10 +293,16 @@ export const handoff = Effect.fnUntraced(function* (
               ok(enrolmentSlot(db) === receipt.prior);
               if (receipt.prior !== undefined) return false;
               const passed = guard();
-              ok(passed === receipt.passed && enrolmentSlot(db) === undefined);
-              if (!passed) return false;
+              ok(passed === receipt.passed);
+              if (!passed) {
+                ok(enrolmentSlot(db) === undefined);
+                return false;
+              }
+              // The primary key enforces the empty slot without another
+              // read between the time guard and the insert.
               active = undefined;
               strictEqual(insert.run(receipt.data).changes, 1);
+              receipt.confirmTime();
               session.commit();
               // The insert and readiness are still uncommitted.
               ok(enrolmentSlot(db) === receipt.data);

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Layer, Option, Schema } from "effect";
+import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
 
 import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
 import { InstallationReader } from "../../src/hosts/installation.ts";
@@ -321,5 +321,134 @@ test("a writer cannot pass off an identical saved receipt as a fresh insertion",
       expect((yield* Effect.flip(replay)).status).toBe(409);
       expect(guarded).toBe(false);
       expect(host.recorded()).toEqual(accepted);
+    }).pipe(Effect.scoped),
+  ));
+
+test.each(["defect", "interrupted", "conflict"] as const)(
+  "inventory %s cannot allow a rolled-back retry",
+  (failure) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const {
+          now,
+          clock,
+          reader,
+          host,
+          confirm,
+          signIn,
+          original,
+          visitor,
+          at,
+          hostFor,
+        } = yield* setup(db);
+        // The conflicting inventory is the only reason to refuse its valid
+        // session. The interrupted and defective reads cross expiry.
+        const token = yield* signIn({
+          exp: now + (failure === "conflict" ? 60 : 6),
+        });
+        const entered = yield* Deferred.make<void>();
+        const attempt = enrolApprover(host, confirm(token)).pipe(
+          Effect.provideService(InstallationReader, {
+            ...reader,
+            read: () =>
+              Effect.gen(function* () {
+                yield* clock.adjust(2000);
+                yield* Deferred.succeed(entered, undefined);
+                if (failure === "defect")
+                  return yield* Effect.die("inventory unavailable");
+                if (failure === "interrupted") return yield* Effect.never;
+                return {
+                  ...original.inventory,
+                  resources: { ...original.inventory.resources, ingress: null },
+                };
+              }),
+          }),
+          Effect.provideContext(visitor),
+          at,
+          Effect.flip,
+        );
+        const task = yield* Effect.forkChild(attempt);
+        yield* Deferred.await(entered);
+        if (failure === "interrupted") yield* Fiber.interrupt(task);
+        else
+          expect((yield* Fiber.join(task)).status).toBe(
+            failure === "defect" ? 503 : 409,
+          );
+        yield* clock.setTime((now + 5) * 1000);
+        using restarted = db.reopen();
+        const resumed = yield* handoff(restarted, original);
+        const retry = enrolApprover(
+          hostFor(restarted, undefined, resumed.receipts),
+          confirm(token),
+        ).pipe(Effect.provideContext(yield* Layer.build(resumed.visitor)), at);
+        if (failure === "conflict")
+          expect(readReady(restarted).control.invitation?.greatestSecond).toBe(
+            InvitationWatermark.make(now + 7),
+          );
+        else expect(() => readReady(restarted)).toThrow();
+        expect((yield* Effect.flip(retry)).status).toBe(
+          failure === "conflict" ? 409 : 503,
+        );
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("expiry between a passed guard and the journal insert cannot commit the receipt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, clock, host, visitor, confirm, recorded } = yield* setup(db);
+      let passed = false;
+      const attempt = enrolApprover(
+        {
+          ...host,
+          insertIfCurrent(expected, receipt, guard) {
+            return host.insertIfCurrent(expected, receipt, () => {
+              passed = guard();
+              return passed;
+            });
+          },
+        },
+        confirm(),
+      ).pipe(
+        Effect.provideContext(visitor),
+        atClaimDispatch(
+          clock,
+          now + 5,
+          () => now + (passed && db.inTransaction ? 90 : 5),
+        ),
+      );
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(passed).toBe(true);
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(() => recorded(restarted)).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test("a contradictory refusal after the journal committed leaves the receipt stopped across restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run, recorded } = yield* setup(db);
+      let committed = false;
+      const attempt = run(undefined, {
+        insertIfCurrent(...args) {
+          committed = host.insertIfCurrent(...args);
+          return false;
+        },
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(committed).toBe(true);
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT id FROM enrolment").get()).toEqual({
+        id: 1,
+      });
+      expect(() => recorded(restarted)).toThrow();
+      expect(restarted.query("SELECT ready FROM dispatch_ready").get()).toEqual(
+        { ready: 0 },
+      );
     }).pipe(Effect.scoped),
   ));

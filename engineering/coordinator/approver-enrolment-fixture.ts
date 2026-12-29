@@ -13,6 +13,7 @@ import {
 import { request } from "../../tests/first-owner-fixture.ts";
 import {
   type fresh,
+  quarantine,
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
 import {
@@ -166,8 +167,16 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       recorded(db);
       return structuredClone(current);
     },
-    prepareReceipt(receipt) {
-      return writer.prepareReceipt(db, Option.getOrThrow(encode(receipt)));
+    stop() {
+      writer.assertJournal(db, original);
+      quarantine(db);
+    },
+    prepareReceipt(receipt, confirmTime) {
+      return writer.prepareReceipt(
+        db,
+        Option.getOrThrow(encode(receipt)),
+        confirmTime,
+      );
     },
     insertIfCurrent(expected, receipt, guard) {
       const data = Option.getOrThrow(encode(receipt));
