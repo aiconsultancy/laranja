@@ -479,11 +479,11 @@ export const enrolApprover = Effect.fnUntraced(
       let open = true;
       let uncertain = false;
       let passed: boolean | null = false;
-      let repeated = false;
+      let contradiction = false;
       try {
         const applied = host.insertIfCurrent(expected, decoded.value, () => {
           if (!open) {
-            repeated = true;
+            contradiction = true;
             return false;
           }
           open = false;
@@ -497,19 +497,16 @@ export const enrolApprover = Effect.fnUntraced(
           uncertain = false;
           return passed === true;
         });
-        if (
-          repeated ||
-          uncertain ||
-          typeof applied !== "boolean" ||
-          applied !== Boolean(passed)
-        ) {
-          host.stop();
-          throw unavailable();
-        }
+        if (typeof applied !== "boolean" || applied !== Boolean(passed))
+          contradiction = true;
+        if (contradiction || uncertain) throw unavailable();
         if (passed === null) return null;
         return applied ? decoded.value : undefined;
       } finally {
         open = false;
+        // A writer can repeat the guard after committing and then throw.
+        // A lost reply alone still permits independent journal readback.
+        if (contradiction || uncertain) host.stop();
       }
     };
     // An ordinary inventory refusal or timeout still reaches dispatch to

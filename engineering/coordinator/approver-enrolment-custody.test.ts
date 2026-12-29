@@ -428,27 +428,51 @@ test("expiry between a passed guard and the journal insert cannot commit the rec
     }).pipe(Effect.scoped),
   ));
 
-test("a contradictory refusal after the journal committed leaves the receipt stopped across restart", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      using db = fresh();
-      const { host, run, recorded } = yield* setup(db);
-      let committed = false;
-      const attempt = run(undefined, {
-        insertIfCurrent(...args) {
-          committed = host.insertIfCurrent(...args);
-          return false;
-        },
-      });
-      expect((yield* Effect.flip(attempt)).status).toBe(503);
-      expect(committed).toBe(true);
-      using restarted = db.reopen();
-      expect(restarted.query("SELECT id FROM enrolment").get()).toEqual({
-        id: 1,
-      });
-      expect(() => recorded(restarted)).toThrow();
-      expect(restarted.query("SELECT ready FROM dispatch_ready").get()).toEqual(
-        { ready: 0 },
-      );
-    }).pipe(Effect.scoped),
-  ));
+test.each([
+  "lost reply",
+  "false",
+  "repeat then return",
+  "repeat then throw",
+] as const)(
+  "only an ordinary lost reply permits independent recovery after commit (%s)",
+  (outcome) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, host, recorded, hostFor, original, at, confirm } =
+          yield* setup(db);
+        let committed = false;
+        let repeated: boolean | undefined;
+        const attempt = run(undefined, {
+          insertIfCurrent(expected, receipt, guard) {
+            committed = host.insertIfCurrent(expected, receipt, guard);
+            if (outcome === "false") return false;
+            if (outcome !== "lost reply") repeated = guard();
+            if (outcome === "repeat then return") return committed;
+            throw new Error("reply unavailable");
+          },
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(committed).toBe(true);
+        const lost = outcome === "lost reply";
+        expect(repeated).toBe(outcome.startsWith("repeat") ? false : undefined);
+        using restarted = db.reopen();
+        const slot = () =>
+          restarted.query("SELECT data FROM enrolment WHERE id=1").get();
+        const before = slot();
+        expect(before).toBeTruthy();
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: Number(lost) });
+        if (lost) expect(recorded(restarted)?.action).toBe("EnrolApprover");
+        else expect(() => recorded(restarted)).toThrow();
+        const resumed = yield* handoff(restarted, original);
+        const retry = enrolApprover(
+          hostFor(restarted, undefined, resumed.receipts),
+          confirm(),
+        ).pipe(Effect.provideContext(yield* Layer.build(resumed.visitor)), at);
+        expect((yield* Effect.flip(retry)).status).toBe(lost ? 409 : 503);
+        expect(slot()).toEqual(before);
+      }).pipe(Effect.scoped),
+    ),
+);
