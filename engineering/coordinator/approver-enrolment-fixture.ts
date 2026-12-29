@@ -22,7 +22,7 @@ import {
   Snapshot,
 } from "../../tests/provision-installation-fixture.ts";
 import {
-  enrolmentSlot,
+  assertEnrolmentSlot,
   handoff,
   install,
   retained,
@@ -114,10 +114,9 @@ function compareSlot(
   expected: string | undefined,
 ): typeof EnrolmentReceipt.Type | null {
   retained(snapshot, original);
-  const data = enrolmentSlot(db);
-  ok(data === expected);
-  if (data === undefined) return null;
-  const receipt = Option.getOrThrow(decode(data));
+  assertEnrolmentSlot(db, expected);
+  if (expected === undefined) return null;
+  const receipt = Option.getOrThrow(decode(expected));
   const { invitation } = snapshot.control;
   ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
   ok(
@@ -127,7 +126,7 @@ function compareSlot(
     ),
   );
   strictEqual(receipt.nomination.scope, scope);
-  strictEqual(data, Option.getOrThrow(encode(receipt)));
+  strictEqual(expected, Option.getOrThrow(encode(receipt)));
   return receipt;
 }
 
@@ -174,7 +173,7 @@ function readBaseline(
     readReady(db, (snapshot) => {
       ok(!db.requiresComparison);
       ok(isDeepStrictEqual(snapshot, records.original));
-      ok(enrolmentSlot(db) === undefined);
+      assertEnrolmentSlot(db, undefined);
     });
   } else if (expected?.data !== undefined) {
     // The issuing supervisor compares its message inside every read,
@@ -197,7 +196,7 @@ function readBaseline(
             )
             .get(),
         );
-      if (stopped) ok(enrolmentSlot(db) === undefined);
+      if (stopped) assertEnrolmentSlot(db, undefined);
     } catch (error) {
       quarantine(db);
       throw error;

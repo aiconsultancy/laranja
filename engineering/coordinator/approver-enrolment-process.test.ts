@@ -608,6 +608,8 @@ test(
 
 test.each([
   ...childFaults,
+  "malformed stored UTF-8",
+  "non-text receipt",
   "deleted",
   "edited",
   "unreadable",
@@ -631,7 +633,7 @@ test.each([
       Effect.gen(function* () {
         using seed = fresh();
         const { records, now } = yield* setup(seed);
-        if (fault === "unicode" || fault === "malformed UTF-8") {
+        if (fault === "unicode" || fault.endsWith("UTF-8")) {
           const policyVersion = "policy-\uFFFD";
           Object.assign(records.registration, { policyVersion });
           Object.assign(records.registration.nomination, { policyVersion });
@@ -652,7 +654,22 @@ test.each([
           );
           if (fault.startsWith("frozen"))
             db.run("UPDATE dispatch_ready SET ready=0");
-          if (fault === "deleted" || fault === "frozen deleted")
+          if (fault === "malformed stored UTF-8") {
+            // Invalid UTF-8 and a literal replacement character decode to
+            // the same string with a lossy reader. Only the bytes differ.
+            db.run(
+              "UPDATE enrolment SET data=replace(data,char(65533),CAST(x'ff' AS TEXT))",
+            );
+            expect(
+              db
+                .query(
+                  "SELECT typeof(data) AS kind, instr(CAST(data AS BLOB),x'ff')>0 AS changed FROM enrolment",
+                )
+                .get(),
+            ).toEqual({ kind: "text", changed: 1 });
+          } else if (fault === "non-text receipt")
+            db.run("UPDATE enrolment SET data=CAST(data AS BLOB)");
+          else if (fault === "deleted" || fault === "frozen deleted")
             db.run("DELETE FROM enrolment");
           else if (fault === "edited" || fault === "frozen edited")
             db.run(
@@ -686,6 +703,8 @@ test.each([
         using reopened = custody.attach();
         expect(reopened.admitted()).toBe(accepted);
         const contradiction = [
+          "malformed stored UTF-8",
+          "non-text receipt",
           "deleted",
           "edited",
           "unreadable",

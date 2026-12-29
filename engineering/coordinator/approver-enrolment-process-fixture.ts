@@ -9,7 +9,10 @@ import { InstallationReader } from "../../src/hosts/installation.ts";
 import { atClaimDispatch } from "../../tests/first-owner-fixture.ts";
 import { load } from "../../tests/provision-installation-fixture.ts";
 import { InstallationJournal } from "../../tests/provision-journal.ts";
-import { enrolmentSlot, handoff } from "../../tests/provision-owner-fixture.ts";
+import {
+  assertEnrolmentSlot,
+  handoff,
+} from "../../tests/provision-owner-fixture.ts";
 import {
   CommitFrame,
   EnrolmentRecords,
@@ -131,7 +134,7 @@ if (import.meta.main) {
               return host.prepareReceipt(receipt, guard, () => {
                 confirmInsert();
                 strictEqual(db.inTransaction, true);
-                strictEqual(enrolmentSlot(db), expected);
+                assertEnrolmentSlot(db, expected);
                 ok(
                   db.query("SELECT id FROM dispatch_ready WHERE ready=0").get(),
                 );

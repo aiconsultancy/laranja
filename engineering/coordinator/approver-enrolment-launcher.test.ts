@@ -210,14 +210,17 @@ test("the transferred launcher permit admits one connection only", () => {
     expect(() => held.attach("manual-comparison")).toThrow(
       "operator journal in use",
     );
+    using issued = reopenLauncher(root, permit);
+    expect(issued.admitted()).toBe(true);
+    expect(() => issued.reopen()).toThrow();
     {
-      using issued = reopenLauncher(root, permit);
-      expect(issued.admitted()).toBe(true);
-      expect(() => issued.reopen()).toThrow();
+      using replay = reopenLauncher(root, permit);
+      expect(replay.admitted()).toBe(false);
+      expect(() => readReady(replay)).toThrow();
+      expect(() => replay.run("DELETE FROM installation")).toThrow();
     }
-    using replay = reopenLauncher(root, permit);
-    expect(replay.admitted()).toBe(false);
-    expect(() => readReady(replay)).toThrow();
+    expect(issued.admitted()).toBe(true);
+    expect(readReady(issued).control.invitation).toBeNull();
   });
 });
 
