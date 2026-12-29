@@ -168,3 +168,33 @@ test("discard a response across changed authority, policy, diff or candidate", (
       exercise(first, { tier: "low" }, { ...first, ...change }).result._tag,
     ).toBe("Failure");
 });
+
+test("revoked and malformed reads expose only the verification phase", () => {
+  for (const mode of ["advisory", "escalate"]) {
+    for (const interrupted of [1, 2]) {
+      for (const unavailable of [false, true]) {
+        let reads = 0;
+        let requests = 0;
+        const result = reviewFloor({
+          current: Effect.suspend(() => {
+            if (++reads !== interrupted)
+              return Effect.succeed({ ...base, mode });
+            return unavailable
+              ? Effect.fail(PlanError.make({ phase: "grant" }))
+              : Effect.succeed({ ...base, mode, private: "never return this" });
+          }),
+          suggest: () => {
+            requests++;
+            return Effect.fail(PlanError.make({ phase: "cloud" }));
+          },
+        }).pipe(Effect.result, Effect.runSync);
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure")
+          expect(Object.entries(result.failure)).toEqual(
+            Object.entries(PlanError.make({ phase: "verify" })),
+          );
+        expect(requests).toBe(interrupted - 1);
+      }
+    }
+  }
+});

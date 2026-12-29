@@ -11,3 +11,5 @@ Rules take the highest applicable tier, subject to the operator minimum. Wording
 - Escalation mode can raise the tier. A failed or invalid reply stops planning.
 
 Only impact categories go to the injected adviser. Isolate that adapter, require an authorised destination and bound the request before using a real provider. Return typed failures for unavailable data. The host must pin authority and inputs across the call, including policy and access changes, and provide a fresh snapshot on each read. A changed snapshot invalidates the plan. Recheck all inputs independently before acting. Authenticating review submissions, retaining decisions and checking the integrated revision are separate steps.
+
+On every read the host must verify that the candidate is still available and the caller can still view it. Return a failure immediately on withdrawal or lost access. Keep the impact list in stable order. A refused plan exposes only the verification phase. Investigate it through trusted operator records before another attempt.
