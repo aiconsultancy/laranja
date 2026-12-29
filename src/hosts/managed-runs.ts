@@ -22,13 +22,19 @@ const Report = Schema.Struct({
 });
 type Run = typeof ManagedRun.Type;
 type Result = typeof ManagedTestResult.Type;
+type Check =
+  | { readonly action: "reserve" | "wait"; readonly run: Run }
+  | {
+      readonly action: "finish" | "reuse";
+      readonly run: Run;
+      readonly result: Result;
+    };
 type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
   // A trusted synchronous gate under the host's policy and registration
   // fence. Verify the origin even when the requesting pin has changed.
   readonly eligible: (
     setup: typeof ManagedTestSetup.Type,
-    run: Run,
-    result: Result | null,
+    check: Check,
   ) => boolean;
 };
 
@@ -51,8 +57,19 @@ const denied = () => PlanError.make({ phase: "grant" });
 const store = <A>(db: DatabaseSync, action: () => A) =>
   Effect.try({
     try: () => {
-      if (db.isTransaction)
-        throw new Error("dedicated autocommit connection required");
+      const sync = db.prepare("PRAGMA main.synchronous").get()?.["synchronous"];
+      const mode = db.prepare("PRAGMA main.journal_mode").get()?.[
+        "journal_mode"
+      ];
+      if (
+        db.isTransaction !== false ||
+        (sync !== 2 && sync !== 3) ||
+        (mode !== "delete" &&
+          mode !== "truncate" &&
+          mode !== "persist" &&
+          mode !== "wal")
+      )
+        throw new Error("durable autocommit connection required");
       return action();
     },
     catch: () => PlanError.make({ phase: "store" }),
@@ -63,15 +80,16 @@ const store = <A>(db: DatabaseSync, action: () => A) =>
 export const initializeManagedRuns = (db: DatabaseSync) =>
   store(db, () =>
     db.exec(
-      "CREATE TABLE managed_tests (fingerprint TEXT PRIMARY KEY, entry TEXT NOT NULL) STRICT",
+      "CREATE TABLE main.managed_tests (fingerprint TEXT PRIMARY KEY, entry TEXT NOT NULL) STRICT",
     ),
   );
 
 function read(db: DatabaseSync, key: Run["key"]) {
   const row = db
-    .prepare("SELECT entry FROM managed_tests WHERE fingerprint = ?")
+    .prepare("SELECT entry FROM main.managed_tests WHERE fingerprint = ?")
     .get(key.fingerprint);
-  const bytes = row?.["entry"];
+  if (!row) return;
+  const bytes = row["entry"];
   const entry = Option.getOrThrow(decode(bytes));
   const { run, result } = entry;
   if (
@@ -99,21 +117,30 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
   const { setup, ...target } = planned;
   const { key } = target;
   const state = yield* store(db, () => {
-    const run = ManagedRun.make({
-      id: ManagedRun.fields.id.make(randomUUID()),
-      key,
-      pin: setup.registration.pin,
-    });
-    const bytes = encode({ run, result: null });
-    const insert = db.prepare(
-      "INSERT INTO managed_tests VALUES (?, ?) ON CONFLICT(fingerprint) DO NOTHING",
-    );
-    if (host.eligible(setup, run, null) !== true) return null;
-    const { changes } = insert.run(key.fingerprint, bytes);
-    if (changes === 1) return { status: "reserved", run } as const;
-    const existing = read(db, key);
-    if (host.eligible(setup, existing.run, existing.result) !== true)
-      return null;
+    let existing = read(db, key);
+    if (!existing) {
+      const run = ManagedRun.make({
+        id: ManagedRun.fields.id.make(randomUUID()),
+        key,
+        pin: setup.registration.pin,
+      });
+      const bytes = encode({ run, result: null });
+      const insert = db.prepare(
+        "INSERT INTO main.managed_tests (fingerprint,entry) VALUES (?, ?) ON CONFLICT(fingerprint) DO NOTHING",
+      );
+      if (host.eligible(setup, { action: "reserve", run }) !== true)
+        return null;
+      if (insert.run(key.fingerprint, bytes).changes === 1)
+        return { status: "reserved", run } as const;
+      // A competing writer won between lookup and insertion. Recheck the
+      // stored origin under the reader's grants.
+      existing = read(db, key);
+      if (!existing) throw new Error("unconfirmed reservation");
+    }
+    const check: Check = existing.result
+      ? { action: "reuse", run: existing.run, result: existing.result }
+      : { action: "wait", run: existing.run };
+    if (host.eligible(setup, check) !== true) return null;
     return existing.result
       ? ({
           status: "reused",
@@ -146,15 +173,19 @@ export const finishManagedTest = Effect.fnUntraced(function* (
     return yield* invalid();
   const outcome = yield* store(db, () => {
     const update = db.prepare(
-      "UPDATE managed_tests SET entry = ? WHERE fingerprint = ? AND entry = ?",
+      "UPDATE main.managed_tests SET entry = ? WHERE fingerprint = ? AND entry = ?",
     );
     const before = encode({ run, result: null });
     const after = encode({ run, result });
-    if (host.eligible(planned.setup, run, result) !== true) return "denied";
+    if (
+      host.eligible(planned.setup, { action: "finish", run, result }) !== true
+    )
+      return "denied";
     if (update.run(after, run.key.fingerprint, before).changes === 1)
       return "recorded";
     const saved = read(db, run.key);
-    return Schema.toEquivalence(ManagedRun)(saved.run, run) &&
+    return saved &&
+      Schema.toEquivalence(ManagedRun)(saved.run, run) &&
       saved.result &&
       sameResult(saved.result, result)
       ? "recorded"

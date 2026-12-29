@@ -139,11 +139,19 @@ test.each(["passed", "failed"] as const)(
         (yield* Effect.flip(
           reserveManagedTest(reader, {
             ...next,
-            eligible: (_setup, _run, receipt) => receipt === null,
+            eligible: (_setup, check) => check.action !== "reuse",
           }),
         )).phase,
       ).toBe("grant");
-      expect(yield* reserveManagedTest(reader, next)).toMatchObject({
+      expect(
+        yield* reserveManagedTest(reader, {
+          ...next,
+          eligible: (_setup, check) =>
+            check.action === "reuse" &&
+            check.run.id === run.id &&
+            check.result.result === outcome,
+        }),
+      ).toMatchObject({
         advisory: true,
         status: "reused",
         head: nextHead,
@@ -161,11 +169,17 @@ test.each(["passed", "failed"] as const)(
 
 test("unavailable, ambiguous, denied or damaged storage never authorizes another run", () =>
   Effect.gen(function* () {
-    const db = yield* open(":memory:");
+    const memory = yield* open(":memory:");
+    expect((yield* Effect.flip(initializeManagedRuns(memory))).phase).toBe(
+      "store",
+    );
+    const path = yield* database;
+    const db = yield* open(path);
+    db.exec("PRAGMA synchronous=NORMAL");
     expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
       "store",
     );
-    yield* initializeManagedRuns(db);
+    db.exec("PRAGMA synchronous=FULL");
     expect((yield* Effect.flip(reserveManagedTest(db, denied))).phase).toBe(
       "grant",
     );
@@ -186,4 +200,24 @@ test("unavailable, ambiguous, denied or damaged storage never authorizes another
     expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
       "store",
     );
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a competing writer leaves no authority on busy and a retry observes the winner", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const owner = yield* open(path);
+    const other = yield* open(path);
+    other.exec("PRAGMA busy_timeout=0");
+    owner.exec("BEGIN IMMEDIATE");
+    expect((yield* Effect.flip(reserveManagedTest(other, host))).phase).toBe(
+      "store",
+    );
+    owner.exec("ROLLBACK");
+    expect((yield* reserveManagedTest(owner, host)).status).toBe("reserved");
+    expect(
+      (yield* reserveManagedTest(other, {
+        ...host,
+        eligible: (_setup, check) => check.action === "wait",
+      })).status,
+    ).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));
