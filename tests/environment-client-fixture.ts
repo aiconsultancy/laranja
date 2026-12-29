@@ -84,6 +84,31 @@ export const platformEnvironmentView = Schema.decodeSync(EnvironmentView)({
   platform: platformRelease,
 });
 
+export const directEnvironmentView = Schema.decodeSync(EnvironmentView)({
+  ...environmentView,
+  observedAt: 1_797_603_660_000,
+  direct: {
+    serviceId: "welcome",
+    tests: "Not run",
+    planId: sha("direct-welcome"),
+  },
+  generation: 1,
+  previous: null,
+  changeId: null,
+  candidate: null,
+  evidence: sha("welcome-evidence"),
+  phase: "idle",
+  actions: [],
+  history: (
+    [
+      { result: "verified", actor: "service:observer.access", generation: 1 },
+      { result: "executing", actor: "service:runner.access", generation: 1 },
+      { result: "approved", actor: "user:check", generation: 0 },
+      { result: "reserved", actor: "user:owner", generation: 0 },
+    ] as const
+  ).map((row) => ({ ...row, operation: "publish-welcome" })),
+});
+
 export function environmentSite(initial = environmentView) {
   const { call, env } = fixture();
   const inputs: unknown[] = [];

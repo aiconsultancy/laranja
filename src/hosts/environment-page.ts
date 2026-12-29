@@ -123,8 +123,25 @@ function platformPanel(h: Tags, release: NonNullable<View["platform"]>) {
     );
 }
 
+function releaseEvidence(h: Tags, view: View) {
+  const { current, previous, evidence } = view;
+  return h.details(
+    h.summary("Release evidence"),
+    h.dl(
+      view.direct ? h.dt("Direct delivery plan ID") : null,
+      view.direct ? h.dd(view.direct.planId) : null,
+      h.dt("Current artefact SHA-256"),
+      h.dd(current ?? "None"),
+      h.dt("Previous artefact SHA-256"),
+      h.dd(previous ?? "None"),
+      h.dt("Evidence ID"),
+      h.dd(evidence ?? "None"),
+    ),
+  );
+}
+
 export function environmentContent(h: Tags, view: View) {
-  const { current, previous, changeId, candidate, evidence, history } = view;
+  const { current, changeId, candidate, history } = view;
   return h.div.class("environment").children(
     h.section(
       h.div(h.h1("Production release"), h.p(h.bdi(view.scope))),
@@ -150,7 +167,10 @@ export function environmentContent(h: Tags, view: View) {
         h.div
           .class("live")
           .children(
-            h.b(phases[view.phase]),
+            view.direct
+              ? h.b("Direct delivery · ", h.bdi(view.direct.serviceId))
+              : h.b(phases[view.phase]),
+            view.direct ? h.span("Tests · ", view.direct.tests) : null,
             changeId
               ? h.a
                   .attr(
@@ -160,6 +180,7 @@ export function environmentContent(h: Tags, view: View) {
                   .children("Change " + changeId)
               : null,
           ),
+        view.direct ? h.p(phases[view.phase]) : null,
         view.observedAt
           ? h.p(
               "Observed · ",
@@ -175,17 +196,7 @@ export function environmentContent(h: Tags, view: View) {
             ? "Current artefact · " + current.slice(0, 12)
             : "No production artefact",
         ),
-        h.details(
-          h.summary("Release evidence"),
-          h.dl(
-            h.dt("Current artefact SHA-256"),
-            h.dd(current ?? "None"),
-            h.dt("Previous artefact SHA-256"),
-            h.dd(previous ?? "None"),
-            h.dt("Evidence ID"),
-            h.dd(evidence ?? "None"),
-          ),
-        ),
+        releaseEvidence(h, view),
       ),
     ),
     view.platform ? platformPanel(h, view.platform) : null,

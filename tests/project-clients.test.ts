@@ -6,6 +6,7 @@ import { PhasePage } from "../src/hosts/environment-events.ts";
 import { Generation } from "../src/release/index.ts";
 import {
   approval,
+  directEnvironmentView,
   environmentSite,
   environmentView,
   platformEnvironmentView,
@@ -364,6 +365,7 @@ test("dashboard confirms one exact environment action and reloads the view witho
   expect(page.headers.get("Cache-Control")).toBe("no-store");
   const content = await page.text();
   expect(content).not.toContain("Platform release");
+  expect(content).not.toContain("Tests ·");
   expect(content).toContain("Approve release");
   expect(content).toContain("user:alex");
   expect(content).toContain(approval.planId);
@@ -611,4 +613,79 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
   expect(
     await (await next.call("/p/mcp", rpc(name, query))).json(),
   ).toMatchObject({ error: { code: -32003 } });
+});
+
+test("direct delivery keeps skipped tests separate from measured health across release clients", async () => {
+  const view = directEnvironmentView;
+  if (!view.direct) throw new Error("Missing direct delivery fixture");
+  const failure = "The independent check failed. Investigate before recovery.";
+  const expired = "The observation expired. Check the service independently.";
+  for (const [health, label, blockers] of [
+    ["healthy", "Healthy", []],
+    ["unhealthy", "Unhealthy", [failure]],
+    ["unknown", "Health unknown", [expired]],
+    ["unknown", "Health unknown", [failure, expired]],
+  ] as const) {
+    const snapshot = {
+      ...view,
+      health,
+      blockers,
+      history: view.history.map((row) =>
+        blockers[0] === failure && row.result === "verified"
+          ? { ...row, result: "failed" as const }
+          : row,
+      ),
+    };
+    expect(snapshot.actions).toEqual([]);
+    const { call, inputs } = environmentSite(snapshot);
+    const page = await call("/p/environment");
+    expect(page.status).toBe(200);
+    const content = await page.text();
+    for (const text of [
+      `<b>Direct delivery · <bdi>${view.direct.serviceId}</bdi></b>`,
+      "<span>Tests · Not run</span>",
+      "<p>No release in progress</p>",
+      `<span class="health ${health}">${label}</span>`,
+      ...blockers,
+      "2026-12-18T14:21:00.000Z",
+      `<summary>Release evidence</summary><dl><dt>Direct delivery plan ID</dt><dd>${view.direct.planId}</dd>`,
+    ])
+      expect(content).toContain(text);
+    expect(content).not.toContain("<form");
+    expect(
+      await (await call("/p/project", command("get_environment"))).json(),
+    ).toEqual(snapshot);
+    const get = await call("/p/mcp", rpc("get_environment"));
+    expect(bodyOf(await get.json()).result.structuredContent).toEqual(snapshot);
+    const operation = PhasePage.fields.operation.make("publish-welcome");
+    const events = await call(
+      "/p/mcp",
+      rpc("get_environment_events", { operation }),
+    );
+    const pageData = Schema.decodeUnknownSync(PhasePage)(
+      bodyOf(await events.json()).result.structuredContent,
+    );
+    expect(pageData.operation).toBe(operation);
+    expect(pageData.mode).toBe("snapshot");
+    expect(pageData.snapshot).toEqual(snapshot);
+    expect(inputs).toEqual([{}, {}, {}, {}]);
+  }
+});
+
+test("the release phase stays visible with and without Direct metadata", async () => {
+  const active = environmentSite({
+    ...directEnvironmentView,
+    phase: "executing",
+  });
+  expect(await (await active.call("/p/environment")).text()).toContain(
+    "<p>Release in progress</p>",
+  );
+  const idle = environmentSite({
+    ...environmentView,
+    phase: "idle",
+    actions: [],
+  });
+  expect(await (await idle.call("/p/environment")).text()).toContain(
+    "<b>No release in progress</b>",
+  );
 });
