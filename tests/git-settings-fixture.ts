@@ -11,6 +11,7 @@ import {
   GitSettingsObservation,
   GitSettingsReceipt,
   GitSettingsSnapshot,
+  observeSettingsMove,
   SettingsPatch,
   verifySettingsAcceptance,
   proposeSettings,
@@ -105,8 +106,11 @@ const sameReview = Schema.toEquivalence(Comparison);
 const samePin = Schema.toEquivalence(CandidatePin);
 const sameSource = Schema.toEquivalence(CandidatePin.fields.source);
 type Snapshot = typeof GitSettingsSnapshot.Type;
-const host = (snapshot: unknown) => ({
+type Archive = () => Snapshot["accepted"];
+const empty: Archive = () => null;
+const host = (snapshot: unknown, retained: Archive = empty) => ({
   current: () => snapshot,
+  retained,
   verify: authorize,
 });
 const loseReply = (
@@ -170,6 +174,8 @@ type Scenario =
   | "unchanged"
   | "alternative-first"
   | "repeat-tip"
+  | "reuse-change"
+  | "reuse-branch"
   | "other-intake";
 const config = RepositoryPath.make("laranja.yaml");
 const readme = RepositoryPath.make("README.md");
@@ -243,13 +249,20 @@ const submitted = Effect.fnUntraced(function* (
   current: Fixture = state,
   scenario: Scenario = "normal",
   priorTree?: GitTree,
-  storage: ReturnType<typeof fixture> = fixture(),
+  {
+    storage = fixture(),
+    retained = empty,
+  }: {
+    readonly storage?: ReturnType<typeof fixture>;
+    readonly retained?: Archive;
+  } = {},
 ) {
   const second = current.accepted !== null;
-  const { changeId, revision } =
+  const { changeId: id, revision } =
     scenario === "repeat-tip"
       ? { changeId: "repeat", revision: "c".repeat(40) }
       : target(current);
+  const changeId = scenario === "reuse-change" ? "settings" : id;
   const git = gitMove(current, revision, text, scenario, priorTree);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
   const { env, values } = storage;
@@ -277,7 +290,7 @@ const submitted = Effect.fnUntraced(function* (
   );
   const reviewer = yield* signed(token, current.policy);
   const intake = yield* proposeSettings(
-    host(current),
+    host(current, retained),
     request(authorToken),
     text,
   );
@@ -286,13 +299,13 @@ const submitted = Effect.fnUntraced(function* (
   const proposed =
     scenario === "other-intake"
       ? yield* proposeSettings(
-          host(current),
+          host(current, retained),
           request(yield* Effect.promise(() => sign("reporter"))),
           text,
         )
       : structuredClone(intake);
   const patch = yield* reviewSettingsPatch(
-    host(current),
+    host(current, retained),
     request(token),
     proposed,
   );
@@ -313,7 +326,7 @@ const submitted = Effect.fnUntraced(function* (
   let live = {
     source: yield* Schema.decodeUnknownEffect(SourceAlias)({
       ...current.source,
-      ref: "refs/heads/" + proposal.changeId,
+      ref: "refs/heads/" + (scenario === "reuse-branch" ? "settings" : id),
     }),
     revision: git.next.revision,
     generation: CandidatePin.fields.generation.make(1),
@@ -422,7 +435,7 @@ const submitted = Effect.fnUntraced(function* (
   )
     return yield* Effect.die("Missing signed approval for the patch");
   // Keep the intended pin independent of the snapshot being decided.
-  const retained = structuredClone(pin);
+  const retainedPin = structuredClone(pin);
   function candidateMatches(
     view: typeof Comparison.Type,
     requested: typeof pin,
@@ -433,7 +446,7 @@ const submitted = Effect.fnUntraced(function* (
     return (
       row?.available &&
       live.available &&
-      samePin(requested, retained) &&
+      samePin(requested, retainedPin) &&
       samePin(requested, row.pin) &&
       requested.generation === live.generation &&
       requested.revision === live.revision &&
@@ -487,36 +500,68 @@ const submitted = Effect.fnUntraced(function* (
     pin,
     review: atMove,
   };
+  // Every binder for this scope reads one authoritative snapshot. Keep the
+  // latest authenticated acceptance separately from the reloadable copy.
+  let ledger: { snapshot: unknown; archived: Snapshot["accepted"] } = {
+    snapshot: undefined,
+    archived: retained(),
+  };
+  const locks = Effect.fnUntraced(function* (locked: Snapshot["locked"]) {
+    const { snapshot } = ledger;
+    if (!Schema.is(GitSettingsSnapshot)(snapshot))
+      return yield* Effect.die("Missing snapshot");
+    ledger = { ...ledger, snapshot: { ...snapshot, locked } };
+  });
+  const advanceRef = Effect.fnUntraced(function* (head: typeof Revision.Type) {
+    const prior = ledger;
+    if (!Schema.is(GitSettingsSnapshot)(prior.snapshot))
+      return yield* Effect.die("Missing snapshot");
+    const moved = yield* observeSettingsMove(prior.snapshot, head);
+    if (!owns() || ledger !== prior)
+      return yield* PlanError.make({ phase: "conflict" });
+    ledger = { ...prior, snapshot: moved };
+  });
   // Capture an authenticated comparison, never a later version of its bytes.
   // At commit compare its digest directly to the live coordinator store.
   const bind = (comparison: typeof Comparison.Type, policy = originPolicy) => {
     const view = structuredClone(comparison);
-    return (snapshot: unknown) => ({
-      current: () => (owns() ? snapshot : undefined),
-      verify: authorize,
-      recordIfCurrent: (
-        review: typeof Comparison.Type,
-        expected: Snapshot,
-        next: Snapshot,
-      ) => {
-        if (
-          !owns() ||
-          configKey(expected.policy, expected.source.scope) !== scopeKey ||
-          !Schema.is(GitSettingsSnapshot)(snapshot) ||
-          !sameSnapshot(expected, snapshot) ||
-          !expected.incoming ||
-          !samePolicy(expected.policy, policy) ||
-          !sameProposal(expected.incoming.proposal, intake) ||
-          !sameObservation(expected.incoming, observed) ||
-          !sameReview(review, view) ||
-          !candidateMatches(view, expected.incoming.pin) ||
-          !journalMatches(view)
-        )
-          return false;
-        snapshot = next;
-        return true;
-      },
-    });
+    return (initial?: unknown) => {
+      ledger.snapshot ??= structuredClone(initial);
+      return {
+        current: () => (owns() ? structuredClone(ledger.snapshot) : undefined),
+        retained: () => structuredClone(ledger.archived),
+        verify: authorize,
+        recordIfCurrent: (
+          review: typeof Comparison.Type,
+          expected: Snapshot,
+          next: Snapshot,
+        ) => {
+          const { snapshot } = ledger;
+          if (
+            !owns() ||
+            configKey(expected.policy, expected.source.scope) !== scopeKey ||
+            !Schema.is(GitSettingsSnapshot)(snapshot) ||
+            !sameSnapshot(expected, snapshot) ||
+            !expected.incoming ||
+            !samePolicy(expected.policy, policy) ||
+            !sameProposal(expected.incoming.proposal, intake) ||
+            !sameObservation(expected.incoming, observed) ||
+            !sameReview(review, view) ||
+            !candidateMatches(view, expected.incoming.pin) ||
+            !journalMatches(view)
+          )
+            return false;
+          ledger = {
+            snapshot: structuredClone(next),
+            archived:
+              next.acceptedHead === expected.acceptedHead
+                ? ledger.archived
+                : structuredClone(next.accepted),
+          };
+          return true;
+        },
+      };
+    };
   };
   const refresh = Effect.fnUntraced(function* (
     policy: typeof access,
@@ -543,6 +588,8 @@ const submitted = Effect.fnUntraced(function* (
     incoming,
     authorToken,
     changeCandidate,
+    advanceRef,
+    locks,
     cleanup: report("all"),
     retireOther: report("alternative"),
     writer: bind(atMove),
@@ -554,20 +601,25 @@ const submitted = Effect.fnUntraced(function* (
 const reviewed = Effect.fnUntraced(function* (
   text: string = yaml,
   current: Fixture = state,
+  retained: Archive = empty,
 ) {
   const { incoming, authorToken, cleanup, writer } = yield* submitted(
     text,
     current,
+    "normal",
+    undefined,
+    { retained },
   );
-  const accepted = yield* verifySettingsAcceptance(
-    writer({ ...current, ...advance(current, incoming.head), incoming }),
-    request(authorToken),
-  );
+  const durable = writer({
+    ...current,
+    ...advance(current, incoming.head),
+    incoming,
+  });
+  yield* verifySettingsAcceptance(durable, request(authorToken));
   yield* cleanup;
-  const codec = Schema.fromJsonString(GitSettingsReceipt);
-  return yield* Schema.decodeEffect(codec)(
-    yield* Schema.encodeEffect(codec)(accepted),
-  );
+  const { accepted } = yield* restart(durable);
+  if (!accepted) return yield* Effect.die("Missing accepted receipt");
+  return { accepted, retained: durable.retained };
 });
 
 export {

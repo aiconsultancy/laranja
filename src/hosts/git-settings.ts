@@ -11,6 +11,7 @@ import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
 import {
   GitSettings,
+  GitSettingsLoad,
   GitSettingsReceipt,
   GitSettingsSnapshot,
   SettingsPatch,
@@ -45,6 +46,8 @@ const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 interface Host {
   readonly current: () => unknown;
+  // Read the latest decision independently from the authenticated archive.
+  readonly retained: () => unknown;
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
@@ -58,9 +61,13 @@ interface AcceptanceHost extends Host {
   ) => boolean;
 }
 const read = (host: Host) =>
-  Effect.try({ try: () => host.current(), catch: unavailable }).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(GitSettingsSnapshot, strict)),
+  Effect.try({
+    try: () => ({ snapshot: host.current(), retained: host.retained() }),
+    catch: unavailable,
+  }).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(GitSettingsLoad, strict)),
     Effect.mapError(unavailable),
+    Effect.map(({ snapshot }) => snapshot),
   );
 
 const branch = Schema.is(GithubConnectedBranch);

@@ -89,7 +89,22 @@ export const GitSettingsSnapshot = Schema.Struct({
   accepted: Schema.NullOr(GitSettingsReceipt),
   rejected: Schema.Array(Revision),
   incoming: Schema.optionalKey(incoming),
-});
+}).check(
+  Schema.makeFilter(
+    ({ refGeneration, head, base }) => refGeneration > 0 || head === base,
+  ),
+);
+
+// Do not accept a projection as proof of the decision that produced it.
+const sameReceipt = Schema.toEquivalence(GitSettingsSnapshot.fields.accepted);
+export const GitSettingsLoad = Schema.Struct({
+  snapshot: GitSettingsSnapshot,
+  retained: GitSettingsSnapshot.fields.accepted,
+}).check(
+  Schema.makeFilter(({ snapshot, retained }) =>
+    sameReceipt(snapshot.accepted, retained),
+  ),
+);
 
 export const GitSettings = Schema.Struct({
   owner: Schema.Literal("git"),
