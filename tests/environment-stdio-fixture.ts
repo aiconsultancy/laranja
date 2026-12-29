@@ -69,6 +69,7 @@ const rehearsal = Effect.gen(function* () {
   const actor = yield* authorize(raw, new Request(uri, { headers }));
   let current = true;
   let expired = false;
+  let elapsed = 0n;
   const environment = {
     ACCESS_POLICY: raw,
     ENVIRONMENT_SCOPE: scope,
@@ -93,6 +94,8 @@ const rehearsal = Effect.gen(function* () {
             return new Response("/private/path private-token", { status: 403 });
           if (mode === "revoke") current = false;
           if (mode === "expire") expired = true;
+          // The wall clock now looks current, despite a full minute passing.
+          if (mode === "rollback") elapsed = 60_000_000_000n;
           return Response.json({
             scope,
             generation: 1,
@@ -138,7 +141,7 @@ const rehearsal = Effect.gen(function* () {
     currentTimeNanos: clock.currentTimeNanos,
     currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
     monotonicTimeNanos: clock.monotonicTimeNanos,
-    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe() + elapsed,
     sleep: (d) => clock.sleep(d),
   };
   const post: typeof EnvironmentStdio.Service.post = (body) =>

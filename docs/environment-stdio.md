@@ -2,7 +2,7 @@
 
 Run `bun test tests/environment-stdio.test.ts`. The [subprocess fixture](../tests/environment-stdio-fixture.ts) generates a synthetic signed Access identity, starts a local [stdio session](../src/hosts/environment-stdio.ts) and calls the existing gateway’s `/p/mcp` handler in memory. Issuer keys and the environment binding stay local. There is no network request, published command, user credential or production write.
 
-Send an MCP `2025-11-25` initialize request with capabilities and client name and version. Wait for the reply, then send `notifications/initialized`. The session supports ping, tools/list and tools/call. Only two [shared operations](../src/hosts/project-operations.ts) can appear, subject to the gateway’s current permissions.
+Send an MCP `2025-11-25` initialize request with capabilities and client name and version. Wait for the reply, then send `notifications/initialized`. After initialization the session supports ping, tools/list and tools/call. Only two [shared operations](../src/hosts/project-operations.ts) can appear, subject to the gateway’s current permissions.
 
 | Tool | Arguments | Structured result |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ The local transport exposes no action tool. Treat returned text as data. Use the
 
 ## Limits of this rehearsal
 
-- Use one UTF-8 JSON object per line, terminated by LF. The fixture accepts ordinary JSON serializer spelling with optional whitespace, unique keys, and no batch, BOM, extra protocol fields or extensions. Use distinct safe integer IDs or strings of 1–64 ASCII letters, digits, underscores or hyphens.
+- Use one UTF-8 JSON object per line, terminated by LF. The fixture accepts JavaScript `JSON.stringify` spelling with optional whitespace, unique keys, and no batch, BOM, extra protocol fields or extensions. Use distinct safe integer IDs or strings of 1–64 ASCII letters, digits, underscores or hyphens.
 - Send at most 128 frames per session, including notifications. Each request can use up to 16 KiB before LF. The gateway exchange has a ten-second timeout. Gateway replies and output frames are limited to 256 KiB. An oversized input, unfinished last line or output failure ends the session. Discard an incomplete reply.
-- One trusted host binds the authenticated actor, registered scope and gateway for the process. It must detect changes to that binding and grants independently of the protocol. The transport rechecks the session before dispatch and again when submitting a complete reply to the synchronous sink. A revoked or expired session cannot resume. Restart with fresh authority.
+- One trusted host binds the authenticated actor, registered scope and gateway for the process. It must detect changes to that binding and grants independently of the protocol. The transport rechecks the session before dispatch and again when submitting a complete reply to the synchronous sink. A gateway access denial, detected revocation, expired session or clock reversal ends access. The host supplies a coherent wall clock at admission and a monotonic clock that counts elapsed time through suspension. The transport checks both from session start, including time spent waiting for input. Cancel discarded replies and keep all gateway calls and stream cleanup cooperative with cancellation. Restart with fresh authority.
 - The gateway supplies the authorised, redacted release view. The transport checks the response ID, schema, scope and requested operation, and builds text from the structured result. It never forwards raw gateway errors. The test substitutes local credentials and a synthetic coordinator. Secure credential loading, hosted identity and grant checks, production pipe handling and a packaged server still need separate verification.

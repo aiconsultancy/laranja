@@ -10,7 +10,10 @@ import {
 } from "../src/hosts/environment-stdio.ts";
 import { operations } from "../src/hosts/project-operations.ts";
 import { PlanError } from "../src/preview-plan/index.ts";
-import { directEnvironmentView } from "./environment-client-fixture.ts";
+import {
+  directEnvironmentView,
+  platformEnvironmentView,
+} from "./environment-client-fixture.ts";
 import { owner, policy, trackedAccess } from "./site-fixture.ts";
 
 const jsonrpc = "2.0";
@@ -125,7 +128,7 @@ test("a real stdio client lists just two tools, reads Direct delivery and resume
   expect(fresh.cursor).not.toBe(page.cursor);
 });
 
-test.each(["reader", "expire", "revoke", "refused"])(
+test.each(["reader", "expire", "rollback", "revoke", "refused"])(
   "the signed gateway reader cannot deliver unavailable state (%s)",
   (mode) => {
     const result = run(bytes(...start, list, get, events), mode);
@@ -316,9 +319,19 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
         operation,
         mode: "snapshot",
         cursor: "a".repeat(64),
-        snapshot: directEnvironmentView,
         events: [],
+        snapshot: directEnvironmentView,
       };
+      for (const valid of [directEnvironmentView, platformEnvironmentView]) {
+        let first = true;
+        const { output } = yield* client(() => {
+          if (!first) return view(events.id, page);
+          first = false;
+          return view(get.id, valid);
+        });
+        expect(data(output[2])).toEqual(valid);
+        expect(data(output[3])).toEqual(page);
+      }
       for (const response of [
         (row: unknown) => Response.json({ ...fields(row), jsonrpc, id: 4 }),
         () =>
@@ -429,3 +442,29 @@ test("a session accepts no more than 128 frames including notifications", () => 
   expect(results).toHaveLength(127);
   expect(results.at(-1)).toEqual({ jsonrpc, id: 127, result: {} });
 });
+
+test.each([401, 403, 500, 200])(
+  "discarded gateway streams are cancelled before the next request (%i)",
+  (status) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        let opened = 0;
+        let cancelled = 0;
+        const { output } = yield* client(() => {
+          expect(cancelled).toBe(opened);
+          opened++;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              cancel() {
+                cancelled++;
+              },
+            }),
+            { status, headers: { "content-type": "text/plain" } },
+          );
+        });
+        expect(opened).toBeGreaterThan(0);
+        expect(cancelled).toBe(opened);
+        expect(encode(output)).not.toContain("structuredContent");
+      }),
+    ),
+);

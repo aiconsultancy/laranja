@@ -125,13 +125,7 @@ const gatewayReply = Effect.fnUntraced(function* (
   requestId: Id,
 ) {
   const { body } = response;
-  if (
-    response.status !== 200 ||
-    !body ||
-    response.redirected ||
-    response.headers.get("content-type")?.split(";")[0] !== "application/json"
-  )
-    return yield* failed();
+  if (!body) return yield* failed();
   const bytes = new Uint8Array(limit);
   let length = 0;
   yield* Stream.runForEach(
@@ -234,7 +228,18 @@ const exchange = Effect.fnUntraced(function* (
     ...(command.method === "tools/call" ? { params: command.params } : {}),
   });
   const response = yield* host.post(body);
-  if (response.status === 401 || response.status === 403) return denied;
+  if (
+    response.status !== 200 ||
+    response.redirected ||
+    response.headers.get("content-type")?.split(";")[0] !== "application/json"
+  ) {
+    const { body } = response;
+    if (body)
+      yield* Effect.tryPromise({ try: () => body.cancel(), catch: failed });
+    return response.status === 401 || response.status === 403
+      ? denied
+      : unavailable;
+  }
   const reply = yield* gatewayReply(response, requestId);
   if ("error" in reply) {
     switch (reply.error.code) {
@@ -267,15 +272,27 @@ const session = Effect.gen(function* () {
   const clock = yield* Clock.Clock;
   const status = host.actor.allowed("status");
   let valid = true;
-  let previous = 0;
+  // Start before waiting for input. A rollback between samples must
+  // never extend the lifetime of an authenticated session.
+  let previousTick = clock.monotonicTimeNanosUnsafe();
+  let previousWall = clock.currentTimeMillisUnsafe();
+  let floor = BigInt(previousWall) * 1_000_000n;
   const active = () => {
     valid &&=
       host.current() &&
       host.actor.allowed("read") &&
       host.actor.allowed("status") === status;
+    const tick = clock.monotonicTimeNanosUnsafe();
     const now = clock.currentTimeMillisUnsafe();
-    valid &&= now >= previous && host.actor.sessionActiveAt(now);
-    previous = now;
+    valid &&= tick >= previousTick && now >= previousWall;
+    floor += tick - previousTick;
+    const sampled = BigInt(now) * 1_000_000n;
+    if (sampled > floor) floor = sampled;
+    valid &&=
+      host.actor.sessionActiveAt(now) &&
+      host.actor.sessionActiveAt(Number(floor / 1_000_000n));
+    previousTick = tick;
+    previousWall = now;
     return valid;
   };
   const seen = new Set<Id>();
@@ -325,6 +342,7 @@ const session = Effect.gen(function* () {
       Effect.orElseSucceed(() => unavailable),
       Effect.catchDefect(() => Effect.succeed(unavailable)),
     );
+    if (reply === denied) valid = false;
     yield* send(requestId, reply, true);
     if (method === "initialize" && "result" in reply && valid)
       phase = "initializing";
