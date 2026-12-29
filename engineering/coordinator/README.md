@@ -646,7 +646,9 @@ Label admission and projection read at most 64 executions plus one overflow
 row. Restore records the digest of the closing order in the same transaction
 as its execution. A retry or backup order checks that execution and every
 retained attempt, including the original fence version and the order
-of attempts across separate approvals. A damaged order
+of attempts across separate approvals. The closing approval must cover the
+last applicable observation, refresh and reconciliation before reopening
+can proceed, even under a backup order. A damaged order
 or conflicting attempt stops reopening. Preserve both stores for independent
 reconciliation. For a journal already closed by an older writer without
 this index, the fallback reads up to 65 executions plus one overflow row.

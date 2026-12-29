@@ -738,7 +738,7 @@ function openWindow(
 const decodeRecovery = Schema.decodeUnknownOption(RecoveryReceipt, {
   onExcessProperty: "error",
 });
-function reconciliation(
+export function reconciliation(
   kv: Reader,
   target: typeof Target.Type,
   since: number,
@@ -774,7 +774,7 @@ const decodeRetainedReport = Schema.decodeUnknownOption(SignedReport, {
 
 // A refresh can only extend an already valid observation. Check both
 // decisions at their own timestamps, without reapplying today's policy.
-function observationTimes(
+export function observationTimes(
   kv: Reader,
   target: typeof Target.Type,
   since: number,

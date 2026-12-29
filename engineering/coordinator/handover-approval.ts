@@ -11,6 +11,9 @@ import {
   authorize,
   controlRecord,
   current,
+  observationTimes,
+  reconciliation,
+  unobserved,
   deny,
   type JournalWindow,
   type Session,
@@ -26,7 +29,7 @@ import {
   HandoverInstruction,
   type InspectionStore,
 } from "./handover.ts";
-import { Authority } from "./journal.ts";
+import { Authority, reconcileKey } from "./journal.ts";
 import {
   grant,
   compatibleGrants,
@@ -785,6 +788,46 @@ export function attemptOrder(
   };
 }
 
+// A later applied generation must have settled before closing the gate.
+// Use the same signed report, refresh and acknowledgement bounds as
+// inspection, without requiring legacy Pause or Activate approvals.
+export function restoreAfter(
+  kv: ReadStore,
+  target: typeof Target.Type,
+  now: number,
+) {
+  const source = kv.get("migration:source");
+  const since = kv.get("appliedAt");
+  if (
+    !Schema.is(ImportSource)(source) ||
+    source.target.scope !== target.scope ||
+    target.generation < source.target.generation
+  )
+    return;
+  if (source.target.generation === target.generation)
+    return sameTarget(source.target, target) &&
+      since === undefined &&
+      kv.get(reconcileKey(target)) === undefined &&
+      unobserved(kv, target)
+      ? 0
+      : undefined;
+  if (!Schema.is(Schema.Natural)(since) || since > now) return;
+  const acknowledged = reconciliation(kv, target, since, now);
+  return (
+    acknowledged &&
+    observationTimes(kv, target, since, acknowledged, now)?.restoreAfter
+  );
+}
+
+function reopeningSequence(kv: ReadStore, closing: Approval, now: number) {
+  const window = decisionWindow(kv, closing, now, closing);
+  const since = restoreAfter(kv, closing.order.target, now);
+  if (!window || since === undefined) return;
+  const earliest = Math.max(closing.approvedAt, since);
+  if (earliest > window.through) return;
+  return attemptOrder(kv, closing, earliest);
+}
+
 // Confirmation clears the entire attempts record, including backup orders.
 // Compare each digest's execution, attempts in write order and latest
 // approval before allowing either a renewal or a transition.
@@ -799,7 +842,8 @@ function retainedDecisions(
   const { records, closing } = history;
   const attempts = new Map<Approval["digest"], Approval[]>([[digest, []]]);
   if (closing) attempts.set(closing.digest, []);
-  const ordered = closing && attemptOrder(kv, closing, closing.approvedAt);
+  const ordered = closing && reopeningSequence(kv, closing, now);
+  if (closing && !ordered) return;
   for (const row of records) {
     // A missing latest approval may be restaged from retained evidence.
     // It never extends that attempt beyond its recorded authority.

@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 
 import {
   backup,
+  parties,
+  deliverAfterActivate,
+  restore,
   covered,
   decodeRecord,
   drill,
@@ -16,7 +19,7 @@ import {
   reopeningAttemptsKey,
   reopeningKey,
 } from "./handover-approval.ts";
-import { human as operator, scope } from "./signed-fixture.ts";
+import { human as operator, scope, observer } from "./signed-fixture.ts";
 
 test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
   "a contradictory Restore cannot be renewed or completed (%s)",
@@ -212,6 +215,64 @@ test(
         expect((yield* site.approve(other, backup)).status).toBe(409);
         expect(yield* site.snapshot).toEqual(before);
         yield* restore([first, second]);
+        expect((yield* site.submit(operator, other)).status).toBe(200);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "the Restore closing order must still cover the final observation before a backup can reopen",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { live, send } = yield* deliverAfterActivate(site, host);
+        const observedAt = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", live);
+        const store = yield* host.bucket;
+        yield* site.stageBundle(live.plan.release, site.candidate.html);
+        yield* Effect.promise(() =>
+          store.put("verified/" + live.plan.evidence, site.candidate.bytes),
+        );
+        const first = yield* site.stage(restore, parties, live);
+        expect((yield* site.approve(first)).status).toBe(200);
+        const fault = scope + "/approval-fault";
+        yield* site.put(fault, "fail-reopening");
+        expect((yield* site.submit(operator, first)).status).toBe(409);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(fault));
+        const other = yield* site.stage(restore, covered, live);
+        expect((yield* site.approve(other, backup)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const saved = yield* decodeRecord(
+          storage["handover:execution:" + first],
+        );
+        const expired = {
+          ...saved,
+          approvedAt: observedAt - 1,
+          authority: { ...saved.authority, expires: observedAt },
+        };
+        const intact = { ...storage };
+        delete intact[reopeningAttemptsKey];
+        yield* site.loadSnapshot({
+          ...intact,
+          ["handover:execution:" + first]: expired,
+          [approvalKey(saved.digest)]: expired,
+        });
+        yield* site.pinReceipt(restore, live);
+        yield* host.restart;
+        expect((yield* site.readReceipt(operator, first)).status).toBe(409);
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(operator, other)).status).toBe(409);
+        expect((yield* site.approve(other, backup)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.loadSnapshot(intact);
         expect((yield* site.submit(operator, other)).status).toBe(200);
       }),
     ),

@@ -22,6 +22,7 @@ import {
   sameDecision,
   sameOrder,
   recordExecution,
+  restoreAfter,
   orderedPolicies,
   decisionUse,
   type Decision,
@@ -915,7 +916,10 @@ export const migrate = Effect.fnUntraced(function* (
     // Fence the pilot first. A lost comparison leaves it authoritative and
     // a lost reply can resume with this exact marker after a restart.
     if (!paused) {
+      const latest = yield* readPilot(bindings.STORE);
       if (
+        latest.version !== source.version ||
+        latest.etag !== source.etag ||
         pilot.version !== source.version ||
         pilot.etag !== source.etag ||
         !sameDecision(proposed, (yield* recheck).approval)
@@ -959,7 +963,13 @@ export const migrate = Effect.fnUntraced(function* (
   // finish the conditional write, with both sides refusing new releases.
   const { approval, validNow } = yield* recheck;
   if (advancing && !sameDecision(proposed, approval)) return conflict();
+  const now = yield* Clock.currentTimeMillis;
   const response = storage.transactionSync(() => {
+    if (
+      instruction._tag === "Restore" &&
+      restoreAfter(kv, target, now) === undefined
+    )
+      return conflict();
     const latest = idlePointer(kv, scope);
     const serving = kv.get("applied");
     if (
