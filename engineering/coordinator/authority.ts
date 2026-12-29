@@ -738,7 +738,7 @@ function openWindow(
 const decodeRecovery = Schema.decodeUnknownOption(RecoveryReceipt, {
   onExcessProperty: "error",
 });
-function reconciliation(
+export function reconciliation(
   kv: Reader,
   target: typeof Target.Type,
   since: number,

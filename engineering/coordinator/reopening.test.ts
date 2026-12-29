@@ -34,6 +34,8 @@ import { OrderDigest } from "./handover-order.ts";
 import {
   Authority,
   JournalEntry,
+  RecoveryReceipt,
+  reconcileKey,
   RollbackRecoveryReceipt,
   rollbackRecoveryKey,
 } from "./journal.ts";
@@ -671,6 +673,26 @@ test(
         expect((yield* replay).status).toBe(200);
         const acknowledgedStorage = (yield* site.snapshot).storage;
         expect((yield* replay).status).toBe(200);
+        const key = reconcileKey(restored);
+        const receipt = yield* Schema.decodeUnknownEffect(RecoveryReceipt)(
+          acknowledgedStorage[key],
+        );
+        for (const invalid of [
+          { ...receipt, acknowledgedAt: acknowledged - 1 },
+          {
+            ...receipt,
+            authority: {
+              ...receipt.authority,
+              expires: receipt.acknowledgedAt,
+            },
+          },
+          { ...receipt, acknowledgedAt: receipt.authority.expires - 1 },
+        ]) {
+          yield* site.loadSnapshot({ ...acknowledgedStorage, [key]: invalid });
+          const before = yield* site.snapshot;
+          expect((yield* replay).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
         yield* site.loadSnapshot({
           ...acknowledgedStorage,
           [recoveryKey]: conflict,

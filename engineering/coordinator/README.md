@@ -627,6 +627,10 @@ checks for the observed phase and stop on any disagreement.
 - With the coordinator active, require
   `importedOperations(frozenStore(rows), scope)` to resolve on the proposed
   snapshot. Verify every expected reservation and the proposed recovery ID.
+  On a frozen copy check `inspectTransfer` in Restore mode and
+  `orderedPolicies` against the proposed approval and actual current rules.
+  Record whether the current phase allows Restore and what is needed
+  before closing. Rehearse a retry under a backup order as well.
   Follow the conversion procedure below for long histories.
 - After Restore, keep coordinator writes disabled. Check the Restore and
   reopening records and verify the serving target and pilot ownership.
@@ -670,7 +674,7 @@ This limit applies to completed as well as interrupted older Restores.
 Beyond it, receipt replay and renewal refuse. Reconcile independently
 before upgrading.
 Before installation,
-measure Restore with the longest expected histories and attempts and Deliver with
+measure the first Restore and retries with the longest expected histories and attempts and Deliver with
 the largest supported bundles against the host time limit.
 Signed receipt inspection keeps its 64-execution limit even after conversion.
 A remaining reservation header or boundary proves the history exceeded the

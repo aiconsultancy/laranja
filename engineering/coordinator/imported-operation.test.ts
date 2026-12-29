@@ -485,6 +485,21 @@ test(
         const key = "handover:execution:" + pin;
         yield* site.loadSnapshot({ ...rows, [key]: staged });
         expect((yield* request()).status).toBe(409);
+        // A replaced Import can be the only execution still naming an
+        // earlier operation. Its retained approval must corroborate it.
+        yield* site.loadSnapshot({
+          ...snapshot.storage,
+          [key]: {
+            ...staged,
+            order: {
+              ...staged.order,
+              target: { ...staged.order.target, operation: "substituted" },
+            },
+          },
+        });
+        const untouched = yield* site.snapshot;
+        expect((yield* request(site.earlier.operation)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(untouched);
         for (const invalid of [
           {},
           { ...staged, digest: "0".repeat(64) },

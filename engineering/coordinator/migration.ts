@@ -178,6 +178,7 @@ function executedStages(
   scope: typeof Scope.Type,
   source: typeof Source.Type,
   phase: Scan,
+  now: number,
   proposed?: typeof HandoverApproval.Type,
 ) {
   const limit = executionLimits[phase];
@@ -186,7 +187,7 @@ function executedStages(
   let count = 0;
   let renewal = false;
   for (const step of handoverExecutions(kv, scope, limit)) {
-    if (!step) return;
+    if (!step || !decisionWindow(kv, step, now, step)) return;
     count++;
     if (proposed && step.digest === proposed.digest) {
       if (
@@ -219,12 +220,13 @@ function stagingLabels(
   scope: typeof Scope.Type,
   source: typeof Source.Type,
   phase: Scan,
+  now: number,
   proposed?: typeof HandoverApproval.Type,
 ) {
   if (source.target.scope !== scope) return;
   const legacy = legacySource(kv);
   if (legacy === undefined) return;
-  const stages = executedStages(kv, scope, source, phase, proposed);
+  const stages = executedStages(kv, scope, source, phase, now, proposed);
   if (!stages) return;
   let preserve: typeof Source.Type | undefined;
   if (proposed) {
@@ -358,6 +360,9 @@ export function legacyImportSnapshot(
 export function importedOperations(
   kv: InspectionStore,
   scope: typeof Scope.Type,
+  // Frozen label lookups can check consistency alone. Live callers
+  // also reject any retained approval from the future.
+  now = Number.MAX_SAFE_INTEGER,
 ) {
   if (kv.get(backup) === undefined)
     return currentHandover(kv) === null &&
@@ -371,7 +376,7 @@ export function importedOperations(
   if (saved === undefined)
     return hasReservations(kv)
       ? undefined
-      : stagingLabels(kv, scope, binding.source, "Active")?.labels;
+      : stagingLabels(kv, scope, binding.source, "Active", now)?.labels;
   const index = Option.getOrUndefined(header(saved));
   if (!index || !sameBinding(index.binding, binding)) return;
   return {
@@ -644,7 +649,14 @@ export const migrate = Effect.fnUntraced(function* (
     // fresh approval can replace it until its exact version has been fenced.
     const staged = readSource(kv);
     if (!staged || !sameSource(staged, source)) {
-      const history = stagingLabels(kv, scope, source, "Pause", approval);
+      const history = stagingLabels(
+        kv,
+        scope,
+        source,
+        "Pause",
+        yield* Clock.currentTimeMillis,
+        approval,
+      );
       if (!history) return conflict();
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;

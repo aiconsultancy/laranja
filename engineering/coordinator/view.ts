@@ -367,7 +367,7 @@ const options = Effect.fnUntraced(function* (
         blocker:
           "Coordinator storage is not empty. Reconcile it before the first Request.",
       };
-    const occupied = importedOperations(kv, scope);
+    const occupied = importedOperations(kv, scope, now);
     if (!occupied) return { offers, evidence, blocker: unverifiedLabels };
     let blocker: string | undefined;
     const next = (plan: Delivery["plan"]) => {
@@ -407,7 +407,7 @@ const options = Effect.fnUntraced(function* (
   const applied = inFlight(state) && sameApplied(host, state);
   const taken = applied
     ? false
-    : importedOperations(kv, scope)?.has(target.operation);
+    : importedOperations(kv, scope, now)?.has(target.operation);
   if (inFlight(state)) {
     if (
       state.executor === principal &&
@@ -510,7 +510,7 @@ const project = Effect.fnUntraced(function* (host: Host) {
       ...(delegator ? { delegator } : {}),
       generation,
     }));
-  const observed = yield* health(host, who, target).pipe(
+  const sample = yield* health(host, who, target).pipe(
     Effect.orElseSucceed(() => undefined),
   );
   const platform = yield* platformProjection(host.ctx, host.bindings);
@@ -519,6 +519,12 @@ const project = Effect.fnUntraced(function* (host: Host) {
   const { available, at } = yield* who.recheck(
     proposed.length ? writerAvailable(host, scope) : undefined,
   );
+  const observed =
+    target &&
+    sample &&
+    signedObservation(host.ctx.storage.kv, who.rules, target, sample, at)
+      ? sample
+      : undefined;
   const blocker = available ? issue : writerUnavailable;
   const offers = available
     ? proposed.filter((offer) => offer.validAt(at)).map((offer) => offer.intent)

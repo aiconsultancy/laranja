@@ -4,7 +4,13 @@ import type {
 } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { authorityTime, current, deny, type Session } from "./authority.ts";
+import {
+  authorityTime,
+  current,
+  deny,
+  reconciliation,
+  type Session,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
 import {
@@ -22,7 +28,6 @@ const sameTarget = Schema.toEquivalence(Target);
 const strict = { onExcessProperty: "error" } as const;
 const readApplied = Schema.decodeUnknownOption(Schema.NullOr(Target), strict);
 const readPending = Schema.decodeUnknownOption(Target, strict);
-const readReceipt = Schema.decodeUnknownOption(RecoveryReceipt, strict);
 
 function acknowledgement(kv: SyncKvStorage, target: typeof Target.Type) {
   const applied = readApplied(kv.get("applied"));
@@ -90,20 +95,18 @@ export const reconcile = Effect.fnUntraced(function* (
   )
     return deny(409);
   const key = reconcileKey(target);
+  const clock = yield* Clock.Clock;
+  const before = clock.currentTimeMillisUnsafe();
   const saved = kv.get(key);
   if (saved !== undefined) {
-    const receipt = readReceipt(saved);
     if (
       !ack.applied ||
       !matchesRollbackClaim(kv, target, recovery, ack.since) ||
-      Option.isNone(receipt) ||
-      !sameTarget(receipt.value.target, target)
+      !reconciliation(kv, target, ack.since, before)
     )
       return deny(409);
   }
 
-  const clock = yield* Clock.Clock;
-  const before = clock.currentTimeMillisUnsafe();
   if (!(yield* confirmed(bindings, target))) return deny(409);
   const checked = yield* current(bindings.CONTROL, session, {
     writer: checkWriter(kv, bindings, request, scope),
