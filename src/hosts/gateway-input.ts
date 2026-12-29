@@ -65,7 +65,7 @@ export const commandBody = Effect.fn("gateway.commandBody")(function* (
 
 // Limit cancellation to pre-dispatch work. Joining the losing fiber keeps
 // cleanup inside the request without interrupting an unrelated write.
-function beforeDispatch<A, E, R>(
+export function beforeDispatch<A, E, R>(
   request: Request,
   pending: Effect.Effect<A, E, R>,
 ) {

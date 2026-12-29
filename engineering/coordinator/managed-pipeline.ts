@@ -81,6 +81,10 @@ export function consistentPipeline({
 }: typeof PipelineBinding.Type) {
   return (
     validRegistration(setup.registration) &&
+    setup.discovery.base === destination.pin.base &&
+    setup.discovery.head === destination.pin.revision &&
+    setup.catalog.head === destination.pin.revision &&
+    setup.catalog.root === destination.pin.root &&
     setup.installationId === destination.installationId &&
     setup.serviceId === destination.serviceId &&
     samePin(setup.registration.pin, destination.pin) &&

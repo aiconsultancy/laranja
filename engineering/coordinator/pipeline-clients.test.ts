@@ -390,6 +390,21 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(reader, rpc, other)).toMatchObject({
       error: { code: -32003 },
     });
+    const inconsistent = gateway(
+      trackedAccess,
+      undefined,
+      pipelineReader(db, {
+        ...host,
+        current: () => ({
+          ...binding,
+          setup: {
+            ...binding.setup,
+            discovery: { ...binding.setup.discovery, base: "f".repeat(40) },
+          },
+        }),
+      }),
+    );
+    expect(yield* tools(inconsistent)).not.toContain(name);
     let inspected = false;
     const unrelated = gateway(trackedAccess, undefined, () => {
       inspected = true;

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Clock, Duration } from "effect";
+import { Effect, Clock, Duration, Deferred } from "effect";
 
 import { gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
@@ -112,6 +112,8 @@ test.each([
     const env = site().env;
     let posted = false;
     if (mode === "already aborted") controller.abort();
+    let original: Request | undefined;
+    let cloned = false;
     let verified = false;
     let delayed = false;
     const gate = gatewayHandler(() =>
@@ -139,14 +141,21 @@ test.each([
         }),
         post: (input) => {
           posted = true;
+          original = input;
+          expect(input.body).not.toBeNull();
+          const substitute = () => {
+            const copy = input.clone();
+            cloned = true;
+            return copy;
+          };
           if (mode.startsWith("sync clone")) {
-            const clone = input.clone();
+            const clone = substitute();
             if (mode === "sync clone abort") controller.abort();
             else delayed = true;
             return gate(clone, env);
           }
           return Effect.suspend(() => {
-            if (mode === "clone") return gate(input.clone(), env);
+            if (mode === "clone") return gate(substitute(), env);
             if (mode === "abort") controller.abort();
             else delayed = true;
             return gate(input, env);
@@ -159,6 +168,48 @@ test.each([
         .phase,
     ).toBe("access");
     expect(verified).toBe(false);
+    expect(cloned).toBe(false);
+    if (original) expect(original.bodyUsed).toBe(true);
     expect(posted).toBe(mode !== "already aborted");
+  }).pipe(Effect.scoped, Effect.runPromise);
+});
+
+test("an operator disconnect joins the stalled post before gateway admission", () => {
+  const controller = new AbortController();
+  return Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    let joined = false;
+    const deadline = (yield* Clock.monotonicTimeNanos) + 60_000_000_000n;
+    const read = projectCommand(["pipeline", "get", "--json"], {
+      pipeline: {
+        identity: () => ({
+          origin,
+          assertion: "local",
+          signal: controller.signal,
+        }),
+        deadline: PipelineDeadline.make(deadline),
+        post: () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(
+              Effect.delay(
+                Effect.sync(() => {
+                  joined = true;
+                }),
+                "15 millis",
+              ),
+            ),
+          ),
+      },
+    });
+    yield* Deferred.await(started).pipe(
+      Effect.andThen(Effect.sync(() => controller.abort())),
+      Effect.forkChild,
+    );
+    expect(
+      (yield* Effect.flip(read.pipe(Effect.timeout("1 second"))))._tag,
+    ).toBe("PlanError");
+    expect(controller.signal.aborted).toBe(true);
+    expect(joined).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise);
 });

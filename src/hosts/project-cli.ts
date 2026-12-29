@@ -2,7 +2,7 @@ import { Clock, Console, Duration, Effect, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
-import { releaseUnread } from "./gateway-input.ts";
+import { beforeDispatch, releaseUnread } from "./gateway-input.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
 import {
@@ -106,6 +106,14 @@ export const PipelineDeadline = Schema.BigInt.check(
   Schema.isGreaterThanBigInt(0n),
 ).pipe(Schema.brand("PipelineDeadline"));
 
+// Single-use transport. Refuse even a synchronous clone before it
+// can create a second branch outside the CLI's cancellation scope.
+class PipelineRequest extends Request {
+  override clone(): never {
+    throw PlanError.make({ phase: "access" });
+  }
+}
+
 type Operator = {
   readonly pipeline: {
     readonly deadline: typeof PipelineDeadline.Type;
@@ -173,7 +181,7 @@ const readPipeline = Effect.fnUntraced(function* (
         // Keep the entire query in CLI-owned memory. An operator never
         // supplies a streaming request or controls the operation body.
         return Effect.succeed(
-          new Request(origin + "/p/project", {
+          new PipelineRequest(origin + "/p/project", {
             method: "POST",
             body,
             headers: {
@@ -215,7 +223,8 @@ const readPipeline = Effect.fnUntraced(function* (
           if (!bound(input)) return Effect.fail(denied());
           const post = operator.pipeline.post(input);
           if (!bound(input)) return Effect.fail(denied());
-          return post.pipe(
+          return beforeDispatch(input, post).pipe(
+            Effect.mapError(denied),
             Effect.provideService(PipelineHandoff, {
               // A substituted request can tee the original body. Neither
               // cancellation can settle until both readers are released.
