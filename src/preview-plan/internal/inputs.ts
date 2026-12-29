@@ -33,7 +33,7 @@ function identity({ source }: Pick<Contribution, "source">) {
   return [source.provider, source.connectionId, source.repositoryId].join("/");
 }
 
-function validate({ pin, contributions }: typeof Inputs.Type) {
+export function validRegistration({ pin, contributions }: typeof Inputs.Type) {
   if (!pin.source || !sameScope(pin.scope, pin.source.scope)) return false;
   const seen = new Set<string>();
   let primary = false;
@@ -91,7 +91,7 @@ export const planInputs = Effect.fn("preview-plan.inputs")(function* (
   const inputs = yield* Schema.decodeUnknownEffect(Inputs)(registration, {
     onExcessProperty: "error",
   }).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
-  if (!validate(inputs)) return yield* refused();
+  if (!validRegistration(inputs)) return yield* refused();
   const contributions = yield* Effect.forEach(
     inputs.contributions,
     Effect.fnUntraced(function* (input) {
