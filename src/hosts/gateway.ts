@@ -913,7 +913,7 @@ export function gatewayHandler(
         path === "/p/mcp"
           ? mcpRequest(request, env, actor, environment, local)
           : projectRoute(path, request, local.project, local.current);
-      return yield* local.deliver(response);
+      return yield* local.prepare(response);
     }
     if (path === "/p/" && request.method === "POST")
       return yield* submitSite(request, env, actor, environment);
@@ -957,12 +957,10 @@ export function gatewayHandler(
         "/p/identity",
         "/p/receipts",
       ].includes(path)
-    )
-      return yield* workspace(request, env, path).pipe(
-        Effect.ensuring(
-          scopedInput(path) ? releaseUnread(request) : Effect.void,
-        ),
-      );
+    ) {
+      const cleanup = scopedInput(path) ? releaseUnread(request) : Effect.void;
+      return yield* Effect.ensuring(workspace(request, env, path), cleanup);
+    }
     if (request.method === "GET") {
       const target = route(path);
       if (!target) return error(404);
@@ -986,6 +984,7 @@ export function gatewayHandler(
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
       ),
+      Effect.map((ready) => (typeof ready === "function" ? ready() : ready)),
     );
 }
 

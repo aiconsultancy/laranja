@@ -8,6 +8,10 @@ import {
   PipelineDeadline,
   projectCommand,
 } from "../../src/hosts/project-cli.ts";
+import {
+  ConfigPlanInput,
+  projectConfig,
+} from "../../src/hosts/project-config.ts";
 import { PipelineHandoff } from "../../src/hosts/project-operations.ts";
 import { verificationClock } from "../../src/hosts/verification-clock.ts";
 import {
@@ -618,5 +622,178 @@ test.each(["logger", "grant", "control"])(
       expect(lines).toHaveLength(mode === "control" ? 1 : 0);
       expect(result._tag).toBe(mode === "control" ? "Success" : "Failure");
     }).pipe(Effect.runPromise);
+  },
+);
+
+// releaseUnread inspects bodyUsed after the route has encoded its reply.
+// Keep the real request and body, advancing authority only at that boundary.
+function atCleanup(input: Request, change: () => void) {
+  Object.defineProperty(input, "bodyUsed", {
+    get(): unknown {
+      const used: unknown = Reflect.get(Request.prototype, "bodyUsed", input);
+      if (used) change();
+      return used;
+    },
+  });
+  return input;
+}
+
+test.each([
+  ["cli", "expiry"],
+  ["cli", "deadline"],
+  ["cli", "grant"],
+  ["cli", "disconnect"],
+  ["mcp", "expiry"],
+  ["mcp", "grant"],
+  ["mcp", "disconnect"],
+  ["discovery", "expiry"],
+  ["no selection", "expiry"],
+  ["no scope", "expiry"],
+] as const)(
+  "the %s response is withheld on %s in request cleanup",
+  (route, reason) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, reader, host, now, users } = yield* fixture;
+      const { env } = site();
+      if (route !== "no scope")
+        env.ACCESS_POLICY = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(binding.policy);
+      const source = yield* Clock.Clock;
+      let cleaned = false;
+      const cleanup = () => {
+        cleaned = true;
+        if (reason === "disconnect") controller.abort();
+      };
+      const wall = () =>
+        (now + (cleaned && reason === "expiry" ? 60 : 0)) * 1000;
+      const clock: Clock.Clock = {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        currentTimeMillis: Effect.sync(wall),
+        currentTimeMillisUnsafe: wall,
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () =>
+          cleaned && reason === "deadline" ? 60_000_000_000n : 0n,
+        sleep: (duration) => source.sleep(duration),
+      };
+      const handle = gatewayHandler(
+        trackedAccess,
+        undefined,
+        pipelineReader(db, {
+          ...host,
+          current: () => (route === "no selection" ? undefined : binding),
+          permitted: (...args) =>
+            !(cleaned && reason === "grant") && host.permitted(...args),
+        }),
+      );
+      const responses: Response[] = [];
+      const post = (input: Request) =>
+        handle(atCleanup(input, cleanup), env).pipe(
+          Effect.tap((response) =>
+            Effect.sync(() => {
+              responses.push(response);
+            }),
+          ),
+          Effect.provideService(Clock.Clock, clock),
+          // Observe the actual gateway reply even when the CLI disconnects.
+          Effect.uninterruptible,
+        );
+      if (route === "cli") {
+        const cli = projectCommand(["pipeline", "get", "--json"], {
+          pipeline: {
+            deadline: PipelineDeadline.make(60_000_000_000n),
+            identity: () => ({
+              origin,
+              assertion: reader,
+              signal: controller.signal,
+            }),
+            post,
+          },
+        });
+        expect(
+          (yield* Effect.flip(
+            cli.pipe(Effect.provideService(Clock.Clock, clock)),
+          )).phase,
+        ).toBe("access");
+      } else {
+        yield* post(
+          new Request(origin + "/p/mcp", {
+            method: "POST",
+            headers: {
+              "Cf-Access-Jwt-Assertion": reader,
+              "Content-Type": "application/json",
+            },
+            signal: controller.signal,
+            body:
+              route === "mcp"
+                ? '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pipeline","arguments":{}}}'
+                : '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+          }),
+        );
+      }
+      expect(cleaned).toBe(true);
+      expect(users).toHaveLength(route === "cli" || route === "mcp" ? 1 : 0);
+      expect(responses).toHaveLength(1);
+      expect(responses[0]?.status).toBe(403);
+      expect(responses[0]?.body).toBeNull();
+      expect(responses[0]?.headers.get("Cache-Control")).toBe("no-store");
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);
+
+test.each(["project", "mcp"])(
+  "disconnect during %s cleanup preserves a completed settings write",
+  (route) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, host, signed } = yield* fixture;
+      const { env } = site();
+      env.ACCESS_POLICY = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(binding.policy);
+      const owner = yield* signed("owner");
+      const actor = yield* trackedAccess(env.ACCESS_POLICY, request(owner));
+      const config = projectConfig(env.STORE, actor);
+      const { apply } = yield* config.plan(
+        yield* Schema.decodeEffect(ConfigPlanInput)({
+          expected: 0,
+          guidance: "Review",
+          warningHours: 3,
+        }),
+      );
+      const params = { name: "apply_project_config", arguments: apply };
+      const body = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(
+        route === "mcp"
+          ? { jsonrpc: "2.0", id: 1, method: "tools/call", params }
+          : params,
+      );
+      const input = new Request(origin + "/p/" + route, {
+        method: "POST",
+        body,
+        signal: controller.signal,
+        headers: {
+          "Cf-Access-Jwt-Assertion": owner,
+          "X-Laranja-Command": "1",
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+        },
+      });
+      const handle = gatewayHandler(
+        trackedAccess,
+        undefined,
+        pipelineReader(db, host),
+      );
+      const response = yield* handle(
+        atCleanup(input, () => controller.abort()),
+        env,
+      );
+      expect(controller.signal.aborted).toBe(true);
+      expect(response.status).toBe(200);
+      expect(Number((yield* config.get({})).revision)).toBe(1);
+    }).pipe(Effect.scoped, Effect.runPromise);
   },
 );

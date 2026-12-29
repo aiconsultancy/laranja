@@ -43,6 +43,7 @@ const headers = {
 const error = (status: number) => new Response(null, { status, headers });
 const redirect = (Location: string) =>
   new Response(null, { status: 303, headers: { ...headers, Location } });
+// Workspace paths. The gateway dispatches MCP separately from projectRoute.
 export const projectPaths = [
   "/p/mcp",
   "/p/project",
@@ -93,7 +94,7 @@ export type PipelineReader = (
   | undefined;
 
 // Delay private binding access until tool discovery or this read. The
-// final check runs after the project or MCP response has been encoded.
+// final check runs after encoding and request cleanup, just before delivery.
 const historyFor = Schema.toEquivalence(ManagedTestHistory.fields.scope);
 export function withPipeline(
   base: DashboardSession,
@@ -117,7 +118,9 @@ export function withPipeline(
   let requested = false;
   let failed = false;
   let refused = false;
-  const unchanged = () => {
+  const unchanged = (stage?: "discovery") => {
+    // Even an unscoped tool list needs a final signed session check.
+    if (stage === "discovery") requested = true;
     if (refused || !verification) return false;
     try {
       const changed =
@@ -207,10 +210,10 @@ export function withPipeline(
       preview && verification
         ? { ...base, pipeline, dispatchCurrent: unchanged }
         : base,
-    deliver: <E>(response: Effect.Effect<Response, E>) =>
-      Effect.mapBoth(response, {
-        onSuccess: handoff,
-        onFailure: (failure) =>
+    prepare: <E>(response: Effect.Effect<Response, E>) =>
+      Effect.match(response, {
+        onSuccess: (encoded) => () => handoff(encoded),
+        onFailure: (failure) => () =>
           handoff(failure instanceof Response ? failure : error(503)),
       }),
   };

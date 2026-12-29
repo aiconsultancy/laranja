@@ -451,8 +451,9 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
 const permitted = (current?: () => boolean) =>
   current === undefined || current();
 
-const finishDiscovery = (response: Response, current?: () => boolean) =>
-  permitted(current) ? response : reject(403);
+type SessionCheck = (stage?: "discovery") => boolean;
+const finishDiscovery = (response: Response, current?: SessionCheck) =>
+  current && !current("discovery") ? reject(403) : response;
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
@@ -463,7 +464,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
     change?: ChangeCall,
     release?: ApplicationRelease,
     project?: ProjectSession,
-    local?: (() => boolean) | undefined,
+    local?: SessionCheck | undefined,
   ]
 ) {
   const endpoint = new URL(request.url);
