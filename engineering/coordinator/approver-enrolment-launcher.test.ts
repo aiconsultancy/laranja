@@ -1,0 +1,120 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+import { Effect } from "effect";
+
+import {
+  fresh,
+  readReady,
+} from "../../tests/provision-installation-fixture.ts";
+import { InstallationJournal } from "../../tests/provision-journal.ts";
+import { handoff, retained } from "../../tests/provision-owner-fixture.ts";
+import {
+  beginEnrolment,
+  setup,
+  superviseChild,
+} from "./approver-enrolment-fixture.ts";
+
+// Model a serial reopen by the launcher without changing the working
+// directory across any asynchronous boundary.
+function reopenLauncher(root: string, permit?: string) {
+  const prior = process.cwd();
+  try {
+    process.chdir(root);
+    return InstallationJournal.forLauncher(permit);
+  } finally {
+    process.chdir(prior);
+  }
+}
+
+test("the transferred launcher permit admits one connection only", () => {
+  using db = fresh();
+  using held = db.transfer();
+  held.launch((root, permit) => {
+    expect(() => held.attach()).toThrow("operator journal in use");
+    {
+      using issued = reopenLauncher(root, permit);
+      expect(issued.admitted()).toBe(true);
+      expect(() => issued.reopen()).toThrow();
+    }
+    using replay = reopenLauncher(root, permit);
+    expect(replay.admitted()).toBe(false);
+    expect(() => readReady(replay)).toThrow();
+  });
+});
+
+test.each(["removed", "surviving"])(
+  "a thrown launch withdraws admission without a child result (%s marker)",
+  (state) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        const root = dirname(custody.filename);
+        const marker = join(root, "admitted");
+        if (state === "surviving") {
+          rmSync(marker);
+          mkdirSync(marker);
+        }
+        expect(() => custody.launch("launch failure")).toThrow();
+        expect(existsSync(marker)).toBe(state === "surviving");
+        expect(() => custody.launch("committed")).toThrow();
+        expect(() => custody.reconcile()).toThrow();
+        {
+          using serial = reopenLauncher(root);
+          expect(serial.admitted()).toBe(false);
+          expect(() => readReady(serial)).toThrow();
+        }
+        using current = custody.attach();
+        expect(current.admitted()).toBe(false);
+        expect(() => readReady(current)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each(["active", "withdrawn"])(
+  "a launcher reopen cannot borrow supervisor evidence (%s)",
+  (state) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        expect(custody.launch("committed")).toEqual({
+          signal: "SIGKILL",
+          reached: true,
+        });
+        expect(custody.reconcile()).toBe("committed");
+        const root = dirname(custody.filename);
+        if (state === "withdrawn") {
+          using db = custody.attach();
+          const marker = join(root, "admitted");
+          rmSync(marker);
+          mkdirSync(marker);
+          expect(() => db.retire()).toThrow();
+        }
+        {
+          using serial = reopenLauncher(root);
+          expect(serial.admitted()).toBe(false);
+          expect(() => readReady(serial)).toThrow();
+          expect(() =>
+            serial.run("UPDATE dispatch_ready SET ready=ready"),
+          ).toThrow();
+          const { receipts } = yield* handoff(serial, original);
+          const result = yield* Effect.exit(custody.resume(serial, receipts));
+          expect(result._tag).toBe("Failure");
+          const bootstrap = yield* Effect.exit(
+            beginEnrolment(serial, records, receipts),
+          );
+          expect(bootstrap._tag).toBe("Failure");
+        }
+        using current = custody.attach();
+        expect(current.admitted()).toBe(state === "active");
+        if (state === "withdrawn") expect(() => readReady(current)).toThrow();
+        else retained(readReady(current), original);
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);

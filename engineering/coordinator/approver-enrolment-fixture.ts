@@ -106,6 +106,31 @@ export function readCommit(
   return frame.data;
 }
 
+function compareSlot(
+  db: Database,
+  snapshot: typeof Snapshot.Type,
+  original: typeof Snapshot.Type,
+  scope: typeof Scope.Type,
+  expected: string | undefined,
+): typeof EnrolmentReceipt.Type | null {
+  retained(snapshot, original);
+  const data = enrolmentSlot(db);
+  ok(data === expected);
+  if (data === undefined) return null;
+  const receipt = Option.getOrThrow(decode(data));
+  const { invitation } = snapshot.control;
+  ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
+  ok(
+    isDeepStrictEqual(
+      receipt.nomination.owner,
+      original.control.invitation?.record,
+    ),
+  );
+  strictEqual(receipt.nomination.scope, scope);
+  strictEqual(data, Option.getOrThrow(encode(receipt)));
+  return receipt;
+}
+
 function readSlot(
   db: Database,
   original: typeof Snapshot.Type,
@@ -114,22 +139,7 @@ function readSlot(
 ): typeof EnrolmentReceipt.Type | null {
   let found: typeof EnrolmentReceipt.Type | null = null;
   readReady(db, (snapshot) => {
-    retained(snapshot, original);
-    const data = enrolmentSlot(db);
-    ok(data === expected);
-    if (data === undefined) return;
-    const receipt = Option.getOrThrow(decode(data));
-    const { invitation } = snapshot.control;
-    ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
-    ok(
-      isDeepStrictEqual(
-        receipt.nomination.owner,
-        original.control.invitation?.record,
-      ),
-    );
-    strictEqual(receipt.nomination.scope, scope);
-    strictEqual(data, Option.getOrThrow(encode(receipt)));
-    found = receipt;
+    found = compareSlot(db, snapshot, original, scope, expected);
   });
   return found;
 }
@@ -194,7 +204,9 @@ export function superviseChild(
   const held = seed.transfer();
   let child: ReturnType<typeof launchChild> | undefined;
   let phase: "initial" | "pending" | "compared" = "initial";
-  let wire: string | undefined;
+  let transfer:
+    | (ReturnType<typeof readBaseline> & { wire: string })
+    | undefined;
   return {
     get filename() {
       using db = held.attach();
@@ -218,15 +230,14 @@ export function superviseChild(
       ok(phase === "pending" && current);
       using db = held.attach();
       try {
-        wire = Option.getOrUndefined(
+        transfer = Option.getOrUndefined(
           inspect(db, () => {
             const observed = current.inspect(fault);
-            readBaseline(db, records, observed);
-            return observed;
+            return { ...readBaseline(db, records, observed), wire: observed };
           }),
         );
-        if (wire === undefined) return "withdrawn";
-        if (wire !== "") return "committed";
+        if (!transfer) return "withdrawn";
+        if (transfer.data !== undefined) return "committed";
         // Never issue an empty-baseline host after a loss. The readiness
         // bit can be restored independently of the lost clock sample.
         db.retire();
@@ -239,16 +250,31 @@ export function superviseChild(
     resume: (db: Database, receipts: Receipts) =>
       Effect.suspend(() => {
         ok(held.owns(db));
-        return openEnrolment(db, structuredClone(records), receipts, wire);
+        return openEnrolment(
+          db,
+          structuredClone(records),
+          receipts,
+          transfer?.wire,
+        );
       }),
     attach() {
       if (phase !== "compared") throw new Error("unresolved child transfer");
-      const db = held.attach();
-      if (!held.owns(db)) return db; // Already withdrawn, diagnostics only.
-      const checked = inspect(db, () => {
-        ok(wire !== undefined);
-        readBaseline(db, records, wire);
+      const confirmed = transfer;
+      const db = held.attach((journal, snapshot) => {
+        ok(
+          confirmed?.data &&
+            isDeepStrictEqual(journalIdentity(journal), records.journal),
+        );
+        compareSlot(
+          journal,
+          snapshot,
+          records.original,
+          confirmed.scope,
+          confirmed.data,
+        );
       });
+      if (!held.owns(db)) return db; // Already withdrawn, diagnostics only.
+      const checked = inspect(db, () => readReady(db));
       // A refused inspection closed and retired the previous connection.
       return Option.isSome(checked) ? db : held.attach();
     },

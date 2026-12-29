@@ -22,7 +22,7 @@ import {
   target,
   reader,
 } from "./installation-fixture.ts";
-import { InstallationJournal } from "./provision-journal.ts";
+import { InstallationJournal, Snapshot } from "./provision-journal.ts";
 
 export const initialFor = Effect.fnUntraced(function* (release: typeof pin) {
   const inspected = yield* inspectInstallation(target).pipe(
@@ -33,10 +33,7 @@ export const initialFor = Effect.fnUntraced(function* (release: typeof pin) {
   return inspected.plan;
 });
 export const initial = initialFor(pin);
-export const Snapshot = Schema.Struct({
-  inventory: InstallationEvidence,
-  control: ProvisioningState,
-});
+export { Snapshot };
 const decode = Schema.decodeOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -330,6 +327,7 @@ export function readReady(
     // A committed contradiction with the retained receipt must stay blocked
     // even if a later read appears consistent again.
     try {
+      db.compare(snapshot);
       validateRead?.(snapshot);
     } catch (error) {
       quarantine(db);

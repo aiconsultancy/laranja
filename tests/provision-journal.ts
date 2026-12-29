@@ -10,6 +10,16 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
+import { Schema } from "effect";
+
+import { InstallationEvidence } from "../src/hosts/installation.ts";
+import { ProvisioningState } from "../src/hosts/provision-installation.ts";
+
+export const Snapshot = Schema.Struct({
+  inventory: InstallationEvidence,
+  control: ProvisioningState,
+});
+
 const transferred = "retained";
 const serial = "laranja-provision-";
 
@@ -19,6 +29,10 @@ type Supervisor = {
   readonly admission: { retired: boolean };
   readonly release?: () => void;
   readonly singleUse?: boolean;
+  readonly compare?: (
+    db: InstallationJournal,
+    snapshot: typeof Snapshot.Type,
+  ) => void;
 };
 
 // A private temporary directory models the separately trusted supervisor.
@@ -31,10 +45,12 @@ export class InstallationJournal extends Database {
   private pending = 0;
   private constructor(supervisor: Supervisor, owner: boolean) {
     const { root } = supervisor;
-    super(join(root, "installation.sqlite"), {
-      readwrite: true,
-      create: owner,
-    });
+    super(
+      join(root, "installation.sqlite"),
+      supervisor.singleUse && supervisor.admission.retired
+        ? { readonly: true }
+        : { readwrite: true, create: owner },
+    );
     this.supervisor = supervisor;
     this.owner = owner;
     this.marker = join(root, "admitted");
@@ -75,7 +91,10 @@ export class InstallationJournal extends Database {
         root,
         admission,
         singleUse,
-        removeAdmission: (path) => rmSync(path, { force: true }),
+        // A permitless diagnostic open has no authority over the marker.
+        removeAdmission: admission.retired
+          ? () => undefined
+          : (path) => rmSync(path, { force: true }),
       },
       false,
     );
@@ -129,13 +148,14 @@ export class InstallationJournal extends Database {
       owns(connection: InstallationJournal) {
         return !admission.retired && active === connection;
       },
-      attach() {
+      attach(compare?: Supervisor["compare"]) {
         if (active || launch === "running")
           throw new Error("operator journal in use");
         const supervisor: Supervisor = {
           root,
           admission,
           removeAdmission,
+          ...(compare && { compare }),
           release() {
             if (active?.supervisor === supervisor) active = undefined;
           },
@@ -165,6 +185,23 @@ export class InstallationJournal extends Database {
   get requiresComparison() {
     return this.supervisor.release !== undefined;
   }
+  compare(snapshot: typeof Snapshot.Type) {
+    this.supervisor.compare?.(this, snapshot);
+  }
+  private withdrawAttachment() {
+    if (
+      !this.requiresComparison ||
+      this.closed ||
+      this.supervisor.admission.retired
+    )
+      return;
+    this.supervisor.admission.retired = true;
+    try {
+      this.supervisor.removeAdmission(this.marker);
+    } catch {
+      // The surviving supervisor refuses even when no disk trace is possible.
+    }
+  }
   admitted() {
     if (
       this.supervisor.admission.retired ||
@@ -174,7 +211,7 @@ export class InstallationJournal extends Database {
     if (existsSync(this.marker)) return true;
     // A missing marker on the live attachment is a withdrawal, even for
     // an ordinary read. Restoring the file cannot reverse that observation.
-    if (this.requiresComparison) this.supervisor.admission.retired = true;
+    this.withdrawAttachment();
     return false;
   }
   // Hold through the operator's entire attempt, including the interval
@@ -193,7 +230,7 @@ export class InstallationJournal extends Database {
     try {
       return read();
     } catch (error) {
-      if (!this.closed) this.supervisor.admission.retired = true;
+      this.withdrawAttachment();
       throw error;
     } finally {
       release();
@@ -201,7 +238,8 @@ export class InstallationJournal extends Database {
   }
   retire() {
     // Never let an expired attachment retire a live successor.
-    if (this.requiresComparison && this.closed) return;
+    if ((this.requiresComparison || this.supervisor.singleUse) && this.closed)
+      return;
     // All connections share the refusal even if file removal throws.
     this.supervisor.admission.retired = true;
     try {
@@ -211,8 +249,7 @@ export class InstallationJournal extends Database {
     }
   }
   override close(throwOnError?: boolean) {
-    if (!this.closed && this.requiresComparison && this.pending > 0)
-      this.supervisor.admission.retired = true;
+    if (this.pending > 0) this.withdrawAttachment();
     super.close(throwOnError);
     this.closed = true;
     this.supervisor.release?.();

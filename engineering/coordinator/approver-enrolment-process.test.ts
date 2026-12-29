@@ -20,7 +20,6 @@ import {
   readReady,
   save,
 } from "../../tests/provision-installation-fixture.ts";
-import { InstallationJournal } from "../../tests/provision-journal.ts";
 import {
   enrolmentSlot,
   handoff,
@@ -274,6 +273,10 @@ test.each([
             db.run("UPDATE dispatch_ready SET ready=1");
           }
           expect(db.admitted()).toBe(false);
+          if (fault !== "marker")
+            expect(existsSync(join(dirname(db.filename), "admitted"))).toBe(
+              false,
+            );
           expect(host.recorded).toThrow();
           expect(() => readReady(db)).toThrow();
         }
@@ -352,97 +355,6 @@ test.each(["stop", "clock", "recorded", "readback"])(
   30_000,
 );
 
-// Model a serial reopen by the launcher without changing the working
-// directory across any asynchronous boundary.
-function reopenLauncher(root: string, permit?: string) {
-  const prior = process.cwd();
-  try {
-    process.chdir(root);
-    return InstallationJournal.forLauncher(permit);
-  } finally {
-    process.chdir(prior);
-  }
-}
-
-test("the transferred launcher permit admits one connection only", () => {
-  using db = fresh();
-  using held = db.transfer();
-  held.launch((root, permit) => {
-    expect(() => held.attach()).toThrow("operator journal in use");
-    {
-      using issued = reopenLauncher(root, permit);
-      expect(issued.admitted()).toBe(true);
-      expect(() => issued.reopen()).toThrow();
-    }
-    using replay = reopenLauncher(root, permit);
-    expect(replay.admitted()).toBe(false);
-    expect(() => readReady(replay)).toThrow();
-  });
-});
-
-test.each(["removed", "surviving"])(
-  "a thrown launch withdraws admission without a child result (%s marker)",
-  (state) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        using seed = fresh();
-        const { records } = yield* setup(seed);
-        using custody = superviseChild(seed, records);
-        const root = dirname(custody.filename);
-        const marker = join(root, "admitted");
-        if (state === "surviving") {
-          rmSync(marker);
-          mkdirSync(marker);
-        }
-        expect(() => custody.launch("launch failure")).toThrow();
-        expect(existsSync(marker)).toBe(state === "surviving");
-        expect(() => custody.launch("committed")).toThrow();
-        expect(() => custody.reconcile()).toThrow();
-        {
-          using serial = reopenLauncher(root);
-          expect(serial.admitted()).toBe(false);
-          expect(() => readReady(serial)).toThrow();
-        }
-        using current = custody.attach();
-        expect(current.admitted()).toBe(false);
-        expect(() => readReady(current)).toThrow();
-      }).pipe(Effect.scoped),
-    ),
-);
-
-test.each(["active", "withdrawn"])(
-  "a launcher reopen cannot borrow supervisor evidence (%s)",
-  (state) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        using seed = fresh();
-        const { records, original } = yield* setup(seed);
-        using custody = superviseChild(seed, records);
-        interruptEnrolment(custody, "committed");
-        const root = dirname(custody.filename);
-        if (state === "withdrawn") {
-          using db = custody.attach();
-          const marker = join(root, "admitted");
-          rmSync(marker);
-          mkdirSync(marker);
-          expect(() => db.retire()).toThrow();
-        }
-        {
-          using serial = reopenLauncher(root);
-          expect(serial.admitted()).toBe(false);
-          expect(() => readReady(serial)).toThrow();
-          const { receipts } = yield* handoff(serial, original);
-          const result = yield* Effect.exit(custody.resume(serial, receipts));
-          expect(result._tag).toBe("Failure");
-        }
-        using current = custody.attach();
-        expect(current.admitted()).toBe(state === "active");
-        if (state === "withdrawn") expect(() => readReady(current)).toThrow();
-      }).pipe(Effect.scoped),
-    ),
-  30_000,
-);
-
 test.each(["delete", "edit"])(
   "a changed receipt stops reads on the next attachment before resume (%s)",
   (fault) =>
@@ -470,6 +382,48 @@ test.each(["delete", "edit"])(
         expect(
           freshAttachment.query("SELECT id FROM quarantine").get(),
         ).toEqual({ id: 1 });
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
+test.each(["ready", "handoff"])(
+  "receipt changes after opening withdraw the active attachment on its next ordinary read (%s)",
+  (path) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original, now } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        interruptEnrolment(custody, "committed");
+        {
+          using db = custody.attach();
+          const { reader } = yield* handoff(db, original);
+          const target =
+            records.registration.nomination.owner.reservation.target;
+          expect(yield* reader.read(target)).toEqual(original.inventory);
+          const data = enrolmentSlot(db);
+          ok(data);
+          if (path === "ready") {
+            db.run("DELETE FROM enrolment");
+            expect(() => readReady(db)).toThrow();
+          } else {
+            db.run(
+              "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
+              [now + 3],
+            );
+            const result = yield* Effect.result(reader.read(target));
+            ok(result._tag === "Failure");
+            expect(result.failure.reason).toBe("reconcile");
+          }
+          db.run("INSERT OR REPLACE INTO enrolment VALUES(1,?)", [data]);
+          expect(db.admitted()).toBe(false);
+          expect(db.query("SELECT id FROM quarantine").get()).toEqual({
+            id: 1,
+          });
+        }
+        using current = custody.attach();
+        expect(() => readReady(current)).toThrow();
       }).pipe(Effect.scoped),
     ),
   30_000,
@@ -722,9 +676,9 @@ test.each(["original", "substituted"])(
   30_000,
 );
 
-test(
-  "a replay expiring during inventory still checks the transferred receipt before restoring readiness",
-  () =>
+test.each(["inventory", "clock"])(
+  "an expiring replay checks its receipt at admission and before restoring readiness (%s)",
+  (fault) =>
     Effect.runPromise(
       Effect.gen(function* () {
         using seed = fresh();
@@ -760,11 +714,14 @@ test(
               read: (input) =>
                 reader.read(input).pipe(
                   Effect.tap(() => {
-                    // Preserve the nomination and change just one plausible time.
-                    db.run(
-                      "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
-                      [now + 3],
-                    );
+                    // Corrupt one plausible time either before dispatch
+                    // admission or after the final clock update inside it.
+                    const edit = `UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',${now + 3})`;
+                    if (fault === "inventory") db.run(edit);
+                    else
+                      db.run(
+                        `CREATE TRIGGER alter_receipt AFTER UPDATE OF greatest ON installation BEGIN ${edit}; END`,
+                      );
                     return clock.adjust(2000);
                   }),
                 ),
@@ -776,8 +733,11 @@ test(
           expect(prepared).toBe(false);
           expect(enrolmentSlot(db)).not.toBe(bytes);
           expect(load(db).control.invitation?.greatestSecond).toBe(
-            InvitationWatermark.make(now + 7),
+            InvitationWatermark.make(now + (fault === "inventory" ? 5 : 7)),
           );
+          expect(db.query("SELECT id FROM quarantine").get()).toEqual({
+            id: 1,
+          });
           db.run("UPDATE enrolment SET data=?", [bytes]);
         }
         using reopened = custody.attach();
