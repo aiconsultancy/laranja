@@ -31,7 +31,7 @@ export const authenticatedActor = Effect.fnUntraced(function* (
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     policy,
   ).pipe(Effect.mapError(denied));
-  const { principal, allowed } = yield* verify(
+  const { principal, allowed, sessionActiveAt } = yield* verify(
     raw,
     new Request(request.url, { headers: { [assertion]: token } }),
   );
@@ -48,5 +48,5 @@ export const authenticatedActor = Effect.fnUntraced(function* (
   ).pipe(Effect.mapError(denied));
   if (expires <= (yield* Clock.currentTimeMillis))
     return yield* Effect.fail(denied());
-  return { principal, expires, allowed };
+  return { principal, expires, allowed, sessionActiveAt };
 });

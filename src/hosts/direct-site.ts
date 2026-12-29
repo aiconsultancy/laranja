@@ -65,7 +65,14 @@ export const directRegistration = ({
 const observationRevision = Schema.Natural.pipe(
   Schema.brand("DirectObservationRevision"),
 );
+const Application = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("DirectSiteApplication"));
+export const directApplication = ({ issuer, audience }: typeof Policy.Type) =>
+  Application.make(hash([issuer, audience].join("\0")));
+
 export const DirectSiteView = Schema.Struct({
+  application: Application,
   observationRevision: Schema.optionalKey(observationRevision),
   revision: DirectSiteBinding.fields.revision,
   input: DirectSiteInput,
@@ -332,6 +339,7 @@ const checkSite = Effect.fnUntraced(function* (
   )
     return yield* stale();
   const view = DirectSiteView.make({
+    application: directApplication(registered.policy),
     ...(start ? { observationRevision: start.observationRevision } : {}),
     input: plan,
     revision: registered.revision,
