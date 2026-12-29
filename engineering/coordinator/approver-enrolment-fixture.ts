@@ -132,9 +132,9 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     },
     policyVersion,
   };
-  // The supervisor keeps the original nomination independently of both
-  // the mutable live registration and the writer's copy of the receipt.
-  let retainedNomination = structuredClone(registration.nomination);
+  // Only a confirmed insertion establishes history. An approved
+  // nomination and a later verification watermark cannot do so.
+  let retainedReceipt: string | undefined;
   const admitted = db;
   const recorded = (db: Database): typeof EnrolmentReceipt.Type | null => {
     ok(admitted.sameAdmission(db));
@@ -142,12 +142,12 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     readReady(db, (snapshot) => {
       retained(snapshot, original);
       const data = enrolmentSlot(db);
+      ok(data === retainedReceipt);
       if (data === undefined) return;
       const receipt = Option.getOrThrow(decode(data));
       const { invitation } = snapshot.control;
       ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
       ok(isDeepStrictEqual(receipt.nomination.owner, owner));
-      ok(isDeepStrictEqual(receipt.nomination, retainedNomination));
       strictEqual(receipt.nomination.scope, scope);
       strictEqual(data, Option.getOrThrow(encode(receipt)));
       found = receipt;
@@ -185,18 +185,21 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       const receipt = structuredClone(proposal);
       strictEqual(receipt.nomination.scope, scope);
       ok(isDeepStrictEqual(owner, receipt.nomination.owner));
-      const empty = writer.prepareReceipt(
+      writer.prepareReceipt(
         db,
         Option.getOrThrow(encode(receipt)),
         guard,
         confirmInsert,
       );
-      // Only this journal's active dispatch may pin an empty slot.
-      if (empty) retainedNomination = receipt.nomination;
     },
     insertIfCurrent(receipt) {
       assertCustody(db, writer);
-      return writer.commit(db, Option.getOrThrow(encode(receipt)));
+      const data = Option.getOrThrow(encode(receipt));
+      const inserted = writer.commit(db, data);
+      // The journal accepts only the exact independently prepared bytes.
+      // Keep them before returning control to the caller, even on reply loss.
+      if (inserted) retainedReceipt = data;
+      return inserted;
     },
     readback: () => {
       assertCustody(db, writer);

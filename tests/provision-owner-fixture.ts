@@ -293,7 +293,6 @@ export const handoff = Effect.fnUntraced(function* (
           confirmInsert,
           state: "prepared",
         };
-        return active.receipt.prior === undefined;
       },
       commit(journal: InstallationJournal, data: string) {
         ok(db === journal && active);

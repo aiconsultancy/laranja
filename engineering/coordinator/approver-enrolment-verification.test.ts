@@ -6,7 +6,7 @@ import { Policy } from "../../src/hosts/access.ts";
 import { fresh } from "../../tests/provision-installation-fixture.ts";
 import { handoff } from "../../tests/provision-owner-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
-import { enrolApprover } from "./approver-enrolment.ts";
+import { enrolApprover, EnrolmentReceipt } from "./approver-enrolment.ts";
 
 const stopped = Effect.fnUntraced(function* (
   db: ReturnType<typeof fresh>,
@@ -309,6 +309,58 @@ test.each(["advance", "commit"])(
         });
         expect(result.status).toBe(503);
         expect(reopened.query("SELECT id FROM enrolment").get()).toBeNull();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each(["unprepared", "deleted", "edited"])(
+  "historical custody quarantines a matching nomination when the receipt is %s",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const {
+          host,
+          recorded,
+          now,
+          clock,
+          run,
+          registration,
+          confirm,
+          signIn,
+        } = yield* setup(db);
+        if (fault === "unprepared") {
+          const token = yield* signIn({ exp: now + 60 });
+          yield* clock.setTime((now + 62) * 1000);
+          expect((yield* Effect.flip(run(confirm(token)))).status).toBe(403);
+          expect(host.recorded()).toBeNull();
+          const receipt = yield* Schema.decodeEffect(EnrolmentReceipt)({
+            action: "EnrolApprover",
+            nomination: registration.nomination,
+            authenticatedAt: now + 2,
+            recordedAt: now + 5,
+          });
+          const bytes = yield* Schema.encodeEffect(
+            Schema.fromJsonString(EnrolmentReceipt),
+          )(receipt);
+          db.run("INSERT INTO enrolment VALUES(1,?)", [bytes]);
+        } else {
+          expect(
+            (yield* Effect.flip(run(undefined, { readback: () => null })))
+              .status,
+          ).toBe(503);
+          expect(host.recorded()).toBeTruthy();
+          if (fault === "deleted") db.run("DELETE FROM enrolment");
+          else
+            db.run(
+              "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
+              [now + 3],
+            );
+        }
+        expect(host.recorded).toThrow();
+        using reopened = db.reopen();
+        expect(reopened.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        expect(() => recorded(reopened)).toThrow();
       }).pipe(Effect.scoped),
     ),
 );
