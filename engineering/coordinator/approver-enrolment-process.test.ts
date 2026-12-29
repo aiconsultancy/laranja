@@ -526,6 +526,51 @@ test.each(["deleted receipt", "matching initial image", "unexpected receipt"])(
   30_000,
 );
 
+test.each(["verified", "gap"])(
+  "a changed owner quarantines a ready journal even without a child frame (%s)",
+  (phase) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, now } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        expect(custody.launch(phase)).toEqual({
+          signal: "SIGKILL",
+          reached: true,
+        });
+        let before: string | undefined;
+        {
+          using db = new Database(custody.filename, {
+            readwrite: true,
+            create: false,
+          });
+          before = db
+            .query<{ data: string }, []>(
+              "SELECT data FROM enrolment WHERE id=1",
+            )
+            .get()?.data;
+          expect(Boolean(before)).toBe(phase === "gap");
+          db.run("UPDATE dispatch_ready SET ready=1");
+          db.run(
+            "UPDATE installation SET data=json_set(data,'$.control.invitation.record.boundAt',?)",
+            [now - 1],
+          );
+        }
+        expect(custody.reconcile()).toBe("withdrawn");
+        using reopened = custody.attach();
+        expect(reopened.admitted()).toBe(false);
+        expect(enrolmentSlot(reopened)).toBe(before);
+        expect(reopened.query("SELECT id FROM quarantine").get()).toEqual({
+          id: 1,
+        });
+        expect(
+          reopened.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
 test.each([
   ...childFaults,
   "deleted",

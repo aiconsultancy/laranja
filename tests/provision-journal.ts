@@ -26,6 +26,7 @@ const parked = "transferring";
 
 type Supervisor = {
   current?: InstallationJournal;
+  transferring?: boolean;
   readonly root: string;
   readonly removeAdmission: (path: string) => void;
   readonly admission: { retired: boolean };
@@ -51,7 +52,9 @@ export class InstallationJournal extends Database {
     const { root } = supervisor;
     const diagnostic =
       supervisor.admission.retired &&
-      (supervisor.singleUse === true || supervisor.release !== undefined);
+      (supervisor.transferring === true ||
+        supervisor.singleUse === true ||
+        supervisor.release !== undefined);
     super(
       join(root, "installation.sqlite"),
       diagnostic ? { readonly: true } : { readwrite: true, create: owner },
@@ -79,11 +82,12 @@ export class InstallationJournal extends Database {
   // transferred, only the supervisor's single child may consume its permit.
   static forLauncher(permit?: string) {
     const root = process.cwd();
-    const singleUse =
-      !basename(root).startsWith(serial) || existsSync(join(root, parked));
+    const interrupted = existsSync(join(root, parked));
+    const singleUse = !basename(root).startsWith(serial) || interrupted;
     const admission = { retired: singleUse };
     if (
       basename(root) === transferred &&
+      !interrupted &&
       permit &&
       /^attempt-[a-zA-Z0-9]{6}$/.test(permit)
     ) {
@@ -110,12 +114,13 @@ export class InstallationJournal extends Database {
   transfer(
     cleanup = (directory: string) =>
       rmSync(directory, { recursive: true, force: true }),
-    move = renameSync,
+    move: (from: string, to: string) => void = renameSync,
   ) {
     if (!this.owner || !this.admitted() || this.inTransaction)
       throw new Error("cannot transfer installation");
     // Park the marker before closing or allocating the destination. A
     // serial launcher cannot resume a failed or interrupted transfer.
+    this.supervisor.transferring = true;
     try {
       renameSync(this.marker, join(this.supervisor.root, parked));
     } catch (error) {
@@ -132,7 +137,13 @@ export class InstallationJournal extends Database {
       rmdirSync(directory);
       throw error;
     }
-    renameSync(join(root, parked), join(root, "admitted"));
+    try {
+      renameSync(join(root, parked), join(root, "admitted"));
+    } catch (cause) {
+      // The moved journal is the only copy. Tell its operator where
+      // to inspect it without issuing admission or cleaning it up.
+      throw new Error("Unadmitted installation retained at " + root, { cause });
+    }
     const removeAdmission = (path: string) => rmSync(path, { force: true });
     const admission = { retired: false };
     let active: InstallationJournal | undefined;

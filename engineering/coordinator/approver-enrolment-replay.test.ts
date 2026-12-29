@@ -134,6 +134,64 @@ test.each([
   30_000,
 );
 
+test.each(["overlap", "after refusal"])(
+  "the supervisor stops before returning a replay result (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original, at } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        interruptEnrolment(custody, "committed");
+        using db = custody.attach();
+        const { visitor, receipts } = yield* handoff(db, original);
+        const session = yield* custody.resume(db, receipts);
+        const host = session.hostFor(db);
+        const receipt = enrolmentSlot(db);
+        ok(receipt);
+        let observed = false;
+        const overlap = Effect.sync(() => {
+          if (fault !== "overlap") return;
+          expect(() => readReady(db)).toThrow();
+          expect(db.admitted()).toBe(false);
+          expect(db.query("SELECT id FROM quarantine").get()).toBeNull();
+          observed = true;
+        });
+        const afterRefusal = (denial: unknown) =>
+          Effect.sync(() => {
+            if (fault !== "after refusal") return;
+            ok(denial instanceof Response && denial.status === 409);
+            expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+              ready: 1,
+            });
+            inject(db, "DELETE FROM enrolment");
+            observed = true;
+          });
+        const replay = enrolApprover(
+          {
+            ...host,
+            verify: (...args) =>
+              host.verify(...args).pipe(Effect.tap(() => overlap)),
+            exclusive: (effect) =>
+              host.exclusive(effect.pipe(Effect.tapError(afterRefusal))),
+          },
+          session.confirm(),
+        ).pipe(Effect.provideContext(yield* Layer.build(visitor)), at);
+        expect((yield* Effect.flip(replay)).status).toBe(503);
+        expect(observed).toBe(true);
+        expect(db.admitted()).toBe(false);
+        expect(enrolmentSlot(db)).toBe(
+          fault === "overlap" ? receipt : undefined,
+        );
+        expect(db.query("SELECT id FROM quarantine").get()).toEqual({ id: 1 });
+        expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+          ready: 0,
+        });
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
 test.each(["inventory", "clock", "failed quarantine"])(
   "an expiring replay checks its receipt at admission and before restoring readiness (%s)",
   (fault) =>

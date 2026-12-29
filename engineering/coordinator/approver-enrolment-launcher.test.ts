@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 
 import { Effect } from "effect";
@@ -46,11 +52,49 @@ test("a failed transfer withdraws the serial launcher before moving the journal"
     expect(launcher.admitted()).toBe(false);
     expect(() => readReady(launcher)).toThrow();
   }
+  {
+    using original = db.reopen();
+    expect(original.admitted()).toBe(false);
+    expect(() => readReady(original)).toThrow();
+    expect(() => original.run("DELETE FROM installation")).toThrow();
+    using again = original.reopen();
+    expect(() => again.run("DELETE FROM dispatch_ready")).toThrow();
+    expect(again.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+      ready: 1,
+    });
+  }
   writeFileSync(marker, "", { flag: "wx" });
   using restored = reopenLauncher(root);
   expect(restored.admitted()).toBe(false);
   expect(() => readReady(restored)).toThrow();
   expect(() => restored.run("UPDATE dispatch_ready SET ready=1")).toThrow();
+});
+
+test("the supervisor can locate an unadmitted journal after marker restoration fails", () => {
+  using db = fresh();
+  let retainedRoot: string | undefined;
+  try {
+    expect(() =>
+      db.transfer(undefined, (source, destination) => {
+        renameSync(source, destination);
+        retainedRoot = destination;
+        mkdirSync(join(destination, "admitted"));
+      }),
+    ).toThrow(
+      /Unadmitted installation retained at .*laranja-operator-.*[/]retained$/,
+    );
+    if (!retainedRoot) throw new Error("move failed");
+    mkdirSync(join(retainedRoot, "attempt-123456"));
+    using journal = reopenLauncher(retainedRoot, "attempt-123456");
+    expect(journal.admitted()).toBe(false);
+    expect(() => journal.run("DELETE FROM installation")).toThrow();
+    expect(journal.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+      ready: 1,
+    });
+  } finally {
+    if (retainedRoot)
+      rmSync(dirname(retainedRoot), { recursive: true, force: true });
+  }
 });
 
 test("a deferred bootstrap or closed session cannot retire the reopened serial journal", () =>

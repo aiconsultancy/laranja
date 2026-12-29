@@ -184,20 +184,24 @@ function readBaseline(
     readReady(db);
   } else {
     ok(wire === "" && !db.inTransaction);
-    ok(
-      db
-        .query(
-          "SELECT id FROM dispatch_ready WHERE ready=0 AND NOT EXISTS (SELECT 1 FROM quarantine)",
-        )
-        .get(),
-    );
+    // The operator retains the owner even without a receipt message.
+    // A ready slot may reflect a lost commit, so leave it for inspection.
+    let stopped: boolean;
     try {
       retained(load(db), records.original);
-      ok(enrolmentSlot(db) === undefined);
+      stopped = Boolean(
+        db
+          .query(
+            "SELECT id FROM dispatch_ready WHERE ready=0 AND NOT EXISTS (SELECT 1 FROM quarantine)",
+          )
+          .get(),
+      );
+      if (stopped) ok(enrolmentSlot(db) === undefined);
     } catch (error) {
       quarantine(db);
       throw error;
     }
+    ok(stopped);
   }
   return expected;
 }
