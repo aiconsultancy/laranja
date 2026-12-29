@@ -228,11 +228,15 @@ export function gatewayProvider({
     unexpected,
     activeVersion: () => deployments[0]?.versions[0]?.version_id,
     run: (
-      command: "rollback-self" | "reconcile-rollback-self",
+      command: "rollback-self" | "reconcile-rollback-self" | "promote-self",
       directory: string,
       promotedDeploymentId = originalPromotion,
     ) =>
-      selfUpdate([command, directory, approval, promotedDeploymentId]).pipe(
+      selfUpdate(
+        command === "promote-self"
+          ? [command, directory, approval]
+          : [command, directory, approval, promotedDeploymentId],
+      ).pipe(
         Effect.provide(config),
         Effect.provideService(FetchHttpClient.Fetch, transport),
       ),

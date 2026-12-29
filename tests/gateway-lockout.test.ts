@@ -317,60 +317,65 @@ test("an active promotion or incomplete history leaves rollback unconfirmed", ()
     }
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test("reconciliation rejects different recovery bytes or bindings without a mutation", () =>
+test("verify the retained bundle before a switch or a reconciliation", () =>
   Effect.gen(function* () {
     const directory = yield* operatorDirectory;
     const plan = approve(directory);
-    for (const provider of [
-      gatewayProvider({
-        initialHistory: rollbackHistory,
-        retainedBundle: changedBundle,
-      }),
-      gatewayProvider({
-        initialHistory: rollbackHistory,
-        retainedBundle: {
+    const { modules, bindings } = retained.bundle;
+    for (const command of [
+      "reconcile-rollback-self",
+      "rollback-self",
+      "promote-self",
+    ] as const) {
+      for (const retainedBundle of [
+        changedBundle,
+        {
           ...retained.bundle,
           modules: [
-            ...retained.bundle.modules,
-            ...retained.bundle.modules.map((entry) => ({
-              ...entry,
-              name: "extra.mjs",
-            })),
+            ...modules,
+            ...modules.map((entry) => ({ ...entry, name: "extra.mjs" })),
           ],
         },
-      }),
-      gatewayProvider({
-        initialHistory: rollbackHistory,
-        retainedBundle: {
+        {
           ...retained.bundle,
-          bindings: retained.bundle.bindings.map((entry) =>
+          bindings: bindings.map((entry) =>
             entry.text === "studio/welcome/production"
               ? { ...entry, text: "studio/other/production" }
               : entry,
           ),
         },
-      }),
-      gatewayProvider({
-        initialHistory: rollbackHistory,
-        retainedBundle: {
+        {
           ...retained.bundle,
-          modules: retained.bundle.modules.map((entry) => ({
+          modules: modules.map((entry) => ({
             ...entry,
             content_base64: entry.content_base64 + "!!!!",
           })),
         },
-      }),
-    ]) {
-      const error = yield* Effect.flip(
-        provider.run("reconcile-rollback-self", directory),
-      );
-      expect(error.phase).toBe("update");
-      expect(provider.requests.every(({ method }) => method === "GET")).toBe(
-        true,
-      );
-      expect(provider.unexpected).toEqual([]);
+      ]) {
+        const provider = gatewayProvider({
+          initialHistory:
+            command === "reconcile-rollback-self"
+              ? rollbackHistory
+              : promotionHistory,
+          retainedBundle,
+        });
+        const error = yield* Effect.flip(provider.run(command, directory));
+        expect(error.phase).toBe("update");
+        expect(
+          provider.requests.some(({ url }) =>
+            url.includes("/versions/" + retained.version),
+          ),
+        ).toBe(true);
+        expect(
+          provider.requests.every(
+            ({ method, url }) => method === "GET" && url !== deploymentsUrl,
+          ),
+        ).toBe(true);
+        expect(provider.unexpected).toEqual([]);
+      }
+      if (command === "reconcile-rollback-self")
+        expect(readdirSync(directory)).toEqual([basename(plan)]);
     }
-    expect(readdirSync(directory)).toEqual([basename(plan)]);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test.each([
@@ -381,6 +386,15 @@ test.each([
         entry,
         { ...entry, name: "extra.mjs" },
       ]),
+    },
+  },
+  {
+    change: "noncanonical module encoding",
+    patch: {
+      modules: candidate.bundle.modules.map((entry) => ({
+        ...entry,
+        content_base64: entry.content_base64 + "!!!!",
+      })),
     },
   },
   {
@@ -413,7 +427,7 @@ test.each([
     },
   },
 ])(
-  "reconciliation rejects changed promoted $change without a mutation",
+  "rollback and reconciliation reject changed promoted $change without a deployment",
   ({ patch }) =>
     Effect.gen(function* () {
       const directory = yield* operatorDirectory;
@@ -432,6 +446,22 @@ test.each([
       );
       expect(provider.unexpected).toEqual([]);
       expect(readdirSync(directory)).toEqual([basename(plan)]);
+      // A rollback takes a local runner lock even on refusal. Reconciliation
+      // above must leave the operator directory untouched.
+      const active = gatewayProvider({
+        promotedBundle: { ...candidate.bundle, ...patch },
+      });
+      expect(
+        (yield* Effect.flip(active.run("rollback-self", directory))).phase,
+      ).toBe("update");
+      expect(active.mutations).toEqual([]);
+      expect(active.requests.every(({ method }) => method === "GET")).toBe(
+        true,
+      );
+      expect(active.unexpected).toEqual([]);
+      expect(readdirSync(directory).sort()).toEqual(
+        [basename(plan), "runner.sqlite"].sort(),
+      );
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 

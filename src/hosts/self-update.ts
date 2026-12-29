@@ -209,9 +209,8 @@ const installation = Effect.fn("update.installation")(function* () {
   );
   const version = Effect.fn("update.version")(function* (
     id: typeof Version.Type,
-    schema: typeof GatewayBundle = GatewayBundle,
   ) {
-    const v = yield* Schema.decodeUnknownEffect(schema)(
+    const v = yield* Schema.decodeUnknownEffect(RecoveryGatewayBundle)(
       yield* api.query(path + "/versions/" + id + "?include=modules"),
     );
     const store = v.bindings.find((b) => b.name === "STORE");
@@ -276,11 +275,11 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
   const next = (yield* Schema.decodeUnknownEffect(
     Schema.Struct({ id: Version }),
   )(upload)).id;
-  const candidate = yield* version(next, StagedGatewayBundle);
+  const candidate = yield* version(next);
   if (
     candidate.bucket !== old.bucket ||
     !preservesGatewayBindings(old.bundle, candidate.bundle) ||
-    candidate.bundle.modules.length !== 1 ||
+    !Schema.is(StagedGatewayBundle)(candidate.bundle) ||
     candidate.digest !== lease.digest ||
     !checkSwitch((yield* historyOf()).active, previous, next, undefined)
   )
@@ -388,7 +387,19 @@ const approvedSite = Effect.fn("update.approvedSite")(function* (
     plan.name !== site.info.name
   )
     return yield* fail();
-  return { plan, site };
+  // Every switch must preserve the same independently verifiable recovery
+  // path. Check both versions before the final deployment history read.
+  const retained = yield* site.version(current(plan.previous));
+  const promoted = yield* site.version(plan.next);
+  if (
+    retained.bucket !== plan.bucket ||
+    promoted.bucket !== plan.bucket ||
+    retained.digest !== plan.recoveryDigest ||
+    !matches(plan, promoted.digest, site.api.id) ||
+    !preservesGatewayBindings(retained.bundle, promoted.bundle)
+  )
+    return yield* fail();
+  return { plan, site, retained, promoted };
 });
 
 const reconcileRollback = Effect.fn("update.reconcileRollback")(function* (
@@ -398,23 +409,9 @@ const reconcileRollback = Effect.fn("update.reconcileRollback")(function* (
 ) {
   const {
     plan,
-    site: {
-      api: { id: account },
-      version,
-      historyOf,
-    },
+    site: { historyOf },
   } = yield* approvedSite(root, digest);
   const destination = current(plan.previous);
-  const retained = yield* version(destination, RecoveryGatewayBundle);
-  const promoted = yield* version(plan.next, RecoveryGatewayBundle);
-  if (
-    retained.bucket !== plan.bucket ||
-    promoted.bucket !== plan.bucket ||
-    retained.digest !== plan.recoveryDigest ||
-    !matches(plan, promoted.digest, account) ||
-    !preservesGatewayBindings(retained.bundle, promoted.bundle)
-  )
-    return yield* fail();
   const deployment = reconciledRollback(
     yield* historyOf(),
     plan,
@@ -435,22 +432,15 @@ const change = Effect.fn("update.change")(function* (
   digest: typeof approval.Type,
   rollback: typeof generation.Type | undefined,
 ) {
-  const { plan, site } = yield* approvedSite(root, digest);
-  const { previous, next, lease } = plan;
-  const { api, version } = site;
-  const dest = rollback ? current(previous) : next;
-  const selected = yield* version(dest);
-  if (selected.bucket !== plan.bucket) return yield* fail();
-  if (rollback && selected.digest !== plan.recoveryDigest) return yield* fail();
+  const { plan, site, retained, promoted } = yield* approvedSite(root, digest);
   if (!rollback) {
-    if (!matches(plan, selected.digest, api.id)) return yield* fail();
-    const old = yield* version(current(previous));
-    if (!preservesGatewayBindings(old.bundle, selected.bundle))
-      return yield* fail();
-    if ((yield* api.preview("laranja-s-" + lease.nonce)) !== selected.digest)
+    const { lease } = plan;
+    if (
+      (yield* site.api.preview("laranja-s-" + lease.nonce)) !== promoted.digest
+    )
       return yield* fail();
     yield* fresh(lease);
-    yield* gatewayPreflight(old.bundle, digest);
+    yield* gatewayPreflight(retained.bundle, digest);
   }
   return yield* switchTraffic(site, plan, digest, rollback);
 });
