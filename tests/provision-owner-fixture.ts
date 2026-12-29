@@ -274,11 +274,13 @@ export const handoff = Effect.fnUntraced(function* (
           Effect.acquireUseRelease(
             Effect.sync(() => {
               enrolment = { prior: retained() };
+              return db.hold();
             }),
             () => effect,
-            () =>
+            (release) =>
               Effect.sync(() => {
                 enrolment = undefined;
+                release();
               }),
           ),
         );

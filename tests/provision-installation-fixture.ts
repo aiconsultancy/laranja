@@ -323,18 +323,20 @@ export function readReady(
   db: InstallationJournal,
   validateRead?: ValidateRead,
 ) {
-  strictEqual(db.inTransaction, false);
-  checkReady(db, true);
-  const snapshot = load(db);
-  // A committed contradiction with the retained receipt must stay blocked
-  // even if a later read appears consistent again.
-  try {
-    validateRead?.(snapshot);
-  } catch (error) {
-    quarantine(db);
-    throw error;
-  }
-  return snapshot;
+  return db.inspect(() => {
+    strictEqual(db.inTransaction, false);
+    checkReady(db, true);
+    const snapshot = load(db);
+    // A committed contradiction with the retained receipt must stay blocked
+    // even if a later read appears consistent again.
+    try {
+      validateRead?.(snapshot);
+    } catch (error) {
+      quarantine(db);
+      throw error;
+    }
+    return snapshot;
+  });
 }
 
 // A single connection and synchronous dispatch model one installation lock.

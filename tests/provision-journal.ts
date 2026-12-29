@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 const transferred = "retained";
+const serial = "laranja-provision-";
 
 type Supervisor = {
   readonly root: string;
@@ -27,6 +28,7 @@ export class InstallationJournal extends Database {
   private readonly supervisor: Supervisor;
   private readonly owner: boolean;
   private closed = false;
+  private pending = 0;
   private constructor(supervisor: Supervisor, owner: boolean) {
     const { root } = supervisor;
     super(join(root, "installation.sqlite"), {
@@ -43,7 +45,7 @@ export class InstallationJournal extends Database {
   ) {
     return new InstallationJournal(
       {
-        root: mkdtempSync(join(tmpdir(), "laranja-provision-")),
+        root: mkdtempSync(join(tmpdir(), serial)),
         admission: { retired: false },
         removeAdmission,
       },
@@ -54,10 +56,10 @@ export class InstallationJournal extends Database {
   // transferred, only the supervisor's single child may consume its permit.
   static forLauncher(permit?: string) {
     const root = process.cwd();
-    const singleUse = basename(root) === transferred;
+    const singleUse = !basename(root).startsWith(serial);
     const admission = { retired: singleUse };
     if (
-      admission.retired &&
+      basename(root) === transferred &&
       permit &&
       /^attempt-[a-zA-Z0-9]{6}$/.test(permit)
     ) {
@@ -97,16 +99,16 @@ export class InstallationJournal extends Database {
     const removeAdmission = (path: string) => rmSync(path, { force: true });
     const admission = { retired: false };
     let active: InstallationJournal | undefined;
-    let launched = false;
+    let launch: "initial" | "running" | "finished" = "initial";
     const withdraw = () => {
       admission.retired = true;
       removeAdmission(join(root, "admitted"));
     };
     return {
       launch<A>(run: (root: string, permit: string) => A) {
-        if (active || launched || admission.retired)
+        if (active || launch !== "initial" || admission.retired)
           throw new Error("cannot launch child");
-        launched = true;
+        launch = "running";
         try {
           if (!existsSync(join(root, "admitted")))
             throw new Error("missing admission");
@@ -119,6 +121,8 @@ export class InstallationJournal extends Database {
         } catch (error) {
           withdraw();
           throw error;
+        } finally {
+          launch = "finished";
         }
       },
       // Only a live connection issued here can use this operator's evidence.
@@ -126,7 +130,8 @@ export class InstallationJournal extends Database {
         return !admission.retired && active === connection;
       },
       attach() {
-        if (active) throw new Error("operator journal in use");
+        if (active || launch === "running")
+          throw new Error("operator journal in use");
         const supervisor: Supervisor = {
           root,
           admission,
@@ -172,6 +177,28 @@ export class InstallationJournal extends Database {
     if (this.requiresComparison) this.supervisor.admission.retired = true;
     return false;
   }
+  // Hold through the operator's entire attempt, including the interval
+  // during inventory when readiness is on and no transaction is open.
+  hold() {
+    this.pending++;
+    return () => {
+      this.pending--;
+    };
+  }
+  // A failed synchronous inspection on the active attachment withdraws
+  // admission for this supervisor. Keep the connection for diagnosis.
+  inspect<A>(read: () => A) {
+    if (!this.requiresComparison) return read();
+    const release = this.hold();
+    try {
+      return read();
+    } catch (error) {
+      if (!this.closed) this.supervisor.admission.retired = true;
+      throw error;
+    } finally {
+      release();
+    }
+  }
   retire() {
     // Never let an expired attachment retire a live successor.
     if (this.requiresComparison && this.closed) return;
@@ -184,6 +211,8 @@ export class InstallationJournal extends Database {
     }
   }
   override close(throwOnError?: boolean) {
+    if (!this.closed && this.requiresComparison && this.pending > 0)
+      this.supervisor.admission.retired = true;
     super.close(throwOnError);
     this.closed = true;
     this.supervisor.release?.();

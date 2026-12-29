@@ -135,12 +135,17 @@ test(
   30_000,
 );
 
-test("the retained grant covers the whole recorded second", () =>
+test("the recorded second respects the retained clock and the entire grant", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
       const { records, now } = yield* setup(db);
-      for (const delta of [89, 90]) {
+      const { invitation } = records.original.control;
+      ok(invitation);
+      Object.assign(invitation, {
+        greatestSecond: InvitationWatermark.make(now + 89),
+      });
+      for (const delta of [88, 89, 90]) {
         const data = yield* Schema.encodeEffect(
           Schema.fromJsonString(EnrolmentReceipt),
         )(
@@ -219,24 +224,58 @@ test(
   30_000,
 );
 
-test(
-  "a missing marker during recorded receipt recovery stays withdrawn after restoration",
-  () =>
+test.each([
+  "marker",
+  "host",
+  "session",
+  "readback",
+  "registration",
+  "installation",
+  "nomination",
+])(
+  "failed inspection stays withdrawn even after restoring the evidence (%s)",
+  (fault) =>
     Effect.runPromise(
       Effect.gen(function* () {
         using seed = fresh();
-        const { records, original } = yield* setup(seed);
+        const { records, original, at } = yield* setup(seed);
         using custody = superviseChild(seed, records);
         interruptEnrolment(custody, "committed");
         {
           using db = custody.attach();
-          const { receipts } = yield* handoff(db, original);
-          const host = (yield* custody.resume(db, receipts)).hostFor(db);
+          const { receipts, visitor } = yield* handoff(db, original);
+          const session = yield* custody.resume(db, receipts);
+          const host = session.hostFor(db);
           ok(host.recorded());
-          const marker = join(dirname(db.filename), "admitted");
-          renameSync(marker, marker + ".hidden");
+          if (fault === "marker") {
+            const marker = join(dirname(db.filename), "admitted");
+            renameSync(marker, marker + ".hidden");
+            expect(host.recorded).toThrow();
+            renameSync(marker + ".hidden", marker);
+          } else if (fault === "nomination") {
+            const { nomination } = session.registration;
+            const { id } = nomination;
+            Object.assign(nomination, { id: "b".repeat(32) });
+            expect(host.recorded).toThrow();
+            Object.assign(nomination, { id });
+          } else {
+            db.run("UPDATE dispatch_ready SET ready=0");
+            if (fault === "installation") expect(() => readReady(db)).toThrow();
+            else if (fault === "session")
+              expect(() => session.recorded(db)).toThrow();
+            else if (fault === "readback") expect(host.readback).toThrow();
+            else if (fault === "registration") {
+              const retry = enrolApprover(host, session.confirm()).pipe(
+                Effect.provideContext(yield* Layer.build(visitor)),
+                at,
+              );
+              expect((yield* Effect.flip(retry)).status).toBe(503);
+            } else expect(host.recorded).toThrow();
+            db.run("UPDATE dispatch_ready SET ready=1");
+          }
+          expect(db.admitted()).toBe(false);
           expect(host.recorded).toThrow();
-          renameSync(marker + ".hidden", marker);
+          expect(() => readReady(db)).toThrow();
         }
         using current = custody.attach();
         expect(current.admitted()).toBe(false);
@@ -246,7 +285,48 @@ test(
   30_000,
 );
 
-test.each(["stop", "clock"])(
+test(
+  "closing the attachment during a replay withdraws admission before releasing custody",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original, at } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        interruptEnrolment(custody, "committed");
+        using db = custody.attach();
+        const { receipts, reader, visitor } = yield* handoff(db, original);
+        const session = yield* custody.resume(db, receipts);
+        let admitted: boolean | undefined;
+        const retry = enrolApprover(
+          session.hostFor(db),
+          session.confirm(),
+        ).pipe(
+          Effect.provideService(InstallationReader, {
+            ...reader,
+            read: (input) =>
+              reader.read(input).pipe(
+                Effect.tap(() => {
+                  db.close();
+                  using next = custody.attach();
+                  admitted = next.admitted();
+                  return Effect.die(new Error("lost attachment"));
+                }),
+              ),
+          }),
+          Effect.provideContext(yield* Layer.build(visitor)),
+          at,
+        );
+        expect((yield* Effect.flip(retry)).status).toBe(503);
+        expect(admitted).toBe(false);
+        using reopened = custody.attach();
+        expect(() => readReady(reopened)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
+test.each(["stop", "clock", "recorded", "readback"])(
   "a closed enrolment session cannot withdraw its successor (%s)",
   (fault) =>
     Effect.runPromise(
@@ -263,6 +343,8 @@ test.each(["stop", "clock"])(
         previous.close();
         using current = custody.attach();
         if (fault === "stop") expect(host.stop).toThrow();
+        else if (fault === "recorded") expect(host.recorded).toThrow();
+        else if (fault === "readback") expect(host.readback).toThrow();
         else expect(() => time.exclusive(() => undefined)).toThrow();
         retained(readReady(current), original);
       }).pipe(Effect.scoped),
@@ -286,6 +368,7 @@ test("the transferred launcher permit admits one connection only", () => {
   using db = fresh();
   using held = db.transfer();
   held.launch((root, permit) => {
+    expect(() => held.attach()).toThrow("operator journal in use");
     {
       using issued = reopenLauncher(root, permit);
       expect(issued.admitted()).toBe(true);
@@ -506,6 +589,9 @@ test.each([
   "owner",
   "clock",
   "stopped owner",
+  "stopped timeout",
+  "stopped output exceeded",
+  "stopped clean exit",
   "stopped receipt",
   "quarantine",
   "control",
@@ -552,7 +638,11 @@ test.each([
         }
         const accepted = fault === "control";
         expect(
-          custody.reconcile(childFaults.find((value) => value === fault)),
+          custody.reconcile(
+            childFaults.find(
+              (value) => value === fault || "stopped " + value === fault,
+            ),
+          ),
         ).toBe(accepted ? "committed" : "withdrawn");
         expect(child.signal).toBe("SIGKILL");
         expect(child.reached).toBe(true);

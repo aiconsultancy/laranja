@@ -91,6 +91,8 @@ export function readCommit(
   const receipt = Option.getOrNull(decode(frame.data));
   if (
     !receipt ||
+    !records.original.control.invitation ||
+    receipt.recordedAt < records.original.control.invitation.greatestSecond ||
     !isDeepStrictEqual(receipt.nomination, records.registration.nomination) ||
     !active(
       records.registration.rules,
@@ -414,26 +416,31 @@ const openEnrolment = Effect.fnUntraced(function* (
     ok(admitted.sameAdmission(db));
     return readSlot(db, original, scope, retainedReceipt);
   };
-  const assertCustody = (journal: Database, writer: typeof receipts) => {
+  // Reject a foreign attachment before entering its inspection boundary.
+  const inspectCurrent = <A>(journal: Database, run: () => A) => {
     ok(admitted.sameAdmission(journal));
-    writer.assertJournal(journal, original);
+    return journal.inspect(run);
   };
+  const assertCustody = (journal: Database, writer: typeof receipts) =>
+    inspectCurrent(journal, () => writer.assertJournal(journal, original));
   const hostFor = (
     db: Database,
     current: Registration = registration,
     writer = receipts,
   ): Host & { recorded: () => ReturnType<typeof recorded> } => ({
     exclusive: (effect) => writer.exclusive(effect, () => retainedReceipt),
-    beginVerification: (time, control) => {
-      ok(admitted.sameAdmission(db));
-      writer.assertBound(db, time, control.store, original);
-      return writer.beginVerification(db);
-    },
+    beginVerification: (time, control) =>
+      inspectCurrent(db, () => {
+        writer.assertBound(db, time, control.store, original);
+        return writer.beginVerification(db);
+      }),
     verify: trackedAccess,
     platformPin: () => structuredClone(pin),
     registrationReader: (time, control) => {
-      writer.assertBound(db, time, control.store, original);
-      recorded(db);
+      inspectCurrent(db, () => {
+        writer.assertBound(db, time, control.store, original);
+        recorded(db);
+      });
       return () => structuredClone(current);
     },
     stop() {
@@ -466,13 +473,14 @@ const openEnrolment = Effect.fnUntraced(function* (
       return recorded(db);
     },
     // Historical recovery requires the independently retained receipt.
-    recorded: () => {
-      assertCustody(db, writer);
-      const receipt = recorded(db);
-      if (receipt)
-        ok(isDeepStrictEqual(receipt.nomination, current.nomination));
-      return receipt;
-    },
+    recorded: () =>
+      inspectCurrent(db, () => {
+        writer.assertJournal(db, original);
+        const receipt = recorded(db);
+        if (receipt)
+          ok(isDeepStrictEqual(receipt.nomination, current.nomination));
+        return receipt;
+      }),
   });
   const signIn = Effect.fnUntraced(function* (
     claims: JWTPayload = {},
