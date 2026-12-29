@@ -30,6 +30,7 @@ export function archive(
     readonly arch?: typeof SelfManifest.Type.arch;
     readonly elfArch?: typeof SelfManifest.Type.arch;
     readonly head?: typeof Revision.Type;
+    readonly fingerprint?: typeof SelfManifest.Type.fingerprint;
     readonly worker?: Buffer;
     readonly cli?: Buffer;
   } = {},
@@ -46,7 +47,8 @@ export function archive(
     arch,
     os: "linux",
     image,
-    fingerprint: SelfManifest.fields.fingerprint.make(sha(profile)),
+    fingerprint:
+      options.fingerprint ?? SelfManifest.fields.fingerprint.make(sha(profile)),
     moduleDigest: SelfManifest.fields.moduleDigest.make(sha(worker)),
     cliDigest: SelfManifest.fields.cliDigest.make(sha(cli)),
   });
@@ -77,6 +79,7 @@ export function archive(
 export const platformArchive = Effect.fnUntraced(function* (
   integrated: string,
   pair: typeof SelfManifest.Type,
+  kind: "alternate" | "reformatted" | "original" = "original",
 ) {
   const directory = yield* Effect.acquireRelease(
     Effect.sync(() => mkdtempSync(join(tmpdir(), "platform-recovery-"))),
@@ -84,29 +87,31 @@ export const platformArchive = Effect.fnUntraced(function* (
   );
   const pilot = join(directory, "pilot");
   mkdirSync(pilot, { mode: 0o700 });
-  const other = archive(directory, "pilot", { head: pair.head });
-  const { manifestPath, cliPath, workerPath } = yield* loadPair(
-    integrated,
-    pair.head,
-    pair.fingerprint,
-  );
-  for (const path of [manifestPath, cliPath, workerPath])
-    copyFileSync(path, join(pilot, basename(path)));
   const coordinator = archive(directory, "coordinator", { head: pair.head });
-  const recovery = yield* planRecovery(
+  const plan = planRecovery(
     directory,
     pair.head,
     pair.fingerprint,
     coordinator.manifest.fingerprint,
   );
-
-  // Both archives are valid. Only the original has the stamped gateway.
-  const alternate = yield* planRecovery(
-    directory,
-    pair.head,
-    other.manifest.fingerprint,
-    coordinator.manifest.fingerprint,
-  );
-  yield* verifyRecovery(directory, alternate.approval);
-  return { directory, coordinator, recovery, alternate };
+  if (kind === "alternate") {
+    archive(directory, "pilot", {
+      head: pair.head,
+      fingerprint: pair.fingerprint,
+      worker: Buffer.from("another gateway"),
+    });
+  } else {
+    const original = yield* loadPair(integrated, pair.head, pair.fingerprint);
+    for (const path of [original.cliPath, original.workerPath])
+      copyFileSync(path, join(pilot, basename(path)));
+    writeFileSync(
+      join(pilot, basename(original.manifestPath)),
+      kind === "original"
+        ? original.manifestBytes
+        : original.manifestBytes.toString() + "\n",
+    );
+  }
+  const recovery = yield* plan;
+  yield* verifyRecovery(directory, recovery.approval);
+  return { directory, coordinator, recovery };
 });

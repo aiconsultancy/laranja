@@ -261,6 +261,7 @@ const decide = Effect.fnUntraced(function* ({
     host.directory,
     join(host.directory, pair.fingerprint + ".json"),
     loadPair(host.directory, pair.head, pair.fingerprint),
+    "existing",
   );
   if (
     !samePair(pair, saved.manifest) ||

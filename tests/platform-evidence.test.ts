@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -918,21 +924,36 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
     const { host, record, data, now } = yield* captureFor(registered);
     const { pair } = record.main.inputs;
     ok(pair);
-    const { directory, coordinator, recovery, alternate } =
-      yield* platformArchive(host.directory, pair);
+    const { directory, coordinator, recovery } = yield* platformArchive(
+      host.directory,
+      pair,
+    );
     const platform = record.approved;
     const retained = PlatformRecoveryRecord.make({ platform, ...recovery });
-    expect(
-      yield* Schema.encodeEffect(PlatformRecoveryRecord)(retained),
-    ).toEqual(retained);
-    const compare = (pin: unknown = retained, reports: unknown = data) =>
+    const roundtrip = yield* Schema.encodeEffect(PlatformRecoveryRecord)(
+      retained,
+    );
+    expect(roundtrip).toEqual(retained);
+    const compare = (
+      pin: unknown = retained,
+      reports: unknown = data,
+      index = host.directory,
+      root = directory,
+    ) =>
       comparePlatformRecovery(
-        directory,
+        root,
         pin,
         record,
         reports,
         DateTime.makeUnsafe(now),
-      ).pipe(Effect.provideService(IntegratedMain, host));
+      ).pipe(
+        Effect.provideService(IntegratedMain, { ...host, directory: index }),
+      );
+    const refused = Effect.fnUntraced(function* (
+      probe: ReturnType<typeof compare>,
+    ) {
+      expect((yield* Effect.flip(probe)).phase).toBe("evidence");
+    });
     const result = yield* compare();
     expect(result.recovery).toEqual({
       approval: recovery.approval,
@@ -946,8 +967,12 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
       moduleDigest: sha("different"),
     };
     const target = { ...platform.target, scope: "studio/other/production" };
+    for (const kind of ["alternate", "reformatted"] as const) {
+      const other = yield* platformArchive(host.directory, pair, kind);
+      const pin = { platform, ...other.recovery };
+      yield* refused(compare(pin, data, host.directory, other.directory));
+    }
     for (const patch of [
-      alternate,
       { plan: { ...plan, coordinator: { ...plan.coordinator, manifest } } },
       { platform: { ...platform, target } },
       { platform: { ...platform, approval: sha("other") } },
@@ -955,25 +980,19 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
       { plan: { ...retained.plan, version: 2 } },
       { unexpected: true },
     ])
-      expect(
-        (yield* Effect.flip(compare({ ...retained, ...patch }))).phase,
-      ).toBe("evidence");
-    expect(
-      (yield* Effect.flip(compare(retained, { ...data, report: null }))).phase,
-    ).toBe("evidence");
-    const missing = join(directory, "missing");
-    yield* Effect.flip(
-      comparePlatformRecovery(
-        directory,
-        retained,
-        record,
-        data,
-        DateTime.makeUnsafe(now),
-      ).pipe(
-        Effect.provideService(IntegratedMain, { ...host, directory: missing }),
-      ),
-    );
-    expect(readdirSync(directory)).not.toContain("missing");
+      yield* refused(compare({ ...retained, ...patch }));
+    yield* refused(compare(retained, { ...data, report: null }));
+    const missing = join(host.directory, "missing");
+    const locked = join(host.directory, pair.fingerprint + ".json.lock");
+    for (const index of [missing, join(directory, "pilot")])
+      yield* refused(compare(retained, data, index));
+    expect(readdirSync(host.directory)).not.toContain("missing");
+    mkdirSync(missing, { mode: 0o700 });
+    yield* refused(compare(retained, data, missing));
+    mkdirSync(locked);
+    yield* refused(compare());
+    rmSync(locked, { recursive: true });
+    expect(yield* compare()).toEqual(result);
     // A valid but different CLI can pass the generic recovery verifier.
     const other = archive(directory, "coordinator", {
       head: pair.head,
@@ -986,11 +1005,10 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
       other.manifest.fingerprint,
     );
     yield* verifyRecovery(directory, changed.approval);
-    expect((yield* Effect.flip(compare({ platform, ...changed }))).phase).toBe(
-      "evidence",
-    );
+    yield* refused(compare({ platform, ...changed }));
     archive(directory, "coordinator", { head: pair.head });
+    expect(yield* compare()).toEqual(result);
     rmSync(coordinator.workerPath);
     yield* verifyRecovery(directory, recovery.approval, "pilot-only");
-    expect((yield* Effect.flip(compare())).phase).toBe("evidence");
+    yield* refused(compare());
   }).pipe(Effect.scoped, Effect.runPromise));
