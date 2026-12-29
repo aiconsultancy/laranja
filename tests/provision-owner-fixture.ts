@@ -121,9 +121,17 @@ export const handoff = Effect.fnUntraced(function* (
     ok(invitation);
     return { snapshot, invitation };
   };
+  const claimed = original.control.invitation.record.state === "claimed";
   const enter = () => {
-    const { snapshot, invitation } = read();
-    return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+    try {
+      const { snapshot, invitation } = read();
+      return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+    } catch (error) {
+      // The claimed installation must stop on uncertain admission at
+      // verification, before inventory and at final dispatch.
+      if (claimed && db.admitted()) quarantine(db);
+      throw error;
+    }
   };
   const reader = yield* InstallationReader.pipe(
     Effect.provide(installer.layer),
@@ -213,18 +221,9 @@ export const handoff = Effect.fnUntraced(function* (
       // open across verification. A dead operator leaves readiness off.
       exclusive: operatorGate.withPermits(1),
       beginVerification(journal: InstallationJournal) {
-        ok(
-          db === journal &&
-            original.control.invitation?.record.state === "claimed",
-        );
-        try {
-          const { advance, commit } = enter();
-          return { advance, commit: () => commit() };
-        } catch (error) {
-          // Uncertain admission to enrolment is an operator fault.
-          if (db.admitted()) quarantine(db);
-          throw error;
-        }
+        ok(db === journal && claimed);
+        const { advance, commit } = enter();
+        return { advance, commit: () => commit() };
       },
       assertJournal,
       assertBound(

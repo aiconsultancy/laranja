@@ -172,3 +172,66 @@ test("a failed readiness write cannot lose a verified expiry before clock entry"
       expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));
+
+test("failed admission after Access or inventory quarantines the journal across restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const stage of ["Access", "inventory"]) {
+        using db = fresh();
+        const { now, host, hostFor, confirm, reader, visitor, original, at } =
+          yield* setup(db);
+        // Reject even the fallback readiness clear. The independent
+        // quarantine marker must survive removal of this temporary fault.
+        const reject = Effect.sync(() => {
+          db.run(`CREATE TEMP TRIGGER reject_stop BEFORE UPDATE OF ready ON dispatch_ready
+            WHEN NEW.ready=0 BEGIN SELECT RAISE(ABORT, 'stop failed'); END`);
+        });
+        let inspected = false;
+        const attempt = enrolApprover(
+          {
+            ...host,
+            verify: (...args) =>
+              host
+                .verify(...args)
+                .pipe(
+                  Effect.tap(() => (stage === "Access" ? reject : Effect.void)),
+                ),
+          },
+          confirm(),
+        ).pipe(
+          Effect.provideService(InstallationReader, {
+            ...reader,
+            read: (input) =>
+              reader.read(input).pipe(
+                Effect.tap(() => {
+                  inspected = true;
+                  return reject;
+                }),
+              ),
+          }),
+          Effect.provideContext(visitor),
+          at,
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(inspected).toBe(stage === "inventory");
+        expect(host.recorded).toThrow();
+        using restarted = db.reopen();
+        expect(
+          restarted.query("SELECT greatest FROM installation").get(),
+        ).toEqual({ greatest: now + 5 });
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 1 });
+        expect(restarted.query("SELECT id FROM quarantine").get()).toEqual({
+          id: 1,
+        });
+        const resumed = yield* handoff(restarted, original);
+        const retry = enrolApprover(
+          hostFor(restarted, undefined, resumed.receipts),
+          confirm(),
+        ).pipe(Effect.provideContext(yield* Layer.build(resumed.visitor)), at);
+        expect((yield* Effect.flip(retry)).status).toBe(503);
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));

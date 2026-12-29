@@ -449,17 +449,30 @@ test("retain the original nomination for independent recovery after replacement"
     }).pipe(Effect.scoped),
   ));
 
-test("a verifier omitting its time observations cannot confirm enrolment", () =>
+test("the verifier must confirm the exact pair of samples once", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      using db = fresh();
-      const { host, run, recorded } = yield* setup(db);
-      const attempt = run(undefined, {
-        verify: (raw, request) => host.verify(raw, request),
-      });
-      expect((yield* Effect.flip(attempt)).status).toBe(503);
-      expect(() => recorded(db)).toThrow();
-      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      for (const fault of ["omitted", "duplicate", "before", "after"]) {
+        using db = fresh();
+        const { host, run, recorded, now } = yield* setup(db);
+        const attempt = run(undefined, {
+          verify: (raw, request, attest) =>
+            host.verify(raw, request, (before, after) => {
+              if (fault === "omitted") return;
+              if (fault === "duplicate") attest?.(before, after);
+              attest?.(
+                before + Number(fault === "before"),
+                after + Number(fault === "after"),
+              );
+            }),
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(() => recorded(db)).toThrow();
+        expect(db.query("SELECT greatest FROM installation").get()).toEqual({
+          greatest: now,
+        });
+        expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
     }).pipe(Effect.scoped),
   ));
 
@@ -826,5 +839,52 @@ test("an unavailable verifier after the signature check cannot restore readiness
         greatest: now,
       });
       expect(resumed.query("SELECT id FROM enrolment").get()).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("a synchronous inventory result must arrive within its monotonic deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const elapsed of [-1n, 30_000_000_000n, 31_000_000_000n]) {
+        using db = fresh();
+        const { visitor, host, reader, confirm, clock, now, run } =
+          yield* setup(db);
+        let monotonic = 0n;
+        let submitted = false;
+        const attempt = enrolApprover(
+          {
+            ...host,
+            insertIfCurrent(...args) {
+              submitted = true;
+              return host.insertIfCurrent(...args);
+            },
+          },
+          confirm(),
+        ).pipe(
+          Effect.provideService(InstallationReader, {
+            ...reader,
+            read: (input) =>
+              reader.read(input).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    // Return before the timer callback can run.
+                    monotonic = elapsed;
+                  }),
+                ),
+              ),
+          }),
+          Effect.provideContext(visitor),
+          withSamples(
+            clock,
+            () => (now + 5) * 1000,
+            () => monotonic,
+          ),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(monotonic).toBe(elapsed);
+        expect(submitted).toBe(false);
+        expect(host.recorded()).toBeNull();
+        expect((yield* run()).action).toBe("EnrolApprover");
+      }
     }).pipe(Effect.scoped),
   ));

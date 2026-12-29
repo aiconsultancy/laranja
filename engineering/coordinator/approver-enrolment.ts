@@ -187,6 +187,25 @@ function milliseconds(sample: number) {
   return sample;
 }
 
+// A synchronous adapter can return before a delayed timeout callback.
+// Use one monotonic budget for the timer and the result check.
+function withinDeadline(clock: Clock.Clock, nanos: bigint) {
+  return <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const start = clock.monotonicTimeNanosUnsafe();
+      const result = yield* operation.pipe(
+        Effect.timeoutOrElse({
+          duration: nanos,
+          orElse: () => Effect.fail(unavailable()),
+        }),
+      );
+      const elapsed = clock.monotonicTimeNanosUnsafe() - start;
+      if (elapsed < 0n || elapsed >= nanos)
+        return yield* Effect.fail(unavailable());
+      return result;
+    });
+}
+
 const verifyAccess = Effect.fnUntraced(function* (
   host: EnrolmentHost,
   raw: string,
@@ -216,7 +235,6 @@ const verifyAccess = Effect.fnUntraced(function* (
     yield* InvitationTime,
     yield* OwnerControl,
   );
-  const start = source.monotonicTimeNanosUnsafe();
   let open = true;
   let verified = false;
   // The verifier may finish after a timeout. Its callback can attest
@@ -231,10 +249,7 @@ const verifyAccess = Effect.fnUntraced(function* (
   ).pipe(
     Effect.provideService(Clock.Clock, clock),
     Effect.result,
-    Effect.timeoutOrElse({
-      duration: "10 seconds",
-      orElse: () => Effect.fail(unavailable()),
-    }),
+    withinDeadline(source, 10_000_000_000n),
     Effect.ensuring(
       Effect.sync(() => {
         open = false;
@@ -250,9 +265,6 @@ const verifyAccess = Effect.fnUntraced(function* (
       ? samples.length !== 2
       : Result.isSuccess(auth) || samples.length > 1
   )
-    return yield* Effect.fail(unavailable());
-  const elapsed = source.monotonicTimeNanosUnsafe() - start;
-  if (elapsed < 0n || elapsed >= 10_000_000_000n)
     return yield* Effect.fail(unavailable());
   if (verified) {
     for (const sample of samples) {
@@ -368,10 +380,7 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       Effect.mapError((error) =>
         error.reason === "unavailable" ? unavailable() : conflict(),
       ),
-      Effect.timeoutOrElse({
-        duration: "30 seconds",
-        orElse: () => Effect.fail(unavailable()),
-      }),
+      withinDeadline(clock, 30_000_000_000n),
     );
     if (claim.state !== "claimed" || !sameClaim(claim, nomination.owner))
       return yield* Effect.fail(conflict());
