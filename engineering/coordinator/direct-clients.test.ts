@@ -144,7 +144,18 @@ test(
           app + path,
           body ? { method: "POST", headers, body } : { headers },
         );
-        return yield* Effect.promise(() => worker.fetch(request, env));
+        const response = yield* Effect.promise(() =>
+          worker.fetch(request, env),
+        );
+        expect(response.headers.get("Cache-Control")).toContain("no-store");
+        if (!response.ok) {
+          const text = yield* Effect.promise(() => response.clone().text());
+          if (path === "/p/environment") {
+            expect(text).not.toContain(target.plan.release);
+            expect(text).not.toContain(target.plan.id);
+          } else expect(text).toBe("");
+        }
+        return response;
       });
       const result = Effect.fnUntraced(function* (
         path: string,
@@ -153,7 +164,6 @@ test(
       ) {
         const response = yield* call(token, path, command);
         expect(response.status).toBe(200);
-        expect(response.headers.get("Cache-Control")).toContain("no-store");
         return yield* Effect.promise<unknown>(() => response.json());
       });
       const get = yield* prepareProjectCommand([
@@ -285,7 +295,7 @@ test(
       expect(namespace.lookups).toEqual(namespace.calls);
       expect(namespace.responses).toEqual([403, 200, 200, 200, 200, 200]);
       // This gateway member can read production, but lacks a current
-      // coordinator grant. Possession of another reader's cursor is inert.
+      // coordinator grant. Another reader's cursor cannot bypass that denial.
       const bot = yield* keys.token("service:bot.access");
       expect((yield* call(bot, "/p/project", query)).status).toBe(403);
       const denied = yield* call(
@@ -396,6 +406,11 @@ test(
       );
       expect(changed.length).toBe(bytes.length);
       yield* Effect.promise(() => bucket.put(key, changed));
+      const altered = yield* Effect.promise(() => bucket.get(key));
+      if (!altered) return yield* Effect.die("Missing altered manifest");
+      expect(
+        new Uint8Array(yield* Effect.promise(() => altered.arrayBuffer())),
+      ).toEqual(new TextEncoder().encode(changed));
       expect((yield* call(other, "/p/project", query)).status).toBe(503);
       yield* Effect.promise(() => bucket.put(key, bytes));
       expect((yield* call(other, "/p/project", query)).status).toBe(200);
@@ -404,12 +419,8 @@ test(
       for (const response of [
         yield* call(other, "/p/project", query),
         yield* call(other, "/p/environment"),
-      ]) {
+      ])
         expect(response.status).toBe(503);
-        const text = yield* Effect.promise(() => response.text());
-        expect(text).not.toContain(target.plan.release);
-        expect(text).not.toContain(target.plan.id);
-      }
       const lost = yield* call(
         other,
         "/p/mcp",
