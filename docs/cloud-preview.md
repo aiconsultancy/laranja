@@ -107,6 +107,8 @@ Obtain three authenticated snapshots for the same account, Worker, Change and ru
 2. After independently confirming preview absence and before reusing the name, look up the retired Preview ID, every old Deployment ID and every registered origin. Require verified absence of the IDs and vacancy of all retiring bindings. Vacancy means the provider maps that origin to no deployment. An outer access gate still denies requests.
 3. After the last backend inventory check and before the fresh sibling read, repeat those lookups. Only the moving Preview URL can be rebound. Require it to point to the exact registered replacement. Reconcile the replacement’s Deployment URL and both original sibling bindings.
 
+The sibling and replacement checks cover only their current Deployment URL and stable Preview URL. Verify older Deployment URLs and alternate hostnames separately. Never truncate a larger registration to fit the 64-origin limit.
+
 The independent operator authenticates complete snapshots, verifies actual targets and rules out concurrent changes. A deletion receipt, failed lookup, or HTTP status cannot prove removal. Keep access revoked and investigate any gap manually. This synthetic comparison makes no requests and grants no permission to delete or reuse resources. It cannot verify DNS or Access cleanup, continuous isolation between snapshots, or live denial on new URLs. Prove these separately before automation.
 
 ## Persistent previews and releases

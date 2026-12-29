@@ -9,7 +9,10 @@ import {
   DeploymentRegistration,
   DeploymentTrace,
 } from "../src/hosts/preview-deployment-retirement.ts";
-import type { RetirementError } from "../src/hosts/preview-retirement.ts";
+import {
+  assessBackendRetirement,
+  type RetirementError,
+} from "../src/hosts/preview-retirement.ts";
 import {
   registration,
   evidence,
@@ -21,7 +24,7 @@ import {
   sibling,
   replacement,
 } from "./preview-retirement-fixture.ts";
-import { start, trace, trial } from "./preview-revocation-fixture.ts";
+import { start, trace, traceFor, trial } from "./preview-revocation-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 export type Contract = [
@@ -343,4 +346,71 @@ test("check the edge in order and require the complete backend trial and fresh s
     });
     yield* TestClock.setTime(trace.before.startedAt + 60001);
     yield* reject("timing", {});
+  }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));
+
+// Extend every baseline and denial round, including both methods and clients.
+// These alternates still point to the generation one deployment.
+function expanded(count: 64 | 65) {
+  const extra = Array.makeBy(count - trial.routes.length, (index) => ({
+    ...trial.routes[4],
+    generation: 1,
+    origin: "https://old-" + index + ".example.org",
+  }));
+  const routes = [...trial.routes, ...extra] as const;
+  const aliases = extra.map((route) => ({
+    route,
+    candidateId: trial.retired.candidateId,
+    deploymentId: "a-1",
+  }));
+  const retired = [...bindings, ...aliases] as const;
+  const results = aliases.map(
+    (queried) =>
+      ({ queried, deployment: absent, origin: "verified-vacant" }) as const,
+  );
+  const source = {
+    ...edge,
+    retired,
+    backend: { ...registration, trial: { ...trial, routes } },
+  } satisfies typeof DeploymentRegistration.Encoded;
+  const snapshots = {
+    backend: { ...evidence, revocation: traceFor(routes) },
+    ownership: { ...owned, retired },
+    vacancy: { ...vacancy, results: [...vacancy.results, ...results] },
+    retained: { ...final, results: [...final.results, ...results] },
+  } satisfies typeof DeploymentTrace.Encoded;
+  return { source, snapshots };
+}
+
+test("accept 64 complete retiring origins including older alternates and refuse 65 at each boundary", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(surviving.completedAt);
+    const full = expanded(64);
+    const over = expanded(65);
+    expect(full.source.retired).toHaveLength(64);
+    expect(over.source.retired).toHaveLength(65);
+    const accepted = yield* assessDeploymentRetirement(
+      full.source,
+      full.snapshots,
+    );
+    expect(accepted.advisory).toBe(true);
+    // The complete 65-origin denial and backend trial passes independently.
+    expect(
+      yield* assessBackendRetirement(
+        over.source.backend,
+        over.snapshots.backend,
+      ),
+    ).toEqual(accepted);
+    const refused = yield* Effect.flip(
+      assessDeploymentRetirement(over.source, over.snapshots),
+    );
+    expect(refused.reason).toBe("registration");
+    for (const key of ["ownership", "vacancy", "retained"] as const) {
+      const bad = yield* Effect.flip(
+        assessDeploymentRetirement(full.source, {
+          ...full.snapshots,
+          [key]: over.snapshots[key],
+        }),
+      );
+      expect(bad.reason).toBe("evidence");
+    }
   }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));
