@@ -62,6 +62,28 @@ export function storage(db: Database) {
   );
   return {
     kv: {
+      list({
+        prefix,
+        limit,
+        startAfter = "",
+      }: {
+        prefix: string;
+        limit: number;
+        startAfter?: string;
+      }) {
+        return db
+          .query<
+            { key: string; value: string },
+            [string, string, string, number]
+          >(
+            "SELECT key,value FROM kv WHERE substr(key,1,length(?))=? AND key>? ORDER BY key LIMIT ?",
+          )
+          .all(prefix, prefix, startAfter, limit)
+          .map(({ key, value }): [string, unknown] => [
+            key,
+            Option.getOrNull(parse(value)),
+          ]);
+      },
       get(key: string) {
         const row = read.get(key);
         return row ? Option.getOrNull(parse(row.value)) : undefined;
@@ -81,7 +103,11 @@ export function storage(db: Database) {
   };
 }
 
-export const signed = Effect.fnUntraced(function* (db: Database) {
+export const signed = Effect.fnUntraced(function* (
+  db: Database,
+  mode?: "rollback",
+  time: "system" | "tracked" = "system",
+) {
   const keys = yield* identities();
   const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 3600;
   const token = yield* keys.token(observer, { exp });
@@ -107,14 +133,19 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
     yield* keys.token(runner),
     transfers[1].token,
   ];
-  const verify = verifier({
-    [customFetch]: (url) =>
-      Promise.resolve(
-        new Response(
-          url === issuer + "/cdn-cgi/access/certs" ? impostor.jwks : keys.jwks,
+  const verify = verifier(
+    {
+      [customFetch]: (url) =>
+        Promise.resolve(
+          new Response(
+            url === issuer + "/cdn-cgi/access/certs"
+              ? impostor.jwks
+              : keys.jwks,
+          ),
         ),
-      ),
-  });
+    },
+    time,
+  );
   const now = yield* Clock.currentTimeMillis;
   const clock = yield* TestClock.make();
   yield* clock.setTime(now);
@@ -125,7 +156,7 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
     generation: r42.release.generation,
     plan: {
       kind: "static",
-      id: hash("plan"),
+      id: hash(mode === "rollback" ? "evidence" : "plan"),
       evidence: hash("evidence"),
       release: r42.release.artifactDigest,
     },

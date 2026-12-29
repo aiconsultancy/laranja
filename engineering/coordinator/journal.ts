@@ -73,7 +73,7 @@ export const rollbackRecoveryKey = (target: typeof Target.Type) =>
   "recovery:resume-rollback:" + target.operation;
 
 export function rollbackRecovery(
-  kv: Pick<SyncKvStorage, "get">,
+  kv: ExecutionReader,
   target: typeof Target.Type,
 ) {
   const saved = kv.get(rollbackRecoveryKey(target));
@@ -111,8 +111,10 @@ export function journalKey(
   );
 }
 
+export type ExecutionReader = { get(key: string): unknown };
+
 export function executionEntry(
-  kv: Pick<SyncKvStorage, "get">,
+  kv: ExecutionReader,
   target: typeof Target.Type,
 ) {
   const action = isRollback(target.plan) ? "Rollback" : "Start";
@@ -136,7 +138,7 @@ export function executionEntry(
   return undefined;
 }
 
-export function started(kv: SyncKvStorage, target: typeof Target.Type) {
+export function started(kv: ExecutionReader, target: typeof Target.Type) {
   return executionEntry(kv, target) !== undefined;
 }
 
@@ -202,7 +204,13 @@ export function records(
   return rows;
 }
 
-type JournalReader = Pick<SyncKvStorage, "get" | "list">;
+export interface JournalReader extends ExecutionReader {
+  list(options: {
+    prefix: string;
+    limit: number;
+    startAfter?: string;
+  }): Iterable<[string, unknown]>;
+}
 const sameState = Schema.toEquivalence(Environment.definition.state);
 
 // KV order is lexical (1, 10, 11, 2). Count real slots in fixed pages,

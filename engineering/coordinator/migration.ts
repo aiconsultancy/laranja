@@ -139,7 +139,10 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
-function matchesTarget(pointer: typeof State.Type, target: typeof Target.Type) {
+export function matchesTarget(
+  pointer: typeof State.Type,
+  target: typeof Target.Type,
+) {
   return (
     pointer.current !== null &&
     Generation.make(pointer.generation) === target.generation &&

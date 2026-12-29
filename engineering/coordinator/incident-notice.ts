@@ -10,6 +10,7 @@ import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { commandBody } from "../../src/hosts/gateway-input.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import type { Scope } from "./environment.ts";
+import { recoveryClock } from "./hold-clock.ts";
 import {
   IncidentId,
   maxSamples,
@@ -45,7 +46,7 @@ const withheld = () =>
 
 // Offline pull delivery. Re-resolve the assignment at the transaction
 // boundary. Return no raw sample, verifier identity, history or action.
-const withNotice = Effect.fnUntraced(function* <A>(
+export const withNotice = Effect.fnUntraced(function* <A>(
   storage: Storage,
   owner: typeof Scope.Type,
   current: () => unknown,
@@ -54,6 +55,7 @@ const withNotice = Effect.fnUntraced(function* <A>(
   prepare: (
     inbox: typeof Inbox.Type,
     summary: typeof IncidentNotice.Type,
+    checkedAt: typeof Timestamp.Type,
   ) => (now: typeof Timestamp.Type) => A | undefined,
 ) {
   const initial = yield* Effect.try({
@@ -69,7 +71,12 @@ const withNotice = Effect.fnUntraced(function* <A>(
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     policy,
   ).pipe(Effect.mapError(withheld));
-  const actor = yield* verify(raw, request).pipe(Effect.mapError(withheld));
+  const clock = yield* Clock.Clock;
+  const verification = recoveryClock(clock, 0);
+  const actor = yield* verify(raw, request).pipe(
+    Effect.provideService(Clock.Clock, verification.clock),
+    Effect.mapError(withheld),
+  );
   if (
     actor.principal !== recipient ||
     !actor.allowed("status") ||
@@ -78,21 +85,31 @@ const withNotice = Effect.fnUntraced(function* <A>(
     )
   )
     return yield* Effect.fail(withheld());
-  const clock = yield* Clock.Clock;
   const notice = yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
         const summary = visibleSummary(storage, owner, registration, clock);
         if (!summary || summary.id !== id) return;
-        const complete = prepare(initial.value, IncidentNotice.make(summary));
+        // Keep the Access samples and summary clock ordered through the
+        // final grant check, without adding times to the recipient's notice.
+        const { checkedAt, ...visible } = summary;
+        if (
+          !verification.validAt(actor.sessionActiveAt, checkedAt, checkedAt) ||
+          !active(rules, recipient, checkedAt)
+        )
+          return;
+        const complete = prepare(
+          initial.value,
+          IncidentNotice.make(visible),
+          checkedAt,
+        );
         const latest = decode(current());
         const now = clock.currentTimeMillisUnsafe();
         if (
           Option.isNone(latest) ||
           !same(initial.value, latest.value) ||
           !Schema.is(Timestamp)(now) ||
-          summary.latestAt > now ||
-          !actor.sessionActiveAt(now) ||
+          !verification.validAt(actor.sessionActiveAt, checkedAt, now) ||
           !active(rules, recipient, now) ||
           !grant(rules, rules.observer, "Observe", registration.target, now)
         )

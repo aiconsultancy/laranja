@@ -12,6 +12,8 @@ import { agent, human, runner } from "./signed-fixture.ts";
 export const setup = Effect.fnUntraced(function* (
   db: Database,
   middle?: "observer" | "issuer" | "audience" | "original",
+  mode?: "rollback",
+  time: "system" | "tracked" = "system",
 ) {
   const {
     store,
@@ -25,7 +27,7 @@ export const setup = Effect.fnUntraced(function* (
     replacement,
     successor,
     transfers,
-  } = yield* signed(db);
+  } = yield* signed(db, mode, time);
   expect(
     yield* submit(store, undefined, {
       ...report,

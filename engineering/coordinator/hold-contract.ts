@@ -42,3 +42,6 @@ export const DispatchReceipt = Schema.Struct({
   recordedAt: Schema.Natural,
   expires: Expiry,
 });
+
+export const decisionKey = "recovery:gateway-approval";
+export const dispatchKey = "recovery:gateway-dispatch";
