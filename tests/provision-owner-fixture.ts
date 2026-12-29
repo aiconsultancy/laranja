@@ -22,6 +22,7 @@ import {
 import { pin, target } from "./installation-fixture.ts";
 import {
   beginDispatch,
+  holdReplay,
   initialFor,
   load,
   operator,
@@ -73,7 +74,7 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
   const held = db.transfer();
   return {
     resume(image: Uint8Array) {
-      const current = held.attach();
+      const current = held.attach("manual-comparison");
       try {
         readReady(current, (snapshot) => {
           retained(snapshot, original);
@@ -88,7 +89,7 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
     // An operator diagnosis, including after a freeze. Like normal reads,
     // a failed open withdraws admission and corrupt data can quarantine.
     inspect() {
-      using current = held.attach();
+      using current = held.attach("manual-comparison");
       return {
         snapshot: load(current),
         admitted: current.admitted(),
@@ -105,9 +106,36 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
   };
 }
 
-export const enrolmentSlot = (db: InstallationJournal) =>
-  db.query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1").get()
-    ?.data;
+// SQLite TEXT can contain malformed UTF-8. A lossy conversion by the
+// driver would make different bytes look like the same signed nomination.
+function enrolmentBytes(db: InstallationJournal) {
+  const row = db
+    .query<{ kind: string; bytes: Uint8Array }, []>(
+      "SELECT typeof(data) AS kind, CAST(data AS BLOB) AS bytes FROM enrolment WHERE id=1",
+    )
+    .get();
+  if (!row) return undefined;
+  ok(row.kind === "text");
+  return row.bytes;
+}
+
+export function assertEnrolmentSlot(
+  db: InstallationJournal,
+  expected: string | undefined,
+) {
+  const stored = enrolmentBytes(db);
+  if (expected === undefined) ok(stored === undefined);
+  else ok(stored && Buffer.from(expected, "utf8").equals(stored));
+}
+
+// Diagnostic reads have no independent baseline.
+export function enrolmentSlot(db: InstallationJournal) {
+  const bytes = enrolmentBytes(db);
+  return (
+    bytes &&
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+  );
+}
 
 export const handoff = Effect.fnUntraced(function* (
   db: InstallationJournal,
@@ -170,9 +198,9 @@ export const handoff = Effect.fnUntraced(function* (
     const { prior } = session.enrolment;
     try {
       db.transaction(() => {
-        ok(enrolmentSlot(db) === prior);
+        assertEnrolmentSlot(db, prior);
         session.commit();
-        ok(enrolmentSlot(db) === prior);
+        assertEnrolmentSlot(db, prior);
       }).immediate();
     } catch (error) {
       // Preserve the stop even if a later read sees the original bytes.
@@ -273,12 +301,16 @@ export const handoff = Effect.fnUntraced(function* (
         return operatorGate.withPermits(1)(
           Effect.acquireUseRelease(
             Effect.sync(() => {
-              enrolment = { prior: retained() };
+              const prior = retained();
+              const finish = holdReplay(db, validateRead);
+              enrolment = { prior };
+              return finish;
             }),
             () => effect,
-            () =>
+            (finish) =>
               Effect.sync(() => {
                 enrolment = undefined;
+                finish?.();
               }),
           ),
         );
@@ -346,7 +378,7 @@ export const handoff = Effect.fnUntraced(function* (
           const inserted = db
             .transaction(() => {
               validateRead(load(db));
-              ok(enrolmentSlot(db) === prior);
+              assertEnrolmentSlot(db, prior);
               if (prior !== undefined) return false;
               // A new transaction after rollback also reports inTransaction.
               // Only this one can release the original savepoint.
@@ -354,7 +386,7 @@ export const handoff = Effect.fnUntraced(function* (
               const passed = receipt.guard();
               db.run("RELEASE before_insert");
               if (!passed) {
-                ok(enrolmentSlot(db) === undefined);
+                assertEnrolmentSlot(db, undefined);
                 return false;
               }
               // The primary key enforces the empty slot without another
@@ -366,7 +398,7 @@ export const handoff = Effect.fnUntraced(function* (
               db.run("RELEASE after_insert");
               session.commit();
               // The insert and readiness are still uncommitted.
-              ok(enrolmentSlot(db) === receipt.data);
+              assertEnrolmentSlot(db, receipt.data);
               return true;
             })
             .immediate();

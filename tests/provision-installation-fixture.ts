@@ -22,7 +22,7 @@ import {
   target,
   reader,
 } from "./installation-fixture.ts";
-import { InstallationJournal } from "./provision-journal.ts";
+import { InstallationJournal, Snapshot } from "./provision-journal.ts";
 
 export const initialFor = Effect.fnUntraced(function* (release: typeof pin) {
   const inspected = yield* inspectInstallation(target).pipe(
@@ -33,10 +33,7 @@ export const initialFor = Effect.fnUntraced(function* (release: typeof pin) {
   return inspected.plan;
 });
 export const initial = initialFor(pin);
-export const Snapshot = Schema.Struct({
-  inventory: InstallationEvidence,
-  control: ProvisioningState,
-});
+export { Snapshot };
 const decode = Schema.decodeOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -78,6 +75,9 @@ export function save(
 // A committed seed mismatch requires reconciliation even if an apparently
 // valid pair reappears. Never clear this separate marker during provisioning.
 export function quarantine(db: InstallationJournal) {
+  // A stopped bit alone cannot preserve a contradiction on a transferred
+  // journal. Withdraw first, even if both SQLite writes will fail.
+  db.withdrawAttachment();
   // A read on this connection cannot confirm that either stop will survive
   // an ambient rollback. Withdraw admission outside SQLite instead.
   const ambient = Option.liftThrowable(() => db.inTransaction)();
@@ -319,22 +319,47 @@ function verifyState(
 }
 
 type ValidateRead = (snapshot: typeof Snapshot.Type) => void;
+// A timeout can leave dispatch stopped. Compare private evidence before
+// refusing the read so contradictions still quarantine. Only a replay
+// admitted on this connection may finish the comparison after withdrawal.
+function checkedRead(db: InstallationJournal, validateRead?: ValidateRead) {
+  strictEqual(db.inTransaction, false);
+  if (!db.requiresComparison) checkReady(db, true);
+  const snapshot = load(db);
+  const validate = (check: ValidateRead) => {
+    try {
+      check(snapshot);
+    } catch (error) {
+      quarantine(db);
+      throw error;
+    }
+  };
+  if (db.requiresComparison) {
+    validate((current) => db.compare(current));
+    checkReady(db, true);
+  }
+  if (validateRead) validate(validateRead);
+  return snapshot;
+}
+
+export function holdReplay(
+  db: InstallationJournal,
+  validateRead: ValidateRead,
+) {
+  return db.holdReplay(
+    () => quarantine(db),
+    () => checkedRead(db, validateRead),
+  );
+}
+
 export function readReady(
   db: InstallationJournal,
   validateRead?: ValidateRead,
 ) {
-  strictEqual(db.inTransaction, false);
-  checkReady(db, true);
-  const snapshot = load(db);
-  // A committed contradiction with the retained receipt must stay blocked
-  // even if a later read appears consistent again.
-  try {
-    validateRead?.(snapshot);
-  } catch (error) {
-    quarantine(db);
-    throw error;
-  }
-  return snapshot;
+  return db.inspect(() => {
+    if (db.requiresComparison) ok(db.admitted());
+    return checkedRead(db, validateRead);
+  });
 }
 
 // A single connection and synchronous dispatch model one installation lock.
