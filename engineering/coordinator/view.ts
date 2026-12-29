@@ -19,6 +19,7 @@ import {
   policyWindow,
   Report,
   signedObservation,
+  afterPredecessor,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
@@ -398,7 +399,7 @@ const options = Effect.fnUntraced(function* (
     if (promotion) yield* propose("Request", promotion).pipe(Effect.ignore);
     const recovery = rollbackPlan(state);
     const rollback = recovery && next(recovery);
-    if (rollback && observed) {
+    if (rollback && observed && afterPredecessor(kv, now)) {
       if (
         !(yield* canPrepareDelivery(bindings.STORE, rollback, observed).pipe(
           Effect.orElseSucceed(() => false),
@@ -420,6 +421,7 @@ const options = Effect.fnUntraced(function* (
     if (
       state.executor === principal &&
       !applied &&
+      afterPredecessor(kv, now) &&
       started(kv, execution(state), state.executor) &&
       rollbackRecovery(kv, execution(state)) === undefined
     ) {

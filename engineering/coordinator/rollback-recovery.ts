@@ -79,7 +79,8 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     const clock = yield* Clock.Clock;
     let checked = yield* current(bindings.CONTROL, session);
     if (!permitted(checked)) return deny();
-    let expected = rollbackRecovery(kv, target) ?? undefined;
+    const saved = rollbackRecovery(kv, target);
+    let expected = saved ?? undefined;
     const recheck = Effect.gen(function* () {
       yield* writer;
       const { now } = yield* checkRollback(
@@ -93,13 +94,12 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
         return yield* Effect.fail(deny());
       if (
         !matchesRollbackClaim(kv, target, expected, now) ||
-        !afterPredecessor(kv, expected?.recordedAt ?? now)
+        !afterPredecessor(kv, now, expected)
       )
         return yield* Effect.fail(deny(409));
       checked = now;
     });
 
-    const saved = rollbackRecovery(kv, target);
     if (
       saved === null ||
       (saved &&
@@ -135,7 +135,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
       return reply(saved);
     }
-    if (!afterPredecessor(kv, saved?.recordedAt ?? checked)) return deny(409);
+    if (!afterPredecessor(kv, checked, saved)) return deny(409);
     const provider = yield* bindings.PROVIDER.read(scope);
     if (
       applied.scope !== scope ||
@@ -192,10 +192,10 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
           yield* recheck;
         }),
         acknowledgementTime: () =>
-          afterPredecessor(kv, receipt.recordedAt) &&
+          afterPredecessor(kv, checked, receipt) &&
           matchesRollbackClaim(kv, target, receipt, checked)
             ? commitTime()
-            : undefined,
+            : deny(409),
       },
     );
     return delivered.ok ? reply(receipt) : delivered;

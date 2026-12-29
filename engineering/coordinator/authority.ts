@@ -27,6 +27,7 @@ import {
   reconcileKey,
   RecoveryReceipt,
   rollbackRecovery,
+  type RollbackRecoveryReceipt,
 } from "./journal.ts";
 import {
   Delegation,
@@ -814,18 +815,38 @@ function observationTimes(
 
 // Do not acknowledge a successor before the last retained fact about
 // the predecessor. Imported pilot targets have no signed observation.
-export function afterPredecessor(kv: Reader, through: number) {
+// A refresh can follow a recorded claim, but must precede dispatch.
+export function afterPredecessor(
+  kv: Reader,
+  through: number,
+  claim?: typeof RollbackRecoveryReceipt.Type,
+) {
+  const claimAt = claim?.recordedAt ?? through;
+  if (claimAt > through) return false;
   const previous = kv.get("applied");
   const since = kv.get("appliedAt");
   if (previous === null) return since === undefined;
   if (!Schema.is(Target)(previous)) return false;
   if (since === undefined)
     return (
-      unobserved(kv, previous) && kv.get(reconcileKey(previous)) === undefined
+      unobserved(kv, previous) &&
+      kv.get(reconcileKey(previous)) === undefined &&
+      // A legacy in-flight rollback can reuse the imported pilot label.
+      // Its validated claim belongs to the successor, not the pilot.
+      (claim?.target.operation === previous.operation ||
+        rollbackRecovery(kv, previous) === undefined)
     );
-  if (!Schema.is(Schema.Natural)(since) || since > through) return false;
-  const settled = reconciliation(kv, previous, since, through);
-  return !!settled && !!observationTimes(kv, previous, since, settled, through);
+  if (!Schema.is(Schema.Natural)(since) || since > claimAt) return false;
+  const recovery = rollbackRecovery(kv, previous, since);
+  if (recovery === null) return false;
+  const settled = reconciliation(kv, previous, since, claimAt);
+  if (!settled) return false;
+  const times = observationTimes(kv, previous, since, settled, through);
+  return (
+    !!times &&
+    times.first.observedAt <= claimAt &&
+    recovery?.operator !== times.first.observer
+  );
 }
 
 // Keep the refresh separate until dated approvals and renewals are

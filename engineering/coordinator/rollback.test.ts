@@ -43,6 +43,7 @@ const scenarios = [
   "replacement operator loses reply",
   "replacement operator expires",
   "rewind before dispatch",
+  "refresh after claim",
   "rewind after dispatch",
 ] as const;
 const rehearse = Effect.fnUntraced(function* (
@@ -52,7 +53,9 @@ const rehearse = Effect.fnUntraced(function* (
 ) {
   const late = scenario === "replacement operator expires";
   const rewind = scenario.startsWith("rewind");
+  const refresh = scenario === "refresh after claim";
   const replacement =
+    refresh ||
     rewind ||
     late ||
     scenario === "replacement operator" ||
@@ -375,7 +378,7 @@ const rehearse = Effect.fnUntraced(function* (
       expect(yield* inspect).toEqual(before);
       yield* Effect.promise(() => store.delete(manifestKey(restored)));
     }
-    if (!lost) {
+    if (!lost && !refresh) {
       // The former executor lost its reply after advancing desired, before
       // recording dispatch intent. A successor can continue the same target.
       expect(yield* advance(store, live, restored, false, Effect.void)).toBe(
@@ -383,6 +386,61 @@ const rehearse = Effect.fnUntraced(function* (
       );
     }
     yield* host.restart;
+    if (refresh) {
+      const at = (yield* Clock.currentTimeMillis) + 60_000;
+      yield* client.put(scope + "/fixture-time", { phase: "commit", at });
+      expect((yield* recover).status).toBe(403);
+      yield* host.restart;
+      const key = rollbackRecoveryKey(restored);
+      expect(yield* inspect).toMatchObject({
+        [key]: { recordedAt: at },
+        applied: live,
+      });
+      const time = (at: number) =>
+        client.put(scope + "/fixture-time", { phase: "command", at });
+      const observedAt = at + 1;
+      yield* client.put(scope + "/observation", {
+        target: live,
+        observer,
+        observedAt,
+        healthy: true,
+      });
+      yield* time(observedAt);
+      expect(
+        (yield* post(
+          observer,
+          { target: live, observedAt },
+          scope,
+          undefined,
+          "/_observation",
+        )).status,
+      ).toBe(200);
+      yield* host.restart;
+      yield* client.put(scope + "/approval-fault", "replace-after-provider");
+      yield* time(at + 2);
+      expect((yield* recover).status).toBe(403);
+      yield* host.restart;
+      expect(yield* inspect).toMatchObject({
+        [key]: { recordedAt: at },
+        applied: live,
+        pending: restored,
+      });
+      yield* time(at + 3);
+      expect(
+        (yield* client.recovery(successor, "Reconcile", restored)).status,
+      ).toBe(200);
+      expect(yield* inspect).toMatchObject({
+        applied: restored,
+        appliedAt: at + 3,
+        [key]: { recordedAt: at },
+      });
+      expect(yield* status).toEqual({
+        attempts: 3,
+        switches: 3,
+        target: restored,
+      });
+      return;
+    }
     if (rewind) {
       const dispatched = scenario === "rewind after dispatch";
       const at = (yield* Clock.currentTimeMillis) + 60_000;
@@ -785,6 +843,7 @@ test.each(scenarios)(
             scenario === "replacement operator loses reply"
             ? "lose-provider-reply"
             : scenario.startsWith("rewind") ||
+                scenario === "refresh after claim" ||
                 scenario === "late pilot" ||
                 scenario === "occupied manifest" ||
                 scenario === "stalled dispatch" ||

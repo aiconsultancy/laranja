@@ -136,6 +136,8 @@ export const findReopening = Effect.fnUntraced(function* (
     return { approval, unchanged, published };
   }
   const attempts = yield* readAttempts(kv);
+  if (attempts?.fence === pilot.version && unchanged)
+    return yield* Effect.fail(conflict());
   const approval = attempts?.approvals.find(
     (attempt) => stampOf(attempt) === pilot.stamp,
   );

@@ -170,7 +170,7 @@ export const deliver = Effect.fnUntraced(function* (
     readonly beforeAcknowledge?: Effect.Effect<void, Response>;
     // Inside the transaction, validate durable facts first, then return
     // the exact authorised clock sample or refuse without clearing pending.
-    readonly acknowledgementTime?: () => number | undefined;
+    readonly acknowledgementTime?: () => number | Response | undefined;
   },
 ) {
   const { kv } = storage;
@@ -250,6 +250,7 @@ export const deliver = Effect.fnUntraced(function* (
     const appliedAt = checks.acknowledgementTime
       ? checks.acknowledgementTime()
       : clock.currentTimeMillisUnsafe();
+    if (appliedAt instanceof Response) return appliedAt;
     if (appliedAt === undefined) return failure(403);
     kv.put("appliedAt", appliedAt);
     kv.put("applied", target);

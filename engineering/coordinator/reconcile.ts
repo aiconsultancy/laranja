@@ -121,8 +121,7 @@ export const reconcile = Effect.fnUntraced(function* (
       if (
         !latest ||
         latest.applied !== ack.applied ||
-        (!latest.applied &&
-          !afterPredecessor(kv, recovery?.recordedAt ?? checked)) ||
+        (!latest.applied && !afterPredecessor(kv, checked, recovery)) ||
         (latest.applied && latest.since !== ack.since) ||
         !matchesRollbackClaim(
           kv,

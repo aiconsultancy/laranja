@@ -728,10 +728,19 @@ test(
         expect((yield* site.submit(operator, stop)).status).toBe(403);
         const marker = yield* site.readRelease;
         expect(marker.text).not.toBe(site.bytes);
-        yield* site.loadSnapshot({
+        expect((yield* site.approve(stop)).status).toBe(200);
+        const rows = {
           ...(yield* site.snapshot).storage,
           "migration:reservations:stale": {},
+        };
+        yield* site.loadSnapshot({
+          ...rows,
+          ["handover:execution:" + "c".repeat(64)]: {},
         });
+        const broken = yield* site.snapshot;
+        expect((yield* site.submit(operator, stop)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(broken);
+        yield* site.loadSnapshot(rows);
         yield* site.run(pause, site.paused);
         expect(yield* site.readRelease).toEqual(marker);
         const pin = yield* site.stage(activate);

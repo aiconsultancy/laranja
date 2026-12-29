@@ -466,18 +466,19 @@ type ReadHost = Pick<DurableObjectState, "id"> & {
   readonly storage: { readonly kv: Pick<SyncKvStorage, "get" | "list"> };
 };
 
-// Only forward transitions use this preflight. A restored or interrupted
-// pilot still has its own recovery checks.
+// An interrupted Pause can still record its gate with a damaged
+// reservation index so the operator can Restore. Check every execution.
 function canAdvance(
   kv: InspectionStore,
   source: typeof Source.Type,
   approval: typeof HandoverApproval.Type,
   session: PolicySnapshot,
   now: number,
+  fenced: boolean,
 ) {
   const { instruction, target } = approval.order;
   if (
-    hasReservations(kv) ||
+    (!(fenced && instruction._tag === "Pause") && hasReservations(kv)) ||
     hasReopening(kv) ||
     hasJournal(kv) ||
     !exact(target, source.target)
@@ -727,10 +728,17 @@ export const migrate = Effect.fnUntraced(function* (
   }
   const advancing =
     (instruction._tag === "Activate" && before?.epoch === instruction.epoch) ||
-    (instruction._tag === "Pause" && before === null && !paused);
+    (instruction._tag === "Pause" && before === null);
   if (
     advancing &&
-    !canAdvance(kv, source, proposed, session, yield* Clock.currentTimeMillis)
+    !canAdvance(
+      kv,
+      source,
+      proposed,
+      session,
+      yield* Clock.currentTimeMillis,
+      paused,
+    )
   )
     return conflict();
   if (!(yield* confirmed(bindings, target))) return conflict();

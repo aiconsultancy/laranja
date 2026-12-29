@@ -241,6 +241,17 @@ test.each(["same order", "backup order"])(
         expect(written.text).toBe(site.bytes + "\n");
         // A visible stamp proves the switch, but cannot authorise the caller.
         const before = yield* site.snapshot;
+        yield* site.loadSnapshot({
+          ...before.storage,
+          ["handover:reopening-attempts"]: {
+            fence: written.version,
+            approvals: [admitted],
+          },
+        });
+        const damaged = yield* site.snapshot;
+        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(damaged);
+        yield* site.loadSnapshot(before.storage);
         yield* site.put(scope + "/fixture-time", {
           phase: "commit",
           at: site.candidate.active.receipt.expires,
