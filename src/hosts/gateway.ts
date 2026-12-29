@@ -37,6 +37,7 @@ import {
 } from "./environment-binding.ts";
 import {
   projectAccess,
+  admitPipeline,
   commandBody,
   form,
   releaseUnread,
@@ -938,11 +939,7 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
   ) {
-    const handoff = yield* PipelineHandoff;
-    if (handoff && !handoff.accept(request, yield* Effect.fiber)) {
-      yield* Effect.uninterruptible(handoff.release(request));
-      return error(403);
-    }
+    yield* admitPipeline(request, yield* PipelineHandoff);
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");

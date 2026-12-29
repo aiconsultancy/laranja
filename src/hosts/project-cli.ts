@@ -2,7 +2,11 @@ import { Clock, Console, Duration, Effect, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
-import { beforeDispatch, releaseUnread } from "./gateway-input.ts";
+import {
+  beforeDispatch,
+  releaseUnread,
+  PipelineRequest,
+} from "./gateway-input.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
 import {
@@ -105,14 +109,6 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
 export const PipelineDeadline = Schema.BigInt.check(
   Schema.isGreaterThanBigInt(0n),
 ).pipe(Schema.brand("PipelineDeadline"));
-
-// Single-use transport. Refuse even a synchronous clone before it
-// can create a second branch outside the CLI's cancellation scope.
-class PipelineRequest extends Request {
-  override clone(): never {
-    throw PlanError.make({ phase: "access" });
-  }
-}
 
 type Operator = {
   readonly pipeline: {
@@ -223,6 +219,7 @@ const readPipeline = Effect.fnUntraced(function* (
           if (!bound(input)) return Effect.fail(denied());
           const post = operator.pipeline.post(input);
           if (!bound(input)) return Effect.fail(denied());
+          // Only get_pipeline can dispatch here, so cancellation never interrupts a write.
           // A child inherits services, but cannot take ownership of dispatch.
           const local = Effect.withFiber((owner) =>
             post.pipe(
@@ -280,10 +277,11 @@ const readPipeline = Effect.fnUntraced(function* (
   // the final authorization sample and handing the line to the sink.
   return yield* Effect.try({
     try: () => {
+      const write = logger.log.bind(logger);
       if (!current()) throw new Error("expired operator session");
 
       writing = true;
-      logger.log(text);
+      write(text);
     },
     catch: () => (writing ? PlanError.make({ phase: "output" }) : denied()),
   });

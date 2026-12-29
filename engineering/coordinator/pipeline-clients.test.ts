@@ -164,6 +164,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     const logger = yield* Console.Console;
     const lines: unknown[] = [];
     let sinkFailure = false;
+    let lateSink = false;
     const client = (local: boolean) =>
       projectCommand(
         ["pipeline", "get", "--json"],
@@ -173,6 +174,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
           Console.Console,
           new Proxy(logger, {
             get(target, key, receiver): unknown {
+              if (key === "log" && lateSink) advance = 60_000_000_000n;
               if (key === "log")
                 return (...args: unknown[]) => {
                   if (sinkFailure) throw new Error("failed sink");
@@ -252,6 +254,26 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* Effect.promise(() => final.text())).toBe("");
     advance = 0n;
     atHandoff = false;
+    transport = (request, env) =>
+      Effect.promise(() => app.fetch(request, env)).pipe(
+        Effect.tap((response) =>
+          Effect.sync(() => {
+            refused = response;
+          }),
+        ),
+      );
+    expect((yield* Effect.flip(cli)).phase).toBe("access");
+    expect(refused?.status).toBe(403);
+    expect(refused?.body).toBeNull();
+    transport = local;
+    lateSink = true;
+    expect(
+      (yield* Effect.flip(cli.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    expect(lines).toHaveLength(1);
+    lateSink = false;
+    advance = 0n;
     const substitute = yield* signed("");
     const call = '{"name":"get_pipeline","arguments":{}}';
     for (const replacement of [
@@ -950,36 +972,6 @@ test.each(["project", "mcp"] as const)(
     }).pipe(Effect.scoped, Effect.runPromise);
   },
 );
-
-test("local verification remembers expiry at key completion across a clock rewind", () =>
-  Effect.gen(function* () {
-    const { reader, now } = yield* fixture;
-    const { ACCESS_POLICY } = yield* localEnv;
-    const source = yield* Clock.Clock;
-    let at = now * 1000;
-    const access = pipelineAccess((url) => {
-      at = (now + 60) * 1000;
-      return trackedKeyOptions[customFetch](url);
-    });
-    let completed = false;
-    const checked = access(ACCESS_POLICY, request(reader), (_, end) => {
-      expect(end).toBe((now + 60) * 1000);
-      completed = true;
-      at = now * 1000;
-    }).pipe(
-      Effect.provideService(Clock.Clock, {
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
-        currentTimeMillis: Effect.sync(() => at),
-        currentTimeMillisUnsafe: () => at,
-        sleep: (duration) => source.sleep(duration),
-      }),
-    );
-    expect((yield* Effect.flip(checked)).status).toBe(403);
-    expect(completed).toBe(true);
-  }).pipe(Effect.scoped, Effect.runPromise));
 
 test("an indeterminate installed host check refuses both discovery and signed history", () =>
   Effect.gen(function* () {

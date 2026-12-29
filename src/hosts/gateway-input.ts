@@ -1,5 +1,7 @@
 import { Clock, Effect, Stream } from "effect";
 
+import { PlanError } from "../preview-plan/index.ts";
+import type { PipelineHandoff } from "./project-operations.ts";
 import { verificationClock } from "./verification-clock.ts";
 const error = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
@@ -110,7 +112,10 @@ export const projectAccess = Effect.fnUntraced(function* <
       verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
     );
     const now = verification.clock.currentTimeMillisUnsafe();
-    if (!verification.validAt(actor.sessionActiveAt, now, now))
+    if (
+      !verification.validAt(actor.sessionActiveAt, now, now) ||
+      request.signal.aborted
+    )
       return yield* Effect.fail(error(403));
     return { actor, access: { ...original, verification } };
   }).pipe(Effect.catchDefect(() => Effect.fail(error(403))));
@@ -143,3 +148,29 @@ export function checkedInput<A>(
     ),
   );
 }
+
+// Single-use transport. Refuse even a synchronous clone before it
+// can create a second branch outside the CLI's cancellation scope.
+export class PipelineRequest extends Request {
+  override clone(): never {
+    throw PlanError.make({ phase: "access" });
+  }
+}
+
+// A fresh runtime drops the local handoff. The request still belongs to
+// the CLI and cannot become an ordinary project request in that runtime.
+export const admitPipeline = Effect.fnUntraced(function* (
+  request: Request,
+  handoff: typeof PipelineHandoff.Service,
+) {
+  if (
+    handoff
+      ? handoff.accept(request, yield* Effect.fiber)
+      : !(request instanceof PipelineRequest)
+  )
+    return;
+  yield* Effect.uninterruptible(
+    handoff ? handoff.release(request) : releaseUnread(request),
+  );
+  return yield* Effect.fail(error(403));
+});
