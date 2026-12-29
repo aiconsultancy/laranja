@@ -16,7 +16,7 @@ const failureLines = 14;
 const driftTicks = 1000n;
 const guid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const root =
-  /^<TestRun id="([a-f0-9-]+)" name="@([A-Za-z0-9._-]+) ([\d :-]{19})" xmlns="http:\/\/microsoft.com\/schemas\/VisualStudio\/TeamTest\/2010">$/;
+  /^<TestRun id="([a-f0-9-]+)" name="@([A-Za-z0-9._-]+) ([\d :-]{19})" xmlns="http:\/\/microsoft\.com\/schemas\/VisualStudio\/TeamTest\/2010">$/;
 const times =
   /^  <Times creation="([^"]+)" queuing="\1" start="([^"]+)" finish="([^"]+)" \/>$/;
 const settings = /^  <TestSettings name="default" id="([a-f0-9-]+)">$/;
@@ -25,7 +25,7 @@ const result =
 const method =
   /^      <TestMethod codeBase="((?:\/[A-Za-z0-9_][\w.-]*)+\.dll)" adapterTypeName="executor:\/\/nunit3testexecutor\/" className="([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)" name="(\w+)" \/>$/;
 const message =
-  /^          <Message>  Assert.That\((0|-?[1-9]\d{0,8}), Is.EqualTo\((0|-?[1-9]\d{0,8})\)\)$/;
+  /^          <Message>  Assert\.That\((0|-?[1-9]\d{0,8}), Is\.EqualTo\((0|-?[1-9]\d{0,8})\)\)$/;
 
 // Compare UTC instants and elapsed times in .NET ticks (100 ns).
 function instant(raw: string | undefined) {

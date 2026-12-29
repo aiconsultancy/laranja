@@ -308,6 +308,7 @@ test("TRX declines unknown XML, references, invalid UTF-8, partial and unbounded
         xml.replaceAll("One", "X\0Y"),
         xml.replaceAll("One", "XéY"),
         xml.replace("TestRun id=", 'TestRun id="x" id='),
+        xml.replace("microsoft.com", "microsoftXcom"),
         xml.replace("TeamTest/2010", "TeamTest/2006"),
         xml.replaceAll("/workspace/", "/workspace/../"),
         xml.replaceAll("runner", "r".repeat(4096)),
@@ -504,6 +505,27 @@ test("TRX accepts one through 128 tests and refuses 129 even below the byte limi
     }
     const extra = passing(129);
     expect(extra.length).toBeLessThan(262144);
+    expect((yield* checkTRX(extra, 0, 1200).pipe(Effect.flip)).phase).toBe(
+      "evidence",
+    );
+  }).pipe(Effect.runPromise));
+
+test("the TRX byte limit includes the BOM and accepts exactly 256 KiB", () =>
+  Effect.gen(function* () {
+    const report = passing(128);
+    const spare = 262144 - report.length;
+    const padded = new TextDecoder("utf-8", { ignoreBOM: true })
+      .decode(report)
+      .replaceAll(
+        'className="',
+        'className="' + "X".repeat(Math.floor(spare / 128)),
+      )
+      .replace('className="', 'className="' + "X".repeat(spare % 128));
+    const exact = encode(padded);
+    expect(exact.length).toBe(262144);
+    expect(hash(exact)).toBe(yield* checkTRX(exact, 0, 1200));
+    const extra = encode(padded.replace('className="', 'className="X'));
+    expect(extra.length).toBe(262145);
     expect((yield* checkTRX(extra, 0, 1200).pipe(Effect.flip)).phase).toBe(
       "evidence",
     );
