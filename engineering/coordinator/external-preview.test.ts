@@ -9,6 +9,7 @@ import { Effect, Schema } from "effect";
 import { customFetch } from "jose";
 
 import { verifier } from "../../src/hosts/access.ts";
+import { EventPage, type EventCursor } from "../../src/hosts/change-events.ts";
 import {
   ChangeStreamId,
   Comparison,
@@ -17,11 +18,13 @@ import {
 } from "../../src/hosts/hosted-change.ts";
 import { bundleDigest, hash } from "../../src/hosts/import-site.ts";
 import { Receipt, Ticket } from "../../src/hosts/release.ts";
+import type { Store } from "../../src/hosts/store.ts";
 import {
   EntryIdentity,
   RepositoryPath,
   type Snapshot,
 } from "../../src/preview-plan/index.ts";
+import { Principal } from "../../src/release/index.ts";
 import {
   acceptExternal,
   prepareExternalPreview,
@@ -64,6 +67,73 @@ const exercise = Effect.fnUntraced(function* (
   const { pin } = chosen.candidates[0];
   const { source, base, revision, root, scope } = pin;
   ok(source);
+  const watch = (after?: typeof EventCursor.Type) => ({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: {
+      name: "watch_change_events",
+      arguments: { changeId: pin.changeId, ...(after && { after }) },
+    },
+  });
+  const watchReply = Effect.fnUntraced(function* (
+    req: Request,
+    { STORE, ACCESS_POLICY }: typeof env,
+  ) {
+    let writes = 0;
+    const monitored: Store = {
+      get: (key) => STORE.get(key),
+      head: (key) => STORE.head(key),
+      put: (...args) => {
+        writes++;
+        return STORE.put(...args);
+      },
+    };
+    const reply = yield* Effect.promise(() =>
+      worker.fetch(req, { STORE: monitored, ACCESS_POLICY }),
+    );
+    expect(writes).toBe(0);
+    return reply;
+  });
+  const strict = { onExcessProperty: "error" } as const;
+  const page = Effect.fnUntraced(function* (
+    after?: typeof EventCursor.Type,
+    who: string = agent,
+    policy: typeof env = env,
+  ) {
+    const req = yield* request(who, "/p/mcp", watch(after));
+    const reply = yield* watchReply(req, policy);
+    expect(reply.headers.get("Cache-Control")).toContain("no-store");
+    const { result } = yield* Schema.decodeUnknownEffect(
+      Schema.Struct({
+        jsonrpc: Schema.Literal("2.0"),
+        id: Schema.Literal(1),
+        result: Schema.Struct({
+          structuredContent: EventPage,
+          content: Schema.Tuple([
+            Schema.Struct({
+              type: Schema.Literal("text"),
+              text: Schema.String,
+            }),
+          ]),
+        }),
+      }),
+      strict,
+    )(yield* success(reply));
+    expect(result.content).toHaveLength(1);
+    expect(
+      yield* Schema.decodeEffect(
+        Schema.fromJsonString(EventPage),
+        strict,
+      )(result.content[0].text),
+    ).toEqual(result.structuredContent);
+    return result.structuredContent;
+  });
+  const start = yield* page();
+  expect(start.mode).toBe("snapshot");
+  expect(start.snapshot?.selection?.current).toBe(true);
+  expect(start.cursor.streamId).toBe(chosen.streamId);
+  expect(start.snapshot?.candidates[0].preview).toBeUndefined();
   const inputs = {
     pin,
     contributions: [{ source, base, revision, paths: [root] }],
@@ -422,6 +492,34 @@ const exercise = Effect.fnUntraced(function* (
   expect(store.writes()).toBe(0);
   expect(yield* Effect.promise(() => env.STORE.head("release"))).toBeNull();
   ok(verified.streamId);
+  const published = yield* page(start.cursor);
+  expect(published.mode).toBe("snapshot");
+  expect(published.snapshot?.candidates[0].preview).toEqual({
+    status: "verified",
+    ticket,
+    verifier: Principal.make(reviewer),
+  });
+  expect(published.cursor.sequence).toBe(verified.sequence);
+  expect(yield* page(start.cursor)).toEqual(published);
+  expect((yield* page(published.cursor)).mode).toBe("current");
+  const noAccess = yield* request(producer, "/p/mcp", watch(published.cursor));
+  const blocked = yield* watchReply(noAccess, producerEnv);
+  expect(blocked.status).toBe(403);
+  expect(yield* Effect.promise(() => blocked.text())).toBe("");
+  const withdrawn = yield* request(agent, "/p/mcp", watch(published.cursor));
+  const withdrawnAccess = {
+    ...env,
+    ACCESS_POLICY: yield* json({
+      ...access,
+      members: access.members.filter((member) => member.principal !== agent),
+    }),
+  };
+  const lost = yield* watchReply(withdrawn, withdrawnAccess);
+  expect(lost.status).toBe(403);
+  expect(
+    (yield* page(undefined, reviewer, withdrawnAccess)).cursor.streamId,
+  ).toBe(verified.streamId);
+  expect(yield* Effect.promise(() => lost.text())).toBe("");
   const expected = {
     streamId: verified.streamId,
     sequence: verified.sequence,
@@ -479,6 +577,20 @@ const exercise = Effect.fnUntraced(function* (
     "compare",
   ]);
   expect(moved.reason).toBe("conflict");
+  const replacement = yield* page(published.cursor);
+  expect(replacement.mode).toBe("snapshot");
+  expect(replacement.cursor.streamId).toBe(published.cursor.streamId);
+  expect(replacement.snapshot?.candidates[0]).toMatchObject({
+    pin: { revision: "d".repeat(40), generation: 2 },
+    approvalStatus: "stale",
+    preview: { status: "stale" },
+  });
+  expect(replacement.snapshot?.candidates[0].preview).toEqual({
+    status: "stale",
+  });
+  expect(replacement.snapshot?.selection?.current).toBe(false);
+  expect((yield* page(replacement.cursor)).mode).toBe("current");
+  expect(yield* Effect.promise(() => env.STORE.head("release"))).toBeNull();
   expect(store.writes()).toBe(0);
   expect(yield* Effect.flip(prepare({ ...host, expected }))).toMatchObject({
     reason: "conflict",
