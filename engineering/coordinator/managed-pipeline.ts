@@ -19,6 +19,7 @@ import { Origin } from "../../src/hosts/release-origin.ts";
 import {
   CandidatePin,
   ChangeScope,
+  ManagedChoices,
   validRegistration,
   managedSelection,
   PlanError,
@@ -34,10 +35,15 @@ const Destination = Schema.Struct({
   environment: Schema.Literal("preview"),
   pin: CandidatePin,
 });
+const ApprovedChoices = Schema.Struct({
+  destination: Destination,
+  choices: ManagedChoices,
+});
 export const PipelineBinding = Schema.Struct({
   policy: Policy,
   destination: Destination,
   setup: ManagedTestSetup,
+  approvedChoices: Schema.optionalKey(ApprovedChoices),
 });
 
 type HistoryReader = Parameters<typeof readManagedTestHistory>[1];
@@ -76,13 +82,20 @@ export function sessionPermits(host: PipelineHost) {
 const strict = { onExcessProperty: "error" } as const;
 const binding = Schema.decodeUnknownOption(PipelineBinding, strict);
 const sameBinding = Schema.toEquivalence(PipelineBinding);
+const sameApproval = Schema.toEquivalence(Schema.UndefinedOr(ApprovedChoices));
 const samePin = Schema.toEquivalence(CandidatePin);
 const sameScope = Schema.toEquivalence(ChangeScope);
 export function consistentPipeline({
   setup,
   destination,
   policy,
+  approvedChoices,
 }: typeof PipelineBinding.Type) {
+  // A recipe can stay valid across a proposal change. Its operator approval
+  // belongs to the exact selection captured when the choices were made.
+  const expected = setup.choices && { destination, choices: setup.choices };
+  if (!sameApproval(approvedChoices, expected)) return false;
+
   const recipe = managedSelection(
     setup.discovery,
     setup.catalog,

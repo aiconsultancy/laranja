@@ -4,6 +4,33 @@ import { customFetch, type RemoteJWKSetOptions } from "jose";
 import { verifier } from "../../src/hosts/access.ts";
 import { verificationClock } from "../../src/hosts/verification-clock.ts";
 
+function readKeys(response: Response, clock: Clock.Clock) {
+  const { body } = response;
+  if (!body || response.status !== 200)
+    return Promise.resolve(body?.cancel()).then(
+      () => new Response(null, { status: 403 }),
+    );
+
+  const bytes = new Uint8Array(64 * 1024);
+  let used = 0;
+  return body
+    .pipeTo(
+      new WritableStream<Uint8Array>({
+        write(chunk) {
+          if (chunk.byteLength > bytes.length - used)
+            throw new RangeError("Key set exceeds 64 KiB");
+          bytes.set(chunk, used);
+          used += chunk.byteLength;
+        },
+        close() {
+          // Sample completion before jose can yield during verification.
+          clock.currentTimeMillisUnsafe();
+        },
+      }),
+    )
+    .then(() => new Response(bytes.subarray(0, used)));
+}
+
 // Offline host only. Give each verification its own key lookup. Aborting
 // that request cannot tear down another caller's in-flight operation.
 // The supplied transport must honour abort through body consumption.
@@ -26,16 +53,7 @@ export function pipelineAccess(
                     request.signal,
                     interrupted,
                   ]),
-                }).then((response) =>
-                  response.arrayBuffer().then((bytes) => {
-                    // Pin completion of the trusted body before jose can
-                    // yield for signature verification and miss a rewind.
-                    samples.clock.currentTimeMillisUnsafe();
-                    return response.status === 200
-                      ? new Response(bytes)
-                      : new Response(null, { status: 403 });
-                  }),
-                ),
+                }).then((response) => readKeys(response, samples.clock)),
             },
             "tracked",
           );
