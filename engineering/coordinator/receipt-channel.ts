@@ -1,4 +1,4 @@
-import { Effect, Option, Schema, Stream } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { State } from "../../src/release/index.ts";
@@ -81,32 +81,8 @@ const receipt: Operation = {
   },
 };
 
-// Do not let a forged zero length turn a body into an empty request.
-// A Workerd POST may expose an empty stream even with a zero length.
-const inspect = Effect.fnUntraced(function* (request: Request, env: Bindings) {
-  const { body } = request;
-  if (body && request.headers.get("Content-Length") === "0") {
-    const empty = yield* Stream.fromReadableStream({
-      evaluate: () => body,
-      onError: () => false,
-    }).pipe(
-      Stream.filter((chunk) => chunk.byteLength > 0),
-      Stream.runHead,
-      Effect.map(Option.isNone),
-      Effect.timeout("1 second"),
-      Effect.orElseSucceed(() => false),
-    );
-    if (!empty)
-      return new Response(null, {
-        status: 400,
-        headers: { "Cache-Control": "no-store" },
-      });
-  }
-  return yield* relay(request, env, receipt);
-});
-
 export default {
   fetch(request: Request, env: Bindings) {
-    return Effect.runPromise(inspect(request, env));
+    return Effect.runPromise(relay(request, env, receipt));
   },
 };

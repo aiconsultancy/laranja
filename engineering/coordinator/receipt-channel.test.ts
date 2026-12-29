@@ -35,7 +35,6 @@ test(
         });
         const headers = {
           "Cf-Access-Jwt-Assertion": yield* keys.token(human),
-          "Content-Length": "0",
           "X-Laranja-Order": orderDigest,
         };
         const before = yield* site.snapshot;

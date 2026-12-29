@@ -388,7 +388,8 @@ Keep the normal Access application in front of it. The caller cannot select
 another operation. The reader sends only the assertion and order header.
 It preserves the checked 200 or the explicit 409 warnings below. Denials
 by the coordinator, empty conflicts, timeouts and unexpected replies return
-an empty 503. They give no evidence of what happened.
+an empty 503. They give no evidence of what happened. A timeout does not
+cancel outstanding coordinator work. Drain it before removing controls.
 
 This test uses synthetic sign-ins and local storage. It installs no route.
 Before live use, independently verify the deployment and bindings, measure

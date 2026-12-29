@@ -438,8 +438,28 @@ test("the receipt channel pins the operator request and retains conflict warning
       const stamp = digest + ":37";
       const confirmed = { ...saved, reopening: { _tag: "Confirmed", stamp } };
       const conflict = { ...saved, reopeningEvidence: "unverified" };
+      const transition = (_tag: string, epoch: number, phase: string) => ({
+        ...saved,
+        receipt: {
+          instruction: { _tag, epoch, scope },
+          fence: { ...fence, epoch: epoch + 1, phase },
+        },
+      });
+      const pause = transition("Pause", 1, "paused");
+      const activate = transition("Activate", 2, "active");
       for (const [status, answer] of [
         [200, confirmed],
+        [200, pause],
+        [200, activate],
+        [409, { ...pause, reopeningEvidence: "unverified" }],
+        [409, { ...activate, importExecution: "unverified" }],
+        [
+          200,
+          {
+            ...transition("Restore", 3, "restored"),
+            reopening: confirmed.reopening,
+          },
+        ],
         [
           200,
           {
@@ -481,6 +501,19 @@ test("the receipt channel pins the operator request and retains conflict warning
           [orderHeader.toLowerCase()]: digest,
         });
       }
+      const streamed = fixture(() => Promise.resolve(Response.json(confirmed)));
+      const empty = request({}, { body: "" }, receiptUrl);
+      empty.headers.delete("Content-Length");
+      expect(empty.body).not.toBeNull();
+      expect((yield* inspect(empty, streamed.env)).status).toBe(200);
+      expect(streamed.calls).toHaveLength(1);
+      const plain = fixture(() =>
+        Promise.resolve(new Response(null, { status: 409 })),
+      );
+      yield* expectEmpty(
+        yield* inspect(request({}, {}, receiptUrl), plain.env),
+        503,
+      );
       const blocked = fixture(() => Promise.resolve(Response.json(confirmed)));
       for (const [input, status] of [
         [request(), 404],
@@ -494,6 +527,11 @@ test("the receipt channel pins the operator request and retains conflict warning
         [request({ [orderHeader]: "b".repeat(64) }, {}, receiptUrl), 403],
         [request({}, { body: "Restore" }, receiptUrl), 400],
         [
+          request({ "Content-Length": "0" }, { body: "unexpected" }, statusUrl),
+          404,
+        ],
+        [request({ "Content-Length": "2" }, {}, receiptUrl), 400],
+        [
           request({ "Content-Length": "0" }, { body: "Restore" }, receiptUrl),
           400,
         ],
@@ -502,6 +540,7 @@ test("the receipt channel pins the operator request and retains conflict warning
       expect(blocked.calls).toHaveLength(0);
       for (const [status, answer] of [
         [409, confirmed],
+        [200, transition("Pause", 2, "paused")],
         [200, conflict],
         [200, saved],
         [200, { ...confirmed, importExecution: "unverified" }],

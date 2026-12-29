@@ -3,7 +3,7 @@ import { Effect, Schema } from "effect";
 import type { EnvironmentBindings } from "../../src/hosts/environment-binding.ts";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { Origin } from "../../src/hosts/release-origin.ts";
-import { OrderDigest } from "./handover-order.ts";
+import { emptyInspection, OrderDigest } from "./handover-order.ts";
 
 export type Bindings = Required<
   Pick<EnvironmentBindings, "ENVIRONMENTS" | "ENVIRONMENT_SCOPE">
@@ -114,9 +114,14 @@ const relayOrder = Effect.fn("operator.relay")(function* (
   const token = request.headers.get(assertion);
   if (!isAssertion(token)) return reply(403);
   if (request.headers.get(orderHeader) !== order) return reply(403);
-  // Workers may expose an explicitly empty POST body as a non-null stream.
-  if (request.body !== null && request.headers.get("Content-Length") !== "0")
-    return reply(400);
+  const length = request.headers.get("Content-Length");
+  if (operation.inspect !== undefined) {
+    if (
+      (length !== null && length !== "0") ||
+      !(yield* emptyInspection(request))
+    )
+      return reply(400);
+  } else if (request.body !== null && length !== "0") return reply(400);
   return yield* dispatch(env, scope, operation, order, {
     [assertion]: token,
     [orderHeader]: order,

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Option, Schema, Stream } from "effect";
 
 import { Principal } from "../../src/release/index.ts";
 
@@ -20,4 +20,20 @@ export const ApprovalReceipt = Schema.Struct({
   step: Schema.Literals(["Import", "Pause", "Activate", "Restore"]),
   approver: Principal,
   expires: Schema.Int.check(Schema.isGreaterThan(0)),
+});
+
+// Workerd may expose an empty POST as a stream with no length header.
+// Only wait for the first nonempty chunk while holding the private gate.
+export const emptyInspection = Effect.fnUntraced(function* ({ body }: Request) {
+  if (body === null) return true;
+  return yield* Stream.fromReadableStream({
+    evaluate: () => body,
+    onError: () => false,
+  }).pipe(
+    Stream.filter((chunk) => chunk.byteLength > 0),
+    Stream.runHead,
+    Effect.map(Option.isNone),
+    Effect.timeout("1 second"),
+    Effect.orElseSucceed(() => false),
+  );
 });
