@@ -8,6 +8,7 @@ import {
   ManagedReportPath,
   PlanError,
 } from "../preview-plan/index.ts";
+import { checkJUnit, JUnitReportDigest } from "./managed-junit.ts";
 import {
   checkPlaywright,
   PlaywrightReportDigest,
@@ -38,16 +39,23 @@ export const ManagedCommandExit = Schema.Struct({
   exitCode: Schema.Literals([0, 1]),
   durationMs: ManagedTestResult.fields.durationMs,
 });
-const path = ManagedReportPath.check(Schema.isPattern(/\.json$/));
+const jsonPath = ManagedReportPath.check(Schema.isPattern(/\.json$/));
+const xmlPath = ManagedReportPath.check(Schema.isPattern(/\.xml$/));
 const PlaywrightInput = Schema.Struct({
   exit: ManagedCommandExit,
-  path,
+  path: jsonPath,
   bytes: Schema.Uint8Array,
 });
+const JUnitInput = Schema.Struct({ ...PlaywrightInput.fields, path: xmlPath });
 export const ManagedPlaywrightEvidence = Schema.Struct({
   exit: ManagedCommandExit,
-  path,
+  path: jsonPath,
   digest: PlaywrightReportDigest,
+});
+export const ManagedJUnitEvidence = Schema.Struct({
+  exit: ManagedCommandExit,
+  path: xmlPath,
+  digest: JUnitReportDigest,
 });
 
 type CommandExit = typeof ManagedCommandExit.Type;
@@ -60,12 +68,13 @@ type Check =
       readonly run: Run;
       readonly result: Result;
     };
-type VerifyReport = (
+type VerifyReport<Evidence> = (
   setup: typeof ManagedTestSetup.Type,
-  evidence: typeof ManagedPlaywrightEvidence.Type,
+  evidence: Evidence,
 ) => boolean;
 type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
-  readonly verifiedReport?: VerifyReport;
+  readonly verifiedReport?: VerifyReport<typeof ManagedPlaywrightEvidence.Type>;
+  readonly verifiedJUnit?: VerifyReport<typeof ManagedJUnitEvidence.Type>;
   // A trusted synchronous gate under the host's policy and registration
   // fence. Verify the origin even when the requesting pin has changed.
   readonly eligible: (
@@ -80,20 +89,27 @@ type CommandHost = Host & {
     exit: CommandExit,
   ) => boolean;
 };
-type PlaywrightHost = Host & { readonly verifiedReport: VerifyReport };
+type PlaywrightHost = Host & Required<Pick<Host, "verifiedReport">>;
+type JUnitHost = Host & Required<Pick<Host, "verifiedJUnit">>;
 const sameExecution = Schema.toEquivalence(ManagedExecution);
 const strict = { onExcessProperty: "error" } as const;
 const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
 const samePin = Schema.toEquivalence(CandidatePin);
-const sameResult = Schema.toEquivalence(ManagedTestResult);
+type Capture = {
+  readonly path: typeof ManagedReportPath.Type;
+  readonly proof:
+    | { readonly digest: typeof PlaywrightReportDigest.Type }
+    | { readonly junitDigest: typeof JUnitReportDigest.Type };
+};
 const Stored = Schema.fromJsonString(
   Schema.Struct({
     run: ManagedRun,
     result: Schema.NullOr(ManagedTestResult),
     digest: Schema.optionalKey(PlaywrightReportDigest),
+    junitDigest: Schema.optionalKey(JUnitReportDigest),
   }).check(
-    Schema.makeFilter(
-      ({ result, digest }) => result !== null || digest === undefined,
+    Schema.makeFilter(({ result, digest, junitDigest }) =>
+      result === null ? !digest && !junitDigest : !digest || !junitDigest,
     ),
   ),
 );
@@ -157,12 +173,14 @@ function read(db: DatabaseSync, key: Run["key"]) {
 
 // A pre-intake summary has no report provenance. Never infer it from
 // the fingerprint or substitute the requesting head for the origin.
-function originalEvidence(
-  { execution }: typeof ManagedTestSetup.Type,
-  report: typeof path.Type,
-  { run, result, digest }: typeof Stored.Type,
+function verifyOriginal(
+  host: Host,
+  setup: typeof ManagedTestSetup.Type,
+  path: typeof ManagedReportPath.Type,
+  { run, result, digest, junitDigest }: typeof Stored.Type,
 ) {
-  if (!result || !digest || !execution) return;
+  const { execution } = setup;
+  if (!result || !execution) return;
   const exit = ManagedCommandExit.make({
     run,
     execution,
@@ -170,7 +188,21 @@ function originalEvidence(
     exitCode: result.result === "passed" ? 0 : 1,
     durationMs: result.durationMs,
   });
-  return ManagedPlaywrightEvidence.make({ exit, path: report, digest });
+  if (digest && Schema.is(jsonPath)(path))
+    return (
+      host.verifiedReport?.(
+        setup,
+        ManagedPlaywrightEvidence.make({ exit, path, digest }),
+      ) === true
+    );
+  if (junitDigest && Schema.is(xmlPath)(path))
+    return (
+      host.verifiedJUnit?.(
+        setup,
+        ManagedJUnitEvidence.make({ exit, path, digest: junitDigest }),
+      ) === true
+    );
+  return;
 }
 
 export const reserveManagedTest = Effect.fnUntraced(function* (
@@ -180,9 +212,13 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
   const planned = yield* prepareManagedTest(host);
   if (planned.status !== "needed") return planned;
   const { setup, report, ...target } = planned;
-  if (report !== null && !Schema.is(path)(report)) return yield* invalid();
-  if (report !== null && typeof host.verifiedReport !== "function")
-    return yield* denied();
+  if (report !== null) {
+    if (Schema.is(jsonPath)(report)) {
+      if (typeof host.verifiedReport !== "function") return yield* denied();
+    } else if (Schema.is(xmlPath)(report)) {
+      if (typeof host.verifiedJUnit !== "function") return yield* denied();
+    } else return yield* invalid();
+  }
   const { key } = target;
   const state = yield* store(db, () => {
     let existing = read(db, key);
@@ -212,14 +248,10 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
     // A denied caller must not trigger provenance checks or discover a
     // legacy row. Recheck authority after consulting the trusted verifier.
     if (existing.result && report !== null) {
-      const evidence = originalEvidence(setup, report, existing);
-      if (!evidence) return "unverified";
-      if (
-        host.verifiedReport?.(setup, evidence) !== true ||
-        host.eligible(setup, check) !== true
-      )
-        return null;
-    } else if (existing.digest !== undefined) return "unverified";
+      const verified = verifyOriginal(host, setup, report, existing);
+      if (verified === undefined) return "unverified";
+      if (!verified || host.eligible(setup, check) !== true) return null;
+    } else if (existing.digest || existing.junitDigest) return "unverified";
     return existing.result
       ? ({
           status: "reused",
@@ -269,8 +301,32 @@ export const finishManagedPlaywright = Effect.fnUntraced(function* (
   )(input, strict).pipe(Effect.mapError(invalid));
   const digest = yield* checkPlaywright(bytes, exit.exitCode, exit.durationMs);
   const evidence = ManagedPlaywrightEvidence.make({ exit, path, digest });
-  return yield* finishExit(db, host, exit, evidence, (setup) =>
-    host.verifiedReport(setup, evidence),
+  return yield* finishExit(
+    db,
+    host,
+    exit,
+    { path, proof: { digest } },
+    (setup) => host.verifiedReport(setup, evidence),
+  );
+});
+
+export const finishManagedJUnit = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: JUnitHost,
+  input: unknown,
+) {
+  const { exit, path, bytes } = yield* Schema.decodeUnknownEffect(JUnitInput)(
+    input,
+    strict,
+  ).pipe(Effect.mapError(invalid));
+  const digest = yield* checkJUnit(bytes, exit.exitCode, exit.durationMs);
+  const evidence = ManagedJUnitEvidence.make({ exit, path, digest });
+  return yield* finishExit(
+    db,
+    host,
+    exit,
+    { path, proof: { junitDigest: digest } },
+    (setup) => host.verifiedJUnit(setup, evidence),
   );
 });
 
@@ -278,7 +334,7 @@ function finishExit(
   db: DatabaseSync,
   host: Host,
   exit: CommandExit,
-  report: typeof ManagedPlaywrightEvidence.Type | null,
+  report: Capture | null,
   verified: (setup: typeof ManagedTestSetup.Type) => boolean,
 ) {
   const { run, exitCode, durationMs } = exit;
@@ -297,7 +353,7 @@ const record = Effect.fnUntraced(function* (
   { run, result }: typeof Report.Type,
   command?: {
     readonly exit: CommandExit;
-    readonly report: typeof ManagedPlaywrightEvidence.Type | null;
+    readonly report: Capture | null;
     readonly verified: (setup: typeof ManagedTestSetup.Type) => boolean;
   },
 ) {
@@ -319,8 +375,7 @@ const record = Effect.fnUntraced(function* (
       "UPDATE main.managed_tests SET entry = ? WHERE fingerprint = ? AND entry = ?",
     );
     const before = encode({ run, result: null });
-    const digest = command?.report?.digest;
-    const after = encode({ run, result, ...(digest ? { digest } : {}) });
+    const after = encode({ run, result, ...command?.report?.proof });
     const check: Check = { action: "finish", run, result };
     if (host.eligible(planned.setup, check) !== true) return "denied";
     if (
@@ -332,13 +387,9 @@ const record = Effect.fnUntraced(function* (
     if (update.run(after, run.key.fingerprint, before).changes === 1)
       return "recorded";
     const saved = read(db, run.key);
-    return saved &&
-      Schema.toEquivalence(ManagedRun)(saved.run, run) &&
-      saved.digest === digest &&
-      saved.result &&
-      sameResult(saved.result, result)
-      ? "recorded"
-      : "conflict";
+    // read() requires canonical encoding. Compare the entire original
+    // reservation, outcome and any report evidence on an ambiguous retry.
+    return saved && encode(saved) === after ? "recorded" : "conflict";
   });
   if (outcome === "denied") return yield* denied();
   if (outcome === "conflict") return yield* invalid();

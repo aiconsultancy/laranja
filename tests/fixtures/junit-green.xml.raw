@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="2" failures="0" skipped="0" time="0.008101">
+  <testsuite name="runner.test.ts" file="runner.test.ts" tests="2" assertions="2" failures="0" skipped="0" time="0.001494" hostname="runner" timestamp="2026-12-29T03:01:49.715Z">
+    <testcase name="passes" classname="" time="0.000037" file="runner.test.ts" line="2" assertions="1" />
+    <testcase name="follows" classname="" time="0.000027" file="runner.test.ts" line="3" assertions="1" />
+  </testsuite>
+</testsuites>
