@@ -1,4 +1,4 @@
-import { Effect, Schema, Stream } from "effect";
+import { Effect, Schema } from "effect";
 
 import { State } from "../release/index.ts";
 import { Policy } from "./access.ts";
@@ -58,53 +58,27 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
       if (env.ENVIRONMENT_EPOCH !== undefined)
         headers.set("X-Laranja-Epoch", env.ENVIRONMENT_EPOCH);
     }
-    // Own the request through the last body read. On interruption, wait
-    // for the binding to stop and discard even a late response.
-    return yield* Effect.acquireUseRelease(
-      Effect.try({
-        try() {
-          const controller = new AbortController();
-          const response = namespace.getByName(scope).fetch(
-            new Request("https://coordinator.invalid" + path, {
-              method: "POST",
-              body,
-              headers,
-              signal: controller.signal,
-            }),
-          );
-          return { controller, response };
-        },
-        catch: unavailable,
-      }),
-      ({ response }) =>
-        Effect.gen(function* () {
-          const result = yield* Effect.tryPromise({
-            try: () => response,
-            catch: unavailable,
-          });
-          if (!result.ok) return yield* Effect.fail(error(result.status));
-          const source = result.body;
-          if (!source) return yield* Effect.fail(unavailable());
-          const text = yield* Stream.fromReadableStream({
-            // Release the reader first. The outer finalizer aborts the
-            // request before waiting for a producer that may need that signal.
-            releaseLockOnEnd: true,
-            evaluate: () => source,
-            onError: unavailable,
-          }).pipe(Stream.decodeText(), Stream.mkString);
-          return {
-            body: text,
-            servingBy: result.headers.get(releaseServingByHeader),
-          };
-        }),
-      ({ controller, response }, exit) =>
-        Effect.promise(async () => {
-          if (exit._tag === "Success") return;
-          controller.abort();
-          const result = await response.catch(() => undefined);
-          await result?.body?.cancel().catch(() => undefined);
-        }),
-    );
+    const result = yield* Effect.tryPromise({
+      try: (signal) =>
+        namespace.getByName(scope).fetch(
+          new Request("https://coordinator.invalid" + path, {
+            method: "POST",
+            body,
+            headers,
+            signal,
+          }),
+        ),
+      catch: unavailable,
+    });
+    if (!result.ok) return yield* Effect.fail(error(result.status));
+    return yield* Effect.tryPromise({
+      try: () =>
+        result.text().then((body) => ({
+          body,
+          servingBy: result.headers.get(releaseServingByHeader),
+        })),
+      catch: unavailable,
+    });
   });
   const invoke = Effect.fn("environment.view")(function* (
     action?: typeof EnvironmentInput.Type,

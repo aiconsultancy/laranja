@@ -74,6 +74,160 @@ const rehearsal = Effect.gen(function* () {
   let pause = false;
   let checking = false;
   let revokeAtDelivery = false;
+  let stopped: Promise<void> = Promise.resolve();
+  const respond = async (name: string, request: Request) => {
+    if (
+      name !== scope ||
+      request.url !== "https://coordinator.invalid/_environment" ||
+      request.headers.get("Cf-Access-Jwt-Assertion") !== signed ||
+      (await request.text()) !== "{}"
+    )
+      return new Response(null, { status: 403 });
+    if (
+      mode === "stall-body" ||
+      mode === "stall-error" ||
+      mode === "discard-body" ||
+      mode === "slow-denial"
+    ) {
+      if (!stalled) {
+        stalled = true;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("{"));
+              if (mode === "stall-error")
+                request.signal.addEventListener(
+                  "abort",
+                  () => {
+                    controller.error(new Error("private-token"));
+                    stopped = Bun.sleep(75).then(() => {
+                      cancelled = true;
+                    });
+                  },
+                  { once: true },
+                );
+            },
+            async cancel() {
+              await Bun.sleep(mode === "slow-denial" ? 480 : 10);
+              cancelled = mode === "discard-body" || request.signal.aborted;
+            },
+          }),
+          {
+            status:
+              mode === "slow-denial"
+                ? 403
+                : mode === "discard-body"
+                  ? 409
+                  : 200,
+          },
+        );
+      }
+      if (!cancelled) return new Response(null, { status: 403 });
+    }
+    if (mode === "stall") {
+      if (!stalled) {
+        stalled = true;
+        return new Promise<Response>((resolve) => {
+          request.signal.addEventListener(
+            "abort",
+            () => {
+              cancelled = true;
+              resolve(new Response(null, { status: 503 }));
+            },
+            { once: true },
+          );
+        });
+      }
+      if (!cancelled) return new Response(null, { status: 409 });
+    }
+    if (mode === "hold")
+      return new Response("/private/path private-token", { status: 409 });
+    if (mode === "refused")
+      return new Response("/private/path private-token", { status: 403 });
+    if (mode === "revoke") current = false;
+    if (mode === "reverse") reversed = true;
+    if (mode === "expire") expired = true;
+    // The wall clock now looks current, despite a full minute passing.
+    if (mode === "rollback") elapsed = 60_000_000_000n;
+    if (mode === "suspend") pause = true;
+    if (mode === "suspend-in-grant") checking = true;
+    if (mode === "revoke-at-delivery") revokeAtDelivery = true;
+    return Response.json({
+      scope,
+      generation: 1,
+      current: sha("welcome"),
+      previous: null,
+      changeId: null,
+      candidate: null,
+      evidence: sha("welcome-evidence"),
+      phase: "idle",
+      health: "healthy",
+      observedAt: 1_797_603_660_000,
+      blockers: [],
+      actions: [],
+      direct: {
+        serviceId: "welcome",
+        tests: "Not run",
+        planId: sha("direct-welcome"),
+      },
+      history: [
+        {
+          result: "verified",
+          actor: "service:observer.access",
+          generation: 1,
+        },
+        {
+          result: "executing",
+          actor: "service:runner.access",
+          generation: 1,
+        },
+        { result: "approved", actor: "user:check", generation: 0 },
+        { result: "reserved", actor: "user:owner", generation: 0 },
+      ].map((row) => ({ ...row, operation: "publish-welcome" })),
+    });
+  };
+  // Only fully buffered local replies reach the existing gateway binding.
+  // Wait for this fixture's independent producer cleanup as well as fetch.
+  let pending: Promise<Response> | undefined;
+  const buffered = async (name: string, request: Request) => {
+    const response = await respond(name, request);
+    const { status, body } = response;
+    if (status === 403 || status === 401) current = false;
+    if (!body) return response;
+    const reader = body.getReader();
+    let closing: Promise<void> | undefined;
+    const cancel = () => {
+      closing ??= reader.cancel().catch(() => undefined);
+    };
+    request.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      if (!response.ok || request.signal.aborted) {
+        cancel();
+        return new Response(null, { status });
+      }
+      const bytes = new Uint8Array(256 * 1024);
+      let used = 0;
+      while (true) {
+        const part = await reader.read();
+        if (request.signal.aborted) throw failed();
+        if (part.done)
+          return new Response(bytes.subarray(0, used), {
+            status,
+            headers: response.headers,
+          });
+        if (part.value.length > bytes.length - used) {
+          cancel();
+          throw failed();
+        }
+        bytes.set(part.value, used);
+        used += part.value.length;
+      }
+    } finally {
+      request.signal.removeEventListener("abort", cancel);
+      await closing;
+      reader.releaseLock();
+    }
+  };
   const environment = {
     ACCESS_POLICY: raw,
     ENVIRONMENT_SCOPE: scope,
@@ -84,94 +238,9 @@ const rehearsal = Effect.gen(function* () {
     },
     ENVIRONMENTS: {
       getByName: (name: string) => ({
-        async fetch(request: Request) {
-          if (
-            name !== scope ||
-            request.url !== "https://coordinator.invalid/_environment" ||
-            request.headers.get("Cf-Access-Jwt-Assertion") !== signed ||
-            (await request.text()) !== "{}"
-          )
-            return new Response(null, { status: 403 });
-          if (mode === "stall-body" || mode === "discard-body") {
-            if (!stalled) {
-              stalled = true;
-              return new Response(
-                new ReadableStream<Uint8Array>({
-                  start(controller) {
-                    controller.enqueue(new TextEncoder().encode("{"));
-                  },
-                  async cancel() {
-                    const stopped = request.signal.aborted;
-                    await Bun.sleep(10);
-                    cancelled = stopped;
-                  },
-                }),
-                { status: mode === "stall-body" ? 200 : 409 },
-              );
-            }
-            if (!cancelled) return new Response(null, { status: 403 });
-          }
-          if (mode === "stall") {
-            if (!stalled) {
-              stalled = true;
-              return new Promise<Response>((resolve) => {
-                request.signal.addEventListener(
-                  "abort",
-                  () => {
-                    cancelled = true;
-                    resolve(new Response(null, { status: 503 }));
-                  },
-                  { once: true },
-                );
-              });
-            }
-            if (!cancelled) return new Response(null, { status: 409 });
-          }
-          if (mode === "hold")
-            return new Response("/private/path private-token", { status: 409 });
-          if (mode === "refused")
-            return new Response("/private/path private-token", { status: 403 });
-          if (mode === "revoke") current = false;
-          if (mode === "reverse") reversed = true;
-          if (mode === "expire") expired = true;
-          // The wall clock now looks current, despite a full minute passing.
-          if (mode === "rollback") elapsed = 60_000_000_000n;
-          if (mode === "suspend") pause = true;
-          if (mode === "suspend-in-grant") checking = true;
-          if (mode === "revoke-at-delivery") revokeAtDelivery = true;
-          return Response.json({
-            scope,
-            generation: 1,
-            current: sha("welcome"),
-            previous: null,
-            changeId: null,
-            candidate: null,
-            evidence: sha("welcome-evidence"),
-            phase: "idle",
-            health: "healthy",
-            observedAt: 1_797_603_660_000,
-            blockers: [],
-            actions: [],
-            direct: {
-              serviceId: "welcome",
-              tests: "Not run",
-              planId: sha("direct-welcome"),
-            },
-            history: [
-              {
-                result: "verified",
-                actor: "service:observer.access",
-                generation: 1,
-              },
-              {
-                result: "executing",
-                actor: "service:runner.access",
-                generation: 1,
-              },
-              { result: "approved", actor: "user:check", generation: 0 },
-              { result: "reserved", actor: "user:owner", generation: 0 },
-            ].map((row) => ({ ...row, operation: "publish-welcome" })),
-          });
+        fetch(request: Request) {
+          pending = buffered(name, request);
+          return pending;
         },
       }),
     },
@@ -193,7 +262,8 @@ const rehearsal = Effect.gen(function* () {
       clock.sleep(
         (mode?.startsWith("stall") ||
           mode === "no-reader" ||
-          mode === "slow-discard") &&
+          mode === "slow-discard" ||
+          mode === "slow-denial") &&
           Duration.toMillis(d) === 10000
           ? Duration.millis(350)
           : d,
@@ -217,6 +287,14 @@ const rehearsal = Effect.gen(function* () {
     return handle(
       new Request(uri, { method: "POST", headers, body }),
       environment,
+    ).pipe(
+      Effect.ensuring(
+        Effect.promise(async () => {
+          await pending?.catch(() => undefined);
+          pending = undefined;
+          await stopped;
+        }),
+      ),
     );
   };
   // The authenticated reader lives here. Transfer a complete frame to its

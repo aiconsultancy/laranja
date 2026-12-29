@@ -74,8 +74,9 @@ const Server = Schema.Struct({
     version: Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/)),
   }),
 });
+const ToolName = Schema.Struct({ name: Schema.NonEmptyString });
 const List = Schema.Struct({
-  tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+  tools: Schema.Array(Schema.Unknown),
 });
 const Structured = Schema.Struct({
   content: Schema.Tuple([
@@ -180,6 +181,33 @@ const readable = (op: (typeof operations)[number]) =>
   (op.name === "get_environment" || op.name === "get_environment_events") &&
   op.tool.annotations.readOnlyHint;
 
+const listTools = Effect.fnUntraced(function* (
+  value: unknown,
+  actor: Host["actor"],
+) {
+  const { tools } = yield* Schema.decodeUnknownEffect(List)(value, strict);
+  const names = new Set<string>();
+  for (const raw of tools) {
+    const { name } = yield* Schema.decodeUnknownEffect(ToolName)(raw);
+    if (names.has(name)) return yield* failed();
+    names.add(name);
+    const local = operations.find((op) => readable(op) && op.name === name);
+    if (
+      local &&
+      (yield* Schema.encodeEffect(json)(raw)) !==
+        (yield* Schema.encodeEffect(json)(local.tool))
+    )
+      return yield* failed();
+  }
+  return {
+    tools: operations
+      .filter(
+        (op) => readable(op) && names.has(op.name) && actor.allowed("status"),
+      )
+      .map((op) => op.tool),
+  };
+});
+
 const projectResult = Effect.fnUntraced(function* (
   command: Command,
   value: unknown,
@@ -190,18 +218,8 @@ const projectResult = Effect.fnUntraced(function* (
       return yield* Schema.decodeUnknownEffect(Server)(value, strict);
     case "ping":
       return yield* Schema.decodeUnknownEffect(Empty)(value, strict);
-    case "tools/list": {
-      const { tools } = yield* Schema.decodeUnknownEffect(List)(value);
-      const names = new Set(tools.map((tool) => tool.name));
-      return {
-        tools: operations
-          .filter(
-            (op) =>
-              readable(op) && names.has(op.name) && actor.allowed("status"),
-          )
-          .map((op) => op.tool),
-      };
-    }
+    case "tools/list":
+      return yield* listTools(value, actor);
     case "tools/call": {
       const { content, structuredContent } = yield* Schema.decodeUnknownEffect(
         Structured,

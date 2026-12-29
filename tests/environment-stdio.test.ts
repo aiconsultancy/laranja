@@ -261,11 +261,12 @@ const client = Effect.fnUntraced(function* (
   respond: (value: unknown) => Response,
   stop = false,
   after?: string,
+  request: typeof get | typeof list = get,
 ) {
   const input = bytes(
     ...start,
     { ...get, id: 11, params: { name: "act_environment" } },
-    get,
+    request,
     {
       ...events,
       params: { ...events.params, arguments: { operation, after } },
@@ -619,7 +620,12 @@ test("capacity timeout ends a session without publishing the waiting frame", () 
   expect(run(bytes(...start, get, events), "no-reader", 1)).toHaveLength(1);
 });
 
-for (const mode of ["stall-body", "discard-body", "slow-discard"]) {
+for (const mode of [
+  "stall-body",
+  "stall-error",
+  "discard-body",
+  "slow-discard",
+]) {
   test(`cancel the coordinator stream before starting another read (${mode})`, () => {
     const results = run(bytes(...start, get, events), mode);
     expect(results[1]).toMatchObject({
@@ -629,3 +635,34 @@ for (const mode of ["stall-body", "discard-body", "slow-discard"]) {
     expect(data(results[2])).toMatchObject({ operation, mode: "snapshot" });
   });
 }
+
+test("a slow coordinator denial revokes the session before cleanup", () => {
+  const results = run(bytes(...start, get, events), "slow-denial");
+  for (const result of results.slice(1))
+    expect(result).toMatchObject({ error: { code: -32003 } });
+  expect(results).toHaveLength(3);
+});
+
+test("tool discovery rejects duplicate or incomplete local definitions", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const tool = operations.find((op) => op.name === "get_environment")?.tool;
+      if (!tool) throw PlanError.make({ phase: "evidence" });
+      for (const tools of [
+        [tool, tool],
+        [{ name: tool.name }],
+        [{ ...tool, description: "private-token" }],
+      ]) {
+        const { output } = yield* client(
+          () => Response.json({ jsonrpc, id: list.id, result: { tools } }),
+          false,
+          undefined,
+          list,
+        );
+        expect(output[2]).toMatchObject({
+          id: list.id,
+          error: { code: -32603 },
+        });
+      }
+    }),
+  ));
