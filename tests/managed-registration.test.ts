@@ -21,7 +21,11 @@ import {
   finishManagedJUnit,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
-import { evidencePath, offerPath } from "../src/hosts/release-evidence.ts";
+import {
+  evidencePath,
+  offerPath,
+  readEvidence,
+} from "../src/hosts/release-evidence.ts";
 import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Registered,
@@ -474,7 +478,7 @@ test("command-only proof is needed on the original run even when the test key ma
     });
     const reader = yield* open(path);
     reader.exec("PRAGMA query_only=ON");
-    let retained = true;
+    let retained = exit;
     const check = (db: typeof reader) =>
       checkManagedRegistration(db, {
         current: Effect.succeed(order),
@@ -485,11 +489,10 @@ test("command-only proof is needed on the original run even when the test key ma
           authorizedHistory: () => true,
           confirmedHistory: () => true,
           eligible: (_, attempt) =>
-            retained &&
             attempt.action === "reuse" &&
-            sameRun(attempt.run, exit.run) &&
+            sameRun(attempt.run, retained.run) &&
             attempt.result.result === "passed" &&
-            attempt.result.durationMs === exit.durationMs,
+            attempt.result.durationMs === retained.durationMs,
         },
       });
     expect((yield* check(reader)).history.test).toMatchObject({
@@ -499,13 +502,16 @@ test("command-only proof is needed on the original run even when the test key ma
     const empty = yield* open(yield* database);
     empty.exec("PRAGMA query_only=ON");
     expect((yield* Effect.flip(check(empty))).phase).toBe("grant");
-    retained = false;
+    retained = ManagedCommandExit.make({
+      ...exit,
+      durationMs: ManagedCommandExit.fields.durationMs.make(508),
+    });
     expect((yield* Effect.flip(check(reader))).phase).toBe("grant");
   }).pipe(Effect.scoped, Effect.runPromise));
 
 // The public example stands in for independently approved integrated
 // output. Simulate the publisher returning a different stylesheet too.
-test.each(["passed", "failed", "changed CSS"] as const)(
+test.each(["passed", "failed", "changed HTML", "changed CSS"] as const)(
   "a signed site registration keeps preview and production decisions separate (%s)",
   (result) =>
     Effect.gen(function* () {
@@ -515,12 +521,12 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       const site = fixture();
       const { values, env } = site;
       const signer = (name: string) => Effect.promise(() => sign(name));
-      const operator = yield* signer("");
+      const publisher = yield* signer("");
       const reviewer = yield* signer("approver");
       const verifier = yield* signer("reader");
       const checker = yield* signer("check");
       const unrelated = yield* signer("prod");
-      const readers = [operator, reviewer, verifier, checker, unrelated];
+      const readers = [publisher, reviewer, verifier, checker, unrelated];
       const send = (body: unknown, token: string) =>
         Effect.promise(() => site.send(body, token));
       const call = (path: string, token: string, body?: unknown) =>
@@ -584,7 +590,7 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       );
       const chosen = yield* change(
         { ...decide(approved), action: "select", reason },
-        operator,
+        publisher,
       );
       const report = yield* Schema.decodeEffect(Report)({
         changeId,
@@ -595,7 +601,10 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       });
       const asset = (name: string) =>
         readFileSync(new URL("../examples/welcome/" + name, import.meta.url));
-      const html = asset("index.html");
+      const html =
+        result === "changed HTML"
+          ? Buffer.from("Different page")
+          : asset("index.html");
       const css =
         result === "changed CSS"
           ? Buffer.from("body { color: red }")
@@ -608,7 +617,7 @@ test.each(["passed", "failed", "changed CSS"] as const)(
           html: html.toString("base64"),
           css: css.toString("base64"),
         },
-        operator,
+        publisher,
       );
       expect(published.status).toBe(200);
       const ticket = yield* Schema.decodeUnknownEffect(Ticket)(
@@ -616,7 +625,7 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       );
       const receipt = Receipt.make({ ...report, ...ticket });
       expect(
-        (yield* send({ action: "record", receipt }, operator)).status,
+        (yield* send({ action: "record", receipt }, publisher)).status,
       ).toBe(200);
 
       const bytes = Effect.fnUntraced(function* (path: string, token: string) {
@@ -644,13 +653,17 @@ test.each(["passed", "failed", "changed CSS"] as const)(
           registration: { ...selected.registration, receipt },
         },
       );
-      const original = order.preview.registration.pin;
-      const retained = selectedPin(verified, original.candidateId);
-      if (!retained || !Schema.toEquivalence(CandidatePin)(retained, original))
+      const previewPin = order.preview.registration.pin;
+      const retained = selectedPin(verified, previewPin.candidateId);
+      if (
+        !retained ||
+        !Schema.toEquivalence(CandidatePin)(retained, previewPin)
+      )
         return yield* Effect.die("Missing selection");
       expect(verified.candidates[0].preview).toMatchObject({
         status: "verified",
         ticket,
+        verifier: "user:reader",
       });
       // This fixture reads the expected output again for the integrated
       // service. The test fingerprint alone cannot establish byte equivalence.
@@ -662,7 +675,6 @@ test.each(["passed", "failed", "changed CSS"] as const)(
         current: Effect.succeed(order),
         authorized: (value) =>
           Schema.toEquivalence(ManagedRegistrationCheck)(order, value) &&
-          value.registration.receipt.artifactDigest === expected &&
           actual === expected,
       });
       const writes: string[] = [];
@@ -678,7 +690,11 @@ test.each(["passed", "failed", "changed CSS"] as const)(
         expect<unknown>(destination.scope).toEqual(pin.scope);
         expect(values).toEqual(before);
         registrations++;
-        return { registration, saved: yield* send(registration, checker) };
+        return {
+          registration,
+          destination,
+          saved: yield* send(registration, checker),
+        };
       });
       const outcome = yield* Effect.result(register);
       if (result !== "passed") {
@@ -693,18 +709,43 @@ test.each(["passed", "failed", "changed CSS"] as const)(
         return;
       }
       if (outcome._tag === "Failure") return yield* outcome.failure;
-      const { registration, saved } = outcome.success;
+      const { registration, destination, saved } = outcome.success;
       expect(registrations).toBe(1);
       expect(saved.status).toBe(200);
       const proof = yield* Schema.decodeUnknownEffect(Registered)(
         yield* Effect.promise(() => saved.json()),
       );
       expect(values.get("release")).toBe(before.get("release"));
+      const evidence = yield* readEvidence(env.STORE, proof.evidence);
+      expect(evidence).toMatchObject({
+        ...registration,
+        verifier: "user:check",
+        selection: {
+          approvedBy: "user:approver",
+          selectedBy: "service:bot.access",
+          verifiedBy: "user:reader",
+          candidateId: previewPin.candidateId,
+          generation: previewPin.generation,
+          sequence: chosen.sequence,
+        },
+      });
       const handoff = yield* call("/p/handover", owner);
+      expect(handoff.status).toBe(200);
       const { previews } = yield* Schema.decodeUnknownEffect(Handover)(
         yield* Effect.promise(() => handoff.json()),
       );
-      const action = previews.find((p) => p.key === receipt.key)?.promotion;
+      const offered = previews.find((p) => p.key === receipt.key);
+      expect(offered).toMatchObject({
+        ...receipt,
+        url: destination.origin + preview,
+        evidence: {
+          id: proof.evidence,
+          candidateHead: registration.candidateHead,
+        },
+        blockers: [],
+        nextActions: ["review-outcome", "promote"],
+      });
+      const action = offered?.promotion;
       expect(action).toEqual({
         action: "promote",
         key: receipt.key,
@@ -717,11 +758,22 @@ test.each(["passed", "failed", "changed CSS"] as const)(
         offerPath(receipt, registration.generation),
       ]);
       writes.length = 0;
+      for (const token of [publisher, reviewer, owner, unrelated])
+        expect((yield* send(registration, token)).status).toBe(403);
+      expect(writes).toEqual([]);
       for (const token of readers)
         expect((yield* send(action, token)).status).toBe(403);
       expect(writes).toEqual([]);
       expect((yield* send(action, owner)).status).toBe(200);
       expect(yield* served("/", owner)).toBe(expected);
+      const live = yield* send({ action: "status" }, owner);
+      expect(yield* Effect.promise<unknown>(() => live.json())).toMatchObject({
+        generation: 2,
+        current: receipt.artifactDigest,
+        currentEvidence: proof.evidence,
+        previous: prior.artifactDigest,
+        previousEvidence: prior.promote.evidence,
+      });
       const rollback = { action: "rollback", generation: 2 };
       for (const token of readers)
         expect((yield* send(rollback, token)).status).toBe(403);
@@ -732,7 +784,11 @@ test.each(["passed", "failed", "changed CSS"] as const)(
       expect(yield* served(preview, verifier)).toBe(expected);
       const status = yield* send({ action: "status" }, owner);
       expect(yield* Effect.promise<unknown>(() => status.json())).toMatchObject(
-        { generation: 3, current: prior.artifactDigest },
+        {
+          generation: 3,
+          current: prior.artifactDigest,
+          currentEvidence: prior.promote.evidence,
+        },
       );
     }).pipe(Effect.scoped, Effect.runPromise),
 );
