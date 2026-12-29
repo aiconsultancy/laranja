@@ -1,0 +1,431 @@
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+
+import { Effect, Schema, Stream } from "effect";
+
+import { PhasePage } from "../src/hosts/environment-events.ts";
+import {
+  EnvironmentStdio,
+  serveEnvironmentStdio,
+} from "../src/hosts/environment-stdio.ts";
+import { operations } from "../src/hosts/project-operations.ts";
+import { PlanError } from "../src/preview-plan/index.ts";
+import { directEnvironmentView } from "./environment-client-fixture.ts";
+import { owner, policy, trackedAccess } from "./site-fixture.ts";
+
+const jsonrpc = "2.0";
+const initialize = {
+  jsonrpc,
+  id: 1,
+  method: "initialize",
+  params: {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "ünit", version: "0.1.0" },
+  },
+};
+const ready = { jsonrpc, method: "notifications/initialized" };
+const start = [initialize, ready];
+const list = { jsonrpc, method: "tools/list", id: 2 };
+const get = {
+  jsonrpc,
+  method: "tools/call",
+  id: 3,
+  params: { name: "get_environment", arguments: {} },
+};
+const operation = "publish-welcome";
+const events = {
+  ...get,
+  id: "events-4",
+  params: { name: "get_environment_events", arguments: { operation } },
+};
+const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const bytes = (...messages: readonly unknown[]) =>
+  Buffer.from(messages.map((m) => encode(m) + "\n").join(""));
+const decode = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
+const fields = Schema.decodeUnknownSync(
+  Schema.Struct({
+    id: Schema.Union([Schema.String, Schema.Int]),
+    result: Schema.Struct({
+      content: Schema.Tuple([
+        Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+      ]),
+      structuredContent: Schema.Unknown,
+    }),
+  }),
+);
+
+const command = [
+  process.execPath,
+  "--no-env-file",
+  join(import.meta.dir, "environment-stdio-fixture.ts"),
+];
+function run(input: Uint8Array, mode = "normal", status = 0) {
+  const child = Bun.spawnSync([...command, mode], {
+    env: {},
+    stdin: input,
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 5000,
+  });
+  expect(child.exitCode).toBe(status);
+  expect(child.stderr.toString()).toBe("");
+  const raw = child.stdout.toString();
+  expect(raw).not.toMatch(
+    /Cf-Access|private-token|\/private\/path|eyJ[a-zA-Z0-9_-]+\.|environment-stdio-fixture/,
+  );
+  if (!raw) return [];
+  expect(raw.endsWith("\n")).toBe(true);
+  return raw
+    .slice(0, -1)
+    .split("\n")
+    .map((line) => decode(line));
+}
+function data(value: unknown) {
+  const { result } = fields(value);
+  expect(decode(result.content[0].text)).toEqual(result.structuredContent);
+  return result.structuredContent;
+}
+
+test("a real stdio client lists just two tools, reads Direct delivery and resumes the shared event cursor", () => {
+  const results = run(bytes(...start, list, get, events));
+  expect(results).toHaveLength(4);
+  expect(results[0]).toEqual({
+    jsonrpc,
+    id: 1,
+    result: {
+      protocolVersion: "2025-11-25",
+      capabilities: { tools: {} },
+      serverInfo: { name: "laranja", version: "0.1.0" },
+    },
+  });
+  const tools = operations
+    .filter((op) =>
+      ["get_environment", "get_environment_events"].includes(op.name),
+    )
+    .map((op) => op.tool);
+  expect(results[1]).toEqual({ jsonrpc, id: 2, result: { tools } });
+  expect(data(results[2])).toEqual(directEnvironmentView);
+  const page = Schema.decodeUnknownSync(PhasePage)(data(results[3]));
+  expect(page).toMatchObject({
+    operation,
+    mode: "snapshot",
+    snapshot: directEnvironmentView,
+    events: [],
+  });
+  const resume = {
+    ...events,
+    params: { ...events.params, arguments: { operation, after: page.cursor } },
+  };
+  const again = run(bytes(...start, resume));
+  expect(data(again[1])).toEqual({ ...page, mode: "resumed" });
+  const peer = run(bytes(...start, resume), "peer");
+  const fresh = Schema.decodeUnknownSync(PhasePage)(data(peer[1]));
+  expect(fresh.mode).toBe("snapshot");
+  expect(fresh.cursor).not.toBe(page.cursor);
+});
+
+test.each(["reader", "expire", "revoke", "refused"])(
+  "the signed gateway reader cannot deliver unavailable state (%s)",
+  (mode) => {
+    const result = run(bytes(...start, list, get, events), mode);
+    if (mode === "reader")
+      expect(result[1]).toEqual({ jsonrpc, id: 2, result: { tools: [] } });
+    for (const [index, id] of [
+      [2, 3],
+      [3, events.id],
+    ] as const)
+      expect(result[index]).toEqual({
+        jsonrpc,
+        id,
+        error: { code: -32003, message: "Access denied" },
+      });
+  },
+);
+
+test("phase order, duplicate IDs, actor overrides, malformed arguments and write calls are refused", () => {
+  const result = run(
+    bytes(
+      { ...get, id: 0 },
+      {
+        ...initialize,
+        id: 8,
+        params: { ...initialize.params, protocolVersion: "older" },
+      },
+      initialize,
+      { ...list, id: 9 },
+      ready,
+      initialize,
+      {
+        ...get,
+        id: 4,
+        params: { name: "act_environment", arguments: { action: "Approve" } },
+      },
+      {
+        ...get,
+        id: 5,
+        params: { ...get.params, arguments: { actor: "private-token" } },
+      },
+      {
+        ...events,
+        id: 6,
+        params: {
+          ...events.params,
+          arguments: { operation, after: "/private/path" },
+        },
+      },
+      { ...get, id: 7, params: { name: "import_preview" } },
+      { ...get, id: 10, method: "unknown" },
+      { jsonrpc, id: 11, method: "ping" },
+    ),
+  );
+  expect(result).toHaveLength(11);
+  for (const [index, code] of [
+    [0, -32600],
+    [1, -32602],
+    [3, -32600],
+    [4, -32600],
+    [5, -32602],
+    [6, -32602],
+    [7, -32602],
+    [8, -32602],
+    [9, -32601],
+  ] as const)
+    expect(result[index]).toMatchObject({ error: { code } });
+  expect(result[10]).toEqual({ jsonrpc, id: 11, result: {} });
+});
+
+test("invalid UTF-8, duplicate names, batches and unfinished or oversized frames never reach a tool", () => {
+  const bad = Buffer.concat([
+    bytes(...start),
+    Buffer.from([0xff, 10]),
+    Buffer.from(
+      '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"act_environment","name":"get_environment"}}\n',
+    ),
+    bytes([get], { ...get, id: "/private/path" }, get),
+  ]);
+  const result = run(bad);
+  expect(result).toHaveLength(6);
+  expect(result.slice(1, 5)).toEqual(
+    [-32700, -32700, -32600, -32600].map((code) => ({
+      jsonrpc,
+      id: null,
+      error: {
+        code,
+        message: code === -32700 ? "Parse error" : "Invalid request",
+      },
+    })),
+  );
+  expect(data(result[5])).toEqual(directEnvironmentView);
+  for (const suffix of [Buffer.from(encode(get)), Buffer.alloc(16385, 32)])
+    expect(
+      run(Buffer.concat([bytes(...start), suffix]), "normal", 1),
+    ).toHaveLength(1);
+});
+
+const client = Effect.fnUntraced(function* (
+  respond: (value: unknown) => Response,
+  stop = false,
+) {
+  const input = bytes(
+    ...start,
+    { ...get, id: 11, params: { name: "act_environment" } },
+    get,
+    events,
+  );
+  const raw = encode({
+    ...policy,
+    changeScope: { organizationId: "studio", projectId: "welcome" },
+  });
+  const actor = yield* trackedAccess(
+    raw,
+    new Request("https://example.org/p/mcp", {
+      headers: { "Cf-Access-Jwt-Assertion": owner },
+    }),
+  );
+  const output: unknown[] = [];
+  const calls: string[] = [];
+  const session = serveEnvironmentStdio.pipe(
+    Effect.provideService(EnvironmentStdio, {
+      actor,
+      current: () => true,
+      input: Stream.fromIterable(Array.from(input, (n) => Uint8Array.of(n))),
+      post: (body) =>
+        Effect.sync(() => {
+          calls.push(body);
+          if (calls.length === 1)
+            return Response.json({
+              jsonrpc,
+              id: 1,
+              result: {
+                protocolVersion: "2025-11-25",
+                capabilities: { tools: {} },
+                serverInfo: { name: "laranja", version: "0.1.0" },
+              },
+            });
+          return respond({
+            jsonrpc,
+            id: 3,
+            result: {
+              content: [{ type: "text", text: encode(directEnvironmentView) }],
+              structuredContent: directEnvironmentView,
+            },
+          });
+        }),
+      write: (frame) => {
+        if (stop && output.length === 2)
+          throw PlanError.make({ phase: "output" });
+        output.push(decode(Buffer.from(frame).toString()));
+      },
+    }),
+  );
+  const outcome = yield* Effect.result(session);
+  return { calls, output, outcome };
+});
+
+test("fragmented requests use an allowlist and stop after an output failure", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { calls, output, outcome } = yield* client(
+        (value) => Response.json(value),
+        true,
+      );
+      expect(outcome._tag).toBe("Failure");
+      expect(output).toHaveLength(2);
+      expect(calls.map((body) => decode(body))).toEqual([
+        { jsonrpc, id: 1, method: "initialize" },
+        get,
+      ]);
+    }),
+  ));
+
+test("an inconsistent, oversized or private gateway reply cannot reach stdout", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const error = { code: -32003, message: "private-token" };
+      const view = (id: string | number, value: unknown) =>
+        Response.json({
+          id,
+          jsonrpc,
+          result: {
+            content: [{ type: "text", text: encode(value) }],
+            structuredContent: value,
+          },
+        });
+      const page = {
+        operation,
+        mode: "snapshot",
+        cursor: "a".repeat(64),
+        snapshot: directEnvironmentView,
+        events: [],
+      };
+      for (const response of [
+        (row: unknown) => Response.json({ ...fields(row), jsonrpc, id: 4 }),
+        () =>
+          view(get.id, {
+            ...directEnvironmentView,
+            scope: "foreign/welcome/production",
+          }),
+        () => view(events.id, { ...page, operation: "other" }),
+        () => view(events.id, { ...page, mode: "resumed" }),
+        (row: unknown) => Response.json({ ...fields(row), jsonrpc, error }),
+        () => Response.json({ jsonrpc, id: 3, error }),
+        () =>
+          Response.json({
+            jsonrpc,
+            id: 3,
+            result: {
+              content: [{ type: "text", text: "private-token" }],
+              structuredContent: directEnvironmentView,
+            },
+          }),
+        () =>
+          Response.json({
+            jsonrpc,
+            id: 3,
+            result: "private-token".repeat(24000),
+          }),
+        () => new Response("/private/path", { status: 500 }),
+      ]) {
+        const { output } = yield* client(response);
+        expect(output).toHaveLength(4);
+        for (const row of output.slice(2)) {
+          const { error } = yield* Schema.decodeUnknownEffect(
+            Schema.Struct({ error: Schema.Struct({ code: Schema.Int }) }),
+          )(row);
+          expect([-32003, -32603]).toContain(error.code);
+        }
+        expect(encode(output)).not.toContain("private-token");
+        expect(encode(output)).not.toContain("structuredContent");
+      }
+    }),
+  ));
+
+test("an interactive client can wait for initialization and a read before closing stdin", async () => {
+  const child = Bun.spawn(command, {
+    env: {},
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 4000,
+  });
+  const reader = child.stdout.getReader();
+  async function next() {
+    let text = "";
+    while (!text.endsWith("\n")) {
+      const { value, done } = await reader.read();
+      if (done || text.length > 16384) throw new Error("Missing frame");
+      text += Buffer.from(value).toString();
+    }
+    return decode(text);
+  }
+  try {
+    await child.stdin.write(bytes(initialize));
+    await child.stdin.flush();
+    expect(await next()).toMatchObject({ id: 1 });
+    await child.stdin.write(bytes(ready, get));
+    await child.stdin.flush();
+    expect(data(await next())).toEqual(directEnvironmentView);
+    await child.stdin.end();
+    expect((await reader.read()).done).toBe(true);
+    expect(await child.exited).toBe(0);
+    expect(await new Response(child.stderr).text()).toBe("");
+  } finally {
+    reader.releaseLock();
+    if (child.exitCode === null) child.kill();
+  }
+});
+
+test("expiry during an events read withholds both snapshot and cursor", () => {
+  const result = run(bytes(...start, events), "expire");
+  expect(result[1]).toEqual({
+    jsonrpc,
+    id: events.id,
+    error: { code: -32003, message: "Access denied" },
+  });
+});
+
+test("a coordinator hold remains a conflict without releasing provider detail", () => {
+  const results = run(bytes(...start, get, events), "hold");
+  expect(results.slice(1)).toEqual(
+    [get.id, events.id].map((id) => ({
+      jsonrpc,
+      id,
+      error: {
+        code: -32009,
+        message: "Environment conflict. Pause and recheck state.",
+      },
+    })),
+  );
+});
+
+test("a session accepts no more than 128 frames including notifications", () => {
+  const pings = Array.from({ length: 127 }, (_, i) => ({
+    jsonrpc,
+    id: i + 2,
+    method: "ping",
+  }));
+  const results = run(bytes(...start, ...pings), "normal", 1);
+  expect(results).toHaveLength(127);
+  expect(results.at(-1)).toEqual({ jsonrpc, id: 127, result: {} });
+});

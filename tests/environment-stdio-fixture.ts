@@ -1,0 +1,174 @@
+import { writeSync } from "node:fs";
+
+import { Clock, Effect, Schema, Stream } from "effect";
+import { customFetch, exportJWK, generateKeyPair, SignJWT } from "jose";
+
+import { Policy, verifier } from "../src/hosts/access.ts";
+import { sha } from "../src/hosts/build.ts";
+import {
+  EnvironmentStdio,
+  serveEnvironmentStdio,
+} from "../src/hosts/environment-stdio.ts";
+import { gateway } from "../src/hosts/gateway.ts";
+import { PlanError } from "../src/preview-plan/index.ts";
+
+const failed = () => PlanError.make({ phase: "evidence" });
+const rehearsal = Effect.gen(function* () {
+  const mode = process.argv[2];
+  const issuer = "https://test.cloudflareaccess.com";
+  const audience = "a".repeat(64);
+  const scope = "studio/welcome/production";
+  const uri = "https://example.org/p/mcp";
+  const service = mode === "peer" ? "peer.access" : "agent.access";
+  const principal = "service:" + service;
+  const policy = yield* Schema.decodeEffect(Policy)({
+    issuer,
+    audience,
+    changeScope: { organizationId: "studio", projectId: "welcome" },
+    members: [{ principal, team: "readers" }],
+    grants: [
+      {
+        team: "readers",
+        preview: "Viewer",
+        production: mode === "reader" ? null : "Viewer",
+      },
+    ],
+  });
+  const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(policy);
+  const keys = yield* Effect.promise(() => generateKeyPair("RS256"));
+  const jwk = yield* Effect.promise(() => exportJWK(keys.publicKey));
+  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  const signed = yield* Effect.promise(() =>
+    new SignJWT({
+      type: "app",
+      sub: "",
+      common_name: service,
+      iss: issuer,
+      aud: [audience],
+      iat: now,
+      exp: now + 60,
+    })
+      .setProtectedHeader({ alg: "RS256", kid: "test" })
+      .sign(keys.privateKey),
+  );
+  const authorize = verifier(
+    {
+      [customFetch]: async (url) =>
+        url === issuer + "/cdn-cgi/access/certs"
+          ? Response.json({ keys: [{ ...jwk, kid: "test" }] })
+          : new Response(null, { status: 403 }),
+    },
+    "tracked",
+  );
+  const worker = gateway(authorize, () => Effect.die(failed()));
+  const headers = {
+    "Cf-Access-Jwt-Assertion": signed,
+    "Content-Type": "application/json",
+    "MCP-Protocol-Version": "2025-11-25",
+  };
+  const actor = yield* authorize(raw, new Request(uri, { headers }));
+  let current = true;
+  let expired = false;
+  const environment = {
+    ACCESS_POLICY: raw,
+    ENVIRONMENT_SCOPE: scope,
+    STORE: {
+      head: async () => null,
+      get: async () => null,
+      put: async () => null,
+    },
+    ENVIRONMENTS: {
+      getByName: (name: string) => ({
+        async fetch(request: Request) {
+          if (
+            name !== scope ||
+            request.url !== "https://coordinator.invalid/_environment" ||
+            request.headers.get("Cf-Access-Jwt-Assertion") !== signed ||
+            (await request.text()) !== "{}"
+          )
+            return new Response(null, { status: 403 });
+          if (mode === "hold")
+            return new Response("/private/path private-token", { status: 409 });
+          if (mode === "refused")
+            return new Response("/private/path private-token", { status: 403 });
+          if (mode === "revoke") current = false;
+          if (mode === "expire") expired = true;
+          return Response.json({
+            scope,
+            generation: 1,
+            current: sha("welcome"),
+            previous: null,
+            changeId: null,
+            candidate: null,
+            evidence: sha("welcome-evidence"),
+            phase: "idle",
+            health: "healthy",
+            observedAt: 1_797_603_660_000,
+            blockers: [],
+            actions: [],
+            direct: {
+              serviceId: "welcome",
+              tests: "Not run",
+              planId: sha("direct-welcome"),
+            },
+            history: [
+              {
+                result: "verified",
+                actor: "service:observer.access",
+                generation: 1,
+              },
+              {
+                result: "executing",
+                actor: "service:runner.access",
+                generation: 1,
+              },
+              { result: "approved", actor: "user:check", generation: 0 },
+              { result: "reserved", actor: "user:owner", generation: 0 },
+            ].map((row) => ({ ...row, operation: "publish-welcome" })),
+          });
+        },
+      }),
+    },
+  };
+  const clock = yield* Clock.Clock;
+  const time: Clock.Clock = {
+    currentTimeMillis: clock.currentTimeMillis,
+    currentTimeMillisUnsafe: () =>
+      expired ? (now + 60) * 1000 : clock.currentTimeMillisUnsafe(),
+    currentTimeNanos: clock.currentTimeNanos,
+    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: clock.monotonicTimeNanos,
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    sleep: (d) => clock.sleep(d),
+  };
+  const post: typeof EnvironmentStdio.Service.post = (body) =>
+    Effect.tryPromise({
+      try: (signal) =>
+        worker.fetch(
+          new Request(uri, { method: "POST", headers, body, signal }),
+          environment,
+        ),
+      catch: failed,
+    });
+  yield* serveEnvironmentStdio.pipe(
+    Effect.provideService(EnvironmentStdio, {
+      input: Stream.fromReadableStream({
+        evaluate: () => Bun.stdin.stream(),
+        onError: failed,
+      }),
+      actor,
+      current: () =>
+        current &&
+        actor.principal === principal &&
+        environment.ACCESS_POLICY === raw,
+      post,
+      write(frame) {
+        if (writeSync(1, frame) !== frame.length) throw failed();
+      },
+    }),
+    Effect.provideService(Clock.Clock, time),
+  );
+});
+
+const exit = await Effect.runPromiseExit(rehearsal);
+if (exit._tag === "Failure") process.exitCode = 1;

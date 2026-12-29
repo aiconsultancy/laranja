@@ -1,0 +1,353 @@
+import { Clock, Context, Effect, Option, Schema, Stream } from "effect";
+
+import { PlanError } from "../preview-plan/index.ts";
+import type { verifier } from "./access.ts";
+import { EnvironmentQuery, EnvironmentView } from "./environment-contract.ts";
+import { PhasePage, PhaseQuery } from "./environment-events.ts";
+import { operations } from "./project-operations.ts";
+
+const version = "2025-11-25";
+const strict = { onExcessProperty: "error" } as const;
+const json = Schema.fromJsonString(Schema.Unknown);
+const decode = Schema.decodeOption(json);
+const encode = Schema.encodeOption(json);
+const failed = () => PlanError.make({ phase: "evidence" });
+const id = Schema.Union([
+  Schema.Int.check(
+    Schema.isBetween({
+      minimum: Number.MIN_SAFE_INTEGER,
+      maximum: Number.MAX_SAFE_INTEGER,
+    }),
+  ),
+  Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,64}$/)),
+]);
+const Message = Schema.Struct({
+  jsonrpc: Schema.Literal("2.0"),
+  id: Schema.optionalKey(id),
+  method: Schema.String,
+  params: Schema.optionalKey(Schema.Unknown),
+});
+const Empty = Schema.Record(Schema.String, Schema.Never);
+const RequestBody = Schema.Union([
+  Schema.Struct({
+    method: Schema.Literal("initialize"),
+    params: Schema.Struct({
+      protocolVersion: Schema.Literal(version),
+      capabilities: Schema.Record(Schema.String, Schema.Unknown),
+      clientInfo: Schema.Struct({
+        name: Schema.NonEmptyString,
+        version: Schema.NonEmptyString,
+      }),
+    }),
+  }),
+  Schema.Struct({
+    method: Schema.Literals(["ping", "tools/list"]),
+    params: Schema.optionalKey(Empty),
+  }),
+  Schema.Struct({
+    method: Schema.Literal("tools/call"),
+    params: Schema.Union([
+      Schema.Struct({
+        name: Schema.Literal("get_environment"),
+        arguments: Schema.optionalKey(EnvironmentQuery),
+      }),
+      Schema.Struct({
+        name: Schema.Literal("get_environment_events"),
+        arguments: PhaseQuery,
+      }),
+    ]),
+  }),
+]);
+const ResponseBody = Schema.Union([
+  Schema.Struct({ jsonrpc: Schema.Literal("2.0"), id, result: Schema.Unknown }),
+  Schema.Struct({
+    jsonrpc: Schema.Literal("2.0"),
+    id,
+    error: Schema.Struct({ code: Schema.Int, message: Schema.String }),
+  }),
+]);
+const Server = Schema.Struct({
+  protocolVersion: Schema.Literal(version),
+  capabilities: Schema.Struct({ tools: Empty }),
+  serverInfo: Schema.Struct({
+    name: Schema.Literal("laranja"),
+    version: Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/)),
+  }),
+});
+const List = Schema.Struct({
+  tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+});
+const Structured = Schema.Struct({
+  content: Schema.Tuple([
+    Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+  ]),
+  structuredContent: Schema.Unknown,
+});
+type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
+type Id = typeof id.Type;
+type Command = typeof RequestBody.Type;
+
+// One signed actor and one fixed gateway per process. The operator owns the
+// credential, checks for changes to this binding and supplies a synchronous
+// output sink. No caller-supplied URL, header, policy or actor crosses stdio.
+export class EnvironmentStdio extends Context.Service<
+  EnvironmentStdio,
+  {
+    readonly input: Stream.Stream<Uint8Array, PlanError>;
+    readonly actor: Pick<Actor, "sessionActiveAt" | "allowed" | "changeScope">;
+    readonly current: () => boolean;
+    readonly post: (body: string) => Effect.Effect<Response, PlanError>;
+    readonly write: (frame: Uint8Array) => undefined;
+  }
+>()("laranja/hosts/EnvironmentStdio") {}
+type Host = typeof EnvironmentStdio.Service;
+const limit = 256 * 1024;
+const parseBytes = (bytes: Uint8Array) =>
+  Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    catch: failed,
+  });
+// Limit the rehearsal to JSON's ordinary serializer spelling. Whitespace
+// outside strings is insignificant. Reject ambiguous duplicate keys before
+// either endpoint can interpret different members of the same object.
+function parse(text: string) {
+  const parsed = decode(text);
+  if (Option.isNone(parsed)) return parsed;
+  const compact = text.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (part) =>
+    part.startsWith('"') ? part : "",
+  );
+  return Option.filter(parsed, (raw) => Option.contains(encode(raw), compact));
+}
+
+const gatewayReply = Effect.fnUntraced(function* (
+  response: Response,
+  requestId: Id,
+) {
+  const { body } = response;
+  if (
+    response.status !== 200 ||
+    !body ||
+    response.redirected ||
+    response.headers.get("content-type")?.split(";")[0] !== "application/json"
+  )
+    return yield* failed();
+  const bytes = new Uint8Array(limit);
+  let length = 0;
+  yield* Stream.runForEach(
+    Stream.fromReadableStream({
+      evaluate: () => body,
+      onError: failed,
+    }),
+    (part) => {
+      if (part.length > limit - length) return Effect.fail(failed());
+      bytes.set(part, length);
+      length += part.length;
+      return Effect.void;
+    },
+  );
+  const raw = parse(yield* parseBytes(bytes.subarray(0, length)));
+  if (Option.isNone(raw)) return yield* failed();
+  const reply = yield* Schema.decodeUnknownEffect(ResponseBody)(
+    raw.value,
+    strict,
+  );
+  if (reply.id !== requestId) return yield* failed();
+  return reply;
+});
+
+const projectResult = Effect.fnUntraced(function* (
+  command: Command,
+  value: unknown,
+  actor: Host["actor"],
+) {
+  switch (command.method) {
+    case "initialize":
+      return yield* Schema.decodeUnknownEffect(Server)(value, strict);
+    case "ping":
+      return yield* Schema.decodeUnknownEffect(Empty)(value, strict);
+    case "tools/list": {
+      const { tools } = yield* Schema.decodeUnknownEffect(List)(value);
+      const names = new Set(tools.map((tool) => tool.name));
+      return {
+        tools: operations
+          .filter(
+            (op) =>
+              (op.name === "get_environment" ||
+                op.name === "get_environment_events") &&
+              op.tool.annotations.readOnlyHint &&
+              names.has(op.name) &&
+              actor.allowed("status"),
+          )
+          .map((op) => op.tool),
+      };
+    }
+    case "tools/call": {
+      const { content, structuredContent } = yield* Schema.decodeUnknownEffect(
+        Structured,
+      )(value, strict);
+      const data =
+        command.params.name === "get_environment"
+          ? yield* Schema.decodeUnknownEffect(EnvironmentView)(
+              structuredContent,
+              strict,
+            )
+          : yield* Schema.decodeUnknownEffect(PhasePage)(
+              structuredContent,
+              strict,
+            );
+      const view = "snapshot" in data ? data.snapshot : data;
+      const scope = actor.changeScope;
+      if (
+        !scope ||
+        view.scope !==
+          [scope.organizationId, scope.projectId, "production"].join("/") ||
+        ("snapshot" in data &&
+          (command.params.name !== "get_environment_events" ||
+            data.operation !== command.params.arguments.operation ||
+            (!command.params.arguments.after && data.mode !== "snapshot")))
+      )
+        return yield* failed();
+      const text = yield* Schema.encodeEffect(json)(data);
+      if (text !== content[0].text) return yield* failed();
+      return { content: [{ type: "text", text }], structuredContent: data };
+    }
+  }
+});
+
+const error = (code: number, message: string) => ({ error: { code, message } });
+const unavailable = error(-32603, "Environment unavailable");
+const denied = error(-32003, "Access denied");
+const invalid = error(-32600, "Invalid request");
+const exchange = Effect.fnUntraced(function* (
+  host: Host,
+  requestId: Id,
+  command: Command,
+) {
+  if (command.method === "tools/call" && !host.actor.allowed("status"))
+    return denied;
+  // Do not forward client metadata or any part of the unparsed frame.
+  const body = yield* Schema.encodeEffect(json)({
+    jsonrpc: "2.0",
+    id: requestId,
+    method: command.method,
+    ...(command.method === "tools/call" ? { params: command.params } : {}),
+  });
+  const response = yield* host.post(body);
+  if (response.status === 401 || response.status === 403) return denied;
+  const reply = yield* gatewayReply(response, requestId);
+  if ("error" in reply) {
+    switch (reply.error.code) {
+      case -32003:
+        return denied;
+      case -32004:
+        return error(-32004, "Environment unavailable");
+      case -32009:
+        return error(-32009, "Environment conflict. Pause and recheck state.");
+      default:
+        return unavailable;
+    }
+  }
+  return { result: yield* projectResult(command, reply.result, host.actor) };
+});
+
+function line(requestId: Id | null, body: object) {
+  const serialized = encode({
+    jsonrpc: "2.0",
+    id: requestId,
+    ...body,
+  });
+  if (Option.isNone(serialized)) return;
+  const bytes = new TextEncoder().encode(serialized.value + "\n");
+  return bytes.length <= limit ? bytes : undefined;
+}
+
+const session = Effect.gen(function* () {
+  const host = yield* EnvironmentStdio;
+  const clock = yield* Clock.Clock;
+  const status = host.actor.allowed("status");
+  let valid = true;
+  let previous = 0;
+  const active = () => {
+    valid &&=
+      host.current() &&
+      host.actor.allowed("read") &&
+      host.actor.allowed("status") === status;
+    const now = clock.currentTimeMillisUnsafe();
+    valid &&= now >= previous && host.actor.sessionActiveAt(now);
+    previous = now;
+    return valid;
+  };
+  const seen = new Set<Id>();
+  let phase: "new" | "initializing" | "ready" = "new";
+  const send = (requestId: Id | null, value: object, check = false) =>
+    Effect.try({
+      try: () => {
+        const frame = line(requestId, value) ?? line(requestId, unavailable);
+        const ready = check && !active() ? line(requestId, denied) : frame;
+        if (!ready) throw failed();
+        host.write(ready);
+      },
+      catch: failed,
+    });
+  function notify(message: typeof Message.Type) {
+    if (
+      message.method === "notifications/initialized" &&
+      phase === "initializing" &&
+      (message.params === undefined || Schema.is(Empty)(message.params))
+    )
+      phase = "ready";
+  }
+  const handle = Effect.fnUntraced(function* (bytes: Uint8Array) {
+    const text = yield* parseBytes(bytes).pipe(Effect.option);
+    const raw = Option.flatMap(text, parse);
+    if (Option.isNone(raw))
+      return yield* send(null, error(-32700, "Parse error"));
+    const message = Schema.decodeUnknownOption(Message, strict)(raw.value);
+    if (Option.isNone(message)) return yield* send(null, invalid);
+    const { id: requestId, method, params } = message.value;
+    if (requestId === undefined) return notify(message.value);
+    if (seen.has(requestId)) return yield* send(requestId, invalid);
+    seen.add(requestId);
+    if (phase !== (method === "initialize" ? "new" : "ready"))
+      return yield* send(requestId, invalid);
+    if (!["initialize", "ping", "tools/list", "tools/call"].includes(method))
+      return yield* send(requestId, error(-32601, "Method not found"));
+    const parsed = Schema.decodeUnknownOption(
+      RequestBody,
+      strict,
+    )({ method, ...(params === undefined ? {} : { params }) });
+    if (Option.isNone(parsed))
+      return yield* send(requestId, error(-32602, "Invalid parameters"));
+    if (!active()) return yield* send(requestId, denied);
+    const reply = yield* exchange(host, requestId, parsed.value).pipe(
+      Effect.timeout("10 seconds"),
+      Effect.orElseSucceed(() => unavailable),
+      Effect.catchDefect(() => Effect.succeed(unavailable)),
+    );
+    yield* send(requestId, reply, true);
+    if (method === "initialize" && "result" in reply && valid)
+      phase = "initializing";
+  });
+  const bytes = new Uint8Array(16384);
+  let used = 0;
+  let frames = 0;
+  yield* Stream.runForEach(host.input, (chunk) =>
+    Effect.gen(function* () {
+      for (const byte of chunk) {
+        if (byte === 10) {
+          if (++frames > 128) return yield* failed();
+          yield* handle(bytes.subarray(0, used));
+          used = 0;
+        } else {
+          if (used === bytes.length) return yield* failed();
+          bytes[used++] = byte;
+        }
+      }
+    }),
+  );
+  if (used !== 0) return yield* failed();
+});
+export const serveEnvironmentStdio = session.pipe(
+  Effect.catchDefect(() => Effect.fail(failed())),
+);
