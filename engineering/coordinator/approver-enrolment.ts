@@ -594,12 +594,19 @@ export const enrolApprover = Effect.fnUntraced(
     const raw = host.readback();
     if (raw === null || raw === undefined)
       return yield* Effect.fail(unavailable());
-    const saved = readReceipt(raw);
-    if (Option.isNone(saved) || !sameReceipt(saved.value, receipt)) {
-      host.stop();
-      return yield* Effect.fail(unavailable());
-    }
-    return saved.value;
+    // A transport failure above is ambiguous. Once a value is returned,
+    // every failure while inspecting it contradicts the expected receipt.
+    return yield* Effect.try({
+      try() {
+        const saved = Option.getOrThrow(readReceipt(raw));
+        if (!sameReceipt(saved, receipt)) throw unavailable();
+        return saved;
+      },
+      catch() {
+        host.stop();
+        return unavailable();
+      },
+    });
   },
   (effect, host) => Effect.suspend(() => host.exclusive(effect)),
   // Sanitise adapter defects before closing the operator span.

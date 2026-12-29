@@ -882,7 +882,7 @@ test("a clock step backwards within the guard second rolls back before confirmat
     }).pipe(Effect.scoped),
   ));
 
-test.each(["lost", "malformed"])(
+test.each(["lost", "malformed", "throwing getter"])(
   "independent recovery distinguishes a lost read from contradictory evidence (%s)",
   (fault) =>
     Effect.runPromise(
@@ -892,6 +892,12 @@ test.each(["lost", "malformed"])(
         const attempt = run(undefined, {
           readback() {
             if (fault === "lost") throw new Error("transport lost");
+            if (fault === "throwing getter")
+              return {
+                get action() {
+                  throw new Error("failed read");
+                },
+              };
             return { action: "EnrolApprover" };
           },
         });
@@ -904,3 +910,29 @@ test.each(["lost", "malformed"])(
       }).pipe(Effect.scoped),
     ),
 );
+
+test("historical recovery quarantines an altered nomination after a lost reply", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run, registration, recorded } = yield* setup(db);
+      expect(
+        (yield* Effect.flip(run(undefined, { readback: () => null }))).status,
+      ).toBe(503);
+      const original = host.recorded();
+      if (!original) throw new Error("missing original");
+      const id = "c".repeat(32);
+      db.run("UPDATE enrolment SET data=json_set(data,'$.nomination.id',?)", [
+        id,
+      ]);
+      Object.assign(registration.nomination, { id });
+      expect(host.recorded).toThrow();
+      expect(db.query("SELECT id FROM quarantine").get()).toBeTruthy();
+      db.run("UPDATE enrolment SET data=?", [
+        Option.getOrThrow(encodeReceipt(original)),
+      ]);
+      using reopened = db.reopen();
+      expect(() => recorded(reopened)).toThrow();
+      expect(reopened.query("SELECT id FROM quarantine").get()).toBeTruthy();
+    }).pipe(Effect.scoped),
+  ));

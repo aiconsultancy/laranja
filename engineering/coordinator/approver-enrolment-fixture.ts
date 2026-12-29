@@ -132,6 +132,9 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     },
     policyVersion,
   };
+  // The supervisor keeps the original nomination independently of both
+  // the mutable live registration and the writer's copy of the receipt.
+  let retainedNomination = structuredClone(registration.nomination);
   const admitted = db;
   const recorded = (db: Database): typeof EnrolmentReceipt.Type | null => {
     ok(admitted.sameAdmission(db));
@@ -144,6 +147,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       const { invitation } = snapshot.control;
       ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
       ok(isDeepStrictEqual(receipt.nomination.owner, owner));
+      ok(isDeepStrictEqual(receipt.nomination, retainedNomination));
       strictEqual(receipt.nomination.scope, scope);
       strictEqual(data, Option.getOrThrow(encode(receipt)));
       found = receipt;
@@ -174,6 +178,8 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     prepareReceipt(receipt, guard, confirmInsert) {
       strictEqual(receipt.nomination.scope, scope);
       ok(isDeepStrictEqual(owner, receipt.nomination.owner));
+      if (enrolmentSlot(db) === undefined)
+        retainedNomination = structuredClone(current.nomination);
       writer.prepareReceipt(
         db,
         Option.getOrThrow(encode(receipt)),
