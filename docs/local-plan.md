@@ -43,15 +43,64 @@ This opt-in check reads at most 16 current package manifests in service order fr
 
 ## Inspect a managed Vite pipeline offline
 
-Run `bun test tests/managed.test.ts tests/plan.test.ts` to compare the [generated sequence and overrides](../tests/managed.test.ts). The [planner](../src/preview-plan/internal/managed.ts) accepts `planManaged(discovery, catalog, choices?)`. Pass the result of `plan --json --detect` for one checkout. The host selects a managed service and supplies a trusted catalog for its exact commit and service root. Keep the catalog independent of candidate files. The host must check repository ownership, grants, the current revision and policy separately.
+Choose one service from `laranja plan --json --detect`. Compare its defaults with the choices committed in a manifest.
+
+```sh
+laranja plan --json --detect --catalog ../operator/catalog.json
+laranja plan --json --detect --catalog ../operator/catalog.json --manifest laranja.yaml
+```
+
+With a catalog, the CLI prints a single advisory recipe or review from [planManaged](../src/preview-plan/internal/managed.ts). The first command ignores manifest settings. The second reads a regular Git blob named `laranja.yaml` at the supplied repository-relative path, even when run from a subdirectory. Prefix a leading dash with `./`, as in `--manifest ./-web/laranja.yaml`. Both use the same discovery rules. Each invocation pins HEAD once for discovery and any manifest, then checks HEAD again before printing. An optional `--base` changes the comparison only.
+
+An operator must independently verify the repository, exact commit, service, output, compatible jobs and current policy. Store that service's catalog outside the checkout in a private, trusted directory. Use a single regular file without symbolic or hard links. Supply an absolute path or a path relative to the working directory. Use `..` only at the start, as in `../../operator/catalog.json`. The CLI rejects any directory in the supplied path that resolves into the current checkout. The operator must independently verify every link in the directory chain and exclude candidate-controlled locations such as sibling worktrees and a submodule's superproject. Keep the checkout, catalog and directory bindings stable throughout the check. The CLI checks location and pins. It cannot authenticate the file's author or establish exclusive custody. Do not copy policy from the candidate. Replace the illustrative commit and image digests below with independently verified values.
+
+```json
+{
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "root": "web",
+  "manager": "bun",
+  "confirmedOutput": "dist",
+  "images": [
+    "registry.example.org/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "registry.example.org/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ],
+  "test": {
+    "required": true,
+    "approved": [
+      { "command": "unit", "report": null },
+      { "command": "coverage", "report": "reports/unit.xml" }
+    ]
+  },
+  "previewSmoke": {
+    "required": true,
+    "approved": [{ "command": "browser", "report": "reports/smoke.json" }]
+  },
+  "healthySeconds": 30
+}
+```
+
+The optional manifest has its own versioned mapping for one managed service. Use this profile separately from the project preferences accepted by `laranja config plan`. To keep both, place the managed manifest in a service directory and pass its repository-relative path. Include `version` and `root`. Omit other fields to keep defaults. Use decimal integers and JSON double-quoted strings on separate lines. Omit a report alongside an explicit command to select exit status alone. A report without a command is invalid. The CLI supplies the commit from Git. Never put a head pin, script body, secret or release gate in this mapping.
+
+```yaml
+version: 1
+root: "web"
+image: "registry.example.org/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+testCommand: "coverage"
+testReport: "reports/unit.xml"
+previewSmokeCommand: "browser"
+previewSmokeReport: "reports/smoke.json"
+healthySeconds: 60
+```
+
+Use UTF-8 without a BOM and at most 64 KiB per input. Catalog JSON permits indentation and requires the standard `JSON.stringify` spelling of numbers and strings. Keys must be unique. List each image once and each command ID once per check. Neither input permits extra fields. A malformed input, changed HEAD or disallowed choice exits with an error and no recipe. A review is an advisory result with reasons. Run `bun test tests/managed.test.ts tests/plan.test.ts` to exercise the [planner](../tests/managed.test.ts) and [CLI](../tests/plan.test.ts).
 
 Discovery suggests `dist` for `vite build`. A Vite configuration may change the output directory. The host must independently confirm the output for the exact revision and set `confirmedOutput` to `dist` in the trusted catalog. Otherwise omit the field to hold for review. Other outputs need separate setup. The planner never evaluates candidate configuration.
 
 Without a settings file, a detected Vite package with matching manager, build script and default output uses the first approved runner image. A detected test script suggests the first approved test. Preview smoke checks use their own list. The plan shows the test, one build, an isolated preview, smoke check, independent approval, identity, integrity, migration safety, readiness, traffic switch and live verification. Unchanged paths waive no checks.
 
-To override the defaults, supply the same head and root in `choices`. Use a lowercase dotted registry hostname without a port and a lowercase repository path. Report directories use letters, digits, underscores and internal hyphens, with dots reserved for extensions in the final filename. Select a listed registry image pinned by SHA-256, an exact approved command ID and report path pair for each changed check, or a longer healthy interval. The catalog defines compatible options for that service. Command IDs refer to trusted jobs. Reports use relative paths within each job, with `null` for exit status alone. The healthy interval is 1 to 3,600 seconds and cannot fall below the catalog minimum. Invalid shapes fail with `arguments`. Unapproved combinations, stale selections and missing or ambiguous roots fail with `mismatch`.
+The library call `planManaged(discovery, catalog, choices?)` requires the same head and root in any explicit `choices`. Use a lowercase dotted registry hostname without a port and a lowercase repository path. Report directories use letters, digits, underscores and internal hyphens, with dots reserved for extensions in the final filename. Select a listed registry image pinned by SHA-256, an exact approved command ID and report path pair for each changed check, or a longer healthy interval. The catalog defines compatible options for that service. Command IDs refer to trusted jobs. Reports use relative paths within each job, with `null` for exit status alone. The healthy interval is 1 to 3,600 seconds and cannot fall below the catalog minimum. Invalid shapes fail with `arguments`. Unapproved combinations, stale selections and missing or ambiguous roots fail with `mismatch`.
 
-A missing test script requires an explicit approved test when policy requires testing. A detected test without an approved job, missing required smoke check, absent image or unresolved setup returns `review` with reasons and no sequence. Unconfigured optional checks appear as `skipped`. If an optional test is available but there is no test script or override, the reason is `optional-unselected`. Other service kinds need review. The library produces advice only. It never runs commands, reads reports, proves health, grants approval or changes traffic. The CLI still stops at discovery.
+A missing test script requires an explicit approved test when policy requires testing. A detected test without an approved job, missing required smoke check, absent image or unresolved setup returns `review` with reasons and no sequence. Unconfigured optional checks appear as `skipped`. If an optional test is available but there is no test script or override, the reason is `optional-unselected`. Other service kinds need review. Planning never runs commands, reads reports, proves health, grants approval or changes traffic. Before execution, a trusted host must independently recheck the inputs, grants, policy and current revision.
 
 ### Check preview setup
 

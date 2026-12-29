@@ -2,18 +2,26 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
+  linkSync,
   mkdtempSync,
+  readFileSync,
   symlinkSync,
   mkdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 import { Effect, Schema } from "effect";
 
-import { DetectedPlan, planManaged } from "../src/preview-plan/index.ts";
+import {
+  DetectedPlan,
+  ManagedRecipe,
+  Revision,
+  planManaged,
+} from "../src/preview-plan/index.ts";
 
 const env = {
   PATH: process.env["PATH"],
@@ -295,6 +303,9 @@ test("the handover commands require an exact revision or approval and a private 
     mkdirSync(dir, { mode: 0o700 });
     const usage = cli(cwd, "--help").stdout.toString();
     expect(usage).toContain("build-handover");
+    expect(usage).toContain(
+      "--catalog <file.json> [--manifest <laranja.yaml>]",
+    );
     expect(usage).toContain("verify-recovery");
     expect(usage).toContain(
       "reconcile-rollback-self <private-dir> <approval> <promoted-deployment>",
@@ -586,3 +597,342 @@ test("a Vite script alone cannot confirm dist when committed configuration chang
     ).toBe("arguments");
   });
 });
+
+const image = "registry.example.org/web@sha256:" + "a".repeat(64);
+const alternate = "registry.example.org/web@sha256:" + "b".repeat(64);
+const coverage = { command: "coverage", report: "reports/unit.xml" };
+const smoke = { command: "browser", report: "reports/smoke.json" };
+const catalogAt = (head: string) => ({
+  head,
+  root: "web",
+  manager: "bun",
+  confirmedOutput: "dist",
+  images: [image, alternate],
+  test: {
+    required: true,
+    approved: [{ command: "unit", report: null }, coverage],
+  },
+  previewSmoke: { required: false, approved: [smoke] },
+  healthySeconds: 30,
+});
+const manifest = [
+  "version: 1",
+  'root: "web"',
+  'image: "' + alternate + '"',
+  'testCommand: "coverage"',
+  'testReport: "reports/unit.xml"',
+  'previewSmokeCommand: "browser"',
+  'previewSmokeReport: "reports/smoke.json"',
+  "healthySeconds: 60",
+].join("\n");
+
+function managedCheckout(
+  run: (cwd: string, commit: () => string, catalog: string) => void,
+) {
+  checkout((cwd, commit) => {
+    const operator = mkdtempSync(join(tmpdir(), "laranja-operator-"));
+    try {
+      writeFileSync(
+        join(cwd, "web/package.json"),
+        JSON.stringify({
+          packageManager: "bun@1.5.0",
+          dependencies: { vite: "private-version" },
+          scripts: { build: "vite build", test: "touch private-command" },
+        }),
+      );
+      writeFileSync(join(cwd, "bun.lock"), "");
+      run(cwd, commit, join(operator, "private-catalog.json"));
+    } finally {
+      rmSync(operator, { recursive: true, force: true });
+    }
+  });
+}
+const generated = (catalog: string) => [
+  "plan",
+  "--json",
+  "--detect",
+  "--catalog",
+  catalog,
+];
+const configured = (catalog: string) => [
+  ...generated(catalog),
+  "--manifest",
+  "laranja.yaml",
+];
+function refused(
+  cwd: string,
+  phase: "arguments" | "mismatch",
+  ...args: string[]
+) {
+  const result = cli(cwd, ...args);
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout.toString()).toBe("");
+  expect(result.stderr.toString()).not.toContain("private-");
+  expect(result.stderr.toString()).toContain(
+    phase === "arguments"
+      ? "Check the independent catalog"
+      : "Cannot match the detected service",
+  );
+}
+
+test("the managed CLI compares generated and committed overrides against one independently pinned Vite catalog", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const first = commit();
+    writeFileSync(catalog, JSON.stringify(catalogAt(first), null, 2));
+    const read = (...args: string[]) => {
+      const result = cli(cwd, ...args);
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString()).not.toContain("private-");
+      return Schema.decodeSync(Schema.fromJsonString(ManagedRecipe))(
+        result.stdout.toString(),
+      );
+    };
+    const plan = read(...generated(catalog));
+    expect(plan).toMatchObject({
+      advisory: true,
+      head: first,
+      root: "web",
+      status: "planned",
+      image,
+    });
+    const file = join(cwd, "laranja.yaml");
+    writeFileSync(file, manifest);
+    refused(cwd, "arguments", ...configured(catalog));
+    const head = commit();
+    refused(cwd, "mismatch", ...generated(catalog));
+    writeFileSync(catalog, JSON.stringify(catalogAt(head)));
+    const pkg = join(cwd, "web/package.json");
+    const original = readFileSync(pkg);
+    writeFileSync(file, "version: 99");
+    writeFileSync(pkg, "{}");
+    const defaults = read(...generated(catalog));
+    expect(defaults).toEqual({ ...plan, head: Revision.make(head) });
+    const discovery = Schema.decodeSync(Schema.fromJsonString(DetectedPlan))(
+      cli(cwd, "plan", "--json", "--detect").stdout.toString(),
+    );
+    expect(defaults).toEqual(
+      Effect.runSync(planManaged(discovery, catalogAt(head))),
+    );
+    const selected = read(...configured(catalog), "--base", first);
+    expect(selected).toEqual(
+      Effect.runSync(
+        planManaged(discovery, catalogAt(head), {
+          head,
+          root: "web",
+          image: alternate,
+          test: coverage,
+          previewSmoke: smoke,
+          healthySeconds: 60,
+        }),
+      ),
+    );
+    expect(selected).toMatchObject({ status: "planned", image: alternate });
+    expect(existsSync(join(cwd, "private-command"))).toBe(false);
+    expect(existsSync(join(cwd, "web/private-command"))).toBe(false);
+    writeFileSync(
+      catalog,
+      JSON.stringify({ ...catalogAt(head), confirmedOutput: undefined }),
+    );
+    expect(read(...generated(catalog))).toMatchObject({
+      status: "review",
+      reasons: ["output"],
+    });
+    writeFileSync(
+      catalog,
+      JSON.stringify({ ...catalogAt(head), healthySeconds: 61 }),
+    );
+    refused(cwd, "mismatch", ...configured(catalog));
+    writeFileSync(
+      catalog,
+      JSON.stringify({ ...catalogAt(head), images: [image] }),
+    );
+    refused(cwd, "mismatch", ...configured(catalog));
+    writeFileSync(catalog, JSON.stringify(catalogAt(head)));
+    writeFileSync(pkg, original);
+    writeFileSync(file, manifest);
+    writeFileSync(join(cwd, "bun.lock"), "changed");
+    const next = commit();
+    refused(cwd, "mismatch", ...configured(catalog));
+    writeFileSync(catalog, JSON.stringify(catalogAt(next)));
+    expect(read(...configured(catalog))).toEqual({
+      ...selected,
+      head: Revision.make(next),
+    });
+  });
+}, 30000);
+
+test("the managed CLI refuses ambiguous flags, duplicate JSON and candidate-controlled catalogs", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const head = commit();
+    const approved = catalogAt(head);
+    const raw = JSON.stringify(approved);
+    writeFileSync(catalog, raw);
+    const alias = catalog + ".link";
+    symlinkSync(catalog, alias);
+    writeFileSync(join(cwd, "inside.json"), raw);
+    symlinkSync(join(catalog, ".."), join(cwd, "linked"));
+    for (const args of [
+      ["plan", "--json", "--catalog", catalog],
+      ["plan", "--detect", "--catalog", catalog],
+      ["plan", "--json", "--detect", "--manifest", "laranja.yaml"],
+      [...generated(catalog), "--catalog", catalog],
+      [...configured(catalog), "--manifest", "laranja.yaml"],
+      generated("linked/private-catalog.json"),
+      generated(alias),
+      generated("inside.json"),
+    ])
+      refused(cwd, "arguments", ...args);
+    for (const text of [
+      raw.replace('"required":true', '"required":false,"required":true'),
+      raw.replace('"root":', '"\\u0072oot":"other","root":'),
+      raw.replace(
+        '"healthySeconds":30',
+        '"healthySeconds":30.00000000000000001',
+      ),
+      JSON.stringify({ ...approved, images: [image, image] }),
+      JSON.stringify({
+        ...approved,
+        test: {
+          required: true,
+          approved: [coverage, { ...coverage, report: null }],
+        },
+      }),
+      JSON.stringify({ ...approved, command: "private-script" }),
+      " ".repeat(65536) + raw,
+      "\ufeff" + raw,
+    ]) {
+      writeFileSync(catalog, text);
+      refused(cwd, "arguments", ...generated(catalog));
+    }
+  });
+}, 30000);
+
+test("managed manifests cannot set the revision, weaken locked steps or substitute jobs", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const path = join(cwd, "laranja.yaml");
+    for (const text of [
+      manifest + '\nroot: "web"',
+      manifest + '\nhead: "' + "b".repeat(40) + '"',
+      manifest + '\napproval: "skip"',
+      manifest.replace('root: "web"', "root: web"),
+      manifest.replace("version: 1", "version: 2"),
+      manifest.replace('testCommand: "coverage"', ""),
+      manifest + "\n".repeat(65536),
+    ]) {
+      writeFileSync(path, text);
+      const head = commit();
+      writeFileSync(catalog, JSON.stringify(catalogAt(head)));
+      refused(cwd, "arguments", ...configured(catalog));
+    }
+    for (const text of [
+      manifest.replace("reports/unit.xml", "other.xml"),
+      manifest.replace('"browser"', '"private-script"'),
+      manifest.replace('root: "web"', 'root: "edge"'),
+    ]) {
+      writeFileSync(path, text);
+      writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+      refused(cwd, "mismatch", ...configured(catalog));
+    }
+    rmSync(path);
+    symlinkSync("web/package.json", path);
+    writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+    refused(cwd, "arguments", ...configured(catalog));
+  });
+}, 30000);
+
+test("managed plans reject indirect checkout paths, hard links and FIFOs", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const operator = dirname(catalog);
+    writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+    const alias = join(operator, "checkout");
+    symlinkSync(cwd, alias);
+    symlinkSync(operator, join(cwd, "linked"));
+    refused(
+      cwd,
+      "arguments",
+      ...generated(join(alias, "linked/private-catalog.json")),
+    );
+    symlinkSync(join(cwd, "web"), join(operator, "service"));
+    writeFileSync(join(cwd, "private-catalog.json"), readFileSync(catalog));
+    refused(
+      cwd,
+      "arguments",
+      ...generated(operator + "/service/../private-catalog.json"),
+    );
+    const fifo = catalog + ".pipe";
+    execFileSync("mkfifo", [fifo]);
+    refused(cwd, "arguments", ...generated(fifo));
+    linkSync(catalog, join(cwd, "tracked"));
+    refused(cwd, "arguments", ...generated(catalog));
+  });
+}, 30000);
+
+test("managed plans resolve dash-prefixed manifests from the root even in a subdirectory", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    mkdirSync(join(cwd, "-web"));
+    writeFileSync(join(cwd, "-web/laranja.yaml"), manifest);
+    writeFileSync(catalog, JSON.stringify(catalogAt(commit())));
+    const service = join(cwd, "web");
+    const result = cli(
+      service,
+      ...generated(relative(service, catalog)),
+      "--manifest",
+      "./-web/laranja.yaml",
+    );
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({
+      status: "planned",
+      image: alternate,
+    });
+  });
+});
+
+test("managed plans withhold output if HEAD moves after discovery", () => {
+  managedCheckout((cwd, commit, catalog) => {
+    const earlier = commit();
+    writeFileSync(join(cwd, "laranja.yaml"), manifest);
+    const head = commit();
+    writeFileSync(catalog, JSON.stringify(catalogAt(head)));
+    const realGit = Bun.which("git");
+    if (!realGit) throw new Error("Missing Git");
+    const operator = dirname(catalog);
+    // Resolving the catalog root follows discovery and precedes the final HEAD check.
+    writeFileSync(
+      join(operator, "git"),
+      `#!/bin/sh
+set -e
+for arg do
+  if [ "$arg" = "--show-toplevel" ]; then
+    "$REAL_GIT" update-ref HEAD ${earlier} ${head}
+  fi
+done
+exec "$REAL_GIT" "$@"
+`,
+      { mode: 0o700 },
+    );
+    const moved = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        resolve("src/hosts/cli.ts"),
+        ...configured(catalog),
+      ],
+      {
+        cwd,
+        env: { ...env, PATH: operator + ":" + env.PATH, REAL_GIT: realGit },
+        timeout: 10000,
+      },
+    );
+    expect(moved.exitCode).toBe(1);
+    expect(moved.stdout.toString()).toBe("");
+    expect(moved.stderr.toString()).toContain("HEAD moved");
+    expect(
+      execFileSync(realGit, ["rev-parse", "HEAD"], {
+        cwd,
+        env,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(earlier);
+  });
+}, 30000);
