@@ -618,25 +618,20 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
 test("direct delivery keeps skipped tests separate from measured health across release clients", async () => {
   const view = directEnvironmentView;
   if (!view.direct) throw new Error("Missing direct delivery fixture");
+  const failure = "The independent check failed. Investigate before recovery.";
+  const expired = "The observation expired. Check the service independently.";
   for (const [health, label, blockers] of [
     ["healthy", "Healthy", []],
-    [
-      "unhealthy",
-      "Unhealthy",
-      ["The independent check failed. Investigate before recovery."],
-    ],
-    [
-      "unknown",
-      "Health unknown",
-      ["The observation expired. Check the service independently."],
-    ],
+    ["unhealthy", "Unhealthy", [failure]],
+    ["unknown", "Health unknown", [expired]],
+    ["unknown", "Health unknown", [failure, expired]],
   ] as const) {
     const snapshot = {
       ...view,
       health,
       blockers,
       history: view.history.map((row) =>
-        health === "unhealthy" && row.result === "verified"
+        blockers[0] === failure && row.result === "verified"
           ? { ...row, result: "failed" as const }
           : row,
       ),
@@ -649,7 +644,8 @@ test("direct delivery keeps skipped tests separate from measured health across r
     for (const text of [
       `<b>Direct delivery · <bdi>${view.direct.serviceId}</bdi></b>`,
       "<span>Tests · Not run</span>",
-      label,
+      "<p>No release in progress</p>",
+      `<span class="health ${health}">${label}</span>`,
       ...blockers,
       "2026-12-18T14:21:00.000Z",
       `<summary>Release evidence</summary><dl><dt>Direct delivery plan ID</dt><dd>${view.direct.planId}</dd>`,
@@ -674,4 +670,22 @@ test("direct delivery keeps skipped tests separate from measured health across r
     expect(pageData.snapshot).toEqual(snapshot);
     expect(inputs).toEqual([{}, {}, {}, {}]);
   }
+});
+
+test("the release phase stays visible with and without Direct metadata", async () => {
+  const active = environmentSite({
+    ...directEnvironmentView,
+    phase: "executing",
+  });
+  expect(await (await active.call("/p/environment")).text()).toContain(
+    "<p>Release in progress</p>",
+  );
+  const idle = environmentSite({
+    ...environmentView,
+    phase: "idle",
+    actions: [],
+  });
+  expect(await (await idle.call("/p/environment")).text()).toContain(
+    "<b>No release in progress</b>",
+  );
 });

@@ -167,7 +167,7 @@ export function environmentContent(h: Tags, view: View) {
         h.div
           .class("live")
           .children(
-            view.direct && view.phase === "idle"
+            view.direct
               ? h.b("Direct delivery · ", h.bdi(view.direct.serviceId))
               : h.b(phases[view.phase]),
             view.direct ? h.span("Tests · ", view.direct.tests) : null,
@@ -180,6 +180,7 @@ export function environmentContent(h: Tags, view: View) {
                   .children("Change " + changeId)
               : null,
           ),
+        view.direct ? h.p(phases[view.phase]) : null,
         view.observedAt
           ? h.p(
               "Observed · ",
