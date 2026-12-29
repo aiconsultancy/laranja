@@ -597,7 +597,7 @@ test.each([
   "clock fault authentication",
   "clock fault dispatch",
   "clock fault discovery",
-  "clock fault project",
+  "project without handoff",
 ] as const)(
   "Pipeline %s refuses an expired or rewound session after key retrieval",
   (phase) =>
@@ -607,6 +607,7 @@ test.each([
       let at = now * 1000;
       let fault = false;
       let threw = false;
+      let selections = 0;
       let verifications = 0;
       let permits = 0;
       const access = pipelineAccess((url) => {
@@ -642,6 +643,7 @@ test.each([
           source.sleep(duration),
       };
       const handle = gatewayHandler(check, undefined, (...args) => {
+        selections++;
         const selected = pipelineReader(db, {
           ...host,
           verify: access,
@@ -669,7 +671,7 @@ test.each([
         };
       });
       const response = yield* handle(
-        phase === "clock fault project"
+        phase === "project without handoff"
           ? projectRequest('{"name":"get_pipeline","arguments":{}}', reader)
           : discovery(
               reader,
@@ -682,6 +684,7 @@ test.each([
       ).pipe(Effect.provideService(Clock.Clock, clock));
       const text = yield* Effect.promise(() => response.text());
       expect(threw).toBe(phase.startsWith("clock fault"));
+      if (phase === "project without handoff") expect(selections).toBe(0);
       expect(users).toHaveLength(0);
       expect(response.status).toBe(403);
       expect(text).toBe("");

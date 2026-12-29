@@ -139,6 +139,15 @@ export function withPipeline(
     requested = true;
     try {
       if (!preview || !verification || !unchanged()) return;
+      // Direct project history belongs to the CLI. A regular signed
+      // request can use the separate MCP endpoint.
+      if (
+        !retainHistoryCheck &&
+        new URL(request.url).pathname === "/p/project"
+      ) {
+        refused = true;
+        return;
+      }
       selected ??= preview(
         base.actor,
         request,
@@ -146,15 +155,7 @@ export function withPipeline(
         verification.clock,
         unchanged,
       );
-      // Direct project history belongs to the CLI. A regular signed
-      // request can use the separate MCP endpoint.
-      if (
-        !unchanged() ||
-        (!retainHistoryCheck && new URL(request.url).pathname === "/p/project")
-      ) {
-        refused = true;
-        return;
-      }
+      if (!unchanged()) return;
       return selected?.read.pipe(
         Effect.flatMap((data) =>
           Schema.decodeEffect(ManagedTestHistory)(data, {
@@ -192,7 +193,7 @@ export function withPipeline(
         response.status === 200 &&
         new URL(request.url).pathname === "/p/project" &&
         retainHistoryCheck &&
-        !retainHistoryCheck.retain(request, response, current)
+        (!retainHistoryCheck.retain(request, response, current) || !unchanged())
       )
         return error(403);
       return response;

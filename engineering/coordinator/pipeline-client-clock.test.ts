@@ -375,7 +375,7 @@ test("expiry inside a read grant stops the nested verification before key lookup
     expect(users).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["wrapped", "sink fault", "last sample"])(
+test.each(["wrapped", "sink fault", "last sample", "gateway sample"])(
   "CLI handoff refuses %s",
   (phase) =>
     Effect.gen(function* () {
@@ -395,6 +395,7 @@ test.each(["wrapped", "sink fault", "last sample"])(
       const local = gatewayHandler(verify, undefined, selected);
       const handler = gateway(verify, undefined, selected);
       let status = 0;
+      let empty = false;
       const command = projectCommand(["pipeline", "get", "--json"], {
         pipeline: {
           deadline: PipelineDeadline.make(60_000_000_000n),
@@ -410,7 +411,18 @@ test.each(["wrapped", "sink fault", "last sample"])(
                     }),
                   ),
                 )
-              : local(input, env),
+              : Effect.suspend(() => {
+                  sampling = phase === "gateway sample";
+                  return local(input, env).pipe(
+                    Effect.tap((reply) =>
+                      Effect.sync(() => {
+                        sampling = false;
+                        status = reply.status;
+                        empty = reply.body === null;
+                      }),
+                    ),
+                  );
+                }),
         },
       });
       let sampling = false;
@@ -436,7 +448,7 @@ test.each(["wrapped", "sink fault", "last sample"])(
         get(target, key, receiver): unknown {
           if (key !== "log") return Reflect.get(target, key, receiver);
           if (phase === "sink fault") throw new Error("private");
-          sampling = true;
+          sampling = phase === "last sample";
           return (line: unknown) => {
             sampling = false;
             lines.push(line);
@@ -447,7 +459,7 @@ test.each(["wrapped", "sink fault", "last sample"])(
         Effect.provideService(Console.Console, sink),
         Effect.provideService(Clock.Clock, clock),
       );
-      if (phase === "last sample") {
+      if (phase === "last sample" || phase === "gateway sample") {
         yield* read;
         expect(lines).toHaveLength(1);
         expect(calls).toBeGreaterThan(0);
@@ -459,6 +471,11 @@ test.each(["wrapped", "sink fault", "last sample"])(
       if (phase === "wrapped") {
         expect(status).toBe(403);
         expect(verified).toBe(0);
+      }
+      if (phase === "gateway sample") {
+        expect(expired).toBe(true);
+        expect(status).toBe(403);
+        expect(empty).toBe(true);
       }
       if (phase === "last sample") expect(expired).toBe(true);
       expect(lines).toHaveLength(0);
