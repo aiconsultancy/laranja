@@ -135,6 +135,14 @@ export const trial = Effect.fnUntraced(function* (
         rules: priorPolicy,
       },
     ],
+    dispatch: {
+      at: registration.appliedAt - 10,
+      policyVersion: "prior",
+      rules: priorPolicy,
+      actor: mode === "rollback" ? human : runner,
+      target,
+      expires: operator.expires,
+    },
     nomination: {
       incident: inbox.id,
       primary: original,

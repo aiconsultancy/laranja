@@ -73,7 +73,15 @@ The [private reminder](incident-escalation.ts) checks the authenticated incident
 
 This rehearsal handles the first acknowledged promotion or rollback from a retained live release while observation is pending. Rebuild the aggregate from the ordered journal, including earlier cancelled reservations. Recheck the executor and any takeover against that history. Later generations, reconciled switches and every settled state require independent inspection. Keep the hold in place.
 
-The trusted host must independently verify the starting pointer, source target, writer gate and journal integrity. Supply the actual time and exact versioned rules for each policy use in chronological order, including cancellations, admission and any rollback takeover. Preserve these records independently of the current assignment. Every use must match the coordinator’s time bounds and grants. A rollback takeover requires an eligible nominated successor and an ineligible original executor at that time. The scan pages through the real journal keys. Work and historical evidence grow with the number of decisions. Withhold delivery when evidence or capacity is missing.
+The trusted host must independently verify the starting pointer, source target, writer gate and journal integrity. Retain the exact versioned rules and actual time of each check independently of the current assignment. Supply `history` in chronological order.
+
+- Include two rows per cancelled reservation. Use the time of Request or the last recheck at Approve, then the time of Cancel.
+- For a promotion, include one row at Start, which rechecks Request and Approve.
+- For a rollback, include one row at admission and another at the recorded takeover time if a successor took over.
+
+Supply a separate `dispatch` record for the actual switch attempt with its time, rules, policy version, actor, execution target and session expiry. Verify the signed session and its validity at dispatch independently. The applied timestamp alone cannot establish dispatch authority. A promotion rechecks all original grants. A rollback retry may use new rules. A takeover requires the nominated successor to be eligible and the original executor to be ineligible both at takeover and at dispatch.
+
+Only an authenticated poll replays the journal. The scan pages through the real keys inside the delivery transaction and rejects unrelated recovery or refresh records. Work and historical evidence grow with the number of decisions. Withhold delivery when evidence or capacity is missing.
 
 The backup deadline ends reminders. It cannot revoke staged consent. To enforce a decision cutoff the operator must withdraw consent under the same fence before another approval can proceed.
 

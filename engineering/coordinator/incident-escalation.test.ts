@@ -310,6 +310,7 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
         authority: replacement.hold.authority,
         recordedAt: staged.stagedAt,
       });
+      const { authority: _missing, ...unsigned } = start;
       const before = store.writes();
       for (const [key, value] of [
         ["state", undefined],
@@ -337,7 +338,7 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
           },
         ],
         [startKey, undefined],
-        [startKey, { ...start, authority: undefined }],
+        [startKey, unsigned],
         [
           startKey,
           {

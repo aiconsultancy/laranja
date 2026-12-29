@@ -23,7 +23,12 @@ import {
 import { recoveryHoldKey } from "./host.ts";
 import { IncidentId, Subject, type Storage } from "./incident-journal.ts";
 import { Inbox, withNotice } from "./incident-notice.ts";
-import { inspectJournal, type JournalReader, reconcileKey } from "./journal.ts";
+import {
+  inspectJournal,
+  type JournalReader,
+  reconcileKey,
+  rollbackRecoveryKey,
+} from "./journal.ts";
 import { matchesTarget } from "./migration.ts";
 import { Expiry, grant, possibleGrant, Rules } from "./permissions.ts";
 import { possibleSnapshot } from "./snapshot.ts";
@@ -54,15 +59,25 @@ const PolicyFact = Schema.Struct({
 export const RetainedEscalation = Schema.Struct({
   source: Target,
   history: Schema.Array(PolicyFact),
+  dispatch: Schema.Struct({
+    ...PolicyFact.fields,
+    actor: Principal,
+    target: Target,
+    expires: Expiry,
+  }),
   nomination: Nomination,
 });
-export const Escalation = Schema.Struct({
-  ...RetainedEscalation.fields,
+const Controls = Schema.Struct({
+  nomination: Nomination,
   inbox: Inbox,
   policyVersion: Order.fields.policyVersion,
   order: controlText,
   consent: controlText,
   stagedAt: Timestamp,
+});
+export const Escalation = Schema.Struct({
+  ...RetainedEscalation.fields,
+  ...Controls.fields,
 });
 type Escalation = typeof Escalation.Type;
 type JournalStorage = Storage & { readonly kv: JournalReader };
@@ -79,7 +94,8 @@ export const ApprovalReminder = Schema.Struct({
 
 const strict = { onExcessProperty: "error" } as const;
 const decode = Schema.decodeUnknownOption(Escalation, strict);
-const same = Schema.toEquivalence(Escalation);
+const controls = Schema.decodeUnknownOption(Controls);
+const sameControls = Schema.toEquivalence(Controls);
 const sameRecord = Schema.toEquivalence(RetainedEscalation);
 const readHold = Schema.decodeUnknownOption(HoldRecord, strict);
 const sameHold = Schema.toEquivalence(HoldRecord);
@@ -96,22 +112,39 @@ const consentText = Schema.encodeEffect(Schema.fromJsonString(Consent));
 const sameRules = Schema.toEquivalence(Rules);
 
 function corroborated(
-  { history, nomination, inbox }: Escalation,
+  { history, dispatch, nomination, inbox }: Escalation,
   window: JournalWindow,
 ) {
   const { rules, target } = inbox.registration;
   const { authority, recordedAt, actor } = nomination.primary.hold;
   const versions = new Map([[authority.policyVersion, rules]]);
+  const admission = window.admission.at(-1);
+  const executor = admission?.grants.find(
+    ({ action }) => action === "Rollback" || action === "Start",
+  );
+  // Deliver rechecks all original promotion participants. Rollback may
+  // retry with a fresh session and policy, including after a takeover.
+  if (
+    !admission ||
+    !executor ||
+    executor.principal !== dispatch.actor ||
+    !sameTarget(dispatch.target, target) ||
+    dispatch.at >= dispatch.expires ||
+    (executor.action === "Start" &&
+      (dispatch.policyVersion !== admission.policyVersion ||
+        dispatch.at > admission.through))
+  )
+    return false;
   const steps = [...window.cancellations, ...window.admission];
   if (steps.length !== history.length) return false;
-  let previous = 0;
+  steps.push(policyUse(dispatch, dispatch.at, dispatch.at, admission.grants));
+  const facts = [...history, dispatch];
   for (const [index, use] of steps.entries()) {
-    const fact = history[index];
+    const fact = facts[index];
     if (!fact || fact.policyVersion !== use.policyVersion) return false;
     const { at, rules, policyVersion } = fact;
     const seen = versions.get(policyVersion);
     if (
-      at < previous ||
       at < use.from ||
       at > use.through ||
       at > window.through ||
@@ -120,14 +153,16 @@ function corroborated(
     )
       return false;
     versions.set(policyVersion, rules);
-    previous = at;
+    steps[index] = { ...use, from: at, through: at };
   }
   const suffix = [
     policyUse(authority, recordedAt, recordedAt, [
       { action: "Rollback", principal: actor, target },
     ]),
   ];
-  return orderedPolicies({ prefix: [], windows: [window], suffix }, [], [], {
+  // All times are known. Supply the exact sequence rather than inferring
+  // a possible dispatch between the admission and the hold.
+  return orderedPolicies({ prefix: steps, windows: [], suffix }, [], [], {
     rules,
     authority,
   });
@@ -158,6 +193,12 @@ function appliedExecution(kv: JournalReader, snapshot: Escalation) {
     kv.get(reconcileKey(target)) !== undefined
   )
     return false;
+  // Before the first observation only the hold and a possible takeover
+  // of this exact execution can exist. Replay checks the receipt below.
+  const takeover = rollbackRecoveryKey(target);
+  for (const [key] of kv.list({ prefix: "recovery:", limit: 3 }))
+    if (key !== recoveryHoldKey && key !== takeover) return false;
+  for (const _ of kv.list({ prefix: "refresh:", limit: 1 })) return false;
   const chronology = journalChronology(
     kv,
     original.value,
@@ -249,29 +290,23 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
   request: Request,
 ) {
   const initial = yield* Effect.try({
-    try: () => decode(current()),
+    try: () => controls(current()),
     catch: () => deny(),
   });
   if (Option.isNone(initial)) return yield* Effect.fail(deny());
-  const snapshot = initial.value;
-  const { primary, backup } = snapshot.nomination;
+  const { primary, backup } = initial.value.nomination;
   const order = yield* orderText(primary.hold.order).pipe(
     Effect.mapError(() => deny()),
   );
   const consent = yield* consentText({ ...primary, approver: backup }).pipe(
     Effect.mapError(() => deny()),
   );
-  if (order !== snapshot.order || consent !== snapshot.consent)
+  if (order !== initial.value.order || consent !== initial.value.consent)
     return yield* Effect.fail(deny());
   const resolve = () => {
-    const latest = decode(current());
-    if (
-      Option.isSome(latest) &&
-      same(snapshot, latest.value) &&
-      sameRecord(retained, snapshot) &&
-      pending(storage, snapshot)
-    )
-      return snapshot.inbox;
+    const latest = controls(current());
+    if (Option.isSome(latest) && sameControls(initial.value, latest.value))
+      return initial.value.inbox;
     return undefined;
   };
   return yield* withNotice(
@@ -281,6 +316,17 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
     verify,
     request,
     (inbox, notice) => {
+      // Only a verified recipient can trigger historical decoding and
+      // replay. Check the full record under the same fence as delivery.
+      const checked = decode(current());
+      if (
+        Option.isNone(checked) ||
+        !sameControls(initial.value, checked.value) ||
+        !sameRecord(retained, checked.value) ||
+        !pending(storage, checked.value)
+      )
+        return () => undefined;
+      const snapshot = checked.value;
       // Separate from the ordinary incident acknowledgement. New observations
       // and repeated reads leave the same held consent in one destination slot.
       // The nomination, including its deadlines, is immutable for that slot.

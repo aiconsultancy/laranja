@@ -7,8 +7,8 @@ import { hash } from "../../src/hosts/import-site.ts";
 import { backup, primary, trial } from "./incident-escalation-fixture.ts";
 import { Escalation } from "./incident-escalation.ts";
 import { owner } from "./incident-fixture.ts";
-import { rollbackRecoveryKey } from "./journal.ts";
-import { human } from "./signed-fixture.ts";
+import { JournalEntry, journalKey, rollbackRecoveryKey } from "./journal.ts";
+import { human, runner } from "./signed-fixture.ts";
 
 test.each(["promotion", "rollback"] as const)(
   "a %s must have the admitted executor and still await observation",
@@ -56,11 +56,12 @@ test.each(["promotion", "rollback"] as const)(
         store.transactionSync(() =>
           store.kv.put(rollbackRecoveryKey(target), changes),
         );
+      const recordedAt = appliedAt - 50;
       const takeover = {
         target,
         original: human,
         operator: backup,
-        recordedAt: appliedAt,
+        recordedAt,
         authority,
       };
       put(takeover);
@@ -69,13 +70,20 @@ test.each(["promotion", "rollback"] as const)(
       // The original executor cannot still hold Admin under the takeover
       // version, which must also nominate this exact successor.
       const current = {
-        at: appliedAt,
+        at: recordedAt,
         policyVersion: staged.policyVersion,
         rules,
       };
-      const historical = (fact: unknown) => ({
+      type Fact = (typeof Escalation.Encoded.history)[number];
+      const historical = (fact: Fact, dispatch = fact) => ({
         ...staged,
         history: [...staged.history, fact],
+        dispatch: {
+          ...staged.dispatch,
+          actor: backup,
+          policyVersion: dispatch.policyVersion,
+          rules: dispatch.rules,
+        },
       });
       yield* refuse(() => historical(current));
       const changed = { ...authority, policyVersion: "takeover" };
@@ -92,8 +100,10 @@ test.each(["promotion", "rollback"] as const)(
         policyVersion: changed.policyVersion,
         rules: valid,
       };
+      const { rollbackRecovery: _omitted, ...missing } = valid;
+      const refreshed = { ...fact, policyVersion: "refreshed" };
       for (const invalid of [
-        { ...valid, rollbackRecovery: undefined },
+        missing,
         { ...valid, revoked: [] },
         {
           ...valid,
@@ -101,12 +111,34 @@ test.each(["promotion", "rollback"] as const)(
         },
         {
           ...valid,
-          rollbackRecovery: { ...rollbackRecovery, expires: appliedAt },
+          rollbackRecovery: { ...rollbackRecovery, expires: recordedAt },
         },
         { ...valid, revoked: [human, backup] },
+      ]) {
+        yield* refuse(() => historical({ ...fact, rules: invalid }, refreshed));
+        yield* refuse(() => historical(fact, { ...refreshed, rules: invalid }));
+      }
+      // The takeover receipt can remain sound even though a retry can no
+      // longer dispatch under that policy.
+      for (const changed of [
+        {
+          ...valid,
+          rollbackRecovery: {
+            ...rollbackRecovery,
+            expires: staged.dispatch.at,
+          },
+        },
+        {
+          ...valid,
+          expiries: valid.expiries.map((row) =>
+            row.principal === backup
+              ? { ...row, expires: staged.dispatch.at }
+              : row,
+          ),
+        },
       ])
-        yield* refuse(() => historical({ ...fact, rules: invalid }));
-      const corroborated = yield* Schema.decodeUnknownEffect(Escalation)(
+        yield* refuse(() => historical({ ...fact, rules: changed }));
+      const corroborated = yield* Schema.decodeEffect(Escalation)(
         historical(fact),
       );
       // A replacement history cannot change the prior assignment. A separate
@@ -115,10 +147,50 @@ test.each(["promotion", "rollback"] as const)(
       expect(
         yield* poll(() => corroborated, store, undefined, corroborated),
       ).toEqual(first);
+      const renewed = yield* Schema.decodeEffect(Escalation)(
+        historical(fact, refreshed),
+      );
+      expect(yield* poll(() => renewed, store, undefined, renewed)).toEqual(
+        first,
+      );
+      yield* refuse(() => ({
+        ...renewed,
+        dispatch: { ...renewed.dispatch, actor: human },
+      }));
       put({ ...accepted, original: primary });
       yield* refuse(() => corroborated);
       put({ ...accepted, recordedAt: appliedAt + 1 });
       yield* refuse(() => historical({ ...fact, at: appliedAt + 1 }));
+      // No policy change is necessary if the original grant lapses.
+      const [original] = staged.history;
+      if (!original) return yield* Effect.die("expected original rollback");
+      const unchanged = {
+        ...rules,
+        rollbackRecovery,
+        expiries: rules.expiries.map((row) =>
+          row.principal === human ? { ...row, expires: recordedAt } : row,
+        ),
+      };
+      const sameVersion = { ...original, rules: unchanged };
+      const takeoverAt = (at: number) => {
+        put({
+          ...takeover,
+          recordedAt: at,
+          authority: { ...authority, policyVersion: original.policyVersion },
+        });
+        return {
+          ...historical(sameVersion),
+          history: [sameVersion, { ...sameVersion, at }],
+        };
+      };
+      const early = takeoverAt(recordedAt - 1);
+      yield* refuse(() => early);
+      const expired = yield* Schema.decodeEffect(Escalation)(
+        takeoverAt(recordedAt),
+      );
+      expect(yield* poll(() => expired, store, undefined, expired)).toEqual(
+        first,
+      );
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
@@ -149,6 +221,33 @@ test("the ordered promotion and its historical grants must agree at the recorded
       ],
     ])
       yield* refuse(() => ({ ...staged, history }));
+    const { dispatch, ...missing } = staged;
+    yield* refuse(() => missing);
+    for (const changes of [
+      { at: fact.at - 1 },
+      { at: staged.inbox.registration.appliedAt + 1 },
+      { actor: human },
+      { target: staged.source },
+      { expires: dispatch.at },
+      { policyVersion: "replaced" },
+    ])
+      yield* refuse(() => ({
+        ...staged,
+        dispatch: { ...dispatch, ...changes },
+      }));
+    for (const actor of [runner, primary, human]) {
+      const rules = {
+        ...fact.rules,
+        expiries: fact.rules.expiries.map((row) =>
+          row.principal === actor ? { ...row, expires: dispatch.at } : row,
+        ),
+      };
+      yield* refuse(() => ({
+        ...staged,
+        history: [{ ...fact, rules }],
+        dispatch: { ...dispatch, rules },
+      }));
+    }
     for (const source of [
       {
         ...staged.source,
@@ -164,10 +263,87 @@ test("the ordered promotion and its historical grants must agree at the recorded
     for (const [key, value] of [
       ["order:5", "Start:other"],
       ["Cancel:other", {}],
+      ["recovery:resume-rollback:other", {}],
+      ["recovery:reconcile:other", {}],
+      ["refresh:other", {}],
     ] as const) {
       store.transactionSync(() => store.kv.put(key, value));
       yield* refuse(() => staged);
       db.run("DELETE FROM kv WHERE key=?", [key]);
     }
     expect(yield* poll()).toEqual(saved);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("only an authenticated poll replays the journal, once in the delivery transaction", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { staged, poll, clock, store } = yield* trial(db);
+    yield* clock.setTime(staged.stagedAt);
+    const scans: boolean[] = [];
+    const source = {
+      ...store,
+      kv: {
+        ...store.kv,
+        list: (options: Parameters<typeof store.kv.list>[0]) => {
+          if (options.prefix === "order:") scans.push(db.inTransaction);
+          return store.kv.list(options);
+        },
+      },
+    };
+    const unsigned = new Request("https://coordinator.example.org");
+    expect((yield* Effect.flip(poll(undefined, source, unsigned))).status).toBe(
+      403,
+    );
+    expect(scans).toEqual([]);
+    yield* poll(undefined, source);
+    expect(scans).toEqual([true]);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an earlier cancelled reservation can span policies with matching times and grants", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { staged, poll, refuse, clock, store } = yield* trial(db);
+    yield* clock.setTime(staged.stagedAt);
+    const original = yield* poll();
+    const [fact] = staged.history;
+    const { operation } = staged.inbox.registration.target;
+    const request = yield* Schema.decodeUnknownEffect(JournalEntry)(
+      store.kv.get(journalKey("Request", operation)),
+    );
+    if (!fact || !request.authority)
+      return yield* Effect.die("missing admission");
+    const earlier = { ...request.input, operation: "earlier" };
+    const receipt = { ...request.receipt, operation: "earlier" };
+    const authority = request.authority;
+    const prior = { ...fact, at: fact.at - 2, policyVersion: "earlier" };
+    const cancel = { ...fact, at: fact.at - 1 };
+    store.transactionSync(() => {
+      for (let i = 3; i > 0; i--)
+        store.kv.put("order:" + (i + 2), store.kv.get("order:" + i));
+      store.kv.put("order:1", "admit:earlier");
+      store.kv.put("order:2", "Cancel:earlier");
+      store.kv.put("count", 5);
+      store.kv.put("admit:earlier", {
+        input: earlier,
+        receipt,
+        authority: { ...authority, policyVersion: prior.policyVersion },
+      });
+      store.kv.put("Cancel:earlier", {
+        input: { ...earlier, action: { _tag: "Cancel" } },
+        receipt: { ...receipt, result: "cancelled" },
+        authority,
+      });
+    });
+    const revised = yield* Schema.decodeEffect(Escalation)({
+      ...staged,
+      history: [prior, cancel, fact],
+    });
+    expect(yield* poll(() => revised, store, undefined, revised)).toEqual(
+      original,
+    );
+    for (const history of [
+      [prior, { ...cancel, at: fact.at + 1 }, fact],
+      [{ ...prior, rules: { ...prior.rules, revoked: [human] } }, cancel, fact],
+    ])
+      yield* refuse(() => ({ ...staged, history }));
   }).pipe(Effect.scoped, Effect.runPromise));
