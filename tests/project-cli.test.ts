@@ -52,6 +52,11 @@ test("CLI selects the shared project operations and preserves exact file inputs"
       [["config", "apply", file], "apply_project_config", apply],
       [["environment", "get", "--json"], "get_environment", {}],
       [["environment", "act", file], "act_environment", approval],
+      [
+        ["environment", "events", file, "--json"],
+        "get_environment_events",
+        { operation: approval.operation, after: "e".repeat(64) },
+      ],
       [["events", file, "--json"], "watch_change_events", query],
       [["observation", "get", "--json"], "get_observation", {}],
       [["observation", "probe"], "get_observation", {}],
@@ -64,7 +69,7 @@ test("CLI selects the shared project operations and preserves exact file inputs"
       const command = await Effect.runPromise(prepareProjectCommand(args));
       expect(command.operation.name).toBe(name);
       expect(command.probe).toBe(args[1] === "probe");
-      expect(input).toEqual(command.input);
+      expect<unknown>(input).toEqual(command.input);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -81,6 +86,11 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
       [["environment", "act", file], { ...approval, actor: "user:spoof" }],
       [["environment", "act", file], { ...approval, generation: -1 }],
       [["environment", "get", file], {}],
+      [
+        ["environment", "events", file],
+        { operation: approval.operation, after: "bad" },
+      ],
+      [["environment", "events", file], { operation: "" }],
       [["events"], query],
       [["config", "plan"], edit],
       [["config", "get", file], edit],

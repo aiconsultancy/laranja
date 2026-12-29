@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 
-import { Schema } from "effect";
+import { type Brand, Schema } from "effect";
 
+import { PhasePage } from "../src/hosts/environment-events.ts";
+import { Generation } from "../src/release/index.ts";
 import {
   approval,
   environmentSite,
@@ -262,12 +264,14 @@ test("MCP advertises only coordinated release tools, validates inputs and return
   const { call, inputs } = environmentSite();
   const admin = await toolNames(call, owner);
   expect(admin).toContain("get_environment");
+  expect(admin).toContain("get_environment_events");
   expect(admin).toContain("act_environment");
   expect(admin).not.toContain("promote_preview");
   expect(admin).not.toContain("rollback_release");
   const reader = await sign("reader");
   const tools = await toolNames(call, reader);
   expect(tools).not.toContain("get_environment");
+  expect(tools).not.toContain("get_environment_events");
   expect(tools).not.toContain("act_environment");
   expect((await call("/p/environment", undefined, reader)).status).toBe(403);
   expect(
@@ -396,4 +400,162 @@ test("a private plan in the platform projection is rejected without echoing its 
   const error = await (await call("/p/mcp", rpc("get_environment"))).text();
   expect(error).toContain("-32603");
   expect(error).not.toContain(privatePlan);
+});
+
+type CursorContract<A extends Brand.Brand<"EnvironmentEventCursor">> = A;
+export type CheckedCursor = CursorContract<typeof PhasePage.Type.cursor>;
+
+test("follow release decisions across CLI and MCP with fresh actions and permission checks", async () => {
+  const name = "get_environment_events";
+  const { operation } = approval;
+  const initial = environmentSite();
+  const read = Schema.decodeUnknownSync(PhasePage);
+  const first = read(
+    await (
+      await initial.call("/p/project", command(name, { operation }))
+    ).json(),
+  );
+  expect(first).toMatchObject({
+    operation,
+    mode: "snapshot",
+    snapshot: environmentView,
+    events: [],
+  });
+  expect(Schema.encodeSync(PhasePage)(first)).toEqual(first);
+  const query = { operation, after: first.cursor };
+  const get = async (
+    site: ReturnType<typeof environmentSite>,
+    args: unknown = query,
+  ) => {
+    const response = await site.call("/p/mcp", rpc(name, args));
+    return read(bodyOf(await response.json()).result.structuredContent);
+  };
+  const changed = environmentSite({
+    ...environmentView,
+    actions: [],
+    health: "unknown",
+  });
+  expect(await get(changed)).toMatchObject({
+    mode: "resumed",
+    events: [],
+    snapshot: { actions: [], health: "unknown" },
+  });
+  const [reservation, other] = environmentView.history;
+  if (!reservation || !other) throw new Error("Missing history");
+  expect(Schema.is(PhasePage)({ ...first, events: [reservation] })).toBe(false);
+  expect(
+    Schema.is(PhasePage)({ ...first, mode: "resumed", events: [other] }),
+  ).toBe(false);
+  const prior = { ...other, result: "executing" as const };
+  const earlier = await get(
+    environmentSite({ ...environmentView, history: [prior] }),
+    { operation },
+  );
+  const interim = await get(
+    environmentSite({ ...environmentView, history: [other, prior] }),
+    { operation, after: earlier.cursor },
+  );
+  expect(interim).toMatchObject({ mode: "resumed", events: [] });
+  expect(interim.cursor).not.toBe(earlier.cursor);
+  const following = environmentSite({
+    ...environmentView,
+    history: [reservation, other, prior],
+  });
+  for (const after of [earlier.cursor, interim.cursor]) {
+    expect(await get(following, { operation, after })).toMatchObject({
+      mode: "resumed",
+      events: [reservation],
+    });
+  }
+  const body = JSON.stringify(command(name, query));
+  const alternate = await worker.fetch(
+    new Request("https://another.example.com/p/project", {
+      method: "POST",
+      body,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+        "Cf-Access-Jwt-Assertion": owner,
+        "X-Laranja-Command": "1",
+      },
+    }),
+    initial.bindings,
+  );
+  expect(read(await alternate.json()).mode).toBe("snapshot");
+  const approved = {
+    ...reservation,
+    result: "approved" as const,
+    actor: other.actor,
+  };
+  const started = {
+    ...reservation,
+    result: "executing" as const,
+    generation: Generation.make(approval.generation + 1),
+    delegator: other.actor,
+  };
+  const current = {
+    ...environmentView,
+    phase: "executing" as const,
+    generation: started.generation,
+    actions: [],
+    history: [started, approved, ...environmentView.history],
+  };
+  const next = environmentSite(current);
+  const page = await get(next);
+  expect(page).toMatchObject({
+    mode: "resumed",
+    events: [approved, started],
+    snapshot: current,
+  });
+  expect(await get(next, { operation, after: page.cursor })).toMatchObject({
+    mode: "resumed",
+    events: [],
+  });
+  expect(
+    await get(next, { ...query, operation: other.operation }),
+  ).toMatchObject({ mode: "snapshot", events: [] });
+  for (const history of [
+    [],
+    [started, approved],
+    [reservation, reservation],
+    [{ ...reservation, actor: other.actor }],
+  ]) {
+    const site = environmentSite({ ...current, history });
+    expect(await get(site)).toMatchObject({ mode: "snapshot", events: [] });
+  }
+  expect(next.inputs).toEqual([{}, {}, {}]);
+  expect(
+    await (
+      await next.call("/p/mcp", rpc(name, query), await sign("reader"))
+    ).json(),
+  ).toMatchObject({ error: { code: -32003 } });
+  expect(
+    await (
+      await next.call("/p/mcp", rpc(name, { ...query, scope: "elsewhere" }))
+    ).json(),
+  ).toMatchObject({ error: { code: -32602 } });
+  expect(next.inputs).toHaveLength(3);
+  const binding = next.bindings.ENVIRONMENTS;
+  const connected = binding.getByName;
+  binding.getByName = () => ({
+    async fetch() {
+      return new Response(null, { status: 409 });
+    },
+  });
+  expect((await next.call("/p/project", command(name, query))).status).toBe(
+    409,
+  );
+  expect(
+    await (await next.call("/p/mcp", rpc(name, query))).json(),
+  ).toMatchObject({ error: { code: -32009 } });
+  binding.getByName = connected;
+  expect(await get(next)).toEqual(page);
+  binding.getByName = () => ({
+    async fetch() {
+      return new Response(null, { status: 403 });
+    },
+  });
+  expect(
+    await (await next.call("/p/mcp", rpc(name, query))).json(),
+  ).toMatchObject({ error: { code: -32003 } });
 });
