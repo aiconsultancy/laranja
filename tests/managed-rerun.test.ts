@@ -366,3 +366,48 @@ test("a contradictory or unauthenticated retry receipt blocks the reopened row",
       expect(entry(reopened)).toBe(bytes);
     }
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a second retry that wins between read and replacement keeps sole ownership", () =>
+  Effect.gen(function* () {
+    const file = yield* database;
+    const db = yield* open(file);
+    const other = yield* open(file);
+    const { receipt, trusted } = yield* job(db, command);
+    const compete = Effect.runSyncWith(yield* Effect.context<never>());
+    let winner: typeof ManagedRun.Type | undefined;
+    const race = {
+      ...trusted,
+      verifiedTimeout: () => {
+        winner = compete(retryManagedTest(other, trusted, receipt)).run;
+        return true;
+      },
+    };
+    expect(
+      (yield* Effect.flip(retryManagedTest(db, race, receipt))).phase,
+    ).toBe("evidence");
+    if (!winner) return yield* Effect.die("Missing replacement");
+    expect(entry(db)).toContain(winner.id);
+    expect((yield* reserveManagedTest(db, trusted)).status).toBe("waiting");
+    let active = true;
+    const revoked = {
+      ...trusted,
+      eligible: () => active,
+      verifiedTimeout: () => {
+        active = false;
+        return true;
+      },
+    };
+    const completed = report(winner, "passed");
+    expect(
+      (yield* Effect.flip(finishManagedTest(db, revoked, completed))).phase,
+    ).toBe("grant");
+    expect((yield* reserveManagedTest(db, trusted)).status).toBe("waiting");
+    expect(yield* finishManagedTest(other, trusted, completed)).toEqual(
+      completed.result,
+    );
+    active = true;
+    expect((yield* Effect.flip(reserveManagedTest(db, revoked))).phase).toBe(
+      "grant",
+    );
+    expect((yield* reserveManagedTest(db, trusted)).status).toBe("reused");
+  }).pipe(Effect.scoped, Effect.runPromise));
