@@ -53,7 +53,7 @@ export const exportPreferences = Effect.fn("config.exportFile")(function* (
 ) {
   const { scope, revision: expected, warningHours, guidance } = current;
   const file = PreferencesFile.make({
-    version: 1,
+    version: PreferencesFile.fields.version.literal,
     ...scope,
     expected,
     warningHours,

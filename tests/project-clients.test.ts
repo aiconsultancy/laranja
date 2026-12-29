@@ -115,6 +115,18 @@ test("an admin can plan on the dashboard and apply the exact file through MCP on
   expect(
     await (await call("/p/project", command("get_project_config"))).json(),
   ).toEqual(applied);
+  const schema = bodyOf(
+    await (
+      await call("/p/mcp", rpc("get_project_config_schema"), reader)
+    ).json(),
+  ).result.structuredContent;
+  expect(schema).toMatchObject({
+    origin: "project",
+    revision: 1,
+    canEdit: false,
+    defaults: { guidance: "", warningHours: 2 },
+  });
+  expect(JSON.stringify(schema)).not.toContain(edit.guidance);
   expect(
     (await call("/p/project", command("apply_project_config", args))).status,
   ).toBe(409);
@@ -151,9 +163,42 @@ test("public evidence is denied and production observation respects status acces
   );
 });
 
+test("schema access ends on both clients when the project grant is revoked", async () => {
+  const { call, env } = site();
+  const token = await sign("reader");
+  const name = "get_project_config_schema";
+  const cli = () => call("/p/project", command(name), token);
+  const mcp = () => call("/p/mcp", rpc(name), token);
+  expect((await cli()).status).toBe(200);
+  expect(await (await mcp()).json()).toMatchObject({
+    result: { structuredContent: { version: 1 } },
+  });
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    changeScope: { organizationId: "studio", projectId: "welcome" },
+    members: policy.members.filter(
+      (member) => member.principal !== "user:reader",
+    ),
+  });
+  expect((await cli()).status).toBe(403);
+  expect((await mcp()).status).toBe(403);
+});
+
 test("MCP advertises only the caller's project operations and rejects unexpected inputs", async () => {
   const { call } = site();
   const admin = await toolNames(call, owner);
+  expect(admin).toContain("get_project_config_schema");
+  expect(
+    (await call("/p/project", command("get_project_config_schema"), "")).status,
+  ).toBe(403);
+  expect(
+    await (
+      await call(
+        "/p/mcp",
+        rpc("get_project_config_schema", { projectId: "other" }),
+      )
+    ).json(),
+  ).toMatchObject({ error: { code: -32602 } });
   expect(admin).not.toContain("get_environment");
   expect(admin).not.toContain("act_environment");
   expect((await call("/p/environment")).status).toBe(404);
@@ -179,6 +224,7 @@ test("MCP advertises only the caller's project operations and rejects unexpected
   expect(productionAdmin).not.toContain("accept_outcome");
   const reader = await toolNames(call, await sign("reader"));
   expect(reader).toContain("get_project_config");
+  expect(reader).toContain("get_project_config_schema");
   expect(reader).toContain("watch_change_events");
   expect(reader).not.toContain("apply_project_config");
   expect(reader).not.toContain("get_observation");
@@ -232,8 +278,15 @@ test("an unreadable preference object leaves the independently authorised watch 
   expect(
     (await call("/p/project", command("apply_project_config", apply))).status,
   ).toBe(200);
-  for (const key of values.keys())
-    if (key.startsWith("preview-config/")) values.set(key, "damaged");
+  const key = [...values.keys()].find((name) =>
+    name.startsWith("preview-config/"),
+  );
+  if (!key) throw new Error("Missing gateway settings");
+  const schema = command("get_project_config_schema");
+  values.set(key, JSON.stringify({ key, owner: "git" }));
+  expect((await call("/p/project", schema)).status).toBe(409);
+  values.set(key, "damaged");
+  expect((await call("/p/project", schema)).status).toBe(503);
   const page = await (
     await call("/p/changes?changeId=" + proposal.changeId)
   ).text();

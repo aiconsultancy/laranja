@@ -12,11 +12,13 @@ import {
 } from "../src/hosts/project-cli.ts";
 import {
   exportPreferences,
+  PreferencesFile,
   planPreferences,
   readPreferences,
 } from "../src/hosts/project-config-file.ts";
 import {
   ConfigPlan,
+  ConfigPlanInput,
   ProjectConfig,
   projectConfig,
 } from "../src/hosts/project-config.ts";
@@ -203,8 +205,8 @@ test("plan a bounded YAML file with the shared CLI operation, never use it as an
   }
 });
 
-test("CLI exports through the signed gateway and sends a plan only for the matching scope", async () => {
-  const { env, values } = fixture();
+test("CLI and MCP describe the signed gateway's YAML and plan before reviewing the matching scope", async () => {
+  const { env, values, call } = fixture();
   const origin = "https://example.com";
   const root = mkdtempSync(join(tmpdir(), "laranja-config-cli-"));
   const file = join(root, "laranja.yaml");
@@ -217,6 +219,7 @@ test("CLI exports through the signed gateway and sends a plan only for the match
         : Reflect.get(target, key, receiver);
     },
   });
+  let editDescription = false;
   const endpoint = Object.assign(
     async (url: string | URL | Request, init?: RequestInit) => {
       const request = new Request(url, init);
@@ -231,7 +234,17 @@ test("CLI exports through the signed gateway and sends a plan only for the match
         "Content-Length",
         String((await request.clone().arrayBuffer()).byteLength),
       );
-      return worker.fetch(request, env);
+      const reply = await worker.fetch(request, env);
+      if (!editDescription) return reply;
+      const revised = (await reply.text()).replaceAll(
+        "One line of plain text.",
+        "Updated review guidance.",
+      );
+      expect(revised).toContain("Updated review guidance.");
+      return new Response(revised, {
+        status: reply.status,
+        headers: reply.headers,
+      });
     },
     { preconnect: fetch.preconnect },
   );
@@ -255,6 +268,109 @@ test("CLI exports through the signed gateway and sends a plan only for the match
   try {
     env.ACCESS_POLICY = JSON.stringify({ ...policy, changeScope: scope });
     const before = [...values.entries()];
+    expect((await run("schema", "--json"))._tag).toBe("Success");
+    const schema = Schema.decodeUnknownSync(
+      Schema.fromJsonString(Schema.JsonObject),
+    )(output.shift());
+    const mcp = await call("/p/mcp", {
+      id: 1,
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { name: "get_project_config_schema", arguments: {} },
+    });
+    const envelope = Schema.decodeUnknownSync(
+      Schema.Struct({
+        result: Schema.Struct({ structuredContent: Schema.JsonObject }),
+      }),
+    )(await mcp.json());
+    expect(envelope.result.structuredContent).toEqual(schema);
+    expect(schema).toMatchObject({
+      version: 1,
+      scope,
+      revision: 0,
+      origin: "default",
+      canEdit: true,
+      defaults: { guidance: "", warningHours: 2 },
+      file: {
+        properties: { version: { enum: [1] } },
+        additionalProperties: false,
+      },
+      plan: {
+        properties: {
+          guidance: { type: "string", maxLength: 280 },
+          warningHours: { type: "integer", minimum: 0, maximum: 168 },
+        },
+        additionalProperties: false,
+      },
+    });
+    for (const [field, validator] of [
+      ["file", PreferencesFile],
+      ["plan", ConfigPlanInput],
+    ] as const) {
+      const expected = Schema.toJsonSchemaDocument(validator, {
+        onExcessProperty: "error",
+      });
+      expect(schema[field]).toEqual(
+        Schema.decodeUnknownSync(Schema.JsonObject)({
+          ...expected.schema,
+          $defs: expected.definitions,
+        }),
+      );
+    }
+    const { operation } = await Effect.runPromise(
+      prepareProjectCommand(["config", "schema"]),
+    );
+    expect(operation.tool.annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    });
+    if (operation.name !== "get_project_config_schema")
+      throw new Error("Missing schema operation");
+    const valid = Schema.is(operation.output);
+    expect(valid(schema)).toBe(true);
+    const planSchema = Schema.decodeUnknownSync(Schema.JsonObject)(
+      schema["plan"],
+    );
+    const fields = Schema.decodeUnknownSync(Schema.JsonObject)(
+      planSchema["properties"],
+    );
+    const guidance = Schema.decodeUnknownSync(Schema.JsonObject)(
+      fields["guidance"],
+    );
+    const withGuidance = (update: unknown) => ({
+      ...planSchema,
+      properties: { ...fields, guidance: update },
+    });
+    expect(
+      valid({
+        ...schema,
+        plan: withGuidance({
+          ...guidance,
+          title: "Guidance",
+          description: "Revised",
+        }),
+      }),
+    ).toBe(true);
+    for (const change of [
+      {
+        plan: {
+          ...planSchema,
+          properties: { ...fields, description: { type: "string" } },
+        },
+      },
+      { plan: withGuidance({ ...guidance, maxLength: 281 }) },
+      { plan: withGuidance({ ...guidance, description: false }) },
+      { version: 2 },
+      { defaults: { guidance: "", warningHours: 3 } },
+      { plan: { additionalProperties: true } },
+      { file: {} },
+    ])
+      expect(valid({ ...schema, ...change })).toBe(false);
+    editDescription = true;
+    expect((await run("schema", "--json"))._tag).toBe("Success");
+    expect(output.shift()).toContain("Updated review guidance.");
+    editDescription = false;
     expect((await run("export"))._tag).toBe("Success");
     expect(output).toEqual([yaml]);
     writeFileSync(file, yaml.replace("warningHours: 2", "warningHours: 6"));
@@ -273,6 +389,8 @@ test("CLI exports through the signed gateway and sends a plan only for the match
     });
     const get = { name: "get_project_config", arguments: {} };
     expect(calls).toEqual([
+      { name: "get_project_config_schema", arguments: {} },
+      { name: "get_project_config_schema", arguments: {} },
       get,
       get,
       {

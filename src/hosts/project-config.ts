@@ -14,22 +14,34 @@ const Revision = Schema.Int.check(
 const Digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
   Schema.brand("ConfigPlanDigest"),
 );
-const Guidance = Schema.String.check(
-  Schema.isMaxLength(280),
-  Schema.makeFilter(
-    (value) =>
-      !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(
-        value,
-      ),
-  ),
-).pipe(Schema.brand("ReviewGuidance"));
-const WarningHours = Schema.Int.check(
-  Schema.isBetween({ minimum: 0, maximum: 168 }),
-).pipe(Schema.brand("PreviewWarningHours"));
+const Guidance = Schema.String.annotate({
+  description:
+    "One line of plain text. The planner counts UTF-16 code units and rejects controls, line separators, unpaired surrogates, formatting and default-ignorable characters.",
+})
+  .check(
+    Schema.isMaxLength(280),
+    Schema.makeFilter(
+      (value) =>
+        !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(
+          value,
+        ),
+    ),
+  )
+  .pipe(Schema.brand("ReviewGuidance"));
+const WarningHours = Schema.Int.annotate({
+  description:
+    "Hours before a verified preview expires. Zero disables the warning.",
+})
+  .check(Schema.isBetween({ minimum: 0, maximum: 168 }))
+  .pipe(Schema.brand("PreviewWarningHours"));
 const preferences = {
   guidance: Guidance,
   warningHours: WarningHours,
 };
+export const configDefaults = Object.freeze({
+  guidance: Guidance.make(""),
+  warningHours: WarningHours.make(2),
+});
 export const ConfigQuery = Schema.Record(Schema.String, Schema.Never);
 export const ConfigPlanInput = Schema.Struct({
   expected: Revision,
@@ -172,8 +184,8 @@ export function projectConfig(store: Store, actor: Actor) {
       scope,
       origin: saved ? "project" : "default",
       revision: saved?.revision ?? Revision.make(0),
-      guidance: saved?.guidance ?? Guidance.make(""),
-      warningHours: saved?.warningHours ?? WarningHours.make(2),
+      guidance: saved?.guidance ?? configDefaults.guidance,
+      warningHours: saved?.warningHours ?? configDefaults.warningHours,
       canEdit,
     };
     return { current, key, etag };

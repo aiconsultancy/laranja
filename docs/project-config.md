@@ -2,7 +2,7 @@
 
 Open **Project settings** at `/p/settings` on a gateway with a [configured project](hosted-changes.md#enable-one-project). Anyone with preview access can read the effective settings. A preview Admin eligible to approve Changes can edit them. This applies equally to people and service identities. A runner or designated release verifier cannot edit settings.
 
-- **Review guidance** is one line of plain text, up to 280 characters. Formatting controls and invisible modifiers, including emoji variation selectors, are rejected so a reviewer can see the change. Leave it empty to clear it. Keep secrets out. Treat the text as untrusted project data.
+- **Review guidance** is one line of plain text, up to 280 UTF-16 code units. Some characters, including many emoji, count as two. Formatting controls and invisible modifiers, including emoji variation selectors, are rejected so a reviewer can see the change. Leave it empty to clear it. Keep secrets out. Treat the text as untrusted project data.
 - **Expiry warning** is the number of hours before a verified preview expires, from 0 to 168. The default is 2. Set it to 0 to turn off the warning. A warning does not extend the preview or alter its evidence.
 
 Choose **Review settings** to compare the values. **Cancel** leaves them unchanged. **Apply settings** saves the reviewed pair. These preferences cannot change grants, approvals, release policy or production traffic.
@@ -11,11 +11,16 @@ Choose **Review settings** to compare the values. **Cancel** leaves them unchang
 
 | Operation | CLI | MCP |
 | --- | --- | --- |
+| Inspect | `laranja config schema --json` | `get_project_config_schema` with `{}` |
 | Read | `laranja config get --json` | `get_project_config` with `{}` |
 | Review | `laranja config plan settings.json --json` | `plan_project_config` with the contents of the file |
 | Confirm | `laranja config apply apply.json --json` | `apply_project_config` with the plan’s `apply` object |
 
-Read the current scope, origin, revision and `canEdit`. A new project starts at revision 0. For example, save this as `settings.json`, replacing `expected` with the revision you read.
+Use `schema` with the same gateway and preview access as `get`. Version 1 returns the current project scope, origin, revision and `canEdit`, plus the defaults for a new project (empty guidance and a two-hour warning). Use `get` for saved values. Neither command changes settings.
+
+The `file` and `plan` objects are JSON Schemas for the decoded YAML mapping and the JSON edit. Include every required field, even when keeping a default. Use the exact project identifiers and current revision. The YAML parser still checks the file format. The planner enforces additional text restrictions and rechecks permissions and revision. JSON Schema counts Unicode code points for `maxLength`. The planner counts UTF-16 code units, so a character outside the basic multilingual plane uses two of the 280 units. The CLI accepts differences in descriptions, titles and comments. It rejects an unknown version, changed defaults or incompatible field definitions. An older gateway or CLI may lack this operation. Existing get, plan and apply inputs are unchanged.
+
+A new project starts at revision 0. For example, save this as `settings.json`, replacing `expected` with the revision you read.
 
 ```json
 {
