@@ -12,6 +12,7 @@ import { changeStreamId } from "./change-coordinator.ts";
 import {
   GitSettings,
   GitSettingsLoad,
+  settingsArchive,
   GitSettingsReceipt,
   GitSettingsSnapshot,
   SettingsPatch,
@@ -26,6 +27,8 @@ import { planPreferences, readPreferences } from "./project-config-file.ts";
 import { prepareConfigPlan, ProjectConfig } from "./project-config.ts";
 export {
   GitSettings,
+  GitSettingsArchive,
+  settingsArchive,
   GitSettingsReceipt,
   GitSettingsSnapshot,
   SettingsPatch,
@@ -51,12 +54,14 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
-  // Fence ownership, refs and journal. Compare snapshot, archive, observation
-  // and current policy/view atomically. Archive either outcome in the same commit.
+  // Fence ownership, refs and journal. Compare the snapshot and observation
+  // against the independent archive, live locks, policy and comparison.
+  // Persist both records atomically for either outcome.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,
     next: Snapshot,
+    archive: ReturnType<typeof settingsArchive>,
   ) => boolean;
 }
 const read = (host: Host) =>
@@ -414,12 +419,13 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
           base: tip.base,
           prior: tip.proposal.current,
         };
+    const archive = settingsArchive(next);
     const clock = yield* Clock.Clock;
     const refusal = yield* Effect.try({
       try: () => {
         if (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
           return access();
-        if (host.recordIfCurrent(tip.review, snapshot, next) !== true)
+        if (host.recordIfCurrent(tip.review, snapshot, next, archive) !== true)
           return conflict();
         return undefined;
       },

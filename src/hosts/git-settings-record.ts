@@ -104,22 +104,12 @@ export const GitSettingsSnapshot = Schema.Struct({
 
 // Keep the authenticated tip and every closure, including undecidable
 // moves. Rejecting a patch does not change the last accepted receipt.
-const history = [
-  "source",
-  "base",
-  "prior",
-  "acceptedHead",
-  "head",
-  "refGeneration",
-  "settled",
-  "rejected",
-  "accepted",
-] as const;
+const live = ["owner", "policy", "locked"] as const;
 export const GitSettingsArchive = Schema.Struct({
   version: Schema.Literal(1),
   issuer: Policy.fields.issuer,
   audience: Policy.fields.audience,
-  ...Struct.pick(GitSettingsSnapshot.fields, history),
+  ...Struct.omit(GitSettingsSnapshot.fields, live),
 });
 const archiveFields = (
   snapshot: typeof GitSettingsSnapshot.Type,
@@ -127,7 +117,7 @@ const archiveFields = (
   version: 1,
   issuer: snapshot.policy.issuer,
   audience: snapshot.policy.audience,
-  ...Struct.pick(snapshot, history),
+  ...Struct.omit(snapshot, live),
 });
 
 // Capture only at reservation and inside a verified transition. Never

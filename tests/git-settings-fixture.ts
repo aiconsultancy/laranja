@@ -8,6 +8,7 @@ import {
   coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
 import {
+  GitSettingsArchive,
   GitSettingsLoad,
   settingsArchive,
 } from "../src/hosts/git-settings-record.ts";
@@ -285,30 +286,66 @@ const reserve = Effect.fnUntraced(function* (
     env.STORE.put(scopeKey, marker, { onlyIf: { etagDoesNotMatch: "*" } }),
   );
   if (!reserved) return yield* PlanError.make({ phase: "conflict" });
+  // Independent operator custody. Recovery can replace the local pair,
+  // never this archive or the live controls.
+  const operator = {
+    history: structuredClone(retained()),
+    policy: originPolicy,
+    locked: structuredClone(current.locked),
+  };
   const ledger: {
     snapshot: unknown;
     archived: ReturnType<Archive>;
-    tree?: GitTree;
+    tree: GitTree | undefined;
   } = {
+    tree: undefined,
     snapshot: undefined,
-    archived: structuredClone(retained()),
+    archived: structuredClone(operator.history),
   };
-  return { env, values, scopeKey, owns, ledger, attempts: 0 };
+  return { env, values, scopeKey, owns, ledger, operator, attempts: 0 };
 });
 type Project = Effect.Success<ReturnType<typeof reserve>>;
+const strict = { onExcessProperty: "error" } as const;
+const readArchive = Schema.decodeUnknownOption(GitSettingsArchive, strict);
+const sameHistory = Schema.toEquivalence(GitSettingsArchive);
+const sameLocks = Schema.toEquivalence(GitSettingsSnapshot.fields.locked);
+function retainedHistory({ ledger, operator }: Project) {
+  const local = readArchive(ledger.archived);
+  return operator.history &&
+    Option.isSome(local) &&
+    sameHistory(operator.history, local.value)
+    ? operator.history
+    : null;
+}
+
+// No suspension between advancing the independently held evidence and
+// replacing the local pair. A partial write leaves a mismatch.
+function commit(
+  project: Project,
+  snapshot: unknown,
+  archive: typeof GitSettingsArchive.Type,
+  tree = project.ledger.tree,
+) {
+  const local = structuredClone({ snapshot, archived: archive, tree });
+  project.operator.history = structuredClone(archive);
+  project.ledger = local;
+}
 const projectReader = (project: Project) => ({
   current: () =>
     project.owns() ? structuredClone(project.ledger.snapshot) : undefined,
-  retained: () => structuredClone(project.ledger.archived),
+  retained: () => structuredClone(retainedHistory(project)),
   verify: authorize,
 });
-const strict = { onExcessProperty: "error" } as const;
 const decodeLoad = Schema.decodeUnknownOption(GitSettingsLoad, strict);
 function load(project: Project) {
-  const { snapshot, archived } = project.ledger;
-  const read = decodeLoad({ snapshot, retained: archived });
+  const read = decodeLoad({
+    snapshot: project.ledger.snapshot,
+    retained: retainedHistory(project),
+  });
   if (
     Option.isSome(read) &&
+    samePolicy(read.value.snapshot.policy, project.operator.policy) &&
+    sameLocks(read.value.snapshot.locked, project.operator.locked) &&
     read.value.snapshot.head === project.ledger.tree?.revision
   )
     return read.value.snapshot;
@@ -333,12 +370,7 @@ const observeTree = Effect.fnUntraced(function* (
   );
   if (!project.owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
-  project.ledger = {
-    ...prior,
-    tree: observed,
-    snapshot: structuredClone(moved),
-    archived: settingsArchive(moved),
-  };
+  commit(project, moved, settingsArchive(moved), observed);
   if (incoming && !moved.incoming)
     return yield* PlanError.make({ phase: "conflict" });
 });
@@ -620,11 +652,17 @@ const submitPatch = Effect.fnUntraced(function* (
   const { snapshot: previous } = yield* Schema.decodeUnknownEffect(
     GitSettingsLoad,
     strict,
-  )({ snapshot: current, retained: prior.archived });
+  )({ snapshot: current, retained: retainedHistory(project) });
   const moved = yield* observeSettingsMove(
     previous,
     git.next.revision,
-    incoming,
+    observed.approvalSequence === null
+      ? undefined
+      : {
+          ...observed,
+          approvalSequence: observed.approvalSequence,
+          review: atMove,
+        },
   );
   const loseArchive = () => {
     project.ledger = { ...project.ledger, archived: null };
@@ -632,7 +670,11 @@ const submitPatch = Effect.fnUntraced(function* (
   const locks = Effect.fnUntraced(function* (locked: Snapshot["locked"]) {
     const snapshot = load(project);
     if (!snapshot) return yield* Effect.die("Missing snapshot");
-    project.ledger = { ...project.ledger, snapshot: { ...snapshot, locked } };
+    project.operator.locked = structuredClone(locked);
+    project.ledger = {
+      ...project.ledger,
+      snapshot: { ...snapshot, locked: structuredClone(locked) },
+    };
   });
   const advanceRef = (tree: GitTree) =>
     observeTree(project, project.ledger, tree);
@@ -646,12 +688,15 @@ const submitPatch = Effect.fnUntraced(function* (
           throw new Error("Settings snapshot already initialized");
         if (project.ledger !== prior || !owns())
           throw new Error("Settings history changed");
-        project.ledger = {
-          ...project.ledger,
-          snapshot: structuredClone(initial),
-          archived: settingsArchive(moved),
-          tree: structuredClone(git.next),
-        };
+        // This one-time standalone setup also selects the simulated live
+        // controls. Recovery on a shared handle cannot initialise them.
+        project.operator.policy = structuredClone(policy);
+        if (Schema.is(GitSettingsSnapshot)(initial))
+          project.operator.locked = structuredClone(initial.locked);
+        const checked = moved.incoming
+          ? { ...moved, incoming: { ...moved.incoming, review: view } }
+          : moved;
+        commit(project, initial, settingsArchive(checked), git.next);
       }
       return {
         ...liveProject,
@@ -659,6 +704,7 @@ const submitPatch = Effect.fnUntraced(function* (
           review: typeof Comparison.Type,
           expected: Snapshot,
           next: Snapshot,
+          archive: typeof GitSettingsArchive.Type,
         ) => {
           const snapshot = load(project);
           if (
@@ -674,11 +720,7 @@ const submitPatch = Effect.fnUntraced(function* (
             !journalMatches(view)
           )
             return false;
-          project.ledger = {
-            ...project.ledger,
-            snapshot: structuredClone(next),
-            archived: settingsArchive(next),
-          };
+          commit(project, next, archive);
           return true;
         },
       };
@@ -704,13 +746,11 @@ const submitPatch = Effect.fnUntraced(function* (
         !samePolicy(snapshot.policy, currentPolicy)
       )
         return yield* PlanError.make({ phase: "conflict" });
-      project.ledger = {
-        ...prior,
-        snapshot: {
-          ...snapshot,
-          incoming: { ...snapshot.incoming, review: structuredClone(review) },
-        },
+      const updated = {
+        ...snapshot,
+        incoming: { ...snapshot.incoming, review },
       };
+      commit(project, updated, settingsArchive(updated));
     }
     return {
       incoming: { ...incoming, review },
@@ -784,6 +824,7 @@ const openProject = Effect.fnUntraced(function* (
       configKey(policy, policy.changeScope) !== project.scopeKey
     )
       return yield* PlanError.make({ phase: "conflict" });
+    project.operator.policy = structuredClone(policy);
     project.ledger = { ...project.ledger, snapshot: { ...snapshot, policy } };
   });
   const next = Effect.fnUntraced(function* (
@@ -804,10 +845,17 @@ const openProject = Effect.fnUntraced(function* (
     yield* observeTree(project, prior, patch.tree, patch.incoming);
     return patch;
   });
-  // Simulate restoring just the projection, leaving the trusted archive,
-  // protected tree and journal at their actual latest versions.
-  const restoreSnapshot = (snapshot: Snapshot) => {
-    project.ledger = { ...project.ledger, snapshot: structuredClone(snapshot) };
+  // Simulate loss of the local projection or of its whole backup pair.
+  const restoreSnapshot = (
+    snapshot: Snapshot,
+    archived = project.ledger.archived,
+  ) => {
+    const { policy, locked } = project.operator;
+    project.ledger = {
+      ...project.ledger,
+      snapshot: structuredClone({ ...snapshot, policy, locked }),
+      archived: structuredClone(archived),
+    };
   };
   return {
     ...projectReader(project),

@@ -312,17 +312,17 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
       ] as const) {
         const trial = yield* submitted();
         const fresh = yield* trial.refresh(policy, jwt);
-        const stale = trial.writer({
+        const pending = fresh.writer({
           ...firstMove,
           incoming: fresh.incoming,
           policy,
         });
+        const stale = trial.writer();
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(stale, request(jwt))))
             .phase,
         ).toBe("conflict");
         expect((yield* restart(stale)).rejected).toEqual([]);
-        const pending = fresh.writer();
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(pending, request(jwt))))
             .phase,
@@ -339,10 +339,11 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
       ]) {
         const updated = { ...pin, source: { ...pin.source, ref } };
         const trial = yield* submitted();
-        const pending = trial.writer({
+        const setup = {
           ...firstMove,
           incoming: { ...trial.incoming, pin: updated },
-        });
+        };
+        const pending = { ...trial.writer(setup), retained: retain(setup) };
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
             .phase,
@@ -496,7 +497,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(retry, actor))).phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect((yield* restart(retry)).accepted).toEqual(accepted);
       const closed = host(saved, durable.retained);
       expect((yield* Effect.flip(acceptedSettings(closed, actor))).phase).toBe(
@@ -611,7 +612,7 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
       )).writer(swapped);
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(wrongRef, actor))).phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect(wrongRef.current()).toEqual(swapped);
       const pending = writer({ ...first, locked: state.locked });
       expect(
@@ -625,7 +626,7 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
       };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(retry, actor))).phase,
-      ).toBe("conflict");
+      ).toBe("store");
       for (const locked of [current.locked, state.locked]) {
         const changed = writer();
         const race = { ...changed, current: () => ({ ...first, locked }) };
@@ -710,7 +711,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
       };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(retry, request()))).phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect((yield* restart(retry)).accepted).toBeNull();
       const identical = yield* Effect.flip(
         submitted(
@@ -767,7 +768,11 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
       }
       expect(
         (yield* Effect.flip(
-          proposeSettings(host(initialized), request(), yaml),
+          proposeSettings(
+            host(initialized, retain(initialized)),
+            request(),
+            yaml,
+          ),
         )).phase,
       ).toBe("store");
     }),
@@ -858,7 +863,8 @@ test("the observed Git parent and file must match, with approval already recorde
         "wrong-file",
       ] as const) {
         const { incoming, writer } = yield* submitted(yaml, state, scenario);
-        const pending = writer({ ...firstMove, incoming });
+        const initial = { ...firstMove, incoming };
+        const pending = { ...writer(initial), retained: retain(initial) };
         const failure = yield* Effect.flip(
           verifySettingsAcceptance(pending, request()),
         );
@@ -867,8 +873,7 @@ test("the observed Git parent and file must match, with approval already recorde
             incoming.approvalSequence,
           );
         }
-        const phase = scenario === "wrong-parent" ? "store" : "conflict";
-        expect(failure.phase).toBe(phase);
+        expect(failure.phase).toBe("conflict");
         const saved = yield* restart(pending);
         expect(saved.rejected.map(String)).toEqual(
           scenario === "wrong-file" ? [head] : [],
@@ -887,7 +892,7 @@ test("the observed Git parent and file must match, with approval already recorde
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(retry, request())))
             .phase,
-        ).toBe(phase);
+        ).toBe("store");
         expect(retry.current()).toEqual(forged);
       }
     }),
@@ -908,7 +913,7 @@ test("a lost acceptance acknowledgement leaves one readable receipt", () =>
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
           .phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect((yield* restart(pending)).accepted).toEqual(saved.accepted);
       yield* cleanup;
       const result = yield* acceptedSettings(
@@ -952,7 +957,7 @@ test("even a genuine approval cannot substitute a different Admin's intake", () 
       expect(incoming.review.candidates[0].approvalStatus).toBe("current");
       expect(incoming.proposal.author).toBe(incoming.review.reportedBy);
       const initial = { ...firstMove, incoming };
-      const pending = writer(initial);
+      const pending = { ...writer(initial), retained: retain(initial) };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
           .phase,

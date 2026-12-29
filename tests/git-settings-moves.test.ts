@@ -128,7 +128,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
         });
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(blocked, actor))).phase,
-        ).toBe("conflict");
+        ).toBe("store");
         // In a separate trial a reviewed replacement child does restore reads.
         const child = yield* submitted(text, restored, "normal", undefined, {
           retained: closed,
@@ -191,7 +191,7 @@ test("the exact retained pin and live ref are required for either outcome", () =
                   : pin,
             },
           };
-          const pending = writer(initial);
+          const pending = { ...writer(initial), retained: retain(initial) };
           expect(
             (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
               .phase,
@@ -224,11 +224,11 @@ test("a restored observation and receipt must follow the actual settled parent",
       };
       const unrelated = "e".repeat(40);
       const bad = yield* restart(host({ ...next, settled: [unrelated] }));
-      const blocked = second.writer(bad);
+      const blocked = { ...second.writer(bad), retained: retain(bad) };
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(blocked, request())))
           .phase,
-      ).toBe("store");
+      ).toBe("conflict");
       expect(blocked.current()).toEqual(bad);
       expect(
         (yield* Effect.flip(proposeSettings(blocked, request(), text))).phase,
@@ -242,10 +242,8 @@ test("a restored observation and receipt must follow the actual settled parent",
       )).writer(next);
       yield* verifySettingsAcceptance(valid, request());
       const saved = yield* restart(valid);
-      const broken = host(
-        { ...saved, settled: [unrelated, saved.head] },
-        valid.retained,
-      );
+      const damaged = { ...saved, settled: [unrelated, saved.head] };
+      const broken = host(damaged, retain(damaged));
       expect(
         (yield* Effect.flip(acceptedSettings(broken, request()))).phase,
       ).toBe("store");
@@ -372,7 +370,8 @@ test("an overtaken pending move is settled before processing its successor", () 
         second.incoming,
       );
       expect(next.settled).toEqual([first.incoming.head]);
-      const gap = host({ ...next, settled: [] });
+      const incomplete = { ...next, settled: [] };
+      const gap = host(incomplete, retain(incomplete));
       expect(
         (yield* Effect.flip(proposeSettings(gap, request(), text))).phase,
       ).toBe("store");
@@ -509,7 +508,7 @@ test("a substituted reviewer cannot survive reload even when both event copies a
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
           .phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect(pending.current()).toEqual(initial);
       for (const current of [
         host({ ...initialized, accepted: altered }, retained),
@@ -819,7 +818,7 @@ test("neither refresh nor decision may replace the approval sequence captured at
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
           .phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect(pending.current()).toEqual(initial);
     }),
   ));
@@ -839,6 +838,10 @@ test("incomplete comparisons and an impossible rejection history fail before any
         const stale = {
           ...pending,
           current: () => ({ ...initial, ...change }),
+          retained:
+            "rejected" in change
+              ? retain({ ...initial, ...change })
+              : pending.retained,
         };
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(stale, request())))
@@ -847,5 +850,37 @@ test("incomplete comparisons and an impossible rejection history fail before any
         expect(pending.current()).toEqual(initial);
       }
       yield* verifySettingsAcceptance(pending, request());
+    }),
+  ));
+
+test("a newer operator archive prevents commit even if the whole local pair rewinds during verification", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const writer = first.writer();
+      const pending = yield* restart(writer);
+      const early = writer.retained();
+      const rejectAndRestore = Effect.gen(function* () {
+        yield* first.locks({ ...state.locked, warningHours: true });
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(writer, request())))
+            .phase,
+        ).toBe("evidence");
+        expect(writer.retained()?.rejected).toEqual([first.incoming.head]);
+        yield* first.locks(state.locked);
+        project.restoreSnapshot(pending, early);
+      });
+      const verify: typeof authorize = (raw, req) =>
+        authorize(raw, req).pipe(
+          Effect.tap(() => rejectAndRestore.pipe(Effect.orDie)),
+        );
+      expect(
+        (yield* Effect.flip(
+          verifySettingsAcceptance({ ...writer, verify }, request()),
+        )).phase,
+      ).toBe("conflict");
+      expect(writer.current()).toEqual(pending);
+      expect(writer.retained()).toBeNull();
     }),
   ));

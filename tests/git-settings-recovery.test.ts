@@ -381,6 +381,7 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
       const actor = request(second.authorToken);
       const writer = second.writer();
       const pending = yield* restart(writer);
+      const early = writer.retained();
       yield* second.locks({ ...state.locked, warningHours: true });
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(loseReply(writer), actor)))
@@ -390,8 +391,13 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
       const closed = yield* restart(writer);
       expect(closed.rejected).toEqual([second.incoming.head]);
       expect(closed.accepted).toEqual(accepted);
-      for (const restored of [pending, { ...closed, rejected: [] }]) {
-        project.restoreSnapshot(restored);
+      const archive = writer.retained();
+      for (const [restored, copy] of [
+        [pending, early],
+        [pending, archive],
+        [{ ...closed, rejected: [] }, archive],
+      ] as const) {
+        project.restoreSnapshot(restored, copy);
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(writer, actor))).phase,
         ).toBe("store");
@@ -409,7 +415,7 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
         expect(blocked.phase).toBe("conflict");
         expect(project.storage.values).toEqual(before);
       }
-      project.restoreSnapshot(closed);
+      project.restoreSnapshot(closed, archive);
       const repair = yield* project.next(text);
       const fixed = yield* verifySettingsAcceptance(repair.writer(), actor);
       expect(fixed.proposal.afterRejection).toBe(second.incoming.head);
@@ -464,5 +470,46 @@ test("the archive is scoped to the Access application, project and latest protec
       expect((yield* proposeSettings(latest, request(), text)).base).toBe(
         move.incoming.head,
       );
+    }),
+  ));
+
+test("a restore cannot replace a pending approval or undo a current lock or grant change", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const writer = first.writer();
+      const pending = yield* restart(writer);
+      const { incoming } = first;
+      for (const altered of [
+        { ...incoming, yaml: yaml + "\n" },
+        {
+          ...incoming,
+          review: { ...incoming.review, reportedBy: incoming.proposal.author },
+        },
+      ]) {
+        project.restoreSnapshot({ ...pending, incoming: altered });
+        expect(
+          (yield* Effect.flip(proposeSettings(writer, request(), yaml))).phase,
+        ).toBe("store");
+      }
+      project.restoreSnapshot(pending);
+      yield* first.locks({ guidance: false, warningHours: true });
+      yield* project.setPolicy({
+        ...access,
+        members: access.members.filter((m) => m.principal !== "user:reviewer"),
+      });
+      project.restoreSnapshot(pending);
+      const restored = yield* restart(writer);
+      expect(restored.locked.warningHours).toBe(true);
+      expect(restored.policy.members).toHaveLength(access.members.length - 1);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
+      ).toBe("conflict");
+      yield* project.setPolicy(access);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
+      ).toBe("evidence");
+      expect((yield* restart(writer)).rejected).toEqual([incoming.head]);
     }),
   ));
