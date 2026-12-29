@@ -41,44 +41,53 @@ const payload = Schema.decodeUnknownEffect(
 // the signed caller. Translate only the gateway's empty environment read.
 function directNamespace(host: CoordinatorRuntime) {
   const calls: string[] = [];
+  const lookups: string[] = [];
+  const responses: number[] = [];
   return {
     calls,
-    getByName: (name: string) => ({
-      fetch: (request: Request) =>
-        Effect.runPromise(
-          Effect.gen(function* () {
-            const token = request.headers.get(assertion);
-            if (
-              name !== scope ||
-              request.url !== "https://coordinator.invalid/_environment" ||
-              request.method !== "POST" ||
-              request.headers.has("X-Laranja-Epoch") ||
-              request.headers.get("content-type") !== "application/json" ||
-              !token
-            )
-              return new Response(null, { status: 403 });
-            const data = new Uint8Array(
-              yield* Effect.promise(() => request.arrayBuffer()),
-            );
-            if (data.length !== 2 || data[0] !== 123 || data[1] !== 125)
-              return new Response(null, { status: 409 });
-            calls.push(name);
-            return yield* host.request(
-              scope,
-              new Request(app + "/_direct-view", {
-                method: "POST",
-                body: "{}",
-                headers: {
-                  [assertion]: token,
-                  "Content-Type": "application/json",
-                  "Content-Length": "2",
-                  "X-Laranja-Command": "1",
-                },
-              }),
-            );
-          }),
-        ),
-    }),
+    lookups,
+    responses,
+    getByName: (name: string) => {
+      lookups.push(name);
+      return {
+        fetch: (request: Request) =>
+          Effect.runPromise(
+            Effect.gen(function* () {
+              calls.push(name);
+              const token = request.headers.get(assertion);
+              if (
+                name !== scope ||
+                request.url !== "https://coordinator.invalid/_environment" ||
+                request.method !== "POST" ||
+                request.headers.has("X-Laranja-Epoch") ||
+                request.headers.get("content-type") !== "application/json" ||
+                !token
+              )
+                return new Response(null, { status: 403 });
+              const data = new Uint8Array(
+                yield* Effect.promise(() => request.arrayBuffer()),
+              );
+              if (data.length !== 2 || data[0] !== 123 || data[1] !== 125)
+                return new Response(null, { status: 409 });
+              const response = yield* host.request(
+                scope,
+                new Request(app + "/_direct-view", {
+                  method: "POST",
+                  body: "{}",
+                  headers: {
+                    [assertion]: token,
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                    "X-Laranja-Command": "1",
+                  },
+                }),
+              );
+              responses.push(response.status);
+              return response;
+            }),
+          ),
+      };
+    },
   };
 }
 
@@ -262,6 +271,8 @@ test(
       expect((yield* call(reviewer, "/p/environment")).status).toBe(403);
       expect((yield* call(reviewer, "/p/project", query)).status).toBe(403);
       expect(namespace.calls).toHaveLength(6);
+      expect(namespace.lookups).toEqual(namespace.calls);
+      expect(namespace.responses).toEqual([403, 200, 200, 200, 200, 200]);
       // This gateway member can read production, but lacks a current
       // coordinator grant. Possession of another reader's cursor is inert.
       const bot = yield* keys.token("service:bot.access");
@@ -274,6 +285,8 @@ test(
       expect(denied.status).toBe(200);
       expect(yield* Effect.promise(() => denied.json())).toEqual(accessDenied);
       expect(namespace.calls).toHaveLength(8);
+      expect(namespace.responses.slice(-2)).toEqual([403, 403]);
+      // This adapter explicitly refuses any write before forwarding.
       const action = {
         name: "act_environment",
         arguments: {
@@ -284,7 +297,8 @@ test(
         },
       };
       expect((yield* call(owner, "/p/project", action)).status).toBe(409);
-      expect(namespace.calls).toHaveLength(8);
+      expect(namespace.calls).toHaveLength(9);
+      expect(namespace.responses).toHaveLength(8);
       expect(yield* snapshot).toBe(before);
 
       const other = yield* keys.token("user:prod");
@@ -320,14 +334,24 @@ test(
         );
         expect(response.status).toBe(200);
       });
+      expect(yield* snapshot).toBe(before);
       yield* advance(grant.expires - 1);
+      const stale = yield* snapshot;
       const late = yield* call(reader, "/p/project", query);
       expect(late.status).toBe(200);
-      expect(yield* Effect.promise(() => late.json())).toEqual({
+      const unknown = {
         ...view,
         health: "unknown",
         blockers: ["The observation expired. Check the service independently."],
-      });
+      };
+      expect(yield* Effect.promise(() => late.json())).toEqual(unknown);
+      expect(yield* tool("get_environment", {}, reader)).toEqual(unknown);
+      const dashboard = yield* call(reader, "/p/environment");
+      expect(dashboard.status).toBe(200);
+      expect(yield* Effect.promise(() => dashboard.text())).toContain(
+        "Health unknown",
+      );
+      expect(yield* snapshot).toBe(stale);
       yield* advance(grant.expires);
       const stopped = yield* snapshot;
       expect((yield* call(reader, "/p/environment")).status).toBe(403);
@@ -335,7 +359,8 @@ test(
       const expired = yield* call(reader, "/p/mcp", rpc("get_environment"));
       expect(expired.status).toBe(200);
       expect(yield* Effect.promise(() => expired.json())).toEqual(accessDenied);
-      expect(namespace.calls).toHaveLength(14);
+      expect(namespace.calls).toHaveLength(17);
+      expect(namespace.responses.slice(-3)).toEqual([403, 403, 403]);
       expect(yield* snapshot).toBe(stopped);
 
       // The other reader still has a current grant. Lose only the settled
@@ -344,6 +369,14 @@ test(
       const bucket = yield* runtime.bucket;
       const key = manifestKey(report.target);
       expect(yield* Effect.promise(() => bucket.head(key))).not.toBeNull();
+      const changed = yield* Schema.encodeEffect(Schema.fromJsonString(Target))(
+        {
+          ...report.target,
+          operation: Target.fields.operation.make("other"),
+        },
+      );
+      yield* Effect.promise(() => bucket.put(key, changed));
+      expect((yield* call(other, "/p/project", query)).status).toBe(503);
       yield* Effect.promise(() => bucket.delete(key));
       for (const response of [
         yield* call(other, "/p/project", query),
@@ -370,7 +403,10 @@ test(
         },
       });
       expect(yield* snapshot).toBe(stopped);
-      expect(namespace.calls).toHaveLength(18);
+      expect(namespace.calls).toEqual(Array<string>(22).fill(scope));
+      expect(namespace.lookups).toEqual(namespace.calls);
+      expect(namespace.responses).toHaveLength(21);
+      expect(namespace.responses.slice(-5)).toEqual([200, 503, 503, 503, 503]);
       expect(fallback).toBe(false);
     }),
   ),
