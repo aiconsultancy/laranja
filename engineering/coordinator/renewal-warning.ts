@@ -53,6 +53,7 @@ function warning(decision: Decision) {
   } as const;
 }
 
+const assertion = "Cf-Access-Jwt-Assertion";
 const strict = { onExcessProperty: "error" } as const;
 const decode = Schema.decodeUnknownOption(RenewalSource, strict);
 const sameAssignment = Schema.toEquivalence(RenewalAssignment);
@@ -71,8 +72,12 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
     request: Request,
     deliver: (notice: ReturnType<typeof warning>) => undefined,
   ) {
-    const token = request.headers.get("Cf-Access-Jwt-Assertion");
-    if (!token || request.signal.aborted) return yield* Effect.fail(denied());
+    const token = request.headers.get(assertion);
+    if (!token || token.includes(",") || request.signal.aborted)
+      return yield* Effect.fail(denied());
+    const snapshot = new Request(request.url, {
+      headers: { [assertion]: token },
+    });
     const pin = yield* Schema.decodeUnknownEffect(
       RenewalAssignment,
       strict,
@@ -102,7 +107,7 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
     ).pipe(Effect.mapError(denied));
     const verification = recoveryClock(yield* Clock.Clock, 0);
     let eligible = false;
-    const actor = yield* verify(raw, request, (sampled, checked) => {
+    const actor = yield* verify(raw, snapshot, (sampled, checked) => {
       eligible = sampled <= checked && active(rules, owner, sampled);
     }).pipe(
       Effect.provideService(Clock.Clock, verification.clock),
@@ -126,8 +131,7 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
     if (
       !independentObserver(registration) ||
       (pulse && pulse.receivedAt < registration.appliedAt) ||
-      (retest && retest.measuredAt < registration.appliedAt) ||
-      request.headers.get("Cf-Access-Jwt-Assertion") !== token
+      (retest && retest.measuredAt < registration.appliedAt)
     )
       return yield* Effect.fail(denied());
     const now = verification.clock.currentTimeMillisUnsafe();
@@ -141,6 +145,7 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
 
     const decision = expiryAt(watch, pulse, retest ?? undefined, now, now);
     if (
+      request.headers.get(assertion) !== token ||
       request.signal.aborted ||
       !("watch" in decision) ||
       decision.heartbeat === "invalid" ||

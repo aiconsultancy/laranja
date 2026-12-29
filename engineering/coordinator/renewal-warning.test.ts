@@ -21,9 +21,13 @@ export type Contract = [
   Has<"ServiceDependencySlot", Notice["slot"]>,
   Has<"DependencyExpiry", Notice["expiresAt"]>,
 ];
-const setup = Effect.fnUntraced(function* (db: Database) {
+const header = "Cf-Access-Jwt-Assertion";
+const setup = Effect.fnUntraced(function* (
+  db: Database,
+  time: "tracked" | "system" = "tracked",
+) {
   const { registration, recipientToken, verify, clock, now, store } =
-    yield* signed(db, undefined, "tracked");
+    yield* signed(db, undefined, time);
   const installation = {
     account: "1".repeat(32),
     worker: "2".repeat(32),
@@ -80,7 +84,7 @@ const setup = Effect.fnUntraced(function* (db: Database) {
       current,
       verify,
       new Request(origin, {
-        headers: { "Cf-Access-Jwt-Assertion": assertion },
+        headers: { [header]: assertion },
       }),
       (notice) => {
         notices.push(notice);
@@ -141,12 +145,29 @@ test("only the production owner receives the redacted deadline and monitor advic
       renewal: "due",
       recommendation: "alert-observer-loss",
     });
+    for (const retest of [
+      null,
+      { ...source.retest, result: "failed" },
+      { ...source.retest, measuredAt: now - 60_000 },
+    ]) {
+      const before = notices.length;
+      yield* pull(() => ({
+        ...source,
+        registration: { ...source.registration, appliedAt: now - 60_000 },
+        retest,
+      }));
+      expect(notices).toHaveLength(before + 1);
+      expect(notices.at(-1)).toMatchObject({
+        renewal: "due",
+        recommendation: "check-dependency",
+      });
+    }
     // The dependency expires between verification and delivery.
     yield* pull(undefined, undefined, {
       ...clock,
       currentTimeMillisUnsafe: () => now + 10_000,
     });
-    expect(notices[2]).toMatchObject({
+    expect(notices.at(-1)).toMatchObject({
       renewal: "expired",
       recommendation: "restore-and-retest",
     });
@@ -238,6 +259,12 @@ test("an owner cannot borrow status from a different team or service, even at ha
         registration: { ...registration, rules: { ...rules, ...patch } },
       })),
       { ...source, registration: { ...registration, serviceId: "other" } },
+      {
+        ...source,
+        pulse: null,
+        retest: null,
+        registration: { ...registration, appliedAt: now + 1 },
+      },
       {
         ...source,
         registration: {
@@ -336,78 +363,112 @@ test("an invalid assertion, changed directory, expired session or clock rewind n
     expect(notices).toEqual([]);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["agent", "delegator", "pulse", "test"])(
-  "keep the serving observation independent and current (%s)",
-  (mode) =>
-    Effect.gen(function* () {
-      using db = new Database();
-      const { pull, source, now, notices } = yield* setup(db);
-      const { registration } = source;
-      const { rules, target, appliedAt } = registration;
-      const nomination = {
-        id: "nominated",
-        agent: mode === "agent" ? observer : "service:other.access",
-        delegator: mode === "delegator" ? observer : human,
-        team: "ops",
-        operation: target.operation,
-        plan: target.plan,
-        generation: target.generation - 1,
-        expires: now + 60_000,
-      };
-      const value = yield* Schema.decodeEffect(RenewalSource)({
-        ...source,
-        registration: {
-          ...registration,
-          rules: { ...rules, delegations: [nomination] },
-        },
-        pulse: {
-          ...source.pulse,
-          receivedAt: mode === "pulse" ? appliedAt - 1 : appliedAt,
-        },
-        retest: {
-          ...source.retest,
-          measuredAt: mode === "test" ? appliedAt - 1 : appliedAt,
-        },
-      });
-      expect((yield* Effect.flip(pull(() => value))).status).toBe(403);
-      expect(notices).toEqual([]);
-    }).pipe(Effect.scoped, Effect.runPromise),
+test.each([
+  "agent",
+  "delegator",
+  "pulse",
+  "test",
+  "at-application",
+  "unrelated",
+])("keep the serving observation independent and current (%s)", (mode) =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { pull, source, now, notices } = yield* setup(db);
+    const { registration } = source;
+    const { rules, target, appliedAt } = registration;
+    const nomination = {
+      id: "nominated",
+      agent:
+        mode === "agent" || mode === "unrelated"
+          ? observer
+          : "service:other.access",
+      delegator: mode === "delegator" ? observer : human,
+      team: "ops",
+      operation: mode === "unrelated" ? "other" : target.operation,
+      plan: target.plan,
+      generation: target.generation - 1,
+      expires: now + 60_000,
+    };
+    const value = yield* Schema.decodeEffect(RenewalSource)({
+      ...source,
+      registration: {
+        ...registration,
+        rules: { ...rules, delegations: [nomination] },
+      },
+      pulse: {
+        ...source.pulse,
+        receivedAt: mode === "pulse" ? appliedAt - 1 : appliedAt,
+      },
+      retest: {
+        ...source.retest,
+        measuredAt: mode === "test" ? appliedAt - 1 : appliedAt,
+      },
+    });
+    if (mode === "at-application" || mode === "unrelated") {
+      yield* pull(() => value);
+      expect(notices).toHaveLength(1);
+      return;
+    }
+    expect((yield* Effect.flip(pull(() => value))).status).toBe(403);
+    expect(notices).toEqual([]);
+  }).pipe(Effect.scoped, Effect.runPromise),
 );
 
-test.each(["abort", "substitute", "unrelated"])(
-  "the owner handoff checks the original session (%s)",
+test("substituting an owner assertion during verification cannot authorise the original reviewer", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { source, clock, verify, token, recipientToken, iat } =
+      yield* setup(db);
+    const original = yield* recipientToken(reviewer, { iat });
+    const request = new Request(source.assignment.installation.origin, {
+      headers: { [header]: original },
+    });
+    let reads = 0;
+    let delivered = false;
+    const read = pullRenewalWarning(
+      source.assignment,
+      () => {
+        if (++reads === 1) request.headers.set(header, token);
+        return source;
+      },
+      (...args) =>
+        verify(...args).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => request.headers.set(header, original)),
+          ),
+        ),
+      request,
+      () => {
+        delivered = true;
+      },
+    ).pipe(Effect.provideService(Clock.Clock, clock));
+    expect((yield* Effect.flip(read)).status).toBe(403);
+    expect(request.headers.get(header) === original).toBe(true);
+    expect(reads).toBe(1);
+    expect(delivered).toBe(false);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["abort", "substitute", "clock-change", "sink", "untracked"])(
+  "the owner handoff refuses an invalid session or failed sink (%s)",
   (mode) => {
     const controller = new AbortController();
     return Effect.gen(function* () {
       using db = new Database();
-      const { source, clock, verify, token, now } = yield* setup(db);
+      const { source, clock, verify, token, now } = yield* setup(
+        db,
+        mode === "untracked" ? "system" : "tracked",
+      );
       const request = new Request(source.assignment.installation.origin, {
-        headers: { "Cf-Access-Jwt-Assertion": token },
+        headers: { [header]: token },
         signal: controller.signal,
       });
-      const { registration } = source;
-      const { rules, target } = registration;
-      const current = yield* Schema.decodeEffect(RenewalSource)({
-        ...source,
-        registration: {
-          ...registration,
-          rules: {
-            ...rules,
-            delegations: [
-              {
-                id: "unrelated",
-                agent: observer,
-                delegator: human,
-                team: "ops",
-                operation: "other",
-                plan: target.plan,
-                generation: target.generation - 1,
-                expires: now + 60_000,
-              },
-            ],
-          },
+      const time = {
+        ...clock,
+        currentTimeMillisUnsafe: () => {
+          if (mode === "clock-change") request.headers.delete(header);
+          return now;
         },
-      });
+      };
       let reads = 0;
       let delivered = false;
       const read = pullRenewalWarning(
@@ -415,21 +476,22 @@ test.each(["abort", "substitute", "unrelated"])(
         () => {
           if (++reads === 2) {
             if (mode === "abort") controller.abort();
-            if (mode === "substitute")
-              request.headers.delete("Cf-Access-Jwt-Assertion");
+            if (mode === "substitute") request.headers.delete(header);
           }
-          return current;
+          return source;
         },
         verify,
         request,
         () => {
           delivered = true;
+          if (mode === "sink") throw new Error("private sink error");
         },
-      ).pipe(Effect.provideService(Clock.Clock, clock));
-      if (mode === "unrelated") yield* read;
-      else expect((yield* Effect.flip(read)).status).toBe(403);
-      expect(reads).toBe(2);
-      expect(delivered).toBe(mode === "unrelated");
+      ).pipe(Effect.provideService(Clock.Clock, time));
+      const refusal = yield* Effect.flip(read);
+      expect(refusal.status).toBe(403);
+      expect(refusal.body).toBeNull();
+      expect(reads).toBe(mode === "untracked" ? 1 : 2);
+      expect(delivered).toBe(mode === "sink");
     }).pipe(Effect.scoped, Effect.runPromise);
   },
 );

@@ -378,16 +378,7 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     return "denied";
   const { sample } = decoded.value;
   const clock = yield* Clock.Clock;
-  // An operation nomination refers to its base generation. Exclude its
-  // participants even though the observer reports the applied generation.
-  if (
-    rules.delegations.some(
-      ({ operation, agent, delegator }) =>
-        operation === target.operation &&
-        (agent === principal || delegator === principal),
-    )
-  )
-    return "denied";
+  if (!independentObserver(initial.value, principal)) return "denied";
   return yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
@@ -419,14 +410,14 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
 
 // A nomination names the base generation while the monitor reports
 // the applied generation. Check participants across the whole operation.
-export function independentObserver({
-  rules,
-  target,
-}: typeof Registration.Type) {
+export function independentObserver(
+  { rules, target }: typeof Registration.Type,
+  principal = rules.observer,
+) {
   return !rules.delegations.some(
     (d) =>
       d.operation === target.operation &&
-      (d.agent === rules.observer || d.delegator === rules.observer),
+      (d.agent === principal || d.delegator === principal),
   );
 }
 
