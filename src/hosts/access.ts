@@ -114,25 +114,29 @@ export function changeAuthority(
 
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
-// The mapper only classifies jose's verified expiration. No journal I/O
-// runs in a promise rejection handler or uses a timestamp from a token.
-function verifiedExpiry(error: unknown, sampled: number | undefined) {
+// jose checks the signature, issuer, audience and required claims before
+// these two time refusals. The promise mapper never performs journal I/O.
+function verifiedTimeRefusal(error: unknown, sampled: number | undefined) {
   if (
     sampled === undefined ||
-    !(error instanceof errors.JWTExpired) ||
-    error.claim !== "exp"
+    !(
+      (error instanceof errors.JWTExpired && error.claim === "exp") ||
+      (error instanceof errors.JWTClaimValidationFailed &&
+        error.claim === "nbf" &&
+        error.reason === "check_failed")
+    )
   )
     return;
   const { payload } = error;
   if (
-    payload.iat !== undefined &&
-    payload.exp !== undefined &&
-    payload.iat < payload.exp &&
-    payload.exp <= Math.floor(sampled / 1000) &&
-    Schema.is(Principal)(identity(payload))
+    typeof payload.iat !== "number" ||
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    payload.iat >= payload.exp ||
+    !Schema.is(Principal)(identity(payload))
   )
-    return sampled;
-  return undefined;
+    return;
+  return sampled;
 }
 
 export const verifier = (
@@ -189,10 +193,10 @@ export const verifier = (
                 currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
               }),
         }),
-      catch: (error) => verifiedExpiry(error, sampled),
+      catch: (error) => verifiedTimeRefusal(error, sampled),
     }).pipe(
-      Effect.catch((expired) => {
-        retain(expired);
+      Effect.catch((refusedAt) => {
+        retain(refusedAt);
         return Effect.fail(denied());
       }),
     );

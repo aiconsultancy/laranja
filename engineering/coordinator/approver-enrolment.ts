@@ -95,6 +95,9 @@ export const EnrolmentRegistration = Schema.Struct({
 type Registration = typeof EnrolmentRegistration.Type;
 type Receipt = typeof EnrolmentReceipt.Type;
 
+// Before any read, current must assert the same journal owns the clock,
+// owner store and writer. Use a tracked Access verifier with bounded signing
+// key retrieval. It must report every verified clock sample, even on denial.
 // The operator resolves project, policy and version independently of the
 // nomination. Fence the registration, actual installation and
 // terminal owner record under the installation lock. Compare them and the
@@ -183,17 +186,26 @@ const confirmation = Effect.fnUntraced(function* (
   ).pipe(Effect.mapError(unavailable));
   const time = yield* InvitationTime;
   const tracked = recoveryClock(yield* Clock.Clock, 0);
+  // Finish this single bounded signature check and retain verified time
+  // even when interrupted during key lookup. All later work is interruptible.
+  let observedSamples = 0;
   const actor = yield* verify(
     raw,
     new Request(request.url, { headers: { [header]: token } }),
     (sampled) => {
+      observedSamples++;
       const observed = time.exclusive((advance) =>
         observeInvitationTime(advance, sampled),
       );
       if (typeof observed !== "number" && observed.reason === "unavailable")
         throw observed;
     },
-  ).pipe(Effect.provideService(Clock.Clock, tracked.clock));
+  ).pipe(
+    Effect.provideService(Clock.Clock, tracked.clock),
+    Effect.uninterruptible,
+  );
+  // Both the validation instant and the issued-at check must be retained.
+  if (observedSamples !== 2) return yield* Effect.fail(unavailable());
   // The coordinator's verifier grant excludes production Admins. There
   // is no release target yet and this operation cannot decide a Change.
   if (actor.principal !== nominee || !actor.allowed("register"))
@@ -265,6 +277,7 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       };
       let uncertain = false;
       const current = () => {
+        uncertain = true;
         const error = invitationSubmissionFailure(clock, advance, window);
         uncertain = error?.reason === "unavailable";
         return !error;

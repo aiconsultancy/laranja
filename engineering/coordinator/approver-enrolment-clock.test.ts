@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect } from "effect";
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Option } from "effect";
+import { customFetch } from "jose";
 
+import { verifier } from "../../src/hosts/access.ts";
 import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
+import { atClaimDispatch } from "../../tests/first-owner-fixture.ts";
 import {
   fresh,
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
+import { keyOptions } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import { enrolApprover } from "./approver-enrolment.ts";
 
@@ -90,5 +94,130 @@ test("a changed receipt and matching changed owner cannot override the original 
       replace(now);
       using restarted = db.reopen();
       expect(() => recorded(restarted)).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test("a future signed not-before cannot conceal an expired permission on retry", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, clock, run, confirm, signIn, recorded } = yield* setup(db);
+      yield* clock.setTime((now + 95) * 1000);
+      const future = confirm(yield* signIn({ nbf: now + 120 }));
+      expect((yield* Effect.flip(run(future))).status).toBe(403);
+      expect(readReady(db).control.invitation?.greatestSecond).toBe(
+        InvitationWatermark.make(now + 95),
+      );
+      yield* clock.setTime((now + 5) * 1000);
+      expect((yield* Effect.flip(run())).status).toBe(409);
+      expect(recorded(db)).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("cancellation during key retrieval preserves verified time but never submits", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const seconds of [5, 95]) {
+        using db = fresh();
+        const { now, clock, run, recorded, host } = yield* setup(db);
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+        const verify = verifier(
+          {
+            timeoutDuration: 5000,
+            [customFetch]: (url, options) =>
+              execute(
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(entered, undefined);
+                  yield* Deferred.await(release);
+                  options.signal?.throwIfAborted();
+                  return yield* Effect.promise(() =>
+                    keyOptions[customFetch](url),
+                  );
+                }),
+              ),
+          },
+          "tracked",
+        );
+        yield* clock.setTime((now + seconds) * 1000);
+        let submitted = false;
+        const task = yield* run(undefined, {
+          verify,
+          insertIfCurrent(...args) {
+            submitted = true;
+            return host.insertIfCurrent(...args);
+          },
+        }).pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        task.interruptUnsafe();
+        yield* clock.setTime((now + 5) * 1000);
+        yield* Deferred.succeed(release, undefined);
+        const exit = yield* Fiber.await(task);
+        expect(
+          Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause),
+        ).toBe(true);
+        expect(submitted).toBe(false);
+        expect(readReady(db).control.invitation?.greatestSecond).toBe(
+          InvitationWatermark.make(now + seconds),
+        );
+        expect(recorded(db)).toBeNull();
+        if (seconds === 95)
+          expect((yield* Effect.flip(run())).status).toBe(409);
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a swallowed guard exception leaves the submission uncertain", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, host, visitor, clock, confirm } = yield* setup(db);
+      let at = now + 5;
+      let caught = false;
+      const attempt = enrolApprover(
+        {
+          ...host,
+          insertIfCurrent(_, __, guard) {
+            db.run("INSERT INTO quarantine VALUES(1)");
+            at++;
+            caught = Option.isNone(Option.liftThrowable(guard)());
+            return false;
+          },
+        },
+        confirm(),
+      ).pipe(
+        Effect.provideContext(visitor),
+        atClaimDispatch(clock, now + 5, () => at),
+      );
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(caught).toBe(true);
+      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("retain the original nomination for independent recovery after replacement", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, registration, hostFor, host } = yield* setup(db);
+      const retained = hostFor(db, structuredClone(registration));
+      const receipt = yield* run();
+      Object.assign(registration.nomination, { id: "c".repeat(32) });
+      expect(host.recorded).toThrow();
+      expect(retained.recorded()).toEqual(receipt);
+    }).pipe(Effect.scoped),
+  ));
+
+test("a verifier omitting its time observations cannot confirm enrolment", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run, recorded } = yield* setup(db);
+      const attempt = run(undefined, {
+        verify: (raw, request) => host.verify(raw, request),
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(recorded(db)).toBeNull();
     }).pipe(Effect.scoped),
   ));

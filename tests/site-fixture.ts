@@ -57,14 +57,17 @@ const sign = (sub: string, claims: JWTPayload = {}) =>
     .sign(keys.privateKey);
 const owner = await sign("owner");
 export const signingKeys = { keys: [{ ...jwk, kid: "test" }] };
-const keyOptions = {
+export const keyOptions = {
   [customFetch]: async (url: string) => {
     expect(url).toBe(issuer + "/cdn-cgi/access/certs");
     return Response.json(signingKeys);
   },
 };
 export const authorize = verifier(keyOptions);
-export const trackedAccess = verifier(keyOptions, "tracked");
+export const trackedAccess = verifier(
+  { ...keyOptions, timeoutDuration: 5_000 },
+  "tracked",
+);
 const worker = gateway(authorize);
 function fixture(releaseClock?: () => Date) {
   const values = new Map<string, string>();

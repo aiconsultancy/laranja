@@ -546,6 +546,8 @@ test("receipt recovery requires the entire last eligible second and a retained c
       using db = fresh();
       const {
         recorded,
+        original,
+        at,
         now,
         clock,
         run,
@@ -576,7 +578,13 @@ test("receipt recovery requires the entire last eligible second and a retained c
       db.run("UPDATE installation SET greatest = ?", [now + 90]);
       using restart = db.reopen();
       expect(() => recorded(restart)).toThrow();
-      expect((yield* Effect.flip(run())).status).toBe(503);
+      const resumed = yield* handoff(restart, original);
+      const visitor = yield* Layer.build(resumed.visitor);
+      const retried = enrolApprover(
+        hostFor(restart, { ...registration, nomination }, resumed.receipts),
+        confirm(yield* signIn({}, "check", nomination)),
+      ).pipe(Effect.provideContext(visitor), at);
+      expect((yield* Effect.flip(retried)).status).toBe(503);
     }).pipe(Effect.scoped),
   ));
 
