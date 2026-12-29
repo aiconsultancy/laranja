@@ -424,3 +424,31 @@ test("interruptions during probing or reinspection produce no launcher result", 
       expect(count).toBe(2);
     }).pipe(Effect.scoped),
   ));
+
+test("launcher scope evidence must be absent on both sides or match without changing JSON", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { run, expected, measurement } = yield* setup();
+      const platform = {
+        team: "Platform",
+        name: "Laranja",
+        scope: "studio/laranja/production",
+      };
+      const pinned = () => ({ ...expected, platform });
+      const labelled = {
+        ...measurement,
+        project: { ...measurement.project, platform },
+      };
+      expect(yield* run(labelled, pinned)).toEqual(yield* run());
+      for (const mismatch of [
+        run(labelled),
+        run(measurement, pinned),
+        run(labelled, () => ({
+          ...expected,
+          platform: { ...platform, scope: "another/laranja/production" },
+        })),
+      ]) {
+        expect((yield* Effect.flip(mismatch)).reason).toBe("changed");
+      }
+    }).pipe(Effect.scoped),
+  ));

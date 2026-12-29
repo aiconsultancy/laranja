@@ -143,18 +143,22 @@ function observe(advance: Advance, milliseconds: number) {
   return maximum > now ? denied() : now;
 }
 
-const trustedNow = Effect.gen(function* () {
+const trustedMillis = Effect.gen(function* () {
   const time = yield* InvitationTime;
   const clock = yield* Clock.Clock;
   const result = yield* Effect.try({
     try: () =>
-      time.exclusive((advance) =>
-        observe(advance, clock.currentTimeMillisUnsafe()),
-      ),
+      time.exclusive((advance) => {
+        const sample = clock.currentTimeMillisUnsafe();
+        const observed = observe(advance, sample);
+        return typeof observed === "number" ? sample : observed;
+      }),
     catch: unavailable,
   });
   return typeof result === "number" ? result : yield* result;
 });
+
+const trustedNow = Effect.map(trustedMillis, (ms) => Math.floor(ms / 1000));
 
 // Finish preparation, then call guard once at the actual submission point.
 // If false, return undefined without writing. If true, immediately submit
@@ -253,7 +257,7 @@ const inspect = Effect.fnUntraced(function* (
 });
 
 // Trusted installer check only. This advances time even without a visitor.
-export const firstOwnerStatus = Effect.gen(function* () {
+export const verifiedFirstOwner = Effect.gen(function* () {
   const control = yield* OwnerControl;
   const expected = yield* reservationOf(control.reservation);
   const { saved } = yield* inspect(control.store, expected);
@@ -262,9 +266,14 @@ export const firstOwnerStatus = Effect.gen(function* () {
     if (now < saved.reservation.openedAt || now >= saved.reservation.expiresAt)
       return yield* denied();
   }
-  return saved.state;
+  return saved;
 });
+export const firstOwnerStatus = Effect.map(
+  verifiedFirstOwner,
+  (owner) => owner.state,
+);
 
+// Each caller checks its exact method, URL and origin before authenticating.
 const authenticate = Effect.fnUntraced(function* (
   request: Request,
   reservation: typeof OwnerReservation.Type,
@@ -272,15 +281,7 @@ const authenticate = Effect.fnUntraced(function* (
 ) {
   const header = "Cf-Access-Jwt-Assertion";
   const token = request.headers.get(header);
-  const origin = "https://" + reservation.target.host;
-  if (
-    !token ||
-    token.includes(",") ||
-    request.method !== "POST" ||
-    request.url !== origin + "/_claim" ||
-    request.headers.get("Origin") !== origin
-  )
-    return yield* denied();
+  if (!token || token.includes(",")) return yield* denied();
   const policy = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))({
     issuer: reservation.issuer,
     audience: reservation.audience,
@@ -307,6 +308,42 @@ const authenticate = Effect.fnUntraced(function* (
   )
     return yield* denied();
   return proof;
+});
+
+// This operator read shares identity evidence with the claim but cannot
+// bind a pending invitation. A claimed binding outlives that invitation.
+export const firstOwnerSession = Effect.fnUntraced(function* (
+  request: Request,
+) {
+  const control = yield* OwnerControl;
+  const reservation = yield* reservationOf(control.reservation);
+  const origin = "https://" + reservation.target.host;
+  if (
+    request.method !== "GET" ||
+    request.url !== origin + "/" ||
+    request.headers.get("Origin") !== origin
+  )
+    return yield* denied();
+  const proof = yield* authenticate(request, reservation, control.verify);
+  const earliest = Math.max(proof.iat, proof.nbf ?? proof.iat);
+  const deadline = Math.min(proof.exp, proof.auth_time + 300);
+  const now = yield* trustedNow;
+  if (now < earliest || now >= deadline) return yield* denied();
+  const owner = yield* verifiedFirstOwner;
+  if (
+    owner.state !== "claimed" ||
+    !matches(owner.reservation, reservation) ||
+    owner.boundAt > now ||
+    proof.auth_time < owner.authenticatedAt
+  )
+    return yield* denied();
+  const sample = trustedMillis.pipe(
+    Effect.filterOrFail(
+      (ms) => ms >= now * 1000 && ms < deadline * 1000,
+      denied,
+    ),
+  );
+  return { owner, sample };
 });
 
 function submissionFailure(
@@ -402,6 +439,13 @@ export const claimFirstOwner = Effect.fn("installation.claimFirstOwner")(
   function* (request: Request) {
     const control = yield* OwnerControl;
     const reservation = yield* reservationOf(control.reservation);
+    const origin = "https://" + reservation.target.host;
+    if (
+      request.method !== "POST" ||
+      request.url !== origin + "/_claim" ||
+      request.headers.get("Origin") !== origin
+    )
+      return yield* denied();
     const proof = yield* authenticate(request, reservation, control.verify);
     const { saved, etag } = yield* inspect(control.store, reservation);
     if (saved.state !== "pending") return yield* conflict();
