@@ -46,6 +46,16 @@ const fresh = (
   signIn <= now &&
   now < validUntil(reservation, signIn);
 
+export const ClaimedOwnerRecord = Schema.Struct({
+  reservation: OwnerReservation,
+  state: Schema.Literal("claimed"),
+  authenticatedAt,
+  boundAt,
+}).check(
+  Schema.makeFilter((value) =>
+    fresh(value.reservation, value.authenticatedAt, value.boundAt),
+  ),
+);
 export const OwnerRecord = Schema.Union([
   Schema.Struct({
     reservation: OwnerReservation,
@@ -55,16 +65,7 @@ export const OwnerRecord = Schema.Union([
     reservation: OwnerReservation,
     state: Schema.Literal("revoked"),
   }),
-  Schema.Struct({
-    reservation: OwnerReservation,
-    state: Schema.Literal("claimed"),
-    authenticatedAt,
-    boundAt,
-  }).check(
-    Schema.makeFilter((value) =>
-      fresh(value.reservation, value.authenticatedAt, value.boundAt),
-    ),
-  ),
+  ClaimedOwnerRecord,
 ]);
 const codec = Schema.fromJsonString(OwnerRecord);
 const maxRecordBytes = 4096;
@@ -362,7 +363,10 @@ function submissionFailure(
   return typeof updated === "number" ? denied() : updated;
 }
 
-export { submissionFailure as invitationSubmissionFailure };
+export {
+  observe as observeInvitationTime,
+  submissionFailure as invitationSubmissionFailure,
+};
 
 // Only terminal decisions can replace a pending record. The time check
 // and conditional write use a single synchronous dispatch boundary.

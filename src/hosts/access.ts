@@ -1,6 +1,7 @@
 import { Clock, DateTime, Effect, Schema } from "effect";
 import {
   createRemoteJWKSet,
+  errors,
   jwtVerify,
   type RemoteJWKSetOptions,
   type JWTPayload,
@@ -113,6 +114,31 @@ export function changeAuthority(
 
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+// A future nbf can stop jose before it validates exp.
+function validWindow({ iat, exp, nbf }: JWTPayload) {
+  return (
+    typeof iat === "number" &&
+    typeof exp === "number" &&
+    Number.isFinite(iat) &&
+    Number.isFinite(exp) &&
+    iat < exp &&
+    (nbf === undefined || (Number.isFinite(nbf) && nbf < exp))
+  );
+}
+
+// jose checks the signature, issuer, audience and required claims before
+// these two time refusals. The promise mapper never performs journal I/O.
+function verifiedTimeRefusal(error: unknown) {
+  return (
+    ((error instanceof errors.JWTExpired && error.claim === "exp") ||
+      (error instanceof errors.JWTClaimValidationFailed &&
+        error.claim === "nbf" &&
+        error.reason === "check_failed")) &&
+    validWindow(error.payload) &&
+    Schema.is(Principal)(identity(error.payload))
+  );
+}
+
 export const verifier = (
   options: RemoteJWKSetOptions = {},
   time: "system" | "tracked" = "system",
@@ -126,7 +152,10 @@ export const verifier = (
   return Effect.fn("gateway.authorize")(function* (
     raw: string,
     request: Request,
+    onVerifiedTime?: (sampledMillis: number, checkedMillis: number) => void,
   ) {
+    if (onVerifiedTime && time !== "tracked")
+      return yield* Effect.fail(denied());
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (!token || token.length > 16384) return yield* Effect.fail(denied());
     const policy = yield* Schema.decodeEffect(Schema.fromJsonString(Policy))(
@@ -148,6 +177,15 @@ export const verifier = (
     // system clock. Tracked callers also check the session at commit.
     const sampled =
       time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
+    // Attest both samples in memory, including on a verified refusal.
+    // Enrolment permits exactly these two effectful millisecond reads
+    // for a signed decision. Extra wall reads stop its operator.
+    // Only the operator can persist them after verification returns.
+    const verifiedTimes = Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      if (sampled !== undefined) onVerifiedTime?.(sampled, now);
+      return now;
+    });
     const { payload } = yield* Effect.tryPromise({
       try: () =>
         jwtVerify(token, keys, {
@@ -161,14 +199,20 @@ export const verifier = (
                 currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
               }),
         }),
-      catch: denied,
-    });
-    const now = yield* Clock.currentTimeMillis;
-    if (payload.iat === undefined || payload.iat > now / 1000)
-      return yield* Effect.fail(denied());
+      catch: (error) =>
+        onVerifiedTime !== undefined && verifiedTimeRefusal(error),
+    }).pipe(
+      Effect.tapError((verified) => (verified ? verifiedTimes : Effect.void)),
+      Effect.mapError(denied),
+    );
     const who = yield* Schema.decodeUnknownEffect(Principal)(
       identity(payload),
     ).pipe(Effect.mapError(denied));
+    if (onVerifiedTime && !validWindow(payload))
+      return yield* Effect.fail(denied());
+    const now = yield* verifiedTimes;
+    if (payload.iat === undefined || payload.iat > now / 1000)
+      return yield* Effect.fail(denied());
     const authority = changeAuthority(policy, who);
     const grants = grantsFor(policy, who);
     return {

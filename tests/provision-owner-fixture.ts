@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 
-import { Clock, Effect, Layer, Option, Ref, Schema } from "effect";
+import { Clock, Effect, Layer, Option, Ref, Schema, Semaphore } from "effect";
 import { TestClock } from "effect/testing";
 
 import { sha } from "../src/hosts/build.ts";
@@ -25,6 +25,7 @@ import {
   initialFor,
   load,
   operator,
+  quarantine,
   readReady,
 } from "./provision-installation-fixture.ts";
 import type { InstallationJournal } from "./provision-journal.ts";
@@ -38,7 +39,7 @@ const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 
 // Keep the original installer receipt independent of the mutable owner record.
 // Only the decision and the watermark can change after handoff.
-function retained(snapshot: Snapshot, original: Snapshot) {
+export function retained(snapshot: Snapshot, original: Snapshot) {
   ok(original.control.invitation);
   const { invitation } = snapshot.control;
   ok(invitation);
@@ -104,6 +105,10 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
   };
 }
 
+export const enrolmentSlot = (db: InstallationJournal) =>
+  db.query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1").get()
+    ?.data;
+
 export const handoff = Effect.fnUntraced(function* (
   db: InstallationJournal,
   original: Snapshot,
@@ -120,17 +125,64 @@ export const handoff = Effect.fnUntraced(function* (
     ok(invitation);
     return { snapshot, invitation };
   };
+  const claimed = original.control.invitation.record.state === "claimed";
+  // Only an enrolment holds this baseline, from admission to readback.
+  // Undefined inside the record means the supervisor expects no receipt.
+  let enrolment: { readonly prior: string | undefined } | undefined;
   const enter = () => {
-    const { snapshot, invitation } = read();
-    return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+    try {
+      const { snapshot, invitation } = read();
+      return {
+        snapshot,
+        invitation,
+        enrolment,
+        ...beginDispatch(db, snapshot),
+      };
+    } catch (error) {
+      // The claimed installation must stop on uncertain admission at
+      // verification, before inventory and at final dispatch.
+      if (claimed && db.admitted()) quarantine(db);
+      throw error;
+    }
   };
   const reader = yield* InstallationReader.pipe(
     Effect.provide(installer.layer),
   );
-  let active: ReturnType<typeof enter> | undefined;
+  const assertJournal = (journal: InstallationJournal, expected: Snapshot) => {
+    ok(journal === db && db.admitted());
+    deepStrictEqual(original, expected);
+  };
+  const operatorGate = yield* Semaphore.make(1);
+  type Prepared = {
+    readonly data: string;
+    readonly guard: () => boolean;
+    readonly confirmInsert: () => void;
+    state: "prepared" | "attempted" | "inserted";
+  };
+  type Session = ReturnType<typeof enter> & { receipt?: Prepared };
+  let active: Session | undefined;
+  // All non-inserting outcomes restore readiness through the same check,
+  // including refusals before preparation and time-only verification.
+  const restore = (session: Session) => {
+    ok(!db.inTransaction);
+    if (!session.enrolment) return session.commit();
+    ok(session.enrolment === enrolment);
+    const { prior } = session.enrolment;
+    try {
+      db.transaction(() => {
+        ok(enrolmentSlot(db) === prior);
+        session.commit();
+        ok(enrolmentSlot(db) === prior);
+      }).immediate();
+    } catch (error) {
+      // Preserve the stop even if a later read sees the original bytes.
+      quarantine(db);
+      throw error;
+    }
+  };
   const time = InvitationTime.of({
     exclusive(run) {
-      const session = enter();
+      const session: Session = enter();
       active = session;
       try {
         const result = run((observed) => {
@@ -140,8 +192,15 @@ export const handoff = Effect.fnUntraced(function* (
           active = session;
           return greatest;
         });
-        // Time-only checks and a refused guard still preserve advances.
-        if (active) session.commit();
+        // A writer that swallowed a pre-guard failure consumed the session
+        // without inserting. Never report that uncertainty as a conflict.
+        const { receipt } = session;
+        if (receipt && !active) ok(receipt.state === "inserted");
+        if (active) {
+          active = undefined;
+          ok(receipt?.state !== "inserted");
+          restore(session);
+        }
         return result;
       } finally {
         active = undefined;
@@ -188,6 +247,7 @@ export const handoff = Effect.fnUntraced(function* (
           }
         : undefined;
       if (!guard()) return undefined;
+      ok(!active.receipt);
       // A caller can catch a write failure. Never follow it with the
       // time-only commit that would otherwise clear the durable stop.
       active = undefined;
@@ -200,6 +260,127 @@ export const handoff = Effect.fnUntraced(function* (
     Layer.succeed(InstallationReader, reader),
   );
   return {
+    // A trusted operator receipt shares the active dispatch transaction
+    // and its final readiness checks. Never expose this to a visitor.
+    receipts: {
+      // One operator per handed-off journal. No SQLite transaction stays
+      // open across verification. A dead operator leaves readiness off.
+      exclusive<A, E, R>(
+        effect: Effect.Effect<A, E, R>,
+        retained: () => string | undefined,
+      ) {
+        // Read after acquiring the permit so a queued replay sees the winner.
+        return operatorGate.withPermits(1)(
+          Effect.acquireUseRelease(
+            Effect.sync(() => {
+              enrolment = { prior: retained() };
+            }),
+            () => effect,
+            () =>
+              Effect.sync(() => {
+                enrolment = undefined;
+              }),
+          ),
+        );
+      },
+      beginVerification(journal: InstallationJournal) {
+        ok(db === journal && claimed && enrolment);
+        const session = enter();
+        // The verifier runs outside SQLite. It must not turn either
+        // durable retention step into a savepoint owned by its caller.
+        return {
+          advance(second: number) {
+            ok(!db.inTransaction && enrolment === session.enrolment);
+            return session.advance(second);
+          },
+          commit() {
+            restore(session);
+          },
+        };
+      },
+      assertJournal,
+      assertBound(
+        journal: InstallationJournal,
+        clock: typeof time,
+        binding: typeof store,
+        expected: Snapshot,
+      ) {
+        assertJournal(journal, expected);
+        ok(clock === time && binding === store);
+      },
+      prepareReceipt(
+        journal: InstallationJournal,
+        data: string,
+        guard: () => boolean,
+        confirmInsert: () => void,
+      ) {
+        ok(db === journal && claimed && active?.enrolment && !active.receipt);
+        ok(!db.inTransaction);
+        active.receipt = {
+          data,
+          guard,
+          confirmInsert,
+          state: "prepared",
+        };
+      },
+      commit(journal: InstallationJournal, data: string) {
+        ok(db === journal && active);
+        // An ambient transaction would turn immediate() into a savepoint.
+        // Leave the durable stop in place even if the caller catches this.
+        if (db.inTransaction) {
+          active = undefined;
+          throw new Error("receipt writer requires its own transaction");
+        }
+        const session = active;
+        const { receipt } = session;
+        // No writer-supplied code runs inside the transaction. Only the
+        // checks retained independently at preparation may run here.
+        // The guard advances a savepoint. On a clean refusal, retain that
+        // advance before restoring readiness in a separate transaction.
+        try {
+          ok(receipt?.state === "prepared" && receipt.data === data);
+          ok(session.enrolment);
+          const { prior } = session.enrolment;
+          receipt.state = "attempted";
+          const insert = db.prepare("INSERT INTO enrolment VALUES(1,?)");
+          const inserted = db
+            .transaction(() => {
+              validateRead(load(db));
+              ok(enrolmentSlot(db) === prior);
+              if (prior !== undefined) return false;
+              // A new transaction after rollback also reports inTransaction.
+              // Only this one can release the original savepoint.
+              db.run("SAVEPOINT before_insert");
+              const passed = receipt.guard();
+              db.run("RELEASE before_insert");
+              if (!passed) {
+                ok(enrolmentSlot(db) === undefined);
+                return false;
+              }
+              // The primary key enforces the empty slot without another
+              // read between the time guard and the insert.
+              active = undefined;
+              strictEqual(insert.run(receipt.data).changes, 1);
+              db.run("SAVEPOINT after_insert");
+              receipt.confirmInsert();
+              db.run("RELEASE after_insert");
+              session.commit();
+              // The insert and readiness are still uncommitted.
+              ok(enrolmentSlot(db) === receipt.data);
+              return true;
+            })
+            .immediate();
+          if (inserted) receipt.state = "inserted";
+          return inserted;
+        } catch (error) {
+          // A contradiction or uncertain write must not become a time-only
+          // commit. Persist the stop outside the failed transaction.
+          active = undefined;
+          quarantine(db);
+          throw error;
+        }
+      },
+    },
     // All other probe inputs are fixed. Both pin checks and the probe
     // require admission and readiness even if the owner state is unchanged.
     epoch: () => (read().invitation.record.state === "pending" ? 1 : 2),

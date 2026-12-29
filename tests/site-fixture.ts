@@ -64,7 +64,8 @@ const keyOptions = {
   },
 };
 export const authorize = verifier(keyOptions);
-export const trackedAccess = verifier(keyOptions, "tracked");
+export const trackedKeyOptions = { ...keyOptions, timeoutDuration: 5_000 };
+export const trackedAccess = verifier(trackedKeyOptions, "tracked");
 const worker = gateway(authorize);
 function fixture(releaseClock?: () => Date) {
   const values = new Map<string, string>();
