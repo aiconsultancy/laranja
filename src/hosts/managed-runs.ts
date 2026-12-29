@@ -483,11 +483,18 @@ export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
         attempt: null,
       } as const;
     }
-    const eligible: Host["eligible"] = (setup, entry) =>
+    let selected: Check | undefined;
+    const permitted: Host["eligible"] = (setup, entry) =>
       sameKey(plan.next, entry.run.key) &&
       allowed() &&
       host.eligible(setup, entry) === true &&
       allowed();
+    const eligible: Host["eligible"] = (setup, entry) => {
+      // A losing insert can change the action and origin. Retain the
+      // exact final check for the reply, including a committed insertion.
+      selected = entry;
+      return permitted(setup, entry);
+    };
     yield* requireVerifier(host, integrated.report);
     const attempt = yield* Effect.result(
       reserve(
@@ -498,7 +505,11 @@ export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
         plan.status === "replan" ? "reserve" : "reuse",
       ),
     );
-    yield* check;
+    const deliver = yield* Effect.try({
+      try: () => (selected ? permitted(integrated.setup, selected) : allowed()),
+      catch: denied,
+    });
+    if (!deliver) return yield* denied();
     if (attempt._tag === "Failure") return yield* attempt.failure;
     return { plan, attempt: attempt.success };
   },

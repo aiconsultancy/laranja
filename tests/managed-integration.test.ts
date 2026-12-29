@@ -349,9 +349,17 @@ test.each(["passed", "failed"] as const)(
         expect(reads).toBe(0);
         if (!changed) {
           const missing = yield* open(yield* database);
+          const prepare = missing.prepare.bind(missing);
+          const statements: string[] = [];
+          missing.prepare = (sql) => {
+            statements.push(sql);
+            return prepare(sql);
+          };
           expect((yield* Effect.flip(reserve(next, missing))).phase).toBe(
             "grant",
           );
+          expect(statements.some((sql) => /INSERT/i.test(sql))).toBe(false);
+          expect(statements.some((sql) => /SELECT/i.test(sql))).toBe(true);
           expect(
             missing.prepare("SELECT fingerprint FROM managed_tests").all(),
           ).toHaveLength(0);
@@ -537,4 +545,45 @@ test("an unresolved integrated recipe reserves nothing and mapping loss stops be
     expect(
       db.prepare("SELECT fingerprint FROM managed_tests").all(),
     ).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an integrated reservation survives withdrawal of only its action grant at commit", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    const db = yield* open(path);
+    const observer = yield* open(path);
+    const operator: Parameters<typeof reserveIntegratedTest>[1] = {
+      ...host,
+      read: (input) =>
+        trees(
+          input.source.ref === source.ref
+            ? { ...web, "bun.lock": script }
+            : web,
+        )(input),
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
+    const seen: (typeof ManagedRun.Type)[] = [];
+    const result = yield* Effect.flip(
+      reserveIntegratedTest(db, {
+        ...operator,
+        eligible(_, entry) {
+          expect(entry.action).toBe("reserve");
+          seen.push(entry.run);
+          return (
+            observer.prepare("SELECT fingerprint FROM managed_tests").all()
+              .length === 0
+          );
+        },
+      }),
+    );
+    expect(result.phase).toBe("grant");
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual(seen[0]);
+    expect(
+      observer.prepare("SELECT fingerprint FROM managed_tests").all(),
+    ).toHaveLength(1);
+    expect(
+      (yield* reserveIntegratedTest(observer, operator)).attempt?.status,
+    ).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));
