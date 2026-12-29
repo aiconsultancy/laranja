@@ -1,6 +1,7 @@
 import type { DurableObjectState } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
+import { verifier } from "../../src/hosts/access.ts";
 import { initialState } from "../../src/release/index.ts";
 import { deny, observationWindowMs, type Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
@@ -11,12 +12,14 @@ import {
   matchesDirect,
 } from "./direct-reservation.ts";
 import { Change, Environment } from "./environment.ts";
+import { recoveryClock } from "./hold-clock.ts";
 import { authenticatedActor } from "./identity.ts";
 import { Authority, commandKey, inspectJournal } from "./journal.ts";
 import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { grant } from "./permissions.ts";
 import { confirmed, decide } from "./worker.ts";
 
+const verifyObservation = verifier({}, "tracked");
 const strict = { onExcessProperty: "error" } as const;
 const stateOf = Schema.decodeUnknownOption(
   Environment.definition.state,
@@ -66,8 +69,16 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
     return deny();
   const { rules, reviewer, policyVersion } = folder;
   const clock = yield* Clock.Clock;
-  const received = clock.currentTimeMillisUnsafe();
-  const actor = yield* authenticatedActor(rules.policy, request);
+  const verification = recoveryClock(clock, 0);
+  const received = verification.clock.currentTimeMillisUnsafe();
+  const actor = yield* authenticatedActor(
+    rules.policy,
+    request,
+    verifyObservation,
+  ).pipe(
+    Effect.provideService(Clock.Clock, verification.clock),
+    Effect.mapError(() => deny()),
+  );
   if (
     actor.principal !== observer ||
     observer !== rules.observer ||
@@ -161,7 +172,8 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
   // Direct reports expire at equality. Check both sides of staging,
   // including the synchronous journal writes inside the transaction.
   function checkTime(now: number, previous: number) {
-    if (now < previous || !allowed(now)) throw deny();
+    if (!Number.isSafeInteger(now) || now < previous || !allowed(now))
+      throw deny();
     if (!settled && now - observedAt >= observationWindowMs) throw conflict();
   }
   yield* beforeCommit;
@@ -172,6 +184,8 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
         const state = snapshot();
         if (!state) return conflict();
         const now = clock.currentTimeMillisUnsafe();
+        if (!verification.validAt(actor.sessionActiveAt, now, now))
+          throw deny();
         checkTime(now, received);
         const result = decide(kv, state, input, authority, now);
         if (!result.ok || kv.get(commandKey(input)) === undefined)
@@ -189,10 +203,12 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
   // reply, the caller must recover the exact decision under current grants.
   const returned = clock.currentTimeMillisUnsafe();
   if (
+    !Number.isSafeInteger(returned) ||
     returned < decidedAt ||
     !allowed(returned) ||
     (!settled && returned - observedAt >= observationWindowMs)
   )
     return deny(503);
+  response.headers.set("Cache-Control", "no-store");
   return response;
 });

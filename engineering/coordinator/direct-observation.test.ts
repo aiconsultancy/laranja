@@ -36,6 +36,7 @@ test.each([
   "staged",
   "staged session",
   "rewind",
+  "auth rewind",
   "staged grant",
   "origin",
   "late",
@@ -157,6 +158,7 @@ test.each([
           expect(yield* inspect).toEqual(prior);
           const accepted = yield* submit;
           expect(accepted.status).toBe(200);
+          const original = yield* Effect.promise(() => accepted.clone().text());
           expect(yield* Effect.promise<unknown>(() => accepted.json())).toEqual(
             { operation: target.operation, generation: 1, result: "failed" },
           );
@@ -173,6 +175,9 @@ test.each([
           expect((yield* submit).status).toBe(403);
           const recovered = yield* send(fresh, body, path);
           expect(recovered.status).toBe(200);
+          expect(yield* Effect.promise(() => recovered.clone().text())).toBe(
+            original,
+          );
           expect(
             yield* Effect.promise<unknown>(() => recovered.json()),
           ).toEqual({
@@ -225,6 +230,11 @@ test.each([
             break;
           case "staged grant":
             yield* command("late-staged", String(observedAt + 60000));
+            break;
+          case "auth rewind":
+            yield* command("late", String(observedAt + 29000));
+            yield* command("late-auth", String(observedAt + 30500));
+            yield* command("late-commit", String(observedAt + 29500));
             break;
           case "rewind":
             yield* command("late-staged", String(observedAt - 1));
@@ -292,6 +302,7 @@ test.each([
             "staged session",
             "staged grant",
             "rewind",
+            "auth rewind",
           ].includes(scenario)
             ? 403
             : 409,

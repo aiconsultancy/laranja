@@ -182,6 +182,7 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   if (
     request.url === "https://fixture.invalid/late" ||
+    request.url === "https://fixture.invalid/late-auth" ||
     request.url === "https://fixture.invalid/late-return" ||
     request.url === "https://fixture.invalid/late-staged" ||
     request.url === "https://fixture.invalid/late-commit"
@@ -198,7 +199,9 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
           ? "fixture:staged"
           : request.url.endsWith("-commit")
             ? "fixture:commit"
-            : "fixture:at",
+            : request.url.endsWith("-auth")
+              ? "fixture:auth"
+              : "fixture:at",
       at,
     );
     return new Response(null);
@@ -242,15 +245,22 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
         typeof at === "number" ? at : clock.currentTimeMillisUnsafe(),
       );
     const source = fake ?? clock;
+    const auth = kv.get("fixture:auth");
     const staged = kv.get("fixture:staged");
     const returned = kv.get("fixture:return");
     let stagedOnce = false;
     // The test can cross a deadline while staging or after the SQLite
     // callback. Neither fault affects the original authorization sample.
     const time: Clock.Clock =
-      (typeof staged === "number" || typeof returned === "number") && observing
+      (typeof auth === "number" ||
+        typeof staged === "number" ||
+        typeof returned === "number") &&
+      observing
         ? {
-            currentTimeMillis: source.currentTimeMillis,
+            currentTimeMillis:
+              typeof auth === "number"
+                ? Effect.succeed(auth)
+                : source.currentTimeMillis,
             currentTimeMillisUnsafe: () => {
               if (
                 kv.get(journalKey("Observe", intent.target.operation)) ===
