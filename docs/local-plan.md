@@ -144,6 +144,21 @@ Under the host’s existing authority fence, `authorizedRetry` must authenticate
 
 One conditional update preserves that receipt and reserves a fresh run ID in the same row. Only the winner receives the replacement. A conflicting completion, repeated retry or second timeout cannot reserve another job. After a lost reply, reconcile the database with independent supervisor records before any dispatch. A late original result cannot complete the replacement. The replacement needs its own verified result and any required report. Reporter retries remain disabled. Earlier readers reject rows containing the retry receipt. Preserve the file and restore a compatible reader before resuming those jobs.
 
+### Read the attempts for a managed test
+
+Run `bun test tests/managed-history.test.ts` for the file-backed rehearsal. Use `readManagedTestHistory` in the [SQLite host](../src/hosts/managed-runs.ts) with the current candidate’s trusted setup. It makes no reservation or other write. The [advisory result](../src/hosts/managed-run-contract.ts) identifies one installation, project, service and candidate revision. It omits private operator details, report paths, raw evidence and execution pins.
+
+| Test status | Evidence |
+| --- | --- |
+| `held` | `review` includes the planner’s blockers. `unreserved` means the matching fingerprint has no reservation. |
+| `skipped` | The planner gives the optional check’s skip reason. |
+| `waiting` | The run has no verified result. A missing or malformed report can leave it here. Dispatch, progress and elapsed duration are unknown. |
+| `passed` or `failed` | The original run ID, head and measured duration identify the verified result. A failure still blocks the test step. |
+
+An attempt with `matching-inputs` belongs to another candidate pin with the same effective test inputs. A completed result is eligible for reuse. The journal has no record of another candidate consuming it. After the one permitted retry, `previous` identifies the original timed-out run, reason and duration even while its replacement is waiting. The view cannot grant a retry or advance a pipeline.
+
+Keep the same trusted registration and policy fence throughout the read. Authorise setup and tree access independently. The synchronous `authorizedHistory` check must confirm current reader permission, expiry, full setup, candidate and recomputed key before SQLite lookup. Review and skipped plans supply a null key and use no SQLite rows. For a lookup the host rechecks access around a separate, required `confirmedHistory` check. Confirm the exact ordered pair of current and previous reservations, including any absence and the recorded result or lack of one, against independent supervisor records. Keep the final synchronous permission checks stable through return. Keep all callback inputs immutable. Existing wait or reuse permission and original timeout and report verification still apply. In particular, verify command-only summaries against independent runner evidence in `eligible`. Denied access or an unconfirmed chain returns `grant`, even on a concurrent change. For an authorised and confirmed sample, a changed row returns `changed` and missing report proof returns `evidence`. Reload with fresh authority. An exception from the initial access check returns `store` before any database access. Inspect the authorisation service first. Later storage and callback failures return `store` only if permission is still confirmed. A malformed initial row permits only a history access check because there is no decoded attempt to check. A missing, conflicting or untrusted proof must withhold the history. No hosted route or job execution is included.
+
 ### Record a managed command exit offline
 
 Use `finishManagedCommand` in the same [SQLite host](../src/hosts/managed-runs.ts) only for an approved test with no report path. Supply the original reservation, exact resolved execution, measured duration in milliseconds, normal termination (`exited`) and exit code from the trusted runner. This adapter supports commands where 0 means passed and 1 means a confirmed test failure. Both outcomes are reusable under the same checks as other verified results.
