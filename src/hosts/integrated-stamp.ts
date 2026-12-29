@@ -9,6 +9,8 @@ import { ReviewSubject } from "./review-floor.ts";
 import { isLinuxCli, loadPair, SelfManifest } from "./self-build.ts";
 
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const hash = (domain: "inputs" | "check" | "history", bytes: string) =>
+  sha("laranja/integrated/" + domain + "/v1\0" + bytes);
 const epoch = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
 ).pipe(Schema.brand("MainEvidenceEpoch"));
@@ -34,7 +36,9 @@ const encodeInputs = Schema.encodeEffect(
   Schema.fromJsonString(IntegratedInputs),
 );
 export const integratedInputsDigest = (inputs: typeof IntegratedInputs.Type) =>
-  Effect.map(encodeInputs(inputs), (bytes) => inputsDigest.make(sha(bytes)));
+  Effect.map(encodeInputs(inputs), (bytes) =>
+    inputsDigest.make(hash("inputs", bytes)),
+  );
 
 // Fixed rehearsal policy. An optional job or a review cannot satisfy a check.
 const Job = Schema.Literals(["quality", "release-model"]);
@@ -51,7 +55,9 @@ export function integratedCheckDigest({
   inputs,
   result,
 }: Omit<typeof Check.Type, "receipt">) {
-  return Check.fields.receipt.make(sha([job, inputs, result].join("\0")));
+  return Check.fields.receipt.make(
+    hash("check", [job, inputs, result].join("\0")),
+  );
 }
 const Merge = Schema.Struct({
   inputs: IntegratedInputs,
@@ -63,10 +69,16 @@ export const MainHistory = Schema.NonEmptyArray(Merge).check(
 const historyDigest = digest.pipe(Schema.brand("MainHistoryDigest"));
 const encodeHistory = Schema.encodeEffect(Schema.fromJsonString(MainHistory));
 export const mainHistoryDigest = (history: typeof MainHistory.Type) =>
-  Effect.map(encodeHistory(history), (bytes) => historyDigest.make(sha(bytes)));
+  Effect.map(encodeHistory(history), (bytes) =>
+    historyDigest.make(hash("history", bytes)),
+  );
 
 const reviews = digest.pipe(Schema.brand("IntegratedReviewsDigest"));
 const VerifiedReviews = Schema.Struct({ subject: ReviewSubject, reviews });
+const VerifiedBuild = Schema.Struct({
+  subject: ReviewSubject,
+  pair: SelfManifest,
+});
 export const MainPin = Schema.Struct({
   epoch,
   baseline: Revision,
@@ -84,6 +96,11 @@ export class IntegratedMain extends Context.Service<
     readonly current: () => unknown;
     readonly history: Effect.Effect<unknown, PlanError>;
     readonly verifiedReviews: (
+      subject: typeof ReviewSubject.Type,
+    ) => Effect.Effect<unknown, PlanError>;
+    // Resolve from independently authenticated builder records for this
+    // subject and its trusted recipe. Never attest a cache hit as a build.
+    readonly verifiedBuild: (
       subject: typeof ReviewSubject.Type,
     ) => Effect.Effect<unknown, PlanError>;
     readonly directory: string;
@@ -154,14 +171,24 @@ export const inspectIntegratedMain = Effect.gen(function* () {
   const host = yield* IntegratedMain;
   const pin = Option.getOrUndefined(pinOf(host.current()));
   if (!pin) return yield* refused();
+  const { pair, subject } = pin.inputs;
+  if (pair) {
+    const built = yield* Schema.decodeUnknownEffect(VerifiedBuild)(
+      yield* host.verifiedBuild(subject),
+      strict,
+    );
+    if (!sameSubject(subject, built.subject) || !samePair(pair, built.pair))
+      return yield* refused();
+  }
   const history = yield* Schema.decodeUnknownEffect(MainHistory)(
     yield* host.history,
     strict,
   );
   const { checks, unresolved, incomplete } = yield* replay(pin, history);
-  const { pair, subject } = pin.inputs;
   const current = () =>
     Option.exists(pinOf(host.current()), (latest) => samePin(pin, latest));
+  // A pass on the final revision closes any earlier failure of that job.
+  // Keep the first unresolved revision for diagnosis.
   if (incomplete.length || unresolved.length || !pair || !pin.reviews) {
     if (!current()) return yield* refused();
     return {
