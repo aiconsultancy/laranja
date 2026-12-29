@@ -206,7 +206,7 @@ test("unavailable, ambiguous, denied or damaged storage never authorizes another
     );
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["$.digest", "$.junitDigest"])(
+test.each(["$.digest", "$.junitDigest", "$.trxDigest"])(
   "a pending or command-only result cannot carry %s",
   (column) =>
     Effect.gen(function* () {
@@ -223,6 +223,10 @@ test.each(["$.digest", "$.junitDigest"])(
         if (column === "$.junitDigest")
           db.exec(
             "UPDATE managed_tests SET entry=json_set(entry,'$.junitPath','report.xml')",
+          );
+        if (column === "$.trxDigest")
+          db.exec(
+            "UPDATE managed_tests SET entry=json_set(entry,'$.trxPath','report.trx')",
           );
         expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
           completed ? "evidence" : "store",
@@ -454,7 +458,7 @@ test("an exit cannot stand in for a selected report, even when the default is co
 test("unsupported report paths cannot consume a run slot", () =>
   Effect.gen(function* () {
     const db = yield* open(yield* database);
-    for (const report of ["reports/unit.tap", "reports/unit.trx"]) {
+    for (const report of ["reports/unit.tap", "reports/unit.csv"]) {
       const current = {
         ...setup,
         catalog: {
