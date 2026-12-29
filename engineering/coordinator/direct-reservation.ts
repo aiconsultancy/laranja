@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Result, Schema } from "effect";
+import { Cause, Clock, Effect, Option, Result, Schema } from "effect";
 
 import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
 import {
@@ -13,9 +13,9 @@ import { Bundle } from "../../src/hosts/release.ts";
 import type { Store } from "../../src/hosts/store.ts";
 import { EvidenceId } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Change, Scope } from "./environment.ts";
+import { Change, Environment, ReleaseId, Scope } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
-import { Authority } from "./journal.ts";
+import { Authority, JournalEntry } from "./journal.ts";
 import { grant, Rules } from "./permissions.ts";
 
 // Offline, one host-owned direct service per environment. Only an independently
@@ -108,124 +108,272 @@ const confirm = Effect.fnUntraced(function* (
     return yield* Effect.fail(deny());
 });
 
-// Produce the existing Domain Request input for the isolated replay host.
-// This is neither an approval nor a dispatch capability.
-export const directReservation = Effect.fn("coordinator.directReservation")(
-  function* (
-    host: {
-      readonly current: () => unknown;
-      readonly store: Store;
-      readonly verify: ReturnType<typeof verifier>;
-      readonly scope: typeof Scope.Type;
-    },
-    request: Request,
-    operation: unknown,
-  ) {
-    const latest = () =>
-      Effect.try({ try: () => read(host.current()), catch: deny });
-    const initial = yield* latest();
-    if (Option.isNone(initial) || !matches(initial.value))
-      return yield* Effect.fail(deny());
-    const { rules, binding, archive, reviewer, policyVersion } = initial.value;
-    if (
-      host.scope !== rules.scope ||
-      new URL(request.url).origin !== binding.origin ||
-      request.method !== "POST"
-    )
-      return yield* Effect.fail(deny());
-    let last = yield* Clock.currentTimeMillis;
-    const actor = yield* authenticatedActor(
-      rules.policy,
-      request,
-      host.verify,
-    ).pipe(Effect.mapError(deny));
-    if (actor.principal !== archive.view.principal || !actor.allowed("promote"))
-      return yield* Effect.fail(deny());
+type DirectHost = {
+  readonly current: () => unknown;
+  readonly store: Store;
+  readonly verify: ReturnType<typeof verifier>;
+  readonly scope: typeof Scope.Type;
+};
 
-    const op = yield* Schema.decodeUnknownEffect(Target.fields.operation)(
-      operation,
-    ).pipe(Effect.mapError(deny));
-    const { artifactDigest, generation } = archive.view.input;
-    const receipt = yield* encode(archive).pipe(Effect.mapError(deny));
-    const evidence = EvidenceId.make(
-      hash(["direct-site-v1", receipt, reviewer, policyVersion].join("\0")),
-    );
-    const target = yield* Schema.decodeEffect(Target)({
-      scope: host.scope,
-      operation: op,
-      generation,
-      plan: {
-        kind: "static",
-        release: artifactDigest,
-        evidence,
-        id: hash(["direct-request-v1", op, evidence].join("\0")),
-      },
-    }).pipe(Effect.mapError(deny));
-    const registered = initial.value;
-    const expires = rules.expiries.reduce(
-      (end, row) =>
-        row.principal === actor.principal || row.principal === reviewer
-          ? Math.min(end, row.expires)
-          : end,
-      Number(actor.expires),
-    );
-    const clock = yield* Clock.Clock;
-    // No yield between reading current authority and starting each I/O or
-    // choosing the result. The host resolves a trusted synchronous snapshot.
-    const check = () => {
-      try {
-        const before = clock.currentTimeMillisUnsafe();
-        const current = read(host.current());
-        if (Option.isNone(current) || !same(registered, current.value))
-          return false;
-        const requester = grant(
-          rules,
-          actor.principal,
-          "Request",
-          target,
-          before,
-        );
-        if (
-          !requester ||
-          requester.delegation ||
-          !grant(rules, reviewer, "Approve", target, before)
-        )
-          return false;
-        // Only time can change within this synchronous turn. Check the
-        // exact expiries again after decoding and comparing the directory.
-        const now = clock.currentTimeMillisUnsafe();
-        if (
-          !(now >= before && before >= last) ||
-          !actor.sessionActiveAt(before) ||
-          !actor.sessionActiveAt(now) ||
-          !Number.isSafeInteger(now) ||
-          now >= expires
-        )
-          return false;
-        last = now;
-        return true;
-      } catch {
-        return false;
-      }
+type ApprovalHost = DirectHost & {
+  // Trusted, separately retained from the successful Request. The state
+  // is a fresh read of the same isolated environment on every evaluation.
+  readonly retained: (operation: Change["operation"]) => unknown;
+  readonly state: Effect.Effect<unknown, Response>;
+};
+
+const retained = Schema.Struct({
+  registration: DirectRegistration,
+  entry: JournalEntry,
+});
+const saved = Schema.decodeUnknownOption(retained, strict);
+const sameRecord = Schema.toEquivalence(retained);
+const sameTarget = Schema.toEquivalence(Target);
+const samePlan = Schema.toEquivalence(Target.fields.plan);
+const state = Schema.decodeUnknownOption(Environment.definition.state, strict);
+const sameState = Schema.toEquivalence(Environment.definition.state);
+
+const checkReservation = Effect.fnUntraced(function* (
+  host: ApprovalHost,
+  input: Change,
+  { reviewer, archive }: Registration,
+  check: () => boolean,
+) {
+  if (!check()) return yield* Effect.fail(deny());
+  const current = state(
+    yield* Effect.suspend(() => host.state).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        () => Effect.fail(unavailable()),
+      ),
+    ),
+  );
+  if (Option.isNone(current)) return yield* Effect.fail(deny());
+  const snapshot = current.value;
+  if (
+    (snapshot._tag !== "reserved" && snapshot._tag !== "approved") ||
+    (snapshot._tag === "approved" && snapshot.approver !== reviewer) ||
+    snapshot.staticScope !== input.scope ||
+    snapshot.live !==
+      (archive.view.serving.current === null
+        ? null
+        : ReleaseId.make(archive.view.serving.current)) ||
+    snapshot.scope !== input.scope ||
+    snapshot.generation !== input.generation ||
+    snapshot.operation !== input.operation ||
+    snapshot.requester !== input.actor ||
+    snapshot.verifier !== reviewer ||
+    !samePlan(snapshot.plan, input.plan)
+  )
+    return yield* Effect.fail(deny());
+  return snapshot;
+});
+
+type Intent =
+  | {
+      readonly _tag: "Request";
+      readonly operation: unknown;
+      readonly host: DirectHost;
+    }
+  | {
+      readonly _tag: "Approve";
+      readonly host: ApprovalHost;
+      readonly expected: typeof Target.Type;
     };
-    const result = yield* Effect.result(confirm(host.store, registered, check));
-    if (!check()) return yield* Effect.fail(deny());
-    if (Result.isFailure(result)) return yield* Effect.fail(result.failure);
-    return Change.make({
-      ...target,
-      actor: actor.principal,
-      allowed: true,
-      action: {
-        _tag: "Request",
-        compatible: true,
-        proof: {
-          id: evidence,
-          promotionId: target.plan.id,
-          release: artifactDigest,
-          generation: target.generation,
-          verifier: reviewer,
-        },
+
+function guard(
+  intent: Intent,
+  registered: Registration,
+  input: Change,
+  actor: Effect.Success<ReturnType<typeof authenticatedActor>>,
+  start: number,
+  clock: Clock.Clock,
+) {
+  let last = start;
+  const { host } = intent;
+  const { rules, reviewer } = registered;
+  const { actor: requester, operation: op } = input;
+  const record = {
+    registration: registered,
+    entry: {
+      input,
+      receipt: {
+        operation: op,
+        generation: input.generation,
+        result: "reserved",
       },
-    });
+    },
+  } satisfies typeof retained.Type;
+  const expires = rules.expiries.reduce(
+    (end, row) =>
+      row.principal === requester || row.principal === reviewer
+        ? Math.min(end, row.expires)
+        : end,
+    Number(actor.expires),
+  );
+
+  // The host resolves trusted synchronous snapshots at each boundary.
+  // This guards preparation only. Journal admission is a separate step.
+  return () => {
+    try {
+      const before = clock.currentTimeMillisUnsafe();
+      if (intent._tag === "Approve") {
+        const prior = saved(intent.host.retained(op));
+        if (Option.isNone(prior) || !sameRecord(prior.value, record))
+          return false;
+      }
+      const current = read(host.current());
+      if (Option.isNone(current) || !same(registered, current.value))
+        return false;
+      const initiator = grant(rules, requester, "Request", input, before);
+      if (
+        !initiator ||
+        initiator.delegation ||
+        !grant(rules, reviewer, "Approve", input, before)
+      )
+        return false;
+      // Only time can change within this synchronous turn. Check the
+      // exact expiries again after decoding and comparing the directory.
+      const now = clock.currentTimeMillisUnsafe();
+      if (
+        !(now >= before && before >= last) ||
+        !actor.sessionActiveAt(before) ||
+        !actor.sessionActiveAt(now) ||
+        !Number.isSafeInteger(now) ||
+        now >= expires
+      )
+        return false;
+      last = now;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
+  request: Request,
+  intent: Intent,
+) {
+  const { host } = intent;
+  const latest = () =>
+    Effect.try({ try: () => read(host.current()), catch: deny });
+  const initial = yield* latest();
+  if (Option.isNone(initial) || !matches(initial.value))
+    return yield* Effect.fail(deny());
+  const { rules, binding, archive, reviewer, policyVersion } = initial.value;
+  if (
+    host.scope !== rules.scope ||
+    new URL(request.url).origin !== binding.origin ||
+    request.method !== "POST"
+  )
+    return yield* Effect.fail(deny());
+  const last = yield* Clock.currentTimeMillis;
+  const actor = yield* authenticatedActor(
+    rules.policy,
+    request,
+    host.verify,
+  ).pipe(Effect.mapError(deny));
+  const requester = archive.view.principal;
+  if (intent._tag === "Request") {
+    if (actor.principal !== requester || !actor.allowed("promote"))
+      return yield* Effect.fail(deny());
+  } else if (actor.principal !== reviewer || !actor.allowed("register"))
+    return yield* Effect.fail(deny());
+
+  const op = yield* Schema.decodeUnknownEffect(Target.fields.operation)(
+    intent._tag === "Request" ? intent.operation : intent.expected.operation,
+  ).pipe(Effect.mapError(deny));
+  // Direct requests must already be eligible for independent approval
+  // under the exact registration that will be retained.
+  if (
+    rules.policy.verifiers?.includes(requester) ||
+    rules.delegations.some((row) => row.operation === op)
+  )
+    return yield* Effect.fail(deny());
+  const { artifactDigest, generation } = archive.view.input;
+  const receipt = yield* encode(archive).pipe(Effect.mapError(deny));
+  const evidence = EvidenceId.make(
+    hash(["direct-site-v1", receipt, reviewer, policyVersion].join("\0")),
+  );
+  const target = yield* Schema.decodeEffect(Target)({
+    scope: host.scope,
+    operation: op,
+    generation,
+    plan: {
+      kind: "static",
+      release: artifactDigest,
+      evidence,
+      id: hash(["direct-request-v1", op, evidence].join("\0")),
+    },
+  }).pipe(Effect.mapError(deny));
+  const registered = initial.value;
+  const input = Change.make({
+    ...target,
+    actor: requester,
+    allowed: true,
+    action: {
+      _tag: "Request",
+      compatible: true,
+      proof: {
+        id: evidence,
+        promotionId: target.plan.id,
+        release: artifactDigest,
+        generation: target.generation,
+        verifier: reviewer,
+      },
+    },
+  });
+  if (intent._tag === "Approve" && !sameTarget(target, intent.expected))
+    return yield* Effect.fail(deny());
+
+  const check = guard(
+    intent,
+    registered,
+    input,
+    actor,
+    last,
+    yield* Clock.Clock,
+  );
+  const verify = confirm(host.store, registered, check);
+  const result = yield* Effect.result(
+    Effect.gen(function* () {
+      if (intent._tag === "Request") return yield* verify;
+      const reservation = checkReservation(
+        intent.host,
+        input,
+        registered,
+        check,
+      );
+      const before = yield* reservation;
+      yield* verify;
+      if (!sameState(before, yield* reservation))
+        return yield* Effect.fail(deny());
+    }),
+  );
+  if (!check()) return yield* Effect.fail(deny());
+  if (Result.isFailure(result)) return yield* Effect.fail(result.failure);
+  if (intent._tag === "Request") return input;
+  return Change.make({
+    ...target,
+    actor: actor.principal,
+    allowed: true,
+    action: { _tag: "Approve", fresh: true },
+  });
+});
+
+// Only produce inputs to the existing isolated Domain journal.
+export const directReservation = Effect.fn("coordinator.directReservation")(
+  (host: DirectHost, request: Request, operation: unknown) =>
+    prepare(request, { _tag: "Request", host, operation }),
+);
+
+export const directApproval = Effect.fn("coordinator.directApproval")(
+  function* (host: ApprovalHost, request: Request, target: unknown) {
+    const expected = yield* Schema.decodeUnknownEffect(Target)(
+      target,
+      strict,
+    ).pipe(Effect.mapError(deny));
+    return yield* prepare(request, { _tag: "Approve", host, expected });
   },
 );
