@@ -20,6 +20,7 @@ import {
   type ManagedTestSetup,
   prepareManagedTest,
 } from "./managed-results.ts";
+import { checkTRX, TRXReportDigest } from "./managed-trx.ts";
 
 export const ManagedRun = Schema.Struct({
   id: Schema.String.check(Schema.isUUID(4)).pipe(Schema.brand("ManagedRunId")),
@@ -41,12 +42,14 @@ export const ManagedCommandExit = Schema.Struct({
 });
 const jsonPath = ManagedReportPath.check(Schema.isPattern(/\.json$/));
 const xmlPath = ManagedReportPath.check(Schema.isPattern(/\.xml$/));
+const trxPath = ManagedReportPath.check(Schema.isPattern(/\.trx$/));
 const PlaywrightInput = Schema.Struct({
   exit: ManagedCommandExit,
   path: jsonPath,
   bytes: Schema.Uint8Array,
 });
 const JUnitInput = Schema.Struct({ ...PlaywrightInput.fields, path: xmlPath });
+const TRXInput = Schema.Struct({ ...PlaywrightInput.fields, path: trxPath });
 export const ManagedPlaywrightEvidence = Schema.Struct({
   exit: ManagedCommandExit,
   path: jsonPath,
@@ -56,6 +59,12 @@ export const ManagedJUnitEvidence = Schema.Struct({
   exit: ManagedCommandExit,
   path: xmlPath,
   digest: JUnitReportDigest,
+});
+
+export const ManagedTRXEvidence = Schema.Struct({
+  exit: ManagedCommandExit,
+  path: trxPath,
+  digest: TRXReportDigest,
 });
 
 type CommandExit = typeof ManagedCommandExit.Type;
@@ -75,6 +84,7 @@ type VerifyReport<Evidence> = (
 type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
   readonly verifiedReport?: VerifyReport<typeof ManagedPlaywrightEvidence.Type>;
   readonly verifiedJUnit?: VerifyReport<typeof ManagedJUnitEvidence.Type>;
+  readonly verifiedTRX?: VerifyReport<typeof ManagedTRXEvidence.Type>;
   // A trusted synchronous gate under the host's policy and registration
   // fence. Verify the origin even when the requesting pin has changed.
   readonly eligible: (
@@ -91,6 +101,7 @@ type CommandHost = Host & {
 };
 type PlaywrightHost = Host & Required<Pick<Host, "verifiedReport">>;
 type JUnitHost = Host & Required<Pick<Host, "verifiedJUnit">>;
+type TRXHost = Host & Required<Pick<Host, "verifiedTRX">>;
 const sameExecution = Schema.toEquivalence(ManagedExecution);
 const strict = { onExcessProperty: "error" } as const;
 const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
@@ -102,23 +113,35 @@ type Capture = {
     | {
         readonly junitDigest: typeof JUnitReportDigest.Type;
         readonly junitPath: typeof xmlPath.Type;
+      }
+    | {
+        readonly trxDigest: typeof TRXReportDigest.Type;
+        readonly trxPath: typeof trxPath.Type;
       };
 };
+const StoredEntry = Schema.Struct({
+  run: ManagedRun,
+  result: Schema.NullOr(ManagedTestResult),
+  digest: Schema.optionalKey(PlaywrightReportDigest),
+  junitDigest: Schema.optionalKey(JUnitReportDigest),
+  junitPath: Schema.optionalKey(xmlPath),
+  trxDigest: Schema.optionalKey(TRXReportDigest),
+  trxPath: Schema.optionalKey(trxPath),
+});
+const digestCount = ({
+  digest,
+  junitDigest,
+  trxDigest,
+}: typeof StoredEntry.Type) =>
+  [digest, junitDigest, trxDigest].filter(Boolean).length;
 const Stored = Schema.fromJsonString(
-  Schema.Struct({
-    run: ManagedRun,
-    result: Schema.NullOr(ManagedTestResult),
-    digest: Schema.optionalKey(PlaywrightReportDigest),
-    junitDigest: Schema.optionalKey(JUnitReportDigest),
-    junitPath: Schema.optionalKey(xmlPath),
-  }).check(
+  StoredEntry.check(
     Schema.makeFilter(
-      ({ junitDigest, junitPath }) =>
-        (junitDigest === undefined) === (junitPath === undefined),
+      ({ junitDigest, junitPath, trxDigest, trxPath }) =>
+        (junitDigest === undefined) === (junitPath === undefined) &&
+        (trxDigest === undefined) === (trxPath === undefined),
     ),
-    Schema.makeFilter(({ result, digest, junitDigest }) =>
-      result === null ? !digest && !junitDigest : !digest || !junitDigest,
-    ),
+    Schema.makeFilter((entry) => digestCount(entry) <= (entry.result ? 1 : 0)),
   ),
 );
 const encode = (entry: typeof Stored.Type) =>
@@ -179,13 +202,28 @@ function read(db: DatabaseSync, key: Run["key"]) {
   return entry;
 }
 
+function verifierFor(path: typeof ManagedReportPath.Type) {
+  if (Schema.is(jsonPath)(path)) return "verifiedReport";
+  if (Schema.is(xmlPath)(path)) return "verifiedJUnit";
+  if (Schema.is(trxPath)(path)) return "verifiedTRX";
+  return;
+}
+
 // A pre-intake summary has no report provenance. Never infer it from
 // the fingerprint or substitute the requesting head for the origin.
 function verifyOriginal(
   host: Host,
   setup: typeof ManagedTestSetup.Type,
   path: typeof ManagedReportPath.Type,
-  { run, result, digest, junitDigest, junitPath }: typeof Stored.Type,
+  {
+    run,
+    result,
+    digest,
+    junitDigest,
+    junitPath,
+    trxDigest,
+    trxPath,
+  }: typeof Stored.Type,
 ) {
   const { execution } = setup;
   if (!result || !execution) return;
@@ -214,6 +252,13 @@ function verifyOriginal(
         }),
       ) === true
     );
+  if (trxDigest && trxPath === path)
+    return (
+      host.verifiedTRX?.(
+        setup,
+        ManagedTRXEvidence.make({ exit, path: trxPath, digest: trxDigest }),
+      ) === true
+    );
   return;
 }
 
@@ -225,11 +270,9 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
   if (planned.status !== "needed") return planned;
   const { setup, report, ...target } = planned;
   if (report !== null) {
-    if (Schema.is(jsonPath)(report)) {
-      if (typeof host.verifiedReport !== "function") return yield* denied();
-    } else if (Schema.is(xmlPath)(report)) {
-      if (typeof host.verifiedJUnit !== "function") return yield* denied();
-    } else return yield* invalid();
+    const verifier = verifierFor(report);
+    if (!verifier) return yield* invalid();
+    if (typeof host[verifier] !== "function") return yield* denied();
   }
   const { key } = target;
   const state = yield* store(db, () => {
@@ -263,7 +306,7 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       const verified = verifyOriginal(host, setup, report, existing);
       if (verified === undefined) return "unverified";
       if (!verified || host.eligible(setup, check) !== true) return null;
-    } else if (existing.digest || existing.junitDigest) return "unverified";
+    } else if (digestCount(existing) > 0) return "unverified";
     return existing.result
       ? ({
           status: "reused",
@@ -339,6 +382,26 @@ export const finishManagedJUnit = Effect.fnUntraced(function* (
     exit,
     { path, proof: { junitDigest: digest, junitPath: path } },
     (setup) => host.verifiedJUnit(setup, evidence),
+  );
+});
+
+export const finishManagedTRX = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: TRXHost,
+  input: unknown,
+) {
+  const { exit, path, bytes } = yield* Schema.decodeUnknownEffect(TRXInput)(
+    input,
+    strict,
+  ).pipe(Effect.mapError(invalid));
+  const digest = yield* checkTRX(bytes, exit.exitCode, exit.durationMs);
+  const evidence = ManagedTRXEvidence.make({ exit, path, digest });
+  return yield* finishExit(
+    db,
+    host,
+    exit,
+    { path, proof: { trxDigest: digest, trxPath: path } },
+    (setup) => host.verifiedTRX(setup, evidence),
   );
 });
 
