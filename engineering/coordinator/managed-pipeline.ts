@@ -44,6 +44,12 @@ interface PipelineHost {
     actor: typeof Principal.Type,
     destination: typeof Destination.Type,
   ) => boolean;
+  // Independent of any journal lookup. Covers existence and absence across
+  // all origins and attempts with matching inputs for this candidate.
+  readonly canDiscloseHistory: (
+    actor: typeof Principal.Type,
+    destination: typeof Destination.Type,
+  ) => boolean;
   readonly reader: (
     actor: typeof Principal.Type,
   ) => Omit<HistoryReader, "current">;
@@ -59,7 +65,7 @@ const unavailable = () => PlanError.make({ phase: "store" });
 
 // One already selected preview service. The query accepts no caller-supplied
 // registration, source, lookup key or run ID. It never schedules a job.
-export const readPipeline = Effect.fn("pipeline.read")(
+const readAttempt = Effect.fn("pipeline.read")(
   function* (db: DatabaseSync, host: PipelineHost, request: Request) {
     const snapshot = yield* Effect.try({
       try: () => Option.getOrThrow(binding(host.current())),
@@ -105,6 +111,7 @@ export const readPipeline = Effect.fn("pipeline.read")(
       if (
         request.signal.aborted ||
         host.permitted(actor.principal, destination) !== true ||
+        host.canDiscloseHistory(actor.principal, destination) !== true ||
         !Option.exists(binding(host.current()), (live) =>
           sameBinding(snapshot, live),
         )
@@ -137,8 +144,7 @@ export const readPipeline = Effect.fn("pipeline.read")(
     const bytes = yield* Schema.encodeEffect(
       Schema.fromJsonString(ManagedTestHistory),
     )(history).pipe(Effect.mapError(unavailable));
-    if (!current()) return yield* denied();
-    return new Response(bytes, {
+    const response = new Response(bytes, {
       headers: {
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
@@ -146,6 +152,29 @@ export const readPipeline = Effect.fn("pipeline.read")(
         "Cross-Origin-Resource-Policy": "same-origin",
       },
     });
+    return { response, current };
   },
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );
+
+// A cancelled reader must release its own pending verifier or source work.
+// Keep the final synchronous check too, including for non-yielding lookups.
+export function readPipeline(
+  db: DatabaseSync,
+  host: PipelineHost,
+  request: Request,
+) {
+  const { signal } = request;
+  const cancelled = Effect.callback<never, PlanError>((resume) => {
+    const stop = () => resume(Effect.fail(denied()));
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", stop));
+  });
+  return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
+    Effect.flatMap(({ response, current }) =>
+      current() ? Effect.succeed(response) : Effect.fail(denied()),
+    ),
+    Effect.catchDefect(() => Effect.fail(denied())),
+  );
+}

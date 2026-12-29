@@ -8,7 +8,7 @@ import {
   finishManagedTest,
   reserveManagedTest,
 } from "../../src/hosts/managed-runs.ts";
-import { pin } from "../../tests/inputs-fixture.ts";
+import { common, pin, primary } from "../../tests/inputs-fixture.ts";
 import { setup, trees } from "../../tests/managed-fixture.ts";
 import { database, open } from "../../tests/managed-run-fixture.ts";
 import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
@@ -81,6 +81,10 @@ const fixture = Effect.gen(function* () {
       (who === "user:reader" || who === "service:bot.access") &&
       target.serviceId === binding.destination.serviceId &&
       target.installationId === binding.destination.installationId,
+    canDiscloseHistory: (who, target) =>
+      (who === "user:reader" || who === "service:bot.access") &&
+      target.installationId === binding.destination.installationId &&
+      target.serviceId === binding.destination.serviceId,
     reader: (who) => {
       users.push(who);
       return {
@@ -253,3 +257,94 @@ test.each([
     }).pipe(Effect.scoped, Effect.runPromise);
   },
 );
+
+test("matching history requires disclosure permission even when no run exists", () =>
+  Effect.gen(function* () {
+    const { db, reader, host, run } = yield* fixture;
+    const empty = yield* open(yield* database);
+    empty.exec("PRAGMA query_only=ON");
+    const head = "f".repeat(40);
+    const candidate = { ...pin, revision: head, changeId: "C-25" };
+    const next = {
+      ...binding,
+      destination: { ...binding.destination, pin: candidate },
+      setup: {
+        ...selected,
+        catalog: { ...selected.catalog, head },
+        discovery: { ...selected.discovery, head },
+        registration: {
+          pin: candidate,
+          contributions: [common, { ...primary, revision: head }],
+        },
+      },
+    } satisfies typeof PipelineBinding.Encoded;
+    let visible = false;
+    let reads = 0;
+    const restricted: Host = {
+      ...host,
+      current: () => next,
+      canDiscloseHistory: (actor, target) =>
+        visible &&
+        host.canDiscloseHistory(actor, target) &&
+        target.pin.revision === head,
+      reader(who) {
+        reads++;
+        const source = host.reader(who);
+        return {
+          ...source,
+          eligible: (setup, entry) => visible && source.eligible(setup, entry),
+          confirmedHistory: (_, _key, chain) =>
+            chain.run === null || chain.run.id === run.id,
+        };
+      },
+    };
+    for (const journal of [empty, db])
+      expect(
+        (yield* Effect.flip(readPipeline(journal, restricted, request(reader))))
+          .phase,
+      ).toBe("grant");
+    expect(reads).toBe(0);
+    visible = true;
+    for (const journal of [empty, db]) {
+      const result = yield* readPipeline(journal, restricted, request(reader));
+      const history = yield* decode(
+        yield* Effect.promise<unknown>(() => result.json()),
+      );
+      expect(history.test).toMatchObject(
+        journal === db
+          ? {
+              status: "failed",
+              match: "matching-inputs",
+              originHead: pin.revision,
+            }
+          : { status: "held", reason: "unreserved" },
+      );
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an aborted Pipeline read interrupts and joins a pending source read", () => {
+  const cancel = new AbortController();
+  return Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    let closed = false;
+    const pending: Host = {
+      ...host,
+      reader: (who) => ({
+        ...host.reader(who),
+        read: () =>
+          Effect.callback<never>(() => {
+            cancel.abort();
+            return Effect.sync(() => {
+              closed = true;
+            });
+          }),
+      }),
+    };
+    const input = new Request(request(reader), { signal: cancel.signal });
+    const error = yield* Effect.flip(
+      readPipeline(db, pending, input).pipe(Effect.timeout("2 seconds")),
+    );
+    expect(error).toMatchObject({ phase: "grant" });
+    expect(closed).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise);
+});
