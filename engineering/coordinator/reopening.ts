@@ -148,6 +148,12 @@ export const findReopening = Effect.fnUntraced(function* (
     const approval = yield* decodeConfirmed(saved).pipe(
       Effect.mapError(conflict),
     );
+    if (
+      unchanged &&
+      pilot.stamp !== undefined &&
+      pilot.stamp !== stampOf(approval)
+    )
+      return yield* Effect.fail(conflict());
     return { approval, unchanged, published };
   }
   const attempts = yield* readAttempts(kv);

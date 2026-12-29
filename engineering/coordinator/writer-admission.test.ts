@@ -773,6 +773,15 @@ test(
               expect((yield* reconcile).status).toBe(409);
               expect(yield* inspect).toEqual(damaged);
             }
+            const conflict = {
+              ...saved,
+              ["recovery:reconcile:" + switched.operation]: {},
+            };
+            yield* load(conflict);
+            yield* host.restart;
+            expect(yield* deliver).toBe(409);
+            expect((yield* reconcile).status).toBe(409);
+            expect(yield* inspect).toEqual(conflict);
             const { pending: _, ...prior } = saved;
             for (const acknowledge of [
               deliver,

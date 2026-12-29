@@ -29,6 +29,7 @@ import {
   commandKey,
   JournalEntry,
   Receipt,
+  reconcileKey,
   records,
 } from "./journal.ts";
 import { rebuild, readHistory } from "./projection.ts";
@@ -183,6 +184,8 @@ export const deliver = Effect.fnUntraced(function* (
   const dispatched = (record: unknown) =>
     Option.exists(readPending(record), (intent) => sameTarget(intent, target));
   const applied = previous !== null && sameTarget(previous, target);
+  const reconciled = () => kv.get(reconcileKey(target)) !== undefined;
+  if (!applied && reconciled()) return failure(409);
   if (pending !== undefined || applied) {
     // Once a switch may have escaped, reconciliation must never re-create
     // missing or superseded desired state to make it agree with the journal.
@@ -246,7 +249,7 @@ export const deliver = Effect.fnUntraced(function* (
   return storage.transactionSync(() => {
     // An already matching provider can skip the dispatch hook entirely.
     // Only the exact durable intent permits a new acknowledgement.
-    if (!dispatched(kv.get("pending"))) return failure(409);
+    if (!dispatched(kv.get("pending")) || reconciled()) return failure(409);
     const appliedAt = checks.acknowledgementTime
       ? checks.acknowledgementTime()
       : clock.currentTimeMillisUnsafe();

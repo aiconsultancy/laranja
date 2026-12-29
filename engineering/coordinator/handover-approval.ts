@@ -707,6 +707,7 @@ export function retainedReopenings(kv: ReadStore) {
     const record = Option.getOrUndefined(decodeConfirmation(confirmed));
     if (!record || attempts !== undefined) return;
     if (!("winner" in record)) return [record];
+    if (record.history.approvals.length < 2) return;
     winner = record.winner;
     rows = record.history;
   }

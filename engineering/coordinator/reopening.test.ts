@@ -487,6 +487,29 @@ test.each(["lose-reopening", "late-reopening"])(
           winner,
           history: attempts(uncertain),
         });
+        const truncated = {
+          ...settled.storage,
+          ["handover:reopening"]: {
+            winner,
+            history: { fence: fence.version, approvals: [winner] },
+          },
+        };
+        const wrongWinner = {
+          ...settled.storage,
+          ["handover:reopening"]: {
+            winner: outcome === "late-reopening" ? newest : admitted,
+            history: attempts(uncertain),
+          },
+        };
+        const retry = Effect.fnUntraced(function* () {
+          yield* site.loadSnapshot(wrongWinner);
+          yield* host.restart;
+          expect((yield* submit(operator, pin)).status).toBe(409);
+          expect((yield* snapshot).storage).toEqual(wrongWinner);
+        });
+        yield* retry();
+        yield* site.loadSnapshot(truncated);
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
         yield* site.loadSnapshot({
           ...settled.storage,
           ["handover:reopening"]: { winner },
