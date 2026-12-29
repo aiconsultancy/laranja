@@ -84,10 +84,19 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
         throw error;
       }
     },
-    // For independent operator inspection, including after a freeze.
+    // An operator diagnosis, including after a freeze. Like normal reads,
+    // a failed open withdraws admission and corrupt data can quarantine.
     inspect() {
       using current = held.attach();
-      return load(current);
+      return {
+        snapshot: load(current),
+        admitted: current.admitted(),
+        quarantined: current.query("SELECT id FROM quarantine").get() !== null,
+        ready:
+          current
+            .query("SELECT id FROM dispatch_ready WHERE ready = 1")
+            .get() !== null,
+      };
     },
     [Symbol.dispose]() {
       held[Symbol.dispose]();

@@ -13,6 +13,7 @@ type Supervisor = {
   readonly root: string;
   readonly removeAdmission: (path: string) => void;
   retired: boolean;
+  readonly release?: () => void;
 };
 
 // A private temporary directory models the separately trusted supervisor.
@@ -61,13 +62,22 @@ export class InstallationJournal extends Database {
       throw error;
     }
     const removeAdmission = (path: string) => rmSync(path, { force: true });
+    let active: Supervisor | undefined;
     return {
       attach() {
+        if (active) throw new Error("operator journal in use");
+        const supervisor: Supervisor = {
+          root,
+          retired: false,
+          removeAdmission,
+          release() {
+            if (active === supervisor) active = undefined;
+          },
+        };
         try {
-          return new InstallationJournal(
-            { root, retired: false, removeAdmission },
-            false,
-          );
+          const connection = new InstallationJournal(supervisor, false);
+          active = supervisor;
+          return connection;
         } catch (error) {
           // A surviving admission file cannot resolve loss of the journal.
           removeAdmission(join(root, "admitted"));
@@ -91,7 +101,13 @@ export class InstallationJournal extends Database {
       this.close();
     }
   }
+  override close(throwOnError?: boolean) {
+    super.close(throwOnError);
+    this.supervisor.release?.();
+  }
   reopen() {
+    if (this.supervisor.release)
+      throw new Error("operator comparison required");
     this.close();
     return new InstallationJournal(this.supervisor, false);
   }

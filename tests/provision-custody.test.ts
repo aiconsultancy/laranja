@@ -8,15 +8,12 @@ import {
   claimFirstOwner,
   firstOwnerStatus,
   InvitationWatermark,
+  OwnerControl,
   operatorInvitationRecord,
   revokeFirstOwnerInvitation,
 } from "../src/hosts/first-owner.ts";
-import { request } from "./first-owner-fixture.ts";
-import {
-  beginDispatch,
-  fresh,
-  readReady,
-} from "./provision-installation-fixture.ts";
+import { atClaimDispatch, request } from "./first-owner-fixture.ts";
+import { fresh, load, readReady } from "./provision-installation-fixture.ts";
 import { handoff, install, takeCustody } from "./provision-owner-fixture.ts";
 
 for (const decision of ["claimed", "revoked"] as const)
@@ -34,9 +31,16 @@ for (const decision of ["claimed", "revoked"] as const)
           const supervisorPath = seed.filename;
           using operator = takeCustody(seed, original);
           expect(existsSync(supervisorPath)).toBe(false);
+          expect(() => readReady(seed)).toThrow();
+          expect(() => seed.reopen()).toThrow();
+          expect(() => seed.transfer()).toThrow("cannot transfer installation");
           const token = yield* login(1);
           const settle = Effect.gen(function* () {
             using db = operator.resume(installed);
+            expect(() => operator.resume(installed)).toThrow(
+              "operator journal in use",
+            );
+            expect(() => db.reopen()).toThrow("operator comparison required");
             const services = yield* handoff(db, original);
             expect((yield* verify(services)).claim).toBe("pending");
             const pending = db.serialize();
@@ -64,7 +68,12 @@ for (const decision of ["claimed", "revoked"] as const)
             return { current, latest: db.serialize(), pending };
           });
           const { current, latest, pending } = yield* settle;
-          expect(operator.inspect()).toEqual(current);
+          expect(operator.inspect()).toEqual({
+            snapshot: current,
+            admitted: true,
+            ready: true,
+            quarantined: false,
+          });
           {
             using db = operator.resume(latest);
             const services = yield* handoff(db, original);
@@ -100,8 +109,13 @@ for (const decision of ["claimed", "revoked"] as const)
             expect(db.serialize().equals(latest)).toBe(true);
           }
           expect(() => operator.resume(pending)).toThrow();
+          expect(operator.inspect()).toEqual({
+            snapshot: current,
+            admitted: false,
+            ready: false,
+            quarantined: true,
+          });
           expect(() => operator.resume(latest)).toThrow();
-          expect(operator.inspect()).toEqual(current);
         }).pipe(Effect.scoped),
       ),
   );
@@ -148,31 +162,115 @@ test("an observed expiry survives a cold restart, clock rollback and a restored 
         expect(installer.writes).toEqual([]);
       }
       expect(() => operator.resume(installed)).toThrow();
-      expect(operator.inspect().control.invitation?.greatestSecond).toBe(
+      const stopped = operator.inspect();
+      expect(stopped).toMatchObject({
+        admitted: false,
+        ready: false,
+        quarantined: true,
+      });
+      expect(stopped.snapshot.control.invitation?.greatestSecond).toBe(
         InvitationWatermark.make(expiresAt),
       );
     }).pipe(Effect.scoped),
   ));
 
-test("an interrupted supervised dispatch cannot resume from either its earlier image or its frozen state", () =>
+for (const image of ["earlier", "frozen"] as const)
+  test(
+    "a signed claim interrupted after clock advance refuses the " +
+      image +
+      " image first",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using seed = fresh();
+          const { original, now, clock, login } = yield* install(seed);
+          const installed = seed.serialize();
+          using operator = takeCustody(seed, original);
+          const interrupt = Effect.gen(function* () {
+            using db = operator.resume(installed);
+            const { visitor } = yield* handoff(db, original);
+            const control = yield* OwnerControl.pipe(Effect.provide(visitor));
+            let prior: typeof InvitationWatermark.Type | undefined;
+            let frozen: Uint8Array | undefined;
+            const stopped = OwnerControl.of({
+              ...control,
+              store: {
+                get: control.store.get,
+                submitNow(key, value, etag, guard) {
+                  return control.store.submitNow(key, value, etag, () => {
+                    prior = load(db).control.invitation?.greatestSecond;
+                    if (!guard()) return false;
+                    // The signed claim passed its submission guard. Lose this
+                    // supervisor before the pending record can be replaced.
+                    frozen = db.serialize();
+                    db.close();
+                    throw new Error("supervisor interrupted");
+                  });
+                },
+              },
+            });
+            const failure = yield* Effect.flip(
+              claimFirstOwner(request(yield* login(1))).pipe(
+                Effect.provideService(OwnerControl, stopped),
+                Effect.provide(visitor),
+                atClaimDispatch(clock, now, now + 5),
+              ),
+            );
+            expect(failure.reason).toBe("unavailable");
+            expect(prior).toBe(InvitationWatermark.make(now));
+            ok(frozen);
+            return frozen;
+          });
+          const frozen = yield* interrupt;
+          const before = operator.inspect();
+          expect(before).toMatchObject({
+            admitted: true,
+            ready: false,
+            quarantined: false,
+          });
+          const { invitation } = before.snapshot.control;
+          expect(invitation?.greatestSecond).toBe(
+            InvitationWatermark.make(now + 5),
+          );
+          expect(invitation?.record.state).toBe("pending");
+          expect(() =>
+            operator.resume(image === "earlier" ? installed : frozen),
+          ).toThrow();
+          expect(operator.inspect()).toEqual({ ...before, admitted: false });
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+test("matching image bytes cannot override the independently retained application receipt", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using seed = fresh();
-      const { original, now } = yield* install(seed);
+      const { original } = yield* install(seed);
       const installed = seed.serialize();
       using operator = takeCustody(seed, original);
-      const stopped = (() => {
+      const changed = (() => {
         using db = operator.resume(installed);
-        const session = beginDispatch(db, readReady(db));
-        expect(session.advance(now)).toBe(InvitationWatermark.make(now));
-        // Lose the supervisor before the guarded mutation or time-only commit.
+        db.run(
+          "UPDATE installation SET data = json_set(data, '$.control.application.provider', 'other')",
+        );
+        expect(readReady(db).control.application?.provider).not.toBe(
+          original.control.application?.provider,
+        );
         return db.serialize();
       })();
-      expect(() => operator.resume(stopped)).toThrow();
-      expect(() => operator.resume(installed)).toThrow();
-      const { invitation } = operator.inspect().control;
-      expect(invitation?.greatestSecond).toBe(InvitationWatermark.make(now));
-      expect(invitation?.record.state).toBe("pending");
+      const before = operator.inspect();
+      expect(before).toMatchObject({
+        admitted: true,
+        ready: true,
+        quarantined: false,
+      });
+      expect(() => operator.resume(changed)).toThrow();
+      expect(operator.inspect()).toEqual({
+        snapshot: before.snapshot,
+        admitted: false,
+        ready: false,
+        quarantined: true,
+      });
     }).pipe(Effect.scoped),
   ));
 
@@ -191,7 +289,12 @@ test("a missing operator journal cannot reissue admission when matching bytes re
       expect(() => operator.resume(installed)).toThrow();
       expect(existsSync(path)).toBe(false);
       renameSync(path + ".held", path);
-      expect(operator.inspect()).toEqual(original);
+      expect(operator.inspect()).toEqual({
+        snapshot: original,
+        admitted: false,
+        ready: true,
+        quarantined: false,
+      });
       expect(() => operator.resume(installed)).toThrow();
     }).pipe(Effect.scoped),
   ));
