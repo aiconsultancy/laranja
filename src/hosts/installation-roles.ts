@@ -194,8 +194,8 @@ function orderedClock(source: Clock.Clock) {
 const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   const clock = yield* Clock.Clock;
   const sample = () => time.make(clock.currentTimeMillisUnsafe());
-  const entered = sample();
   const began = clock.monotonicTimeNanosUnsafe();
+  const entered = sample();
   const roles = yield* InstallationRoleVerifier;
   const verifier = yield* InstallationVerifier;
   const owner = yield* verifiedFirstOwner;

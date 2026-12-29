@@ -853,6 +853,19 @@ test("a monotonic reversal or a full 30 seconds stops delivery even with fixed w
       expect((yield* wait(29_999_999_999n)).roles).toEqual(roles);
       yield* refused(wait(30_000_000_000n));
       expect(calls).toHaveLength(8);
+      // Spend 2 ms taking the entry wall sample, then another 29.999 s.
+      let entered = false;
+      const slowEntry = sampledClock(
+        clock,
+        () => {
+          entered = true;
+          return wall();
+        },
+        () =>
+          calls.length === 12 ? 30_001_000_000n : entered ? 2_000_000n : 0n,
+      );
+      yield* refused(run({}, {}, slowEntry));
+      expect(calls).toHaveLength(12);
     }).pipe(Effect.scoped),
   ));
 
