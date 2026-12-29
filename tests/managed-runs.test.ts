@@ -206,22 +206,30 @@ test("unavailable, ambiguous, denied or damaged storage never authorizes another
     );
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test("a pending or command-only result cannot carry a report digest", () =>
-  Effect.gen(function* () {
-    for (const completed of [false, true]) {
-      const db = yield* open(yield* database);
-      const job = yield* reserveManagedTest(db, host);
-      if (job.status !== "reserved") return yield* Effect.die("expected job");
-      if (completed)
-        yield* finishManagedTest(db, host, reportFor(job.run, "passed"));
-      db.prepare(
-        "UPDATE managed_tests SET entry=json_set(entry,'$.digest',?)",
-      ).run("a".repeat(64));
-      expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
-        completed ? "evidence" : "store",
-      );
-    }
-  }).pipe(Effect.scoped, Effect.runPromise));
+test.each(["$.digest", "$.junitDigest"])(
+  "a pending or command-only result cannot carry %s",
+  (column) =>
+    Effect.gen(function* () {
+      for (const completed of [false, true]) {
+        const db = yield* open(yield* database);
+        const job = yield* reserveManagedTest(db, host);
+        if (job.status !== "reserved") return yield* Effect.die("expected job");
+        if (completed)
+          yield* finishManagedTest(db, host, reportFor(job.run, "passed"));
+        db.prepare("UPDATE managed_tests SET entry=json_set(entry,?,?)").run(
+          column,
+          "a".repeat(64),
+        );
+        if (column === "$.junitDigest")
+          db.exec(
+            "UPDATE managed_tests SET entry=json_set(entry,'$.junitPath','report.xml')",
+          );
+        expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
+          completed ? "evidence" : "store",
+        );
+      }
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
 
 test("a competing writer leaves no authority on busy and a retry observes the winner", () =>
   Effect.gen(function* () {
@@ -446,7 +454,7 @@ test("an exit cannot stand in for a selected report, even when the default is co
 test("unsupported report paths cannot consume a run slot", () =>
   Effect.gen(function* () {
     const db = yield* open(yield* database);
-    for (const report of ["reports/unit.xml", "reports/unit.trx"]) {
+    for (const report of ["reports/unit.tap", "reports/unit.trx"]) {
       const current = {
         ...setup,
         catalog: {

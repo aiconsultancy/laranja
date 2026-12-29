@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="1" assertions="1" failures="0" skipped="0" time="0.011843">
+  <testsuite name="retry.test.ts" file="retry.test.ts" tests="1" assertions="1" failures="0" skipped="0" time="0.001156" hostname="runner" timestamp="2026-12-29T03:31:10.199Z">
+    <testcase name="retries" classname="" time="0.000015" file="retry.test.ts" line="3" assertions="1">
+      <flakyFailure type="AssertionError" message="expect(received).toBe(expected)&#10;&#10;Expected: 2&#10;Received: 1&#10;">AssertionError: expect(received).toBe(expected)&#10;&#10;Expected: 2&#10;Received: 1&#10;&#10;      at retry.test.ts:3:43&#10;</flakyFailure>
+    </testcase>
+  </testsuite>
+</testsuites>
