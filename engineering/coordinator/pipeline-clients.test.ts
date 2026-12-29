@@ -119,6 +119,18 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(reader, rpc, gateway(trackedAccess))).toMatchObject({
       error: { code: -32602 },
     });
+    expect(
+      yield* tools(
+        gateway(
+          trackedAccess,
+          undefined,
+          pipelineReader(db, {
+            ...host,
+            sessionCurrent: () => false,
+          }),
+        ),
+      ),
+    ).not.toContain(name);
     const standalone = gatewayHandler(trackedAccess);
     const unsupported = yield* standalone(
       projectRequest('{"name":"get_pipeline","arguments":{}}', reader),
@@ -224,6 +236,19 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     }
     transport = local;
     expect(lines).toHaveLength(1);
+    transport = (request, env) =>
+      local(request, env).pipe(
+        Effect.tap((response) =>
+          Effect.sync(() => {
+            expect(response.status).toBe(200);
+            operator.eligible = false;
+          }),
+        ),
+      );
+    expect((yield* Effect.flip(cli)).phase).toBe("access");
+    expect(lines).toHaveLength(1);
+    operator.eligible = true;
+    transport = local;
     const direct = yield* readPipeline(db, host, request(reader));
     expect<unknown>(yield* Effect.promise(() => direct.json())).toEqual(
       history,
@@ -511,11 +536,8 @@ test.each(["discovery", "read", "nested"] as const)(
       ).pipe(Effect.provideService(Clock.Clock, clock));
       const text = yield* Effect.promise(() => response.text());
       expect(users).toHaveLength(0);
-      if (phase === "discovery") {
-        expect(response.status).toBe(200);
-        expect(text).toContain("list_previews");
-        expect(text).not.toContain("get_pipeline");
-      } else expect(response.status).toBe(403);
+      expect(response.status).toBe(403);
+      expect(text).toBe("");
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
@@ -662,4 +684,75 @@ test.each(["interrupt", "timeout", "deadline", "expired"])(
       }
       expect(closed).toBe(true);
     }).pipe(Effect.timeout("3 seconds"), Effect.scoped, Effect.runPromise),
+);
+
+test.each(["project", "mcp"] as const)(
+  "a session expiring during key retrieval cannot write settings through %s",
+  (path) =>
+    Effect.gen(function* () {
+      const { db, host, signed, now } = yield* fixture;
+      const { env, values } = site();
+      env.ACCESS_POLICY = (yield* localEnv).ACCESS_POLICY;
+      const owner = yield* signed("owner");
+      const source = yield* Clock.Clock;
+      let at = now * 1000;
+      const clock: Clock.Clock = {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        currentTimeMillis: Effect.sync(() => at),
+        currentTimeMillisUnsafe: () => at,
+        sleep: (duration) => source.sleep(duration),
+      };
+      let delay = 0;
+      const access = pipelineAccess((url) => {
+        at += delay;
+        return trackedKeyOptions[customFetch](url);
+      });
+      const handle = gatewayHandler(
+        access,
+        undefined,
+        pipelineReader(db, host),
+      );
+      const send = Effect.fnUntraced(function* (name: string, args: unknown) {
+        const input = { name, arguments: args };
+        const rpc = path === "mcp" && name === "apply_project_config";
+        const body = yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(
+          rpc
+            ? { jsonrpc: "2.0", id: 1, method: "tools/call", params: input }
+            : input,
+        );
+        const request = projectRequest(body, owner);
+        return yield* handle(
+          rpc
+            ? new Request(origin + "/p/mcp", {
+                method: "POST",
+                headers: request.headers,
+                body,
+              })
+            : request,
+          env,
+        ).pipe(Effect.provideService(Clock.Clock, clock));
+      });
+      const plan = yield* send("plan_project_config", {
+        expected: 0,
+        guidance: "Review",
+        warningHours: 3,
+      });
+      expect(plan.status).toBe(200);
+      const { apply } = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({ apply: Schema.Unknown }),
+      )(yield* Effect.promise(() => plan.json()));
+      const before = new Map(values);
+      delay = 60_000;
+      expect((yield* send("apply_project_config", apply)).status).toBe(403);
+      expect(values).toEqual(before);
+      at = now * 1000;
+      delay = 59_999;
+      expect((yield* send("apply_project_config", apply)).status).toBe(200);
+      expect(values).not.toEqual(before);
+    }).pipe(Effect.scoped, Effect.runPromise),
 );

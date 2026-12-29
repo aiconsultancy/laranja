@@ -1,4 +1,4 @@
-import { Effect, Fiber } from "effect";
+import { Clock, Effect, Fiber } from "effect";
 import { customFetch, type RemoteJWKSetOptions } from "jose";
 
 import { verifier } from "../../src/hosts/access.ts";
@@ -30,11 +30,28 @@ export function pipelineAccess(
           );
           // Close the signal scope first, then join the verification in the
           // outer scope. Never report cancellation with a key read in flight.
+          const began = yield* Clock.currentTimeMillis;
           const verifying = yield* Effect.forkIn(
             verify(raw, request, onVerifiedTime).pipe(Effect.uninterruptible),
             pending,
           );
-          return yield* Fiber.join(verifying);
+          const actor = yield* Fiber.join(verifying);
+          const now = yield* Clock.currentTimeMillis;
+          if (
+            !Number.isSafeInteger(began) ||
+            !Number.isSafeInteger(now) ||
+            now < began ||
+            !actor.sessionActiveAt(began) ||
+            !actor.sessionActiveAt(now) ||
+            request.signal.aborted
+          )
+            return yield* Effect.fail(
+              new Response(null, {
+                status: 403,
+                headers: { "Cache-Control": "no-store" },
+              }),
+            );
+          return actor;
         }),
       ),
     );

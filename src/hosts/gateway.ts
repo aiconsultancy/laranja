@@ -90,7 +90,7 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
-import { PipelineHandoff, type ProjectSession } from "./project-operations.ts";
+import { PipelineHandoff } from "./project-operations.ts";
 import {
   type PipelineReader,
   withPipeline,
@@ -688,7 +688,7 @@ export function gatewayHandler(
     env: Bindings,
     actor: Actor,
     environment: ConnectedEnvironment,
-    project: ProjectSession | undefined,
+    { project, current }: ReturnType<typeof withPipeline>,
   ) =>
     mcp(
       request,
@@ -723,7 +723,7 @@ export function gatewayHandler(
         ? undefined
         : { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
       actor.changeScope ? project : undefined,
-      Boolean(preview),
+      current,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -902,7 +902,7 @@ export function gatewayHandler(
     if (path === "/p/import")
       return yield* importRequest(request, env, canPublish(actor));
     if (projectPaths.includes(path)) {
-      const { project, deliver } = withPipeline(
+      const local = withPipeline(
         session(env, request, actor, environment),
         preview,
         request,
@@ -910,9 +910,9 @@ export function gatewayHandler(
       );
       const response =
         path === "/p/mcp"
-          ? mcpRequest(request, env, actor, environment, project)
-          : projectRoute(path, request, project);
-      return yield* deliver(response);
+          ? mcpRequest(request, env, actor, environment, local)
+          : projectRoute(path, request, local.project, local.current);
+      return yield* local.deliver(response);
     }
     if (path === "/p/" && request.method === "POST")
       return yield* submitSite(request, env, actor, environment);

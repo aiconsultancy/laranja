@@ -87,7 +87,9 @@ export function beforeDispatch<A, E, R>(
   );
 }
 
-export const projectAccess = Effect.fnUntraced(function* <A>(
+export const projectAccess = Effect.fnUntraced(function* <
+  A extends { readonly sessionActiveAt: (time: number) => boolean },
+>(
   request: Request,
   enabled: boolean,
   currentPolicy: () => string,
@@ -109,6 +111,9 @@ export const projectAccess = Effect.fnUntraced(function* <A>(
     true,
     verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
   );
+  const now = verification.clock.currentTimeMillisUnsafe();
+  if (!verification.validAt(actor.sessionActiveAt, now, now))
+    return yield* Effect.fail(error(403));
   return { actor, access: { ...original, verification } };
 });
 
@@ -123,4 +128,19 @@ export function releaseUnread(request: Request) {
       catch: () => error(403),
     }).pipe(Effect.ignore);
   });
+}
+
+export function checkedInput<A>(
+  request: Request,
+  current: (() => boolean) | undefined,
+  input: Effect.Effect<A, Response>,
+) {
+  if (!current) return input;
+  return beforeDispatch(request, true, input).pipe(
+    Effect.flatMap((value) =>
+      current() && !request.signal.aborted
+        ? Effect.succeed(value)
+        : Effect.fail(error(403)),
+    ),
+  );
 }

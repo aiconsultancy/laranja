@@ -50,6 +50,7 @@ export function pipelineReader(
     let allowed = () => true;
     const permitted = () =>
       authorized() &&
+      (host.sessionCurrent?.() ?? true) &&
       request.headers.get("Cf-Access-Jwt-Assertion") === token &&
       !request.signal.aborted &&
       Option.exists(policy(currentPolicy()), (live) =>

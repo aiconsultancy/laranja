@@ -9,7 +9,7 @@ import {
   settingsError,
 } from "./dashboard.ts";
 import type { ProductionRelease } from "./environment-contract.ts";
-import { beforeDispatch, commandBody, form } from "./gateway-input.ts";
+import { checkedInput, commandBody, form } from "./gateway-input.ts";
 import { ManagedTestHistory } from "./managed-run-contract.ts";
 import { observation } from "./observation.ts";
 import {
@@ -175,6 +175,7 @@ export function withPipeline(
     }
   };
   return {
+    current: preview && verification ? unchanged : undefined,
     project: preview ? { ...base, pipeline } : base,
     deliver: <E>(response: Effect.Effect<Response, E>) =>
       Effect.mapBoth(response, {
@@ -364,6 +365,7 @@ export const projectRoute = Effect.fn("project.route")(function* (
   path: string,
   request: Request,
   session: DashboardSession,
+  current: (() => boolean) | undefined,
 ) {
   if (!session.actor.changeScope) return error(404);
   if (path === outcomePath) return yield* outcome(request, session);
@@ -390,9 +392,9 @@ export const projectRoute = Effect.fn("project.route")(function* (
       "/p/changes?changeId=" + encodeURIComponent(page.cursor.changeId),
     );
   }
-  const body = yield* beforeDispatch(
+  const body = yield* checkedInput(
     request,
-    Boolean(session.pipeline),
+    current,
     commandBody(request, 16384),
   );
   const params = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
