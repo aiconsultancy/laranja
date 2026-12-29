@@ -14,7 +14,7 @@ import { database, open } from "./managed-run-fixture.ts";
 
 const head = "e".repeat(40);
 const source = { ...pin.source, ref: "refs/heads/main" };
-const integrated = {
+const integrate = (head: string) => ({
   ...setup,
   registration: {
     pin: { ...pin, source, revision: head },
@@ -22,7 +22,8 @@ const integrated = {
   },
   catalog: { ...setup.catalog, head },
   discovery: { ...setup.discovery, head },
-};
+});
+const integrated = integrate(head);
 const pair = { preview: setup, integrated };
 type Host = Parameters<typeof planIntegratedTest>[0];
 const read: Host["read"] = (input) => trees()(input);
@@ -31,9 +32,13 @@ const host: Host = {
   read,
   authorized: () => true,
 };
-const plan = (files: typeof web) =>
+const plan = (files: typeof web, revision = head) =>
   planIntegratedTest({
     ...host,
+    current: Effect.succeed({
+      preview: setup,
+      integrated: integrate(revision),
+    }),
     read: (input) =>
       trees(input.source.ref === source.ref ? files : web)(input),
   });
@@ -42,15 +47,18 @@ test("replan only services whose selected test inputs changed at integration", (
   Effect.gen(function* () {
     const original = yield* plan(web);
     expect(original.status).toBe("matching-inputs");
-    expect(yield* plan({ ...web, "apps/other/task": script })).toEqual(
-      original,
-    );
-    for (const path of [
+    expect(
+      yield* plan({ ...web, "apps/other/task": script }, "1".repeat(40)),
+    ).toMatchObject({ status: "matching-inputs" });
+    for (const [index, path] of [
       "apps/web/test.ts",
       "shared/styles/base.css",
       "bun.lock",
-    ]) {
-      const changed = yield* plan({ ...web, [path]: script });
+    ].entries()) {
+      const changed = yield* plan(
+        { ...web, [path]: script },
+        String(index + 2).repeat(40),
+      );
       expect(changed).toMatchObject({
         status: "replan",
         reason: "changed-inputs",
@@ -195,10 +203,11 @@ test.each(["passed", "failed"] as const)(
         test: { required: true, approved: [{ command: "unit", report: null }] },
       };
       const preview = { ...setup, catalog: { ...setup.catalog, ...exit } };
-      const next = {
-        ...integrated,
-        catalog: { ...integrated.catalog, ...exit },
+      const merge = (revision: string) => {
+        const candidate = integrate(revision);
+        return { ...candidate, catalog: { ...candidate.catalog, ...exit } };
       };
+      const lockChange = "f".repeat(40);
       const db = yield* open(yield* database);
       const writer = {
         current: Effect.succeed(preview),
@@ -219,17 +228,31 @@ test.each(["passed", "failed"] as const)(
         },
       });
       const sameSetup = Schema.toEquivalence(ManagedTestSetup);
-      const approved =
-        yield* Schema.decodeUnknownEffect(ManagedTestSetup)(next);
+      const decode = Schema.decodeUnknownEffect(ManagedTestSetup);
+      const unchanged = yield* decode(merge(head));
+      const rebuilt = yield* decode(merge(lockChange));
+      const sourceRead: Host["read"] = (input) =>
+        trees(
+          input.source.repositoryId === pin.source.repositoryId &&
+            input.revision === lockChange
+            ? { ...web, "bun.lock": script }
+            : web,
+        )(input);
       const original = yield* Schema.decodeEffect(ManagedTestSetup)(preview);
       for (const expected of ["reused", "reserved", "waiting"] as const) {
         const changed = expected !== "reused";
-        const files = changed ? { ...web, "bun.lock": script } : web;
-        const sourceRead: Host["read"] = (input) =>
-          trees(input.source.ref === source.ref ? files : web)(input);
+        const approved = changed ? rebuilt : unchanged;
+        const next = merge(changed ? lockChange : head);
+        let livePreview = original;
+        let liveMapping = { from: original, to: approved };
         let previewAllowed = true;
         let mapped = true;
-        const currentPair = () => previewAllowed && mapped;
+        const currentPair = () =>
+          previewAllowed &&
+          mapped &&
+          sameSetup(livePreview, original) &&
+          sameSetup(liveMapping.from, original) &&
+          sameSetup(liveMapping.to, approved);
         const selection = yield* planIntegratedTest({
           authorized: (pair) =>
             currentPair() &&
@@ -261,6 +284,18 @@ test.each(["passed", "failed"] as const)(
         mapped = false;
         expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
         mapped = true;
+        livePreview = yield* decode({
+          ...preview,
+          registration: {
+            ...preview.registration,
+            pin: { ...pin, generation: 2 },
+          },
+        });
+        expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
+        livePreview = original;
+        liveMapping = { from: original, to: changed ? unchanged : rebuilt };
+        expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
+        liveMapping = { from: original, to: approved };
         if (!changed) {
           const missing = yield* open(yield* database);
           expect((yield* Effect.flip(reserve(next, missing))).phase).toBe(
