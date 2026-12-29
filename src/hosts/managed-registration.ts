@@ -2,15 +2,23 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { Clock, Effect, Schema } from "effect";
 
-import { PlanError } from "../preview-plan/index.ts";
+import { ChangeScope, PlanError } from "../preview-plan/index.ts";
 import { Registration } from "../release/index.ts";
 import { planIntegratedTest } from "./managed-integration.ts";
 import { ManagedTestSetup } from "./managed-results.ts";
 import { ManagedRun, readManagedTestHistory } from "./managed-runs.ts";
+import { Origin } from "./release-origin.ts";
 
 // Private input from the operator, never from the proposed Change. The
 // preview ticket pins the tested bytes while candidateHead pins integration.
 export const ManagedRegistrationCheck = Schema.Struct({
+  destination: Schema.Struct({
+    origin: Origin,
+    installationId: ManagedTestSetup.fields.installationId,
+    serviceId: ManagedTestSetup.fields.serviceId,
+    scope: ChangeScope,
+    environment: Schema.Literal("production"),
+  }),
   preview: ManagedTestSetup,
   integrated: ManagedTestSetup,
   registration: Registration,
@@ -24,10 +32,14 @@ const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
 const conflict = () => PlanError.make({ phase: "mismatch" });
 const denied = () => PlanError.make({ phase: "grant" });
 
-function matches({ preview, integrated, registration }: Selected) {
+const sameScope = Schema.toEquivalence(ChangeScope);
+function matches({ destination, preview, integrated, registration }: Selected) {
   const { receipt, candidateHead } = registration;
   const { pin } = preview.registration;
   return (
+    destination.installationId === preview.installationId &&
+    destination.serviceId === preview.serviceId &&
+    sameScope(destination.scope, pin.scope) &&
     receipt.changeId === pin.changeId &&
     receipt.version === pin.version &&
     receipt.proposalDigest === pin.proposalDigest &&
@@ -57,7 +69,17 @@ export const checkManagedRegistration = Effect.fn("managed.registration")(
       ),
     );
     const selected = yield* current;
-    const { preview, integrated, registration, run } = selected;
+    const { destination, preview, integrated, registration, run } = selected;
+    const requireReader = Effect.try({
+      try: () => {
+        if (
+          db.isTransaction !== false ||
+          db.prepare("PRAGMA query_only").get()?.["query_only"] !== 1
+        )
+          throw new Error("expected an idle query-only connection");
+      },
+      catch: () => PlanError.make({ phase: "store" }),
+    });
     const clock = yield* Clock.Clock;
     let last = 0;
     let valid = true;
@@ -78,6 +100,7 @@ export const checkManagedRegistration = Effect.fn("managed.registration")(
     };
     if (!allowed()) return yield* denied();
     if (!matches(selected)) return yield* conflict();
+    yield* requireReader;
     const reader = host.history;
     const read: Reader["read"] = (input) =>
       Effect.suspend(() =>
@@ -97,6 +120,7 @@ export const checkManagedRegistration = Effect.fn("managed.registration")(
       });
       if (plan.status === "held" || !sameKey(plan.next, run.key))
         return yield* conflict();
+      yield* requireReader;
       const history = yield* readManagedTestHistory(db, {
         current: Effect.succeed(integrated),
         read,
@@ -136,7 +160,8 @@ export const checkManagedRegistration = Effect.fn("managed.registration")(
       if (history.test.status !== "passed" || history.test.runId !== run.id)
         return yield* PlanError.make({ phase: "evidence" });
       if (!same(selected, yield* current)) return yield* conflict();
-      return { advisory: true, registration, history } as const;
+      yield* requireReader;
+      return { advisory: true, destination, registration, history } as const;
     });
     const checked = yield* Effect.result(verify);
     const permitted = yield* Effect.try({

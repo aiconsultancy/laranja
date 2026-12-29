@@ -11,6 +11,8 @@ import {
 import {
   ManagedJUnitEvidence,
   ManagedRun,
+  ManagedRetry,
+  retryManagedTest,
   finishManagedJUnit,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
@@ -39,6 +41,7 @@ const unchanged = trees();
 const rehearsal = Effect.fnUntraced(function* (
   result: "passed" | "failed" | "pending",
   changed = false,
+  retry = false,
 ) {
   const head = changed ? changedHead : original;
   const integrated = integration(head);
@@ -58,7 +61,28 @@ const rehearsal = Effect.fnUntraced(function* (
   };
   const entry = yield* reserveManagedTest(writer, writerHost);
   if (entry.status !== "reserved") return yield* Effect.die("Missing test");
-  const { run } = entry;
+  let { run } = entry;
+  let timeout: typeof ManagedRetry.Type | undefined;
+  const verifiedTimeout: NonNullable<Host["history"]["verifiedTimeout"]> = (
+    _,
+    evidence,
+  ) => !!timeout && Schema.toEquivalence(ManagedRetry)(timeout, evidence);
+  if (retry) {
+    timeout = yield* Schema.decodeEffect(ManagedRetry)({
+      run,
+      execution,
+      operator: "user:supervisor",
+      reason: "timeout",
+      worker: "stopped",
+      durationMs: 30000,
+      digest: "c".repeat(64),
+    });
+    run = (yield* retryManagedTest(
+      writer,
+      { ...writerHost, verifiedTimeout, authorizedRetry: () => true },
+      timeout,
+    )).run;
+  }
   if (result !== "pending") {
     const bytes = readFileSync(
       new URL(
@@ -80,11 +104,15 @@ const rehearsal = Effect.fnUntraced(function* (
       path: check.report,
       digest: hash(bytes),
     });
-    yield* finishManagedJUnit(writer, writerHost, {
-      exit,
-      path: check.report,
-      bytes,
-    });
+    yield* finishManagedJUnit(
+      writer,
+      { ...writerHost, verifiedTimeout },
+      {
+        exit,
+        path: check.report,
+        bytes,
+      },
+    );
   }
   const now = yield* Clock.currentTimeMillis;
   const receipt = {
@@ -103,18 +131,34 @@ const rehearsal = Effect.fnUntraced(function* (
     generation: 1,
     receipt,
   };
-  const selected = { preview: setup, integrated, run, registration };
+  const destination = {
+    origin: "https://example.com",
+    environment: "production",
+    scope: pin.scope,
+    installationId: setup.installationId,
+    serviceId: setup.serviceId,
+  };
+  const selected = {
+    destination,
+    preview: setup,
+    integrated,
+    run,
+    registration,
+  };
   const db = yield* open(path);
   db.exec("PRAGMA query_only=ON");
   const history: Host["history"] = {
     read,
     verifiedJUnit: writerHost.verifiedJUnit,
+    verifiedTimeout,
     eligible: (_, check) => check.action === "reuse" && sameRun(run, check.run),
     authorizedHistory: (_, key) => key?.fingerprint === run.key.fingerprint,
     confirmedHistory: (_, _key, chain) =>
       !!chain.run &&
       sameRun(run, chain.run) &&
-      chain.previous === null &&
+      (timeout
+        ? !!chain.previous && sameRun(timeout.run, chain.previous)
+        : chain.previous === null) &&
       chain.result?.result === result &&
       chain.result.durationMs === 507,
   };
@@ -129,7 +173,7 @@ const rehearsal = Effect.fnUntraced(function* (
   };
   const verify = (patch: Partial<Host> = {}) =>
     checkManagedRegistration(db, { ...host, ...patch });
-  return { verify, selected, host, history, registration, receipt, run };
+  return { verify, selected, host, history, registration, receipt, run, db };
 });
 
 test.each([false, true])(
@@ -280,3 +324,93 @@ test.each(["history", "attempt", "operator", "expired", "rewind"] as const)(
       expect(reads).toBe(2);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("the approved destination and original timeout proof travel with the passing replacement", () =>
+  Effect.gen(function* () {
+    const { verify, selected, history, db } = yield* rehearsal(
+      "passed",
+      false,
+      true,
+    );
+    const checked = yield* verify();
+    expect<unknown>(checked.destination).toEqual(selected.destination);
+    expect(checked.history.test).toMatchObject({
+      status: "passed",
+      previous: { reason: "timeout" },
+    });
+    expect(
+      (yield* Effect.flip(
+        verify({ history: { ...history, verifiedTimeout: () => false } }),
+      )).phase,
+    ).toBe("grant");
+    const redirected = {
+      ...selected,
+      destination: {
+        ...selected.destination,
+        origin: "https://other.example.com",
+      },
+    };
+    expect(
+      (yield* Effect.flip(verify({ current: Effect.succeed(redirected) })))
+        .phase,
+    ).toBe("grant");
+    let calls = 0;
+    expect(
+      (yield* Effect.flip(
+        verify({
+          current: Effect.sync(() => (++calls === 1 ? selected : redirected)),
+        }),
+      )).phase,
+    ).toBe("mismatch");
+    db.exec("PRAGMA query_only=OFF");
+    expect((yield* Effect.flip(verify())).phase).toBe("store");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an over-permissive host cannot replace receipt fields, run or service", () =>
+  Effect.gen(function* () {
+    const { verify, selected, registration, receipt, run, history } =
+      yield* rehearsal("passed");
+    const permissive = (patch: unknown) =>
+      verify({
+        current: Effect.succeed(patch),
+        authorized: () => true,
+        history: {
+          ...history,
+          authorizedHistory: () => true,
+          confirmedHistory: () => true,
+          eligible: () => true,
+          verifiedJUnit: () => true,
+        },
+      });
+    for (const patch of [
+      ...[
+        { serviceId: "other" },
+        { installationId: "other" },
+        { scope: { ...pin.scope, projectId: "other" } },
+      ].map((fields) => ({
+        destination: { ...selected.destination, ...fields },
+      })),
+      { registration: { ...registration, candidateHead: pin.revision } },
+      ...[
+        { head: original },
+        { changeId: "other" },
+        { version: 2 },
+        { root: "." },
+        { proposalDigest: "a".repeat(64) },
+      ].map((fields) => ({
+        registration: { ...registration, receipt: { ...receipt, ...fields } },
+      })),
+    ]) {
+      expect(
+        (yield* Effect.flip(permissive({ ...selected, ...patch }))).phase,
+      ).toBe("mismatch");
+    }
+    expect(
+      (yield* Effect.flip(
+        permissive({
+          ...selected,
+          run: { ...run, id: "12345678-1234-4123-a123-123456789012" },
+        }),
+      )).phase,
+    ).toBe("grant");
+  }).pipe(Effect.scoped, Effect.runPromise));

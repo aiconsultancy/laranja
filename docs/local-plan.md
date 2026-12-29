@@ -152,7 +152,7 @@ Run `bun test tests/managed-registration.test.ts`. On a private query-only conne
 
 Supply the complete selection from an independent operator record. Check current permission and the exact record in `authorized`, including both setups, the merge mapping, run, ticket, retained digest, expiry, destination and current release generation. Keep the clock, grants, records, immutable trees, proof and store under the same operator fence through handoff. Supply the trusted history callbacks described below and authorise each source read separately. Never trust a proposed registration or job report on its own.
 
-The returned registration is a private advisory result. The independent verifier must still check [the integrated static files and serving preview](automatic-previews.md), recheck permission, selection and expiry, and submit the exact registration through the existing release contract. No evidence is written here. Promotion requires a separate decision.
+Enable `PRAGMA query_only=ON` before lookup and keep that connection private. The result carries the approved production origin, installation, service and project scope alongside the exact registration. Keep both together as a private advisory result. Send only to that independently approved origin using its scoped verifier. The independent verifier must still check [the integrated static files and serving preview](automatic-previews.md), recheck permission, selection and expiry, and submit the exact registration through the existing release contract. No evidence is written here. Promotion requires a separate decision.
 
 ## Coordinate matching test jobs offline
 
