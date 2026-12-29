@@ -590,7 +590,11 @@ type HistoryHost = Host & {
   readonly authorizedHistory: (
     setup: typeof ManagedTestSetup.Type,
     key: Run["key"] | null,
-    history?: {
+  ) => boolean;
+  readonly confirmedHistory: (
+    setup: typeof ManagedTestSetup.Type,
+    key: Run["key"],
+    history: {
       readonly run: Run | null;
       readonly previous: Run | null;
     },
@@ -675,20 +679,21 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     const snapshot = (entry: typeof Stored.Type | undefined) =>
       entry && encode(entry);
     const bytes = snapshot(row);
-    if (row) {
-      const checked = inspectReservation(host, setup, report, row);
-      if (!checked || checked === "unverified") return checked;
-    }
+    const checked = row ? inspectReservation(host, setup, report, row) : true;
+    if (!checked || host.authorizedHistory(setup, key) !== true) return null;
+    // Even an evidence error discloses a stored result. Require independent
+    // confirmation of the entire chain, including a missing row, first.
     if (
-      host.authorizedHistory(setup, key, {
+      host.confirmedHistory(setup, key, {
         run: row?.run ?? null,
         previous: row?.retry?.run ?? null,
       }) !== true
     )
       return null;
-    // A competing finish or replacement invalidates the sampled attempt.
     const latest = read(db, key);
+    if (host.authorizedHistory(setup, key) !== true) return null;
     if (snapshot(row) !== bytes || snapshot(latest) !== bytes) return "changed";
+    if (checked === "unverified") return checked;
     return history(
       latest
         ? projectAttempt(pin, required, latest)

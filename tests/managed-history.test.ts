@@ -40,6 +40,7 @@ const host: Reader & Parameters<typeof finishManagedJUnit>[1] = {
   current: Effect.succeed(setup),
   read: trees(),
   authorizedHistory: () => true,
+  confirmedHistory: () => true,
   eligible: () => true,
   verifiedJUnit: () => false,
 };
@@ -103,14 +104,14 @@ test.each([0, 1] as const)(
         eligible: (_, check) =>
           (check.action === "wait" || check.action === "reuse") &&
           sameRun(check.run, run),
-        authorizedHistory: (setup, key, recorded) =>
+        authorizedHistory: (setup, key) =>
           sameSetup(setup, approved) &&
-          key?.fingerprint === run.key.fingerprint &&
-          (!recorded ||
-            (!!recorded.run &&
-              sameRun(recorded.run, run) &&
-              !!recorded.previous &&
-              sameRun(recorded.previous, timeout.run))),
+          key?.fingerprint === run.key.fingerprint,
+        confirmedHistory: (_, _key, recorded) =>
+          !!recorded.run &&
+          sameRun(recorded.run, run) &&
+          !!recorded.previous &&
+          sameRun(recorded.previous, timeout.run),
         verifiedTimeout: (_, receipt) =>
           Schema.toEquivalence(ManagedRetry)(timeout, receipt),
       } satisfies Reader;
@@ -225,12 +226,30 @@ test.each([0, 1] as const)(
         "UPDATE managed_tests SET entry=json_remove(entry, '$.junitPath', '$.junitDigest')",
       );
       expect((yield* Effect.flip(read({}))).phase).toBe("evidence");
+      active = true;
+      expect(
+        (yield* Effect.flip(
+          read({
+            authorizedHistory: () => active,
+            verifiedTimeout: () => {
+              active = false;
+              return true;
+            },
+          }),
+        )).phase,
+      ).toBe("grant");
+      expect(active).toBe(false);
+      expect(
+        (yield* Effect.flip(read({ confirmedHistory: () => false }))).phase,
+      ).toBe("grant");
       writer.exec("UPDATE managed_tests SET entry=(SELECT entry FROM saved)");
       // A replacement stripped of its timeout is a valid legacy shape,
       // but independent records cannot confirm that shorter chain.
       writer.exec(
         "UPDATE managed_tests SET entry=json_remove(entry, '$.retry')",
       );
+      expect((yield* Effect.flip(read({}))).phase).toBe("grant");
+      writer.exec("DELETE FROM managed_tests");
       expect((yield* Effect.flip(read({}))).phase).toBe("grant");
     }).pipe(Effect.scoped, Effect.runPromise),
 );
@@ -296,8 +315,8 @@ test("an independently pinned fingerprint detects drift and concurrent reservati
     const compete = Effect.runSyncWith(yield* Effect.context<never>());
     const race = readManagedTestHistory(db, {
       ...host,
-      authorizedHistory: (_, _key, history) => {
-        if (history && !history.run)
+      confirmedHistory: (_, _key, history) => {
+        if (!history.run)
           expect(compete(reserveManagedTest(other, host)).status).toBe(
             "reserved",
           );
@@ -305,6 +324,15 @@ test("an independently pinned fingerprint detects drift and concurrent reservati
       },
     });
     expect((yield* Effect.flip(race)).phase).toBe("changed");
+    const refused = readManagedTestHistory(db, {
+      ...host,
+      confirmedHistory: () => {
+        other.exec("DELETE FROM managed_tests");
+        return false;
+      },
+    });
+    expect((yield* Effect.flip(refused)).phase).toBe("grant");
+    expect((yield* reserveManagedTest(other, host)).status).toBe("reserved");
     const confirmed = yield* reserveManagedTest(other, host);
     if (confirmed.status !== "waiting") return yield* Effect.die("Missing job");
     const drift = readManagedTestHistory(db, {
