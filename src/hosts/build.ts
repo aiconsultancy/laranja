@@ -153,13 +153,15 @@ export function withBuildLock<A>(
   dir: string,
   index: string,
   operation: Effect.Effect<A, PlanError>,
+  directory: "create" | "existing" = "create",
 ) {
   const lock = index + ".lock";
 
   return Effect.acquireUseRelease(
     Effect.try({
       try: () => {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        if (directory === "create")
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
         const stat = lstatSync(dir);
         if (
           !stat.isDirectory() ||

@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -45,12 +51,17 @@ import {
   comparePlatformStamp,
   PlatformStampRecord,
 } from "../src/hosts/platform-stamp.ts";
+import { planRecovery, verifyRecovery } from "../src/hosts/recovery-pair.ts";
 import { CandidatePin, type SourceAlias } from "../src/preview-plan/index.ts";
 import { EvidenceId } from "../src/release/index.ts";
 import {
   compareInstallationSuccessor,
   InstalledBaseline,
 } from "../tools/compare-installation-successor.ts";
+import {
+  comparePlatformRecovery,
+  PlatformRecoveryRecord,
+} from "../tools/compare-platform-recovery.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
 import { setup } from "./installation-roles-fixture.ts";
 import {
@@ -63,6 +74,7 @@ import {
 } from "./integrated-stamp-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
 import { retireProvisioner } from "./provisioning-retirement-fixture.ts";
+import { archive, platformArchive } from "./recovery-pair-fixture.ts";
 import { fixture, owner, policy, sign } from "./site-fixture.ts";
 
 type Has<K extends string, T extends Brand.Brand<K>> = T;
@@ -905,4 +917,98 @@ test("bind a completed platform stamp to the claimed installation and the predec
     writeFileSync(cli, "damaged", { flag: "wx", mode: 0o500 });
     yield* denied(compare());
     expect(readReady(db)).toEqual(prior);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the recovery archive needs both exact profiles for the stamped platform pair", () =>
+  Effect.gen(function* () {
+    const { host, record, data, now } = yield* captureFor(registered);
+    const { pair } = record.main.inputs;
+    ok(pair);
+    const { directory, coordinator, recovery } = yield* platformArchive(
+      host.directory,
+      pair,
+    );
+    const platform = record.approved;
+    const retained = PlatformRecoveryRecord.make({ platform, ...recovery });
+    const roundtrip = yield* Schema.encodeEffect(PlatformRecoveryRecord)(
+      retained,
+    );
+    expect(roundtrip).toEqual(retained);
+    const compare = (
+      pin: unknown = retained,
+      reports: unknown = data,
+      index = host.directory,
+      root = directory,
+    ) =>
+      comparePlatformRecovery(
+        root,
+        pin,
+        record,
+        reports,
+        DateTime.makeUnsafe(now),
+      ).pipe(
+        Effect.provideService(IntegratedMain, { ...host, directory: index }),
+      );
+    const refused = Effect.fnUntraced(function* (
+      probe: ReturnType<typeof compare>,
+    ) {
+      expect((yield* Effect.flip(probe)).phase).toBe("evidence");
+    });
+    const result = yield* compare();
+    expect(result.recovery).toEqual({
+      approval: recovery.approval,
+      coordinatorDigest: coordinator.manifest.moduleDigest,
+    });
+    expect(yield* encode(result)).not.toContain(directory);
+    expect(yield* encode(result)).not.toContain(platform.installation.account);
+    const { plan } = recovery;
+    const manifest = {
+      ...plan.coordinator.manifest,
+      moduleDigest: sha("different"),
+    };
+    const target = { ...platform.target, scope: "studio/other/production" };
+    for (const kind of ["alternate", "reformatted"] as const) {
+      const other = yield* platformArchive(host.directory, pair, kind);
+      const pin = { platform, ...other.recovery };
+      yield* refused(compare(pin, data, host.directory, other.directory));
+    }
+    for (const patch of [
+      { plan: { ...plan, coordinator: { ...plan.coordinator, manifest } } },
+      { platform: { ...platform, target } },
+      { platform: { ...platform, approval: sha("other") } },
+      { approval: sha("other") },
+      { plan: { ...retained.plan, version: 2 } },
+      { unexpected: true },
+    ])
+      yield* refused(compare({ ...retained, ...patch }));
+    yield* refused(compare(retained, { ...data, report: null }));
+    const missing = join(host.directory, "missing");
+    const locked = join(host.directory, pair.fingerprint + ".json.lock");
+    for (const index of [missing, join(directory, "pilot")])
+      yield* refused(compare(retained, data, index));
+    expect(readdirSync(host.directory)).not.toContain("missing");
+    mkdirSync(missing, { mode: 0o700 });
+    yield* refused(compare(retained, data, missing));
+    mkdirSync(locked);
+    yield* refused(compare());
+    rmSync(locked, { recursive: true });
+    expect(yield* compare()).toEqual(result);
+    // A valid but different CLI can pass the generic recovery verifier.
+    const other = archive(directory, "coordinator", {
+      head: pair.head,
+      cli: Buffer.alloc(64, 1),
+    });
+    const changed = yield* planRecovery(
+      directory,
+      pair.head,
+      pair.fingerprint,
+      other.manifest.fingerprint,
+    );
+    yield* verifyRecovery(directory, changed.approval);
+    yield* refused(compare({ platform, ...changed }));
+    archive(directory, "coordinator", { head: pair.head });
+    expect(yield* compare()).toEqual(result);
+    rmSync(coordinator.workerPath);
+    yield* verifyRecovery(directory, recovery.approval, "pilot-only");
+    yield* refused(compare());
   }).pipe(Effect.scoped, Effect.runPromise));
