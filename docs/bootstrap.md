@@ -152,3 +152,5 @@ If setup stops, inspect the provider state and retry the same verified checkout 
 Before publishing the first pin, rehearse a clean install in an isolated account, interrupt and resume provisioning, race two owner claims, reject an unauthorised visitor, repeat a completed install without mutation, then upgrade and recover with the dashboard unreachable. Record the observed release, identity checks and audit trail.
 
 For an existing Linux systemd runner, see [Install runner updates](runner-updates.md).
+
+After the first owner claim, [rehearse second approver enrolment](approver-enrolment.md).

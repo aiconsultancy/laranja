@@ -1,0 +1,245 @@
+import { Clock, Effect, Option, Schema } from "effect";
+import { decodeJwt } from "jose";
+
+import { Policy, Principal } from "../../src/hosts/access.ts";
+import {
+  firstOwnerStatus,
+  invitationSubmissionFailure,
+  InvitationTime,
+  OwnerControl,
+  OwnerRecord,
+  OwnerReservation,
+} from "../../src/hosts/first-owner.ts";
+import { InstallationPlan } from "../../src/hosts/installation.ts";
+import { deny } from "./authority.ts";
+import { Scope } from "./environment.ts";
+import { authenticatedActor } from "./identity.ts";
+import { Authority } from "./journal.ts";
+import { active, Expiry, Rules } from "./permissions.ts";
+
+const strict = { onExcessProperty: "error" } as const;
+const seconds = Schema.Int.check(
+  Schema.isBetween({ minimum: 1_000_000_000, maximum: 9_999_999_999 }),
+);
+const policyVersion = Authority.fields.policyVersion;
+export const ApproverNomination = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
+    Schema.brand("ApproverNominationId"),
+  ),
+  owner: OwnerRecord.members[2],
+  scope: Scope,
+  nominee: Principal.check(Schema.isPattern(/^user:/)),
+  openedAt: seconds.pipe(Schema.brand("ApproverNominationTime")),
+  expires: Expiry,
+  policyVersion,
+}).check(
+  Schema.makeFilter(
+    ({ owner, nominee, openedAt, expires }) =>
+      nominee !== owner.reservation.ownerPrincipal &&
+      openedAt > owner.boundAt &&
+      openedAt * 1000 < expires,
+  ),
+);
+
+const signed = Schema.Struct({
+  laranja_enrolment: ApproverNomination.fields.id,
+  auth_time: seconds.pipe(Schema.brand("ApproverSignIn")),
+  iat: seconds,
+  exp: seconds,
+  nbf: Schema.optionalKey(seconds),
+  identity_provider_id: OwnerReservation.fields.provider,
+  aud: Schema.Tuple([Policy.fields.audience]),
+  email_verified: Schema.Literal(true),
+  email: Schema.String.check(Schema.isPattern(/^[^@\s]+@[^@\s]+$/)),
+  common_name: Schema.optionalKey(Schema.Never),
+  service_token_status: Schema.optionalKey(Schema.Never),
+});
+export const EnrolmentReceipt = Schema.Struct({
+  action: Schema.Literal("EnrolApprover"),
+  nomination: ApproverNomination,
+  authenticatedAt: signed.fields.auth_time,
+  recordedAt: seconds.pipe(Schema.brand("ApproverEnrolmentTime")),
+}).check(
+  Schema.makeFilter(
+    ({ nomination, authenticatedAt, recordedAt }) =>
+      nomination.openedAt < authenticatedAt &&
+      authenticatedAt <= recordedAt &&
+      recordedAt < authenticatedAt + 300 &&
+      recordedAt * 1000 < nomination.expires,
+  ),
+);
+
+export const EnrolmentRegistration = Schema.Struct({
+  nomination: ApproverNomination,
+  project: Schema.Struct({ plan: InstallationPlan, scope: Scope }),
+  rules: Rules,
+  policyVersion,
+});
+type Registration = typeof EnrolmentRegistration.Type;
+type Receipt = typeof EnrolmentReceipt.Type;
+
+// Trusted operator only. Fence the registration, actual installation and
+// terminal owner record under the installation lock. Compare them and the
+// empty enrolment slot before calling guard once at synchronous insertion.
+// A missing acknowledgement requires independent operator readback.
+interface EnrolmentHost {
+  readonly current: () => unknown;
+  readonly insertIfCurrent: (
+    expected: Registration,
+    receipt: Receipt,
+    guard: () => boolean,
+  ) => boolean;
+  readonly recorded: () => unknown;
+}
+
+const conflict = () => deny(409);
+const unavailable = () => deny(503);
+const refused = () => deny();
+const sameOwner = Schema.toEquivalence(OwnerReservation);
+const sameReceipt = Schema.toEquivalence(EnrolmentReceipt);
+const makeReceipt = Schema.decodeOption(EnrolmentReceipt, strict);
+const readReceipt = Schema.decodeUnknownOption(EnrolmentReceipt, strict);
+
+function bound({ project, rules, nomination, policyVersion }: Registration) {
+  const { scope, owner, nominee } = nomination;
+  const { reservation } = owner;
+  const { policy } = rules;
+  const target = policy.changeScope;
+  return (
+    target !== undefined &&
+    scope ===
+      [target.organizationId, target.projectId, "production"].join("/") &&
+    scope === project.scope &&
+    scope === rules.scope &&
+    project.plan === reservation.plan &&
+    policyVersion === nomination.policyVersion &&
+    policy.issuer === reservation.issuer &&
+    policy.audience === reservation.audience &&
+    policy.runner !== nominee &&
+    rules.observer !== nominee &&
+    !rules.delegations.some(
+      ({ agent, delegator }) => agent === nominee || delegator === nominee,
+    )
+  );
+}
+
+const confirmation = Effect.fnUntraced(function* (
+  expected: Registration,
+  request: Request,
+) {
+  const control = yield* OwnerControl;
+  const { nomination, rules } = expected;
+  const { owner, nominee } = nomination;
+  const reservation = yield* Schema.decodeEffect(OwnerReservation)(
+    control.reservation,
+    strict,
+  ).pipe(Effect.mapError(unavailable));
+  const origin = "https://" + reservation.target.host;
+  const header = "Cf-Access-Jwt-Assertion";
+  const token = request.headers.get(header);
+  if (
+    !bound(expected) ||
+    !sameOwner(reservation, owner.reservation) ||
+    !token ||
+    request.method !== "POST" ||
+    request.body !== null ||
+    request.url !== origin + "/_enrol-approver" ||
+    request.headers.get("Origin") !== origin ||
+    request.headers.get("Sec-Fetch-Site") !== "same-origin" ||
+    request.headers.get("X-Laranja-Nomination") !== nomination.id
+  )
+    return yield* Effect.fail(refused());
+  const actor = yield* authenticatedActor(
+    rules.policy,
+    new Request(request.url, { headers: { [header]: token } }),
+    control.verify,
+  );
+  // The coordinator's verifier grant excludes production Admins. There
+  // is no release target yet and this operation cannot decide a Change.
+  if (actor.principal !== nominee || !actor.allowed("register"))
+    return yield* Effect.fail(refused());
+  const payload = yield* Effect.try({
+    try: () => decodeJwt(token),
+    catch: refused,
+  });
+  const proof = yield* Schema.decodeUnknownEffect(signed)(payload).pipe(
+    Effect.mapError(refused),
+  );
+  if (
+    proof.laranja_enrolment !== nomination.id ||
+    proof.identity_provider_id !== reservation.provider ||
+    proof.email.toLowerCase() === reservation.target.owner ||
+    proof.auth_time > proof.iat
+  )
+    return yield* Effect.fail(refused());
+  return { proof, actor };
+});
+
+export const enrolApprover = Effect.fn("installation.enrolApprover")(
+  function* (host: EnrolmentHost, request: Request) {
+    const expected = yield* Schema.decodeUnknownEffect(EnrolmentRegistration)(
+      host.current(),
+      strict,
+    ).pipe(Effect.mapError(conflict));
+    const { nomination, rules } = expected;
+    const { proof, actor } = yield* confirmation(expected, request);
+    const time = yield* InvitationTime;
+    const clock = yield* Clock.Clock;
+    // Retain a trusted observation across the asynchronous inventory read.
+    const failure = time.exclusive((advance) =>
+      invitationSubmissionFailure(clock, advance, {
+        start: Math.max(proof.iat, proof.nbf ?? proof.iat),
+        end: proof.exp,
+      }),
+    );
+    if (failure) return yield* Effect.fail(conflict());
+    if ((yield* firstOwnerStatus.pipe(Effect.mapError(conflict))) !== "claimed")
+      return yield* Effect.fail(conflict());
+
+    const receipt = time.exclusive((advance) => {
+      const recordedAt = Math.floor(clock.currentTimeMillisUnsafe() / 1000);
+      const window = {
+        start: recordedAt,
+        end: recordedAt + 1,
+      };
+      const current = () =>
+        !invitationSubmissionFailure(clock, advance, window);
+      // Persist the observation even when a nomination or grant is stale.
+      if (!current()) return;
+      const decoded = makeReceipt({
+        action: "EnrolApprover",
+        nomination,
+        authenticatedAt: proof.auth_time,
+        recordedAt,
+      });
+      // Keep the entire submission second within both grant and session.
+      const last = window.end * 1000 - 1;
+      if (
+        Option.isNone(decoded) ||
+        !actor.sessionActiveAt(recordedAt * 1000) ||
+        !active(rules, nomination.nominee, last) ||
+        last >= nomination.expires
+      )
+        return;
+      let open = true;
+      let passed = false;
+      try {
+        const applied = host.insertIfCurrent(expected, decoded.value, () => {
+          if (!open) return false;
+          open = false;
+          passed = current();
+          return passed;
+        });
+        return applied === true && passed ? decoded.value : undefined;
+      } finally {
+        open = false;
+      }
+    });
+    if (!receipt) return yield* Effect.fail(conflict());
+    const saved = readReceipt(host.recorded());
+    if (!Option.exists(saved, (value) => sameReceipt(value, receipt)))
+      return yield* Effect.fail(unavailable());
+    return receipt;
+  },
+  Effect.catchDefect(() => Effect.fail(unavailable())),
+);
