@@ -705,7 +705,16 @@ const incidentFixture = Effect.gen(function* () {
       }),
     );
   });
-  return { directory, original, history, opening, verified, inspect, snapshot };
+  return {
+    directory,
+    original,
+    history,
+    opening,
+    verified,
+    inspect,
+    snapshot,
+    merge,
+  };
 });
 
 test("one main incident retains its first check, work, owner and healthy production until a reviewed fix", () =>
@@ -870,4 +879,88 @@ test("the archive is checked after the incident evidence lookup", () =>
       }),
     );
     expect(read).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an unrelated green integration needs no stamp lookups to keep the incident visible", () =>
+  Effect.gen(function* () {
+    const { history, opening, inspect } = yield* incidentFixture;
+    const [red, again, unrelated] = history;
+    const unavailable = () => Effect.die("unexpected stamp lookup");
+    const result = yield* inspect(
+      [red, again, unrelated],
+      {},
+      {
+        verifiedBuild: unavailable,
+        verifiedReviews: unavailable,
+      },
+    );
+    expect(result).toMatchObject({
+      status: "open",
+      opening,
+      requiredBase: third,
+    });
+    expect(result).not.toHaveProperty("stamp");
+    for (const target of ["main", "production"]) {
+      let changed = false;
+      const { snapshot } = yield* evidence(history);
+      yield* refused(
+        inspect(
+          history,
+          {
+            current: () =>
+              changed && target === "production" ? null : opening,
+            verified: () =>
+              Effect.sync(() => {
+                changed = true;
+                return { opening, correction: null };
+              }),
+          },
+          {
+            current: () => (changed && target === "main" ? null : snapshot),
+          },
+        ),
+      );
+      expect(changed).toBe(true);
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the next episode starts at the direct child of the preserved correction", () =>
+  Effect.gen(function* () {
+    const { history, opening, verified, inspect, merge } =
+      yield* incidentFixture;
+    const closed = yield* inspect(history, {
+      verified: () => Effect.succeed(verified),
+    });
+    ok(closed.status === "corrected");
+    const child = yield* merge(
+      final,
+      Revision.make("f".repeat(40)),
+      { quality: "failed" },
+      false,
+    );
+    const failed = child.checks[0];
+    ok(failed);
+    const { snapshot } = yield* evidence([child]);
+    const current = () => ({
+      ...snapshot,
+      baseline: final,
+      epoch: closed.stamp.epoch + 1,
+    });
+    yield* refused(inspect([child], {}, { current }));
+    const fresh = { ...opening, receipt: failed.receipt };
+    const result = yield* inspect(
+      [child],
+      {
+        current: () => fresh,
+        verified: () => Effect.succeed({ opening: fresh, correction: null }),
+      },
+      { current },
+    );
+    expect(result).toMatchObject({
+      status: "open",
+      opening: fresh,
+      failure: failed,
+    });
+    expect(closed.opening).toEqual(opening);
+    expect(closed.stamp.history).toBe(verified.correction.history);
   }).pipe(Effect.scoped, Effect.runPromise));

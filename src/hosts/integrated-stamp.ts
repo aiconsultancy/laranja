@@ -191,15 +191,6 @@ const readMain = Effect.gen(function* () {
   const host = yield* IntegratedMain;
   const pin = Option.getOrUndefined(pinOf(host.current()));
   if (!pin) return yield* refused();
-  const { pair, subject } = pin.inputs;
-  if (pair) {
-    const built = yield* Schema.decodeUnknownEffect(VerifiedBuild)(
-      yield* host.verifiedBuild(subject),
-      strict,
-    );
-    if (!sameSubject(subject, built.subject) || !samePair(pair, built.pair))
-      return yield* refused();
-  }
   const history = yield* Schema.decodeUnknownEffect(MainHistory)(
     yield* host.history,
     strict,
@@ -218,6 +209,14 @@ const decide = Effect.fnUntraced(function* ({
   checks,
 }: Effect.Success<typeof readMain>) {
   const { pair, subject } = pin.inputs;
+  if (pair) {
+    const built = yield* Schema.decodeUnknownEffect(VerifiedBuild)(
+      yield* host.verifiedBuild(subject),
+      strict,
+    );
+    if (!sameSubject(subject, built.subject) || !samePair(pair, built.pair))
+      return yield* refused();
+  }
   // A pass on the final revision closes any earlier failure of that job.
   // Keep the first unresolved revision for diagnosis.
   if (incomplete.length || unresolved.length || !pair || !pin.reviews) {
@@ -324,14 +323,13 @@ export const inspectMainIncident = Effect.gen(function* () {
     VerifiedIncident,
   )(yield* host.verified(pin.serviceId, pin.receipt), strict);
   if (!sameFailure(opening, pin)) return yield* refused();
-  const decision = yield* decide(state);
-  if (
-    !Option.exists(openingOf(host.current()), (latest) =>
+  // An unrelated build or review outage must not hide a verified opening.
+  const decision = correction ? yield* decide(state) : undefined;
+  const unchanged = () =>
+    Option.exists(openingOf(host.current()), (latest) =>
       sameFailure(pin, latest),
-    ) ||
-    !current()
-  )
-    return yield* refused();
+    ) && current();
+  if (!unchanged()) return yield* refused();
   const { changeId, version, candidateId, generation, revision } =
     firstFailure.subject.candidate;
   const incident = {
@@ -355,7 +353,7 @@ export const inspectMainIncident = Effect.gen(function* () {
       },
     };
   if (
-    decision.status !== "stamped" ||
+    decision?.status !== "stamped" ||
     correction.serviceId !== opening.serviceId ||
     correction.receipt !== opening.receipt ||
     correction.history !== decision.history ||
