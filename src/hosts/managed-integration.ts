@@ -46,12 +46,13 @@ export const prepareIntegration = Effect.fnUntraced(function* (host: {
     Effect.flatMap((value) => decode(value).pipe(Effect.mapError(changed))),
   );
   const approved = yield* read;
+  const allowed = () => host.authorized(approved) === true;
   const check = Effect.gen(function* () {
-    const allowed = yield* Effect.try({
-      try: () => host.authorized(approved) === true,
+    const granted = yield* Effect.try({
+      try: allowed,
       catch: () => PlanError.make({ phase: "grant" }),
     });
-    if (!allowed) return yield* PlanError.make({ phase: "grant" });
+    if (!granted) return yield* PlanError.make({ phase: "grant" });
   });
   const guarded = <A>(action: Effect.Effect<A, PlanError>) =>
     Effect.gen(function* () {
@@ -71,7 +72,13 @@ export const prepareIntegration = Effect.fnUntraced(function* (host: {
   const preview = yield* plan(approved.preview);
   const integrated = yield* plan(approved.integrated);
   if (!same(approved, yield* guarded(read))) return yield* changed();
-  return { approved, integrated, plan: advice(approved, preview, integrated) };
+  return {
+    check,
+    allowed,
+    previewStatus: preview.status,
+    integrated,
+    plan: advice(approved, preview, integrated),
+  };
 });
 
 type Prepared = Effect.Success<ReturnType<typeof prepareManagedPlan>>;

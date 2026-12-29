@@ -412,11 +412,13 @@ const reserve = Effect.fnUntraced(function* (
   host: Host,
   planned: Needed,
   eligible: Host["eligible"],
+  access: "reuse" | "reserve",
 ) {
   const { setup, report, ...target } = planned;
   const { key } = target;
   const state = yield* store(db, () => {
     let existing = read(db, key);
+    if (access === "reuse" && !existing?.result) return null;
     if (!existing) {
       const run = newRun(key, setup.registration.pin);
       const bytes = encode({ run, result: null });
@@ -444,8 +446,12 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
 ) {
   const planned = yield* prepareReservation(host);
   if (planned.status !== "needed") return planned;
-  return yield* reserve(db, host, planned, (setup, entry) =>
-    host.eligible(setup, entry),
+  return yield* reserve(
+    db,
+    host,
+    planned,
+    (setup, entry) => host.eligible(setup, entry),
+    "reserve",
   );
 });
 
@@ -457,24 +463,40 @@ export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
     host: Parameters<typeof prepareIntegration>[0] &
       Omit<Host, "current" | "read">,
   ) {
-    const { approved, integrated, plan } = yield* prepareIntegration(host);
-    const allowed = () => host.authorized(approved) === true;
-    const check = Effect.gen(function* () {
-      if (!(yield* Effect.try({ try: allowed, catch: denied })))
-        return yield* denied();
-    });
+    const { check, allowed, previewStatus, integrated, plan } =
+      yield* prepareIntegration(host);
     yield* check;
     if (plan.status === "held" || integrated.status !== "needed")
       return { plan, attempt: null };
+    if (previewStatus === "review") {
+      const { advisory, installationId, serviceId, preview, integrated } = plan;
+      return {
+        plan: {
+          advisory,
+          installationId,
+          serviceId,
+          preview,
+          integrated,
+          status: "held",
+          reason: "preview-review",
+        },
+        attempt: null,
+      } as const;
+    }
     const eligible: Host["eligible"] = (setup, entry) =>
-      (plan.status === "replan" || entry.action === "reuse") &&
       sameKey(plan.next, entry.run.key) &&
       allowed() &&
       host.eligible(setup, entry) === true &&
       allowed();
     yield* requireVerifier(host, integrated.report);
     const attempt = yield* Effect.result(
-      reserve(db, host, integrated, eligible),
+      reserve(
+        db,
+        host,
+        integrated,
+        eligible,
+        plan.status === "replan" ? "reserve" : "reuse",
+      ),
     );
     yield* check;
     if (attempt._tag === "Failure") return yield* attempt.failure;

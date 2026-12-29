@@ -193,6 +193,14 @@ test("no test and missing setup cannot turn into matching evidence", () =>
         test: { required: false, approved: [] },
       },
     };
+    const db = yield* open(yield* database);
+    const count = () =>
+      db.prepare("SELECT fingerprint FROM managed_tests").all().length;
+    const operator = {
+      ...host,
+      eligible: () => true,
+      verifiedJUnit: () => true,
+    };
     for (const [next, reason] of [
       [review, "review"],
       [skipped, "skipped"],
@@ -209,8 +217,40 @@ test("no test and missing setup cannot turn into matching evidence", () =>
           current: Effect.succeed({ preview: next, integrated }),
         }),
       ).toMatchObject({ status: "replan", reason: "no-preview-test" });
+      const pending = yield* reserveIntegratedTest(db, {
+        ...operator,
+        current: Effect.succeed({ ...pair, integrated: next }),
+      });
+      expect(pending).toMatchObject({
+        plan: { status: "held", reason },
+        attempt: null,
+      });
+      expect(count()).toBe(0);
     }
-  }).pipe(Effect.runPromise));
+    const blocked = yield* reserveIntegratedTest(db, {
+      ...operator,
+      current: Effect.succeed({ preview: review, integrated }),
+    });
+    expect(blocked).toMatchObject({
+      plan: { status: "held", reason: "preview-review" },
+      attempt: null,
+    });
+    expect(count()).toBe(0);
+    const added = {
+      ...operator,
+      current: Effect.succeed({ preview: skipped, integrated }),
+    };
+    const lost = yield* Effect.flip(
+      reserveIntegratedTest(db, { ...added, authorized: () => count() === 0 }),
+    );
+    expect(lost.phase).toBe("grant");
+    expect(count()).toBe(1);
+    expect(yield* reserveIntegratedTest(db, added)).toMatchObject({
+      plan: { status: "replan", reason: "no-preview-test" },
+      attempt: { status: "waiting" },
+    });
+    expect(count()).toBe(1);
+  }).pipe(Effect.scoped, Effect.runPromise));
 
 test.each(["passed", "failed"] as const)(
   "integration reuses one %s run and reserves changed inputs only once",
@@ -444,7 +484,18 @@ test("an integrated replacement requires its original job and report after reope
       result: "passed",
       origin: { head, durationMs: 507 },
     });
+    const match = {
+      ...operator,
+      current: Effect.succeed({ preview: integrated, integrated }),
+    };
+    expect(yield* reserveIntegratedTest(other, match)).toMatchObject({
+      plan: { status: "matching-inputs" },
+      attempt: { status: "reused", result: "passed" },
+    });
     proof = undefined;
+    expect(
+      (yield* Effect.flip(reserveIntegratedTest(other, match))).phase,
+    ).toBe("grant");
     expect(
       (yield* Effect.flip(reserveIntegratedTest(other, operator))).phase,
     ).toBe("grant");
