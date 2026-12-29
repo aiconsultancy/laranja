@@ -46,6 +46,7 @@ test.each([
   "boundary",
   "last millisecond",
   "lost",
+  "journal gap",
 ] as const)(
   "direct observation after %s",
   (scenario) =>
@@ -316,6 +317,9 @@ test.each([
           case "expired":
             yield* command("late-commit", String(observedAt + 60000));
             break;
+          case "journal gap":
+            yield* command("drop/order:2");
+            break;
           case "lost":
             yield* command("lose-reservation");
             break;
@@ -323,6 +327,22 @@ test.each([
             break;
         }
         yield* runtime.restart;
+        const refusals = new Map([
+          ["pending", 403],
+          ["hold", 403],
+          ["lost", 403],
+          ["journal gap", 403],
+          ["pilot", 409],
+          ["desired", 503],
+          ["manifest", 503],
+          ["origin", 503],
+        ]);
+        const refusal = refusals.get(scenario);
+        if (refusal) {
+          const denied = yield* send(owner, "{}", "/_direct-view");
+          expect(denied.status).toBe(refusal);
+          expect(yield* Effect.promise(() => denied.text())).toBe("");
+        }
         const reply = yield* submit;
         if (scenario === "return") {
           expect(reply.status).toBe(503);
@@ -356,6 +376,7 @@ test.each([
             "session",
             "hold",
             "lost",
+            "journal gap",
             "staged session",
             "staged grant",
             "rewind",

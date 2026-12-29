@@ -23,7 +23,7 @@ const verifyReader = verifier({}, "tracked");
 const unavailable = () => deny(503);
 
 // The host serialises this read with the same direct writer. No selected
-// site or pilot fallback. Only a settled first delivery has this view.
+// site or pilot fallback. Only an acknowledged first delivery has this view.
 export const directView = Effect.fn("coordinator.directView")(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
@@ -36,7 +36,9 @@ export const directView = Effect.fn("coordinator.directView")(function* (
   if (Option.isNone(live) || bindings.HANDOVER !== undefined) return deny();
   const target = live.value;
   const { scope, generation, operation, plan } = target;
-  const folder = observationRegistration(kv, target, true);
+  const key = journalKey("Observe", operation);
+  const settled = kv.get(key) !== undefined;
+  const folder = observationRegistration(kv, target, settled);
   if (
     !folder ||
     !matchesDirect(folder) ||
@@ -95,23 +97,35 @@ export const directView = Effect.fn("coordinator.directView")(function* (
       return unavailable();
 
     yield* beforeJournal;
-    const entry = decision(kv.get(journalKey("Observe", operation)));
-    if (Option.isNone(entry)) return unavailable();
-    const { input } = entry.value;
-    if (
-      input.action._tag !== "Observe" ||
-      input.actor !== rules.observer ||
-      !input.allowed ||
-      !input.action.fresh ||
-      !sameTarget(input, target)
-    )
-      return unavailable();
-    const state = directSnapshot(kv, folder, target, original, input, true);
+    if (!plan.evidence) return unavailable();
+    let observation;
+    if (settled) {
+      const entry = decision(kv.get(key));
+      if (Option.isNone(entry)) return unavailable();
+      const { input } = entry.value;
+      if (
+        input.action._tag !== "Observe" ||
+        input.actor !== rules.observer ||
+        !input.allowed ||
+        !input.action.fresh ||
+        !sameTarget(input, target)
+      )
+        return unavailable();
+      const { observedAt, healthy } = input.action;
+      if (observedAt === undefined || observedAt > started)
+        return unavailable();
+      observation = { input, observedAt, healthy };
+    }
+    const state = directSnapshot(
+      kv,
+      folder,
+      target,
+      original,
+      observation?.observedAt ?? started,
+      observation?.input,
+    );
     const rows = records(kv, scope);
     if (!state || !Array.isArray(rows)) return unavailable();
-    const { observedAt, healthy } = input.action;
-    if (observedAt === undefined || !plan.evidence || observedAt > started)
-      return unavailable();
     const view = yield* Schema.decodeEffect(EnvironmentView)(
       {
         scope,
@@ -127,11 +141,20 @@ export const directView = Effect.fn("coordinator.directView")(function* (
         candidate: null,
         evidence: plan.evidence,
         phase: state._tag,
-        observedAt,
-        health: healthy ? "healthy" : "unhealthy",
-        blockers: healthy
-          ? []
-          : ["The independent check failed. Investigate before recovery."],
+        ...(observation
+          ? {
+              observedAt: observation.observedAt,
+              health: observation.healthy ? "healthy" : "unhealthy",
+              blockers: observation.healthy
+                ? []
+                : [
+                    "The independent check failed. Investigate before recovery.",
+                  ],
+            }
+          : {
+              health: "unknown",
+              blockers: ["Awaiting the independent service check."],
+            }),
         actions: [],
         history: rows
           .reverse()
@@ -149,6 +172,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
     const reply = (result: typeof EnvironmentView.Type) =>
       Response.json(result, { headers: { "Cache-Control": "no-store" } });
     const measured = reply(view);
+    if (!observation) return measured;
     const stale = reply({
       ...view,
       health: "unknown",
@@ -157,7 +181,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
         "The observation expired. Check the service independently.",
       ],
     });
-    return { observedAt, measured, stale };
+    return { observedAt: observation.observedAt, measured, stale };
   }).pipe(
     Effect.orElseSucceed((error) => error),
     Effect.catchCauseIf(

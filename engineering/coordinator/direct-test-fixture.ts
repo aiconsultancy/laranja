@@ -144,3 +144,69 @@ export function rehearsal<E>(
       }),
     );
 }
+
+// Isolated service binding for this one synthetic installation. Preserve
+// the signed caller. Translate only the gateway's empty environment read.
+export function directNamespace(host: CoordinatorRuntime) {
+  const app = destination.origin;
+  const assertion = "Cf-Access-Jwt-Assertion";
+  let pending: Promise<Response> | undefined;
+  const calls: string[] = [];
+  const lookups: string[] = [];
+  const responses: number[] = [];
+  return {
+    join: Effect.promise(
+      () =>
+        pending?.then(
+          () => undefined,
+          () => undefined,
+        ) ?? Promise.resolve(),
+    ),
+    calls,
+    lookups,
+    responses,
+    getByName: (name: string) => {
+      lookups.push(name);
+      return {
+        fetch(request: Request) {
+          pending = Effect.runPromise(
+            Effect.gen(function* () {
+              calls.push(name);
+              const token = request.headers.get(assertion);
+              if (
+                name !== scope ||
+                request.url !== "https://coordinator.invalid/_environment" ||
+                request.method !== "POST" ||
+                request.headers.has("X-Laranja-Epoch") ||
+                request.headers.get("content-type") !== "application/json" ||
+                !token
+              )
+                return new Response(null, { status: 403 });
+              const data = new Uint8Array(
+                yield* Effect.promise(() => request.arrayBuffer()),
+              );
+              if (data.length !== 2 || data[0] !== 123 || data[1] !== 125)
+                return new Response(null, { status: 409 });
+              const response = yield* host.request(
+                scope,
+                new Request(app + "/_direct-view", {
+                  method: "POST",
+                  body: "{}",
+                  headers: {
+                    [assertion]: token,
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                    "X-Laranja-Command": "1",
+                  },
+                }),
+              );
+              responses.push(response.status);
+              return response;
+            }),
+          );
+          return pending;
+        },
+      };
+    },
+  };
+}
