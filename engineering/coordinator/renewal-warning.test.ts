@@ -86,7 +86,18 @@ const setup = Effect.fnUntraced(function* (db: Database) {
         notices.push(notice);
       },
     ).pipe(Effect.provideService(Clock.Clock, time));
-  return { pull, source, now, notices, clock, recipientToken, iat, store };
+  return {
+    pull,
+    source,
+    now,
+    notices,
+    clock,
+    recipientToken,
+    iat,
+    store,
+    verify,
+    token,
+  };
 });
 
 test("only the production owner receives the redacted deadline and monitor advice", () =>
@@ -186,6 +197,11 @@ test("an owner cannot borrow status from a different team or service, even at ha
         { scope: "studio/shop/preview" },
         { revoked: [human] },
         { revoked: [observer] },
+        { observer: "service:alternate.access" },
+        {
+          policy: { ...policy, issuer: "https://another.cloudflareaccess.com" },
+        },
+        { policy: { ...policy, audience: "f".repeat(64) } },
         {
           expiries: rules.expiries.map((row) =>
             row.principal === human ? { ...row, expires: now } : row,
@@ -319,3 +335,101 @@ test("an invalid assertion, changed directory, expired session or clock rewind n
     ).toBe(403);
     expect(notices).toEqual([]);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["agent", "delegator", "pulse", "test"])(
+  "keep the serving observation independent and current (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      using db = new Database();
+      const { pull, source, now, notices } = yield* setup(db);
+      const { registration } = source;
+      const { rules, target, appliedAt } = registration;
+      const nomination = {
+        id: "nominated",
+        agent: mode === "agent" ? observer : "service:other.access",
+        delegator: mode === "delegator" ? observer : human,
+        team: "ops",
+        operation: target.operation,
+        plan: target.plan,
+        generation: target.generation - 1,
+        expires: now + 60_000,
+      };
+      const value = yield* Schema.decodeEffect(RenewalSource)({
+        ...source,
+        registration: {
+          ...registration,
+          rules: { ...rules, delegations: [nomination] },
+        },
+        pulse: {
+          ...source.pulse,
+          receivedAt: mode === "pulse" ? appliedAt - 1 : appliedAt,
+        },
+        retest: {
+          ...source.retest,
+          measuredAt: mode === "test" ? appliedAt - 1 : appliedAt,
+        },
+      });
+      expect((yield* Effect.flip(pull(() => value))).status).toBe(403);
+      expect(notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each(["abort", "substitute", "unrelated"])(
+  "the owner handoff checks the original session (%s)",
+  (mode) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      using db = new Database();
+      const { source, clock, verify, token, now } = yield* setup(db);
+      const request = new Request(source.assignment.installation.origin, {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+        signal: controller.signal,
+      });
+      const { registration } = source;
+      const { rules, target } = registration;
+      const current = yield* Schema.decodeEffect(RenewalSource)({
+        ...source,
+        registration: {
+          ...registration,
+          rules: {
+            ...rules,
+            delegations: [
+              {
+                id: "unrelated",
+                agent: observer,
+                delegator: human,
+                team: "ops",
+                operation: "other",
+                plan: target.plan,
+                generation: target.generation - 1,
+                expires: now + 60_000,
+              },
+            ],
+          },
+        },
+      });
+      let reads = 0;
+      let delivered = false;
+      const read = pullRenewalWarning(
+        source.assignment,
+        () => {
+          if (++reads === 2) {
+            if (mode === "abort") controller.abort();
+            if (mode === "substitute")
+              request.headers.delete("Cf-Access-Jwt-Assertion");
+          }
+          return current;
+        },
+        verify,
+        request,
+        () => {
+          delivered = true;
+        },
+      ).pipe(Effect.provideService(Clock.Clock, clock));
+      if (mode === "unrelated") yield* read;
+      else expect((yield* Effect.flip(read)).status).toBe(403);
+      expect(reads).toBe(2);
+      expect(delivered).toBe(mode === "unrelated");
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);

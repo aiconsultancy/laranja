@@ -5,7 +5,12 @@ import { PlatformInstallation } from "../../src/hosts/platform-evidence.ts";
 import { expiryAt, ExpiryWatch, Retest } from "../../tools/monitor-expiry.ts";
 import { Heartbeat } from "../../tools/monitor-routes.ts";
 import { recoveryClock } from "./hold-clock.ts";
-import { Registration, servingSubject, Subject } from "./incident-journal.ts";
+import {
+  independentObserver,
+  Registration,
+  servingSubject,
+  Subject,
+} from "./incident-journal.ts";
 import { active, grant } from "./permissions.ts";
 
 // Retain independently of the reader and of the current service directory.
@@ -66,6 +71,8 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
     request: Request,
     deliver: (notice: ReturnType<typeof warning>) => undefined,
   ) {
+    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!token || request.signal.aborted) return yield* Effect.fail(denied());
     const pin = yield* Schema.decodeUnknownEffect(
       RenewalAssignment,
       strict,
@@ -115,6 +122,14 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
     const latest = decode(current());
     if (Option.isNone(latest) || !sameSource(first.value, latest.value))
       return yield* Effect.fail(denied());
+    const { pulse, retest } = latest.value;
+    if (
+      !independentObserver(registration) ||
+      (pulse && pulse.receivedAt < registration.appliedAt) ||
+      (retest && retest.measuredAt < registration.appliedAt) ||
+      request.headers.get("Cf-Access-Jwt-Assertion") !== token
+    )
+      return yield* Effect.fail(denied());
     const now = verification.clock.currentTimeMillisUnsafe();
     if (
       !verification.validAt(actor.sessionActiveAt, now, now) ||
@@ -123,9 +138,10 @@ export const pullRenewalWarning = Effect.fn("monitor.pullRenewal")(
       !grant(rules, observer, "Observe", target, now)
     )
       return yield* Effect.fail(denied());
-    const { pulse, retest } = latest.value;
+
     const decision = expiryAt(watch, pulse, retest ?? undefined, now, now);
     if (
+      request.signal.aborted ||
       !("watch" in decision) ||
       decision.heartbeat === "invalid" ||
       (retest && !decision.last)

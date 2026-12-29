@@ -417,6 +417,19 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
   }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
 });
 
+// A nomination names the base generation while the monitor reports
+// the applied generation. Check participants across the whole operation.
+export function independentObserver({
+  rules,
+  target,
+}: typeof Registration.Type) {
+  return !rules.delegations.some(
+    (d) =>
+      d.operation === target.operation &&
+      (d.agent === rules.observer || d.delegator === rules.observer),
+  );
+}
+
 // A signed summary is visible only while every contributing observer
 // remains eligible. Never derive it from just the first and last samples.
 export function visibleSummary(
@@ -435,11 +448,7 @@ export function visibleSummary(
   if (
     !Schema.is(Timestamp)(now) ||
     !grant(rules, rules.observer, "Observe", target, now) ||
-    rules.delegations.some(
-      (d) =>
-        d.operation === target.operation &&
-        (d.agent === rules.observer || d.delegator === rules.observer),
-    )
+    !independentObserver(registration)
   )
     return;
   if (
