@@ -124,6 +124,9 @@ interface EnrolmentHost {
     readonly advance: Parameters<typeof observeInvitationTime>[0];
     readonly commit: () => void;
   };
+  // Forward the third argument to the tracked verifier, including on
+  // signed exp and nbf refusals. A one-sample denial cannot prove that
+  // a replacement adapter honoured this contract.
   readonly verify: typeof OwnerControl.Service.verify;
   readonly current: (
     time: typeof InvitationTime.Service,
@@ -187,23 +190,28 @@ function milliseconds(sample: number) {
   return sample;
 }
 
-// A synchronous adapter can return before a delayed timeout callback.
-// Use one monotonic budget for the timer and the result check.
-function withinDeadline(clock: Clock.Clock, nanos: bigint) {
-  return <A, E, R>(operation: Effect.Effect<A, E, R>) =>
-    Effect.gen(function* () {
-      const start = clock.monotonicTimeNanosUnsafe();
-      const result = yield* operation.pipe(
-        Effect.timeoutOrElse({
-          duration: nanos,
-          orElse: () => Effect.fail(unavailable()),
-        }),
-      );
-      const elapsed = clock.monotonicTimeNanosUnsafe() - start;
-      if (elapsed < 0n || elapsed >= nanos)
-        return yield* Effect.fail(unavailable());
-      return result;
-    });
+// One monotonic sequence for this request. Take every reading while
+// readiness is durably off. A clock fault must unwind without a commit.
+function deadlines(clock: Clock.Clock) {
+  let last: bigint | undefined;
+  function read() {
+    const sample = clock.monotonicTimeNanosUnsafe();
+    if (typeof sample !== "bigint" || (last !== undefined && sample < last))
+      throw unavailable();
+    last = sample;
+    return sample;
+  }
+  return (nanos: bigint) => {
+    const start = read();
+    return {
+      timeout: Effect.timeoutOrElse({
+        duration: nanos,
+        orElse: () => Effect.fail(unavailable()),
+      }),
+      // Synchronous work can delay the timeout callback.
+      expired: () => read() - start >= nanos,
+    };
+  };
 }
 
 const verifyAccess = Effect.fnUntraced(function* (
@@ -235,6 +243,8 @@ const verifyAccess = Effect.fnUntraced(function* (
     yield* InvitationTime,
     yield* OwnerControl,
   );
+  const deadline = deadlines(source);
+  const verification = deadline(10_000_000_000n);
   let open = true;
   let verified = false;
   // The verifier may finish after a timeout. Its callback can attest
@@ -249,7 +259,7 @@ const verifyAccess = Effect.fnUntraced(function* (
   ).pipe(
     Effect.provideService(Clock.Clock, clock),
     Effect.result,
-    withinDeadline(source, 10_000_000_000n),
+    verification.timeout,
     Effect.ensuring(
       Effect.sync(() => {
         open = false;
@@ -258,7 +268,10 @@ const verifyAccess = Effect.fnUntraced(function* (
   );
   // Only a definite Access denial can close verification without consent.
   // A successful verification or a second sample requires the exact pair.
-  if (Result.isFailure(auth) && auth.failure.status !== 403)
+  if (
+    verification.expired() ||
+    (Result.isFailure(auth) && auth.failure.status !== 403)
+  )
     return yield* Effect.fail(unavailable());
   if (
     verified
@@ -275,7 +288,7 @@ const verifyAccess = Effect.fnUntraced(function* (
   }
   session.commit();
   if (Result.isFailure(auth)) return yield* Effect.fail(auth.failure);
-  return { actor: auth.success, tracked: { ...tracked, clock } };
+  return { actor: auth.success, tracked: { ...tracked, clock, deadline } };
 });
 
 const confirmation = Effect.fnUntraced(function* (
@@ -366,26 +379,34 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
     );
     const { clock } = tracked;
     // Retain a trusted observation across the asynchronous inventory read.
-    const checkedAt = time.exclusive((advance) => {
+    const inspection = time.exclusive((advance) => {
       const now = clock.currentTimeMillisUnsafe();
       const observed = observeInvitationTime(advance, now);
-      if (typeof observed === "number") return now;
+      if (typeof observed === "number")
+        return { checkedAt: now, inventory: tracked.deadline(30_000_000_000n) };
       if (observed.reason === "unavailable") throw observed;
       return undefined;
     });
-    if (checkedAt === undefined) return yield* Effect.fail(conflict());
+    if (!inspection) return yield* Effect.fail(conflict());
+    const { checkedAt, inventory } = inspection;
     if (!tracked.validAt(actor.sessionActiveAt, checkedAt, checkedAt))
       return yield* Effect.fail(conflict());
     const claim = yield* verifiedFirstOwner.pipe(
       Effect.mapError((error) =>
         error.reason === "unavailable" ? unavailable() : conflict(),
       ),
-      withinDeadline(clock, 30_000_000_000n),
+      inventory.timeout,
+      Effect.result,
     );
-    if (claim.state !== "claimed" || !sameClaim(claim, nomination.owner))
-      return yield* Effect.fail(conflict());
-
     const receipt = time.exclusive((advance) => {
+      if (inventory.expired()) return null;
+      if (Result.isFailure(claim))
+        return claim.failure.status === 503 ? null : undefined;
+      if (
+        claim.success.state !== "claimed" ||
+        !sameClaim(claim.success, nomination.owner)
+      )
+        return;
       const sampled = clock.currentTimeMillisUnsafe();
       const recordedAt = observeInvitationTime(advance, sampled);
       if (typeof recordedAt !== "number") {

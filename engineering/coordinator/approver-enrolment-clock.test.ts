@@ -845,7 +845,7 @@ test("an unavailable verifier after the signature check cannot restore readiness
 test("a synchronous inventory result must arrive within its monotonic deadline", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const elapsed of [-1n, 30_000_000_000n, 31_000_000_000n]) {
+      for (const elapsed of [30_000_000_000n, 31_000_000_000n]) {
         using db = fresh();
         const { visitor, host, reader, confirm, clock, now, run } =
           yield* setup(db);
@@ -885,6 +885,81 @@ test("a synchronous inventory result must arrive within its monotonic deadline",
         expect(submitted).toBe(false);
         expect(host.recorded()).toBeNull();
         expect((yield* run()).action).toBe("EnrolApprover");
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+for (const [index, stage] of [
+  "Access start",
+  "Access end",
+  "inventory start",
+  "inventory end",
+].entries())
+  test("a faulty monotonic clock keeps dispatch stopped at " + stage, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        for (const fault of ["NaN", "throw", "backwards"]) {
+          if (index === 0 && fault === "backwards") continue;
+          using db = fresh();
+          const { visitor, host, confirm, clock, now, original, hostFor, at } =
+            yield* setup(db);
+          let reads = 0;
+          const monotonic = () => {
+            if (reads++ < index) return 100n;
+            if (fault === "throw") throw new Error("clock");
+            // Exercise a runtime adapter violating its declared return type.
+            const sample = { nanos: 99n };
+            if (fault === "NaN") Object.assign(sample, { nanos: NaN });
+            return sample.nanos;
+          };
+          const attempt = enrolApprover(host, confirm()).pipe(
+            Effect.provideContext(visitor),
+            withSamples(clock, () => (now + 5) * 1000, monotonic),
+          );
+          expect((yield* Effect.flip(attempt)).status).toBe(503);
+          expect(reads).toBe(index + 1);
+          using restarted = db.reopen();
+          expect(
+            restarted.query("SELECT ready FROM dispatch_ready").get(),
+          ).toEqual({ ready: 0 });
+          const resumed = yield* handoff(restarted, original);
+          const retry = enrolApprover(
+            hostFor(restarted, undefined, resumed.receipts),
+            confirm(),
+          ).pipe(
+            Effect.provideContext(yield* Layer.build(resumed.visitor)),
+            at,
+          );
+          expect((yield* Effect.flip(retry)).status).toBe(503);
+          expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+        }
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+test("the enrolment verifier forwards both distinct samples on signed exp and nbf refusals", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const reason of ["exp", "nbf"]) {
+        using db = fresh();
+        const { now, clock, host, visitor, signIn, confirm, run } =
+          yield* setup(db);
+        const jwt = yield* signIn(
+          reason === "exp" ? { exp: now + 5 } : { nbf: now + 100 },
+        );
+        const samples = [(now + 5) * 1000, (now + 95) * 1000];
+        let count = 0;
+        const attempt = enrolApprover(host, confirm(jwt)).pipe(
+          Effect.provideContext(visitor),
+          withSamples(clock, () => samples[count++] ?? NaN),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(403);
+        expect(count).toBe(2);
+        expect(readReady(db).control.invitation?.greatestSecond).toBe(
+          InvitationWatermark.make(now + 95),
+        );
+        expect((yield* Effect.flip(run())).status).toBe(409);
+        expect(host.recorded()).toBeNull();
       }
     }).pipe(Effect.scoped),
   ));
