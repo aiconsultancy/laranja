@@ -149,14 +149,14 @@ type Fixture = Omit<
   rejected: readonly string[];
   accepted: typeof GitSettingsReceipt.Type | null;
 };
-function target(current: Fixture, text: string, attempt: number) {
+function target(current: Fixture, attempt: number) {
   if (attempt === 1 && current.refGeneration === 0)
     return { changeId: "settings", revision: head };
   if (attempt === 1 && current.refGeneration === 1)
     return { changeId: "restore", revision: "c".repeat(40) };
   return {
     changeId: "patch-" + attempt,
-    revision: hash(current.head + text).slice(0, 40),
+    revision: undefined,
   };
 }
 type Scenario =
@@ -205,7 +205,7 @@ function initialTree(current: Fixture): GitTree {
 // Model complete synthetic Git trees independently of the Change report.
 function gitMove(
   current: Fixture,
-  revision: string,
+  revision: string | undefined,
   text: string,
   scenario: Scenario,
   priorTree?: GitTree,
@@ -232,9 +232,14 @@ function gitMove(
   if (scenario === "mode") after.set(readme, blob("Studio", "100755"));
   if (scenario === "addition")
     after.set(RepositoryPath.make("other.txt"), blob("Other"));
+  // Explicit revisions identify fixed pilot fixtures and intentional
+  // rewinds. Hash all parents and the full sorted tree for later attempts.
+  const entries = [...after].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const commit =
+    revision ?? hash(JSON.stringify([parents, entries])).slice(0, 40);
   return {
     previous: { revision: previous, entries: before },
-    next: { revision: Revision.make(revision), entries: after },
+    next: { revision: Revision.make(commit), entries: after },
     file,
     parents,
   };
@@ -346,7 +351,7 @@ const submitPatch = Effect.fnUntraced(function* (
       (member) => member.principal === "user:new-owner",
     );
   // Failed attempts can leave a journal behind without advancing Git.
-  const attempt = target(current, text, ++project.attempts);
+  const attempt = target(current, ++project.attempts);
   const id = attempt.changeId;
   const revision =
     scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
@@ -413,7 +418,7 @@ const submitPatch = Effect.fnUntraced(function* (
           ...candidate,
           candidateId: "other",
           base: patch.base,
-          revision,
+          revision: git.next.revision,
           source: { ...source, ref: "refs/heads/" + id + "-alternative" },
           specification: "d".repeat(64),
         },

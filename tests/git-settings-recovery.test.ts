@@ -184,7 +184,19 @@ test("the project survives a failed first intake without releasing or reserving 
       expect(refused.phase).toBe("tree");
       expect(project.current()).toEqual(start);
       expect(storage.values.size).toBe(2);
+      const failed = [...storage.values].find(([name]) => name !== key);
+      if (!failed) return yield* Effect.die("Missing failed Change");
+      const [name, bytes] = failed;
+      const {
+        snapshot: { change },
+      } = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Schema.Struct({ snapshot: SyncChange })),
+      )(bytes);
       const patch = yield* project.next(yaml);
+      const previous = change.candidates[0];
+      if (!previous) return yield* Effect.die("Missing refused candidate");
+      expect(patch.tree.revision).not.toBe(previous.revision);
+      expect(storage.values.get(name)).toBe(bytes);
       expect(storage.values.size).toBe(3);
       expect(() => patch.writer(start)).toThrow("already initialized");
       const receipt = yield* verifySettingsAcceptance(
