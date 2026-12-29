@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ok } from "node:assert";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,18 @@ import {
   Schema,
 } from "effect";
 
+import { Policy } from "../src/hosts/access.ts";
 import { image, sha } from "../src/hosts/build.ts";
+import {
+  changeStreamId,
+  selectedPinDigest,
+} from "../src/hosts/change-coordinator.ts";
+import {
+  IntegratedMain,
+  IntegratedInputs,
+  integratedCheckDigest,
+  integratedInputsDigest,
+} from "../src/hosts/integrated-stamp.ts";
 import { platformEvidenceCommand } from "../src/hosts/platform-cli.ts";
 import {
   PlatformApproval,
@@ -29,8 +41,20 @@ import {
   SelfManifest,
   Update,
 } from "../src/hosts/platform-receipts.ts";
+import {
+  comparePlatformStamp,
+  PlatformStampRecord,
+} from "../src/hosts/platform-stamp.ts";
+import { CandidatePin } from "../src/preview-plan/index.ts";
 import { EvidenceId } from "../src/release/index.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
+import {
+  fixture as buildMain,
+  baseline,
+  first,
+  green,
+  evidence as mainEvidence,
+} from "./integrated-stamp-fixture.ts";
 import { fixture, owner, policy, sign } from "./site-fixture.ts";
 
 type Has<K extends string, T extends Brand.Brand<K>> = T;
@@ -89,18 +113,25 @@ const proof = {
 
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const proofBytes = JSON.stringify(proof);
-const sample = Effect.gen(function* () {
+const capture = Effect.fnUntraced(function* (
+  scope: string,
+  proofBytes: string,
+  built?: typeof SelfManifest.Type,
+) {
   const now = yield* Clock.currentTimeMillis;
   const target = yield* platformTarget(scope, proofBytes);
-  const manifest = yield* Schema.decodeEffect(SelfManifest)({
-    head,
-    fingerprint: sha("build inputs"),
-    moduleDigest: sha("gateway"),
-    cliDigest: sha("CLI"),
-    arch: "arm64",
-    os: "linux",
-    image,
-  });
+  const manifest =
+    built ??
+    (yield* Schema.decodeEffect(SelfManifest)({
+      head,
+      fingerprint: sha("build inputs"),
+      moduleDigest: sha("gateway"),
+      cliDigest: sha("CLI"),
+      arch: "arm64",
+      os: "linux",
+      image,
+    }));
+  const headOfPair = manifest.head;
   const update = yield* Schema.decodeEffect(Update)({
     worker: installation.worker,
     account: installation.account,
@@ -113,7 +144,7 @@ const sample = Effect.gen(function* () {
     lease: {
       nonce: "3".repeat(32),
       branch: "main",
-      head,
+      head: headOfPair,
       account: installation.account,
       zone: "example.com",
       fingerprint: manifest.fingerprint,
@@ -136,7 +167,7 @@ const sample = Effect.gen(function* () {
     id: "4".repeat(32),
     current: sha("old CLI"),
     candidate: manifest.cliDigest,
-    head,
+    head: headOfPair,
     expires: now + 900_000,
   };
   const site = fixture();
@@ -193,6 +224,8 @@ const sample = Effect.gen(function* () {
   });
   return { data, now, target, update, manifest };
 });
+
+const sample = capture(scope, proofBytes);
 
 test("one scoped release links an approved integrated build to the observed gateway and signed runner path", () =>
   Effect.runPromise(
@@ -495,3 +528,154 @@ test("the Access observer refuses a session holding deployment credentials", () 
       ),
     ),
   ));
+
+test("match the independently verified stamp to the selected site and both platform receipts", () =>
+  Effect.gen(function* () {
+    const { merge, operator } = yield* buildMain;
+    const built = yield* merge(baseline, first, green);
+    const { subject, pair } = built.inputs;
+    const integrated = subject.candidate;
+    ok(integrated.source && pair);
+    const preview = yield* Schema.decodeEffect(CandidatePin)({
+      ...integrated,
+      source: { ...integrated.source, ref: "refs/heads/candidate" },
+      revision: "d".repeat(40),
+    });
+    const { issuer, audience } = yield* Schema.decodeEffect(Policy)(policy);
+    const selection = {
+      ...proof.selection,
+      candidateId: preview.candidateId,
+      generation: preview.generation,
+      streamId: changeStreamId(
+        { issuer, audience },
+        preview.scope,
+        preview.changeId,
+      ),
+      pinDigest: yield* selectedPinDigest(preview),
+    };
+    const evidence = yield* encode({
+      ...proof,
+      candidateHead: first,
+      selection,
+      receipt: {
+        ...proof.receipt,
+        changeId: preview.changeId,
+        version: preview.version,
+        proposalDigest: preview.proposalDigest,
+        root: preview.root,
+        head: preview.revision,
+      },
+    });
+    const { data, now, target } = yield* capture(
+      "studio/signup/production",
+      evidence,
+      pair,
+    );
+    const approval = data.promotion.approval;
+    const inputs = yield* Schema.decodeEffect(IntegratedInputs)({
+      ...built.inputs,
+      plan: approval,
+    });
+    const digest = yield* integratedInputsDigest(inputs);
+    const checks = built.checks.map(({ job, result }) => {
+      const check = { job, result, inputs: digest };
+      return { ...check, receipt: integratedCheckDigest(check) };
+    });
+    const entry = { inputs, checks };
+    const { snapshot: main } = yield* mainEvidence([entry]);
+    const record = yield* Schema.decodeEffect(PlatformStampRecord)({
+      main,
+      approved: { target, installation, approval },
+      issuer,
+      audience,
+      preview,
+      evidence,
+    });
+    expect(yield* Schema.encodeEffect(PlatformStampRecord)(record)).toEqual(
+      record,
+    );
+    const host = yield* operator([entry]);
+    const compare = (
+      saved: unknown = record,
+      reports: unknown = data,
+      time = now,
+      source = host,
+    ) =>
+      comparePlatformStamp(saved, reports, DateTime.makeUnsafe(time)).pipe(
+        Effect.provideService(IntegratedMain, source),
+      );
+    const matched = yield* compare();
+    expect(matched).toMatchObject({
+      advisory: true,
+      history: main.history,
+      reviews: main.reviews,
+      release: {
+        target,
+        approval,
+        fingerprint: pair.fingerprint,
+        gateway: { phase: "observed", digest: pair.moduleDigest },
+        runner: { phase: "activated", digest: pair.cliDigest },
+      },
+    });
+    for (const value of [
+      "probe-id",
+      preview.specification,
+      "user:owner",
+      issuer,
+    ])
+      expect(yield* encode(matched)).not.toContain(value);
+    const denied = Effect.fnUntraced(function* (
+      read: ReturnType<typeof compare>,
+    ) {
+      expect((yield* Effect.flip(read)).phase).toBe("evidence");
+    });
+    for (const patch of [
+      { evidence: evidence + " " },
+      { audience: "7".repeat(64) },
+      { unexpected: true },
+      { preview: { ...preview, revision: first } },
+      { preview: { ...preview, contributor: "other" } },
+      { main: { ...main, epoch: main.epoch + 1 } },
+      { main: { ...main, inputs: { ...inputs, plan: sha("other") } } },
+      {
+        main: {
+          ...main,
+          inputs: { ...inputs, pair: { ...pair, cliDigest: sha("other") } },
+        },
+      },
+      { approved: { ...record.approved, approval: sha("other") } },
+      {
+        approved: {
+          ...record.approved,
+          target: { ...target, scope: "studio/other/production" },
+        },
+      },
+    ])
+      yield* denied(compare({ ...record, ...patch }));
+    for (const patch of [
+      { observation: null },
+      { report: null },
+      { report: { ...data.report, phase: "restored" } },
+      { target: { ...target, generation: target.generation + 1 } },
+      { offer: { ...data.offer, candidate: sha("other") } },
+    ])
+      yield* denied(compare(record, { ...data, ...patch }));
+    yield* denied(compare(record, data, now + 60000));
+    yield* denied(compare(record, data, now - 1));
+    yield* denied(compare(record, data, now, yield* operator([built])));
+    yield* denied(
+      compare(record, data, now, {
+        ...host,
+        verifiedReviews: () => Effect.succeed(null),
+      }),
+    );
+    const pending = { inputs, checks: checks.slice(0, 1) };
+    yield* denied(
+      compare(
+        { ...record, main: (yield* mainEvidence([pending])).snapshot },
+        data,
+        now,
+        yield* operator([pending]),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.runPromise));

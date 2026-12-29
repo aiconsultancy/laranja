@@ -263,7 +263,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
   }).pipe(Effect.mapError(unavailable));
 }
 
-function receiptMatchesPin(
+export function receiptMatchesPin(
   receipt: typeof Receipt.Type,
   pin: typeof CandidatePin.Type,
 ) {
@@ -477,6 +477,11 @@ const pinCodec = Schema.fromJsonString(CandidatePin);
 const PinDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
   Schema.brand("SelectedPinDigest"),
 );
+export const selectedPinDigest = (pin: typeof CandidatePin.Type) =>
+  Schema.encodeEffect(pinCodec)(pin).pipe(
+    Effect.map((encoded) => PinDigest.make(hash(encoded))),
+  );
+
 export const ReleaseSelection = Schema.Struct({
   streamId: ChangeStreamId,
   candidateId: CandidatePin.fields.candidateId,
@@ -564,14 +569,14 @@ export const releaseSelection = Effect.fn("change.releaseSelection")(function* (
     return yield* ReleaseError.make({ reason: "preview-expired" });
   // Bind the entire pin without copying source aliases or free text into
   // permanent release records. The sequence identifies this selection event.
-  const encoded = yield* Schema.encodeEffect(pinCodec)(check.pin).pipe(
+  const pinDigest = yield* selectedPinDigest(check.pin).pipe(
     Effect.mapError(() => ReleaseError.make({ reason: "unavailable" })),
   );
   return {
     streamId: ChangeStreamId.make(hash(key)),
     candidateId: check.pin.candidateId,
     generation: check.pin.generation,
-    pinDigest: PinDigest.make(hash(encoded)),
+    pinDigest,
     sequence: check.decision.sequence,
     selectedBy: check.decision.by,
     approvedBy: check.approvedBy,
