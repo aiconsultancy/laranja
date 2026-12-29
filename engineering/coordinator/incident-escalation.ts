@@ -5,7 +5,12 @@ import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment, inFlight, type Scope } from "./environment.ts";
+import {
+  Environment,
+  inFlight,
+  isRollback,
+  type Scope,
+} from "./environment.ts";
 import {
   decisionKey,
   dispatchKey,
@@ -18,7 +23,7 @@ import { IncidentId, Subject, type Storage } from "./incident-journal.ts";
 import { Inbox, withNotice } from "./incident-notice.ts";
 import { started } from "./journal.ts";
 import { Expiry, grant } from "./permissions.ts";
-import { execution } from "./worker.ts";
+import { validApplied } from "./view.ts";
 
 // The trusted operator retains this nomination with the original pending
 // consent. A missed deadline cannot create or change an approval request.
@@ -69,8 +74,9 @@ const sameTarget = Schema.toEquivalence(Target);
 const orderText = Schema.encodeEffect(Schema.fromJsonString(Order));
 const consentText = Schema.encodeEffect(Schema.fromJsonString(Consent));
 
-// Match the hold approval's aggregate and journal checks. Only in-flight
-// phases name an execution. A failed release may retain the prior live bytes.
+// A reminder requires the current applied generation. The serving view
+// checks the in-flight target or the settled pointer, including a failed
+// observation that retained the last verified release.
 function appliedExecution(kv: Storage["kv"], target: typeof Target.Type) {
   const state = readState(kv.get("state"));
   const applied = readTarget(kv.get("applied"));
@@ -80,7 +86,10 @@ function appliedExecution(kv: Storage["kv"], target: typeof Target.Type) {
     sameTarget(applied.value, target) &&
     state.value.staticScope === target.scope &&
     state.value.generation === target.generation &&
-    (!inFlight(state.value) || sameTarget(execution(state.value), target)) &&
+    (state.value._tag === "idle" || state.value.scope === target.scope) &&
+    (!inFlight(state.value) ||
+      (state.value._tag === "recovering") === isRollback(target.plan)) &&
+    validApplied(kv, state.value, target) &&
     kv.get("dispatch") === true &&
     kv.get("pending") === undefined &&
     started(kv, target)

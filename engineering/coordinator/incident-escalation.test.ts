@@ -1,212 +1,27 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { type Brand, Clock, Effect, Schema } from "effect";
+import { type Brand, Effect, Schema } from "effect";
 
-import { Policy, Principal } from "../../src/hosts/access.ts";
 import { hash } from "../../src/hosts/import-site.ts";
-import { Change, Environment, Generation } from "./environment.ts";
-import {
-  Consent,
-  GatewayDecision,
-  HoldRecord,
-  Order,
-} from "./hold-contract.ts";
+import { GatewayDecision, HoldRecord } from "./hold-contract.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { authenticatedActor } from "./identity.ts";
 import {
-  ApprovalReminder,
-  Escalation,
-  missedApproval,
-} from "./incident-escalation.ts";
+  backup,
+  canonical,
+  primary,
+  team,
+  trial,
+} from "./incident-escalation-fixture.ts";
+import { ApprovalReminder } from "./incident-escalation.ts";
 import { owner, storage } from "./incident-fixture.ts";
-import { setup } from "./incident-notice-fixture.ts";
-import { deliverIncidentNotice } from "./incident-notice.ts";
-import { JournalEntry, journalKey } from "./journal.ts";
-import { agent, human, runner } from "./signed-fixture.ts";
+import { agent, human } from "./signed-fixture.ts";
 
 export type ReminderContract<
   T extends Brand.Brand<"ApprovalReminderId"> = typeof ApprovalReminder.Type.id,
 > = T;
 
-const primary = Principal.make("user:primary");
-const backup = Principal.make("user:backup");
-const team = "operators";
-const canonical = Schema.encodeEffect(Schema.fromJsonString(Consent));
 const reminder = Schema.fromJsonString(ApprovalReminder);
-
-const trial = Effect.fnUntraced(function* (db: Database) {
-  const {
-    store,
-    now,
-    clock,
-    verify,
-    recipientToken,
-    inbox,
-    rules,
-    report,
-    submit,
-  } = yield* setup(db);
-  const request = Effect.fnUntraced(function* (principal: string) {
-    const token = yield* recipientToken(principal, {
-      iat: Math.floor(now / 1000),
-    });
-    return new Request("https://coordinator.example.org", {
-      headers: { "Cf-Access-Jwt-Assertion": token },
-    });
-  });
-  const policy = yield* Schema.decodeEffect(Policy)({
-    ...rules.policy,
-    members: [
-      ...rules.policy.members,
-      ...[human, primary, backup].map((principal) => ({ principal, team })),
-    ],
-    grants: [
-      ...rules.policy.grants,
-      { team, production: "Admin", preview: null },
-    ],
-  });
-  const registration = {
-    ...inbox.registration,
-    rules: {
-      ...rules,
-      policy,
-      expiries: [
-        ...rules.expiries,
-        ...[primary, backup].map((principal) => ({
-          principal,
-          expires: now + 60_000,
-        })),
-      ],
-    },
-  };
-  // Synthetic coordinator snapshot. Neither the poll nor an incident
-  // acknowledgement can install a hold, nominate an approver or decide it.
-  const operator = yield* authenticatedActor(
-    policy,
-    yield* request(human),
-    verify,
-  ).pipe(Effect.provideService(Clock.Clock, clock));
-  const policyVersion = "v1";
-  const hold = yield* Schema.decodeEffect(HoldRecord)({
-    order: {
-      target: registration.target,
-      operator: operator.principal,
-      deployment: "11111111-2222-3333-4444-111111111111",
-      approval: hash("rollback-plan"),
-      expires: now + 30_000,
-      policyVersion,
-    },
-    actor: operator.principal,
-    authority: { expires: operator.expires, policyVersion },
-    recordedAt: now,
-  });
-  const original = Consent.make({
-    action: "ApproveGatewayRollback",
-    hold,
-    approver: primary,
-  });
-  const replacement = Consent.make({ ...original, approver: backup });
-  const staged = yield* Schema.decodeEffect(Escalation)({
-    nomination: {
-      incident: inbox.id,
-      primary: original,
-      requestedAt: now,
-      due: now + 1000,
-      backup,
-      team,
-      until: now + 10_000,
-    },
-    inbox: { ...inbox, recipient: backup, registration, team },
-    order: yield* Schema.encodeEffect(Schema.fromJsonString(Order))(hold.order),
-    consent: yield* canonical(replacement),
-    policyVersion,
-    stagedAt: now + 2000,
-  });
-  const { target } = hold.order;
-  const state = yield* Schema.decodeEffect(Environment.definition.state)({
-    ...target,
-    _tag: "executing",
-    staticScope: owner,
-    live: null,
-    requester: human,
-    verifier: primary,
-    approver: primary,
-    executor: runner,
-  });
-  const start = yield* Schema.encodeEffect(JournalEntry)({
-    input: Change.make({
-      ...target,
-      actor: Principal.make(runner),
-      generation: Generation.make(target.generation - 1),
-      allowed: true,
-      action: {
-        _tag: "Start",
-        fresh: true,
-        compatible: true,
-        requesterGranted: true,
-        approverGranted: true,
-      },
-    }),
-    receipt: {
-      operation: target.operation,
-      generation: target.generation,
-      result: "executing",
-    },
-    authority: hold.authority,
-  });
-  const startKey = journalKey("Start", target.operation);
-  store.transactionSync(() => {
-    store.kv.put("state", state);
-    store.kv.put(startKey, start);
-    store.kv.put("dispatch", true);
-    store.kv.put(recoveryHoldKey, hold);
-  });
-  const login = yield* request(backup);
-  const poll = (
-    current: () => unknown = () => staged,
-    source = store,
-    actor: Request = login,
-  ) =>
-    missedApproval(source, owner, current, verify, actor).pipe(
-      Effect.provideService(Clock.Clock, clock),
-    );
-  const refuse = Effect.fnUntraced(function* (
-    current: () => unknown,
-    actor: Request = login,
-  ) {
-    const writes = store.writes();
-    const response = yield* Effect.flip(poll(current, store, actor));
-    expect(response.status).toBe(403);
-    expect(response.body).toBeNull();
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
-    expect(store.writes()).toBe(writes);
-  });
-  const incident = (input: unknown) =>
-    deliverIncidentNotice(
-      input,
-      store,
-      owner,
-      () => staged.inbox,
-      verify,
-      login,
-    ).pipe(Effect.provideService(Clock.Clock, clock));
-  return {
-    poll,
-    refuse,
-    incident,
-    clock,
-    staged,
-    store,
-    replacement,
-    state,
-    start,
-    startKey,
-    request,
-    report,
-    submit,
-  };
-});
 
 test("one scoped reminder survives ordinary acknowledgement, repeated polls, new evidence and restart", () =>
   Effect.runPromise(
@@ -261,6 +76,7 @@ test("one scoped reminder survives ordinary acknowledgement, repeated polls, new
       using reopened = Database.deserialize(db.serialize());
       const restarted = storage(reopened);
       const deliveries = [...results, yield* poll(undefined, restarted)];
+      for (const delivery of deliveries) expect(delivery).toEqual(first);
       const seen = new Set<typeof first.id>();
       const fresh = deliveries.filter(({ id }) => {
         if (seen.has(id)) return false;
@@ -297,6 +113,24 @@ test("only the exact held order and eligible nominated human can receive an esca
           ...staged,
           nomination: {
             ...nomination,
+            requestedAt: nomination.requestedAt - 1,
+          },
+        },
+        {
+          ...staged,
+          nomination: { ...nomination, requestedAt: nomination.due },
+        },
+        {
+          ...staged,
+          nomination: {
+            ...nomination,
+            primary: { ...nomination.primary, approver: human },
+          },
+        },
+        {
+          ...staged,
+          nomination: {
+            ...nomination,
             until: nomination.primary.hold.order.expires + 1,
           },
         },
@@ -317,6 +151,19 @@ test("only the exact held order and eligible nominated human can receive an esca
         },
       ])
         yield* refuse(() => row);
+      const self = yield* canonical({
+        ...nomination.primary,
+        approver: nomination.primary.hold.order.operator,
+      });
+      yield* refuse(
+        () => ({
+          ...staged,
+          consent: self,
+          nomination: { ...nomination, backup: human },
+          inbox: { ...inbox, recipient: human },
+        }),
+        yield* request(human),
+      );
       const changed = (next: unknown) => ({
         ...staged,
         inbox: { ...inbox, registration: { ...registration, rules: next } },
@@ -460,6 +307,7 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
           { ...staged.inbox.registration.target, operation: "other" },
         ],
         ["dispatch", false],
+        [recoveryHoldKey, undefined],
         [recoveryHoldKey, { ...replacement.hold, recordedAt: staged.stagedAt }],
       ] as const) {
         // The first read is sound. Only the transaction sees the inconsistency.
@@ -490,3 +338,79 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
       expect(store.kv.get("recovery:gateway-approval")).toEqual(decision);
     }).pipe(Effect.scoped),
   ));
+
+test.each(["promotion", "rollback"] as const)(
+  "a settled %s must agree with the live pointer unless observation failed",
+  (action) =>
+    Effect.gen(function* () {
+      using db = new Database();
+      const { staged, poll, refuse, clock, store } = yield* trial(
+        db,
+        action === "rollback" ? action : undefined,
+      );
+      yield* clock.setTime(staged.stagedAt);
+      const first = yield* poll();
+      const { generation, plan, scope } = staged.inbox.registration.target;
+      const target = staged.inbox.registration.target;
+      const wrongPhase = {
+        ...target,
+        staticScope: owner,
+        live: null,
+        verifier: primary,
+        ...(action === "rollback"
+          ? {
+              _tag: "executing",
+              executor: human,
+              requester: human,
+              approver: primary,
+            }
+          : { _tag: "recovering", executor: human }),
+      };
+      store.transactionSync(() => store.kv.put("state", wrongPhase));
+      yield* refuse(() => staged);
+      const settled = {
+        staticScope: owner,
+        generation,
+        live: plan.release,
+        liveEvidence: plan.evidence,
+      };
+      const successor = {
+        scope,
+        operation: "next",
+        requester: human,
+        verifier: primary,
+        plan: {
+          ...plan,
+          id: hash("next"),
+          release: hash("R43"),
+          evidence: hash("new"),
+        },
+      };
+      for (const phase of [
+        { _tag: "idle" },
+        { ...successor, _tag: "reserved" },
+        { ...successor, _tag: "approved", approver: primary },
+      ]) {
+        const state = { ...settled, ...phase };
+        const set = (value: unknown) =>
+          store.transactionSync(() => store.kv.put("state", value));
+        for (const changed of [
+          { ...state, live: null, liveEvidence: undefined },
+          { ...state, live: hash("R41") },
+          { ...state, liveEvidence: hash("prior") },
+        ]) {
+          set(changed);
+          yield* refuse(() => staged);
+        }
+        set(state);
+        expect(yield* poll()).toEqual(first);
+        set({
+          ...state,
+          failed: true,
+          live: hash("R41"),
+          liveEvidence: hash("prior"),
+        });
+        expect(yield* poll()).toEqual(first);
+      }
+    }).pipe(Effect.scoped, Effect.runPromise),
+);

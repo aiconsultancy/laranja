@@ -81,7 +81,10 @@ export function storage(db: Database) {
   };
 }
 
-export const signed = Effect.fnUntraced(function* (db: Database) {
+export const signed = Effect.fnUntraced(function* (
+  db: Database,
+  mode?: "rollback",
+) {
   const keys = yield* identities();
   const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 3600;
   const token = yield* keys.token(observer, { exp });
@@ -125,7 +128,7 @@ export const signed = Effect.fnUntraced(function* (db: Database) {
     generation: r42.release.generation,
     plan: {
       kind: "static",
-      id: hash("plan"),
+      id: hash(mode === "rollback" ? "evidence" : "plan"),
       evidence: hash("evidence"),
       release: r42.release.artifactDigest,
     },

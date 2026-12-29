@@ -111,7 +111,7 @@ export function journalKey(
   );
 }
 
-type ExecutionReader = { get(key: string): unknown };
+export type ExecutionReader = { get(key: string): unknown };
 
 export function executionEntry(
   kv: ExecutionReader,
