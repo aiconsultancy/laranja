@@ -33,7 +33,14 @@ const rpc = (name: string, args: unknown = {}) => ({
 });
 const payload = Schema.decodeUnknownEffect(
   Schema.Struct({
-    result: Schema.Struct({ structuredContent: Schema.Unknown }),
+    jsonrpc: Schema.Literal("2.0"),
+    id: Schema.Literal(1),
+    result: Schema.Struct({
+      content: Schema.Tuple([
+        Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+      ]),
+      structuredContent: Schema.Unknown,
+    }),
   }),
 );
 
@@ -238,6 +245,10 @@ test(
       ) {
         const reply = yield* payload(
           yield* result("/p/mcp", rpc(name, args), token),
+          strict,
+        );
+        expect(reply.result.content[0].text).toBe(
+          yield* json(reply.result.structuredContent),
         );
         return reply.result.structuredContent;
       });
@@ -368,16 +379,28 @@ test(
       expect((yield* call(other, "/p/project", query)).status).toBe(200);
       const bucket = yield* runtime.bucket;
       const key = manifestKey(report.target);
-      expect(yield* Effect.promise(() => bucket.head(key))).not.toBeNull();
+      const original = yield* Effect.promise(() => bucket.get(key));
+      if (!original) return yield* Effect.die("Missing manifest");
+      const bytes = yield* Effect.promise(() => original.text());
       const changed = yield* Schema.encodeEffect(Schema.fromJsonString(Target))(
         {
           ...report.target,
-          operation: Target.fields.operation.make("other"),
+          operation: Target.fields.operation.make("swap"),
         },
       );
+      expect(report.target.operation).toBe(
+        Target.fields.operation.make("ship"),
+      );
+      expect(bytes.replace('"operation":"ship"', '"operation":"swap"')).toBe(
+        changed,
+      );
+      expect(changed.length).toBe(bytes.length);
       yield* Effect.promise(() => bucket.put(key, changed));
       expect((yield* call(other, "/p/project", query)).status).toBe(503);
+      yield* Effect.promise(() => bucket.put(key, bytes));
+      expect((yield* call(other, "/p/project", query)).status).toBe(200);
       yield* Effect.promise(() => bucket.delete(key));
+      expect(yield* Effect.promise(() => bucket.head(key))).toBeNull();
       for (const response of [
         yield* call(other, "/p/project", query),
         yield* call(other, "/p/environment"),
@@ -403,10 +426,12 @@ test(
         },
       });
       expect(yield* snapshot).toBe(stopped);
-      expect(namespace.calls).toEqual(Array<string>(22).fill(scope));
+      expect(namespace.calls).toEqual(Array<string>(23).fill(scope));
       expect(namespace.lookups).toEqual(namespace.calls);
-      expect(namespace.responses).toHaveLength(21);
-      expect(namespace.responses.slice(-5)).toEqual([200, 503, 503, 503, 503]);
+      expect(namespace.responses).toHaveLength(22);
+      expect(namespace.responses.slice(-6)).toEqual([
+        200, 503, 200, 503, 503, 503,
+      ]);
       expect(fallback).toBe(false);
     }),
   ),
