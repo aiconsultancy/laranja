@@ -36,18 +36,19 @@ test("signed observer evidence retains attribution through restart and rechecks 
         reporter,
         transfers,
       } = yield* signed(db);
-      const target = yield* decode(r42);
       const writes = store.writes();
       expect(yield* submit(store)).toBe("recorded");
       expect(store.writes()).toBe((writes ?? 0) + 1);
-      const snapshot = rebuildSignedIncident(store, owner, target);
+      const snapshot = rebuildSignedIncident(store, owner, registration);
       expect(snapshot).toMatchObject({
         first: { ...report.sample, reporter },
         count: 1,
       });
       using restarted = Database.deserialize(db.serialize());
       const reopened = storage(restarted);
-      expect(rebuildSignedIncident(reopened, owner, target)).toEqual(snapshot);
+      expect(rebuildSignedIncident(reopened, owner, registration)).toEqual(
+        snapshot,
+      );
       expect(yield* submit(reopened)).toBe("replay");
       const changed = {
         ...report,
@@ -84,12 +85,16 @@ test("signed observer evidence retains attribution through restart and rechecks 
         );
       }
       expect(reopened.writes()).toBe(0);
-      expect(rebuildSignedIncident(reopened, owner, target)).toEqual(snapshot);
+      expect(rebuildSignedIncident(reopened, owner, registration)).toEqual(
+        snapshot,
+      );
       const next = { ...restart(4, report.sample.at + 1), role: "serving" };
       expect(yield* submit(reopened, undefined, { ...r42, sample: next })).toBe(
         "recorded",
       );
-      expect(rebuildSignedIncident(reopened, owner, target)).toMatchObject({
+      expect(
+        rebuildSignedIncident(reopened, owner, registration),
+      ).toMatchObject({
         first: { ...report.sample, reporter },
         latest: { ...next, reporter },
         count: 2,
@@ -215,9 +220,7 @@ test("deny unverified identities, revoked or changing grants, stale measurements
         expect(yield* submit(store)).toBe("denied");
         expect(store.writes()).toBe(writes);
       }
-      expect(rebuildSignedIncident(store, owner, yield* decode(r42))).toBe(
-        "missing",
-      );
+      expect(rebuildSignedIncident(store, owner, registration)).toBe("missing");
       db.run("DELETE FROM kv WHERE key='pending'");
       expect(yield* submit(store)).toBe("recorded");
     }).pipe(Effect.scoped),
@@ -251,7 +254,8 @@ test("signed evidence has independent identity, capacity and strict attribution"
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { store, submit, report, reporter } = yield* signed(db);
+      const { store, submit, report, reporter, registration } =
+        yield* signed(db);
       const subject = yield* decode(r42);
       // Seed a pre-intake journal with its original key and wire shape.
       const legacyId = hash(
@@ -286,9 +290,9 @@ test("signed evidence has independent identity, capacity and strict attribution"
       expect(rebuildIncident(store, owner, subject)).toMatchObject({
         count: 64,
       });
-      expect(rebuildSignedIncident(store, owner, subject)).toBe("missing");
+      expect(rebuildSignedIncident(store, owner, registration)).toBe("missing");
       expect(yield* submit(store)).toBe("recorded");
-      const result = rebuildSignedIncident(store, owner, subject);
+      const result = rebuildSignedIncident(store, owner, registration);
       if (typeof result === "string") return yield* Effect.fail(result);
       expect(result.id).not.toBe(legacyId);
       expect(result).toMatchObject({
@@ -322,9 +326,18 @@ test("signed evidence has independent identity, capacity and strict attribution"
         { ...report.sample, reporter: { ...reporter, audience: undefined } },
       ]) {
         store.transactionSync(() =>
-          store.kv.put(key, { subject, samples: [sample] }),
+          store.kv.put(key, {
+            receipt: {
+              target: store.kv.get("applied"),
+              appliedAt: store.kv.get("appliedAt"),
+            },
+            subject,
+            samples: [sample],
+          }),
         );
-        expect(rebuildSignedIncident(store, owner, subject)).toBe("corrupt");
+        expect(rebuildSignedIncident(store, owner, registration)).toBe(
+          "corrupt",
+        );
         expect(yield* submit(store)).toBe("corrupt");
       }
     }).pipe(Effect.scoped),
@@ -344,9 +357,7 @@ test("a switch starting between authentication and commit prevents recording", (
           }),
       };
       expect(yield* submit(racing)).toBe("denied");
-      expect(rebuildSignedIncident(store, owner, yield* decode(r42))).toBe(
-        "missing",
-      );
+      expect(rebuildSignedIncident(store, owner, registration)).toBe("missing");
       db.run("DELETE FROM kv WHERE key='pending'");
       expect(yield* submit(store)).toBe("recorded");
     }).pipe(Effect.scoped),

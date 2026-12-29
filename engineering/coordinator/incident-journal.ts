@@ -67,7 +67,10 @@ const SignedSample = Schema.Struct({
   Schema.makeFilter(({ role }) => role === "serving"),
 );
 const SavedSample = Schema.Union([SignedSample, Sample]);
+const Receipt = Schema.Struct({ target: Target, appliedAt: Timestamp });
+const sameReceipt = Schema.toEquivalence(Receipt);
 const Journal = Schema.Struct({
+  receipt: Schema.optionalKey(Receipt),
   subject: Subject,
   samples: Schema.NonEmptyArray(SavedSample).check(
     Schema.isMaxLength(maxSamples),
@@ -102,8 +105,20 @@ export interface Storage {
 type Source = "unsigned" | "signed";
 const sourceOf = (sample: typeof SavedSample.Type): Source =>
   "reporter" in sample ? "signed" : "unsigned";
+function boundToReceipt(owner: typeof Environment.Type, journal: Journal) {
+  const { receipt, subject, samples } = journal;
+  if (!receipt) return false;
+  const { target, appliedAt } = receipt;
+  const expected = targetSubject(owner, target, subject.scope);
+  return (
+    expected !== undefined &&
+    sameSubject(expected, subject) &&
+    samples.every((sample) => sample.at >= appliedAt)
+  );
+}
+
 function load(
-  source: Source,
+  receipt: typeof Receipt.Type | undefined,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
@@ -123,10 +138,28 @@ function load(
     release.generation,
     release.artifactDigest,
   ].join("/");
-  // Preserve the original rehearsal IDs and keys. Signed reports have
-  // their own first sample, deduplication index and retention budget.
-  const signed = source === "signed";
-  const id = IncidentId.make(hash(signed ? "signed/" + target : target));
+  // Keep unsigned rehearsal keys stable. Different applications must never
+  // consume each other's incident, deduplication or acknowledgement slots.
+  const signed = receipt !== undefined;
+  const source = signed ? "signed" : "unsigned";
+  if (
+    signed &&
+    storage.kv.get("signed-incident:" + hash("signed/" + target)) !== undefined
+  )
+    return "corrupt";
+  const id = IncidentId.make(
+    hash(
+      receipt
+        ? [
+            "applied-v1",
+            target,
+            receipt.target.plan.id,
+            receipt.target.plan.evidence,
+            receipt.appliedAt,
+          ].join("/")
+        : target,
+    ),
+  );
   const key = (signed ? "signed-incident:" : "incident:") + id;
   const value = storage.kv.get(key);
   if (value === undefined) return { id, key, saved: undefined };
@@ -134,6 +167,11 @@ function load(
   if (
     Option.isNone(saved) ||
     !sameSubject(subject, saved.value.subject) ||
+    (signed
+      ? !saved.value.receipt ||
+        !sameReceipt(saved.value.receipt, receipt) ||
+        !boundToReceipt(owner, saved.value)
+      : saved.value.receipt !== undefined) ||
     saved.value.samples.some((sample) => sourceOf(sample) !== source)
   )
     return "corrupt";
@@ -156,16 +194,33 @@ function project(id: typeof IncidentId.Type, { subject, samples }: Journal) {
   return { id, ...subject, first, latest, count: samples.length, peakRestarts };
 }
 
-const rebuild =
-  (source: Source) =>
-  (storage: Storage, owner: typeof Environment.Type, subject: Subject) => {
-    const loaded = load(source, storage, owner, subject);
-    if (typeof loaded === "string") return loaded;
-    return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
-  };
+export function rebuildIncident(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  subject: Subject,
+) {
+  const loaded = load(undefined, storage, owner, subject);
+  if (typeof loaded === "string") return loaded;
+  return loaded.saved ? project(loaded.id, loaded.saved) : "missing";
+}
 
-export const rebuildIncident = rebuild("unsigned");
-export const rebuildSignedIncident = rebuild("signed");
+// An internal projection still needs the operator's historical receipt.
+// The incident key alone cannot distinguish restored deployment histories.
+export function rebuildSignedIncident(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  expected: unknown,
+) {
+  const resolved = decodeRegistration(expected);
+  if (Option.isNone(resolved)) return "corrupt";
+  const registration = resolved.value;
+  const subject = servingSubject(owner, registration);
+  if (!subject) return "wrong-environment";
+  const loaded = load(registration, storage, owner, subject);
+  if (typeof loaded === "string") return loaded;
+  if (!loaded.saved) return "missing";
+  return project(loaded.id, loaded.saved);
+}
 
 // Unsigned rehearsal only. Sample IDs must be stable across retries.
 // Never evict an accepted ID or replace evidence on conflict or overflow.
@@ -183,19 +238,20 @@ export function recordFailure(
   if (!sameSubject(expected, subject) || role !== sample.role)
     return "mismatch";
   return storage.transactionSync(() =>
-    append("unsigned", storage, owner, subject, sample),
+    append(undefined, storage, owner, subject, sample),
   );
 }
 
 function append(
-  source: Source,
+  receipt: typeof Receipt.Type | undefined,
   storage: Storage,
   owner: typeof Environment.Type,
   subject: Subject,
   sample: typeof SavedSample.Type,
 ) {
+  const source = receipt ? "signed" : "unsigned";
   if (sourceOf(sample) !== source) return "invalid";
-  const loaded = load(source, storage, owner, subject);
+  const loaded = load(receipt, storage, owner, subject);
   if (typeof loaded === "string") return loaded;
   const { saved, key, id } = loaded;
   const previous = saved?.samples.find((entry) => entry.id === sample.id);
@@ -208,10 +264,12 @@ function append(
   }
   if (saved && saved.samples.length >= maxSamples) return "full";
   const next: Journal = {
+    ...(receipt && { receipt }),
     subject,
     samples: saved ? [...saved.samples, sample] : [sample],
   };
   storage.kv.put(key, next);
+  if (receipt) confirmWrite(storage, owner, subject, next);
   return project(id, next);
 }
 
@@ -219,7 +277,7 @@ function append(
 // of the request. Its target is the applied generation, not a reservation.
 export const Registration = Schema.Struct({
   rules: Rules,
-  target: Target,
+  ...Receipt.fields,
   serviceId: Scope.fields.serviceId,
 });
 const decodeRegistration = Schema.decodeUnknownOption(Registration, strict);
@@ -232,11 +290,21 @@ export function servingSubject(
   { rules, target, serviceId }: typeof Registration.Type,
 ) {
   const project = rules.policy.changeScope;
+  if (!project || rules.scope !== owner) return;
+  return targetSubject(owner, target, { ...project, serviceId });
+}
+
+function targetSubject(
+  owner: typeof Environment.Type,
+  target: typeof Target.Type,
+  {
+    organizationId,
+    projectId,
+    serviceId,
+  }: Pick<Subject["scope"], "organizationId" | "projectId" | "serviceId">,
+) {
   if (
-    !project ||
-    [project.organizationId, project.projectId, "production"].join("/") !==
-      owner ||
-    rules.scope !== owner ||
+    [organizationId, projectId, "production"].join("/") !== owner ||
     target.scope !== owner ||
     target.plan.kind !== "static" ||
     !target.plan.evidence
@@ -245,7 +313,8 @@ export function servingSubject(
   return Option.getOrUndefined(
     Schema.decodeOption(Subject)({
       scope: {
-        ...project,
+        organizationId,
+        projectId,
         environment: "production",
         serviceId,
         operation: target.operation,
@@ -267,7 +336,7 @@ function freshApplication(
 ) {
   const applied = decodeTarget(kv.get("applied"));
   const since = kv.get("appliedAt");
-  return (
+  if (
     Option.isSome(applied) &&
     sameTarget(target, applied.value) &&
     kv.get("pending") === undefined &&
@@ -275,7 +344,9 @@ function freshApplication(
     since <= at &&
     at <= now &&
     now - at <= 30_000
-  );
+  )
+    return { target, appliedAt: since };
+  return undefined;
 }
 
 // Only the registered observer can submit evidence for an acknowledged
@@ -317,28 +388,33 @@ export const ingestFailure = Effect.fn("incident.ingestFailure")(function* (
     )
   )
     return "denied";
-  return storage.transactionSync(() => {
-    const latest = decodeRegistration(current());
-    // Read the injected clock inside the synchronous transaction.
-    const now = clock.currentTimeMillisUnsafe();
-    if (
-      Option.isNone(latest) ||
-      !sameRegistration(initial.value, latest.value) ||
-      now >= expires ||
-      !grant(rules, principal, "Observe", target, now)
-    )
-      return "denied";
-    if (!freshApplication(storage.kv, target, sample.at, now)) return "denied";
-    const result = append("signed", storage, owner, expected, {
-      ...sample,
-      reporter: {
-        principal,
-        issuer: rules.policy.issuer,
-        audience: rules.policy.audience,
-      },
-    });
-    return typeof result === "string" ? result : "recorded";
-  });
+  return yield* Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        const latest = decodeRegistration(current());
+        // Read the injected clock inside the synchronous transaction.
+        const now = clock.currentTimeMillisUnsafe();
+        if (
+          Option.isNone(latest) ||
+          !sameRegistration(initial.value, latest.value) ||
+          now >= expires ||
+          !grant(rules, principal, "Observe", target, now)
+        )
+          return "denied";
+        const receipt = freshApplication(storage.kv, target, sample.at, now);
+        if (!receipt || !sameReceipt(receipt, initial.value)) return "denied";
+        const result = append(receipt, storage, owner, expected, {
+          ...sample,
+          reporter: {
+            principal,
+            issuer: rules.policy.issuer,
+            audience: rules.policy.audience,
+          },
+        });
+        return typeof result === "string" ? result : ("recorded" as const);
+      }),
+    catch: () => "unavailable" as const,
+  }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
 });
 
 // A signed summary is visible only while every contributing observer
@@ -351,7 +427,7 @@ export function visibleSummary(
 ) {
   const subject = servingSubject(owner, registration);
   if (!subject) return;
-  const loaded = load("signed", storage, owner, subject);
+  const loaded = load(registration, storage, owner, subject);
   if (typeof loaded === "string" || !loaded.saved) return;
   const { rules, target } = registration;
   const { issuer, audience } = rules.policy;
@@ -387,3 +463,195 @@ export function visibleSummary(
     count: samples.length,
   };
 }
+
+// The host resolves a retained deployment and the current policy separately.
+// A frozen operator journal is populated only through ingestFailure while
+// that deployment is applied. The request supplies neither records nor IDs.
+export const IncidentRecovery = Schema.Struct({
+  registration: Registration,
+  operator: Principal.check(Schema.isPattern(/^user:/)),
+  appliedAt: Timestamp,
+  replacedAt: Schema.NullOr(Timestamp),
+}).check(
+  Schema.makeFilter(
+    ({ appliedAt, replacedAt, registration }) =>
+      registration.appliedAt === appliedAt &&
+      (replacedAt === null || replacedAt > appliedAt),
+  ),
+);
+type Recovery = typeof IncidentRecovery.Type;
+const readRecovery = Schema.decodeUnknownOption(IncidentRecovery, strict);
+const sameRecovery = Schema.toEquivalence(IncidentRecovery);
+function sameHistory(a: Journal, b: Journal) {
+  return (
+    a.receipt !== undefined &&
+    b.receipt !== undefined &&
+    sameReceipt(a.receipt, b.receipt) &&
+    sameSubject(a.subject, b.subject) &&
+    a.samples.length === b.samples.length &&
+    a.samples.every((sample, index) => {
+      const other = b.samples[index];
+      return (
+        other !== undefined &&
+        "reporter" in sample &&
+        "reporter" in other &&
+        sameSignedSample(sample, other)
+      );
+    })
+  );
+}
+
+function confirmWrite(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  subject: Subject,
+  next: Journal,
+) {
+  const saved = load(next.receipt, storage, owner, subject);
+  if (
+    typeof saved === "string" ||
+    !saved.saved ||
+    !sameHistory(next, saved.saved)
+  )
+    throw new Error("unconfirmed incident write");
+}
+
+function admittedHistory(
+  storage: Storage,
+  owner: typeof Environment.Type,
+  recovery: Recovery,
+  subject: Subject,
+  clock: Clock.Clock,
+) {
+  const { registration, appliedAt, replacedAt } = recovery;
+  const retained = load(registration, storage, owner, subject);
+  if (typeof retained === "string") return;
+  if (retained.saved) {
+    const summary = visibleSummary(storage, owner, registration, clock);
+    if (
+      retained.saved.receipt?.appliedAt !== appliedAt ||
+      !summary ||
+      (replacedAt !== null && summary.latestAt >= replacedAt)
+    )
+      return;
+  }
+  return retained;
+}
+
+function mergeSamples(source: Journal, destination: Journal | undefined) {
+  if (!destination) return source;
+  const samples: [typeof SavedSample.Type, ...(typeof SavedSample.Type)[]] = [
+    ...destination.samples,
+  ];
+  for (const sample of source.samples) {
+    const earlier = samples.find((entry) => entry.id === sample.id);
+    if (earlier) {
+      if (
+        !("reporter" in earlier) ||
+        !("reporter" in sample) ||
+        !sameSignedSample(earlier, sample)
+      )
+        return;
+    } else {
+      if (samples.length === maxSamples) return "full";
+      samples.push(sample);
+    }
+  }
+  return { ...destination, samples };
+}
+
+function retainedTarget(
+  storage: Storage,
+  { registration, appliedAt }: Recovery,
+) {
+  const applied = decodeTarget(storage.kv.get("applied"));
+  return (
+    Option.isSome(applied) &&
+    sameTarget(registration.target, applied.value) &&
+    storage.kv.get("appliedAt") === appliedAt &&
+    storage.kv.get("pending") === undefined
+  );
+}
+
+function admittedOperator(recovery: Recovery, now: typeof Timestamp.Type) {
+  const {
+    operator,
+    registration: { rules, target },
+    replacedAt,
+  } = recovery;
+  return (
+    (replacedAt === null || replacedAt <= now) &&
+    grant(rules, operator, "Rollback", target, now) &&
+    grant(rules, rules.observer, "Observe", target, now)
+  );
+}
+
+// The snapshot is immutable and authenticated independently of the caller.
+// Reconciliation only adds historical evidence, never a current health report.
+export const reconcileIncident = Effect.fn("incident.reconcile")(function* (
+  storage: Storage,
+  snapshot: Storage,
+  owner: typeof Environment.Type,
+  current: () => unknown,
+  verify: ReturnType<typeof verifier>,
+  request: Request,
+) {
+  const initial = yield* Effect.try({
+    try: () => readRecovery(current()),
+    catch: () => "denied" as const,
+  }).pipe(Effect.orElseSucceed(() => Option.none()));
+  const recovery = Option.getOrUndefined(initial);
+  if (!recovery || request.method !== "POST") return "denied";
+  const { operator, registration } = recovery;
+  const { rules } = registration;
+  const expected = servingSubject(owner, registration);
+  if (!expected) return "denied";
+  const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
+    rules.policy,
+  ).pipe(Effect.option);
+  if (Option.isNone(raw)) return "denied";
+  const actor = yield* verify(raw.value, request).pipe(Effect.option);
+  if (Option.isNone(actor) || actor.value.principal !== operator)
+    return "denied";
+  const clock = yield* Clock.Clock;
+  const started = clock.currentTimeMillisUnsafe();
+  if (!Schema.is(Timestamp)(started) || !admittedOperator(recovery, started))
+    return "denied";
+  const run = Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        if (!retainedTarget(snapshot, recovery)) return "denied";
+        const source = admittedHistory(
+          snapshot,
+          owner,
+          recovery,
+          expected,
+          clock,
+        );
+        if (!source?.saved) return "denied";
+        const into = admittedHistory(storage, owner, recovery, expected, clock);
+        if (!into) return "denied";
+        const next = mergeSamples(source.saved, into.saved);
+        const latest = readRecovery(current());
+        const now = clock.currentTimeMillisUnsafe();
+        if (
+          Option.isNone(latest) ||
+          !sameRecovery(latest.value, recovery) ||
+          !actor.value.sessionActiveAt(now) ||
+          !Schema.is(Timestamp)(now) ||
+          now < started ||
+          !admittedOperator(recovery, now) ||
+          source.saved.samples.some((s) => s.at > now)
+        )
+          return "denied";
+        if (!next) return "conflict";
+        if (next === "full") return next;
+        if (into.saved && sameHistory(into.saved, next)) return "replay";
+        storage.kv.put(into.key, next);
+        confirmWrite(storage, owner, expected, next);
+        return "recorded";
+      }),
+    catch: () => "unavailable" as const,
+  });
+  return yield* run.pipe(Effect.catch((failure) => Effect.succeed(failure)));
+});
