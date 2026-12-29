@@ -12,7 +12,11 @@ import {
 } from "./review-submit.ts";
 
 const strict = { onExcessProperty: "error" } as const;
+export const ReviewBodyDigest = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("ReviewBodyDigest"));
 const independent = Schema.Struct({
+  bodyDigest: ReviewBodyDigest,
   dispatch: ReviewDispatch,
   submission: ReviewSubmission,
 });
@@ -82,7 +86,7 @@ function matches(db: DatabaseSync, verified: Verified) {
     .all(key);
   return (
     rows.length === 3 &&
-    verified.attempts.every(({ dispatch, submission }, index) => {
+    verified.attempts.every(({ dispatch, submission, bodyDigest }, index) => {
       const row = rows[index];
       const text = Option.getOrThrow(encodeSubmission(submission));
       return (
@@ -93,7 +97,8 @@ function matches(db: DatabaseSync, verified: Verified) {
         row["provenance"] === dispatch.provenance &&
         row["dispatch_id"] === dispatch.dispatchId &&
         row["submission"] === text &&
-        row["body_digest"] === hash(text)
+        row["body_digest"] === bodyDigest &&
+        bodyDigest === hash(text)
       );
     })
   );
@@ -124,7 +129,7 @@ export const criticalReviewEvidence = (
         throw new Error("unverified evidence");
       return {
         subject: verified.subject,
-        tier: "critical" as const,
+        preset: "critical" as const,
         dispatches: verified.attempts.map(
           ({ dispatch }) => dispatch.dispatchId,
         ),

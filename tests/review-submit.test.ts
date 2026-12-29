@@ -7,7 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { type Brand, Effect, Option, Schema } from "effect";
 
 import { hash } from "../src/hosts/import-site.ts";
-import { criticalReviewEvidence } from "../src/hosts/review-evidence.ts";
+import {
+  criticalReviewEvidence,
+  type ReviewBodyDigest,
+} from "../src/hosts/review-evidence.ts";
 import {
   initializeReviewJournal,
   ReviewDispatch,
@@ -22,6 +25,7 @@ type Agent = Extract<Dispatch["role"], { _tag: "agent" }>;
 const dispatchId = (name: string) =>
   ReviewDispatch.fields.dispatchId.make(hash(name));
 export type Contract = [
+  Has<"ReviewBodyDigest", typeof ReviewBodyDigest.Type>,
   Has<"ReviewModel", NonNullable<Agent["model"]>>,
   Has<"ReviewEffort", NonNullable<Agent["effort"]>>,
   Has<"ReviewDispatchId", Dispatch["dispatchId"]>,
@@ -459,7 +463,7 @@ const opus = Schema.decodeSync(ReviewDispatch)({
 const attempt = (
   dispatch: Dispatch,
   submission: typeof ReviewSubmission.Encoded = approved,
-) => ({ dispatch, submission });
+) => ({ dispatch, submission, bodyDigest: hash(bytes(textOf(submission))) });
 const checked = {
   subject,
   authors,
@@ -491,13 +495,21 @@ test("critical evidence requires three independent current reviews, including a 
     const before = attempts(db);
     expect(yield* verify(db)).toEqual({
       subject: ticket.subject,
-      tier: "critical",
+      preset: "critical",
       dispatches: [ticket.dispatchId, opus.dispatchId, human.dispatchId],
     });
     const [one, two, three] = checked.attempts;
     for (const current of [
       null,
       { ...checked, authors: [...authors, human.identity] },
+      {
+        ...checked,
+        attempts: [
+          { ...one, bodyDigest: hash(bytes(textOf(one.submission) + "\n")) },
+          two,
+          three,
+        ] as const,
+      },
       { ...checked, attempts: [one, one, three] as const },
       { ...checked, attempts: [two, one, three] as const },
       {
@@ -505,7 +517,15 @@ test("critical evidence requires three independent current reviews, including a 
         attempts: [
           one,
           two,
-          attempt({ ...human, authority: ticket.authority }),
+          attempt(
+            {
+              ...human,
+              authority: ReviewDispatch.fields.authority.make(
+                hash("other authority"),
+              ),
+            },
+            three.submission,
+          ),
         ] as const,
       },
       {
@@ -513,7 +533,7 @@ test("critical evidence requires three independent current reviews, including a 
         attempts: [
           one,
           two,
-          attempt(human, { ...approved, findings: hash("edited") }),
+          attempt(human, { ...three.submission, findings: hash("edited") }),
         ] as const,
       },
       { ...checked, subject: { ...subject, diff: hash("new") } },
@@ -534,6 +554,13 @@ test("critical evidence requires three independent current reviews, including a 
         throw new Error("private cause");
       }).pipe(Effect.flip)).phase,
     ).toBe("verify");
+    expect(
+      (yield* verify(db, () => {
+        db.exec("BEGIN");
+        return checked;
+      }).pipe(Effect.flip)).phase,
+    ).toBe("verify");
+    db.exec("ROLLBACK");
     expect(attempts(db)).toEqual(before);
     // Even a refused objection closes this clean-history rehearsal.
     expect(
@@ -600,7 +627,7 @@ test("critical evidence refuses uncommitted or inconsistent operator records", (
       update.run("changed");
       expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
       update.run(original);
-      expect((yield* verify(db)).tier).toBe("critical");
+      expect((yield* verify(db)).preset).toBe("critical");
     }
   }).pipe(Effect.scoped, Effect.runPromise));
 
