@@ -96,6 +96,14 @@ const fixture = Effect.fnUntraced(function* (
     expiry,
     reserve,
     approve,
+    competing: run(undefined, owner, "other").pipe(
+      Effect.flatMap(({ scope, operation, generation, plan }) =>
+        encode({
+          action: "Request",
+          target: { scope, operation, generation, plan },
+        }),
+      ),
+    ),
     target,
     input,
     registration,
@@ -207,8 +215,16 @@ test(
   "only signed, exact direct targets enter the fresh environment, without a dispatch or command escape",
   rehearsal((runtime, keys) =>
     Effect.gen(function* () {
-      const { owner, reviewer, reserve, approve, target, send, inspect } =
-        yield* fixture(runtime, keys);
+      const {
+        owner,
+        reviewer,
+        reserve,
+        approve,
+        competing,
+        target,
+        send,
+        inspect,
+      } = yield* fixture(runtime, keys);
       const initial = yield* inspect;
       for (const token of [
         "",
@@ -241,6 +257,12 @@ test(
           }),
         )).status,
       ).toBe(404);
+      const stale = yield* json({
+        action: "Request",
+        target: { ...target, generation: 1 },
+      });
+      expect((yield* send(owner, stale)).status).toBe(403);
+      expect(yield* inspect).toEqual(initial);
       const bucket = yield* runtime.bucket;
       yield* Effect.promise(() => bucket.put("release", "existing pilot"));
       expect((yield* send(owner, reserve)).status).toBe(409);
@@ -248,6 +270,8 @@ test(
       yield* Effect.promise(() => bucket.delete("release"));
       expect((yield* send(owner, reserve)).status).toBe(200);
       const reserved = yield* inspect;
+      expect((yield* send(owner, yield* competing)).status).toBe(409);
+      expect(yield* inspect).toEqual(reserved);
       expect((yield* send(owner, approve)).status).toBe(403);
       expect(
         (yield* send(reviewer, approve.replace(target.operation, "other")))
@@ -358,6 +382,66 @@ test(
       ] as const)
         expect((yield* send(actor, body)).status).toBe(409);
       expect(yield* inspect).toEqual({ ...reserved, held: true });
+    }),
+  ),
+  30000,
+);
+
+test(
+  "the first signed decisions require exact journal slots and the original empty pointer",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const {
+        owner,
+        reviewer,
+        reserve,
+        approve,
+        registration,
+        send,
+        inspect,
+        install,
+      } = yield* fixture(runtime, keys);
+      const refuse = Effect.fnUntraced(function* (
+        actor: string,
+        command: string,
+        slots: readonly string[],
+        status: 403 | 409 = 409,
+      ) {
+        const before = yield* inspect;
+        for (const key of slots) {
+          yield* install(registration, { _tag: "Damage", key });
+          const response = yield* send(actor, command);
+          expect(response.status).toBe(status);
+          expect(yield* Effect.promise(() => response.text())).toBe("");
+          expect(yield* inspect).toEqual(before);
+        }
+        yield* install();
+      });
+      yield* refuse(owner, reserve, [
+        "order:2",
+        "admit:other",
+        "Approve:other",
+        "original",
+        "appliedAt",
+        "handover:receipt:1",
+      ]);
+      expect((yield* send(owner, reserve)).status).toBe(200);
+      yield* refuse(reviewer, approve, [
+        "order:9",
+        "Start:other",
+        "Observe:other",
+        "count",
+        "direct:reservation",
+      ]);
+      expect((yield* send(reviewer, approve)).status).toBe(200);
+      yield* refuse(owner, reserve, [
+        "order:9",
+        "Cancel:other",
+        "recovery:reconcile:other",
+      ]);
+      yield* refuse(owner, reserve, ["Approve:ship"], 403);
+      yield* refuse(reviewer, approve, ["admit:other", "order:2"]);
+      expect((yield* send(owner, reserve)).status).toBe(200);
     }),
   ),
   30000,

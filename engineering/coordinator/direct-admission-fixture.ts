@@ -22,6 +22,24 @@ const strict = { onExcessProperty: "error" } as const;
 const fault = Schema.TaggedUnion({
   Replace: { registration: DirectRegistration },
   Hold: {},
+  Damage: {
+    key: Schema.Literals([
+      "order:2",
+      "order:9",
+      "admit:other",
+      "Approve:other",
+      "Cancel:other",
+      "Start:other",
+      "Observe:other",
+      "Approve:ship",
+      "count",
+      "original",
+      "appliedAt",
+      "handover:receipt:1",
+      "recovery:reconcile:other",
+      retainedFolder,
+    ]),
+  },
   Advance: { until: Schema.Natural },
 });
 const fixture = Schema.Struct({
@@ -107,6 +125,21 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       intent,
       clock.setTime(beforeAdmission.until),
     ).pipe(Effect.provideService(Clock.Clock, clock));
+  }
+  if (beforeAdmission?._tag === "Damage") {
+    // Faults only exist during the synthetic request. Restore the injected
+    // slot alone so any accidental admission remains visible to inspection.
+    const { key } = beforeAdmission;
+    const previous = kv.get(key);
+    const damage = Effect.sync(() => kv.put(key, "admit:other"));
+    return yield* admitDirect(ctx, bindings, request, intent, damage).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (previous === undefined) kv.delete(key);
+          else kv.put(key, previous);
+        }),
+      ),
+    );
   }
   const change = Effect.suspend(() => {
     switch (beforeAdmission?._tag) {

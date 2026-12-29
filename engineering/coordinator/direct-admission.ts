@@ -5,6 +5,7 @@ import type {
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
+import { initialState, State as Pointer } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
@@ -33,9 +34,15 @@ const sameRegistration = Schema.toEquivalence(DirectRegistration);
 const entry = Schema.decodeUnknownOption(JournalEntry, strict);
 const sameCommand = Schema.toEquivalence(Change);
 const sameTarget = Schema.toEquivalence(Target);
+const pointer = Schema.decodeUnknownOption(Pointer, strict);
+const samePointer = Schema.toEquivalence(Pointer);
 
 function isolated(kv: SyncKvStorage) {
+  const original = pointer(kv.get("original"));
   return (
+    Option.isSome(original) &&
+    samePointer(original.value, initialState) &&
+    kv.get("appliedAt") === undefined &&
     kv.get(recoveryHoldKey) === undefined &&
     currentHandover(kv) === null &&
     !hasImport(kv) &&
@@ -47,6 +54,34 @@ function isolated(kv: SyncKvStorage) {
 
 type Prepared = Effect.Success<ReturnType<typeof prepareDirectAdmission>>;
 type State = typeof Environment.definition.state.Type;
+
+// This first-release rehearsal permits at most two decisions. Check both
+// indexes, even beyond gaps and under unrelated operation IDs. A third
+// key in any namespace already contradicts every supported phase.
+function exactJournal(kv: SyncKvStorage, decisions: readonly string[]) {
+  if (kv.get("count") !== decisions.length) return false;
+  const expected = new Set(decisions);
+  for (const [index, command] of decisions.entries()) {
+    const order = "order:" + (index + 1);
+    if (kv.get(order) !== command) return false;
+    expected.add(order);
+  }
+  for (const prefix of [
+    "order:",
+    "admit:",
+    "Approve:",
+    "Start:",
+    "Observe:",
+    "Cancel:",
+    "handover:",
+    "migration:",
+    "recovery:",
+    "refresh:",
+  ])
+    for (const [key] of kv.list({ prefix, limit: decisions.length + 1 }))
+      if (!expected.delete(key)) return false;
+  return expected.size === 0;
+}
 
 // One initial reservation in a fresh environment. The accepted Request pins
 // the registration. Only its nominated reviewer can move the same plan on.
@@ -73,10 +108,8 @@ function matches(
   if (state._tag === "idle")
     return (
       command.action._tag === "Request" &&
-      kv.get("count") === 0 &&
       kv.get(retainedFolder) === undefined &&
-      kv.get(request) === undefined &&
-      kv.get(approval) === undefined
+      exactJournal(kv, [])
     );
   if (state._tag !== "reserved" && state._tag !== "approved") return false;
   const original = registration(kv.get(retainedFolder));
@@ -85,30 +118,20 @@ function matches(
     !sameRegistration(original.value, registered) ||
     !sameTarget(state, command) ||
     state.verifier !== registered.reviewer ||
-    state.requester !== registered.archive.view.principal ||
-    kv.get("order:1") !== request
+    state.requester !== registered.archive.view.principal
   )
     return false;
   return state._tag === "reserved"
-    ? kv.get("count") === 1 && kv.get(approval) === undefined
+    ? exactJournal(kv, [request])
     : state.approver === registered.reviewer &&
-        kv.get(approval) !== undefined &&
-        kv.get("count") === 2 &&
-        kv.get("order:2") === approval;
+        exactJournal(kv, [request, approval]);
 }
 
-// Only replay an identical command. A fresh login cannot extend the saved
-// authority. Approval also needs the exact Request, checked by the guard.
-function deadline(
+function savedExpiry(
   kv: SyncKvStorage,
-  state: State,
-  { command, authority }: Prepared,
+  command: Change,
+  authority: Prepared["authority"],
 ) {
-  if (
-    state._tag === "idle" ||
-    (state._tag === "reserved" && command.action._tag === "Approve")
-  )
-    return authority.expires;
   const prior = entry(kv.get(commandKey(command)));
   if (Option.isNone(prior)) return;
   const { input, receipt, authority: original } = prior.value;
@@ -124,6 +147,29 @@ function deadline(
   )
     return;
   return original.expires;
+}
+
+// Approval's guard checks the signed Request. For a delayed Request,
+// check the later approval too, without renewing either decision.
+function deadline(
+  kv: SyncKvStorage,
+  state: State,
+  { command, authority }: Prepared,
+) {
+  if (
+    state._tag === "idle" ||
+    (state._tag === "reserved" && command.action._tag === "Approve")
+  )
+    return authority.expires;
+  if (state._tag === "approved" && command.action._tag === "Request") {
+    const approval = Change.make({
+      ...command,
+      actor: state.approver,
+      action: { _tag: "Approve", fresh: true },
+    });
+    if (!savedExpiry(kv, approval, authority)) return;
+  }
+  return savedExpiry(kv, command, authority);
 }
 
 function admit(
