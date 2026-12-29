@@ -694,31 +694,91 @@ test("an invalid receipt writer response leaves dispatch frozen after restart", 
         "repeated",
         "malformed",
         "false-after-pass",
+        "guard-only",
+        "before-lock",
       ]) {
         using db = fresh();
-        const { run } = yield* setup(db);
+        const { run, at, original, host, hostFor, confirm } = yield* setup(db);
         const guards: boolean[] = [];
         const writer: Pick<
           Parameters<typeof enrolApprover>[0],
           "insertIfCurrent"
         > = {
-          insertIfCurrent(_, __, guard) {
-            if (mode === "false-after-pass") {
-              guards.push(guard());
-              return false;
-            }
-            if (mode === "repeated") guards.push(guard(), guard());
-            return true;
+          insertIfCurrent(expected, receipt, guard) {
+            if (mode === "skipped") return true;
+            const passed = guard();
+            guards.push(passed);
+            if (mode === "before-lock")
+              return host.insertIfCurrent(expected, receipt, () => passed);
+            if (mode === "repeated") guards.push(guard());
+            return mode !== "false-after-pass" && passed;
           },
         };
         if (mode === "malformed")
           Object.assign(writer, { insertIfCurrent: () => "accepted" });
         expect((yield* Effect.flip(run(undefined, writer))).status).toBe(503);
-        if (mode === "false-after-pass") expect(guards).toEqual([true]);
-        else expect(guards).toEqual(mode === "repeated" ? [true, false] : []);
+        if (mode === "skipped" || mode === "malformed")
+          expect(guards).toEqual([]);
+        else
+          expect(guards).toEqual(mode === "repeated" ? [true, false] : [true]);
         using restarted = db.reopen();
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
         expect(() => readReady(restarted)).toThrow();
+        if (mode === "guard-only") {
+          const resumed = yield* handoff(restarted, original);
+          const retry = enrolApprover(
+            hostFor(restarted, undefined, resumed.receipts),
+            confirm(),
+          ).pipe(
+            Effect.provideContext(yield* Layer.build(resumed.visitor)),
+            at,
+          );
+          expect((yield* Effect.flip(retry)).status).toBe(503);
+        }
         expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a redirected or substituted insert cannot restore enrolment readiness", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const redirected of [true, false]) {
+        using db = fresh();
+        const { run, host, recorded } = yield* setup(db);
+        // The INSERT reports one changed row even if it went elsewhere.
+        if (redirected) {
+          db.run("CREATE TABLE elsewhere AS SELECT * FROM enrolment");
+          db.run(`CREATE TRIGGER redirect AFTER INSERT ON enrolment BEGIN
+            INSERT INTO elsewhere VALUES(NEW.id, NEW.data);
+            DELETE FROM enrolment;
+          END`);
+        }
+        const attempt = run(undefined, {
+          insertIfCurrent(expected, receipt, guard) {
+            const actual = redirected
+              ? receipt
+              : EnrolmentReceipt.make({
+                  ...receipt,
+                  authenticatedAt: EnrolmentReceipt.fields.authenticatedAt.make(
+                    receipt.authenticatedAt + 1,
+                  ),
+                });
+            return host.insertIfCurrent(expected, actual, guard);
+          },
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        using restarted = db.reopen();
+        expect(
+          restarted.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(() => readReady(restarted)).toThrow();
+        expect(() => recorded(restarted)).toThrow();
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+        if (redirected)
+          expect(restarted.query("SELECT id FROM elsewhere").get()).toBeNull();
       }
     }).pipe(Effect.scoped),
   ));

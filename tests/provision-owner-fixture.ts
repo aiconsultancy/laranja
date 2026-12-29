@@ -141,10 +141,11 @@ export const handoff = Effect.fnUntraced(function* (
     deepStrictEqual(original, expected);
   };
   const operatorGate = yield* Semaphore.make(1);
-  let active: ReturnType<typeof enter> | undefined;
+  type Session = ReturnType<typeof enter> & { confirmInsert?: () => boolean };
+  let active: Session | undefined;
   const time = InvitationTime.of({
     exclusive(run) {
-      const session = enter();
+      const session: Session = enter();
       active = session;
       try {
         const result = run((observed) => {
@@ -155,7 +156,12 @@ export const handoff = Effect.fnUntraced(function* (
           return greatest;
         });
         // Time-only checks and a refused guard still preserve advances.
-        if (active) session.commit();
+        if (active) {
+          // A passed enrolment guard requires the bound receipt transaction.
+          // An apparent success cannot fall back to a time-only commit.
+          ok(!session.confirmInsert);
+          session.commit();
+        }
         return result;
       } finally {
         active = undefined;
@@ -202,6 +208,7 @@ export const handoff = Effect.fnUntraced(function* (
           }
         : undefined;
       if (!guard()) return undefined;
+      ok(!active.confirmInsert);
       // A caller can catch a write failure. Never follow it with the
       // time-only commit that would otherwise clear the durable stop.
       active = undefined;
@@ -235,13 +242,22 @@ export const handoff = Effect.fnUntraced(function* (
         assertJournal(journal, expected);
         ok(clock === time && binding === store);
       },
+      prepareReceipt(journal: InstallationJournal, confirm: () => boolean) {
+        ok(db === journal && claimed && active);
+        const session = active;
+        return () => {
+          ok(active === session && !session.confirmInsert);
+          session.confirmInsert = confirm;
+        };
+      },
       commit: (
         journal: InstallationJournal,
         guard: () => boolean,
         submit: () => void,
       ) => {
         ok(db === journal);
-        ok(active);
+        // A guard sampled before the write lock cannot authorise this insert.
+        ok(active && !active.confirmInsert);
         const session = active;
         // Acquire the write lock before the final comparison and guard.
         // The enrolment guard's advance is a savepoint until this outer
@@ -254,8 +270,12 @@ export const handoff = Effect.fnUntraced(function* (
               validateRead(load(db));
               if (!guard()) return false;
               active = undefined;
+              ok(session.confirmInsert);
               submit();
               session.commit();
+              // Readiness is still uncommitted. Roll it back with the insert
+              // if this journal does not contain the exact expected bytes.
+              strictEqual(session.confirmInsert(), true);
               return true;
             })
             .immediate();

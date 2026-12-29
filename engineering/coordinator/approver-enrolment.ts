@@ -137,6 +137,10 @@ interface EnrolmentHost {
   // Read synchronously, including inside the open transaction. Do not
   // use a journal reader that requires readiness or starts another lock.
   readonly platformPin: () => unknown;
+  // Pin the exact receipt independently of the writer. On a guard pass
+  // require its confirmation by this dispatch's own journal transaction
+  // before readiness can be restored, even if the writer reports success.
+  readonly prepareReceipt: (expected: Receipt) => () => void;
   readonly insertIfCurrent: (
     expected: Registration,
     receipt: Receipt,
@@ -455,6 +459,7 @@ export const enrolApprover = Effect.fnUntraced(
         !active(rules, nomination.nominee, last)
       )
         return;
+      const requireInsert = host.prepareReceipt(decoded.value);
       let open = true;
       let uncertain = false;
       let passed: boolean | null = false;
@@ -472,6 +477,7 @@ export const enrolApprover = Effect.fnUntraced(
           const error = invitationSubmissionFailure(clock, advance, window);
           if (error?.reason === "unavailable") throw error;
           passed = Option.isNone(matches) ? null : !error && matches.value;
+          if (passed) requireInsert();
           uncertain = false;
           return passed === true;
         });

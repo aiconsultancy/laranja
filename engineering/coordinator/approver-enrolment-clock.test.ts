@@ -190,7 +190,7 @@ test("signed time refusals retain the operator sample after delayed key lookup",
             ...host,
             verify: (policy, request, retain) =>
               verify(policy, request, (before, after) => {
-                // Both observations must precede the journal callback.
+                // Both observations must precede the in-memory attestation.
                 seconds = 5;
                 retain?.(before, after);
               }),

@@ -131,14 +131,16 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     policyVersion,
   };
   const admitted = db;
+  const stored = (db: Database) =>
+    db
+      .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
+      .get();
   const recorded = (db: Database): typeof EnrolmentReceipt.Type | null => {
     ok(admitted.sameAdmission(db));
     let found: typeof EnrolmentReceipt.Type | null = null;
     readReady(db, (snapshot) => {
       retained(snapshot, original);
-      const row = db
-        .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
-        .get();
+      const row = stored(db);
       if (!row) return;
       const receipt = Option.getOrThrow(decode(row.data));
       const { invitation } = snapshot.control;
@@ -166,6 +168,10 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       writer.assertBound(db, time, control.store, original);
       recorded(db);
       return structuredClone(current);
+    },
+    prepareReceipt(receipt) {
+      const expected = Option.getOrThrow(encode(receipt));
+      return writer.prepareReceipt(db, () => stored(db)?.data === expected);
     },
     insertIfCurrent(expected, receipt, guard) {
       const data = Option.getOrThrow(encode(receipt));
