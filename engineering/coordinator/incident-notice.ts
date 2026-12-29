@@ -7,6 +7,7 @@ import {
   type verifier,
 } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
+import { commandBody } from "../../src/hosts/gateway-input.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import type { Scope } from "./environment.ts";
 import {
@@ -201,6 +202,56 @@ export const deliverIncidentNotice = Effect.fn("incident.deliverNotice")(
     );
   },
 );
+
+// Offline browser boundary. The host chooses the exact HTTPS endpoint and
+// current inbox independently. Access authenticates the caller. The body is unsigned.
+const commandCodec = Schema.fromJsonString(DeliveryRequest);
+const replyCodec = Schema.fromJsonString(NoticeDelivery);
+export const incidentReminder = Effect.fn("incident.reminder")(function* (
+  endpoint: URL,
+  ...context: Context
+) {
+  const [storage, owner, current, verify, source] = context;
+  // Capture the assertion and browser headers before streaming the body.
+  const request = yield* Effect.try({
+    try: () => new Request(source),
+    catch: withheld,
+  });
+  const { headers } = request;
+  if (
+    request.method !== "POST" ||
+    endpoint.protocol !== "https:" ||
+    endpoint.href !== endpoint.origin + endpoint.pathname ||
+    request.url !== endpoint.href ||
+    headers.get("Origin") !== endpoint.origin ||
+    headers.get("Sec-Fetch-Site") !== "same-origin" ||
+    headers.get("Content-Type") !== "application/json" ||
+    headers.has("Content-Encoding") ||
+    headers.has("Transfer-Encoding")
+  )
+    return withheld();
+  const raw = yield* commandBody(request, 256);
+  // Both command shapes are ASCII. Reject a stripped BOM, duplicate keys,
+  // escapes and alternative serialisations before resolving the inbox.
+  if (headers.get("Content-Length") !== String(raw.length)) return withheld();
+  const input = yield* Schema.decodeEffect(commandCodec)(raw, strict);
+  if ((yield* Schema.encodeEffect(commandCodec)(input)) !== raw)
+    return withheld();
+  const result = yield* deliverIncidentNotice(
+    input,
+    storage,
+    owner,
+    current,
+    verify,
+    request,
+  );
+  return new Response(yield* Schema.encodeEffect(replyCodec)(result), {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}, Effect.orElseSucceed(withheld));
 
 // A configured service pulls one reminder for its own destination. Only an
 // explicit transport receipt stops retries as delivered. It does not claim

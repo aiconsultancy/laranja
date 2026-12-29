@@ -59,7 +59,9 @@ Run `bun test ./incident-delivery.test.ts` to poll and acknowledge a private rem
 
 Both commands recheck the same current rights as the historical read. The coordinator stores only the acknowledgement ID and time under `incident-ack:` in the same transactional storage. A repeat returns the original receipt. Poll again after an uncertain reply. A 403 can mean that storage failed after committing. Investigate corrupt or future-dated receipts independently and preserve them. Retain the receipt with the journal across restarts and reversions. A new measurement leaves the reminder acknowledged and remains visible through the historical read. Use a trusted clock, a stable mapping of issuer and subject to recipient, durable storage and a host that never reuses incident identities. For services, keep each signed `common_name` unique within its issuer and never reassign it while reminders are retained.
 
-Before hosting, bind the command to the authenticated request body, require POST, enforce same-origin and request-forgery checks for browser requests, and keep the result private and uncached. This local exercise covers no outbound sender, retry scheduler or escalation.
+Run `bun test ./incident-command.test.ts` for the offline browser request. The host chooses the exact HTTPS endpoint and the current inbox independently. Send a same-origin POST with `Origin`, `Sec-Fetch-Site: same-origin`, `X-Laranja-Command: 1` and `Content-Type: application/json`. The host requires the exact byte length and at most 256 bytes. Use [DeliveryRequest](incident-notice.ts) to encode `{"action":"poll"}` or an acknowledgement carrying the delivery ID. The host refuses duplicate fields and alternate encodings. Each response is uncached. Refusals have no body.
+
+Access authenticates the principal, without signing the request body. Before hosting, protect the browser origin, isolate the trusted Access ingress and preserve the original headers and bytes through admission. This exercise registers no route and covers no outbound sender, retry scheduler or escalation.
 
 ### Retry a service delivery offline
 
