@@ -35,7 +35,7 @@ export function projectRecovery(
     case "outcome":
       return "Outcome evidence unconfirmed. Run laranja outcome get with the exact release pin and review the evidence before retrying.";
     case "pipeline":
-      return "Cannot read test history. Check the local operator connection, signed session, selected preview and history permission before retrying.";
+      return "Cannot read test history. Use the in-process operator host. Check the signed session, selected preview and history permission before retrying.";
     case "environment":
       return "Release state unconfirmed. Run laranja environment get and check the operation history before retrying.";
     case "events":
@@ -126,7 +126,12 @@ const readPipeline = Effect.fnUntraced(function* (
   const clock = yield* Clock.Clock;
   const deadline = operator.pipeline.deadline;
   if (!Schema.is(PipelineDeadline)(deadline)) return yield* denied();
-  const remaining = deadline - clock.monotonicTimeNanosUnsafe();
+  const started = yield* Effect.try({
+    try: () => clock.monotonicTimeNanosUnsafe(),
+    catch: denied,
+  });
+  if (typeof started !== "bigint") return yield* denied();
+  const remaining = deadline - started;
   if (remaining <= 0n) return yield* denied();
   let captured:
     | { readonly response: Response; readonly current: () => boolean }
@@ -160,7 +165,9 @@ const readPipeline = Effect.fnUntraced(function* (
   // the final authorization sample and handing the line to the sink.
   return yield* Effect.try({
     try: () => {
-      if (!current() || clock.monotonicTimeNanosUnsafe() >= deadline)
+      if (!current()) throw new Error("expired operator session");
+      const now = clock.monotonicTimeNanosUnsafe();
+      if (typeof now !== "bigint" || now < started || now >= deadline)
         throw new Error("expired operator session");
       logger.log(text);
     },

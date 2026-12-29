@@ -78,7 +78,11 @@ export function pipelineReader(
         checkedPipeline(
           db,
           {
-            ...host,
+            current: () => host.current(),
+            reader: (who) => host.reader(who),
+            verify: (...args) => host.verify(...args),
+            canDiscloseHistory: (who, destination) =>
+              host.canDiscloseHistory(who, destination),
             sessionCurrent: () =>
               (host.sessionCurrent?.() ?? true) && authorized(),
             permitted: (who, destination) =>

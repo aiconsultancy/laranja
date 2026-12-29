@@ -185,7 +185,17 @@ const readAttempt = Effect.fn("pipeline.read")(
       return attempt(
         db,
         {
-          ...reader,
+          read: (input) => reader.read(input),
+          confirmedHistory: (...args) => reader.confirmedHistory(...args),
+          ...(reader.verifiedReport && {
+            verifiedReport: reader.verifiedReport.bind(reader),
+          }),
+          ...(reader.verifiedJUnit && {
+            verifiedJUnit: reader.verifiedJUnit.bind(reader),
+          }),
+          ...(reader.verifiedTRX && {
+            verifiedTRX: reader.verifiedTRX.bind(reader),
+          }),
           verifiedTimeout(candidate, timeout) {
             timeoutAllowed = () =>
               reader.canDiscloseTimeout?.(candidate, timeout) === true;

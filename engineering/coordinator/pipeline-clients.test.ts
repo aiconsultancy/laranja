@@ -46,23 +46,26 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       )(binding.policy),
     };
     let allowed = true;
-    let eligible = true;
+
     let atHandoff = false;
     let advance = 0n;
-    const selected = pipelineReader(db, {
+    const operator: typeof host & { eligible: boolean } = {
       ...host,
+      eligible: true,
       reader(who) {
         const source = host.reader(who);
         return {
           ...source,
-          eligible: (setup, entry) => eligible && source.eligible(setup, entry),
+          eligible: (setup, entry) =>
+            this.eligible && source.eligible(setup, entry),
         };
       },
       canDiscloseHistory: (who, destination) => {
         if (atHandoff) advance = 60_000_000_000n;
         return allowed && host.canDiscloseHistory(who, destination);
       },
-    });
+    };
+    const selected = pipelineReader(db, operator);
     const app = gateway(trackedAccess, undefined, selected);
     const post = Effect.fnUntraced(function* (
       token: string,
@@ -238,15 +241,15 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
         read: access.read.pipe(
           Effect.tap(() =>
             Effect.sync(() => {
-              eligible = false;
+              operator.eligible = false;
             }),
           ),
         ),
       };
     });
     expect(yield* post(reader, rpc, revoked)).toBe(403);
-    expect(eligible).toBe(false);
-    eligible = true;
+    expect(operator.eligible).toBe(false);
+    operator.eligible = true;
     const unavailable = gateway(trackedAccess, undefined, (...args) => {
       const access = selected(...args);
       return (
@@ -286,22 +289,22 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       return {
         ...access,
         current: () => {
-          if (!eligible) checked = true;
+          if (!operator.eligible) checked = true;
           return access.current();
         },
         read: access.read.pipe(
           Effect.flatMap(() => {
-            eligible = false;
+            operator.eligible = false;
             return Effect.fail(new Response("private", { status: 503 }));
           }),
         ),
       };
     });
     expect((yield* Effect.flip(cli)).phase).toBe("access");
-    expect(eligible).toBe(false);
+    expect(operator.eligible).toBe(false);
     expect(checked).toBe(true);
     expect(lines).toHaveLength(1);
-    eligible = true;
+    operator.eligible = true;
     transport = local;
     const other = gateway(
       trackedAccess,
@@ -582,7 +585,7 @@ test.each(["request", "interrupt", "nested", "body"] as const)(
   },
 );
 
-test.each(["interrupt", "timeout"])(
+test.each(["interrupt", "timeout", "deadline", "expired"])(
   "the local CLI joins the operator gateway on %s",
   (mode) =>
     Effect.gen(function* () {
@@ -608,14 +611,30 @@ test.each(["interrupt", "timeout"])(
         undefined,
         pipelineReader(db, host),
       );
+      const start = yield* Clock.monotonicTimeNanos;
+      let submitted = false;
       const read = projectCommand(["pipeline", "get", "--json"], {
         pipeline: {
           deadline: PipelineDeadline.make(
-            (yield* Clock.monotonicTimeNanos) + 60_000_000_000n,
+            start +
+              (mode === "deadline"
+                ? 300_000_000n
+                : mode === "expired"
+                  ? 0n
+                  : 60_000_000_000n),
           ),
-          post: (body) => handle(projectRequest(body, reader), env),
+          post: (body) => {
+            submitted = true;
+            return handle(projectRequest(body, reader), env);
+          },
         },
       });
+      if (mode === "deadline" || mode === "expired") {
+        expect((yield* Effect.flip(read)).phase).toBe("access");
+        expect(submitted).toBe(mode === "deadline");
+        expect(closed).toBe(submitted);
+        return;
+      }
       if (mode === "interrupt") {
         const worker = yield* read.pipe(Effect.forkChild);
         yield* Deferred.await(started);
