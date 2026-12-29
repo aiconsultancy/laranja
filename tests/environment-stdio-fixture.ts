@@ -71,6 +71,7 @@ const rehearsal = Effect.gen(function* () {
   let expired = false;
   let elapsed = 0n;
   let pause = false;
+  let revokeAtDelivery = false;
   const environment = {
     ACCESS_POLICY: raw,
     ENVIRONMENT_SCOPE: scope,
@@ -98,6 +99,7 @@ const rehearsal = Effect.gen(function* () {
           // The wall clock now looks current, despite a full minute passing.
           if (mode === "rollback") elapsed = 60_000_000_000n;
           if (mode === "suspend") pause = true;
+          if (mode === "revoke-at-delivery") revokeAtDelivery = true;
           return Response.json({
             scope,
             generation: 1,
@@ -140,6 +142,7 @@ const rehearsal = Effect.gen(function* () {
     currentTimeMillis: clock.currentTimeMillis,
     currentTimeMillisUnsafe: () => {
       if (pause) elapsed = 60_000_000_000n;
+      if (revokeAtDelivery) current = false;
       return expired ? (now + 60) * 1000 : clock.currentTimeMillisUnsafe();
     },
     currentTimeNanos: clock.currentTimeNanos,

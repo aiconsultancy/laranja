@@ -129,7 +129,15 @@ test("a real stdio client lists just two tools, reads Direct delivery and resume
   expect(fresh.cursor).not.toBe(page.cursor);
 });
 
-test.each(["reader", "expire", "rollback", "suspend", "revoke", "refused"])(
+test.each([
+  "reader",
+  "expire",
+  "rollback",
+  "suspend",
+  "revoke",
+  "revoke-at-delivery",
+  "refused",
+])(
   "the signed gateway reader cannot deliver unavailable state (%s)",
   (mode) => {
     const result = run(bytes(...start, list, get, events), mode);
@@ -502,5 +510,30 @@ test("a rejected cancellation cannot undo a gateway denial", () =>
       expect(calls).toHaveLength(2);
       for (const reply of output.slice(2))
         expect(reply).toMatchObject({ error: { code: -32003 } });
+    }),
+  ));
+
+test("an overflowing open JSON reply cancels the gateway producer", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      let count = 0;
+      const { output, calls } = yield* client(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(256 * 1024 + 1));
+              },
+              cancel() {
+                count++;
+              },
+            }),
+            { headers: { "content-type": "application/json" } },
+          ),
+      );
+      expect(count).toBe(2);
+      expect(calls).toHaveLength(3);
+      for (const reply of output.slice(2))
+        expect(reply).toMatchObject({ error: { code: -32603 } });
     }),
   ));

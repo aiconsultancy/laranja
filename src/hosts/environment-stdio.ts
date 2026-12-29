@@ -95,6 +95,8 @@ export class EnvironmentStdio extends Context.Service<
   {
     readonly input: Stream.Stream<Uint8Array, PlanError>;
     readonly actor: Pick<Actor, "sessionActiveAt" | "allowed" | "changeScope">;
+    // A synchronous, local binding and grant check. The host must fence
+    // it through submission to write, with coherent suspension-aware time.
     readonly current: () => boolean;
     readonly post: (body: string) => Effect.Effect<Response, PlanError>;
     readonly write: (frame: Uint8Array) => undefined;
@@ -270,6 +272,9 @@ const exchange = Effect.fnUntraced(function* (
   return { result: yield* projectResult(command, reply.result, host.actor) };
 });
 
+const accessRefused = (reply: Effect.Success<ReturnType<typeof exchange>>) =>
+  "error" in reply && reply.error.code === -32003;
+
 function line(requestId: Id | null, body: object) {
   const serialized = encode({
     jsonrpc: "2.0",
@@ -292,10 +297,6 @@ const session = Effect.gen(function* () {
   let previousWall = clock.currentTimeMillisUnsafe();
   let offset = BigInt(previousWall) * 1_000_000n - previousTick;
   const active = () => {
-    valid &&=
-      host.current() &&
-      host.actor.allowed("read") &&
-      host.actor.allowed("status") === status;
     // Include a pause during the wall read without adding past sampling
     // delays again. Each observation can only shorten the session.
     const before = clock.monotonicTimeNanosUnsafe();
@@ -309,6 +310,10 @@ const session = Effect.gen(function* () {
       host.actor.sessionActiveAt(now) && host.actor.sessionActiveAt(latest);
     previousTick = after;
     previousWall = now;
+    valid &&=
+      host.actor.allowed("read") &&
+      host.actor.allowed("status") === status &&
+      host.current();
     return valid;
   };
   const seen = new Set<Id>();
@@ -364,7 +369,7 @@ const session = Effect.gen(function* () {
       Effect.orElseSucceed(() => unavailable),
       Effect.catchDefect(() => Effect.succeed(unavailable)),
     );
-    if (reply === denied) valid = false;
+    if (accessRefused(reply)) valid = false;
     const sent = yield* send(requestId, reply, true);
     if (method === "initialize" && "result" in reply && sent)
       phase = "initializing";
