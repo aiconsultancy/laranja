@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema } from "effect";
+import { Clock, DateTime, Effect, Schema } from "effect";
 import {
   createRemoteJWKSet,
   jwtVerify,
@@ -113,7 +113,10 @@ export function changeAuthority(
 
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
-export const verifier = (options: RemoteJWKSetOptions = {}) => {
+export const verifier = (
+  options: RemoteJWKSetOptions = {},
+  time: "system" | "tracked" = "system",
+) => {
   let cached:
     | {
         issuer: typeof Policy.Type.issuer;
@@ -140,6 +143,11 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
         ),
       };
     const { keys } = cached;
+    // Recovery must observe the exact JWT validation instant, including a
+    // backwards jump during key retrieval. All ordinary callers use jose's
+    // system clock. Tracked callers also check the session at commit.
+    const sampled =
+      time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
     const { payload } = yield* Effect.tryPromise({
       try: () =>
         jwtVerify(token, keys, {
@@ -147,6 +155,11 @@ export const verifier = (options: RemoteJWKSetOptions = {}) => {
           audience,
           algorithms: ["RS256"],
           requiredClaims: ["exp", "iat", "sub"],
+          ...(sampled === undefined
+            ? {}
+            : {
+                currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
+              }),
         }),
       catch: denied,
     });

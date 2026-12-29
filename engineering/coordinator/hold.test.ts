@@ -296,3 +296,47 @@ test("recovery requires a monotone clock inside the signed issued-at and not-bef
       }
     }).pipe(Effect.scoped),
   ));
+
+test("a fresh assertion cannot hide a rewind during the signing key lookup", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      const policy = yield* Schema.decodeEffect(Policy)({
+        issuer: keys.issuer,
+        audience: keys.audience,
+        members: [],
+        grants: [],
+      });
+      const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+      const token = yield* keys.token(human, { iat: now - 60, exp: now + 600 });
+      for (const rewind of [false, true]) {
+        const source = yield* TestClock.make();
+        yield* source.setTime((now + 90) * 1000);
+        const check = recoveryClock(source, 0);
+        const run = Effect.runPromiseWith(yield* Effect.context<never>());
+        const verify = verifier(
+          {
+            [customFetch]: () =>
+              run(
+                (rewind ? source.setTime(now * 1000) : Effect.void).pipe(
+                  Effect.as(new Response(keys.jwks)),
+                ),
+              ),
+          },
+          "tracked",
+        );
+        const { sessionActiveAt } = yield* authenticatedActor(
+          policy,
+          new Request("https://coordinator.test", {
+            headers: { "Cf-Access-Jwt-Assertion": token },
+          }),
+          verify,
+        ).pipe(Effect.provideService(Clock.Clock, check.clock));
+        expect(sessionActiveAt(now * 1000)).toBe(true);
+        expect(sessionActiveAt((now + 90) * 1000)).toBe(true);
+        const at = yield* source.currentTimeMillis;
+        expect(at).toBe((rewind ? now : now + 90) * 1000);
+        expect(check.validAt(sessionActiveAt, at, at)).toBe(!rewind);
+      }
+    }).pipe(Effect.scoped),
+  ));

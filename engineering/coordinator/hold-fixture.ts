@@ -1,5 +1,6 @@
 import { Clock, Effect, Option, Schema } from "effect";
 
+import { verifier } from "../../src/hosts/access.ts";
 import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
@@ -20,6 +21,7 @@ import { TrustedHost as Host } from "./trusted-fixture.ts";
 import { execution } from "./worker.ts";
 export { TrialProvider } from "./trusted-fixture.ts";
 
+const verifyRecovery = verifier({}, "tracked");
 const decisionKey = "recovery:gateway-approval";
 const dispatchKey = "recovery:gateway-dispatch";
 const strict = { onExcessProperty: "error" } as const;
@@ -179,10 +181,15 @@ const handleRecovery = Effect.fnUntraced(function* (
   if (target.scope !== scope || !scope.endsWith("/production")) return deny();
   const clock = yield* Clock.Clock;
   const verification = recoveryClock(clock, verificationLeadMs);
-  const session = yield* authorize(bindings.CONTROL, request, {
-    action: "Rollback",
-    target,
-  }).pipe(Effect.provideService(Clock.Clock, verification.clock));
+  const session = yield* authorize(
+    bindings.CONTROL,
+    request,
+    {
+      action: "Rollback",
+      target,
+    },
+    verifyRecovery,
+  ).pipe(Effect.provideService(Clock.Clock, verification.clock));
   const { principal: actor, authority, rules } = session;
   if (
     (path === "/_approve-recovery" ? actor === operator : actor !== operator) ||

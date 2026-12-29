@@ -55,6 +55,7 @@ export const authorize = Effect.fnUntraced(function* (
   bucket: R2Bucket,
   request: Request,
   intent: Intent,
+  verify?: Parameters<typeof authenticatedActor>[2],
 ) {
   const { action, target } = intent;
   const policy = yield* controlRecord(bucket, policyKey(target));
@@ -62,7 +63,7 @@ export const authorize = Effect.fnUntraced(function* (
     policy.text,
     { onExcessProperty: "error" },
   ).pipe(Effect.mapError(refused));
-  const caller = yield* authenticatedActor(rules.policy, request);
+  const caller = yield* authenticatedActor(rules.policy, request, verify);
   const allowed = grant(
     rules,
     caller.principal,
