@@ -30,6 +30,7 @@ import { ImportPreviewInput, parseRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { hostedChangeCommand } from "./hosted-change-cli.ts";
 import { encodeImportProposal } from "./import-site.ts";
+import { managedPlan } from "./managed-cli.ts";
 import { detectPlan, DetectedPlan } from "./managed-discovery.ts";
 import { platformEvidenceCommand } from "./platform-cli.ts";
 import { comparePreview, preview } from "./preview.ts";
@@ -61,7 +62,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja config export\n       laranja config schema | get | plan <file.json|laranja.yaml> | apply <file.json> [--json]\n       laranja environment get | act <action.json> | events <query.json> [--json]\n       laranja events <query.json> [--json]\n       laranja observation get | probe | report <report.json> [--json]\n       laranja outcome get|record|accept <file.json> [--json]\n       laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted preview <proposal.json> <candidate-id> <expected-sequence> <review> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja reconcile-rollback-self <private-dir> <approval> <promoted-deployment>\n       laranja platform-evidence prepare <private-dir> <approval> <scope> <verified-proof.json>\n       laranja platform-evidence observe <version-uuid>\n       laranja platform-evidence <private-dir> <approval> <scope> <verified-proof.json> <promotion.json> <offer.json> <snapshot.json>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json [--detect]]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n> | --verify-candidate <candidate-id> <expected-sequence> <review>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja config export\n       laranja config schema | get | plan <file.json|laranja.yaml> | apply <file.json> [--json]\n       laranja environment get | act <action.json> | events <query.json> [--json]\n       laranja events <query.json> [--json]\n       laranja observation get | probe | report <report.json> [--json]\n       laranja outcome get|record|accept <file.json> [--json]\n       laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted preview <proposal.json> <candidate-id> <expected-sequence> <review> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja reconcile-rollback-self <private-dir> <approval> <promoted-deployment>\n       laranja platform-evidence prepare <private-dir> <approval> <scope> <verified-proof.json>\n       laranja platform-evidence observe <version-uuid>\n       laranja platform-evidence <private-dir> <approval> <scope> <verified-proof.json> <promotion.json> <offer.json> <snapshot.json>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json [--detect [--catalog <file.json> [--manifest <laranja.yaml>]]]]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n> | --verify-candidate <candidate-id> <expected-sequence> <review>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
 const instructions = {
   arguments: usage,
   "github-connection":
@@ -147,22 +148,33 @@ const instructions = {
   output: "Cannot encode or write the result.",
 };
 const invalid = () => PlanError.make({ phase: "arguments" });
-const parse = Effect.fn("cli.parse")(function* (args: readonly string[]) {
-  if (args[0] !== "plan") return yield* invalid();
-  let json = false;
-  let detect = false;
-  let base: typeof GitRef.Type | undefined;
+function planFlags(args: readonly string[]) {
+  const values = new Map<string, string>();
   for (let i = 1; i < args.length; i++) {
-    if (args[i] === "--json" && !json) json = true;
-    else if (args[i] === "--detect" && !detect) detect = true;
-    else if (args[i] === "--base" && base === undefined) {
-      base = yield* Schema.decodeUnknownEffect(GitRef)(args[++i]).pipe(
-        Effect.mapError(invalid),
-      );
-    } else return yield* invalid();
+    const flag = args[i];
+    if (!flag || values.has(flag)) return;
+    if (flag === "--json" || flag === "--detect") values.set(flag, "");
+    else if (["--base", "--catalog", "--manifest"].includes(flag)) {
+      const value = args[++i];
+      if (!value || value.startsWith("-")) return;
+      values.set(flag, value);
+    } else return;
   }
-  if (detect && !json) return yield* invalid();
-  return { json, base, detect };
+  return values;
+}
+const parse = Effect.fn("cli.parse")(function* (args: readonly string[]) {
+  const flags = planFlags(args);
+  if (args[0] !== "plan" || !flags) return yield* invalid();
+  const detect = flags.has("--detect");
+  const json = flags.has("--json");
+  const catalog = flags.get("--catalog");
+  const manifest = flags.get("--manifest");
+  if ((detect && !json) || (catalog && !detect) || (manifest && !catalog))
+    return yield* invalid();
+  const base = yield* Schema.decodeEffect(Schema.UndefinedOr(GitRef))(
+    flags.get("--base"),
+  ).pipe(Effect.mapError(invalid));
+  return { json, base, detect, catalog, manifest };
 });
 
 function render(result: Plan) {
@@ -496,11 +508,16 @@ const runnerCommand = Effect.fn("cli.runner")(function* (
   return yield* invalid();
 });
 const planCommand = Effect.fn("cli.plan")(function* (args: readonly string[]) {
-  const { base, json, detect } = yield* parse(args);
+  const { base, json, detect, catalog, manifest } = yield* parse(args);
   if (detect) {
+    const { head, discovery } = yield* detectPlan(base);
+    if (catalog)
+      return yield* Console.log(
+        yield* managedPlan(head, discovery, catalog, manifest),
+      );
     const output = yield* Schema.encodeEffect(
       Schema.fromJsonString(DetectedPlan),
-    )(yield* detectPlan(base)).pipe(
+    )(discovery).pipe(
       Effect.mapError(() => PlanError.make({ phase: "output" })),
     );
     return yield* Console.log(output);
@@ -579,12 +596,23 @@ const selectedCommand = () => {
     return githubChangeCommand(process.argv.slice(4));
   return changeCommand(process.argv.slice(3));
 };
+const managedInstructions: Partial<Record<PlanError["phase"], string>> = {
+  arguments:
+    "Run laranja plan --json --detect --catalog <file.json> [--manifest <laranja.yaml>]. Check the independent catalog outside the checkout and the optional committed manifest.",
+  mismatch:
+    "Cannot match the detected service and approved choices. Check the exact HEAD, root, image, jobs, reports and minimum healthy interval.",
+};
 const command = selectedCommand().pipe(
   Effect.provide(Layer.mergeAll(localGit, isolated, cloud)),
   Effect.as(0),
   Effect.catchTag("PlanError", (error) =>
     Console.error(
-      projectRecovery(process.argv[2], error.phase) ??
+      (process.argv[2] === "plan" &&
+      (process.argv.includes("--catalog") ||
+        process.argv.includes("--manifest"))
+        ? managedInstructions[error.phase]
+        : undefined) ??
+        projectRecovery(process.argv[2], error.phase) ??
         (previewsSelection ? selectedInstructions[error.phase] : undefined) ??
         (hosted ? hostedInstructions[error.phase] : undefined) ??
         (verifiesCandidate

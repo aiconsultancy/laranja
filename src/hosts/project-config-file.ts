@@ -19,8 +19,9 @@ const conflict = () => PlanError.make({ phase: "conflict" });
 const scalar = Schema.fromJsonString(Schema.Union([Schema.String, Schema.Int]));
 const line = /^([a-zA-Z]+): +("(?:[^"\\]|\\.)*"|0|[1-9][0-9]*) *$/;
 
-export const readPreferences = Effect.fn("config.parseFile")(function* (
+export const readFlatMapping = Effect.fnUntraced(function* (
   source: string,
+  fields: object,
 ) {
   const values = new Map<string, string | number>();
   for (const row of source.split(/\r?\n/)) {
@@ -30,20 +31,21 @@ export const readPreferences = Effect.fn("config.parseFile")(function* (
     const match = line.exec(row);
     const name = match?.[1];
     const raw = match?.[2];
-    if (
-      !name ||
-      !raw ||
-      values.has(name) ||
-      !Object.hasOwn(PreferencesFile.fields, name)
-    )
+    if (!name || !raw || values.has(name) || !Object.hasOwn(fields, name))
       return yield* invalid();
     values.set(
       name,
       yield* Schema.decodeEffect(scalar)(raw).pipe(Effect.mapError(invalid)),
     );
   }
+  return Object.fromEntries(values);
+});
+
+export const readPreferences = Effect.fn("config.parseFile")(function* (
+  source: string,
+) {
   return yield* Schema.decodeUnknownEffect(PreferencesFile)(
-    Object.fromEntries(values),
+    yield* readFlatMapping(source, PreferencesFile.fields),
     { onExcessProperty: "error" },
   ).pipe(Effect.mapError(invalid));
 });

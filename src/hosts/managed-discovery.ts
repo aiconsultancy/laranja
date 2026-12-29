@@ -167,5 +167,5 @@ export const detectPlan = Effect.fn("cli.detectPlan")(function* (
     }),
     { concurrency: 1 },
   );
-  return DetectedPlan.make({ ...result, services });
+  return { head, discovery: DetectedPlan.make({ ...result, services }) };
 });

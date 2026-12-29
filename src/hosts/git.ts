@@ -65,7 +65,10 @@ export function readAsset(entryIdentity: typeof EntryIdentity.Type) {
   );
 }
 
-const snapshot = Effect.fn("git.snapshot")(function* (
+export const checkoutRoot = git(["rev-parse", "--show-toplevel"], "head").pipe(
+  Effect.map((path) => path.slice(0, -1)),
+);
+const resolveCommit = Effect.fnUntraced(function* (
   ref: typeof GitRef.Type,
   phase: "head" | "base",
 ) {
@@ -73,9 +76,17 @@ const snapshot = Effect.fn("git.snapshot")(function* (
     ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
     phase,
   );
-  const revision = yield* Schema.decodeEffect(Revision)(resolved.trim()).pipe(
+  return yield* Schema.decodeEffect(Revision)(resolved.trim()).pipe(
     Effect.mapError(() => PlanError.make({ phase })),
   );
+});
+export const currentHead = resolveCommit(GitRef.make("HEAD"), "head");
+
+const snapshot = Effect.fn("git.snapshot")(function* (
+  ref: typeof GitRef.Type,
+  phase: "head" | "base",
+) {
+  const revision = yield* resolveCommit(ref, phase);
   const listing = yield* git(
     ["ls-tree", "--full-tree", "-rz", revision],
     "tree",
