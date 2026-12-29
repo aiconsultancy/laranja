@@ -7,6 +7,7 @@ import {
   type Principal,
   type verifier,
 } from "../../src/hosts/access.ts";
+import { releaseUnread } from "../../src/hosts/gateway-input.ts";
 import {
   compatibleExecution,
   ManagedTestSetup,
@@ -300,6 +301,7 @@ export function checkedPipeline(
     return Effect.sync(() => signal.removeEventListener("abort", stop));
   });
   return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
+    Effect.ensuring(releaseUnread(request)),
     Effect.flatMap(({ outcome, current }) => {
       if (!current()) return Effect.fail(denied());
       if (Exit.isSuccess(outcome))

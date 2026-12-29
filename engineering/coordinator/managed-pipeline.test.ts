@@ -63,6 +63,40 @@ test("signed preview reader and service see the same redacted failed attempt aft
     expect(users).toEqual(["user:reader", "service:bot.access"]);
   }).pipe(Effect.scoped, Effect.runPromise));
 
+test.each([url, url + "/view"])(
+  "refusal joins cancellation of an unread body at %s",
+  (path) =>
+    Effect.gen(function* () {
+      const { db, reader, host, users } = yield* fixture;
+      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+      for (const aborted of [false, true]) {
+        let closed = 0;
+        const input = new Request(path, {
+          method: "POST",
+          headers: request(reader).headers,
+          ...(aborted && { signal: AbortSignal.abort() }),
+          body: new ReadableStream<Uint8Array>(
+            {
+              cancel() {
+                return execute(
+                  Effect.sync(() => {
+                    closed++;
+                  }).pipe(Effect.delay("5 millis")),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        });
+        expect((yield* Effect.flip(readPipeline(db, host, input))).phase).toBe(
+          "grant",
+        );
+        expect(closed).toBe(1);
+        expect(users).toEqual([]);
+      }
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
 test("an invalid assertion, wrong service, crossed scope or stale candidate cannot open the history reader", () =>
   Effect.gen(function* () {
     const { db, signed, reader, host, users } = yield* fixture;
