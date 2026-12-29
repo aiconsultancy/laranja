@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Result, Schema } from "effect";
+import { Cause, Clock, Effect, Option, Result, Schema } from "effect";
 
 import { Policy, Principal, type verifier } from "../../src/hosts/access.ts";
 import {
@@ -140,7 +140,14 @@ const checkReservation = Effect.fnUntraced(function* (
   check: () => boolean,
 ) {
   if (!check()) return yield* Effect.fail(deny());
-  const current = state(yield* host.state.pipe(Effect.mapError(unavailable)));
+  const current = state(
+    yield* Effect.suspend(() => host.state).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        () => Effect.fail(unavailable()),
+      ),
+    ),
+  );
   if (Option.isNone(current)) return yield* Effect.fail(deny());
   const snapshot = current.value;
   if (
@@ -277,6 +284,13 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
   const op = yield* Schema.decodeUnknownEffect(Target.fields.operation)(
     intent._tag === "Request" ? intent.operation : intent.expected.operation,
   ).pipe(Effect.mapError(deny));
+  // Direct requests must already be eligible for independent approval
+  // under the exact registration that will be retained.
+  if (
+    rules.policy.verifiers?.includes(requester) ||
+    rules.delegations.some((row) => row.operation === op)
+  )
+    return yield* Effect.fail(deny());
   const { artifactDigest, generation } = archive.view.input;
   const receipt = yield* encode(archive).pipe(Effect.mapError(deny));
   const evidence = EvidenceId.make(
@@ -310,12 +324,7 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
       },
     },
   });
-  if (
-    intent._tag === "Approve" &&
-    (!sameTarget(target, intent.expected) ||
-      rules.policy.verifiers?.includes(requester) ||
-      rules.delegations.some((row) => row.operation === op))
-  )
+  if (intent._tag === "Approve" && !sameTarget(target, intent.expected))
     return yield* Effect.fail(deny());
 
   const check = guard(

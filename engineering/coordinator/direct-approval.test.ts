@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Cause, Clock, Effect, Exit, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import { initialState } from "../../src/release/index.ts";
@@ -49,6 +49,45 @@ test(
           const client = coordinator(runtime, scope);
           yield* client.seed(initialState);
           const input = record.entry.input;
+          const { registration } = record;
+          const { rules, binding, reviewer } = registration;
+          const delegation = {
+            operation: target.operation,
+            generation: target.generation,
+            plan: target.plan,
+            id: "delegated",
+            delegator: input.actor,
+            agent: "service:bot.access",
+            team: "ops",
+            expires: 2_000_000_000_000,
+          };
+          for (const conflict of [
+            {
+              ...rules,
+              policy: { ...rules.policy, verifiers: [reviewer, input.actor] },
+            },
+            { ...rules, delegations: [delegation] },
+          ]) {
+            const updated = {
+              ...registration,
+              rules: conflict,
+              binding: { ...binding, policy: conflict.policy },
+            };
+            const current = () => updated;
+            yield* denied(run(current));
+            yield* denied(
+              directApproval(
+                {
+                  ...approval,
+                  current,
+                  retained: () => ({ ...record, registration: updated }),
+                },
+                signed,
+                target,
+              ),
+            );
+          }
+          expect(yield* client.state).toMatchObject({ _tag: "idle" });
           const receipt = yield* client.decide(input);
           const entry = yield* Schema.decodeUnknownEffect(JournalEntry)({
             input,
@@ -72,7 +111,6 @@ test(
             _tag: "approved",
             approver: command.actor,
           });
-          const { registration } = record;
           for (const principal of [input.actor, command.actor]) {
             const revoked = {
               ...registration,
@@ -98,9 +136,18 @@ test(
             approver: command.actor,
             live: null,
           });
+          const pendingRetry = yield* approve;
           expect(
             yield* client.decide({ ...input, action: { _tag: "Cancel" } }),
           ).toMatchObject({ result: "cancelled" });
+          // A delayed retry returns its historical receipt only.
+          expect(yield* client.decide(pendingRetry)).toMatchObject({
+            result: "approved",
+          });
+          expect(yield* client.state).toMatchObject({
+            _tag: "idle",
+            live: null,
+          });
           expect((yield* Effect.flip(approve)).status).toBe(403);
           const next = yield* run(undefined, owner, "replacement");
           expect(yield* client.decide(next)).toMatchObject({
@@ -139,6 +186,24 @@ test("reject substituted identities, plan, retained Request, bytes and current r
         yield* denied(directApproval(approval, request(token), target));
       }
       yield* denied(directApproval(approval, request("invalid"), target));
+      for (const claims of [
+        { iss: "https://other.cloudflareaccess.com" },
+        { aud: ["c".repeat(64)] },
+      ]) {
+        const token = yield* Effect.promise(() => sign("check", claims));
+        yield* denied(directApproval(approval, request(token), target));
+      }
+      const { headers } = signed;
+      for (const wrong of [
+        new Request(signed.url, { headers }),
+        new Request("https://other.example.org", { method: "POST", headers }),
+      ])
+        yield* denied(directApproval(approval, wrong, target));
+      const current = () => ({
+        ...registration,
+        binding: { ...registration.binding, revision: 2 },
+      });
+      yield* denied(directApproval({ ...approval, current }, signed, target));
       for (const patch of [
         { scope: "studio/other/production" },
         { operation: "other" },
@@ -171,6 +236,11 @@ test("reject substituted identities, plan, retained Request, bytes and current r
         { live: "a".repeat(64) },
         { _tag: "idle" },
         { _tag: "approved", approver: "user:reader" },
+        {
+          _tag: "executing",
+          approver: registration.reviewer,
+          executor: "service:runner.access",
+        },
         { unexpected: true },
       ])
         yield* denied(
@@ -215,7 +285,7 @@ test("reject substituted identities, plan, retained Request, bytes and current r
     }),
   ));
 
-test("require the original grants, reject role overlap and refuse delegated attribution", () =>
+test("require the original grants and reject role overlap", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const { approval, target, signed, record } = yield* rehearsal();
@@ -248,22 +318,11 @@ test("require the original grants, reject role overlap and refuse delegated attr
           target,
         ),
       );
-      const delegation = {
-        operation: target.operation,
-        generation: target.generation,
-        plan: target.plan,
-        id: "delegated",
-        delegator: requester,
-        agent: "service:bot.access",
-        team: "ops",
-        expires: 2_000_000_000_000,
-      };
       for (const principal of [reviewer, requester]) {
         for (const changed of [
           { ...rules, revoked: [principal] },
           { ...rules, observer: principal },
           { ...rules, policy: { ...policy, runner: principal } },
-          { ...rules, policy: { ...policy, verifiers: [reviewer, requester] } },
           {
             ...rules,
             policy: {
@@ -283,7 +342,6 @@ test("require the original grants, reject role overlap and refuse delegated attr
               ],
             },
           },
-          { ...rules, delegations: [delegation] },
           {
             ...rules,
             expiries: rules.expiries.map((row) =>
@@ -328,15 +386,17 @@ test("recheck the journal and hide a failed read after revocation", () =>
           rules: { ...registration.rules, revoked: [principal] },
         };
         for (const at of [1, 2]) {
-          for (const outage of [false, true]) {
+          for (const result of [
+            Effect.succeed(snapshot),
+            Effect.fail(unavailable()),
+            Effect.die("journal outage"),
+          ]) {
             let reads = 0;
             const host = {
               ...approval,
               current: () => (reads >= at ? revoked : registration),
               state: Effect.suspend(() =>
-                ++reads === at && outage
-                  ? Effect.fail(unavailable())
-                  : Effect.succeed(snapshot),
+                ++reads === at ? result : Effect.succeed(snapshot),
               ),
             };
             yield* denied(directApproval(host, signed, target));
@@ -353,17 +413,33 @@ test("recheck the journal and hide a failed read after revocation", () =>
         yield* denied(directApproval({ ...approval, state }, signed, target));
         expect(reads).toBe(2);
       }
-      const offline = yield* Effect.flip(
-        directApproval(
-          {
-            ...approval,
-            state: Effect.fail(unavailable()),
+      for (const failure of [
+        { state: Effect.fail(unavailable()) },
+        { state: Effect.die("journal outage") },
+        {
+          store: {
+            ...approval.store,
+            get: () => Promise.reject(new Error("archive outage")),
           },
+        },
+      ]) {
+        const offline = yield* Effect.flip(
+          directApproval({ ...approval, ...failure }, signed, target),
+        );
+        expect(offline.status).toBe(503);
+        expect(offline.body).toBeNull();
+      }
+      const interrupted = yield* Effect.exit(
+        directApproval(
+          { ...approval, state: Effect.interrupt },
           signed,
           target,
         ),
       );
-      expect(offline.status).toBe(503);
+      expect(
+        Exit.isFailure(interrupted) &&
+          Cause.hasInterruptsOnly(interrupted.cause),
+      ).toBe(true);
     }),
   ));
 
