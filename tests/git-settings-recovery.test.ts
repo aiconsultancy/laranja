@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
-import { GitSettingsArchive } from "../src/hosts/git-settings-record.ts";
 import {
+  GitSettingsArchive,
+  settingsArchive,
   acceptedSettings,
   proposeSettings,
   verifySettingsAcceptance,
@@ -22,7 +23,7 @@ import {
   state,
   yaml,
 } from "./git-settings-fixture.ts";
-import { owner } from "./site-fixture.ts";
+import { authorize, owner } from "./site-fixture.ts";
 
 test("one fenced project accepts two reviews then recovers forward after rejection and cleanup", () =>
   Effect.runPromise(
@@ -91,6 +92,27 @@ test("one fenced project accepts two reviews then recovers forward after rejecti
       expect(saved.rejected).toEqual([stale.incoming.head]);
       expect(original.retained()?.accepted).toEqual(saved.accepted);
       expect(saved.accepted).toEqual(restored);
+      const entries = project.history();
+      expect(entries.map((entry) => entry.archive.accepted)).toEqual([
+        null,
+        null,
+        accepted,
+        accepted,
+        accepted,
+        latest,
+        latest,
+        latest,
+        latest,
+        restored,
+      ]);
+      expect(entries[3]?.archive.incoming).toEqual(second.incoming);
+      expect(entries[4]?.archive.incoming).toEqual(fresh.incoming);
+      expect(entries[6]?.archive.incoming).toEqual(stale.incoming);
+      expect(entries[7]?.archive.rejected).toEqual([stale.incoming.head]);
+      expect(entries[7]?.locked.warningHours).toBe(true);
+      expect(entries[7]?.policy).toEqual(saved.policy);
+      entries.pop();
+      expect(project.history().at(-1)?.archive.accepted).toEqual(restored);
       const effective = (yield* acceptedSettings(original, actor)).effective;
       expect(Number(effective.revision)).toBe(3);
       expect(String(effective.guidance)).toBe("Check labels.");
@@ -153,6 +175,7 @@ test("an undecidable tree remains the recovery parent even after a reviewed repe
         );
         expect(storage.values.get(key)).toBe(marker);
         expect(storage.values.size).toBe(rewind ? 4 : 3);
+        expect(project.history()[3]?.tree).toEqual(observed);
         expect(receipt.base).toBe(observed.revision);
         expect(receipt.proposal.acceptedHead).toBe(accepted.head);
         expect((yield* acceptedSettings(original, request())).head).toBe(
@@ -284,6 +307,10 @@ test("an independently reviewed child overtakes a pending move after its candida
       expect(receipt.base).toBe(first.incoming.head);
       const saved = yield* restart(old);
       expect(saved.settled).toEqual([first.incoming.head, receipt.head]);
+      const retained = project.history();
+      expect(retained[1]?.archive.incoming).toEqual(first.incoming);
+      expect(retained[1]?.tree).toEqual(first.tree);
+      expect(retained[2]?.archive.incoming).toEqual(child.incoming);
       expect(saved.rejected).toEqual([]);
       expect(saved.accepted).toEqual(receipt);
     }),
@@ -499,7 +526,12 @@ test("a restore cannot replace a pending approval or undo a current lock or gran
         ...access,
         members: access.members.filter((m) => m.principal !== "user:reviewer"),
       });
+      const live = yield* restart(writer);
       project.restoreSnapshot(pending);
+      expect(
+        (yield* Effect.flip(proposeSettings(writer, request(), yaml))).phase,
+      ).toBe("store");
+      project.restoreSnapshot(live);
       const restored = yield* restart(writer);
       expect(restored.locked.warningHours).toBe(true);
       expect(restored.policy.members).toHaveLength(access.members.length - 1);
@@ -511,5 +543,81 @@ test("a restore cannot replace a pending approval or undo a current lock or gran
         (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
       ).toBe("evidence");
       expect((yield* restart(writer)).rejected).toEqual([incoming.head]);
+    }),
+  ));
+
+test("live grant and lock divergence each stop reads and commits during verification", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const change of ["policy", "lock"]) {
+        const project = yield* openProject();
+        const first = yield* project.next(yaml);
+        const writer = first.writer();
+        const before = project.history();
+        const pending = yield* restart(writer);
+        const diverge = Effect.gen(function* () {
+          if (change === "policy")
+            yield* project.setPolicy({
+              ...access,
+              members: access.members.filter(
+                (m) => m.principal !== "user:reviewer",
+              ),
+            });
+          else yield* first.locks({ ...state.locked, warningHours: true });
+          project.restoreSnapshot(pending);
+        });
+        const verify: typeof authorize = (raw, req) =>
+          authorize(raw, req).pipe(
+            Effect.tap(() => diverge.pipe(Effect.orDie)),
+          );
+        expect(
+          (yield* Effect.flip(
+            verifySettingsAcceptance({ ...writer, verify }, request()),
+          )).phase,
+        ).toBe("conflict");
+        expect(
+          (yield* Effect.flip(proposeSettings(writer, request(), yaml))).phase,
+        ).toBe("store");
+        expect(project.history()).toEqual(before);
+      }
+    }),
+  ));
+
+test("a decision must append one closure and retain its matching archive", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { project } = yield* reviewed();
+      const second = yield* project.next(
+        yaml.replace("expected: 0", "expected: 1"),
+      );
+      const writer = second.writer();
+      const actor = request(second.authorToken);
+      const before = project.history();
+      for (const fault of ["drop", "mismatch"]) {
+        const recordIfCurrent: typeof writer.recordIfCurrent = (
+          review,
+          expected,
+          next,
+          archive,
+        ) => {
+          const truncated = { ...next, settled: [next.head] };
+          return writer.recordIfCurrent(
+            review,
+            expected,
+            fault === "drop" ? truncated : next,
+            fault === "drop"
+              ? settingsArchive(truncated)
+              : { ...archive, rejected: [next.head] },
+          );
+        };
+        expect(
+          (yield* Effect.flip(
+            verifySettingsAcceptance({ ...writer, recordIfCurrent }, actor),
+          )).phase,
+        ).toBe("conflict");
+        expect(project.history()).toEqual(before);
+      }
+      yield* verifySettingsAcceptance(writer, actor);
+      expect(project.history()).toHaveLength(before.length + 1);
     }),
   ));

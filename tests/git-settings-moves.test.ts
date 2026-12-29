@@ -25,6 +25,7 @@ import {
   openProject,
   host,
   initialized,
+  loseReply,
   request,
   restart,
   retain,
@@ -864,9 +865,10 @@ test("a newer operator archive prevents commit even if the whole local pair rewi
       const rejectAndRestore = Effect.gen(function* () {
         yield* first.locks({ ...state.locked, warningHours: true });
         expect(
-          (yield* Effect.flip(verifySettingsAcceptance(writer, request())))
-            .phase,
-        ).toBe("evidence");
+          (yield* Effect.flip(
+            verifySettingsAcceptance(loseReply(writer), request()),
+          )).phase,
+        ).toBe("store");
         expect(writer.retained()?.rejected).toEqual([first.incoming.head]);
         yield* first.locks(state.locked);
         project.restoreSnapshot(pending, early);
@@ -882,5 +884,32 @@ test("a newer operator archive prevents commit even if the whole local pair rewi
       ).toBe("conflict");
       expect(writer.current()).toEqual(pending);
       expect(writer.retained()).toBeNull();
+    }),
+  ));
+
+test("a handle bound to another pin cannot close an intact pending move", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const writer = first.writer();
+      const { pin } = first.incoming;
+      const sibling = first.incoming.review.candidates[1]?.pin;
+      if (!sibling) return yield* Effect.die("Missing alternative pin");
+      const history = project.history();
+      for (const other of [
+        sibling,
+        { ...pin, specification: sibling.specification },
+      ]) {
+        const stale = first.misboundWriter(other);
+        expect(stale.current()).toEqual(writer.current());
+        expect(stale.retained()).toEqual(writer.retained());
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(stale, request())))
+            .phase,
+        ).toBe("conflict");
+        expect(project.history()).toEqual(history);
+      }
+      yield* verifySettingsAcceptance(writer, request());
     }),
   ));

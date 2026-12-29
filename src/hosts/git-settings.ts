@@ -28,6 +28,7 @@ import { prepareConfigPlan, ProjectConfig } from "./project-config.ts";
 export {
   GitSettings,
   GitSettingsArchive,
+  GitSettingsLoad,
   settingsArchive,
   GitSettingsReceipt,
   GitSettingsSnapshot,
