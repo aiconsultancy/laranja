@@ -31,7 +31,7 @@ export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRunti
 ) {}
 
 interface OperatorRelay {
-  readonly channel: "admin" | "approval" | "import-status";
+  readonly channel: "admin" | "approval" | "import-status" | "receipt";
   readonly origin: string;
   readonly orderDigest: string;
 }

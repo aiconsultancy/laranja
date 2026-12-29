@@ -3,7 +3,7 @@ import type {
   R2Bucket,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
-import { Clock, Effect, Option, Schema, Stream } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
@@ -20,6 +20,7 @@ import {
   decisionUse,
   type Decision,
 } from "./handover-approval.ts";
+import { emptyInspection } from "./handover-order.ts";
 import {
   currentHandover,
   Epoch,
@@ -177,24 +178,6 @@ const verifiedSource = Effect.fnUntraced(function* (
 type ReadHost = Pick<DurableObjectState, "id"> & {
   readonly storage: { readonly kv: Pick<SyncKvStorage, "get" | "list"> };
 };
-const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
-  const { body } = request;
-  if (body !== null) {
-    // Workerd can expose an empty POST as a stream. Read at most one data
-    // chunk. Bound the wait because TrustedHost serialises all operations.
-    const first = yield* Stream.fromReadableStream({
-      evaluate: () => body,
-      onError: () => deny(400),
-    }).pipe(
-      Stream.filter((chunk) => chunk.byteLength > 0),
-      Stream.runHead,
-      Effect.timeout("1 second"),
-      Effect.mapError(() => deny(400)),
-    );
-    if (Option.isSome(first)) return yield* Effect.fail(deny(400));
-  }
-});
-
 const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 
 function matchesImport(
@@ -311,7 +294,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   request: Request,
 ) {
   const checked = yield* checkedOrder(ctx, bindings, request, "reader");
-  yield* requireEmptyBody(request);
+  if (!(yield* emptyInspection(request))) return deny(400);
   const {
     order: { instruction },
     digest,
@@ -435,7 +418,7 @@ export const importStatus = Effect.fnUntraced(function* (
     recheck,
   } = yield* checkedOrder(ctx, bindings, request, "operator");
   if (instruction._tag !== "Import") return conflict();
-  yield* requireEmptyBody(request);
+  if (!(yield* emptyInspection(request))) return deny(400);
   const { kv } = ctx.storage;
   const pilot = yield* readPilot(bindings.STORE);
   if (!(yield* confirmed(bindings, target))) return conflict();

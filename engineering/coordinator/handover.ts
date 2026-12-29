@@ -3,12 +3,11 @@ import { Option, Schema } from "effect";
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight, Scope } from "./environment.ts";
+import { Epoch } from "./handover-order.ts";
 import { possibleSnapshot, snapshot } from "./snapshot.ts";
 import { execution, seed } from "./worker.ts";
 
-export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
-  Schema.brand("TrialWriterEpoch"),
-);
+export { Epoch } from "./handover-order.ts";
 const Writer = Schema.Literals(["pilot", "coordinator"]);
 export const HandoverPermit = Schema.Struct({
   scope: Scope,

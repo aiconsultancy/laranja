@@ -6,6 +6,7 @@ import { initialState } from "../../src/release/index.ts";
 import admin from "./admin-channel.ts";
 import approval from "./approval-channel.ts";
 import inspectImport from "./import-status-channel.ts";
+import receiptReader from "./receipt-channel.ts";
 
 const origin = "https://site.example.org";
 const path = "/p/coordinator-admin";
@@ -411,6 +412,201 @@ test("an approval relay refuses unauthorised input and reports anything but an e
           503,
         );
         expect(probe.calls).toHaveLength(1);
+      }
+    }),
+  ));
+
+const receiptUrl = origin + "/p/coordinator-receipt";
+const inspect = (...args: Parameters<typeof receiptReader.fetch>) =>
+  Effect.promise(() => receiptReader.fetch(...args));
+
+test("the receipt channel pins the operator request and retains conflict warnings without claiming success", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const instruction = { _tag: "Restore", scope, epoch: 2 };
+      const fence = {
+        scope,
+        epoch: 3,
+        phase: "restored",
+        pointer: initialState,
+      };
+      const saved = {
+        order: digest,
+        approvedAt: 37,
+        receipt: { instruction, fence },
+      };
+      const stamp = digest + ":37";
+      const confirmed = { ...saved, reopening: { _tag: "Confirmed", stamp } };
+      const conflict = { ...saved, reopeningEvidence: "unverified" };
+      const transition = (_tag: string, epoch: number, phase: string) => ({
+        ...saved,
+        receipt: {
+          instruction: { _tag, epoch, scope },
+          fence: { ...fence, epoch: epoch + 1, phase },
+        },
+      });
+      const pause = transition("Pause", 1, "paused");
+      const activate = transition("Activate", 2, "active");
+      for (const [status, answer] of [
+        [200, confirmed],
+        [200, pause],
+        [200, activate],
+        [409, { ...pause, reopeningEvidence: "unverified" }],
+        [409, { ...activate, importExecution: "unverified" }],
+        [
+          200,
+          {
+            ...transition("Restore", 3, "restored"),
+            reopening: confirmed.reopening,
+          },
+        ],
+        [
+          200,
+          {
+            ...saved,
+            reopening: { _tag: "Unconfirmed", fence: "prior", stamps: [stamp] },
+          },
+        ],
+        [200, { ...saved, reopening: { _tag: "NoRecord" } }],
+        [409, conflict],
+        [409, { ...confirmed, importExecution: "unverified" }],
+        [409, { ...conflict, importExecution: "unverified" }],
+      ] as const) {
+        const { env, calls } = fixture(() =>
+          Promise.resolve(
+            Response.json(answer, {
+              status,
+              headers: { "X-Private": "secret" },
+            }),
+          ),
+        );
+        const response = yield* inspect(request({}, {}, receiptUrl), env);
+        expect(response.status).toBe(status);
+        expect(response.headers.get("Cache-Control")).toBe("no-store");
+        expect(response.headers.has("X-Private")).toBe(false);
+        expect(yield* Effect.promise<unknown>(() => response.json())).toEqual(
+          answer,
+        );
+        expect(calls).toHaveLength(1);
+        const call = calls.at(0);
+        expect(call?.name).toBe(scope);
+        expect(call?.input.url).toBe(
+          "https://coordinator.invalid/_handover-receipt",
+        );
+        expect(call?.input.method).toBe("POST");
+        expect(call?.input.redirect).toBe("manual");
+        expect(call?.input.body).toBeNull();
+        expect(call && Object.fromEntries(call.input.headers)).toEqual({
+          [assertion.toLowerCase()]: token,
+          [orderHeader.toLowerCase()]: digest,
+        });
+      }
+      const streamed = fixture(() => Promise.resolve(Response.json(confirmed)));
+      const empty = request({}, { body: "" }, receiptUrl);
+      empty.headers.delete("Content-Length");
+      expect(empty.body).not.toBeNull();
+      expect((yield* inspect(empty, streamed.env)).status).toBe(200);
+      expect(streamed.calls).toHaveLength(1);
+      const plain = fixture(() =>
+        Promise.resolve(new Response(null, { status: 409 })),
+      );
+      yield* expectEmpty(
+        yield* inspect(request({}, {}, receiptUrl), plain.env),
+        503,
+      );
+      const blocked = fixture(() => Promise.resolve(Response.json(confirmed)));
+      for (const [input, status] of [
+        [request(), 404],
+        [request({}, {}, statusUrl), 404],
+        [request({}, {}, approvalUrl), 404],
+        [request({}, {}, receiptUrl + "?execute=true"), 404],
+        [request({}, { method: "GET" }, receiptUrl), 405],
+        [request({ Origin: origin }, {}, receiptUrl), 403],
+        [request({ "Sec-Fetch-Site": "none" }, {}, receiptUrl), 403],
+        [request({ [assertion]: "" }, {}, receiptUrl), 403],
+        [request({ [orderHeader]: "b".repeat(64) }, {}, receiptUrl), 403],
+        [request({}, { body: "Restore" }, receiptUrl), 400],
+        [
+          request({ "Content-Length": "0" }, { body: "unexpected" }, statusUrl),
+          404,
+        ],
+        [request({ "Content-Length": "2" }, {}, receiptUrl), 400],
+        [
+          request({ "Content-Length": "0" }, { body: "Restore" }, receiptUrl),
+          400,
+        ],
+      ] as const)
+        yield* expectEmpty(yield* inspect(input, blocked.env), status);
+      expect(blocked.calls).toHaveLength(0);
+      for (const [status, answer] of [
+        [409, confirmed],
+        [200, transition("Pause", 2, "paused")],
+        [200, conflict],
+        [200, saved],
+        [200, { ...confirmed, importExecution: "unverified" }],
+        [409, { ...confirmed, reopeningEvidence: "unverified" }],
+        [403, confirmed],
+        [200, { ...confirmed, order: "b".repeat(64) }],
+        [200, { ...confirmed, operator: "user:private" }],
+        [
+          200,
+          {
+            ...confirmed,
+            receipt: {
+              instruction: { ...instruction, scope: "other/site/production" },
+              fence,
+            },
+          },
+        ],
+        [
+          200,
+          {
+            ...confirmed,
+            receipt: { instruction, fence: { ...fence, epoch: 4 } },
+          },
+        ],
+        [
+          200,
+          {
+            ...confirmed,
+            receipt: { instruction, fence: { ...fence, phase: "active" } },
+          },
+        ],
+        [
+          200,
+          {
+            ...confirmed,
+            receipt: {
+              instruction,
+              fence: { ...fence, scope: "other/site/production" },
+            },
+          },
+        ],
+        [
+          200,
+          {
+            ...confirmed,
+            reopening: {
+              _tag: "Unconfirmed",
+              fence: "prior",
+              stamps: [stamp, stamp],
+            },
+          },
+        ],
+        [
+          200,
+          { ...confirmed, reopening: { _tag: "Confirmed", stamp: "invalid" } },
+        ],
+        [409, null],
+      ] as const) {
+        const { env, calls } = fixture(() =>
+          Promise.resolve(Response.json(answer, { status })),
+        );
+        yield* expectEmpty(
+          yield* inspect(request({}, {}, receiptUrl), env),
+          503,
+        );
+        expect(calls).toHaveLength(1);
       }
     }),
   ));
