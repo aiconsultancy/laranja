@@ -667,7 +667,8 @@ test(
           ...renewed,
           authority: { ...renewed.authority, policyVersion: "other" },
         };
-        yield* read({ [latestKey]: renewed, [confirm]: renewed }, 200);
+        yield* read({ [latestKey]: renewed }, 200);
+        yield* refused({ [latestKey]: renewed, [confirm]: renewed });
         const unused = { ...committed, digest: "a".repeat(64) };
         for (const changes of [
           { [confirm]: unused },
