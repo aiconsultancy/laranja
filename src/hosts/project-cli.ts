@@ -172,17 +172,23 @@ const readPipeline = Effect.fnUntraced(function* (
           let accepted = false;
           let refused = false;
           const bound = (candidate: Request) => {
-            refused ||=
-              candidate !== input ||
-              input.url !== url ||
-              input.headers.get("Cf-Access-Jwt-Assertion") !== assertion ||
-              input.signal.aborted;
+            try {
+              refused ||=
+                !inTime() ||
+                candidate !== input ||
+                input.url !== url ||
+                input.headers.get("Cf-Access-Jwt-Assertion") !== assertion ||
+                input.signal.aborted;
+            } catch {
+              refused = true;
+            }
             return !refused;
           };
           const post = operator.pipeline.post(input);
-          if (!inTime() || !bound(input)) return Effect.fail(denied());
+          if (!bound(input)) return Effect.fail(denied());
           return post.pipe(
             Effect.provideService(PipelineHandoff, {
+              current: () => accepted && bound(input),
               accept(candidate) {
                 refused ||= accepted;
                 accepted = true;
@@ -224,7 +230,7 @@ const readPipeline = Effect.fnUntraced(function* (
   return yield* Effect.try({
     try: () => {
       if (!current()) throw new Error("expired operator session");
-      if (!inTime()) throw new Error("expired operator session");
+
       writing = true;
       logger.log(text);
     },

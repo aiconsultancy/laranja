@@ -167,9 +167,15 @@ function operation<const N extends string, I, E, O, F>(
     session: ProjectSession,
     args: unknown,
   ) {
+    const handoff = yield* PipelineHandoff;
+    if (handoff && name !== "get_pipeline")
+      return yield* Effect.fail(reject(403));
     if (!allowed(session)) return yield* Effect.fail(reject(403));
     const parsed = yield* decode(args).pipe(Effect.mapError(() => reject(400)));
-    if (session.dispatchCurrent && !session.dispatchCurrent())
+    if (
+      (handoff && !handoff.current()) ||
+      (session.dispatchCurrent && !session.dispatchCurrent())
+    )
       return yield* Effect.fail(reject(403));
     const result = yield* execute(session, parsed);
     return yield* Schema.encodeEffect(output)(result).pipe(
@@ -201,6 +207,7 @@ function operation<const N extends string, I, E, O, F>(
 export const PipelineHandoff = Context.Reference<
   | {
       accept: (request: Request) => boolean;
+      current: () => boolean;
       retain: (
         request: Request,
         response: Response,

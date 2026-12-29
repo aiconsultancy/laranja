@@ -940,7 +940,7 @@ export function gatewayHandler(
   ) {
     const handoff = yield* PipelineHandoff;
     if (handoff && !handoff.accept(request)) {
-      yield* releaseUnread(request);
+      yield* Effect.uninterruptible(releaseUnread(request));
       return error(403);
     }
     const path = new URL(request.url).pathname;

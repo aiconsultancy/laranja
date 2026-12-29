@@ -591,7 +591,13 @@ test.each([
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
-test.each(["request", "interrupt", "nested", "body"] as const)(
+test.each([
+  "request",
+  "interrupt",
+  "nested",
+  "nested request",
+  "body",
+] as const)(
   "Pipeline key lookup drains independently on %s cancellation",
   (mode) => {
     const cancel = new AbortController();
@@ -603,7 +609,7 @@ test.each(["request", "interrupt", "nested", "body"] as const)(
       let calls = 0;
       const started = yield* Deferred.make<void>();
       const access = pipelineAccess((url, { signal }) => {
-        if (++calls !== (mode === "nested" ? 2 : 1))
+        if (++calls !== (mode.startsWith("nested") ? 2 : 1))
           return trackedKeyOptions[customFetch](url);
         if (mode === "body")
           return Promise.resolve(
@@ -654,12 +660,15 @@ test.each(["request", "interrupt", "nested", "body"] as const)(
         pipelineReader(db, { ...host, verify: access }),
       );
       const first = yield* Effect.forkChild(
-        handle(discovery(reader, cancel.signal, mode === "nested"), env),
+        handle(
+          discovery(reader, cancel.signal, mode.startsWith("nested")),
+          env,
+        ),
       );
       yield* Deferred.await(started);
       const second = yield* Effect.forkChild(handle(discovery(reader), env));
       yield* Effect.yieldNow;
-      if (mode === "request") {
+      if (mode.endsWith("request")) {
         cancel.abort();
         expect((yield* Fiber.join(first)).status).toBe(403);
       } else {
@@ -822,6 +831,20 @@ test.each(["project", "mcp"] as const)(
         Schema.Struct({ apply: Schema.Unknown }),
       )(yield* Effect.promise(() => plan.json()));
       const before = new Map(values);
+      const stale = yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )({ name: "apply_project_config", arguments: apply });
+      const read = projectCommand(["pipeline", "get", "--json"], {
+        pipeline: {
+          deadline: PipelineDeadline.make(
+            source.monotonicTimeNanosUnsafe() + 60_000_000_000n,
+          ),
+          request: () => projectRequest(stale, owner),
+          post: (input) => handle(input, env),
+        },
+      });
+      expect((yield* Effect.flip(read)).phase).toBe("access");
+      expect(values).toEqual(before);
       delay = 60_000;
       expect((yield* send("apply_project_config", apply)).status).toBe(403);
       expect(values).toEqual(before);
