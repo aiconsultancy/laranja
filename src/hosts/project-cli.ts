@@ -25,6 +25,8 @@ export function projectRecovery(
       return "Cannot confirm the measurement. Run laranja observation get and check the target before probing again.";
     case "outcome":
       return "Outcome evidence unconfirmed. Run laranja outcome get with the exact release pin and review the evidence before retrying.";
+    case "pipeline":
+      return "Cannot read test history. Check the selected preview and history permission before retrying.";
     case "environment":
       return "Release state unconfirmed. Run laranja environment get and check the operation history before retrying.";
     case "events":

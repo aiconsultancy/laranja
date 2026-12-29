@@ -85,6 +85,7 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
+import type { ProjectSession } from "./project-operations.ts";
 import { projectPaths, projectRoute, projectSession } from "./project-route.ts";
 import {
   evidenceCodec,
@@ -581,9 +582,18 @@ const sources = Effect.fn("gateway.sources")(function* (
   );
   return result;
 });
+// Only the trusted, in-process host can attach a selected managed preview.
+// No HTTP parameter or deployment binding resolves a reader.
+export type PipelineReader = (
+  actor: Actor,
+  request: Request,
+  policy: () => string,
+) => ProjectSession["pipeline"];
+
 export function gatewayHandler(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = makeGithubSource(),
+  preview?: PipelineReader,
 ) {
   const importPreview = Effect.fn("gateway.importPreview")(function* (
     env: Bindings,
@@ -641,8 +651,8 @@ export function gatewayHandler(
     request: Request,
     actor: Actor,
     environment: ConnectedEnvironment,
-  ) =>
-    projectSession(
+  ) => {
+    const session = projectSession(
       env.STORE,
       actor,
       {
@@ -670,6 +680,9 @@ export function gatewayHandler(
         return view;
       }),
     );
+    const pipeline = preview?.(actor, request, () => env.ACCESS_POLICY);
+    return pipeline ? { ...session, pipeline } : session;
+  };
   const mcpRequest = (
     request: Request,
     env: Bindings,

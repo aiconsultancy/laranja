@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Schema, ConfigProvider, Console } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 
+import { gateway } from "../../src/hosts/gateway.ts";
 import {
   ManagedTestHistory,
   ManagedRetry,
@@ -10,12 +12,19 @@ import {
   finishManagedTest,
   reserveManagedTest,
 } from "../../src/hosts/managed-runs.ts";
+import { projectCommand } from "../../src/hosts/project-cli.ts";
 import { PlanError } from "../../src/preview-plan/index.ts";
 import { common, pin, primary } from "../../tests/inputs-fixture.ts";
 import { execution, setup, trees } from "../../tests/managed-fixture.ts";
 import { database, open } from "../../tests/managed-run-fixture.ts";
-import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
+import {
+  fixture as site,
+  policy,
+  sign,
+  trackedAccess,
+} from "../../tests/site-fixture.ts";
 import { PipelineBinding, readPipeline } from "./managed-pipeline.ts";
+import { pipelineReader } from "./pipeline-reader.ts";
 
 const origin = "https://preview.example.org";
 const url = origin + "/pipeline";
@@ -607,4 +616,130 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       ).toBe("grant");
       expect(visible).toBe(false);
     }
+  }).pipe(Effect.scoped, Effect.runPromise));
+test("the signed project CLI and MCP share one selected Pipeline result and lose access together", () =>
+  Effect.gen(function* () {
+    const { db, reader, signed, host, run } = yield* fixture;
+    const env = {
+      ...site().env,
+      ACCESS_POLICY: JSON.stringify(binding.policy),
+    };
+    let allowed = true;
+    const selected = pipelineReader(db, {
+      ...host,
+      canDiscloseHistory: (who, destination) =>
+        allowed && host.canDiscloseHistory(who, destination),
+    });
+    const app = gateway(trackedAccess, undefined, selected);
+    const post = Effect.fnUntraced(function* (
+      token: string,
+      payload: unknown,
+      worker = app,
+    ) {
+      const body = JSON.stringify(payload);
+      const input = new Request(origin + "/p/mcp", {
+        method: "POST",
+        body,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+          "Cf-Access-Jwt-Assertion": token,
+        },
+      });
+      const reply = yield* Effect.promise<Response>(() =>
+        worker.fetch(input, env),
+      );
+      expect(reply.headers.get("Cache-Control")).toContain("no-store");
+      return yield* Effect.promise<unknown>(() => reply.json());
+    });
+    const name = "get_pipeline";
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    const rpc = {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name, arguments: {} },
+    };
+    const tools = Effect.fnUntraced(function* (worker = app) {
+      const reply = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({
+          result: Schema.Struct({
+            tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+          }),
+        }),
+      )(yield* post(reader, list, worker));
+      return reply.result.tools.map((tool) => tool.name);
+    });
+    expect(yield* tools()).toContain(name);
+    expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
+    const endpoint = Object.assign(
+      async (url: unknown, init?: RequestInit) => {
+        const request = new Request(String(url), init);
+        expect(request.url).toBe(origin + "/p/project");
+        expect(request.headers.get("Cookie")).toBe(
+          "CF_Authorization=" + reader,
+        );
+        request.headers.set("Cf-Access-Jwt-Assertion", reader);
+        request.headers.set(
+          "Content-Length",
+          String((await request.clone().arrayBuffer()).byteLength),
+        );
+        return app.fetch(request, env);
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const logger = yield* Console.Console;
+    const lines: unknown[] = [];
+    const cli = projectCommand(["pipeline", "get", "--json"]).pipe(
+      Effect.provideService(
+        Console.Console,
+        new Proxy(logger, {
+          get(target, key, receiver): unknown {
+            if (key === "log")
+              return (...args: unknown[]) => lines.push(...args);
+            return Reflect.get(target, key, receiver);
+          },
+        }),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, endpoint),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            LARANJA_ACCESS_JWT: reader,
+            LARANJA_ORIGIN: origin,
+          }),
+        ),
+      ),
+    );
+    yield* cli;
+    const raw = yield* Schema.decodeUnknownEffect(Schema.String)(lines[0]);
+    const history = yield* Schema.decodeEffect(
+      Schema.fromJsonString(ManagedTestHistory),
+    )(raw, { onExcessProperty: "error" });
+    expect(history.test).toMatchObject({
+      status: "failed",
+      durationMs: 412,
+      runId: run.id,
+    });
+    expect(yield* post(yield* signed(""), rpc)).toMatchObject({
+      result: { structuredContent: history },
+    });
+    const direct = yield* readPipeline(db, host, request(reader));
+    expect<unknown>(yield* Effect.promise(() => direct.json())).toEqual(
+      history,
+    );
+    expect(
+      yield* post(reader, {
+        ...rpc,
+        params: { name, arguments: { serviceId: "other" } },
+      }),
+    ).toMatchObject({ error: { code: -32602 } });
+    expect(yield* post(yield* signed("owner"), rpc)).toMatchObject({
+      error: { code: -32003 },
+    });
+    allowed = false;
+    expect(yield* tools()).not.toContain(name);
+    expect(yield* post(reader, rpc)).toMatchObject({ error: { code: -32003 } });
+    expect((yield* Effect.flip(cli)).phase).toBe("access");
+    expect(lines).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.runPromise));

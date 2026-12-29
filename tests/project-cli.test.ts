@@ -51,6 +51,7 @@ test("CLI selects the shared project operations and preserves exact file inputs"
       [["config", "get"], "get_project_config", {}],
       [["config", "plan", file, "--json"], "plan_project_config", edit],
       [["config", "apply", file], "apply_project_config", apply],
+      [["pipeline", "get", "--json"], "get_pipeline", {}],
       [["environment", "get", "--json"], "get_environment", {}],
       [["environment", "act", file], "act_environment", approval],
       [
@@ -86,6 +87,7 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
     for (const [args, input] of [
       [["environment", "act", file], { ...approval, actor: "user:spoof" }],
       [["environment", "act", file], { ...approval, generation: -1 }],
+      [["pipeline", "get", file], {}],
       [["environment", "get", file], {}],
       [
         ["environment", "events", file],
