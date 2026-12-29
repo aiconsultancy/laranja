@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { Effect, Schema, Struct } from "effect";
 
 import { Policy } from "../src/hosts/access.ts";
+import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
 import {
   type GitSettingsArchive,
   proposeSettings,
@@ -16,11 +17,12 @@ import {
   openProject,
   request,
   restart,
+  signed,
   state,
   submitted,
   yaml,
 } from "./git-settings-fixture.ts";
-import { fixture } from "./site-fixture.ts";
+import { fixture, owner, sign } from "./site-fixture.ts";
 
 const revoked = {
   ...access,
@@ -80,6 +82,7 @@ test.each(["failed write", "lost reply"])(
       const tree = gitMove(state, firstMove.head, yaml, "normal").next;
       let atWrite: typeof GitSettingsArchive.Type | undefined;
       let failed = false;
+      let persisted = false;
       const project = yield* openProject({
         ...storage,
         env: {
@@ -92,7 +95,8 @@ test.each(["failed write", "lost reply"])(
               failed = true;
               atWrite = project.history().at(-1)?.archive;
               if (fault === "failed write") return Promise.resolve(null);
-              return store.put(...args).then(() => {
+              return store.put(...args).then((written) => {
+                persisted = written !== null;
                 throw new Error("Lost approval reply");
               });
             },
@@ -102,6 +106,7 @@ test.each(["failed write", "lost reply"])(
       const result = yield* Effect.result(project.next(yaml, "late-approval"));
       expect(result._tag).toBe("Failure");
       expect(failed).toBe(true);
+      expect(persisted).toBe(fault === "lost reply");
       const original = project.history().at(-1);
       expect(atWrite).toMatchObject({
         head: tree.revision,
@@ -114,6 +119,16 @@ test.each(["failed write", "lost reply"])(
         original?.observed?.sequenceAtMove,
       );
       expect(original?.comparison?.candidates[0].approval).toBeNull();
+      if (!original?.observed)
+        return yield* Effect.die("Missing protected observation");
+      const comparison = yield* coordinateSettingsChange(
+        store,
+        yield* signed(owner),
+        {
+          changeId: original.observed.pin.changeId,
+        },
+      );
+      expect(comparison.candidates[0].approval !== null).toBe(persisted);
       const saved = yield* restart(project);
       expect(saved.incoming).toBeUndefined();
       expect(saved.head).toBe(tree.revision);
@@ -172,5 +187,136 @@ test("a consistent local pair ahead of operator history stops planning", () =>
     expect(
       (yield* Effect.flip(proposeSettings(project, request(), yaml))).phase,
     ).toBe("store");
+    expect(project.history()).toEqual(before);
+  }).pipe(Effect.runPromise));
+
+test("a forked journal cannot backfill a revoked approval after the protected move", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const { env, values } = project.storage;
+    const entry = [...values].find(([name]) =>
+      name.startsWith("settings-changes/"),
+    );
+    if (!entry) return yield* Effect.die("Missing journal");
+    yield* project.setPolicy(revoked);
+    const reporter = yield* signed(
+      yield* Effect.promise(() => sign("reporter")),
+      revoked,
+    );
+    const before = project.history();
+    values.delete(entry[0]);
+    const pending = yield* coordinateSettingsChange(
+      env.STORE,
+      reporter,
+      first.sync,
+    );
+    expect(pending.review).toBe(first.decision.review);
+    const replacement = yield* coordinateSettingsChange(
+      env.STORE,
+      reporter,
+      first.decision,
+    );
+    expect(replacement.sequence).toBe(first.incoming.approvalSequence);
+    expect(replacement.candidates[0].approval?.by).toBe(reporter.principal);
+    const { review } = yield* first.retireOther;
+    expect(review.sequence).toBeGreaterThan(first.incoming.sequenceAtMove);
+    const refresh = yield* Effect.result(first.refresh(revoked));
+    expect(refresh._tag).toBe("Failure");
+    expect(project.history()).toEqual(before);
+    expect((yield* restart(project)).incoming?.review).toEqual(
+      first.incoming.review,
+    );
+    expect(
+      (yield* Effect.flip(verifySettingsAcceptance(first.writer(), request())))
+        .phase,
+    ).toBe("conflict");
+    // Restore the original journal. The actual approval is still revoked.
+    values.set(...entry);
+    const restored = yield* first.refresh(revoked);
+    expect(
+      (yield* Effect.flip(
+        verifySettingsAcceptance(restored.writer(), request()),
+      )).phase,
+    ).toBe("evidence");
+    expect((yield* restart(project)).rejected).toEqual([first.incoming.head]);
+  }).pipe(Effect.runPromise));
+
+test.each(["replaced", "lost"])(
+  "refresh refuses a %s decision for another candidate",
+  (damage) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const { env, values } = project.storage;
+      const entry = [...values].find(([name]) =>
+        name.startsWith("settings-changes/"),
+      );
+      const sibling = first.incoming.review.candidates[1];
+      if (!entry || !sibling)
+        return yield* Effect.die("Missing journal or alternative");
+      const approveAlternative = {
+        ...first.decision,
+        expected: first.incoming.review.sequence,
+        review: first.incoming.review.review,
+        candidateId: sibling.pin.candidateId,
+      };
+      const reviewer = yield* signed(
+        yield* Effect.promise(() => sign("reviewer")),
+      );
+      yield* coordinateSettingsChange(env.STORE, reviewer, approveAlternative);
+      const saved = yield* first.refresh(access);
+      const before = project.history();
+      const approval = saved.incoming.review.history?.[1];
+      if (!approval)
+        return yield* Effect.die("Missing retained alternative approval");
+      const reporter = yield* signed(
+        yield* Effect.promise(() => sign("reporter")),
+      );
+      Object.assign(approval, { by: reporter.principal });
+      expect(project.history()).toEqual(before);
+      values.set(...entry);
+      if (damage === "replaced")
+        yield* coordinateSettingsChange(
+          env.STORE,
+          reporter,
+          approveAlternative,
+        );
+      else yield* first.retireOther;
+      const { review } = yield* damage === "replaced"
+        ? first.retireOther
+        : first.cleanup;
+      expect(review.history?.length).toBe(damage === "replaced" ? 2 : 1);
+      expect(review.sequence).toBeGreaterThan(saved.incoming.review.sequence);
+      expect(review.history?.[0]).toEqual(first.incoming.review.history?.[0]);
+      expect((yield* Effect.result(first.refresh(access)))._tag).toBe(
+        "Failure",
+      );
+      expect(project.history()).toEqual(before);
+    }).pipe(Effect.runPromise),
+);
+
+test("an appended approval for the protected candidate cannot supersede the approval at the move", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    yield* project.setPolicy(revoked);
+    const reporter = yield* signed(
+      yield* Effect.promise(() => sign("reporter")),
+      revoked,
+    );
+    const before = project.history();
+    const view = yield* coordinateSettingsChange(
+      project.storage.env.STORE,
+      reporter,
+      {
+        ...first.decision,
+        expected: first.incoming.review.sequence,
+        review: first.incoming.review.review,
+      },
+    );
+    expect(view.history?.[0]).toEqual(first.incoming.review.history?.[0]);
+    expect(view.history?.[1]?.by).toBe(reporter.principal);
+    expect((yield* Effect.result(first.refresh(revoked)))._tag).toBe("Failure");
     expect(project.history()).toEqual(before);
   }).pipe(Effect.runPromise));

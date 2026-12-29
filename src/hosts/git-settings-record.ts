@@ -54,8 +54,8 @@ export const GitSettingsObservation = Schema.Struct({
   yaml,
   streamId: ChangeStreamId,
   sequenceAtMove: ChangeSequence,
-  // Freeze the independently authenticated proposal, pin and approval event
-  // with the observed move. Later comparisons cannot supply a missing event.
+  // The sequence identifies the complete event in the comparison retained
+  // at this move. Every refresh must preserve that exact decision prefix.
   proposal: SettingsPatch,
   pin: CandidatePin,
   approvalSequence: Schema.NullOr(ChangeSequence),

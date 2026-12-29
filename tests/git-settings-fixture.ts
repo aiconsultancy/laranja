@@ -22,6 +22,7 @@ import {
 import {
   ChangeDecision,
   Comparison,
+  DecisionEvent,
   SyncChange,
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
@@ -316,6 +317,41 @@ const policyControl = (project: Project) =>
       snapshot: { ...snapshot, policy: structuredClone(policy) },
     };
   });
+
+// An advanced sequence can belong to a fork. Keep the whole decision
+// prefix, including the original approval event, across every refresh.
+const sameEvents = Schema.toEquivalence(Schema.Array(DecisionEvent));
+function continuesReview(
+  tip: NonNullable<Snapshot["incoming"]>,
+  next: typeof Comparison.Type,
+) {
+  const prior = tip.review;
+  const { history } = next;
+  if (
+    !prior.history ||
+    !history ||
+    next.streamId !== tip.streamId ||
+    next.sequence < prior.sequence ||
+    (next.sequence === prior.sequence && next.review !== prior.review) ||
+    !sameEvents(prior.history, history.slice(0, prior.history.length))
+  )
+    return false;
+
+  let sequence = prior.sequence;
+  for (const event of history.slice(prior.history.length)) {
+    if (event.sequence <= sequence || event.sequence > next.sequence)
+      return false;
+    sequence = event.sequence;
+  }
+  const approval = history.findLast(
+    (event) =>
+      event.action === "approve" && event.candidateId === tip.pin.candidateId,
+  );
+  return (
+    approval?.sequence === tip.approvalSequence &&
+    approval.sequence <= tip.sequenceAtMove
+  );
+}
 
 // The host cannot select the outcome. It checks that the supplied pair
 // closes just the pending move without changing earlier history.
@@ -751,14 +787,8 @@ const submitPatch = Effect.fnUntraced(function* (
       !journalMatches(review) ||
       !snapshot?.incoming ||
       !sameObservation(snapshot.incoming, observed) ||
-      !samePolicy(snapshot.policy, live)
-    )
-      return yield* PlanError.make({ phase: "conflict" });
-    const previous = snapshot.incoming.review;
-    if (
-      review.sequence < previous.sequence ||
-      (review.sequence === previous.sequence &&
-        review.review !== previous.review)
+      !samePolicy(snapshot.policy, live) ||
+      !continuesReview(snapshot.incoming, review)
     )
       return yield* PlanError.make({ phase: "conflict" });
     const updated = {
