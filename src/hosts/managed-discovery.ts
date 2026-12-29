@@ -2,7 +2,8 @@ import { Effect, Option, Schema } from "effect";
 
 import {
   type GitRef,
-  Plan,
+  type Plan,
+  DetectedPlan,
   PlanError,
   RepositoryPath,
   Snapshots,
@@ -11,39 +12,9 @@ import {
 } from "../preview-plan/index.ts";
 import { readAsset } from "./git.ts";
 
-const Manager = Schema.Literals(["bun", "npm", "pnpm", "yarn"]);
-const PlanHint = Schema.Struct({
-  framework: Schema.NullOr(Schema.Literals(["static", "worker", "vite"])),
-  manager: Schema.NullOr(Manager),
-  build: Schema.NullOr(Schema.Literal("build")),
-  test: Schema.NullOr(Schema.Literal("test")),
-  defaultOutput: Schema.NullOr(Schema.Literals([".", "dist"])),
-  review: Schema.Array(
-    Schema.Literals([
-      "root-changed",
-      "worker-bindings",
-      "package-limit",
-      "package-unreadable",
-      "package-invalid",
-      "package-manager",
-      "framework",
-      "build-script",
-      "test-script",
-      "output",
-    ]),
-  ),
-});
-export const DetectedPlan = Schema.Struct({
-  ...Plan.fields,
-  services: Schema.Array(
-    Schema.Struct({
-      ...Plan.fields.services.value.fields,
-      setup: PlanHint,
-    }),
-  ),
-});
+export { DetectedPlan };
 type Row = Plan["services"][number];
-type Hint = typeof PlanHint.Type;
+type Hint = (typeof DetectedPlan.Type.services)[number]["setup"];
 type Review = Hint["review"][number];
 const empty = (reason: Review): Hint => ({
   framework: null,
@@ -83,7 +54,7 @@ function packageManager(
   prefix: string,
   declared: string | undefined,
 ) {
-  const managers = new Set<typeof Manager.Type>();
+  const managers = new Set<NonNullable<Hint["manager"]>>();
   for (const root of new Set(["", prefix])) {
     for (const [file, name] of locks) {
       const match = head.files.get(RepositoryPath.make(root + file));

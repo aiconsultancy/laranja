@@ -11,9 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
-import { DetectedPlan } from "../src/hosts/managed-discovery.ts";
+import { DetectedPlan, planManaged } from "../src/preview-plan/index.ts";
 
 const env = {
   PATH: process.env["PATH"],
@@ -350,6 +350,26 @@ test("opt-in discovery reports only known script names from committed regular fi
     expect(result.exitCode).toBe(0);
     const output = result.stdout.toString();
     expect(output).not.toContain("private-");
+    const recipe = Effect.runSync(
+      planManaged(
+        Schema.decodeSync(Schema.fromJsonString(DetectedPlan))(output),
+        {
+          head,
+          root: "web",
+          manager: "bun",
+          confirmedOutput: "dist",
+          images: ["registry.example.org/web@sha256:" + "a".repeat(64)],
+          test: {
+            required: true,
+            approved: [{ command: "unit", report: null }],
+          },
+          previewSmoke: { required: false, approved: [] },
+          healthySeconds: 60,
+        },
+      ),
+    );
+    expect(recipe.status).toBe("planned");
+    expect(JSON.stringify(recipe)).not.toContain("private-");
     expect(result.stderr.toString()).toBe("");
     expect(JSON.parse(output)).toMatchObject({
       head,
@@ -518,5 +538,51 @@ test("an adjacent package cannot override Worker discovery or a conflicting mana
         },
       ],
     });
+  });
+});
+
+test("a Vite script alone cannot confirm dist when committed configuration changes the output", () => {
+  checkout((cwd, commit) => {
+    writeFileSync(
+      join(cwd, "web/package.json"),
+      JSON.stringify({
+        scripts: { build: "vite build", test: "unit" },
+        devDependencies: { vite: "1.0.0" },
+        packageManager: "bun@1.5.0",
+      }),
+    );
+    writeFileSync(
+      join(cwd, "web/vite.config.ts"),
+      'export default { build: { outDir: "custom" } }',
+    );
+    writeFileSync(join(cwd, "bun.lock"), "");
+    const head = commit();
+    const result = cli(cwd, "plan", "--detect", "--json");
+    expect(result.exitCode).toBe(0);
+    const discovery = Schema.decodeSync(Schema.fromJsonString(DetectedPlan))(
+      result.stdout.toString(),
+    );
+    const catalog = {
+      head,
+      root: "web",
+      manager: "bun",
+      images: ["registry.example.org/web@sha256:" + "a".repeat(64)],
+      test: { required: true, approved: [{ command: "unit", report: null }] },
+      previewSmoke: { required: false, approved: [] },
+      healthySeconds: 30,
+    };
+    expect(Effect.runSync(planManaged(discovery, catalog))).toMatchObject({
+      status: "review",
+      reasons: ["output"],
+    });
+    expect(
+      Effect.runSync(
+        planManaged(discovery, catalog, {
+          head,
+          root: "web",
+          confirmedOutput: "dist",
+        }).pipe(Effect.flip),
+      ).phase,
+    ).toBe("arguments");
   });
 });
