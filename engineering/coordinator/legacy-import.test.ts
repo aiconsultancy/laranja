@@ -292,7 +292,10 @@ const archive = Effect.fnUntraced(function* (
       const text = yield* encode(rows);
       const digest = FrozenImportDigest.make(hash(text));
       const converted = upgradeLegacyImport(text, scope, digest, policy);
-      const occupied = importedOperations(frozenStore(rows), scope);
+      const occupied = importedOperations(frozenStore(rows), scope, {
+        now: policy.at,
+        policy: { rules: policy.rules, authority: policy },
+      });
       expect(
         Object.keys(rows).filter((k) => k.startsWith("handover:execution:")),
       ).toHaveLength(count);

@@ -5,6 +5,7 @@ import type {
 import { Clock, Effect, Option, Schema } from "effect";
 
 import {
+  afterPredecessor,
   authorityTime,
   current,
   deny,
@@ -120,6 +121,8 @@ export const reconcile = Effect.fnUntraced(function* (
       if (
         !latest ||
         latest.applied !== ack.applied ||
+        (!latest.applied &&
+          !afterPredecessor(kv, recovery?.recordedAt ?? checked)) ||
         (latest.applied && latest.since !== ack.since) ||
         !matchesRollbackClaim(
           kv,

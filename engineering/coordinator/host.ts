@@ -3,6 +3,7 @@ import { Clock, Effect, Schema } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import {
+  afterPredecessor,
   authorityTime,
   authorize,
   checkRelease,
@@ -105,7 +106,9 @@ const command = Effect.fnUntraced(function* (
           });
         }),
         acknowledgementTime: () =>
-          authorityTime(session, clock.currentTimeMillisUnsafe(), checked),
+          afterPredecessor(kv, checked)
+            ? authorityTime(session, clock.currentTimeMillisUnsafe(), checked)
+            : undefined,
       },
     );
   }
@@ -411,9 +414,10 @@ const execute = Effect.fnUntraced(function* (
       intent.action === "Rollback" ||
       intent.action === "Approve" ||
       intent.action === "Start") &&
-    importedOperations(kv, scope, yield* Clock.currentTimeMillis)?.has(
-      intent.target.operation,
-    ) !== false
+    importedOperations(kv, scope, {
+      now: yield* Clock.currentTimeMillis,
+      policy: session,
+    })?.has(intent.target.operation) !== false
   )
     return deny(409);
   return yield* command(ctx, bindings, session, writer, saved);

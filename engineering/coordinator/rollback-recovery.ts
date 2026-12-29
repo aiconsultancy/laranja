@@ -2,6 +2,7 @@ import type { DurableObjectState } from "@cloudflare/workers-types";
 import { Clock, Effect, Schema } from "effect";
 
 import {
+  afterPredecessor,
   authorityTime,
   checkRollback,
   current,
@@ -78,6 +79,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     const clock = yield* Clock.Clock;
     let checked = yield* current(bindings.CONTROL, session);
     if (!permitted(checked)) return deny();
+    let expected = rollbackRecovery(kv, target) ?? undefined;
     const recheck = Effect.gen(function* () {
       yield* writer;
       const { now } = yield* checkRollback(
@@ -89,6 +91,11 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       );
       if (!(checked <= now) || !permitted(now))
         return yield* Effect.fail(deny());
+      if (
+        !matchesRollbackClaim(kv, target, expected, now) ||
+        !afterPredecessor(kv, expected?.recordedAt ?? now)
+      )
+        return yield* Effect.fail(deny(409));
       checked = now;
     });
 
@@ -128,6 +135,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
       return reply(saved);
     }
+    if (!afterPredecessor(kv, saved?.recordedAt ?? checked)) return deny(409);
     const provider = yield* bindings.PROVIDER.read(scope);
     if (
       applied.scope !== scope ||
@@ -151,6 +159,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
           kv.get("pending") !== undefined ||
           kv.get(rollbackRecoveryKey(target)) !== undefined ||
           !Schema.is(Target)(latest) ||
+          !afterPredecessor(kv, checked) ||
           !sameTarget(latest, applied)
         )
           return deny(409);
@@ -168,6 +177,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
         return claim;
       });
     if (receipt instanceof Response) return receipt;
+    expected = receipt;
     const delivered = yield* deliver(
       storage,
       bindings,
@@ -182,6 +192,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
           yield* recheck;
         }),
         acknowledgementTime: () =>
+          afterPredecessor(kv, receipt.recordedAt) &&
           matchesRollbackClaim(kv, target, receipt, checked)
             ? commitTime()
             : undefined,

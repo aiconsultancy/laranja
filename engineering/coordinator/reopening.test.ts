@@ -645,6 +645,26 @@ test(
           "3",
         );
         expect((yield* resume).status).toBe(200);
+        const previousAt = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          waiting["appliedAt"],
+        );
+        const early = {
+          ...waiting,
+          [recoveryKey]: { ...recovery, recordedAt: previousAt - 1 },
+        };
+        yield* site.loadSnapshot(early);
+        expect((yield* resume).status).toBe(409);
+        yield* site.loadSnapshot({ ...early, pending: restored });
+        const held = yield* site.snapshot;
+        expect(
+          (yield* site.candidate.recovery(
+            requester,
+            "Reconcile",
+            restored,
+            "3",
+          )).status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(held);
         yield* site.loadSnapshot({
           ...storage,
           [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 },

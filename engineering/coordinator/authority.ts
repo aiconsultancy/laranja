@@ -375,6 +375,7 @@ function reportHistory(kv: Reader, target: typeof Target.Type) {
     action._tag !== "Observe" ||
     !action.fresh ||
     action.observedAt === undefined ||
+    action.observedAt >= authority.expires ||
     authority.delegation ||
     receipt.operation !== target.operation ||
     receipt.generation !== target.generation ||
@@ -396,6 +397,7 @@ function reportHistory(kv: Reader, target: typeof Target.Type) {
     latest.observer !== actor ||
     latest.healthy !== action.healthy ||
     latest.authority.delegation ||
+    latest.observedAt >= latest.authority.expires ||
     latest.observedAt <= action.observedAt
   )
     return;
@@ -808,6 +810,22 @@ function observationTimes(
     refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
   };
+}
+
+// Do not acknowledge a successor before the last retained fact about
+// the predecessor. Imported pilot targets have no signed observation.
+export function afterPredecessor(kv: Reader, through: number) {
+  const previous = kv.get("applied");
+  const since = kv.get("appliedAt");
+  if (previous === null) return since === undefined;
+  if (!Schema.is(Target)(previous)) return false;
+  if (since === undefined)
+    return (
+      unobserved(kv, previous) && kv.get(reconcileKey(previous)) === undefined
+    );
+  if (!Schema.is(Schema.Natural)(since) || since > through) return false;
+  const settled = reconciliation(kv, previous, since, through);
+  return !!settled && !!observationTimes(kv, previous, since, settled, through);
 }
 
 // Keep the refresh separate until dated approvals and renewals are

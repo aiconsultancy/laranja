@@ -49,7 +49,6 @@ import {
   legacyKey,
   sameStaging,
   sameInstruction,
-  type Staging,
   decodeSource,
 } from "./handover.ts";
 import { hasJournal, recoveryHoldKey } from "./journal.ts";
@@ -179,40 +178,53 @@ function executedStages(
   source: typeof Source.Type,
   phase: Scan,
   now: number,
+  policy: PolicySnapshot,
   proposed?: typeof HandoverApproval.Type,
 ) {
   const limit = executionLimits[phase];
-  // Retain one target per generation, even for many renewed orders.
-  const imports = new Map<typeof Target.Type.generation, Staging>();
-  let count = 0;
-  let renewal = false;
-  for (const step of handoverExecutions(kv, scope, limit)) {
-    if (!step || !decisionWindow(kv, step, now, step)) return;
-    count++;
-    if (proposed && step.digest === proposed.digest) {
-      if (
-        step.approvedAt >= proposed.approvedAt ||
-        !sameOrder(step.order, proposed.order)
-      )
-        return;
-      renewal = true;
-    }
-    const { instruction, target } = step.order;
-    if (instruction._tag === "Import") {
-      const prior = imports.get(target.generation);
-      if (prior && !sameStaging(prior, step.order)) return;
-      imports.set(target.generation, { instruction, target });
-      continue;
-    }
+  const saved = executionWindows(kv, scope, now, limit);
+  if (!saved) return;
+  const { imports, transitions } = saved;
+  const gates: Decision[] = [];
+  if (transitions.has("Restore") || (phase === "Pause" && transitions.size))
+    return;
+  for (const tag of ["Pause", "Activate"] as const) {
+    const gate = transitions.get(tag);
+    if (!gate) continue;
+    if (!exact(gate.approval.order.target, source.target)) return;
+    gates.push(gate);
+  }
+  if (proposed) {
+    const prior = imports.find(
+      ({ approval }) => approval.digest === proposed.digest,
+    );
     if (
-      phase === "Pause" ||
-      instruction._tag === "Restore" ||
-      !exact(target, source.target)
+      prior
+        ? prior.approval.approvedAt >= proposed.approvedAt ||
+          !sameOrder(prior.approval.order, proposed.order)
+        : imports.length === limit
     )
       return;
+    const next = decisionWindow(kv, proposed, now, proposed);
+    if (!next) return;
+    // A replacement counts once in storage. Its earlier execution still
+    // has to fit before the renewed approval in the current history.
+    gates.push(next);
   }
-  if (proposed && !renewal && count === limit) return;
-  return [...imports.values()];
+  if (
+    !orderedPolicies(
+      {
+        prefix: gates.map(decisionUse),
+        windows: [],
+        suffix: [policyUse(policy.authority, now)],
+      },
+      imports,
+      gates,
+      policy,
+    )
+  )
+    return;
+  return imports.map(({ approval }) => approval.order);
 }
 
 function stagingLabels(
@@ -221,12 +233,21 @@ function stagingLabels(
   source: typeof Source.Type,
   phase: Scan,
   now: number,
+  policy: PolicySnapshot,
   proposed?: typeof HandoverApproval.Type,
 ) {
   if (source.target.scope !== scope) return;
   const legacy = legacySource(kv);
   if (legacy === undefined) return;
-  const stages = executedStages(kv, scope, source, phase, now, proposed);
+  const stages = executedStages(
+    kv,
+    scope,
+    source,
+    phase,
+    now,
+    policy,
+    proposed,
+  );
   if (!stages) return;
   let preserve: typeof Source.Type | undefined;
   if (proposed) {
@@ -360,9 +381,8 @@ export function legacyImportSnapshot(
 export function importedOperations(
   kv: InspectionStore,
   scope: typeof Scope.Type,
-  // Frozen label lookups can check consistency alone. Live callers
-  // also reject any retained approval from the future.
-  now = Number.MAX_SAFE_INTEGER,
+  // Only a previously verified frozen index needs no live policy.
+  check?: { now: number; policy: PolicySnapshot },
 ) {
   if (kv.get(backup) === undefined)
     return currentHandover(kv) === null &&
@@ -374,9 +394,16 @@ export function importedOperations(
   if (!binding) return;
   const saved = kv.get(reservationKey);
   if (saved === undefined)
-    return hasReservations(kv)
+    return !check || hasReservations(kv)
       ? undefined
-      : stagingLabels(kv, scope, binding.source, "Active", now)?.labels;
+      : stagingLabels(
+          kv,
+          scope,
+          binding.source,
+          "Active",
+          check.now,
+          check.policy,
+        )?.labels;
   const index = Option.getOrUndefined(header(saved));
   if (!index || !sameBinding(index.binding, binding)) return;
   return {
@@ -655,6 +682,7 @@ export const migrate = Effect.fnUntraced(function* (
         source,
         "Pause",
         yield* Clock.currentTimeMillis,
+        session,
         approval,
       );
       if (!history) return conflict();

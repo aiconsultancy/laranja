@@ -11,6 +11,8 @@ import {
   requester,
   restore,
   pause,
+  publish,
+  parties,
   restorePaused,
   decodeRecord,
   drill,
@@ -909,6 +911,95 @@ test(
         const response = yield* site.readReceipt(operator, restored);
         expect(response.status).toBe(409);
         expect(yield* Effect.promise(() => response.text())).toBe("");
+      }),
+    ),
+  30000,
+);
+
+test.each(["Import", "Request", "offer"])(
+  "conflicting Import windows block %s",
+  (path) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const first = yield* site.importPilot;
+        const earlier = yield* decodeRecord(
+          execution(yield* site.snapshot, first),
+        );
+        yield* publish(site, host);
+        const instruction = {
+          _tag: "Import",
+          scope,
+          original: site.state,
+          expected: site.state,
+        };
+        const second = yield* site.run(
+          instruction,
+          { epoch: 1, writer: "pilot", pointer: site.state },
+          parties,
+          site.applied,
+        );
+        let pin = second;
+        if (path === "Import") {
+          yield* publish(site, host);
+          pin = yield* site.stage(instruction, covered, site.applied);
+          expect((yield* site.approve(pin, covered.approver)).status).toBe(200);
+        } else {
+          yield* site.run(
+            pause,
+            { epoch: 2, writer: "paused", pointer: site.state },
+            parties,
+            site.applied,
+          );
+          yield* site.run(
+            activate,
+            { epoch: 3, writer: "coordinator", pointer: site.state },
+            parties,
+            site.applied,
+          );
+          if (path === "offer")
+            yield* site.configure({
+              ...site.staffed,
+              policy: {
+                ...site.staffed.policy,
+                changeScope: { organizationId: "example", projectId: "app" },
+              },
+            });
+        }
+        const snapshot = yield* site.snapshot;
+        const later = yield* decodeRecord(execution(snapshot, second));
+        const changed = {
+          ...later,
+          approvedAt: earlier.approvedAt - 2,
+          authority: { ...later.authority, expires: earlier.approvedAt },
+        };
+        yield* site.loadSnapshot({
+          ...snapshot.storage,
+          ["handover:execution:" + second]: changed,
+          ["handover:approval:" + second]: changed,
+        });
+        const before = yield* site.snapshot;
+        const { post, target } = site.candidate;
+        if (path === "Import")
+          expect((yield* site.submit(operator, pin)).status).toBe(409);
+        else if (path === "Request")
+          expect(
+            (yield* post(operator, { action: "Request", target }, scope, "3"))
+              .status,
+          ).toBe(409);
+        else {
+          const response = yield* post(
+            operator,
+            {},
+            scope,
+            "3",
+            "/_environment",
+          );
+          const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+            yield* success(response),
+          );
+          expect(view.actions).toEqual([]);
+        }
+        expect(yield* site.snapshot).toEqual(before);
       }),
     ),
   30000,

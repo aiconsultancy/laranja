@@ -244,7 +244,13 @@ const reader = Effect.fnUntraced(function* (
       return yield* Effect.fail(deny());
     return { available, at };
   });
-  return { rules, principal, now, recheck };
+  return {
+    rules,
+    principal,
+    now,
+    recheck,
+    authority: { policyVersion: version },
+  };
 });
 type Reader = Effect.Success<ReturnType<typeof reader>>;
 const nomination = Effect.fnUntraced(function* (
@@ -367,7 +373,7 @@ const options = Effect.fnUntraced(function* (
         blocker:
           "Coordinator storage is not empty. Reconcile it before the first Request.",
       };
-    const occupied = importedOperations(kv, scope, now);
+    const occupied = importedOperations(kv, scope, { now, policy: who });
     if (!occupied) return { offers, evidence, blocker: unverifiedLabels };
     let blocker: string | undefined;
     const next = (plan: Delivery["plan"]) => {
@@ -407,7 +413,9 @@ const options = Effect.fnUntraced(function* (
   const applied = inFlight(state) && sameApplied(host, state);
   const taken = applied
     ? false
-    : importedOperations(kv, scope, now)?.has(target.operation);
+    : importedOperations(kv, scope, { now, policy: who })?.has(
+        target.operation,
+      );
   if (inFlight(state)) {
     if (
       state.executor === principal &&
