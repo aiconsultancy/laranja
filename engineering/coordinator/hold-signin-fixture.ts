@@ -49,7 +49,6 @@ export const ownerLockout = Effect.fnUntraced(function* (
   const failure = yield* runLockoutProbe(directory, {
     ownerAfter: promotedAt,
     expected: candidate,
-    servedVersion: promoted,
     bundle: broken.bundle,
     fetch: broken.fetch,
     observation: yield* broken.observe.pipe(
@@ -84,6 +83,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
       deployment: promotion.deployment,
     });
     const servedVersion = yield* version(provider.activeVersion());
+    expect((yield* Effect.exit(broken.observe))._tag).toBe("Failure");
     const restored = yield* activeGateway(provider, retained);
     const stale = yield* restored.observe;
     expect(stale).toMatchObject({
@@ -150,7 +150,6 @@ export const ownerLockout = Effect.fnUntraced(function* (
     const probe = (observation: typeof stale) =>
       runLockoutProbe(directory, {
         expected: retained,
-        servedVersion,
         bundle: restored.bundle,
         fetch: restored.fetch,
         ownerAfter,

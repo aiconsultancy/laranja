@@ -70,6 +70,15 @@ export const activeGateway = Effect.fnUntraced(function* (
   const access = yield* Schema.encodeEffect(
     Schema.fromJsonString(Schema.Unknown),
   )(policy);
+  const declares = (name: string, type: string) => {
+    const entries = bundle.bindings.filter((item) => item.name === name);
+    return entries.length === 1 && entries[0]?.type === type;
+  };
+  if (
+    !declares("ACCESS_POLICY", "secret_text") ||
+    !declares("STORE", "r2_bucket")
+  )
+    return yield* Effect.die("missing gateway bindings");
   const runtime = yield* Effect.acquireRelease(
     Effect.sync(
       () =>
@@ -85,7 +94,9 @@ export const activeGateway = Effect.fnUntraced(function* (
                 compatibilityFlags: bundle.compatibility_flags,
                 bindings: {
                   ACCESS_POLICY: access,
-                  [gatewayVersionBinding]: { id: bundle.id },
+                  ...(declares(gatewayVersionBinding, "version_metadata")
+                    ? { [gatewayVersionBinding]: { id: bundle.id } }
+                    : {}),
                 },
                 r2Buckets: ["STORE"],
                 outboundService: (request) =>
@@ -133,8 +144,8 @@ export const activeGateway = Effect.fnUntraced(function* (
     });
   });
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
-  const dispatch = (url: string, assertion?: string) =>
-    run(request(url, assertion));
+  const dispatch = (url: string, signal: AbortSignal, assertion?: string) =>
+    run(request(url, assertion), { signal });
   const observe = Effect.gen(function* () {
     const token = yield* Effect.promise(() => sign("owner"));
     const response = yield* request(
@@ -143,5 +154,5 @@ export const activeGateway = Effect.fnUntraced(function* (
     );
     return yield* readOwner(response);
   });
-  return { observe, fetch: transport(bundle.id, dispatch), bundle };
+  return { observe, fetch: transport(dispatch), bundle };
 });

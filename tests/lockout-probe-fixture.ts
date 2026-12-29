@@ -28,15 +28,16 @@ const writeJson = (path: string, value: unknown) =>
     Effect.flatMap((json) => Effect.promise(() => Bun.write(path, json))),
   );
 
-interface LockoutEvidence {
+type LockoutEvidence = {
   readonly expected: { readonly version: string; readonly digest: string };
-  readonly servedVersion: string;
   readonly bundle: unknown;
   readonly observation?: Effect.Success<ReturnType<typeof observeOwner>>;
   readonly ownerAfter?: number;
   readonly refuseVerifier?: boolean;
-  readonly fetch?: Fetch;
-}
+} & (
+  | { readonly fetch: Fetch; readonly servedVersion?: never }
+  | { readonly servedVersion: string; readonly fetch?: never }
+);
 
 const gatewayResponse = (
   url: string,
@@ -104,24 +105,24 @@ export const readOwner = Effect.fnUntraced(function* (response: Response) {
 
 export const transport =
   (
-    servedVersion: string,
-    dispatch?: (url: string, assertion?: string) => Promise<Response>,
+    dispatch: (
+      url: string,
+      signal: AbortSignal,
+      assertion?: string,
+    ) => Promise<Response>,
   ): Fetch =>
   async (url, init) => {
     switch (url) {
       case `${origin}/`:
-        return dispatch ? dispatch(url) : new Response("synthetic public site");
       case `${origin}/p/identity`:
-        return dispatch ? dispatch(url) : gatewayResponse(url, servedVersion);
+        return dispatch(url, init.signal);
       case `${origin}/p/gateway-version`:
         if (
           init.headers["cf-access-client-id"] !== verifierId ||
           init.headers["cf-access-client-secret"] !== verifierSecret
         )
           return new Response(null, { status: 403 });
-        return dispatch
-          ? dispatch(url, await sign(""))
-          : gatewayResponse(url, servedVersion, await sign(""));
+        return dispatch(url, init.signal, await sign(""));
       default:
         throw new Error("unexpected probe request");
     }
@@ -160,7 +161,13 @@ export const runLockoutProbe = Effect.fnUntraced(function* (
   }
   if (ownerAfter !== undefined) args.push(`--owner-after=${ownerAfter}`);
   const target = yield* parseTarget(args);
-  const send = fetch ?? transport(servedVersion);
+  const send =
+    fetch ??
+    transport((url, _signal, assertion) =>
+      url === origin + "/"
+        ? Promise.resolve(new Response("synthetic public site"))
+        : gatewayResponse(url, servedVersion, assertion),
+    );
   return yield* run(target, secrets, (url, init) =>
     refuseVerifier && url === origin + "/p/gateway-version"
       ? Promise.resolve(new Response(null, { status: 403 }))
