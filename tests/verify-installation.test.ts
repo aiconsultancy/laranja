@@ -16,7 +16,8 @@ import {
   verifyInstallation,
 } from "../src/hosts/verify-installation.ts";
 import { bootstrap, request } from "./first-owner-fixture.ts";
-import { target, pin } from "./installation-fixture.ts";
+import { target } from "./installation-fixture.ts";
+import { observedInstallation } from "./verify-installation-fixture.ts";
 
 type Has<T extends string, V extends Brand.Brand<T>> = V;
 type Probe = typeof InstallationMeasurement.Type;
@@ -32,55 +33,7 @@ const setup = Effect.fnUntraced(function* () {
   const clock = yield* TestClock.make();
   const at = now * 1000;
   yield* clock.setTime(at);
-  const release = {
-    account: target.account,
-    host: target.host,
-    version: target.version,
-    plan: reservation.plan,
-    cliDigest: pin.cliDigest,
-    moduleDigest: "e".repeat(64),
-    coordinatorDigest: "f".repeat(64),
-    revision: "c".repeat(40),
-    gatewayVersion: "12345678-0000-4000-8000-0123456789ab",
-  };
-  const expected = {
-    epoch: 1,
-    release,
-    alternates: ["https://edge.example.org", "https://preview.example.org"],
-  } satisfies typeof VerificationPin.Encoded;
-  const { issuer, audience, provider } = reservation;
-  const measurement = {
-    probeId: "a".repeat(32),
-    epoch: 1,
-    startedAt: at,
-    finishedAt: at,
-    serving: release,
-    health: {
-      status: 200,
-      api: "ready",
-      dashboard: "ready",
-      coordinator: "ready",
-      gatewayVersion: release.gatewayVersion,
-    },
-    challenge: {
-      anonymous: true,
-      status: 302,
-      application: { issuer, audience, provider, host: target.host },
-    },
-    denied: [
-      {
-        origin: expected.alternates[1],
-        status: 403,
-        verifiedPolicyDenial: true,
-      },
-      {
-        origin: expected.alternates[0],
-        status: 403,
-        verifiedPolicyDenial: true,
-      },
-    ],
-    project: { release, selfManaged: true, protected: true },
-  } satisfies typeof InstallationMeasurement.Encoded;
+  const { expected, measurement } = observedInstallation(reservation, at);
   const run = (
     observed: object = measurement,
     current: () => unknown = () => expected,

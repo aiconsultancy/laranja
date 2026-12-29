@@ -310,30 +310,32 @@ function verifyState(
   );
 }
 
+type ValidateRead = (snapshot: typeof Snapshot.Type) => void;
+export function readReady(
+  db: InstallationJournal,
+  validateRead?: ValidateRead,
+) {
+  strictEqual(db.inTransaction, false);
+  checkReady(db, true);
+  const snapshot = load(db);
+  // A committed contradiction with the retained receipt must stay blocked
+  // even if a later read appears consistent again.
+  try {
+    validateRead?.(snapshot);
+  } catch (error) {
+    quarantine(db);
+    throw error;
+  }
+  return snapshot;
+}
+
 // A single connection and synchronous dispatch model one installation lock.
 // Commit each advance separately so even a failed mutation cannot undo it.
-function dispatch(
+export function beginDispatch(
   db: InstallationJournal,
-  args: Apply,
-  clock: Clock.Clock,
-  measured: typeof pin,
-  prepared: ReturnType<typeof prepare>,
+  latest: typeof Snapshot.Type,
 ) {
-  const [current, control, write, ready] = args;
-  if (db.inTransaction) return false;
-  checkReady(db, true);
-  const latest = load(db);
-  if (
-    !sameInventory(latest.inventory, current.evidence) ||
-    !sameControl(latest.control, control) ||
-    current.pin.cliDigest !== measured.cliDigest ||
-    current.pin.version !== measured.version ||
-    (write.kind === "create" &&
-      write.resource === "protect" &&
-      latest.inventory.resources.ingress !== null)
-  )
-    return false;
-  let greatest = control.invitation?.greatestSecond;
+  let greatest = latest.control.invitation?.greatestSecond;
   db.transaction(() => {
     strictEqual(
       db.run("UPDATE dispatch_ready SET ready = 0 WHERE id = 1 AND ready = 1")
@@ -346,9 +348,10 @@ function dispatch(
 
   // Prepare the transaction before the final clock check. No workload change
   // is visible unless the complete result and journal are verified together.
-  const commit = db.transaction((eligible: boolean) => {
-    if (eligible) prepared.submit();
-    const expected = eligible ? prepared.expected : latest;
+  type Mutation = { submit: () => void; expected: typeof Snapshot.Type };
+  const transaction = db.transaction((mutation?: Mutation) => {
+    mutation?.submit();
+    const expected = mutation?.expected ?? latest;
     const seeded = Number(expected.control.invitation !== null);
     strictEqual(
       db.run(
@@ -360,21 +363,60 @@ function dispatch(
     checkReady(db, true);
     verifyState(db, expected, greatest);
   });
-  const eligible =
-    ready((second) => {
+  // An unsuccessful advance or any commit consumes this dispatch. A
+  // caller catching its failure cannot retry with an empty transaction.
+  let open = true;
+  return {
+    commit: (mutation?: Mutation) => {
+      ok(open);
+      open = false;
+      transaction(mutation);
+    },
+    advance: (second: number) => {
+      ok(open);
       if (greatest === undefined) return undefined;
+      open = false;
       greatest = advance(db, latest, greatest, second);
+      open = true;
       return greatest;
-    }) &&
+    },
+  };
+}
+
+function dispatch(
+  db: InstallationJournal,
+  args: Apply,
+  clock: Clock.Clock,
+  measured: typeof pin,
+  prepared: ReturnType<typeof prepare>,
+  validateRead?: ValidateRead,
+) {
+  const [current, control, write, ready] = args;
+  if (db.inTransaction) return false;
+  const latest = readReady(db, validateRead);
+  if (
+    !sameInventory(latest.inventory, current.evidence) ||
+    !sameControl(latest.control, control) ||
+    current.pin.cliDigest !== measured.cliDigest ||
+    current.pin.version !== measured.version ||
+    (write.kind === "create" &&
+      write.resource === "protect" &&
+      latest.inventory.resources.ingress !== null)
+  )
+    return false;
+  const boundary = beginDispatch(db, latest);
+  const eligible =
+    ready(boundary.advance) &&
     (prepared.seedAt === undefined ||
       prepared.seedAt === Math.floor(clock.currentTimeMillisUnsafe() / 1000));
-  commit(eligible);
+  boundary.commit(eligible ? prepared : undefined);
   return eligible;
 }
 
 export function operator(
   db: InstallationJournal,
   options: {
+    readonly validateRead?: ValidateRead;
     readonly stopAfter?: string;
     readonly afterPrepare?: Effect.Effect<void>;
     readonly release?: typeof pin;
@@ -388,11 +430,7 @@ export function operator(
   const writes: string[] = [];
   const release = options.release ?? { ...pin };
   const read = Effect.try({
-    try: () => {
-      strictEqual(db.inTransaction, false);
-      checkReady(db, true);
-      return load(db);
-    },
+    try: () => readReady(db, options.validateRead),
     catch: failure,
   });
   const layer = Layer.merge(
@@ -432,7 +470,14 @@ export function operator(
             if (options.afterPrepare) yield* options.afterPrepare;
             const applied = yield* Effect.try({
               try: () =>
-                dispatch(db, args, clock, options.measure?.() ?? pin, prepared),
+                dispatch(
+                  db,
+                  args,
+                  clock,
+                  options.measure?.() ?? pin,
+                  prepared,
+                  options.validateRead,
+                ),
               catch: failure,
             });
             if (!applied) return "conflict" as const;
