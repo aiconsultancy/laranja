@@ -18,6 +18,7 @@ import {
 } from "../../src/hosts/hosted-change.ts";
 import { bundleDigest, hash } from "../../src/hosts/import-site.ts";
 import { Receipt, Ticket } from "../../src/hosts/release.ts";
+import type { Store } from "../../src/hosts/store.ts";
 import {
   EntryIdentity,
   RepositoryPath,
@@ -75,12 +76,38 @@ const exercise = Effect.fnUntraced(function* (
       arguments: { changeId: pin.changeId, ...(after && { after }) },
     },
   });
-  const page = Effect.fnUntraced(function* (after?: typeof EventCursor.Type) {
-    const req = yield* request(agent, "/p/mcp", watch(after));
-    const reply = yield* Effect.promise(() => worker.fetch(req, env));
+  const watchReply = Effect.fnUntraced(function* (
+    req: Request,
+    { STORE, ACCESS_POLICY }: typeof env,
+  ) {
+    let writes = 0;
+    const monitored: Store = {
+      get: (key) => STORE.get(key),
+      head: (key) => STORE.head(key),
+      put: (...args) => {
+        writes++;
+        return STORE.put(...args);
+      },
+    };
+    const reply = yield* Effect.promise(() =>
+      worker.fetch(req, { STORE: monitored, ACCESS_POLICY }),
+    );
+    expect(writes).toBe(0);
+    return reply;
+  });
+  const strict = { onExcessProperty: "error" } as const;
+  const page = Effect.fnUntraced(function* (
+    after?: typeof EventCursor.Type,
+    who: string = agent,
+    policy: typeof env = env,
+  ) {
+    const req = yield* request(who, "/p/mcp", watch(after));
+    const reply = yield* watchReply(req, policy);
     expect(reply.headers.get("Cache-Control")).toContain("no-store");
     const { result } = yield* Schema.decodeUnknownEffect(
       Schema.Struct({
+        jsonrpc: Schema.Literal("2.0"),
+        id: Schema.Literal(1),
         result: Schema.Struct({
           structuredContent: EventPage,
           content: Schema.Tuple([
@@ -91,12 +118,14 @@ const exercise = Effect.fnUntraced(function* (
           ]),
         }),
       }),
+      strict,
     )(yield* success(reply));
     expect(result.content).toHaveLength(1);
     expect(
-      yield* Schema.decodeEffect(Schema.fromJsonString(EventPage))(
-        result.content[0].text,
-      ),
+      yield* Schema.decodeEffect(
+        Schema.fromJsonString(EventPage),
+        strict,
+      )(result.content[0].text),
     ).toEqual(result.structuredContent);
     return result.structuredContent;
   });
@@ -474,9 +503,7 @@ const exercise = Effect.fnUntraced(function* (
   expect(yield* page(start.cursor)).toEqual(published);
   expect((yield* page(published.cursor)).mode).toBe("current");
   const noAccess = yield* request(producer, "/p/mcp", watch(published.cursor));
-  const blocked = yield* Effect.promise(() =>
-    worker.fetch(noAccess, producerEnv),
-  );
+  const blocked = yield* watchReply(noAccess, producerEnv);
   expect(blocked.status).toBe(403);
   expect(yield* Effect.promise(() => blocked.text())).toBe("");
   const withdrawn = yield* request(agent, "/p/mcp", watch(published.cursor));
@@ -487,10 +514,11 @@ const exercise = Effect.fnUntraced(function* (
       members: access.members.filter((member) => member.principal !== agent),
     }),
   };
-  const lost = yield* Effect.promise(() =>
-    worker.fetch(withdrawn, withdrawnAccess),
-  );
+  const lost = yield* watchReply(withdrawn, withdrawnAccess);
   expect(lost.status).toBe(403);
+  expect(
+    (yield* page(undefined, reviewer, withdrawnAccess)).cursor.streamId,
+  ).toBe(verified.streamId);
   expect(yield* Effect.promise(() => lost.text())).toBe("");
   const expected = {
     streamId: verified.streamId,
@@ -556,6 +584,9 @@ const exercise = Effect.fnUntraced(function* (
     pin: { revision: "d".repeat(40), generation: 2 },
     approvalStatus: "stale",
     preview: { status: "stale" },
+  });
+  expect(replacement.snapshot?.candidates[0].preview).toEqual({
+    status: "stale",
   });
   expect(replacement.snapshot?.selection?.current).toBe(false);
   expect((yield* page(replacement.cursor)).mode).toBe("current");
