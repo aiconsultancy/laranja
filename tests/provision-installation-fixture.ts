@@ -310,9 +310,10 @@ function verifyState(
   );
 }
 
+type ValidateRead = (snapshot: typeof Snapshot.Type) => void;
 export function readReady(
   db: InstallationJournal,
-  validateRead?: (snapshot: typeof Snapshot.Type) => void,
+  validateRead?: ValidateRead,
 ) {
   strictEqual(db.inTransaction, false);
   checkReady(db, true);
@@ -388,10 +389,11 @@ function dispatch(
   clock: Clock.Clock,
   measured: typeof pin,
   prepared: ReturnType<typeof prepare>,
+  validateRead?: ValidateRead,
 ) {
   const [current, control, write, ready] = args;
   if (db.inTransaction) return false;
-  const latest = readReady(db);
+  const latest = readReady(db, validateRead);
   if (
     !sameInventory(latest.inventory, current.evidence) ||
     !sameControl(latest.control, control) ||
@@ -414,7 +416,7 @@ function dispatch(
 export function operator(
   db: InstallationJournal,
   options: {
-    readonly validateRead?: (snapshot: typeof Snapshot.Type) => void;
+    readonly validateRead?: ValidateRead;
     readonly stopAfter?: string;
     readonly afterPrepare?: Effect.Effect<void>;
     readonly release?: typeof pin;
@@ -468,7 +470,14 @@ export function operator(
             if (options.afterPrepare) yield* options.afterPrepare;
             const applied = yield* Effect.try({
               try: () =>
-                dispatch(db, args, clock, options.measure?.() ?? pin, prepared),
+                dispatch(
+                  db,
+                  args,
+                  clock,
+                  options.measure?.() ?? pin,
+                  prepared,
+                  options.validateRead,
+                ),
               catch: failure,
             });
             if (!applied) return "conflict" as const;

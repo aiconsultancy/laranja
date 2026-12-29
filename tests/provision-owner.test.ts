@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
 
-import { Clock, Deferred, Effect, Ref, Schema } from "effect";
-import { TestClock } from "effect/testing";
+import { Deferred, Effect, Ref, Schema } from "effect";
 
 import {
   claimFirstOwner,
@@ -14,81 +13,14 @@ import {
   revokeFirstOwnerInvitation,
 } from "../src/hosts/first-owner.ts";
 import { InstallationReader } from "../src/hosts/installation.ts";
-import { provisionInstallation } from "../src/hosts/provision-installation.ts";
-import {
-  InstallationVerifier,
-  verifyInstallation,
-} from "../src/hosts/verify-installation.ts";
 import { atClaimDispatch, request } from "./first-owner-fixture.ts";
-import { target } from "./installation-fixture.ts";
 import {
   fresh,
-  initial,
   load,
-  operator,
   readReady,
   save,
 } from "./provision-installation-fixture.ts";
-import type { InstallationJournal } from "./provision-journal.ts";
-import { handoff } from "./provision-owner-fixture.ts";
-import { sign } from "./site-fixture.ts";
-import { observedInstallation } from "./verify-installation-fixture.ts";
-
-const install = Effect.fnUntraced(function* (db: InstallationJournal) {
-  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-  const clock = yield* TestClock.make();
-  const at = Effect.provideService(Clock.Clock, clock);
-  yield* clock.setTime((now - 60) * 1000);
-  const provision = provisionInstallation(target, yield* initial).pipe(at);
-  // Provisioning resumes after seeding. Its final clock is newer than the
-  // opening second, so it supplies a meaningful floor for every handoff.
-  const interrupted = operator(db, { stopAfter: "invite" });
-  expect(
-    (yield* Effect.flip(provision.pipe(Effect.provide(interrupted.layer))))
-      .reason,
-  ).toBe("evidence");
-  yield* clock.setTime((now - 30) * 1000);
-  yield* provision.pipe(Effect.provide(operator(db).layer));
-  const original = readReady(db);
-  const { invitation } = original.control;
-  ok(invitation);
-  const { reservation } = invitation;
-  expect(invitation.record.state).toBe("pending");
-  expect(invitation.greatestSecond).toBe(InvitationWatermark.make(now - 30));
-  expect(invitation.greatestSecond).toBeGreaterThan(reservation.openedAt);
-  yield* clock.setTime(now * 1000);
-  const login = (age: number, subject = "owner") =>
-    Effect.promise(() =>
-      sign(subject, {
-        email_verified: true,
-        identity_provider_id: reservation.provider,
-        auth_time: now - age,
-        iat: now,
-        exp: now + 3600,
-      }),
-    );
-  const { expected } = observedInstallation(reservation, now * 1000);
-  const probes = yield* Ref.make(0);
-  const verify = (journal: InstallationJournal) => {
-    // All other inputs are fixed. The only possible change is one
-    // pending-to-terminal transition, persisted across reopen.
-    const epoch = () =>
-      load(journal).control.invitation?.record.state === "pending" ? 1 : 2;
-    return verifyInstallation(target).pipe(
-      Effect.provideService(InstallationVerifier, {
-        current: () => ({ ...expected, epoch: epoch() }),
-        probe: (_, probeId) =>
-          Effect.map(Clock.currentTimeMillis, (time) => ({
-            ...observedInstallation(reservation, time).measurement,
-            probeId,
-            epoch: epoch(),
-          })).pipe(Effect.tap(() => Ref.update(probes, (n) => n + 1))),
-      }),
-      at,
-    );
-  };
-  return { original, now, clock, login, at, provision, verify, probes };
-});
+import { handoff, install } from "./provision-owner-fixture.ts";
 
 test("two signed claims share the installed invitation and only one survives a restart", () =>
   Effect.runPromise(
@@ -96,7 +28,8 @@ test("two signed claims share the installed invitation and only one survives a r
       using db = fresh();
       const { original, now, login, at, provision, verify } =
         yield* install(db);
-      const { reader, visitor } = yield* handoff(db, original);
+      const instance = yield* handoff(db, original);
+      const { reader, visitor } = instance;
       const asVisitor = Effect.provide(visitor);
       for (const subject of ["other", ""]) {
         const refused = yield* Effect.flip(
@@ -108,7 +41,7 @@ test("two signed claims share the installed invitation and only one survives a r
         expect(refused.reason).toBe("denied");
       }
       expect(load(db)).toEqual(original);
-      expect((yield* verify(db).pipe(asVisitor)).claim).toBe("pending");
+      expect((yield* verify(instance)).claim).toBe("pending");
       expect(load(db).control.invitation?.greatestSecond).toBe(
         InvitationWatermark.make(now),
       );
@@ -160,7 +93,7 @@ test("two signed claims share the installed invitation and only one survives a r
       using restarted = db.reopen();
       const resumed = yield* handoff(restarted, original);
       const again = Effect.provide(resumed.visitor);
-      expect((yield* verify(restarted).pipe(again)).claim).toBe("claimed");
+      expect((yield* verify(resumed)).claim).toBe("claimed");
       expect(yield* firstOwnerStatus.pipe(again, at)).toBe("claimed");
       for (const token of tokens)
         expect(
@@ -202,18 +135,12 @@ test("a clock advance survives reopening, revocation settles the same invitation
       yield* clock.setTime((now + 1) * 1000);
       expect(yield* revoke).toBe("revoked");
       using restarted = reopened.reopen();
-      const {
-        visitor: claim,
-        recovery,
-        installer,
-      } = yield* handoff(restarted, original);
+      const revoked = yield* handoff(restarted, original);
+      const { visitor: claim, recovery, installer } = revoked;
       expect(
         yield* operatorInvitationRecord.pipe(Effect.provide(recovery)),
       ).toBe("revoked");
-      expect(
-        (yield* Effect.flip(verify(restarted).pipe(Effect.provide(claim))))
-          .reason,
-      ).toBe("evidence");
+      expect((yield* Effect.flip(verify(revoked))).reason).toBe("evidence");
       expect(yield* Ref.get(probes)).toBe(1);
       expect(
         (yield* Effect.flip(
@@ -482,9 +409,7 @@ for (const handling of ["propagated", "caught", "mismatched readback"] as const)
               ),
             )).reason,
           ).toBe("unavailable");
-          expect(
-            (yield* Effect.flip(verify(restarted).pipe(again))).reason,
-          ).toBe("evidence");
+          expect((yield* Effect.flip(verify(resumed))).reason).toBe("evidence");
           expect(yield* Ref.get(probes)).toBe(0);
           const repeat = resumed.installer;
           expect(
@@ -496,3 +421,70 @@ for (const handling of ["propagated", "caught", "mismatched readback"] as const)
         }).pipe(Effect.scoped),
       ),
   );
+
+test("verification can retry after temporary loss of the readiness row", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { original, verify, probes } = yield* install(db);
+      const instance = yield* handoff(db, original);
+      db.run("CREATE TEMP TABLE saved AS SELECT * FROM dispatch_ready");
+      db.run("DELETE FROM dispatch_ready");
+      expect((yield* Effect.flip(verify(instance))).reason).toBe("evidence");
+      expect(yield* Ref.get(probes)).toBe(0);
+      expect(db.query("SELECT id FROM quarantine").get()).toBeNull();
+      db.run("INSERT INTO dispatch_ready SELECT * FROM saved");
+      expect(readReady(db)).toEqual(original);
+      expect((yield* verify(instance)).claim).toBe("pending");
+      expect(yield* Ref.get(probes)).toBe(1);
+    }).pipe(Effect.scoped),
+  ));
+
+test("a freeze at the final pin check blocks verification with no epoch change", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { original, verify, probes, at } = yield* install(db);
+      const instance = yield* handoff(db, original);
+      yield* firstOwnerStatus.pipe(Effect.provide(instance.visitor), at);
+      const stable = readReady(db);
+      expect(instance.epoch()).toBe(1);
+      let checks = 0;
+      const attempt = verify(instance, () => {
+        if (++checks === 2) db.run("UPDATE dispatch_ready SET ready = 0");
+      });
+      expect((yield* Effect.flip(attempt)).reason).toBe("evidence");
+      expect(checks).toBe(2);
+      expect(yield* Ref.get(probes)).toBe(1);
+      expect(load(db)).toEqual(stable);
+      expect(() => instance.epoch()).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test("a contradictory verifier read retires admission if neither stop persists", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { original, now, verify, provision, probes } = yield* install(db);
+      const instance = yield* handoff(db, original);
+      db.run("UPDATE installation SET greatest = ?", [now - 45]);
+      db.run(
+        "CREATE TRIGGER lose_marker BEFORE INSERT ON quarantine BEGIN SELECT RAISE(IGNORE); END",
+      );
+      db.run(
+        "CREATE TRIGGER lose_stop BEFORE UPDATE ON dispatch_ready BEGIN SELECT RAISE(IGNORE); END",
+      );
+      expect((yield* Effect.flip(verify(instance))).reason).toBe("evidence");
+      expect(yield* Ref.get(probes)).toBe(0);
+      expect(db.admitted()).toBe(false);
+      using restarted = db.reopen();
+      save(restarted, original);
+      const resumed = yield* handoff(restarted, original);
+      expect(
+        (yield* Effect.flip(
+          provision.pipe(Effect.provide(resumed.installer.layer)),
+        )).reason,
+      ).toBe("reconcile");
+      expect(resumed.installer.writes).toEqual([]);
+    }).pipe(Effect.scoped),
+  ));

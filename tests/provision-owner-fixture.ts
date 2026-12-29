@@ -1,6 +1,8 @@
+import { expect } from "bun:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 
-import { Effect, Layer, Option, Schema } from "effect";
+import { Clock, Effect, Layer, Option, Ref, Schema } from "effect";
+import { TestClock } from "effect/testing";
 
 import { sha } from "../src/hosts/build.ts";
 import {
@@ -8,16 +10,25 @@ import {
   InstallableOwnerRecord,
   InvitationOperator,
   InvitationTime,
+  InvitationWatermark,
   OwnerControl,
 } from "../src/hosts/first-owner.ts";
 import { InstallationReader } from "../src/hosts/installation.ts";
+import { provisionInstallation } from "../src/hosts/provision-installation.ts";
+import {
+  InstallationVerifier,
+  verifyInstallation,
+} from "../src/hosts/verify-installation.ts";
+import { target } from "./installation-fixture.ts";
 import {
   beginDispatch,
+  initial,
   operator,
   readReady,
 } from "./provision-installation-fixture.ts";
 import type { InstallationJournal } from "./provision-journal.ts";
-import { authorize } from "./site-fixture.ts";
+import { authorize, sign } from "./site-fixture.ts";
+import { observedInstallation } from "./verify-installation-fixture.ts";
 
 type Snapshot = ReturnType<typeof readReady>;
 const codec = Schema.fromJsonString(InstallableOwnerRecord);
@@ -142,6 +153,9 @@ export const handoff = Effect.fnUntraced(function* (
     Layer.succeed(InstallationReader, reader),
   );
   return {
+    // All other probe inputs are fixed. Both pin checks and the probe
+    // require admission and readiness even if the owner state is unchanged.
+    epoch: () => (read().invitation.record.state === "pending" ? 1 : 2),
     installer,
     reader,
     time,
@@ -160,4 +174,62 @@ export const handoff = Effect.fnUntraced(function* (
       ),
     ),
   };
+});
+
+export const install = Effect.fnUntraced(function* (db: InstallationJournal) {
+  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  const clock = yield* TestClock.make();
+  const at = Effect.provideService(Clock.Clock, clock);
+  yield* clock.setTime((now - 60) * 1000);
+  const provision = provisionInstallation(target, yield* initial).pipe(at);
+  // Provisioning resumes after seeding. Its final clock is newer than the
+  // opening second, so it supplies a meaningful floor for every handoff.
+  const interrupted = operator(db, { stopAfter: "invite" });
+  expect(
+    (yield* Effect.flip(provision.pipe(Effect.provide(interrupted.layer))))
+      .reason,
+  ).toBe("evidence");
+  yield* clock.setTime((now - 30) * 1000);
+  yield* provision.pipe(Effect.provide(operator(db).layer));
+  const original = readReady(db);
+  const { invitation } = original.control;
+  ok(invitation);
+  const { reservation } = invitation;
+  expect(invitation.record.state).toBe("pending");
+  expect(invitation.greatestSecond).toBe(InvitationWatermark.make(now - 30));
+  expect(invitation.greatestSecond).toBeGreaterThan(reservation.openedAt);
+  yield* clock.setTime(now * 1000);
+  const login = (age: number, subject = "owner") =>
+    Effect.promise(() =>
+      sign(subject, {
+        email_verified: true,
+        identity_provider_id: reservation.provider,
+        auth_time: now - age,
+        iat: now,
+        exp: now + 3600,
+      }),
+    );
+  const { expected } = observedInstallation(reservation, now * 1000);
+  const probes = yield* Ref.make(0);
+  const verify = (
+    { epoch, visitor }: Effect.Success<ReturnType<typeof handoff>>,
+    beforePin?: () => void,
+  ) =>
+    verifyInstallation(target).pipe(
+      Effect.provideService(InstallationVerifier, {
+        current: () => {
+          beforePin?.();
+          return { ...expected, epoch: epoch() };
+        },
+        probe: (_, probeId) =>
+          Effect.map(Clock.currentTimeMillis, (time) => ({
+            ...observedInstallation(reservation, time).measurement,
+            probeId,
+            epoch: epoch(),
+          })).pipe(Effect.tap(() => Ref.update(probes, (n) => n + 1))),
+      }),
+      Effect.provide(visitor),
+      at,
+    );
+  return { original, now, clock, login, at, provision, verify, probes };
 });
