@@ -146,6 +146,14 @@ The planner computes both test keys. A changed key or a newly configured test pr
 
 Run `bun test tests/managed-integration.test.ts` to see the same passed or failed attempt reused across a ref change and a second reservation made once after a lockfile change. The synthetic host performs no dispatch.
 
+### Check a test before static site registration
+
+Run `bun test tests/managed-registration.test.ts`. On a private query-only connection, [checkManagedRegistration](../src/hosts/managed-registration.ts) compares both setups with a proposed static site registration and one independently identified test run. The receipt names the preview head. The registration's `candidateHead` names the integration. A changed key needs evidence for the new inputs. Only the exact passing attempt with matching original proof can satisfy the test prerequisite. A missing, pending or failed attempt stops the check. It never schedules a job.
+
+Supply the complete selection from an independent operator record. Check current permission and the exact record in `authorized`, including both setups, the merge mapping, run, ticket, retained digest, expiry, destination and current release generation. Keep the clock, grants, records, immutable trees, proof and store under the same operator fence through handoff. Supply the trusted history callbacks described below and authorise each source read separately. Never trust a proposed registration or job report on its own.
+
+Enable `PRAGMA query_only=ON` before lookup and keep that connection private. The result carries the approved production origin, installation, service and project scope alongside the exact registration. Keep both together as a private advisory result. Send only to that independently approved origin using its scoped verifier. The independent verifier must still check [the integrated static files and serving preview](automatic-previews.md), recheck permission, selection and expiry, and submit the exact registration through the existing release contract. No evidence is written here. Promotion requires a separate decision.
+
 ## Coordinate matching test jobs offline
 
 Run `bun test tests/managed-runs.test.ts` for the [SQLite host](../src/hosts/managed-runs.ts). Provision one private, durable database once with `initializeManagedRuns`. Use idle, dedicated autocommit connections with no unfinished statements. Open the same file with `PRAGMA journal_mode=DELETE`, `PRAGMA synchronous=EXTRA` and `PRAGMA fullfsync=ON` on each connection. This rehearsal supports only that configuration. Verify that the underlying filesystem, hardware and SQLite build honor durable sync before real use. The tests do not simulate power failure. Protect the file, its directory and all sidecars against changes, cloning, replacement and rollback. Never recreate the database after loss. Stop and reconcile it with independent runner records.
