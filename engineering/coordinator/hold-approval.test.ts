@@ -31,10 +31,17 @@ import {
 } from "./hold-contract.ts";
 import { ownerLockout } from "./hold-signin-fixture.ts";
 import { identities } from "./identity-fixture.ts";
-import { executablePair } from "./lockout-runtime-fixture.ts";
+import { executablePair, gatewayKeys } from "./lockout-runtime-fixture.ts";
 import type { Rules } from "./permissions.ts";
 import { withRuntime } from "./runtime.ts";
-import { access, human, agent, reviewer, runner } from "./signed-fixture.ts";
+import {
+  access,
+  human,
+  agent,
+  observer,
+  reviewer,
+  runner,
+} from "./signed-fixture.ts";
 
 const alternate = "user:alternate";
 const backup = "user:backup";
@@ -110,7 +117,10 @@ test.each([
   "independent gateway rollback requires a separate decision on a durable hold (%s)",
   (mode) =>
     Effect.gen(function* () {
-      const keys = yield* identities();
+      const keys =
+        mode === "lost provider reply"
+          ? yield* gatewayKeys
+          : yield* identities();
       const directory = yield* operatorDirectory;
       const pair =
         mode === "lost provider reply" ? yield* executablePair : standardPair;
@@ -157,9 +167,6 @@ test.each([
         approval: expectedReceipt.approval,
         version: candidate.version,
       });
-      const recovery = lost
-        ? yield* ownerLockout(provider, directory, plan, promotion, pair)
-        : undefined;
       expect(bind(candidate.bundle)).toBe(scope);
       expect(bind(retained.bundle)).toBe(scope);
       yield* withRuntime(
@@ -228,17 +235,40 @@ test.each([
             yield* approve;
             yield* accepted(runner, "Start", "executing");
             expect(yield* status(runner, "Deliver")).toBe(200);
+            const live = { ...target, generation: target.generation + 1 };
             if (lost) {
               expect(yield* status(runner, "Deliver")).toBe(200);
               expect(yield* status(agent, "Request")).toBe(200);
+              yield* put(scope + "/observation", {
+                target: live,
+                observer,
+                observedAt: yield* Clock.currentTimeMillis,
+                healthy: true,
+              });
+              expect(
+                (yield* post(observer, { action: "Observe", target: live }))
+                  .status,
+              ).toBe(200);
             }
+            const recovery = lost
+              ? yield* ownerLockout(
+                  provider,
+                  directory,
+                  plan,
+                  promotion,
+                  pair,
+                  host,
+                  target,
+                  staffed,
+                )
+              : undefined;
             const control = yield* host.control;
             const policy = yield* Effect.promise(() =>
               control.head(scope + "/rules"),
             );
             if (!policy) return yield* Effect.die("Missing control policy");
             const order = {
-              target: { ...target, generation: target.generation + 1 },
+              target: live,
               deployment: promotion.deployment,
               approval: promotion.approval,
               operator: human,
@@ -454,6 +484,7 @@ test.each([
               expect(allowed).toBe(true);
               expect(provider.mutations).toEqual([expectedMutation]);
               expect(provider.activeVersion()).toBe(retained.version);
+              yield* recovery(saved);
               expect(yield* status(runner, "Deliver")).toBe(409);
               yield* host.restart;
               expect((yield* start(human)).status).toBe(409);
@@ -465,7 +496,6 @@ test.each([
                 method: "GET",
                 url: deploymentsUrl,
               });
-              yield* recovery(saved);
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
               yield* host.restart;
@@ -568,6 +598,7 @@ test.each([
         keys.jwks,
         undefined,
         rewind ? "rewind-hold" : delayed ? "late-hold" : "hold",
+        keys.issuer,
       );
     }).pipe(Effect.scoped, Effect.runPromise),
   30000,

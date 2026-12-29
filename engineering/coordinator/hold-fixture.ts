@@ -355,8 +355,39 @@ const handleRecovery = Effect.fnUntraced(function* (
 export class TrustedHost extends Host {
   protected readonly dispatchDelayMs: number = 0;
   protected readonly verificationLeadMs: number = 0;
+  // Only the isolated namespace can read this volatile test observation.
+  // Never save the Access assertion or alter the coordinator's response.
+  private last: unknown;
   override fetch(request: Request) {
     const path = new URL(request.url).pathname;
+    const { kv } = this.ctx.storage;
+    if (
+      request.url === "https://coordinator.test/fixture-environment" &&
+      request.method === "GET"
+    ) {
+      const trace = this.last;
+      this.last = undefined;
+      return Response.json(trace ?? null);
+    }
+    if (
+      request.url === "https://coordinator.invalid/_environment" &&
+      request.method === "POST" &&
+      kv.get(recoveryHoldKey) !== undefined
+    ) {
+      const body = request.clone().text();
+      return Promise.all([body, super.fetch(request)]).then(
+        ([command, response]) => {
+          this.last = {
+            command,
+            signed: request.headers.has("Cf-Access-Jwt-Assertion"),
+            status: response.status,
+            hold: kv.get(recoveryHoldKey),
+            state: kv.get("state"),
+          };
+          return response;
+        },
+      );
+    }
     if (
       path !== "/_hold" &&
       path !== "/_approve-recovery" &&

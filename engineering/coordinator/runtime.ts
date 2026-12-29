@@ -62,6 +62,9 @@ export interface CoordinatorRuntime {
     request: Request,
   ) => Effect.Effect<Response, CoordinatorRuntimeError>;
   readonly restart: Effect.Effect<void, CoordinatorRuntimeError>;
+  readonly restartWithGateway: (
+    worker: V4WorkerOptions,
+  ) => Effect.Effect<URL, CoordinatorRuntimeError>;
   readonly restartWithRelay: (
     relay: OperatorRelay,
   ) => Effect.Effect<void, CoordinatorRuntimeError>;
@@ -146,6 +149,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   jwks: string | undefined,
   handoverScope: typeof Scope.Type | undefined,
   origin: boolean,
+  issuer: string,
   relay?: V4WorkerOptions,
 ) {
   const host: V4WorkerOptions = {
@@ -159,7 +163,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     outboundService: (request) =>
       jwks !== undefined &&
       request.method === "GET" &&
-      request.url === fixtureIssuer + "/cdn-cgi/access/certs"
+      request.url === issuer + "/cdn-cgi/access/certs"
         ? new MiniflareResponse(jwks)
         : new MiniflareResponse(null, { status: 403 }),
     d1Databases: ["INDEX"],
@@ -199,6 +203,7 @@ export function withRuntime<A, E, R>(
   jwks?: string,
   handoverScope?: typeof Scope.Type,
   profile?: Profile,
+  issuer = fixtureIssuer,
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
   return Effect.gen(function* () {
     const directory = yield* Effect.acquireRelease(
@@ -216,6 +221,7 @@ export function withRuntime<A, E, R>(
         jwks,
         handoverScope,
         profile === "origin" || profile === "direct",
+        issuer,
         relay,
       ).pipe(Effect.asSome);
     const active = yield* ScopedRef.fromAcquire(open());
@@ -291,6 +297,21 @@ export function withRuntime<A, E, R>(
     return yield* use({
       request,
       restart: restart(),
+      restartWithGateway: Effect.fnUntraced(function* (worker) {
+        if (profile !== "hold" || jwks === undefined)
+          return yield* CoordinatorRuntimeError.make({
+            phase: "boot",
+            cause: "The gateway needs the signed hold profile",
+          });
+        yield* restart({
+          ...worker,
+          durableObjects: {
+            ENVIRONMENTS: { className: "TrustedHost", scriptName: coordinator },
+          },
+        });
+        const { runtime } = yield* resources;
+        return yield* attempt("boot", () => runtime.ready);
+      }),
       restartWithRelay,
       operatorRequest: Effect.fnUntraced(function* (url, headers) {
         const { runtime } = yield* resources;
