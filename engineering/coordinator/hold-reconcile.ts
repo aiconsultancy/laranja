@@ -272,13 +272,13 @@ function restoredGateway(
   });
 }
 
-// Run only under the hold handler's transaction after it rechecks the
-// operator, staged records, active writer, release, approval and hold.
 type RecoverySession = Pick<Session, "rules" | "authority"> & {
   readonly gateway: typeof GatewayReservation.Type;
 };
 type Reader = { get(key: string): unknown };
 
+// Run only under the hold handler's transaction after it rechecks the
+// operator, staged records, active writer, release, approval and hold.
 function checkRecovery(
   kv: Reader,
   command: typeof Reconcile.Type,

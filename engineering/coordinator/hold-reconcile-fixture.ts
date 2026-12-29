@@ -25,6 +25,7 @@ import {
   Reconcile,
   Reconciled,
   recordRecovery,
+  recoveryStatus,
   RetainedIncident,
   verifyConfirmation,
   verifyIncident,
@@ -376,6 +377,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect(failed.status).toBe(503);
       expect(failed.headers.get("Cache-Control")).toBe("no-store");
       expect(yield* Effect.promise(() => failed.text())).toBe("");
+      expect((yield* read()).status).toBe(409);
     }
     // Discard the first successful receipt body in the interruption
     // case. Only the exact authorised replay may supply the receipt.
@@ -383,6 +385,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect((yield* submit(body)).status).toBe(200);
       // Reopen coordinator storage before the very first receipt readback.
       yield* host.restart;
+      expect((yield* read()).status).toBe(200);
       yield* replaceEvidence();
     }
     const first = yield* check(fault ? "recorded" : "replay");
@@ -524,7 +527,13 @@ function checkTransaction(
   ).toBe(409);
   expect(record(ownerAfter + 30_001)).toBe(409);
   expect(writes).toEqual([]);
+  const inspect = (now: number) =>
+    recoveryStatus({ get: kv.get }, command, session, now).status;
+  expect(inspect(ownerAfter + 30_000)).toBe(409);
   expect(record(ownerAfter + 30_000)).toBe(200);
+  expect(inspect(ownerAfter + 30_000)).toBe(200);
+  expect(inspect(ownerAfter + 30_001)).toBe(409);
+  expect(inspect(dispatch.expires)).toBe(409);
   expect(writes).toHaveLength(1);
   const name = writes[0];
   if (!name) throw new Error("Missing recovery");
@@ -537,6 +546,7 @@ function checkTransaction(
     undefined,
   ]) {
     saved.set(name, { ...recordBytes, gateway });
+    expect(inspect(ownerAfter + 30_000)).toBe(409);
     expect(record(ownerAfter + 30_000)).toBe(409);
   }
   saved.set(name, { command });

@@ -171,6 +171,7 @@ export class TrustedHost extends Host {
           "/_approve-recovery",
           "/_dispatch-recovery",
           "/_reconcile-recovery",
+          "/_recovery-status",
         ].includes(path) &&
         kv.get("appliedAt") !== undefined
       )
