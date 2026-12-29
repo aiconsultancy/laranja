@@ -7,6 +7,7 @@ import { controlRecord, deny } from "./authority.ts";
 import {
   admitDirect,
   currentFolder,
+  installFolder,
   retainedFolder,
 } from "./direct-admission.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
@@ -33,6 +34,7 @@ const fault = Schema.TaggedUnion({
       "Observe:other",
       "Approve:ship",
       "count",
+      "state",
       "original",
       "appliedAt",
       "applied",
@@ -108,7 +110,8 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
         return deny(409);
       const initialized = seed(kv, scope.value, initialState, false);
       if (initialized.ok) {
-        kv.put(currentFolder, registration);
+        if (!installFolder(kv, registration, initialized.status === 201))
+          return deny(409);
         kv.put(injection, beforeAdmission ?? null);
       }
       return initialized;
@@ -149,7 +152,19 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     // slot alone so any accidental admission remains visible to inspection.
     const { key } = beforeAdmission;
     const previous = kv.get(key);
-    const damage = Effect.sync(() => kv.put(key, "admit:other"));
+    const damage = Effect.sync(() =>
+      kv.put(
+        key,
+        key === "state"
+          ? {
+              _tag: "idle",
+              staticScope: scope.value,
+              generation: 1,
+              live: null,
+            }
+          : "admit:other",
+      ),
+    );
     return yield* admitDirect(ctx, bindings, request, intent, damage).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -162,9 +177,12 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   const change = Effect.suspend(() => {
     switch (beforeAdmission?._tag) {
       case "Replace":
-        return Effect.sync(() =>
-          kv.put(currentFolder, beforeAdmission.registration),
-        );
+        return beforeAdmission.registration.rules.scope === scope.value &&
+          storage.transactionSync(() =>
+            installFolder(kv, beforeAdmission.registration, false),
+          )
+          ? Effect.void
+          : Effect.fail(deny(409));
       case "Hold":
         return Effect.sync(() => kv.put(recoveryHoldKey, { damaged: true }));
       case undefined:

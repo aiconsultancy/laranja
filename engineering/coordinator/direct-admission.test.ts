@@ -43,9 +43,6 @@ const fixture = Effect.fnUntraced(function* (
       [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
     }),
   });
-  const input = yield* run();
-  const { operation, generation, plan } = input;
-  const target = { scope, operation, generation, plan };
   const bucket = yield* runtime.bucket;
   for (const [key, value] of values)
     yield* Effect.promise(() => bucket.put(key, value));
@@ -90,14 +87,22 @@ const fixture = Effect.fnUntraced(function* (
     );
   });
   const encode = Schema.encodeEffect(Schema.fromJsonString(DirectIntent));
-  const reserve = yield* encode({ action: "Request", target });
-  const approve = yield* encode({ action: "Approve", target });
+  const commands = Effect.fnUntraced(function* (
+    current: typeof DirectRegistration.Encoded,
+  ) {
+    const input = yield* run(() => current);
+    const { operation, generation, plan } = input;
+    const target = { scope, operation, generation, plan };
+    const reserve = yield* encode({ action: "Request", target });
+    const approve = yield* encode({ action: "Approve", target });
+    return { input, target, reserve, approve };
+  });
   return {
     owner,
     reviewer,
     expiry,
-    reserve,
-    approve,
+    commands,
+    ...(yield* commands(registration)),
     competing: run(undefined, owner, "other").pipe(
       Effect.flatMap(({ scope, operation, generation, plan }) =>
         encode({
@@ -106,8 +111,6 @@ const fixture = Effect.fnUntraced(function* (
         }),
       ),
     ),
-    target,
-    input,
     registration,
     send,
     install,
@@ -327,14 +330,15 @@ test(
         rules: { ...rules, observer: "service:other.access" },
       };
       for (const replacement of [revoked, changed, updated]) {
+        yield* install(replacement, undefined, 409);
         yield* install(registration, {
           _tag: "Replace",
           registration: replacement,
         });
-        expect((yield* send(owner, reserve)).status).toBe(403);
+        expect((yield* send(owner, reserve)).status).toBe(409);
         expect(yield* inspect).toMatchObject({
           count: 0,
-          current: replacement,
+          current: registration,
           state: { _tag: "idle" },
         });
       }
@@ -360,15 +364,9 @@ test(
           _tag: "Replace",
           registration: replacement,
         });
-        expect((yield* send(reviewer, approve)).ok).toBe(false);
-        expect(yield* inspect).toEqual({
-          ...reserved,
-          current: yield* Schema.decodeEffect(DirectRegistration)(replacement),
-        });
+        expect((yield* send(reviewer, approve)).status).toBe(409);
+        expect(yield* inspect).toEqual(reserved);
       }
-      yield* install(updated);
-      expect((yield* send(reviewer, approve)).status).toBe(403);
-      expect((yield* send(owner, reserve)).status).toBe(409);
       yield* install(registration, {
         _tag: "Advance",
         until: expiry * 1000,
@@ -388,6 +386,68 @@ test(
       ] as const)
         expect((yield* send(actor, body)).status).toBe(409);
       expect(yield* inspect).toEqual({ ...reserved, held: true });
+    }),
+  ),
+  30000,
+);
+
+test(
+  "fresh policy versions bind the signed target and prevent a restored registration reviving approval",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const {
+        registration,
+        commands,
+        install,
+        inspect,
+        send,
+        owner,
+        reviewer,
+        reserve,
+      } = yield* fixture(runtime, keys);
+      const updated = {
+        ...registration,
+        policyVersion: "v2",
+        rules: { ...registration.rules, observer: "service:other.access" },
+      };
+      // A replacement commits between preparation and the decision.
+      yield* install(registration, { _tag: "Replace", registration: updated });
+      expect((yield* send(owner, reserve)).status).toBe(403);
+      yield* runtime.restart;
+      const changed = yield* inspect;
+      expect(changed).toMatchObject({ current: updated, count: 0 });
+      yield* install(registration, undefined, 409);
+      const next = yield* commands(updated);
+      yield* install(updated, { _tag: "Replace", registration });
+      expect((yield* send(owner, next.reserve)).status).toBe(409);
+      expect(yield* inspect).toEqual(changed);
+
+      yield* install(updated);
+      expect((yield* send(owner, reserve)).status).toBe(403);
+      expect((yield* send(owner, next.reserve)).status).toBe(200);
+      const reserved = yield* inspect;
+      const revoked = {
+        ...updated,
+        policyVersion: "v3",
+        rules: { ...updated.rules, revoked: [updated.reviewer] },
+      };
+      yield* install(updated, { _tag: "Replace", registration: revoked });
+      expect((yield* send(reviewer, next.approve)).status).toBe(403);
+      yield* runtime.restart;
+      yield* install(updated, undefined, 409);
+      expect((yield* inspect).current).toMatchObject(revoked);
+      const restored = { ...updated, policyVersion: "v4" };
+      yield* install(restored);
+      const fresh = yield* commands(restored);
+      expect(fresh.target.plan).not.toEqual(next.target.plan);
+      for (const body of [next.approve, fresh.approve])
+        expect((yield* send(reviewer, body)).status).toBe(403);
+      expect((yield* send(owner, next.reserve)).status).toBe(403);
+      expect((yield* send(owner, fresh.reserve)).status).toBe(409);
+      expect(yield* inspect).toEqual({
+        ...reserved,
+        current: yield* Schema.decodeEffect(DirectRegistration)(restored),
+      });
     }),
   ),
   30000,
@@ -424,6 +484,7 @@ test(
         yield* install();
       });
       yield* refuse(owner, reserve, [
+        "state",
         "order:2",
         "admit:other",
         "Approve:other",

@@ -5,6 +5,7 @@ import type {
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
+import { hash } from "../../src/hosts/import-site.ts";
 import { initialState, State as Pointer } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
@@ -36,6 +37,34 @@ const sameCommand = Schema.toEquivalence(Change);
 const sameTarget = Schema.toEquivalence(Target);
 const pointer = Schema.decodeUnknownOption(Pointer, strict);
 const samePointer = Schema.toEquivalence(Pointer);
+
+// The target already binds policyVersion. In this isolated service each
+// version identifies one registration for the lifetime of the journal.
+// Hash opaque versions to give every marker a bounded storage key.
+type Folder = typeof DirectRegistration.Type;
+const revisionKey = (folder: Folder) =>
+  "direct:revision:" + hash(folder.policyVersion);
+
+function installed(kv: SyncKvStorage) {
+  const current = registration(kv.get(currentFolder));
+  if (Option.isSome(current) && kv.get(revisionKey(current.value)) === true)
+    return current.value;
+  return undefined;
+}
+
+// Only the trusted installer calls this, inside its SQLite transaction.
+export function installFolder(kv: SyncKvStorage, next: Folder, first: boolean) {
+  const current = first ? undefined : installed(kv);
+  if (!first && !current) return false;
+  if (current && sameRegistration(current, next)) return true;
+  const key = revisionKey(next);
+  if (kv.get(key) !== undefined) return false;
+  // Retire the old version permanently, even if its grants return.
+  if (current) kv.put(revisionKey(current), false);
+  kv.put(key, true);
+  kv.put(currentFolder, next);
+  return true;
+}
 
 function isolated(kv: SyncKvStorage) {
   const original = pointer(kv.get("original"));
@@ -221,7 +250,7 @@ export const admitDirect = Effect.fn("coordinator.admitDirect")(function* (
     return deny(409);
   const prepared = yield* prepareDirectAdmission(
     {
-      current: () => kv.get(currentFolder),
+      current: () => installed(kv),
       retained: (operation) => ({
         registration: kv.get(retainedFolder),
         entry: kv.get(journalKey("Request", operation)),
