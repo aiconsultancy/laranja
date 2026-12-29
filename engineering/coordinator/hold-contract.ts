@@ -71,6 +71,24 @@ export const DispatchReceipt = Schema.Struct({
   expires: Expiry,
 });
 
+export const RecoveryQuery = Schema.Struct({
+  action: Schema.Literal("ReadGatewayRecovery"),
+  target: Target,
+  incidentEvidence: EvidenceId,
+});
+export const RecoveryStatus = Schema.Struct({
+  target: Target,
+  incidentEvidence: EvidenceId,
+  recordedAt: Schema.Natural,
+  gateway: Schema.Struct({
+    installed: GatewaySelection,
+    promoted: GatewaySelection,
+    restored: GatewaySelection,
+  }),
+  writes: Schema.Literal("held"),
+  next: Schema.Literal("independent-review"),
+});
+
 export const decisionKey = "recovery:gateway-approval";
 export const dispatchKey = "recovery:gateway-dispatch";
 export const reconciliationKey = "recovery:gateway-reconciliation";

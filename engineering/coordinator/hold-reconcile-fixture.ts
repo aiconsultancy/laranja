@@ -16,6 +16,7 @@ import {
   decisionKey,
   dispatchKey,
   GatewayGeneration,
+  RecoveryStatus,
 } from "./hold-contract.ts";
 import {
   applicationCheckpoint,
@@ -97,11 +98,12 @@ export const retainIncident = Effect.fnUntraced(function* (
     const submit = Effect.fnUntraced(function* (
       text: string,
       actor: string = human,
+      path = "/_reconcile-recovery",
     ) {
       const token = yield* keys.token(actor);
       return yield* host.request(
         scope,
-        new Request("https://coordinator.test/_reconcile-recovery", {
+        new Request("https://coordinator.test" + path, {
           method: "POST",
           body: text,
           headers: { "Cf-Access-Jwt-Assertion": token },
@@ -196,6 +198,19 @@ export const retainIncident = Effect.fnUntraced(function* (
     );
     expect(invalid.status).toBe(403);
     yield* keep("confirmation", proof);
+    const incidentEvidence = order.incidentEvidence;
+    if (!incidentEvidence) return yield* Effect.die("Missing incident digest");
+    expect(hash(originalText)).toBe(incidentEvidence);
+    const query = yield* json({
+      action: "ReadGatewayRecovery",
+      target: order.target,
+      incidentEvidence,
+    });
+    const read = (actor: string = human, text = query) =>
+      submit(text, actor, "/_recovery-status");
+    expect((yield* read()).status).toBe(409);
+    expect((yield* read(human, body)).status).toBe(403);
+    expect((yield* submit(query)).status).toBe(403);
     const replaceGateway = Effect.fnUntraced(function* () {
       const control = yield* host.control;
       const key = scope + "/recovery-gateway";
@@ -262,6 +277,7 @@ export const retainIncident = Effect.fnUntraced(function* (
           confirmation: matching,
         });
         expect((yield* submit(otherBody)).status).toBe(409);
+        expect((yield* read()).status).toBe(409);
         // Even a corresponding change to the staged order must fail
         // against the original durable hold.
         yield* replace(
@@ -370,12 +386,38 @@ export const retainIncident = Effect.fnUntraced(function* (
       yield* replaceEvidence();
     }
     const first = yield* check(fault ? "recorded" : "replay");
+    const checkStatus = Effect.fnUntraced(function* () {
+      const response = yield* read();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const status = yield* Schema.decodeUnknownEffect(
+        RecoveryStatus,
+        strict,
+      )(yield* Effect.promise<unknown>(() => response.json()));
+      expect(status).toEqual({
+        target: order.target,
+        incidentEvidence,
+        recordedAt: first.recordedAt,
+        gateway: {
+          installed: dispatch.gateway.retained,
+          promoted: dispatch.gateway.base,
+          restored: first.gateway,
+        },
+        writes: "held",
+        next: "independent-review",
+      });
+      for (const actor of [reviewer, dispatch.decision.approver])
+        expect((yield* read(actor)).status).toBe(403);
+      expect((yield* read(human, query + " ")).status).toBe(403);
+    });
+    yield* checkStatus();
     checkTransaction(
       first,
       yield* Schema.decodeEffect(Rules)(policy, strict),
       state,
     );
     return Effect.fnUntraced(function* () {
+      yield* checkStatus();
       expect(yield* check("replay")).toEqual(first);
       expect((yield* submit(body, reviewer)).status).toBe(403);
     });
