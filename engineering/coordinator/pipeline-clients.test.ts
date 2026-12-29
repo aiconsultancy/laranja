@@ -481,13 +481,23 @@ const localEnv = Effect.gen(function* () {
   };
 });
 
-test.each(["discovery", "read", "nested", "expiry"] as const)(
+test.each([
+  "discovery",
+  "read",
+  "nested",
+  "expiry",
+  "clock fault dispatch",
+  "clock fault discovery",
+  "clock fault project",
+] as const)(
   "Pipeline %s refuses an expired or rewound session after key retrieval",
   (phase) =>
     Effect.gen(function* () {
       const { db, reader, host, now, users } = yield* fixture;
       const env = yield* localEnv;
       let at = now * 1000;
+      let fault = false;
+      let threw = false;
       let verifications = 0;
       let permits = 0;
       const access = pipelineAccess((url) => {
@@ -510,7 +520,13 @@ test.each(["discovery", "read", "nested", "expiry"] as const)(
         monotonicTimeNanos: source.monotonicTimeNanos,
         monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
         currentTimeMillis: Effect.sync(() => at),
-        currentTimeMillisUnsafe: () => at,
+        currentTimeMillisUnsafe: () => {
+          if (fault) {
+            threw = true;
+            throw new Error("local clock unavailable");
+          }
+          return at;
+        },
         sleep: (duration: Parameters<typeof source.sleep>[0]) =>
           source.sleep(duration),
       };
@@ -530,6 +546,7 @@ test.each(["discovery", "read", "nested", "expiry"] as const)(
           },
         })(...args);
         if (!selected) return;
+        fault = phase.startsWith("clock fault");
         return {
           ...selected,
           read: Effect.suspend(() => {
@@ -539,10 +556,19 @@ test.each(["discovery", "read", "nested", "expiry"] as const)(
         };
       });
       const response = yield* handle(
-        discovery(reader, undefined, phase === "read" || phase === "nested"),
+        phase === "clock fault project"
+          ? projectRequest('{"name":"get_pipeline","arguments":{}}', reader)
+          : discovery(
+              reader,
+              undefined,
+              phase === "read" ||
+                phase === "nested" ||
+                phase === "clock fault dispatch",
+            ),
         env,
       ).pipe(Effect.provideService(Clock.Clock, clock));
       const text = yield* Effect.promise(() => response.text());
+      expect(threw).toBe(phase.startsWith("clock fault"));
       expect(users).toHaveLength(0);
       expect(response.status).toBe(403);
       expect(text).toBe("");

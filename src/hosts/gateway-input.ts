@@ -65,12 +65,10 @@ export const commandBody = Effect.fn("gateway.commandBody")(function* (
 
 // Limit cancellation to pre-dispatch work. Joining the losing fiber keeps
 // cleanup inside the request without interrupting an unrelated write.
-export function beforeDispatch<A, E, R>(
+function beforeDispatch<A, E, R>(
   request: Request,
-  enabled: boolean,
   pending: Effect.Effect<A, E, R>,
 ) {
-  if (!enabled) return pending;
   const { signal } = request;
   const refused = Effect.fail(error(403));
   if (signal.aborted) return refused;
@@ -108,7 +106,6 @@ export const projectAccess = Effect.fnUntraced(function* <
   yield* verification.clock.currentTimeMillis;
   const actor = yield* beforeDispatch(
     request,
-    true,
     verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
   );
   const now = verification.clock.currentTimeMillisUnsafe();
@@ -136,7 +133,7 @@ export function checkedInput<A>(
   input: Effect.Effect<A, Response>,
 ) {
   if (!current) return input;
-  return beforeDispatch(request, true, input).pipe(
+  return beforeDispatch(request, input).pipe(
     Effect.flatMap((value) =>
       current() && !request.signal.aborted
         ? Effect.succeed(value)

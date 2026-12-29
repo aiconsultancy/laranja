@@ -116,15 +116,21 @@ export function withPipeline(
   let selected: ReturnType<PipelineReader>;
   let requested = false;
   let failed = false;
-  const unchanged = () =>
-    !request.signal.aborted &&
-    policy === currentPolicy() &&
-    assertion === request.headers.get("Cf-Access-Jwt-Assertion") &&
-    current();
-  const current = () => {
-    if (!verification) return false;
-    const now = verification.clock.currentTimeMillisUnsafe();
-    return verification.validAt(base.actor.sessionActiveAt, now, now);
+  let refused = false;
+  const unchanged = () => {
+    if (refused || !verification) return false;
+    try {
+      const bound =
+        !request.signal.aborted &&
+        policy === currentPolicy() &&
+        assertion === request.headers.get("Cf-Access-Jwt-Assertion");
+      const now = verification.clock.currentTimeMillisUnsafe();
+      refused =
+        !bound || !verification.validAt(base.actor.sessionActiveAt, now, now);
+    } catch {
+      refused = true;
+    }
+    return !refused;
   };
   const pipeline = () => {
     requested = true;
@@ -162,13 +168,8 @@ export function withPipeline(
       return;
     }
   };
-  let dispatchRefused = false;
-  const dispatchCurrent = () => {
-    dispatchRefused ||= !unchanged();
-    return !dispatchRefused;
-  };
   const handoff = (response: Response) => {
-    if (dispatchRefused) return error(403);
+    if (refused) return error(403);
     if (!requested) return response;
     try {
       if (!selected) return unchanged() ? response : error(403);
@@ -185,9 +186,11 @@ export function withPipeline(
     }
   };
   return {
-    current: preview && verification ? dispatchCurrent : undefined,
+    current: preview && verification ? unchanged : undefined,
     project:
-      preview && verification ? { ...base, pipeline, dispatchCurrent } : base,
+      preview && verification
+        ? { ...base, pipeline, dispatchCurrent: unchanged }
+        : base,
     deliver: <E>(response: Effect.Effect<Response, E>) =>
       Effect.mapBoth(response, {
         onSuccess: handoff,
