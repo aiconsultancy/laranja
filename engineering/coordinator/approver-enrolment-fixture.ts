@@ -130,7 +130,9 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     },
     policyVersion,
   };
+  const admitted = db;
   const recorded = (db: Database): typeof EnrolmentReceipt.Type | null => {
+    ok(admitted.sameAdmission(db));
     let found: typeof EnrolmentReceipt.Type | null = null;
     readReady(db, (snapshot) => {
       retained(snapshot, original);
@@ -181,6 +183,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       );
     },
     recorded: () => {
+      writer.assertJournal(db, original);
       const receipt = recorded(db);
       if (receipt)
         ok(isDeepStrictEqual(receipt.nomination, current.nomination));

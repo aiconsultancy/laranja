@@ -128,6 +128,10 @@ export const handoff = Effect.fnUntraced(function* (
   const reader = yield* InstallationReader.pipe(
     Effect.provide(installer.layer),
   );
+  const assertJournal = (journal: InstallationJournal, expected: Snapshot) => {
+    ok(journal === db && db.admitted());
+    deepStrictEqual(original, expected);
+  };
   const operatorGate = yield* Semaphore.make(1);
   let active: ReturnType<typeof enter> | undefined;
   const time = InvitationTime.of({
@@ -222,14 +226,15 @@ export const handoff = Effect.fnUntraced(function* (
           throw error;
         }
       },
+      assertJournal,
       assertBound(
         journal: InstallationJournal,
         clock: typeof time,
         binding: typeof store,
         expected: Snapshot,
       ) {
-        deepStrictEqual(original, expected);
-        ok(journal === db && clock === time && binding === store);
+        assertJournal(journal, expected);
+        ok(clock === time && binding === store);
       },
       commit: (
         journal: InstallationJournal,

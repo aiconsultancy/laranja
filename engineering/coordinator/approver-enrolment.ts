@@ -201,6 +201,8 @@ const verifyAccess = Effect.fnUntraced(function* (
     monotonicTimeNanos: source.monotonicTimeNanos,
     monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
     sleep: (duration) => source.sleep(duration),
+    // Dispatch samples are retained by the journal separately. They
+    // must not move recoveryClock's last verification past checkedAt.
     currentTimeMillisUnsafe: () =>
       milliseconds(source.currentTimeMillisUnsafe()),
     currentTimeMillis: Effect.map(tracked.clock.currentTimeMillis, (sample) => {
@@ -214,27 +216,51 @@ const verifyAccess = Effect.fnUntraced(function* (
     yield* InvitationTime,
     yield* OwnerControl,
   );
-  let retained = false;
-  const auth = yield* host
-    .verify(raw, request, (before, after) => {
-      if (retained || samples[0] !== before || samples[1] !== after)
+  const start = source.monotonicTimeNanosUnsafe();
+  let open = true;
+  let verified = false;
+  // The verifier may finish after a timeout. Its callback can attest
+  // only this in-memory pair and never has access to the journal.
+  const auth = yield* Effect.suspend(() =>
+    host.verify(raw, request, (before, after) => {
+      if (!open) return;
+      if (verified || samples[0] !== before || samples[1] !== after)
         throw unavailable();
-      for (const sample of [before, after]) {
-        const observed = observeInvitationTime(session.advance, sample);
-        if (typeof observed !== "number" && observed.reason === "unavailable")
-          throw observed;
-      }
-      retained = true;
-    })
-    .pipe(Effect.provideService(Clock.Clock, clock), Effect.result);
-  // A bad signature or timed-out key lookup has no verified observations.
+      verified = true;
+    }),
+  ).pipe(
+    Effect.provideService(Clock.Clock, clock),
+    Effect.result,
+    Effect.timeoutOrElse({
+      duration: "10 seconds",
+      orElse: () => Effect.fail(unavailable()),
+    }),
+    Effect.ensuring(
+      Effect.sync(() => {
+        open = false;
+      }),
+    ),
+  );
+  // Only a definite Access denial can close verification without consent.
   // A successful verification or a second sample requires the exact pair.
+  if (Result.isFailure(auth) && auth.failure.status !== 403)
+    return yield* Effect.fail(unavailable());
   if (
-    retained
+    verified
       ? samples.length !== 2
       : Result.isSuccess(auth) || samples.length > 1
   )
     return yield* Effect.fail(unavailable());
+  const elapsed = source.monotonicTimeNanosUnsafe() - start;
+  if (elapsed < 0n || elapsed >= 10_000_000_000n)
+    return yield* Effect.fail(unavailable());
+  if (verified) {
+    for (const sample of samples) {
+      const observed = observeInvitationTime(session.advance, sample);
+      if (typeof observed !== "number" && observed.reason === "unavailable")
+        throw observed;
+    }
+  }
   session.commit();
   if (Result.isFailure(auth)) return yield* Effect.fail(auth.failure);
   return { actor: auth.success, tracked: { ...tracked, clock } };

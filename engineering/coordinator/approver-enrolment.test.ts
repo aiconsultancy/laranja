@@ -640,6 +640,9 @@ test("the first verified expiry advances operator time before a clock reversal",
         "unverified",
         token + "a",
         yield* signIn({ exp: now + 60, aud: ["other"] }),
+        yield* signIn({ nbf: now + 100, aud: ["other"] }),
+        yield* signIn({ exp: now + 60, iss: "https://other.invalid" }),
+        yield* signIn({ nbf: now + 100, iss: "https://other.invalid" }),
         yield* signIn({ exp: now + 60, sub: "" }),
         yield* signIn({ exp: now + 63, iat: now + 63 }),
         yield* signIn({ exp: now + 63, nbf: now + 63 }),
@@ -724,7 +727,7 @@ test("a lost commit reply cannot confirm enrolment", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { host, run } = yield* setup(db);
+      const { host, run, hostFor, original } = yield* setup(db);
       const lost = run(undefined, {
         insertIfCurrent(...args) {
           ok(host.insertIfCurrent(...args));
@@ -732,6 +735,19 @@ test("a lost commit reply cannot confirm enrolment", () =>
         },
       });
       expect((yield* Effect.flip(lost)).status).toBe(503);
+      // A separate admitted journal with the exact current snapshot
+      // has no authority to report an empty slot after a lost reply.
+      using other = fresh();
+      save(other, readReady(db));
+      other.run("UPDATE dispatch_ready SET seeded=1");
+      other.run(
+        "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
+      );
+      expect(readReady(other)).toEqual(readReady(db));
+      expect(hostFor(other).recorded).toThrow();
+      const foreign = yield* handoff(other, original);
+      expect(hostFor(other, undefined, foreign.receipts).recorded).toThrow();
+      expect(hostFor(db, undefined, foreign.receipts).recorded).toThrow();
       ok(host.recorded());
       expect((yield* Effect.flip(run())).status).toBe(409);
       db.run("UPDATE dispatch_ready SET ready=0");
@@ -812,7 +828,7 @@ test("a second matching journal cannot pair its insert with the original dispatc
         expect((yield* Effect.flip(run(input, hostFor(other)))).status).toBe(
           503,
         );
-        expect(recorded(other)).toBeNull();
+        expect(() => recorded(other)).toThrow();
         expect(readReady(other)).toEqual(before);
         expect(readReady(db)).toEqual(before);
       }

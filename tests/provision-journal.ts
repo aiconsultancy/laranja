@@ -101,6 +101,11 @@ export class InstallationJournal extends Database {
       },
     };
   }
+  // Reopening retains the same independent admission. A second fresh
+  // journal cannot establish custody by copying a matching snapshot.
+  sameAdmission(other: InstallationJournal) {
+    return this.supervisor === other.supervisor;
+  }
   admitted() {
     return !this.supervisor.retired && existsSync(this.admission);
   }

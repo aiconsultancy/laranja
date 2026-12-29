@@ -25,12 +25,16 @@ import { trackedKeyOptions } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import { enrolApprover } from "./approver-enrolment.ts";
 
-const withSamples = (clock: Clock.Clock, sample: () => number) =>
+const withSamples = (
+  clock: Clock.Clock,
+  sample: () => number,
+  monotonic = () => clock.monotonicTimeNanosUnsafe(),
+) =>
   Effect.provideService(Clock.Clock, {
     currentTimeNanos: clock.currentTimeNanos,
     currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-    monotonicTimeNanos: clock.monotonicTimeNanos,
-    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    monotonicTimeNanos: Effect.sync(monotonic),
+    monotonicTimeNanosUnsafe: monotonic,
     sleep: (duration) => clock.sleep(duration),
     currentTimeMillis: Effect.sync(sample),
     currentTimeMillisUnsafe: sample,
@@ -252,7 +256,7 @@ test("cancellation during key retrieval preserves verified time but never submit
         [5, 95, true],
       ] as const) {
         using db = fresh();
-        const { now, clock, run, recorded, host, signIn, confirm } =
+        const { now, clock, run, recorded, host, signIn, confirm, visitor } =
           yield* setup(db);
         const input = denial
           ? confirm(yield* signIn({ nbf: now + 120 }))
@@ -277,23 +281,32 @@ test("cancellation during key retrieval preserves verified time but never submit
           },
           "tracked",
         );
-        yield* clock.setTime((now + seconds) * 1000);
+        // Move the wall clock independently of the verification deadline.
+        let wall: number = seconds;
         let submitted = false;
         const observations: number[] = [];
-        const task = yield* run(input, {
-          verify: (policy, request, retain) =>
-            verify(policy, request, (before, after) => {
-              observations.push(before, after);
-              retain?.(before, after);
-            }),
-          insertIfCurrent(...args) {
-            submitted = true;
-            return host.insertIfCurrent(...args);
+        const task = yield* enrolApprover(
+          {
+            ...host,
+            verify: (policy, request, retain) =>
+              verify(policy, request, (before, after) => {
+                observations.push(before, after);
+                retain?.(before, after);
+              }),
+            insertIfCurrent(...args) {
+              submitted = true;
+              return host.insertIfCurrent(...args);
+            },
           },
-        }).pipe(Effect.forkChild);
+          input,
+        ).pipe(
+          Effect.provideContext(visitor),
+          withSamples(clock, () => (now + wall) * 1000),
+          Effect.forkChild,
+        );
         yield* Deferred.await(entered);
         task.interruptUnsafe();
-        yield* clock.setTime((now + after) * 1000);
+        wall = after;
         yield* Deferred.succeed(release, undefined);
         const exit = yield* Fiber.await(task);
         expect(
@@ -643,12 +656,15 @@ test("a lost verification before durable retention leaves the prior watermark un
         const attempt = enrolApprover(
           {
             ...host,
-            verify: (policy, request, retain) =>
+            beginVerification(...args) {
+              const session = host.beginVerification(...args);
+              return { ...session, commit: stop };
+            },
+            verify: (policy, request, attest) =>
               verify(policy, request, (before, after) => {
                 expect(after).toBe((now + 95) * 1000);
                 if (stage === "sampled") stop();
-                retain?.(before, after);
-                stop();
+                attest?.(before, after);
               }),
           },
           confirm(),
@@ -706,5 +722,109 @@ test("a stalled inventory read releases the operator gate after thirty seconds",
       expect((yield* Fiber.join(task)).status).toBe(503);
       expect(recorded(db)).toBeNull();
       expect((yield* run()).action).toBe("EnrolApprover");
+    }).pipe(Effect.scoped),
+  ));
+
+test("the verification deadline releases the gate with dispatch stopped and late callbacks powerless", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const early of [false, true]) {
+        using db = fresh();
+        const { run, now, clock } = yield* setup(db);
+        const entered = yield* Deferred.make<void>();
+        const verify = verifier(trackedKeyOptions, "tracked");
+        let late: () => void = () => {
+          throw new Error("no signed observations");
+        };
+        const task = yield* run(undefined, {
+          verify: (policy, request, attest) =>
+            verify(policy, request, (before, after) => {
+              late = () => attest?.(before, after);
+              if (early) late();
+            }).pipe(
+              Effect.tap(() => Deferred.succeed(entered, undefined)),
+              Effect.andThen(Effect.never),
+            ),
+        }).pipe(Effect.flip, Effect.forkChild);
+        // Key retrieval and the signature check completed. The local
+        // verifier has yet to return its final verdict to the operator.
+        yield* Deferred.await(entered);
+        yield* clock.adjust(10_000);
+        expect((yield* Fiber.join(task)).status).toBe(503);
+        late();
+        expect((yield* Effect.flip(run())).status).toBe(503);
+        using resumed = db.reopen();
+        late();
+        expect(resumed.query("SELECT ready FROM dispatch_ready").get()).toEqual(
+          { ready: 0 },
+        );
+        expect(
+          resumed.query("SELECT greatest FROM installation").get(),
+        ).toEqual({ greatest: now });
+        expect(resumed.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("synchronous verification cannot outlast a stopped wall clock or reverse the monotonic deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const elapsed of [-1n, 10_000_000_000n]) {
+        using db = fresh();
+        const { visitor, host, confirm, clock, now } = yield* setup(db);
+        let monotonic = 0n;
+        const attempt = enrolApprover(
+          {
+            ...host,
+            verify: (...args) =>
+              host.verify(...args).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    monotonic = elapsed;
+                  }),
+                ),
+              ),
+          },
+          confirm(),
+        ).pipe(
+          Effect.provideContext(visitor),
+          withSamples(
+            clock,
+            () => (now + 5) * 1000,
+            () => monotonic,
+          ),
+        );
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        using resumed = db.reopen();
+        expect(resumed.query("SELECT ready FROM dispatch_ready").get()).toEqual(
+          { ready: 0 },
+        );
+        expect(resumed.query("SELECT id FROM enrolment").get()).toBeNull();
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("an unavailable verifier after the signature check cannot restore readiness", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run, now } = yield* setup(db);
+      const attempt = run(undefined, {
+        verify: (...args) =>
+          host
+            .verify(...args)
+            .pipe(
+              Effect.andThen(Effect.fail(new Response(null, { status: 503 }))),
+            ),
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      using resumed = db.reopen();
+      expect(resumed.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+        ready: 0,
+      });
+      expect(resumed.query("SELECT greatest FROM installation").get()).toEqual({
+        greatest: now,
+      });
+      expect(resumed.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));
