@@ -17,7 +17,12 @@ import { setup } from "./managed-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 type Binding = (typeof ManagedPreviewFile.Type.bindings)[number];
+type Retained = Parameters<typeof importManagedPreview>[3];
+type PinOnly<T extends Retained> = T;
 export type Contract = [
+  Has<"ManagedPreviewReservationPin", Retained>,
+  // @ts-expect-error The input file cannot supply the reserved pin.
+  PinOnly<typeof ManagedPreviewFile.Type.fingerprint>,
   Has<"ManagedPreviewFingerprint", typeof ManagedPreviewFile.Type.fingerprint>,
   Has<"ManagedPreviewVariable", Binding["variable"]>,
   Has<"ManagedPreviewAlias", Binding["alias"]>,
@@ -309,4 +314,38 @@ test("the smallest and largest supported catalogs export importable files", () =
       );
       expect(plan.bindings).toHaveLength(count);
     }
+  }).pipe(Effect.runPromise));
+
+test("version one keeps the same exported bytes across catalog field order", () =>
+  Effect.gen(function* () {
+    const expected =
+      '{"version":1,"fingerprint":"36c38736e6a26819468a78835b8a1a8720d159f6cba762f54680b3406c596afe","bindings":[{"variable":"SESSION_KEY","alias":"ref-11111111111111111111111111111111"}]}';
+    const first = yield* exportManagedPreview(setup, reserved, catalog);
+    expect(first.manifest).toBe(expected);
+    const reordered = {
+      bindings: [
+        {
+          allowed: binding.allowed.map(({ alias, enabled }) => ({
+            enabled,
+            alias,
+          })),
+          defaultAlias: binding.defaultAlias,
+          variable,
+        },
+      ],
+      tls: catalog.tls,
+      domain: catalog.domain,
+      target: Object.fromEntries(Object.entries(target).reverse()),
+    };
+    expect(
+      (yield* exportManagedPreview(setup, reserved, reordered)).manifest,
+    ).toBe(expected);
+    const plan = yield* importManagedPreview(
+      setup,
+      reserved,
+      reordered,
+      first.fingerprint,
+      expected,
+    );
+    expect(plan.bindings[0]?.status).toBe("selected");
   }).pipe(Effect.runPromise));

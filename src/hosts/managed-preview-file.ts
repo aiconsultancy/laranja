@@ -12,6 +12,10 @@ const References = ManagedPreviewChoices.mapFields(Struct.omit(["recipe"]));
 const fingerprint = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{64}$/),
 ).pipe(Schema.brand("ManagedPreviewFingerprint"));
+// Only the exporting host obtains a candidate for independent retention.
+const reservationPin = fingerprint.pipe(
+  Schema.brand("ManagedPreviewReservationPin"),
+);
 export const ManagedPreviewFile = Schema.Struct({
   version: Schema.Literal(1),
   fingerprint,
@@ -82,7 +86,7 @@ export const exportManagedPreview = Effect.fn("hosts.exportManagedPreview")(
       catalog,
       choices,
     );
-    return { manifest, fingerprint };
+    return { manifest, fingerprint: reservationPin.make(fingerprint) };
   },
 );
 
@@ -93,7 +97,7 @@ export const importManagedPreview = Effect.fn("hosts.importManagedPreview")(
     current: unknown,
     reserved: unknown,
     trustedCatalog: unknown,
-    retained: typeof fingerprint.Type,
+    retained: typeof reservationPin.Type,
     source: string,
   ) {
     if (typeof source !== "string" || source.length > 8192)
