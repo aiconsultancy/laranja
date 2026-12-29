@@ -23,6 +23,7 @@ import { target } from "./installation-fixture.ts";
 import {
   beginDispatch,
   initial,
+  load,
   operator,
   readReady,
 } from "./provision-installation-fixture.ts";
@@ -56,6 +57,42 @@ function retained(snapshot: Snapshot, original: Snapshot) {
   ok(greatestSecond >= reservation.openedAt);
   ok(greatestSecond >= original.control.invitation.greatestSecond);
   if (record.state === "claimed") ok(greatestSecond >= record.boundAt);
+}
+
+// One trusted operator takes custody before opening claims and independently
+// retains the original receipt. A restored image is comparison evidence only.
+// Never open it, attach it, or copy it over the authoritative database.
+export function takeCustody(db: InstallationJournal, original: Snapshot) {
+  strictEqual(original.control.checkpoint?.through, "complete");
+  strictEqual(original.control.invitation?.record.state, "pending");
+  readReady(db, (current) => {
+    retained(current, original);
+    deepStrictEqual(current, original);
+  });
+  const held = db.transfer();
+  return {
+    resume(image: Uint8Array) {
+      const current = held.attach();
+      try {
+        readReady(current, (snapshot) => {
+          retained(snapshot, original);
+          ok(current.serialize().equals(image));
+        });
+        return current;
+      } catch (error) {
+        current.retire();
+        throw error;
+      }
+    },
+    // For independent operator inspection, including after a freeze.
+    inspect() {
+      using current = held.attach();
+      return load(current);
+    },
+    [Symbol.dispose]() {
+      held[Symbol.dispose]();
+    },
+  };
 }
 
 export const handoff = Effect.fnUntraced(function* (

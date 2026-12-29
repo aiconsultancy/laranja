@@ -1,5 +1,11 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,6 +43,41 @@ export class InstallationJournal extends Database {
       },
       true,
     );
+  }
+  // Move the closed journal and its existing admission together. The
+  // operator owns the only mutable copy. Each attach constructs a fresh
+  // supervisor with no connection to the previous in-memory retirement bit.
+  transfer() {
+    if (!this.owner || !this.admitted() || this.inTransaction)
+      throw new Error("cannot transfer installation");
+    this.supervisor.retired = true;
+    this.close();
+    const directory = mkdtempSync(join(tmpdir(), "laranja-operator-"));
+    const root = join(directory, "retained");
+    try {
+      renameSync(this.supervisor.root, root);
+    } catch (error) {
+      rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+    const removeAdmission = (path: string) => rmSync(path, { force: true });
+    return {
+      attach() {
+        try {
+          return new InstallationJournal(
+            { root, retired: false, removeAdmission },
+            false,
+          );
+        } catch (error) {
+          // A surviving admission file cannot resolve loss of the journal.
+          removeAdmission(join(root, "admitted"));
+          throw error;
+        }
+      },
+      [Symbol.dispose]() {
+        rmSync(directory, { recursive: true, force: true });
+      },
+    };
   }
   admitted() {
     return !this.supervisor.retired && existsSync(this.admission);
