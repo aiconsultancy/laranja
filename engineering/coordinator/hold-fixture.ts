@@ -489,7 +489,8 @@ const handleRecovery = Effect.fnUntraced(function* (
       headers: { "Cache-Control": "no-store" },
     });
   };
-  if (path !== "/_reconcile-recovery") return storage.transactionSync(commit);
+  if (!inspect && path !== "/_reconcile-recovery")
+    return storage.transactionSync(commit);
   return yield* Effect.try({
     try: () => storage.transactionSync(commit),
     catch: () => deny(503),

@@ -32,7 +32,7 @@ import {
   freshConfirmation,
 } from "./hold-reconcile.ts";
 import { gatewayKeys } from "./lockout-runtime-fixture.ts";
-import { Rules } from "./permissions.ts";
+import { Expiry, Rules } from "./permissions.ts";
 import type { CoordinatorRuntime, HoldFault } from "./runtime.ts";
 import { human, reviewer } from "./signed-fixture.ts";
 
@@ -533,12 +533,31 @@ function checkTransaction(
   expect(record(ownerAfter + 30_000)).toBe(200);
   expect(inspect(ownerAfter + 30_000)).toBe(200);
   expect(inspect(ownerAfter + 30_001)).toBe(409);
-  expect(inspect(dispatch.expires)).toBe(409);
+  expect(inspect(ownerAfter + 29_999)).toBe(409);
   expect(writes).toHaveLength(1);
   const name = writes[0];
   if (!name) throw new Error("Missing recovery");
   const recordBytes = saved.get(name);
   if (!Schema.is(Reconciled)(recordBytes)) throw new Error("Missing record");
+  // Exercise dispatch expiry independently of confirmation freshness.
+  const expires = Expiry.make(ownerAfter + 30_000);
+  const shorter = { ...dispatch, expires };
+  const query = {
+    ...command,
+    confirmation: { ...command.confirmation, dispatch: shorter },
+  };
+  saved.set(dispatchKey, shorter);
+  saved.set(name, {
+    ...recordBytes,
+    command: query,
+    recordedAt: Timestamp.make(expires - 1),
+  });
+  const status = (now: number) =>
+    recoveryStatus({ get: kv.get }, query, session, now).status;
+  expect(status(expires - 1)).toBe(200);
+  expect(status(expires)).toBe(409);
+  saved.set(dispatchKey, dispatch);
+  saved.set(name, recordBytes);
   for (const gateway of [
     { ...recordBytes.gateway, generation: dispatch.gateway.base.generation },
     { ...recordBytes.gateway, deployment: dispatch.gateway.base.deployment },
