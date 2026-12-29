@@ -668,6 +668,33 @@ test("the first of two terminal failures fixes the opening and a matching but he
     );
   }).pipe(Effect.scoped, Effect.runPromise));
 
+test("a pending intervening job keeps the opening visible and requires a newly reviewed correction", () =>
+  Effect.gen(function* () {
+    const { history, verified, inspect } = yield* incidentFixture;
+    const [red, again, unrelated, fixed] = history;
+    const pending = [
+      red,
+      { ...again, checks: again.checks.slice(0, 1) },
+      unrelated,
+      fixed,
+    ] as const;
+    const { snapshot } = yield* evidence(pending);
+    const stale = {
+      verified: () =>
+        Effect.succeed({
+          ...verified,
+          correction: { ...verified.correction, history: snapshot.history },
+        }),
+    };
+    expect((yield* inspect(pending)).status).toBe("open");
+    yield* refused(inspect(pending, stale));
+    yield* refused(inspect(history, stale));
+    expect(
+      (yield* inspect(history, { verified: () => Effect.succeed(verified) }))
+        .status,
+    ).toBe("corrected");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
 test("an incident cannot move to another service, failure, repository, owner or production release", () =>
   Effect.gen(function* () {
     const { history, opening, verified, inspect } = yield* incidentFixture;

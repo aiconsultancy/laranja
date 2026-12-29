@@ -191,6 +191,9 @@ const replay = Effect.fnUntraced(function* (
   return {
     firstFailure,
     finalizedThroughOpening,
+    finalized: history.every(
+      ({ checks }) => checks.length === Job.literals.length,
+    ),
     checks: last.checks,
     unresolved: Array.fromIterable(open).map(([job, since]) => ({
       job,
@@ -356,8 +359,6 @@ export const inspectMainIncident = Effect.gen(function* () {
     (correction && !matchesCorrection(correction, opening, state.pin))
   )
     return yield* refused();
-  // An unrelated build or review outage must not hide a verified opening.
-  const decision = correction ? yield* decide(state) : undefined;
   const unchanged = () =>
     Option.exists(openingOf(host.current()), (latest) =>
       sameFailure(pin, latest),
@@ -385,7 +386,11 @@ export const inspectMainIncident = Effect.gen(function* () {
         reason: "verify-fix-on-new-reviewed-inputs" as const,
       },
     };
-  if (decision?.status !== "stamped") return yield* refused();
+  // No pending job can be left behind when the operator advances the
+  // baseline. An open incident remains readable during stamp outages.
+  if (!state.finalized) return yield* refused();
+  const decision = yield* decide(state);
+  if (decision.status !== "stamped" || !unchanged()) return yield* refused();
   return { ...incident, status: "corrected" as const, stamp: decision };
 }).pipe(
   Effect.mapError(refused),
