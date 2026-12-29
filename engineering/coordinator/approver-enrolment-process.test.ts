@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 
 import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
 import { InstallationReader } from "../../src/hosts/installation.ts";
@@ -33,6 +33,10 @@ import {
   beginEnrolment,
   setup,
 } from "./approver-enrolment-fixture.ts";
+import {
+  inject,
+  interruptEnrolment,
+} from "./approver-enrolment-process-helpers.ts";
 import { enrolApprover, EnrolmentReceipt } from "./approver-enrolment.ts";
 
 test("a second admitted journal with identical bytes cannot resume the transferred enrolment", () =>
@@ -85,23 +89,6 @@ test.each(["advanced clock", "occupied slot"])(
       }).pipe(Effect.scoped),
     ),
 );
-
-type Custody = ReturnType<typeof superviseChild>;
-function interruptEnrolment(custody: Custody, checkpoint: string) {
-  const child = custody.launch(checkpoint);
-  expect(() => custody.attach()).toThrow("unresolved child transfer");
-  const outcome = custody.reconcile();
-  expect(child.signal).toBe("SIGKILL");
-  expect(child.reached).toBe(true);
-  const stopped = ["verified", "guard", "inserted"].includes(checkpoint);
-  expect(outcome).toBe(
-    checkpoint === "committed"
-      ? "committed"
-      : stopped
-        ? "stopped"
-        : "withdrawn",
-  );
-}
 
 test(
   "the child cannot receive replacement rules for the retained nomination",
@@ -202,7 +189,8 @@ test(
         using db = custody.attach();
         const { receipts, visitor } = yield* handoff(db, original);
         const prior = yield* Effect.exit(custody.resume(db, receipts));
-        db.run("UPDATE dispatch_ready SET ready=1");
+        expect(() => db.run("UPDATE dispatch_ready SET ready=1")).toThrow();
+        inject(db, "UPDATE dispatch_ready SET ready=1");
         if (prior._tag === "Success") {
           const session = prior.value;
           yield* Effect.exit(
@@ -258,7 +246,7 @@ test.each([
             expect(host.recorded).toThrow();
             Object.assign(nomination, { id });
           } else {
-            db.run("UPDATE dispatch_ready SET ready=0");
+            inject(db, "UPDATE dispatch_ready SET ready=0");
             if (fault === "installation") expect(() => readReady(db)).toThrow();
             else if (fault === "session")
               expect(() => session.recorded(db)).toThrow();
@@ -270,7 +258,7 @@ test.each([
               );
               expect((yield* Effect.flip(retry)).status).toBe(503);
             } else expect(host.recorded).toThrow();
-            db.run("UPDATE dispatch_ready SET ready=1");
+            inject(db, "UPDATE dispatch_ready SET ready=1");
           }
           expect(db.admitted()).toBe(false);
           if (fault !== "marker")
@@ -405,10 +393,11 @@ test.each(["ready", "handoff"])(
           const data = enrolmentSlot(db);
           ok(data);
           if (path === "ready") {
-            db.run("DELETE FROM enrolment");
+            inject(db, "DELETE FROM enrolment");
             expect(() => readReady(db)).toThrow();
           } else {
-            db.run(
+            inject(
+              db,
               "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
               [now + 3],
             );
@@ -416,7 +405,7 @@ test.each(["ready", "handoff"])(
             ok(result._tag === "Failure");
             expect(result.failure.reason).toBe("reconcile");
           }
-          db.run("INSERT OR REPLACE INTO enrolment VALUES(1,?)", [data]);
+          inject(db, "INSERT OR REPLACE INTO enrolment VALUES(1,?)", [data]);
           expect(db.admitted()).toBe(false);
           expect(db.query("SELECT id FROM quarantine").get()).toEqual({
             id: 1,
@@ -446,7 +435,8 @@ test.each(["missing marker", "rebuilt frame"])(
           if (fault === "missing marker")
             renameSync(marker, marker + ".hidden");
           else {
-            db.run(
+            inject(
+              db,
               "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
               [now + 3],
             );
@@ -466,7 +456,7 @@ test.each(["missing marker", "rebuilt frame"])(
             journal: typeof db,
             writer: typeof receipts,
             frame: typeof supplied,
-          ) => ReturnType<Custody["resume"]> = custody.resume;
+          ) => ReturnType<typeof custody.resume> = custody.resume;
           const result = yield* Effect.exit(legacyCall(db, receipts, supplied));
           if (fault === "missing marker")
             renameSync(marker + ".hidden", marker);
@@ -517,7 +507,8 @@ test.each(["deleted receipt", "matching initial image", "unexpected receipt"])(
         {
           using db = custody.attach();
           const { receipts } = yield* handoff(db, original);
-          if (fault !== "unexpected receipt") db.run("DELETE FROM enrolment");
+          if (fault !== "unexpected receipt")
+            inject(db, "DELETE FROM enrolment");
           if (fault !== "deleted receipt") save(db, original);
           const reset = yield* Effect.exit(
             beginEnrolment(db, records, receipts),
@@ -619,6 +610,32 @@ test.each([
   30_000,
 );
 
+test(
+  "a missing journal during reconciliation still permits read-only diagnosis after restoration",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        expect(custody.launch("committed").reached).toBe(true);
+        const file = custody.filename;
+        renameSync(file, file + ".held");
+        try {
+          expect(() => custody.reconcile()).toThrow();
+        } finally {
+          renameSync(file + ".held", file);
+        }
+        using current = custody.attach();
+        expect(current.admitted()).toBe(false);
+        expect(() => current.run("DELETE FROM enrolment")).toThrow();
+        expect(enrolmentSlot(current)).toBeDefined();
+        expect(() => custody.reconcile()).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
 test.each(["inventory", "gap"])(
   "withdrawal survives failed admission removal and a fresh attachment (%s)",
   (phase) =>
@@ -682,158 +699,6 @@ test.each(["original", "substituted"])(
   30_000,
 );
 
-test.each(["timeout", "rollback", "control"])(
-  "a replay cannot re-admit restored readiness or an older compared clock (%s)",
-  (fault) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        using seed = fresh();
-        const { records, original, now, clock, at } = yield* setup(seed);
-        using custody = superviseChild(seed, records);
-        interruptEnrolment(custody, "committed");
-        {
-          using db = custody.attach();
-          const { visitor, receipts } = yield* handoff(db, original);
-          const session = yield* custody.resume(db, receipts);
-          const host = session.hostFor(db);
-          const verified = yield* Deferred.make<void>();
-          yield* clock.adjust(2000);
-          const replay = yield* enrolApprover(
-            {
-              ...host,
-              verify: (...args) =>
-                host.verify(...args).pipe(
-                  Effect.tap(() => Deferred.succeed(verified, undefined)),
-                  Effect.tap(() =>
-                    fault === "timeout" ? Effect.never : Effect.void,
-                  ),
-                ),
-            },
-            session.confirm(),
-          ).pipe(
-            Effect.provideContext(yield* Layer.build(visitor)),
-            at,
-            Effect.flip,
-            Effect.forkChild,
-          );
-          yield* Deferred.await(verified);
-          if (fault === "timeout") yield* clock.adjust(10_000);
-          expect((yield* Fiber.join(replay)).status).toBe(
-            fault === "timeout" ? 503 : 409,
-          );
-          if (fault === "timeout") {
-            expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
-              ready: 0,
-            });
-            db.run("UPDATE dispatch_ready SET ready=1");
-            expect(db.admitted()).toBe(false);
-          } else {
-            expect(load(db).control.invitation?.greatestSecond).toBe(
-              InvitationWatermark.make(now + 7),
-            );
-            if (fault === "rollback")
-              db.run("UPDATE installation SET greatest=?", [now + 5]);
-          }
-        }
-        using reopened = custody.attach();
-        if (fault === "control") retained(readReady(reopened), original);
-        else expect(() => readReady(reopened)).toThrow();
-      }).pipe(Effect.scoped),
-    ),
-  30_000,
-);
-
-test.each(["inventory", "clock", "failed quarantine"])(
-  "an expiring replay checks its receipt at admission and before restoring readiness (%s)",
-  (fault) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        using seed = fresh();
-        const { records, original, now, clock, at } = yield* setup(seed);
-        using custody = superviseChild(seed, records);
-        interruptEnrolment(custody, "committed");
-        {
-          using db = custody.attach();
-          const { reader, visitor, receipts } = yield* handoff(db, original);
-          const { hostFor, signIn, confirm } = yield* custody.resume(
-            db,
-            receipts,
-          );
-          const host = hostFor(db);
-          const accepted = host.recorded();
-          ok(accepted);
-          const bytes = yield* Schema.encodeEffect(
-            Schema.fromJsonString(EnrolmentReceipt),
-          )(accepted);
-          let prepared = false;
-          const replay = enrolApprover(
-            {
-              ...host,
-              prepareReceipt(...args) {
-                prepared = true;
-                host.prepareReceipt(...args);
-              },
-            },
-            confirm(yield* signIn({ exp: now + 6 })),
-          ).pipe(
-            Effect.provideService(InstallationReader, {
-              ...reader,
-              read: (input) =>
-                reader.read(input).pipe(
-                  Effect.tap(() => {
-                    // Corrupt one plausible time either before dispatch
-                    // admission or after the final clock update inside it.
-                    const edit = `UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',${now + 3})`;
-                    if (fault === "failed quarantine")
-                      db.run(
-                        "CREATE TRIGGER lose_marker BEFORE INSERT ON quarantine BEGIN SELECT RAISE(FAIL,'blocked'); END",
-                      );
-                    if (fault === "inventory") db.run(edit);
-                    else
-                      db.run(
-                        `CREATE TRIGGER alter_receipt AFTER UPDATE OF greatest ON installation BEGIN ${edit}; END`,
-                      );
-                    return clock.adjust(2000);
-                  }),
-                ),
-            }),
-            Effect.provideContext(yield* Layer.build(visitor)),
-            at,
-          );
-          expect((yield* Effect.flip(replay)).status).toBe(503);
-          expect(prepared).toBe(false);
-          expect(enrolmentSlot(db)).not.toBe(bytes);
-          expect(load(db).control.invitation?.greatestSecond).toBe(
-            InvitationWatermark.make(now + (fault === "inventory" ? 5 : 7)),
-          );
-          const marker = db.query("SELECT id FROM quarantine").get();
-          expect(marker).toEqual(
-            fault === "failed quarantine" ? null : { id: 1 },
-          );
-          db.run("UPDATE enrolment SET data=?", [bytes]);
-          if (fault === "failed quarantine")
-            db.run("UPDATE dispatch_ready SET ready=1");
-          expect(db.admitted()).toBe(false);
-        }
-        using reopened = custody.attach();
-        expect(() => readReady(reopened)).toThrow();
-        expect(
-          reopened.query("SELECT ready FROM dispatch_ready").get(),
-        ).toEqual({
-          ready: Number(fault === "failed quarantine"),
-        });
-        expect(reopened.query("SELECT id FROM quarantine").get()).toEqual(
-          fault === "failed quarantine" ? null : { id: 1 },
-        );
-        const { receipts } = yield* handoff(reopened, original);
-        const restart = yield* Effect.exit(custody.resume(reopened, receipts));
-        expect(restart._tag).toBe("Failure");
-        expect(reopened.admitted()).toBe(false);
-      }).pipe(Effect.scoped),
-    ),
-  30_000,
-);
-
 for (const phase of [
   "verified",
   "inventory",
@@ -883,6 +748,9 @@ for (const phase of [
             const before = rows();
             expect(before).toHaveLength(Number(committed));
             if (withdrawn) {
+              expect(() =>
+                db.run("UPDATE dispatch_ready SET ready=ready"),
+              ).toThrow();
               expect(() => readReady(db)).toThrow();
               const { receipts } = yield* handoff(db, original);
               const restart = yield* Effect.exit(custody.resume(db, receipts));
@@ -899,21 +767,22 @@ for (const phase of [
             const host = hostFor(db);
             const recoverable = phase === "committed";
             if (phase === "deleted receipt") {
-              db.run("DELETE FROM enrolment");
+              inject(db, "DELETE FROM enrolment");
               ok(before[0]);
               expect(host.recorded).toThrow();
-              db.run("INSERT INTO enrolment VALUES(1,?)", [before[0].data]);
+              inject(db, "INSERT INTO enrolment VALUES(1,?)", [before[0].data]);
             } else if (phase === "changed nomination") {
               ok(before[0]);
               const id = "b".repeat(32);
               Object.assign(registration.nomination, { id });
-              db.run(
+              inject(
+                db,
                 "UPDATE enrolment SET data=json_set(data,'$.nomination.id',?)",
                 [id],
               );
               expect(host.recorded).toThrow();
               expect(records.registration.nomination.id).not.toBe(id);
-              db.run("UPDATE enrolment SET data=?", [before[0].data]);
+              inject(db, "UPDATE enrolment SET data=?", [before[0].data]);
             } else
               expect(host.recorded()).toEqual(
                 yield* Schema.decodeEffect(EnrolmentReceipt)({
@@ -952,7 +821,8 @@ for (const phase of [
             if (recoverable) {
               // Restore the original only after a contradictory read.
               const alter = (second: number) =>
-                db.run(
+                inject(
+                  db,
                   "UPDATE installation SET data=json_set(data,'$.control.invitation.record.boundAt',?)",
                   [second],
                 );

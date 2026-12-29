@@ -240,8 +240,8 @@ export function superviseChild(
     reconcile(fault?: ChildFault) {
       const current = child;
       ok(phase === "pending" && current);
-      using db = held.attach((_, snapshot) => remember(snapshot));
       try {
+        using db = held.attach((_, snapshot) => remember(snapshot));
         transfer = Option.getOrUndefined(
           inspect(db, () => {
             const observed = current.inspect(fault);

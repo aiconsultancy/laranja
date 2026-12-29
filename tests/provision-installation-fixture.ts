@@ -325,17 +325,25 @@ export function readReady(
 ) {
   return db.inspect(() => {
     strictEqual(db.inTransaction, false);
-    checkReady(db, true);
+    if (db.requiresComparison) ok(db.admitted());
+    else checkReady(db, true);
     const snapshot = load(db);
-    // A committed contradiction with the retained receipt must stay blocked
-    // even if a later read appears consistent again.
-    try {
-      db.compare(snapshot);
-      validateRead?.(snapshot);
-    } catch (error) {
-      quarantine(db);
-      throw error;
+    const validate = (check: ValidateRead) => {
+      try {
+        check(snapshot);
+      } catch (error) {
+        quarantine(db);
+        throw error;
+      }
+    };
+    if (db.requiresComparison) {
+      // A timeout can leave dispatch stopped. Compare private evidence
+      // before refusing the read so contradictions still quarantine.
+      validate((current) => db.compare(current));
+      checkReady(db, true);
     }
+    // Never hand an unready snapshot to the reader.
+    if (validateRead) validate(validateRead);
     return snapshot;
   });
 }

@@ -44,29 +44,38 @@ test("the transferred launcher permit admits one connection only", () => {
   });
 });
 
-test("supervisor cleanup failure leaves active and fresh attachments withdrawn", () => {
-  using db = fresh();
-  let fail = true;
-  using held = db.transfer((directory: string) => {
-    if (fail) throw new Error("cleanup failed");
-    rmSync(directory, { recursive: true, force: true });
-  });
-  using active = held.attach("inspection");
-  expect(held.owns(active)).toBe(true);
-  try {
-    expect(() => held[Symbol.dispose]()).toThrow("cleanup failed");
-  } finally {
-    fail = false;
-  }
-  expect(existsSync(join(dirname(active.filename), "admitted"))).toBe(true);
-  expect(active.admitted()).toBe(false);
-  expect(held.owns(active)).toBe(false);
-  active.close();
-  using next = held.attach("inspection");
-  expect(next.admitted()).toBe(false);
-  expect(held.owns(next)).toBe(false);
-  expect(() => readReady(next)).toThrow();
-});
+test.each(["removed", "surviving"])(
+  "supervisor cleanup failure leaves active and fresh attachments withdrawn (%s marker)",
+  (state) => {
+    using db = fresh();
+    let fail = true;
+    using held = db.transfer((directory: string) => {
+      if (fail) throw new Error("cleanup failed");
+      rmSync(directory, { recursive: true, force: true });
+    });
+    using active = held.attach("inspection");
+    expect(held.owns(active)).toBe(true);
+    const marker = join(dirname(active.filename), "admitted");
+    if (state === "surviving") {
+      rmSync(marker);
+      mkdirSync(marker);
+    }
+    try {
+      expect(() => held[Symbol.dispose]()).toThrow("cleanup failed");
+    } finally {
+      fail = false;
+    }
+    expect(existsSync(marker)).toBe(state === "surviving");
+    expect(active.admitted()).toBe(false);
+    expect(held.owns(active)).toBe(false);
+    active.close();
+    using next = held.attach("inspection");
+    expect(next.admitted()).toBe(false);
+    expect(held.owns(next)).toBe(false);
+    expect(() => next.run("UPDATE dispatch_ready SET ready=ready")).toThrow();
+    expect(() => readReady(next)).toThrow();
+  },
+);
 
 test.each(["removed", "surviving"])(
   "a thrown launch withdraws admission without a child result (%s marker)",

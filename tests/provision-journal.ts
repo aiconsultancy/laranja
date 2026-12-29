@@ -41,18 +41,21 @@ export class InstallationJournal extends Database {
   private readonly marker: string;
   private readonly supervisor: Supervisor;
   private readonly owner: boolean;
+  private readonly diagnostic: boolean;
   private closed = false;
   private pending = 0;
   private constructor(supervisor: Supervisor, owner: boolean) {
     const { root } = supervisor;
+    const diagnostic =
+      supervisor.admission.retired &&
+      (supervisor.singleUse === true || supervisor.release !== undefined);
     super(
       join(root, "installation.sqlite"),
-      supervisor.singleUse && supervisor.admission.retired
-        ? { readonly: true }
-        : { readwrite: true, create: owner },
+      diagnostic ? { readonly: true } : { readwrite: true, create: owner },
     );
     this.supervisor = supervisor;
     this.owner = owner;
+    this.diagnostic = diagnostic;
     this.marker = join(root, "admitted");
     if (owner) writeFileSync(this.marker, "", { flag: "wx", mode: 0o600 });
   }
@@ -91,10 +94,7 @@ export class InstallationJournal extends Database {
         root,
         admission,
         singleUse,
-        // A permitless diagnostic open has no authority over the marker.
-        removeAdmission: admission.retired
-          ? () => undefined
-          : (path) => rmSync(path, { force: true }),
+        removeAdmission: (path) => rmSync(path, { force: true }),
       },
       false,
     );
@@ -156,6 +156,7 @@ export class InstallationJournal extends Database {
           throw new Error("operator journal in use");
         if (compare !== "inspection" && typeof compare !== "function")
           throw new Error("operator comparison required");
+        if (!existsSync(join(root, "admitted"))) admission.retired = true;
         const supervisor: Supervisor = {
           root,
           admission,
@@ -176,8 +177,16 @@ export class InstallationJournal extends Database {
         }
       },
       [Symbol.dispose]() {
-        admission.retired = true;
-        cleanup(directory);
+        try {
+          withdraw();
+        } catch {
+          // A failed unlink cannot reverse withdrawal or skip cleanup.
+        }
+        try {
+          active?.close();
+        } finally {
+          cleanup(directory);
+        }
       },
     };
   }
@@ -249,7 +258,7 @@ export class InstallationJournal extends Database {
     // All connections share the refusal even if file removal throws.
     this.supervisor.admission.retired = true;
     try {
-      this.supervisor.removeAdmission(this.marker);
+      if (!this.diagnostic) this.supervisor.removeAdmission(this.marker);
     } finally {
       this.close();
     }
