@@ -35,7 +35,12 @@ const read = Schema.decodeUnknownOption(DirectRegistration, strict);
 const same = Schema.toEquivalence(DirectRegistration);
 const samePolicy = Schema.toEquivalence(Policy);
 
-function matches({ binding, archive, rules, reviewer }: Registration) {
+export function matchesDirect({
+  binding,
+  archive,
+  rules,
+  reviewer,
+}: Registration) {
   const { view } = archive;
   const { input } = view;
   return (
@@ -67,7 +72,7 @@ const maxEncoded = 4 * (Math.ceil((2 * 1024 * 1024) / 3) + 1) + 32;
 const codec = Schema.fromJsonString(Bundle);
 const unavailable = () =>
   new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
-const confirm = Effect.fnUntraced(function* (
+export const confirmDirect = Effect.fnUntraced(function* (
   store: Store,
   { binding, archive }: Registration,
   check: () => boolean,
@@ -269,6 +274,46 @@ function guard(
   };
 }
 
+export const directRequest = Effect.fnUntraced(function* (
+  { archive, rules, reviewer, policyVersion }: Registration,
+  op: Change["operation"],
+) {
+  const requester = archive.view.principal;
+  const { artifactDigest, generation } = archive.view.input;
+  const receipt = yield* encode(archive);
+  const evidence = EvidenceId.make(
+    hash(["direct-site-v1", receipt, reviewer, policyVersion].join("\0")),
+  );
+  const target = yield* Schema.decodeEffect(Target)({
+    scope: rules.scope,
+    operation: op,
+    generation,
+    plan: {
+      kind: "static",
+      release: artifactDigest,
+      evidence,
+      id: hash(["direct-request-v1", op, evidence].join("\0")),
+    },
+  });
+  const input = Change.make({
+    ...target,
+    actor: requester,
+    allowed: true,
+    action: {
+      _tag: "Request",
+      compatible: true,
+      proof: {
+        id: evidence,
+        promotionId: target.plan.id,
+        release: artifactDigest,
+        generation: target.generation,
+        verifier: reviewer,
+      },
+    },
+  });
+  return input;
+}, Effect.mapError(deny));
+
 const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
   request: Request,
   intent: Intent,
@@ -277,9 +322,9 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
   const latest = () =>
     Effect.try({ try: () => read(host.current()), catch: deny });
   const initial = yield* latest();
-  if (Option.isNone(initial) || !matches(initial.value))
+  if (Option.isNone(initial) || !matchesDirect(initial.value))
     return yield* Effect.fail(deny());
-  const { rules, binding, archive, reviewer, policyVersion } = initial.value;
+  const { rules, binding, archive, reviewer } = initial.value;
   if (
     host.scope !== rules.scope ||
     new URL(request.url).origin !== binding.origin ||
@@ -309,40 +354,9 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
     rules.delegations.some((row) => row.operation === op)
   )
     return yield* Effect.fail(deny());
-  const { artifactDigest, generation } = archive.view.input;
-  const receipt = yield* encode(archive).pipe(Effect.mapError(deny));
-  const evidence = EvidenceId.make(
-    hash(["direct-site-v1", receipt, reviewer, policyVersion].join("\0")),
-  );
-  const target = yield* Schema.decodeEffect(Target)({
-    scope: host.scope,
-    operation: op,
-    generation,
-    plan: {
-      kind: "static",
-      release: artifactDigest,
-      evidence,
-      id: hash(["direct-request-v1", op, evidence].join("\0")),
-    },
-  }).pipe(Effect.mapError(deny));
   const registered = initial.value;
-  const input = Change.make({
-    ...target,
-    actor: requester,
-    allowed: true,
-    action: {
-      _tag: "Request",
-      compatible: true,
-      proof: {
-        id: evidence,
-        promotionId: target.plan.id,
-        release: artifactDigest,
-        generation: target.generation,
-        verifier: reviewer,
-      },
-    },
-  });
-  if (intent._tag === "Approve" && !sameTarget(target, intent.expected))
+  const input = yield* directRequest(registered, op);
+  if (intent._tag === "Approve" && !sameTarget(input, intent.expected))
     return yield* Effect.fail(deny());
 
   const check = guard(
@@ -353,7 +367,7 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
     last,
     yield* Clock.Clock,
   );
-  const verify = confirm(host.store, registered, check);
+  const verify = confirmDirect(host.store, registered, check);
   const result = yield* Effect.result(
     Effect.gen(function* () {
       if (intent._tag === "Request") return yield* verify;
@@ -375,7 +389,7 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
     intent._tag === "Request"
       ? input
       : Change.make({
-          ...target,
+          ...input,
           actor: actor.principal,
           allowed: true,
           action: { _tag: "Approve", fresh: true },

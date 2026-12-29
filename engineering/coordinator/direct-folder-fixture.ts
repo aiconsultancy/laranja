@@ -24,7 +24,12 @@ export const request = (token = owner) =>
     headers: { "Cf-Access-Jwt-Assertion": token },
   });
 export const setup = Effect.fnUntraced(function* (
-  identity: { issuer: string; verify: typeof authorize; token: string } = {
+  identity: {
+    issuer: string;
+    verify: typeof authorize;
+    token: string;
+    runner?: string;
+  } = {
     issuer: policy.issuer,
     verify: authorize,
     token: owner,
@@ -34,7 +39,12 @@ export const setup = Effect.fnUntraced(function* (
   const binding = {
     ...destination,
     revision: 1,
-    policy: { ...policy, issuer: identity.issuer, changeScope },
+    policy: {
+      ...policy,
+      issuer: identity.issuer,
+      changeScope,
+      ...(identity.runner ? { runner: identity.runner } : {}),
+    },
     testsRequired: false,
     lockedTestsRequired: false,
   };
@@ -77,7 +87,11 @@ export const setup = Effect.fnUntraced(function* (
     observer: "service:observer.access",
     revoked: [],
     delegations: [],
-    expiries: [reviewer, view.principal].map((principal) => ({
+    expiries: [
+      reviewer,
+      view.principal,
+      ...(identity.runner ? [identity.runner] : []),
+    ].map((principal) => ({
       principal,
       expires: now + 60000,
     })),
