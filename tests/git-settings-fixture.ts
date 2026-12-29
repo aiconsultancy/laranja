@@ -268,7 +268,11 @@ const reserve = Effect.fnUntraced(function* (
     env.STORE.put(scopeKey, marker, { onlyIf: { etagDoesNotMatch: "*" } }),
   );
   if (!reserved) return yield* PlanError.make({ phase: "conflict" });
-  const ledger: { snapshot: unknown; archived: Snapshot["accepted"] } = {
+  const ledger: {
+    snapshot: unknown;
+    archived: Snapshot["accepted"];
+    tree?: GitTree;
+  } = {
     snapshot: undefined,
     archived: structuredClone(retained()),
   };
@@ -278,8 +282,40 @@ type Project = Effect.Success<ReturnType<typeof reserve>>;
 function load(project: Project) {
   const { snapshot, archived } = project.ledger;
   const value = { snapshot, retained: archived };
-  return Schema.is(GitSettingsLoad)(value) ? value.snapshot : undefined;
+  if (
+    Schema.is(GitSettingsLoad)(value) &&
+    value.snapshot.head === project.ledger.tree?.revision
+  )
+    return value.snapshot;
+  return undefined;
 }
+
+// A closed move is still the authoritative parent of the next patch.
+const observeTree = Effect.fnUntraced(function* (
+  project: Project,
+  prior: Project["ledger"],
+  tree: GitTree,
+  incoming?: Snapshot["incoming"],
+) {
+  const snapshot = load(project);
+  if (!snapshot || project.ledger !== prior || snapshot.head === tree.revision)
+    return yield* PlanError.make({ phase: "conflict" });
+  const observed = structuredClone(tree);
+  const moved = yield* observeSettingsMove(
+    snapshot,
+    observed.revision,
+    incoming,
+  );
+  if (!project.owns() || project.ledger !== prior)
+    return yield* PlanError.make({ phase: "conflict" });
+  project.ledger = {
+    ...prior,
+    tree: observed,
+    snapshot: structuredClone(moved),
+  };
+  if (incoming && !moved.incoming)
+    return yield* PlanError.make({ phase: "conflict" });
+});
 
 const submitPatch = Effect.fnUntraced(function* (
   project: Project,
@@ -541,15 +577,8 @@ const submitPatch = Effect.fnUntraced(function* (
     if (!snapshot) return yield* Effect.die("Missing snapshot");
     project.ledger = { ...project.ledger, snapshot: { ...snapshot, locked } };
   });
-  const advanceRef = Effect.fnUntraced(function* (head: typeof Revision.Type) {
-    const prior = project.ledger;
-    const snapshot = load(project);
-    if (!snapshot) return yield* Effect.die("Missing snapshot");
-    const moved = yield* observeSettingsMove(snapshot, head);
-    if (!owns() || project.ledger !== prior)
-      return yield* PlanError.make({ phase: "conflict" });
-    project.ledger = { ...prior, snapshot: moved };
-  });
+  const advanceRef = (tree: GitTree) =>
+    observeTree(project, project.ledger, tree);
   // Capture an authenticated comparison, never a later version of its bytes.
   // At commit compare its digest directly to the live coordinator store.
   const bind = (comparison: typeof Comparison.Type, policy = originPolicy) => {
@@ -559,6 +588,7 @@ const submitPatch = Effect.fnUntraced(function* (
         project.ledger = {
           ...project.ledger,
           snapshot: structuredClone(initial),
+          tree: structuredClone(git.next),
         };
       return {
         current: () =>
@@ -585,6 +615,7 @@ const submitPatch = Effect.fnUntraced(function* (
           )
             return false;
           project.ledger = {
+            ...project.ledger,
             snapshot: structuredClone(next),
             archived:
               next.acceptedHead === expected.acceptedHead
@@ -630,7 +661,10 @@ const submitPatch = Effect.fnUntraced(function* (
     };
   });
   const report = (which: "all" | "alternative") =>
-    retire(which, atMove.sequence).pipe(
+    coordinateSettingsChange(env.STORE, author, {
+      changeId: pin.changeId,
+    }).pipe(
+      Effect.flatMap((current) => retire(which, current.sequence)),
       Effect.map((review) => ({ review, writer: bind(review) })),
     );
   return {
@@ -646,7 +680,7 @@ const submitPatch = Effect.fnUntraced(function* (
     retireOther: report("alternative"),
     writer: bind(atMove),
     refresh,
-    tree: git.next,
+    tree: structuredClone(git.next),
   };
 });
 
@@ -665,22 +699,22 @@ const submitted = Effect.fnUntraced(function* (
 ) {
   const project = yield* reserve(current, storage, retained);
   const first = yield* submitPatch(project, text, current, scenario, priorTree);
-  let tree = structuredClone(first.tree);
-  const next = Effect.fnUntraced(function* (text: string) {
+  const next = Effect.fnUntraced(function* (
+    text: string,
+    scenario: "normal" | "repeat-tip" = "normal",
+  ) {
     const prior = project.ledger;
     const snapshot = load(project);
-    if (!project.owns() || !snapshot || snapshot.head !== tree.revision)
+    if (!project.owns() || !snapshot || !prior.tree)
       return yield* PlanError.make({ phase: "conflict" });
-    const patch = yield* submitPatch(project, text, snapshot, "normal", tree);
-    const moved = yield* observeSettingsMove(
+    const patch = yield* submitPatch(
+      project,
+      text,
       snapshot,
-      patch.incoming.head,
-      patch.incoming,
+      scenario,
+      prior.tree,
     );
-    if (!project.owns() || project.ledger !== prior || !moved.incoming)
-      return yield* PlanError.make({ phase: "conflict" });
-    project.ledger = { ...prior, snapshot: structuredClone(moved) };
-    tree = structuredClone(patch.tree);
+    yield* observeTree(project, prior, patch.tree, patch.incoming);
     return patch;
   });
   return { ...first, next };
@@ -691,23 +725,28 @@ const reviewed = Effect.fnUntraced(function* (
   current: Fixture = state,
   retained: Archive = empty,
 ) {
-  const { incoming, authorToken, cleanup, writer } = yield* submitted(
-    text,
-    current,
-    "normal",
-    undefined,
-    { retained },
-  );
-  const durable = writer({
-    ...current,
-    ...advance(current, incoming.head),
-    incoming,
+  const storage = fixture();
+  const first = yield* submitted(text, current, "normal", undefined, {
+    retained,
+    storage,
   });
-  yield* verifySettingsAcceptance(durable, request(authorToken));
-  yield* cleanup;
+  const snapshot =
+    yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(current);
+  const { incoming } = first;
+  const durable = first.writer(
+    yield* observeSettingsMove(snapshot, incoming.head, incoming),
+  );
+  yield* verifySettingsAcceptance(durable, request(first.authorToken));
+  yield* first.cleanup;
   const { accepted } = yield* restart(durable);
   if (!accepted) return yield* Effect.die("Missing accepted receipt");
-  return { accepted, retained: durable.retained };
+  return {
+    accepted,
+    retained: durable.retained,
+    first,
+    original: durable,
+    storage,
+  };
 });
 
 export {
@@ -715,6 +754,7 @@ export {
   recoveryPolicy,
   advance,
   firstMove,
+  gitMove,
   head,
   host,
   initialized,
