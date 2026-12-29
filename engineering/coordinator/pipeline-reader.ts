@@ -24,7 +24,7 @@ export function pipelineReader(
   db: DatabaseSync,
   host: Parameters<typeof checkedPipeline>[1],
 ): PipelineReader {
-  return (actor, request, currentPolicy, clock) => {
+  return (actor, request, currentPolicy, clock, authorized) => {
     const endpoint = actor.requestOrigin;
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (
@@ -49,6 +49,7 @@ export function pipelineReader(
       return;
     let allowed = () => true;
     const permitted = () =>
+      authorized() &&
       request.headers.get("Cf-Access-Jwt-Assertion") === token &&
       !request.signal.aborted &&
       Option.exists(policy(currentPolicy()), (live) =>
@@ -62,7 +63,9 @@ export function pipelineReader(
     const current = () => {
       if (!permitted() || !allowed()) return false;
       const now = clock.currentTimeMillisUnsafe();
-      return actor.sessionActiveAt(now) && !request.signal.aborted;
+      return (
+        actor.sessionActiveAt(now) && authorized() && !request.signal.aborted
+      );
     };
     if (!current()) return;
     const read = Effect.gen(function* () {
@@ -79,7 +82,8 @@ export function pipelineReader(
             permitted: (who, destination) =>
               who === actor.principal &&
               permitted() &&
-              host.permitted(who, destination),
+              host.permitted(who, destination) &&
+              authorized(),
           },
           query,
         ).pipe(

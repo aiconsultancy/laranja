@@ -77,6 +77,7 @@ export type PipelineReader = (
   request: Request,
   policy: () => string,
   clock: Clock.Clock,
+  authorized: () => boolean,
 ) =>
   | {
       readonly read: NonNullable<
@@ -122,6 +123,7 @@ export function withPipeline(
         request,
         currentPolicy,
         verification.clock,
+        unchanged,
       );
       return selected?.read;
     } catch {

@@ -199,7 +199,7 @@ const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {
   const { changeScope } = session.actor;
   const read = session.pipeline?.();
   if (!read || !changeScope) return yield* Effect.fail(reject(403));
-  const history = yield* read;
+  const history = yield* read.pipe(Effect.mapError(() => reject(403)));
   if (!sameScope(changeScope, history.scope))
     return yield* Effect.fail(reject(403));
   return history;

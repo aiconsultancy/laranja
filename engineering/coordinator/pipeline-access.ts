@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 import { customFetch, type RemoteJWKSetOptions } from "jose";
 
 import { verifier } from "../../src/hosts/access.ts";
@@ -9,20 +9,33 @@ import { verifier } from "../../src/hosts/access.ts";
 export function pipelineAccess(
   load: NonNullable<RemoteJWKSetOptions[typeof customFetch]>,
 ): ReturnType<typeof verifier> {
-  return Effect.fnUntraced(function* (raw, request, onVerifiedTime) {
-    const verify = verifier(
-      {
-        [customFetch]: (url, options) =>
-          load(url, {
-            ...options,
-            signal: AbortSignal.any([options.signal, request.signal]),
-          }),
-      },
-      "tracked",
+  return (raw, request, onVerifiedTime) =>
+    Effect.scopedWith((pending) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const interrupted = yield* Effect.abortSignal;
+          const verify = verifier(
+            {
+              [customFetch]: (url, options) =>
+                load(url, {
+                  ...options,
+                  signal: AbortSignal.any([
+                    options.signal,
+                    request.signal,
+                    interrupted,
+                  ]),
+                }),
+            },
+            "tracked",
+          );
+          // Close the signal scope first, then join the verification in the
+          // outer scope. Never report cancellation with a key read in flight.
+          const verifying = yield* Effect.forkIn(
+            verify(raw, request, onVerifiedTime).pipe(Effect.uninterruptible),
+            pending,
+          );
+          return yield* Fiber.join(verifying);
+        }),
+      ),
     );
-    // Wait for the transport to settle on disconnect or jose timeout.
-    return yield* verify(raw, request, onVerifiedTime).pipe(
-      Effect.uninterruptible,
-    );
-  });
 }
