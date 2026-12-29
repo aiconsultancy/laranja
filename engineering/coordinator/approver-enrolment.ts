@@ -219,30 +219,41 @@ const verifyAccess = Effect.fnUntraced(function* (
   raw: string,
   request: Request,
 ) {
+  // Arm before accessing any clock member. A getter can fail before
+  // sampling starts. Never restore readiness in a finalizer.
+  const session = host.beginVerification(
+    yield* InvitationTime,
+    yield* OwnerControl,
+  );
   const source = yield* Clock.Clock;
-  const tracked = recoveryClock(source, 0);
   const samples: number[] = [];
+  // An adapter catching a defect cannot turn it into a definite denial.
+  let faulted = false;
+  const fault = () => {
+    faulted = true;
+  };
   const clock: Clock.Clock = {
     currentTimeNanos: source.currentTimeNanos,
     currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
     monotonicTimeNanos: source.monotonicTimeNanos,
     monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
     sleep: (duration) => source.sleep(duration),
-    // Dispatch samples are retained by the journal separately. They
-    // must not move recoveryClock's last verification past checkedAt.
-    currentTimeMillisUnsafe: () =>
-      milliseconds(source.currentTimeMillisUnsafe()),
-    currentTimeMillis: Effect.map(tracked.clock.currentTimeMillis, (sample) => {
+    // Dispatch samples are retained separately. Only the verifier uses
+    // recoveryClock. Reject raw wall values before its offset arithmetic.
+    currentTimeMillisUnsafe: () => {
+      try {
+        return milliseconds(source.currentTimeMillisUnsafe());
+      } catch (error) {
+        fault();
+        throw error;
+      }
+    },
+    currentTimeMillis: Effect.map(source.currentTimeMillis, (sample) => {
       samples.push(milliseconds(sample));
       return sample;
-    }),
+    }).pipe(Effect.onError(() => Effect.sync(fault))),
   };
-  // Arm before invoking the verifier. On process loss even the first
-  // observation may have seen expiry, so never restore in a finalizer.
-  const session = host.beginVerification(
-    yield* InvitationTime,
-    yield* OwnerControl,
-  );
+  const tracked = recoveryClock(clock, 0);
   const deadline = deadlines(source);
   const verification = deadline(10_000_000_000n);
   let open = true;
@@ -252,12 +263,19 @@ const verifyAccess = Effect.fnUntraced(function* (
   const auth = yield* Effect.suspend(() =>
     host.verify(raw, request, (before, after) => {
       if (!open) return;
-      if (verified || samples[0] !== before || samples[1] !== after)
+      if (
+        verified ||
+        samples.length !== 2 ||
+        samples[0] !== before ||
+        samples[1] !== after
+      ) {
+        fault();
         throw unavailable();
+      }
       verified = true;
     }),
   ).pipe(
-    Effect.provideService(Clock.Clock, clock),
+    Effect.provideService(Clock.Clock, tracked.clock),
     Effect.result,
     verification.timeout,
     Effect.ensuring(
@@ -269,6 +287,7 @@ const verifyAccess = Effect.fnUntraced(function* (
   // Only a definite Access denial can close verification without consent.
   // A successful verification or a second sample requires the exact pair.
   if (
+    faulted ||
     verification.expired() ||
     (Result.isFailure(auth) && auth.failure.status !== 403)
   )
@@ -352,7 +371,7 @@ const confirmation = Effect.fnUntraced(function* (
   return { proof, actor, tracked };
 });
 
-export const enrolApprover = Effect.fn("installation.enrolApprover")(
+export const enrolApprover = Effect.fnUntraced(
   function* (host: EnrolmentHost, request: Request) {
     const time = yield* InvitationTime;
     const control = yield* OwnerControl;
@@ -477,5 +496,8 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
     return receipt;
   },
   (effect, host) => Effect.suspend(() => host.exclusive(effect)),
+  // A timed span would touch the operator clock outside admission.
+  Effect.withSpan("installation.enrolApprover"),
+  Effect.withTracerTiming(false),
   Effect.catchDefect(() => Effect.fail(unavailable())),
 );
