@@ -51,13 +51,32 @@ type Keys = Effect.Success<ReturnType<typeof identities>>;
 const setUp = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Keys,
+  generation: typeof Generation.Type = Generation.make(17),
 ) {
-  const candidate = yield* access(host, keys, Generation.make(17));
+  const candidate = yield* access(host, keys, generation);
   const { configure, put, rules } = candidate;
-  const site = yield* pilot(host, keys, scope);
+  const site = yield* pilot(host, keys, scope, generation);
   const staffed = staff(rules, (yield* Clock.currentTimeMillis) + 600_000);
   yield* configure(staffed);
   const { first, earlier, approve, submit } = site;
+  const time = (at: number) =>
+    put(scope + "/fixture-time", { phase: "command", at });
+  const approveAt = Effect.fnUntraced(function* (
+    pin: string,
+    who: string,
+    when: number,
+    exp: number,
+  ) {
+    yield* time(when);
+    const request = new Request("https://coordinator.test/_handover-approval", {
+      method: "POST",
+      headers: {
+        "X-Laranja-Order": pin,
+        "Cf-Access-Jwt-Assertion": yield* keys.token(who, { exp }),
+      },
+    });
+    return (yield* host.request(scope, request)).status;
+  });
   const stage = (
     instruction: unknown,
     approval: object | null = parties,
@@ -124,6 +143,8 @@ const setUp = Effect.fnUntraced(function* (
       );
       expect(loaded.status).toBe(200);
     }),
+    time,
+    approveAt,
     expectRefused,
     pinReceipt: (instruction: object, target = earlier, approval = parties) =>
       put(scope + "/handover-receipt", {
@@ -173,13 +194,14 @@ export const drill = <E>(
     host: CoordinatorRuntime,
     keys: Keys,
   ) => Effect.Effect<void, E>,
+  generation?: typeof Generation.Type,
 ) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const keys = yield* identities();
       yield* withRuntime(
         (host) =>
-          setUp(host, keys).pipe(
+          setUp(host, keys, generation).pipe(
             Effect.flatMap((site) => use(site, host, keys)),
           ),
         keys.jwks,
@@ -240,6 +262,7 @@ export const activateSite = Effect.fnUntraced(function* (
     const response = yield* post(who, body, scope, "3");
     expect(response.status).toBe(200);
     expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+    return response;
   });
   return { active, live, send, fence };
 });

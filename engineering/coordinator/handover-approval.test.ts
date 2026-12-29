@@ -6,6 +6,7 @@ import { encodeFence } from "../../src/release/index.ts";
 import {
   activate,
   backup,
+  covered,
   decodeRecord,
   drill,
   execution,
@@ -126,6 +127,7 @@ test("a stored approval holds only for its exact order, granted parties and unex
         );
       };
       expect(holds()).toBe(true);
+      expect(holds({}, approval, now - 1)).toBe(false);
       expect(holds({}, approval, authority.expires - 1)).toBe(true);
       expect(holds({}, approval, authority.expires)).toBe(false);
       const renewed = yield* Schema.decodeEffect(HandoverApproval)({
@@ -275,6 +277,141 @@ test(
         expect(renewed.authority.policyVersion).not.toBe(
           first.authority.policyVersion,
         );
+      }),
+    ),
+  30_000,
+);
+
+test.each(["rewind", "same time with different authority"])(
+  "Pause renewal preserves inspection and Activate across restart (%s)",
+  (fault) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        const pin = yield* site.stage(pause);
+        const at = (yield* Clock.currentTimeMillis) + 60_000;
+        const exp = Math.floor(at / 1000) + 300;
+        const { time } = site;
+        const approve = (when: number, expiry: number) =>
+          site.approveAt(pin, approver, when, expiry);
+        expect(yield* approve(at, exp)).toBe(200);
+        yield* time(at);
+        expect((yield* site.submit(operator, pin)).status).toBe(200);
+        yield* site.pinReceipt(pause);
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        expect(yield* approve(at, exp)).toBe(200);
+        const stale = fault === "rewind" ? at - 1 : at;
+        expect(yield* approve(stale, exp + 1)).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* time(at);
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(200);
+        // Even a missing approval cannot erase the execution's lower bound.
+        const key = approvalKey(OrderDigest.make(pin));
+        const { [key]: _, ...missing } = before.storage;
+        yield* site.loadSnapshot(missing);
+        expect(yield* approve(stale, exp + 1)).toBe(409);
+        expect((yield* site.snapshot).storage).toEqual(missing);
+        for (const damaged of [key, "handover:execution:" + pin]) {
+          const corrupt = {
+            ...before.storage,
+            [damaged]: { unexpected: true },
+          };
+          yield* site.loadSnapshot(corrupt);
+          expect(yield* approve(at + 1, exp + 1)).toBe(409);
+          expect((yield* site.snapshot).storage).toEqual(corrupt);
+        }
+        yield* site.loadSnapshot(before.storage);
+        expect(yield* approve(at + 1, exp + 1)).toBe(200);
+        const after = yield* site.snapshot;
+        expect(after.storage[key]).toMatchObject({ approvedAt: at + 1 });
+        expect(yield* approve(at, exp)).toBe(409);
+        expect(yield* site.snapshot).toEqual(after);
+        expect(execution(after, pin)).toEqual(execution(before, pin));
+        yield* time(at + 2);
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(200);
+        const next = yield* site.stage(activate);
+        yield* time(at + 3);
+        expect((yield* site.approve(next)).status).toBe(200);
+        yield* time(at + 4);
+        expect((yield* site.submit(operator, next)).status).toBe(200);
+      }),
+    ),
+  30_000,
+);
+
+test.each(["attempted", "renewed attempt", "confirmed"])(
+  "backup Restore renewal respects every retained stamp after approval loss (%s)",
+  (state) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const original = yield* site.stage(restorePaused);
+        expect((yield* site.approve(original)).status).toBe(200);
+        const fault = scope + "/approval-fault";
+        yield* site.put(fault, "fail-reopening");
+        expect((yield* site.submit(operator, original)).status).toBe(409);
+        const pin = yield* site.stage(restorePaused, covered);
+        const at = (yield* Clock.currentTimeMillis) + 60_000;
+        const exp = Math.floor(at / 1000) + 300;
+        const approve = (when: number, expiry: number) =>
+          site.approveAt(pin, backup, when, expiry);
+        if (state === "renewed attempt") {
+          expect(yield* approve(at - 2, exp)).toBe(200);
+          yield* site.time(at - 2);
+          expect((yield* site.submit(operator, pin)).status).toBe(409);
+        }
+        expect(yield* approve(at, exp)).toBe(200);
+        const control = yield* host.control;
+        if (state === "confirmed")
+          yield* Effect.promise(() => control.delete(fault));
+        else yield* site.put(fault, "lose-reopening");
+        yield* site.time(at);
+        expect((yield* site.submit(operator, pin)).status).toBe(
+          state === "confirmed" ? 200 : 409,
+        );
+        yield* Effect.promise(() => control.delete(fault));
+        yield* site.pinReceipt(restorePaused);
+        const snapshot = yield* site.snapshot;
+        expect(execution(snapshot, pin)).toBeUndefined();
+        const key = approvalKey(OrderDigest.make(pin));
+        const { [key]: saved, ...missing } = snapshot.storage;
+        const reopening =
+          state === "confirmed"
+            ? "handover:reopening"
+            : "handover:reopening-attempts";
+        for (const damaged of [key, reopening]) {
+          const corrupt = {
+            ...snapshot.storage,
+            [damaged]: { unexpected: true },
+          };
+          yield* site.loadSnapshot(corrupt);
+          expect(yield* approve(at + 1, exp + 1)).toBe(409);
+          expect((yield* site.snapshot).storage).toEqual(corrupt);
+        }
+        yield* site.loadSnapshot(missing);
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        for (const when of [at - 1, at]) {
+          expect(yield* approve(when, exp + 1)).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
+        expect(yield* approve(at, exp)).toBe(200);
+        expect((yield* site.snapshot).storage[key]).toEqual(saved);
+        yield* site.time(at + 1);
+        expect((yield* site.readReceipt(operator, original)).status).toBe(
+          state === "renewed attempt" ? 409 : 200,
+        );
+        expect(yield* approve(at + 2, exp + 1)).toBe(200);
+        yield* site.time(at + 3);
+        const response = yield* site.readReceipt(operator, original);
+        expect(response.status).toBe(409);
+        expect(
+          yield* Effect.promise<unknown>(() => response.json()),
+        ).toMatchObject({
+          reopeningEvidence: "unverified",
+        });
       }),
     ),
   30_000,
@@ -500,6 +637,124 @@ test(
   30_000,
 );
 
+test.each([
+  operator,
+  requester,
+  approver,
+  "operator session",
+  "approver session",
+])(
+  "Activate refuses expiry at the SQLite boundary (%s)",
+  (expires) =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 60;
+        const at = exp * 1000;
+        yield* site.configure({
+          ...site.staffed,
+          expiries: site.staffed.expiries.map((row) =>
+            row.principal === expires ? { ...row, expires: at } : row,
+          ),
+        });
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const order = yield* site.stage(activate);
+        const signed = Effect.fnUntraced(function* (
+          who: string,
+          path: string,
+          short: boolean,
+        ) {
+          return yield* host.request(
+            scope,
+            new Request("https://coordinator.test" + path, {
+              method: "POST",
+              headers: {
+                "X-Laranja-Order": order,
+                "Cf-Access-Jwt-Assertion": yield* keys.token(
+                  who,
+                  short ? { exp } : {},
+                ),
+              },
+            }),
+          );
+        });
+        expect(
+          (yield* signed(
+            approver,
+            "/_handover-approval",
+            expires === "approver session",
+          )).status,
+        ).toBe(200);
+        const before = yield* site.snapshot;
+        yield* site.put(scope + "/fixture-time", { phase: "commit", at });
+        expect(
+          (yield* signed(
+            operator,
+            "/_handover",
+            expires === "operator session",
+          )).status,
+        ).toBe(403);
+        yield* host.restart;
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.put(scope + "/fixture-time", {
+          phase: "commit",
+          at: at - 1,
+        });
+        expect(
+          (yield* signed(
+            operator,
+            "/_handover",
+            expires === "operator session",
+          )).status,
+        ).toBe(200);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "Import, Pause and Restore retain their prior gate on commit expiry",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        for (const step of [site.importOrder, pause, restorePaused]) {
+          const pin = yield* site.stage(step);
+          const at = site.candidate.active.receipt.expires;
+          const unsigned = yield* site.snapshot;
+          yield* site.put(scope + "/fixture-time", { phase: "commit", at });
+          expect((yield* site.approve(pin)).status).toBe(403);
+          expect(yield* site.snapshot).toEqual(unsigned);
+          expect((yield* site.approve(pin)).status).toBe(200);
+          const before = yield* site.snapshot;
+          yield* site.put(scope + "/fixture-time", { phase: "commit", at });
+          expect((yield* site.submit(operator, pin)).status).toBe(403);
+          yield* host.restart;
+          const after = yield* site.snapshot;
+          expect(after.storage).toEqual(before.storage);
+          if (step === pause) {
+            expect((yield* site.readRelease).text).toBe(
+              yield* encodeFence(site.firstVersion, site.first),
+            );
+          } else expect(after).toEqual(before);
+          if (step === restorePaused) {
+            yield* site.put(scope + "/fixture-time", { phase: "second", at });
+            expect((yield* site.submit(operator, pin)).status).toBe(403);
+            const closed = yield* site.snapshot;
+            expect(closed.store).toEqual(before.store);
+            expect(closed.storage["handover:fence"]).toMatchObject({
+              phase: "restored",
+            });
+            expect(
+              closed.storage["handover:reopening-attempts"],
+            ).toBeUndefined();
+          }
+          expect((yield* site.submit(operator, pin)).status).toBe(200);
+        }
+      }),
+    ),
+  30_000,
+);
+
 test(
   "rules replaced while Pause is being admitted leave the pilot fenced with no writer",
   () =>
@@ -548,6 +803,18 @@ test(
         expect((yield* submit(operator, pin)).status).toBe(409);
         expect((yield* readImport(operator, pin)).status).toBe(409);
         expect(yield* snapshot).toEqual(rewritten);
+        // An older writer could have accepted this renewal after a rewind.
+        const key = approvalKey(OrderDigest.make(pin));
+        yield* site.loadSnapshot({
+          ...rewritten.storage,
+          [key]: { ...used, approvedAt: used.approvedAt - 1 },
+        });
+        yield* host.restart;
+        const damaged = yield* snapshot;
+        expect((yield* submit(operator, pin)).status).toBe(409);
+        expect((yield* approve(pin)).status).toBe(409);
+        expect(yield* snapshot).toEqual(damaged);
+        yield* site.loadSnapshot(rewritten.storage);
         expect((yield* approve(pin)).status).toBe(200);
         expect((yield* submit(operator, pin)).status).toBe(200);
         yield* expectStaged(yield* readImport(operator, pin), true);

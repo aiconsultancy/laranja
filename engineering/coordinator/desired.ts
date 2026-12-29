@@ -76,9 +76,17 @@ const readManifest = Effect.fnUntraced(function* (
 const readPointer = Effect.fnUntraced(function* (
   bucket: DesiredBucket,
   key: string,
+  maxBytes?: number,
 ) {
   const object = yield* attempt("read-pointer", () => bucket.get(key));
   if (!object) return null;
+  if (
+    maxBytes !== undefined &&
+    (!Number.isSafeInteger(object.size) ||
+      object.size <= 0 ||
+      object.size > maxBytes)
+  )
+    return { etag: object.etag, target: null };
   const body = yield* attempt("read-pointer", () => object.text());
   return { etag: object.etag, target: Option.getOrNull(decode(body)) };
 });
@@ -100,13 +108,65 @@ function encodeBytes(target: typeof Target.Type) {
 }
 
 export const matchesDesired = Effect.fn("coordinator.matchesDesired")(
-  function* (bucket: DesiredBucket, target: typeof Target.Type) {
-    const current = yield* readPointer(bucket, pointerKey(target.scope));
+  function* (
+    bucket: DesiredBucket,
+    target: typeof Target.Type,
+    maxPointerBytes?: number,
+  ) {
+    const current = yield* readPointer(
+      bucket,
+      pointerKey(target.scope),
+      maxPointerBytes,
+    );
     if (!matches(target, current?.target)) return false;
     const bytes = yield* encodeBytes(target);
     return (yield* readManifest(bucket, manifestKey(target), bytes)) === true;
   },
 );
+
+const manifestAvailable = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  target: typeof Target.Type,
+) {
+  const bytes = yield* encodeBytes(target);
+  return (yield* readManifest(bucket, manifestKey(target), bytes)) !== false;
+});
+
+// A new execution must still be able to advance from the applied generation.
+// Unlike a Deliver retry, it cannot explain an already advanced pointer.
+export const canPrepareDelivery = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  base: typeof Target.Type,
+  previous: typeof Target.Type | null,
+) {
+  if (base.generation === Number.MAX_SAFE_INTEGER) return false;
+  if (previous) {
+    if (!(yield* matchesDesired(bucket, previous))) return false;
+  } else if (
+    yield* attempt("read-pointer", () => bucket.get(pointerKey(base.scope)))
+  )
+    return false;
+  return yield* manifestAvailable(
+    bucket,
+    Target.make({
+      ...base,
+      generation: Target.fields.generation.make(base.generation + 1),
+    }),
+  );
+});
+
+// A fresh rollback can resume after writing its immutable manifest, but
+// never replace a different manifest occupying the same generation.
+export const deliveryReady = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  target: typeof Target.Type,
+  predecessor: typeof Target.Type | null,
+) {
+  if (yield* matchesDesired(bucket, target)) return true;
+  if (!predecessor || !(yield* matchesDesired(bucket, predecessor)))
+    return false;
+  return yield* manifestAvailable(bucket, target);
+});
 
 export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   bucket: DesiredBucket,

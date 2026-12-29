@@ -52,12 +52,14 @@ const release = Effect.fnUntraced(function* (
       ? Scope.make("example/other/production")
       : production;
   const revoked = scenario === "revoked approver";
-  const { run, put, target, move, evidence } = yield* selected(
-    host,
-    keys,
-    scope,
-    revoked ? [approver] : [],
-  );
+  const {
+    run,
+    put,
+    target,
+    move,
+    evidence,
+    request: query,
+  } = yield* selected(host, keys, scope, revoked ? [approver] : []);
   const live = yield* Schema.decodeEffect(Target)({ ...target, generation: 1 });
   const store = yield* host.bucket;
   const provider = yield* host.provider;
@@ -85,8 +87,20 @@ const release = Effect.fnUntraced(function* (
   expect(yield* success(yield* run(runner, "Start"))).toMatchObject({
     result: "executing",
   });
-  if (scenario === "moved")
+  if (scenario === "moved") {
+    // Runner authority cannot be combined with the grants needed to
+    // read this view. A human reader cannot deliver for that runner.
+    const read = (who: string) =>
+      query(who, "/_environment", {}).pipe(
+        Effect.flatMap((request) => host.request(scope, request)),
+      );
+    expect((yield* read(runner)).status).toBe(403);
+    const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+      yield* success(yield* read(human)),
+    );
+    expect(view.actions).toEqual([]);
     expect((yield* move).selection?.current).toBe(false);
+  }
   if (scenario === "missing receipt")
     yield* Effect.promise(() => store.delete("receipts"));
 
@@ -189,6 +203,11 @@ const clients = Effect.fnUntraced(function* (
   });
 
   expect((yield* post(human, "/_release", promote)).status).toBe(409);
+  // Direct clients can claim a future generated name and then cancel.
+  const base = "release-2-" + target.plan.id.slice(0, 32);
+  const prior = { ...target, operation: Target.fields.operation.make(base) };
+  yield* success(yield* run(human, "Request", prior));
+  yield* success(yield* run(human, "Cancel", prior));
   const initial = yield* cli;
   expect(initial).toMatchObject({
     scope: production,
@@ -200,6 +219,7 @@ const clients = Effect.fnUntraced(function* (
   });
   const offer = initial.actions.find((input) => input.action === "Request");
   if (!offer) return yield* Effect.die("Missing release request");
+  expect(String(offer.operation)).toBe(base + "-1");
   expect(offer.planId).toBe(
     EnvironmentInput.fields.planId.make(target.plan.id),
   );
@@ -292,6 +312,8 @@ const clients = Effect.fnUntraced(function* (
     ["verified", Principal.make(observer)],
     ["executing", Principal.make(runner)],
     ["approved", Principal.make(reviewer)],
+    ["reserved", Principal.make(human)],
+    ["cancelled", Principal.make(human)],
     ["reserved", Principal.make(human)],
   ]);
   // A later unsigned timestamp cannot refresh the observation accepted by the journal.

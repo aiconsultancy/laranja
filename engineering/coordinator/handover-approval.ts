@@ -7,6 +7,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { Principal } from "../../src/release/index.ts";
 import {
+  authorityTime,
   authorize,
   controlRecord,
   current,
@@ -50,6 +51,15 @@ export const HandoverApproval = Schema.Struct({
   approvedAt: Schema.Natural,
 });
 
+// A backup Restore can attempt or complete the R2 write without being
+// the order that closed the SQLite gate. Its approval survives here too.
+export const reopeningKey = "handover:reopening";
+export const reopeningAttemptsKey = "handover:reopening-attempts";
+export const ReopeningAttempts = Schema.Struct({
+  fence: Schema.String,
+  approvals: Schema.Array(HandoverApproval),
+});
+
 interface OrderBindings {
   readonly CONTROL: R2Bucket;
   readonly HANDOVER?: string;
@@ -72,7 +82,7 @@ const conflict = () => deny(409);
 const strict = { onExcessProperty: "error" } as const;
 const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), strict);
 const decodeApproval = Schema.decodeUnknownOption(HandoverApproval, strict);
-const sameOrder = Schema.toEquivalence(Order);
+export const sameOrder = Schema.toEquivalence(Order);
 const Json = Schema.fromJsonString(Schema.Unknown);
 const canonical = (text: string) =>
   Schema.decodeEffect(Json)(text).pipe(
@@ -200,13 +210,16 @@ function stagedUses(
   for (const [version, orders] of groups) {
     const span = ranges.get(version);
     if (!span) return;
-    const generations = orders.map(
-      ({ approval }) => approval.order.target.generation,
-    );
+    let first = Infinity;
+    let last = 0;
+    for (const { approval } of orders) {
+      first = Math.min(first, approval.order.target.generation);
+      last = Math.max(last, approval.order.target.generation);
+    }
     blocks.push({
       orders,
-      first: Math.min(...generations),
-      last: Math.max(...generations),
+      first,
+      last,
       span,
       continues: version === pause,
     });
@@ -229,7 +242,7 @@ function stagedUses(
         a.order.target.generation - b.order.target.generation ||
         a.approvedAt - b.approvedAt,
     );
-    result.push(...orders.map(decisionUse));
+    for (const order of orders) result.push(decisionUse(order));
   }
   return result;
 }
@@ -337,11 +350,15 @@ function journalUses(
 // Each policy version names a single write of the scoped rules object.
 // If two retained uses need the same version, that version must have
 // remained current between them.
+export type PolicySnapshot = {
+  readonly rules: typeof Rules.Type;
+  readonly authority: Pick<typeof Authority.Type, "policyVersion">;
+};
 export function orderedPolicies(
   timeline: Timeline,
   imports: readonly Decision[],
   transitions: readonly Decision[],
-  session: CheckedOrder["session"],
+  session: PolicySnapshot,
 ) {
   // The earliest deadline and latest lower bound for each version
   // delimit the period where no other version could have intervened.
@@ -440,32 +457,50 @@ export const hasExecution = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
 // Receipts are keyed by epoch, executions by digest. Check the entire
 // execution prefix before attributing a transition to a particular order.
 // Only Import can stage more than once. Reject a truncated scan.
-const inspectionLimit = 64;
+export const receiptExecutionLimit = 64;
 
-export function committedApprovals(
+// Keep the execution index separate from approvals. An unused or
+// renewed order alone says nothing about an occupied provider label.
+export function* handoverExecutions(
   kv: InspectionStore,
-  { digest, order }: Pick<CheckedOrder, "digest" | "order">,
+  scope: typeof Scope.Type,
+  limit: number,
+) {
+  let count = 0;
+  for (const [key, value] of kv.list({
+    prefix: executionPrefix,
+    limit: limit + 1,
+  })) {
+    const entry = Option.getOrUndefined(decodeApproval(value));
+    if (
+      count === limit ||
+      !entry ||
+      key !== executionKey(entry.digest) ||
+      entry.order.instruction.scope !== scope ||
+      entry.order.target.scope !== scope
+    ) {
+      yield undefined;
+      return;
+    }
+    yield entry;
+    count++;
+  }
+}
+
+export function executionWindows(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
   now: number,
+  limit: number,
 ) {
   const transitions = new Map<typeof HandoverInstruction.Type._tag, Decision>();
   const imports: Decision[] = [];
-  const entries = kv.list({
-    prefix: executionPrefix,
-    limit: inspectionLimit + 1,
-  });
-  let count = 0;
-  for (const [key, value] of entries) {
-    if (++count > inspectionLimit) return undefined;
-    const saved = Option.getOrUndefined(decodeApproval(value));
-    if (!saved || key !== executionKey(saved.digest)) return undefined;
+  const entries = handoverExecutions(kv, scope, limit);
+  for (const saved of entries) {
+    if (!saved) return;
     const window = decisionWindow(kv, saved, now, saved);
-    if (!window) return undefined;
-    const { instruction, target } = saved.order;
-    if (
-      instruction.scope !== order.instruction.scope ||
-      target.scope !== instruction.scope
-    )
-      return undefined;
+    if (!window) return;
+    const { instruction } = saved.order;
     if (instruction._tag === "Import") {
       imports.push(window);
       continue;
@@ -473,6 +508,22 @@ export function committedApprovals(
     if (transitions.has(instruction._tag)) return undefined;
     transitions.set(instruction._tag, window);
   }
+  return { imports, transitions };
+}
+
+export function committedApprovals(
+  kv: InspectionStore,
+  { digest, order }: Pick<CheckedOrder, "digest" | "order">,
+  now: number,
+) {
+  const saved = executionWindows(
+    kv,
+    order.instruction.scope,
+    now,
+    receiptExecutionLimit,
+  );
+  if (!saved) return;
+  const { imports, transitions } = saved;
   const execution = transitions.get(order.instruction._tag)?.approval;
   return execution?.digest === digest && sameOrder(execution.order, order)
     ? { execution, transitions, imports }
@@ -550,7 +601,7 @@ export function currentApproval(
   );
   return saved?.digest === digest &&
     sameOrder(saved.order, order) &&
-    !saved.authority.delegation &&
+    validDecision(saved, now) &&
     saved.authority.policyVersion === authority.policyVersion &&
     now < saved.authority.expires &&
     partiesGranted(rules, saved.order, now)
@@ -571,25 +622,131 @@ export const approvedOrder = Effect.fnUntraced(function* (
   const checked = yield* checkedOrder(ctx, bindings, request, "operator");
   const requireApproval = (now: number) => {
     const approval = currentApproval(ctx.storage.kv, checked, now);
-    return approval ? Effect.succeed(approval) : Effect.fail(deny());
+    if (!approval) return Effect.fail(deny());
+    return retainedDecisions(
+      ctx.storage.kv,
+      approval.digest,
+      approval.order,
+      now,
+    )
+      ? Effect.succeed(approval)
+      : Effect.fail(conflict());
   };
-  yield* requireApproval(yield* Clock.currentTimeMillis);
-  const { scope, digest, order, recheck } = checked;
+  const approval = yield* requireApproval(yield* Clock.currentTimeMillis);
+  const { scope, digest, order, recheck, session } = checked;
+  const clock = yield* Clock.Clock;
+  // R2 reads finish outside SQLite. Recheck the same signed authority,
+  // approval and all three grants synchronously at the point of mutation.
+  const admission = Effect.gen(function* () {
+    const since = yield* recheck;
+    const approval = yield* requireApproval(since);
+    const validNow = () => {
+      const now = authorityTime(
+        session,
+        clock.currentTimeMillisUnsafe(),
+        since,
+      );
+      if (now === undefined) return false;
+      const latest = currentApproval(ctx.storage.kv, checked, now);
+      return latest !== undefined && sameDecision(approval, latest);
+    };
+    return { approval, validNow };
+  });
   return {
     scope,
     digest,
     instruction: order.instruction,
     target: order.target,
-    recheck: recheck.pipe(Effect.flatMap(requireApproval)),
+    session,
+    approval,
+    recheck: admission,
   };
 });
 
-// Records the caller's own decision and nothing else. A repeat replaces the
-// record, so its time and authority always describe the same decision.
+const decodeAttempts = Schema.decodeUnknownOption(ReopeningAttempts, strict);
+
+function retainedReopenings(kv: ReadStore) {
+  const confirmed = kv.get(reopeningKey);
+  const attempts = kv.get(reopeningAttemptsKey);
+  if (confirmed !== undefined) {
+    if (attempts !== undefined) return;
+    const saved = Option.getOrUndefined(decodeApproval(confirmed));
+    return saved && [saved];
+  }
+  if (attempts === undefined) return [];
+  const saved = Option.getOrUndefined(decodeAttempts(attempts));
+  return saved?.fence && saved.approvals.length ? saved.approvals : undefined;
+}
+
+type Approval = typeof HandoverApproval.Type;
+const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+const sameTarget = Schema.toEquivalence(Target);
+
+const follows = (prior: Approval, next: Approval) =>
+  sameDecision(prior, next) ||
+  (prior.digest === next.digest &&
+    sameOrder(prior.order, next.order) &&
+    prior.approvedAt < next.approvedAt);
+
+// Confirmation clears the entire attempts record, including backup orders.
+// Compare each digest's execution, attempts in write order and latest
+// approval before allowing either a renewal or a transition.
+function retainedDecisions(
+  kv: ReadStore,
+  digest: Approval["digest"],
+  order: Approval["order"],
+  now: number,
+) {
+  const records =
+    order.instruction._tag === "Restore" ? retainedReopenings(kv) : [];
+  if (!records) return;
+  const attempts = new Map<Approval["digest"], Approval[]>([[digest, []]]);
+  for (const row of records) {
+    if (
+      !sameInstruction(row.order.instruction, order.instruction) ||
+      !sameTarget(row.order.target, order.target)
+    )
+      return;
+    const steps = attempts.get(row.digest) ?? [];
+    const previous = steps.at(-1);
+    if (previous && previous.approvedAt >= row.approvedAt) return;
+    steps.push(row);
+    attempts.set(row.digest, steps);
+  }
+
+  let selected;
+  let executed = false;
+  for (const [id, steps] of attempts) {
+    const execution = kv.get(executionKey(id));
+    let last = Option.getOrUndefined(decodeApproval(execution));
+    if (execution !== undefined) {
+      if (executed || !last || last.digest !== id || !validDecision(last, now))
+        return;
+      executed = true;
+    }
+    for (const step of steps) {
+      if (!validDecision(step, now) || (last && !follows(last, step))) return;
+      last = step;
+    }
+    const value = kv.get(approvalKey(id));
+    const latest = Option.getOrUndefined(decodeApproval(value));
+    // An unused approval can be replaced. A damaged record that has
+    // admitted a write must survive for independent reconciliation.
+    if (
+      last &&
+      value !== undefined &&
+      (!latest || !validDecision(latest, now) || !follows(last, latest))
+    )
+      return;
+    if (id === digest) selected = { latest, prior: latest ?? last };
+  }
+  return selected;
+}
+
+// An exact retry is read-only. A replacement must follow the retained
+// approval and any decision that already admitted a transition.
 export const approveOrder = Effect.fnUntraced(function* (
-  ctx: Pick<DurableObjectState, "id"> & {
-    readonly storage: { readonly kv: Pick<SyncKvStorage, "put"> };
-  },
+  ctx: Pick<DurableObjectState, "id" | "storage">,
   bindings: OrderBindings,
   request: Request,
 ) {
@@ -602,18 +759,30 @@ export const approveOrder = Effect.fnUntraced(function* (
   if (!Schema.is(ApprovedOrder)(order)) return deny();
   // Reject a repeated key, which could show the approver a different order.
   if (text !== (yield* canonical(text))) return conflict();
-  const now = yield* recheck;
-  if (!partiesGranted(session.rules, order, now)) return deny();
+  const since = yield* recheck;
+  const clock = yield* Clock.Clock;
   const { authority, principal } = session;
-  ctx.storage.kv.put(
-    approvalKey(digest),
-    HandoverApproval.make({
+  const { storage } = ctx;
+  const refused = storage.transactionSync(() => {
+    const { kv } = storage;
+    const retained = retainedDecisions(kv, digest, order, since);
+    if (!retained) return conflict();
+    const now = authorityTime(session, clock.currentTimeMillisUnsafe(), since);
+    if (now === undefined || !partiesGranted(session.rules, order, now))
+      return deny();
+    const { latest, prior } = retained;
+    const next = HandoverApproval.make({
       digest,
       order,
       authority,
       approvedAt: now,
-    }),
-  );
+    });
+    if (prior && !follows(prior, next)) return conflict();
+    if (!latest || !sameDecision(latest, next))
+      kv.put(approvalKey(digest), next);
+    return undefined;
+  });
+  if (refused) return refused;
   return Response.json(
     ApprovalReceipt.make({
       order: digest,

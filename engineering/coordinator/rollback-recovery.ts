@@ -1,11 +1,19 @@
 import type { DurableObjectState } from "@cloudflare/workers-types";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
-import { checkRollback, current, deny, type Session } from "./authority.ts";
+import {
+  authorityTime,
+  checkRollback,
+  current,
+  deny,
+  type Session,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { deliveryReady } from "./desired.ts";
 import { Environment } from "./environment.ts";
 import {
   executionEntry,
+  matchesRollbackClaim,
   recoveryAttribution,
   rollbackRecovery,
   rollbackRecoveryKey,
@@ -67,6 +75,9 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       nomination.expires > now &&
       !grant(rules, state.executor, "Rollback", reserved, now);
     const writer = checkWriter(kv, bindings, request, scope);
+    const clock = yield* Clock.Clock;
+    let checked = yield* current(bindings.CONTROL, session);
+    if (!permitted(checked)) return deny();
     const recheck = Effect.gen(function* () {
       yield* writer;
       const { now } = yield* checkRollback(
@@ -74,17 +85,21 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
         bindings.STORE,
         session,
         generation,
+        writer,
       );
-      if (!permitted(now)) return yield* Effect.fail(deny());
-      return now;
+      if (!(checked <= now) || !permitted(now))
+        return yield* Effect.fail(deny());
+      checked = now;
     });
 
-    if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
     const saved = rollbackRecovery(kv, target);
     if (
       saved === null ||
       (saved &&
-        (saved.original !== state.executor || saved.operator !== principal)) ||
+        (saved.original !== state.executor ||
+          saved.operator !== principal ||
+          saved.recordedAt > checked ||
+          saved.recordedAt >= saved.authority.expires)) ||
       kv.get("pending") !== undefined
     )
       return deny(409);
@@ -110,33 +125,58 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       applied.scope !== scope ||
       applied.generation !== generation ||
       provider.target === null ||
-      !sameTarget(provider.target, applied)
+      !sameTarget(provider.target, applied) ||
+      !(yield* deliveryReady(bindings.STORE, target, applied))
     )
       return deny(409);
-    const now = yield* recheck;
+    yield* recheck;
+    const commitTime = () => {
+      const at = clock.currentTimeMillisUnsafe();
+      return permitted(at) ? authorityTime(session, at, checked) : undefined;
+    };
+    // A claim fences the original operator, even if dispatch never starts.
     const receipt =
       saved ??
-      RollbackRecoveryReceipt.make({
-        target,
-        original: state.executor,
-        operator: principal,
-        recordedAt: now,
-        authority,
+      storage.transactionSync(() => {
+        const latest = kv.get("applied");
+        if (
+          kv.get("pending") !== undefined ||
+          kv.get(rollbackRecoveryKey(target)) !== undefined ||
+          !Schema.is(Target)(latest) ||
+          !sameTarget(latest, applied)
+        )
+          return deny(409);
+        const recordedAt = commitTime();
+        if (recordedAt === undefined) return deny();
+        checked = recordedAt;
+        const claim = RollbackRecoveryReceipt.make({
+          target,
+          original: state.executor,
+          operator: principal,
+          recordedAt,
+          authority,
+        });
+        kv.put(rollbackRecoveryKey(target), claim);
+        return claim;
       });
-    if (!saved) kv.put(rollbackRecoveryKey(target), receipt);
+    if (receipt instanceof Response) return receipt;
     const delivered = yield* deliver(
       storage,
       bindings,
       state,
       { _tag: "Deliver", target },
       {
-        beforeWrite: recheck.pipe(Effect.asVoid),
+        beforeWrite: recheck,
         beforeAcknowledge: Effect.gen(function* () {
           const pending = kv.get("pending");
           if (!Schema.is(Target)(pending) || !sameTarget(pending, target))
             return yield* Effect.fail(deny(409));
           yield* recheck;
         }),
+        acknowledgementTime: () =>
+          matchesRollbackClaim(kv, target, receipt, checked)
+            ? commitTime()
+            : undefined,
       },
     );
     return delivered.ok ? reply(receipt) : delivered;

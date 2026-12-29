@@ -4,7 +4,7 @@ import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight, Scope } from "./environment.ts";
 import { Epoch } from "./handover-order.ts";
-import { possibleSnapshot, snapshot } from "./snapshot.ts";
+import { possibleSnapshot, proofBindings, snapshot } from "./snapshot.ts";
 import { execution, seed } from "./worker.ts";
 
 export { Epoch } from "./handover-order.ts";
@@ -172,7 +172,36 @@ function follows(
 
 export interface InspectionStore {
   get(key: string): unknown;
-  list(options: { prefix: string; limit: number }): Iterable<[string, unknown]>;
+  list(options: {
+    prefix: string;
+    limit: number;
+    startAfter?: string;
+  }): Iterable<[string, unknown]>;
+}
+
+const emptySeed = (kv: Pick<Store, "get">) =>
+  ["original", "state", "count", "applied", "pending"].every(
+    (key) => kv.get(key) === undefined,
+  );
+
+// Check the state that Import will seed and Activate must read before
+// making the external pilot fence durable.
+export function readyToFence(
+  kv: InspectionStore,
+  { scope, original }: typeof HandoverInstruction.cases.Import.Type,
+  target: typeof Target.Type,
+  stages: Iterable<typeof State.Type>,
+) {
+  const initial = Schema.decodeOption(model)(snapshot(scope, original));
+  return (
+    emptySeed(kv) &&
+    kv.get("dispatch") === undefined &&
+    kv.get("appliedAt") === undefined &&
+    Array.from(kv.list({ prefix: receiptPrefix, limit: 1 })).length === 0 &&
+    Option.isSome(initial) &&
+    possibleSnapshot(original, initial.value, target) &&
+    proofBindings(original, stages, initial.value) !== undefined
+  );
 }
 
 const sameTarget = Schema.toEquivalence(Target);
@@ -322,9 +351,7 @@ export function handover(
       before !== null ||
       original.current === null ||
       !samePointer(original, expected) ||
-      ["original", "state", "count", "applied", "pending"].some(
-        (key) => kv.get(key) !== undefined,
-      )
+      !emptySeed(kv)
     )
       return conflict();
     if (!seed(kv, scope, original, true).ok) return conflict();

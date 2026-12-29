@@ -1,4 +1,8 @@
-import type { R2Bucket, SyncKvStorage } from "@cloudflare/workers-types";
+import type {
+  R2Bucket,
+  R2ObjectBody,
+  SyncKvStorage,
+} from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { changeAuthority } from "../../src/hosts/access.ts";
@@ -52,10 +56,17 @@ export const deny = (status = 403) =>
 const refused = () => deny();
 const sameTarget = Schema.toEquivalence(Target);
 const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
-const policyKey = (target: typeof Target.Type) => target.scope + "/rules";
+const policyKey = (scope: typeof Target.Type.scope) => scope + "/rules";
+
+interface ControlReader {
+  get(
+    key: string,
+  ): Promise<Pick<R2ObjectBody, "version" | "size" | "text"> | null>;
+  head(key: string): Promise<Pick<R2ObjectBody, "version"> | null>;
+}
 
 export const controlRecord = Effect.fnUntraced(function* (
-  bucket: R2Bucket,
+  bucket: ControlReader,
   key: string,
 ) {
   const item = yield* Effect.tryPromise({
@@ -71,13 +82,13 @@ export const controlRecord = Effect.fnUntraced(function* (
 });
 
 export const authorize = Effect.fnUntraced(function* (
-  bucket: R2Bucket,
+  bucket: ControlReader,
   request: Request,
   intent: Intent,
   verify?: Parameters<typeof authenticatedActor>[2],
 ) {
   const { action, target } = intent;
-  const policy = yield* controlRecord(bucket, policyKey(target));
+  const policy = yield* controlRecord(bucket, policyKey(target.scope));
   const rules = yield* Schema.decodeEffect(Schema.fromJsonString(Rules))(
     policy.text,
     { onExcessProperty: "error" },
@@ -106,28 +117,65 @@ export const authorize = Effect.fnUntraced(function* (
 });
 export type Session = Effect.Success<ReturnType<typeof authorize>>;
 
-export const current = Effect.fnUntraced(function* (
-  bucket: R2Bucket,
-  session: Session,
+// Keep the original policy check before ownership and confirm the exact
+// version again afterwards. This narrows races, but cannot fence R2 writes
+// against the SQLite commit. The operator must hold exclusive custody.
+export const policyWindow = Effect.fnUntraced(function* (
+  bucket: ControlReader,
+  scope: typeof Target.Type.scope,
+  version: typeof Authority.Type.policyVersion,
+  ownership?: { writer: Effect.Effect<boolean, Response>; started: number },
 ) {
+  const head = Effect.tryPromise({
+    try: () => bucket.head(policyKey(scope)),
+    catch: refused,
+  });
+  if ((yield* head)?.version !== version) return yield* Effect.fail(deny());
+  if (!ownership)
+    return { available: true, at: yield* Clock.currentTimeMillis };
+  const available = yield* ownership.writer;
+  const checked = yield* Clock.currentTimeMillis;
+  if ((yield* head)?.version !== version) return yield* Effect.fail(deny());
+  const at = yield* Clock.currentTimeMillis;
+  if (!(ownership.started <= checked && checked <= at))
+    return yield* Effect.fail(deny());
+  return { available, at };
+});
+
+// Also used synchronously at the SQLite acknowledgement boundary.
+export function authorityTime(session: Session, now: number, since: number) {
   const {
     rules,
     authority,
     principal,
     intent: { action, target },
   } = session;
-  const latest = yield* Effect.tryPromise({
-    try: () => bucket.head(policyKey(target)),
-    catch: refused,
-  });
-  const now = yield* Clock.currentTimeMillis;
-  if (
-    latest?.version !== authority.policyVersion ||
-    now >= authority.expires ||
-    !grant(rules, principal, action, target, now)
-  )
+  return since <= now &&
+    session.sessionActiveAt(since) &&
+    session.sessionActiveAt(now) &&
+    now < authority.expires &&
+    grant(rules, principal, action, target, now)
+    ? now
+    : undefined;
+}
+
+export const current = Effect.fnUntraced(function* (
+  bucket: ControlReader,
+  session: Session,
+  admission?: { writer: Effect.Effect<void, Response>; started: number },
+) {
+  const { at } = yield* policyWindow(
+    bucket,
+    session.intent.target.scope,
+    session.authority.policyVersion,
+    admission && {
+      writer: admission.writer.pipe(Effect.as(true)),
+      started: admission.started,
+    },
+  );
+  if (authorityTime(session, at, admission?.started ?? at) === undefined)
     return yield* Effect.fail(deny());
-  return now;
+  return at;
 });
 
 function savedEntry(
@@ -183,7 +231,7 @@ export function replay(kv: SyncKvStorage, session: Session) {
 }
 
 function validParticipant(
-  kv: SyncKvStorage,
+  kv: Reader,
   session: Session,
   action: "Request" | "Approve" | "Start",
   now: number,
@@ -216,65 +264,91 @@ export const checkRelease = Effect.fnUntraced(function* (
   bucket: R2Bucket,
   store: R2Bucket,
   session: Session,
+  writer?: Effect.Effect<void, Response>,
+) {
+  const {
+    intent: { target },
+    principal,
+    rules,
+  } = session;
+  const started = yield* Clock.currentTimeMillis;
+  const evidence = yield* verifyCandidate(
+    bucket,
+    target,
+    started,
+    rules.policy.changeScope
+      ? { store, actor: changeAuthority(rules.policy, principal) }
+      : undefined,
+  ).pipe(Effect.mapError(() => deny(409)));
+  const now = yield* current(bucket, session, writer && { writer, started });
+  const validAt = (at: number) =>
+    at >= now && releaseProofValid(kv, session, evidence, at);
+  if (!validAt(now)) return yield* Effect.fail(deny());
+  const { expires: _, selection: __, ...proof } = evidence;
+  return { proof, now, validAt };
+});
+
+// Projection can outlive a verifier grant, selection, proof or earlier
+// participant. Reuse the same predicates at the final policy sample.
+export function releaseProofValid(
+  kv: Reader,
+  session: Session,
+  proof: Effect.Success<ReturnType<typeof verifyCandidate>>,
+  at: number,
 ) {
   const {
     intent: { action, target },
     principal,
     rules,
   } = session;
-  const { expires, selection, ...proof } = yield* verifyCandidate(
-    bucket,
-    target,
-    yield* Clock.currentTimeMillis,
-    rules.policy.changeScope
-      ? { store, actor: changeAuthority(rules.policy, principal) }
-      : undefined,
-  ).pipe(Effect.mapError(() => deny(409)));
-  const now = yield* current(bucket, session);
+  const { expires, selection } = proof;
+  if (expires <= at) return false;
   if (
     selection &&
     ![selection.approvedBy, selection.selectedBy, selection.verifiedBy].every(
-      (id) => active(rules, id, now),
+      (id) => active(rules, id, at),
     )
   )
-    return yield* Effect.fail(deny());
-  if (expires <= now || !grant(rules, proof.verifier, "Approve", target, now))
-    return yield* Effect.fail(deny());
+    return false;
+  if (!grant(rules, proof.verifier, "Approve", target, at)) return false;
   const requester =
     action === "Request"
       ? principal
-      : validParticipant(kv, session, "Request", now);
-  if (!requester || requester === proof.verifier)
-    return yield* Effect.fail(deny());
-  if (action === "Approve" && principal !== proof.verifier)
-    return yield* Effect.fail(deny());
+      : validParticipant(kv, session, "Request", at);
+  if (!requester || requester === proof.verifier) return false;
+  if (action === "Approve" && principal !== proof.verifier) return false;
   if (
     (action === "Start" || action === "Deliver") &&
-    validParticipant(kv, session, "Approve", now) !== proof.verifier
+    validParticipant(kv, session, "Approve", at) !== proof.verifier
   )
-    return yield* Effect.fail(deny());
+    return false;
   if (
     action === "Deliver" &&
-    validParticipant(kv, session, "Start", now) !== principal
+    validParticipant(kv, session, "Start", at) !== principal
   )
-    return yield* Effect.fail(deny());
-  return { proof, now };
-});
+    return false;
+  return true;
+}
 
 export const checkRollback = Effect.fnUntraced(function* (
   bucket: R2Bucket,
   store: R2Bucket,
   session: Session,
   generation: typeof Target.Type.generation = session.intent.target.generation,
+  writer?: Effect.Effect<void, Response>,
 ) {
   const { plan } = session.intent.target;
+  const admission = writer && {
+    writer,
+    started: yield* Clock.currentTimeMillis,
+  };
   const proof = yield* verifyRetained(
     store,
     plan.release,
     plan.evidence,
     generation,
   ).pipe(Effect.mapError(() => deny(409)));
-  const now = yield* current(bucket, session);
+  const now = yield* current(bucket, session, admission);
   return { proof, now };
 });
 
@@ -349,7 +423,7 @@ export type PolicyUse = {
   readonly grants: readonly RequiredGrant[];
 };
 export function policyUse(
-  { policyVersion }: typeof Authority.Type,
+  { policyVersion }: Pick<typeof Authority.Type, "policyVersion">,
   from: number,
   through = from,
   grants: readonly RequiredGrant[] = [],

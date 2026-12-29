@@ -6,6 +6,9 @@ import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
   HandoverApproval,
+  ReopeningAttempts as Attempts,
+  reopeningAttemptsKey as attemptsKey,
+  reopeningKey as confirmedKey,
   hasExecution,
   decisionWindow,
   sameDecision,
@@ -17,8 +20,8 @@ import { HandoverInstruction } from "./handover.ts";
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
 // then one final record of the approval that R2 shows reopened the pilot.
-const confirmedKey = "handover:reopening";
-const attemptsKey = "handover:reopening-attempts";
+export const hasReopening = (kv: ReadStore) =>
+  kv.get(attemptsKey) !== undefined || kv.get(confirmedKey) !== undefined;
 
 type Approval = typeof HandoverApproval.Type;
 type Pointer = typeof State.Type;
@@ -35,10 +38,6 @@ const PointerText = Schema.fromJsonString(State);
 const encodePointer = Schema.encodeEffect(PointerText);
 const decodePointer = Schema.decodeOption(PointerText, strict);
 const decodeConfirmed = Schema.decodeUnknownEffect(HandoverApproval, strict);
-const Attempts = Schema.Struct({
-  fence: Schema.String,
-  approvals: Schema.Array(HandoverApproval),
-});
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
@@ -172,11 +171,15 @@ export const findReopening = Effect.fnUntraced(function* (
 export const confirmReopening = (
   storage: Pick<DurableObjectStorage, "kv" | "transactionSync">,
   approval: Approval,
+  validNow: () => boolean,
 ) =>
   storage.transactionSync(() => {
     const { kv } = storage;
-    if (kv.get(confirmedKey) === undefined) kv.put(confirmedKey, approval);
+    if (kv.get(confirmedKey) !== undefined) return true;
+    if (!validNow()) return false;
+    kv.put(confirmedKey, approval);
     kv.delete(attemptsKey);
+    return true;
   });
 
 export const reopenPilot = Effect.fnUntraced(function* (
@@ -184,7 +187,7 @@ export const reopenPilot = Effect.fnUntraced(function* (
   bucket: R2Bucket,
   fence: Pilot,
   restored: Pointer,
-  approval: Approval,
+  { approval, validNow }: { approval: Approval; validNow: () => boolean },
 ) {
   const { kv } = storage;
   const body = yield* reopenedText(restored);
@@ -195,6 +198,7 @@ export const reopenPilot = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
   const approvals = attempts?.approvals ?? [];
   const stamp = stampOf(approval);
+  if (!validNow()) return yield* Effect.fail(deny());
   if (!approvals.some((attempt) => stampOf(attempt) === stamp))
     kv.put(
       attemptsKey,
@@ -213,5 +217,6 @@ export const reopenPilot = Effect.fnUntraced(function* (
   });
   // An earlier attempt may have won. Repeating the order reads its stamp.
   if (!saved) return yield* Effect.fail(conflict());
-  confirmReopening(storage, approval);
+  if (!confirmReopening(storage, approval, validNow))
+    return yield* Effect.fail(deny());
 });

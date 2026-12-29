@@ -1,8 +1,9 @@
 import type { DurableObjectState } from "@cloudflare/workers-types";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import {
+  authorityTime,
   authorize,
   checkRelease,
   checkRollback,
@@ -10,37 +11,46 @@ import {
   deny,
   Intent,
   observation,
+  observationWindowMs,
   refreshObservation,
   Report,
   replay,
   type Session,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { approveOrder } from "./handover-approval.ts";
 import { history } from "./history.ts";
-import { rollbackRecovery, started } from "./journal.ts";
+import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
 import {
+  canSeed,
   checkWriter,
-  hasImport,
   handoverReceipt,
   importStatus,
+  importedOperations,
   migrate,
   type TrustedBindings,
 } from "./migration.ts";
 import { platformPreflight } from "./platform.ts";
 import { reconcile } from "./reconcile.ts";
 import { resumeRollback } from "./rollback-recovery.ts";
-import { environmentRequest, servingRequest, statusRequest } from "./view.ts";
+import {
+  environmentRequest,
+  servingRequest,
+  statusRequest,
+  validApplied,
+} from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
 
+const sameTarget = Schema.toEquivalence(Schema.NullOr(Target));
 const samePlan = Schema.toEquivalence(Target.fields.plan);
 const command = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
   session: Session,
   writer: Effect.Effect<void, Response>,
-  state: typeof Environment.definition.state.Type,
+  state: typeof Environment.definition.state.Type | undefined,
 ) {
   const { storage } = ctx;
   const { kv } = storage;
@@ -52,6 +62,7 @@ const command = Effect.fnUntraced(function* (
   const control = bindings.CONTROL;
   if (action === "Deliver") {
     if (
+      !state ||
       !inFlight(state) ||
       state.executor !== principal ||
       rollbackRecovery(kv, execution(state)) !== undefined ||
@@ -61,47 +72,78 @@ const command = Effect.fnUntraced(function* (
       return deny(409);
     // Checking a historical switch is read-only. Revalidate every side effect
     // independently, including a retry after the desired pointer advanced.
-    const recheck = writer.pipe(
-      Effect.andThen(
+    const clock = yield* Clock.Clock;
+    let checked = yield* current(control, session);
+    const recheck = Effect.gen(function* () {
+      yield* writer;
+      const { now } =
         state._tag === "recovering"
-          ? checkRollback(control, bindings.STORE, session)
-          : checkRelease(kv, control, bindings.STORE, session),
-      ),
-      Effect.asVoid,
-    );
-    yield* current(control, session);
+          ? yield* checkRollback(
+              control,
+              bindings.STORE,
+              session,
+              target.generation,
+              writer,
+            )
+          : yield* checkRelease(kv, control, bindings.STORE, session, writer);
+      if (!(checked <= now)) return yield* Effect.fail(deny());
+      checked = now;
+    });
     return yield* deliver(
       storage,
       bindings,
       state,
       { _tag: "Deliver", target: { ...target, generation: state.generation } },
-      { beforeWrite: recheck },
+      {
+        beforeWrite: recheck,
+        // The provider may already serve the exact pending target. No
+        // new dispatch means no dependency on the original archive.
+        beforeAcknowledge: Effect.gen(function* () {
+          checked = yield* current(control, session, {
+            writer,
+            started: checked,
+          });
+        }),
+        acknowledgementTime: () =>
+          authorityTime(session, clock.currentTimeMillisUnsafe(), checked),
+      },
     );
   }
   let now: number;
+  let proofValid: ((at: number) => boolean) | undefined;
   let facts: typeof Change.Encoded.action;
-  if (action === "Rollback") {
-    const plan = rollbackPlan(state);
+  if (action === "Start" || action === "Rollback") {
     const applied = kv.get("applied");
     if (
-      !plan ||
-      !samePlan(plan, target.plan) ||
+      !state ||
       target.generation !== state.generation ||
       kv.get("pending") !== undefined ||
-      !Schema.is(Target)(applied) ||
-      applied.scope !== target.scope ||
-      applied.generation !== state.generation ||
-      (!state.failed &&
-        (applied.plan.release !== state.live ||
-          applied.plan.evidence !== state.liveEvidence)) ||
-      !(yield* confirmed(bindings, applied))
+      !Schema.is(Schema.NullOr(Target))(applied) ||
+      (applied && applied.scope !== target.scope) ||
+      !validApplied(kv, state, applied) ||
+      !(yield* canPrepareDelivery(bindings.STORE, target, applied)) ||
+      !sameTarget((yield* bindings.PROVIDER.read(target.scope)).target, applied)
     )
       return deny(409);
-    const checked = yield* checkRollback(control, bindings.STORE, session);
+  }
+  if (action === "Rollback") {
+    const plan = state && rollbackPlan(state);
+    if (!plan || !samePlan(plan, target.plan)) return deny(409);
+    const checked = yield* checkRollback(
+      control,
+      bindings.STORE,
+      session,
+      target.generation,
+      writer,
+    );
     now = checked.now;
     facts = { _tag: "Rollback", proof: checked.proof, artifactVerified: true };
   } else if (action === "Observe") {
-    if (!inFlight(state) || !(yield* confirmed(bindings, execution(state))))
+    if (
+      !state ||
+      !inFlight(state) ||
+      !(yield* confirmed(bindings, execution(state)))
+    )
       return deny(409);
     const report = yield* observation(kv, control, session);
     now = report.now;
@@ -115,8 +157,15 @@ const command = Effect.fnUntraced(function* (
     now = yield* current(control, session);
     facts = { _tag: "Cancel" };
   } else {
-    const checked = yield* checkRelease(kv, control, bindings.STORE, session);
+    const checked = yield* checkRelease(
+      kv,
+      control,
+      bindings.STORE,
+      session,
+      writer,
+    );
     now = checked.now;
+    proofValid = checked.validAt;
     switch (action) {
       case "Request":
         facts = { _tag: "Request", proof: checked.proof, compatible: true };
@@ -142,10 +191,51 @@ const command = Effect.fnUntraced(function* (
     action: facts,
     allowed: true,
   });
-  return storage.transactionSync(() => {
-    const reply = decide(kv, state, input, authority, now);
-    return replay(kv, session) ?? reply;
-  });
+  const clock = yield* Clock.Clock;
+  // Sample inside SQLite, including after the first seed. Neither command
+  // decoding nor opening the transaction can extend an admission deadline.
+  const submit = (model: typeof Environment.definition.state.Type) => {
+    const at = authorityTime(session, clock.currentTimeMillisUnsafe(), now);
+    if (at === undefined || (proofValid && !proofValid(at))) return deny();
+    if (
+      facts._tag === "Observe" &&
+      (facts.observedAt === undefined ||
+        at - facts.observedAt > observationWindowMs)
+    )
+      return deny(409);
+    return decide(kv, model, input, authority, at);
+  };
+  if (state)
+    return storage.transactionSync(() => {
+      const reply = submit(state);
+      return replay(kv, session) ?? reply;
+    });
+
+  // Even a domain rejection can return HTTP 200. Only a signed journal
+  // receipt permits the first seed to commit alongside its reservation.
+  return yield* Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        if (action !== "Request" || !canSeed(kv, bindings)) return deny(409);
+        const fresh = seed(kv, target.scope, initialState, true);
+        if (!fresh.ok) throw fresh;
+        const initial = kv.get("state");
+        if (
+          !Schema.is(Environment.definition.state)(initial) ||
+          initial.staticScope !== target.scope
+        )
+          throw deny(500);
+        const reply = submit(initial);
+        const receipt = replay(kv, session);
+        if (!receipt?.ok) throw receipt ?? reply;
+        return receipt;
+      }),
+    catch: (error) => (error instanceof Response ? error : deny(503)),
+  }).pipe(
+    // A domain refusal rolls the transaction back but remains a reply.
+    // The environment adapter translates its reason to a conflict.
+    Effect.catchIf((reply) => reply.ok, Effect.succeed),
+  );
 });
 
 const Recovery = Schema.Struct({
@@ -197,12 +287,22 @@ const refresh = Effect.fnUntraced(function* (
     return deny(409);
   yield* checkWriter(kv, bindings, request, target.scope);
   const report = yield* observation(kv, bindings.CONTROL, session);
-  if (
-    report.observedAt !== input.observedAt ||
-    !refreshObservation(kv, session, report)
-  )
-    return deny(409);
-  return Response.json(input, { headers: { "Cache-Control": "no-store" } });
+  if (report.observedAt !== input.observedAt) return deny(409);
+  const clock = yield* Clock.Clock;
+  return ctx.storage.transactionSync(() => {
+    const at = authorityTime(
+      session,
+      clock.currentTimeMillisUnsafe(),
+      report.now,
+    );
+    if (at === undefined) return deny();
+    if (
+      at - report.observedAt > observationWindowMs ||
+      !refreshObservation(kv, session, report)
+    )
+      return deny(409);
+    return Response.json(input, { headers: { "Cache-Control": "no-store" } });
+  });
 });
 
 const recover = Effect.fnUntraced(function* (
@@ -231,7 +331,7 @@ const recover = Effect.fnUntraced(function* (
   }
 });
 
-export const recoveryHoldKey = "recovery:hold";
+export { recoveryHoldKey };
 
 const run = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
@@ -285,32 +385,36 @@ const execute = Effect.fnUntraced(function* (
   const session = yield* authorize(bindings.CONTROL, request, intent);
   const { storage } = ctx;
   const { kv } = storage;
-  if (kv.get("state") === undefined) {
+  const saved = kv.get("state");
+  if (saved === undefined) {
+    // A denied writer, orphaned execution or damaged installation must
+    // leave the environment available for the real handover.
+    if (intent.action !== "Request" || !canSeed(kv, bindings)) return deny(409);
+  } else {
     if (
-      bindings.HANDOVER !== undefined ||
-      hasImport(kv) ||
-      intent.action !== "Request"
+      !Schema.is(Environment.definition.state)(saved) ||
+      saved.staticScope !== scope
     )
-      return deny(409);
-    const fresh = storage.transactionSync(() =>
-      seed(kv, scope, initialState, true),
-    );
-    if (!fresh.ok) return fresh;
-  }
-  const state = kv.get("state");
-  if (
-    !Schema.is(Environment.definition.state)(state) ||
-    state.staticScope !== scope
-  )
-    return deny(500);
-  const prior = replay(kv, session);
-  if (prior) {
-    yield* current(bindings.CONTROL, session);
-    return prior;
+      return deny(500);
+    const prior = replay(kv, session);
+    if (prior) {
+      yield* current(bindings.CONTROL, session);
+      return prior;
+    }
   }
   const writer = checkWriter(kv, bindings, request, scope);
   yield* writer;
-  return yield* command(ctx, bindings, session, writer, state);
+  // Legacy admissions remain replayable and cancellable. Never advance
+  // a reservation into a switch the provider may already have consumed.
+  if (
+    (intent.action === "Request" ||
+      intent.action === "Rollback" ||
+      intent.action === "Approve" ||
+      intent.action === "Start") &&
+    importedOperations(kv, scope)?.has(intent.target.operation) !== false
+  )
+    return deny(409);
+  return yield* command(ctx, bindings, session, writer, saved);
 });
 
 // This private rehearsal binds only the authenticated entrypoint. Clients
@@ -322,18 +426,18 @@ export class TrustedHost {
     this.ctx = ctx;
     this.bindings = bindings;
   }
+  protected signedResponse(request: Request) {
+    return run(this.ctx, this.bindings, request).pipe(
+      Effect.match({
+        onFailure: (error) => (error instanceof Response ? error : deny(503)),
+        onSuccess: (response) => response,
+      }),
+    );
+  }
   fetch(request: Request) {
     if (request.method !== "POST") return deny(405);
     return this.ctx.blockConcurrencyWhile(() =>
-      Effect.runPromise(
-        run(this.ctx, this.bindings, request).pipe(
-          Effect.match({
-            onFailure: (error) =>
-              error instanceof Response ? error : deny(503),
-            onSuccess: (response) => response,
-          }),
-        ),
-      ),
+      Effect.runPromise(this.signedResponse(request)),
     );
   }
 }

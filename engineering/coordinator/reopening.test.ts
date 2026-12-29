@@ -76,6 +76,9 @@ test(
         });
         const fence = yield* readRelease;
 
+        const intact = Object.entries((yield* snapshot).storage).filter(
+          ([key]) => key.startsWith("handover:approval:"),
+        );
         // Both approvals lapse after the SQLite gate and before the R2 write.
         const fault = scope + "/approval-fault";
         const interrupt = Effect.fnUntraced(function* (named: typeof parties) {
@@ -107,7 +110,15 @@ test(
         expect(damaged.status).toBe(409);
         expect(yield* Effect.promise(() => damaged.text())).toBe("");
 
-        // The first order finishes. Each write keeps the approval it used.
+        // A later renewal cannot repair the deliberately corrupted history.
+        yield* stage(restore);
+        expect((yield* approve(closing.pin)).status).toBe(409);
+        // Resume from the intact committed decision in this synthetic fixture.
+        yield* site.loadSnapshot({
+          ...failed.after.storage,
+          ...Object.fromEntries(intact),
+          [approvalKey(closed.digest)]: closed,
+        });
         expect(yield* site.run(restore, reopened)).toBe(closing.pin);
         expect((yield* readRelease).text).toBe(site.bytes + "\n");
         const done = yield* snapshot;
@@ -214,6 +225,15 @@ test.each(["same order", "backup order"])(
         const reopened = { epoch: 3, writer: "pilot", pointer: site.first };
         const written = yield* site.readRelease;
         expect(written.text).toBe(site.bytes + "\n");
+        // A visible stamp proves the switch, but cannot authorise the caller.
+        const before = yield* site.snapshot;
+        yield* site.put(scope + "/fixture-time", {
+          phase: "commit",
+          at: site.candidate.active.receipt.expires,
+        });
+        expect((yield* site.submit(operator, pin)).status).toBe(403);
+        yield* host.restart;
+        expect(yield* site.snapshot).toEqual(before);
         // Each repeat has a newer approval than the write that landed.
         if (next === "backup order") {
           yield* site.run(restorePaused, reopened, covered);

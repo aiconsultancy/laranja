@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
+import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import {
   activate,
   activateSite,
@@ -16,12 +17,14 @@ import {
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
+import { Target } from "./delivery.ts";
+import { Environment } from "./environment.ts";
 import { committedApprovals, validDecision } from "./handover-approval.ts";
 import { transitionReceipts, type InspectionStore } from "./handover.ts";
+import { JournalEntry } from "./journal.ts";
 import { sha256 } from "./proof.ts";
 import { reopeningRecord } from "./reopening.ts";
 import {
-  access,
   agent,
   human as operator,
   observer,
@@ -793,23 +796,76 @@ test(
   30_000,
 );
 
+// Recreate the pre-guard history from signed direct decisions. Change the
+// label throughout the coordinator journal, keeping the pilot records intact.
+const legacyCollision = Effect.fnUntraced(function* (site: Site) {
+  const { storage } = yield* site.snapshot;
+  const state = yield* Schema.decodeUnknownEffect(Environment.definition.state)(
+    storage["state"],
+  );
+  if (state._tag === "idle") return yield* Effect.die("Missing reservation");
+  const { operation } = site.applied;
+  const result: Record<string, unknown> = {
+    ...storage,
+    state: { ...state, operation },
+  };
+  for (const [index, prefix] of ["admit:", "Approve:", "Start:"].entries()) {
+    const key = prefix + state.operation;
+    if (storage[key] === undefined) break;
+    const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(storage[key]);
+    result[key] = undefined;
+    result["order:" + (index + 1)] = prefix + operation;
+    result[prefix + operation] = {
+      ...entry,
+      input: { ...entry.input, operation },
+      receipt: { ...entry.receipt, operation },
+    };
+  }
+  return result;
+});
+
 test(
   "a whole idle snapshot cannot conceal Start under the imported operation label",
   () =>
-    drill((site, host, keys) =>
+    drill((site, host) =>
       Effect.gen(function* () {
-        const { active, send } = yield* activateSite(site, host);
-        const { target } = yield* access(
-          host,
-          keys,
-          site.state.generation,
-          site.applied.operation,
-        );
+        const { active, live, send } = yield* activateSite(site, host);
+        const target = {
+          ...site.candidate.target,
+          operation: site.applied.operation,
+        };
+        const post = (who: string, action: string) =>
+          site.candidate.post(who, { action, target }, scope, "3");
         const idle = (yield* site.snapshot).storage["state"];
-        yield* send(agent, "Request", target);
-        yield* send(reviewer, "Approve", target);
-        yield* send(runner, "Start", target);
-        const { storage } = yield* site.snapshot;
+        yield* send(operator, "Request");
+        const reserved = yield* legacyCollision(site);
+        yield* send(reviewer, "Approve");
+        const approved = yield* legacyCollision(site);
+        yield* send(runner, "Start");
+        const storage = yield* legacyCollision(site);
+        for (const [prior, who, action] of [
+          [reserved, reviewer, "Approve"],
+          [approved, runner, "Start"],
+        ] as const) {
+          yield* site.loadSnapshot(prior);
+          yield* send(operator, "Request", target);
+          if (action === "Start") yield* send(reviewer, "Approve", target);
+          const initial = yield* site.snapshot;
+          const response = yield* post(who, action);
+          expect(response.status).toBe(409);
+          expect(yield* site.snapshot).toEqual(initial);
+          const cancelled = yield* send(operator, "Cancel", target);
+          expect(
+            yield* Effect.promise<unknown>(() => cancelled.json()),
+          ).toEqual({
+            result: "cancelled",
+            actor: operator,
+            delegator: null,
+            operation: target.operation,
+            generation: target.generation,
+          });
+          expect((yield* site.snapshot).storage["state"]).toEqual(idle);
+        }
         expect(storage["Start:" + target.operation]).toBeDefined();
         yield* site.loadSnapshot({ ...storage, state: idle });
         const before = yield* site.snapshot;
@@ -824,8 +880,117 @@ test(
         });
         expect((yield* site.readReceipt(operator, active)).status).toBe(409);
         yield* site.loadSnapshot(storage);
+        yield* send(runner, "Start", target);
+        const delivery = yield* post(runner, "Deliver");
+        expect(delivery.status).toBe(409);
+        const pending = yield* site.snapshot;
+        expect(pending.storage["pending"]).toEqual({
+          ...live,
+          operation: target.operation,
+        });
+        expect(pending.provider).toMatchObject({
+          attempts: 3,
+          switches: 2,
+          target: site.applied,
+        });
+        expect(
+          (yield* site.candidate.recovery(
+            operator,
+            "Reconcile",
+            { ...live, operation: target.operation },
+            "3",
+          )).status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(pending);
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+
+        yield* site.loadSnapshot(reserved);
+        const { policy } = site.staffed;
+        yield* site.configure({
+          ...site.staffed,
+          policy: {
+            ...policy,
+            changeScope: { organizationId: "example", projectId: "app" },
+            grants: policy.grants.map((grant) =>
+              grant.team === "build"
+                ? { ...grant, production: "Viewer" }
+                : grant,
+            ),
+          },
+        });
+        const read = Effect.fnUntraced(function* (who: string) {
+          const { post } = site.candidate;
+          const response = yield* post(who, {}, scope, "3", "/_environment");
+          expect(response.status).toBe(200);
+          return yield* Schema.decodeUnknownEffect(EnvironmentView)(
+            yield* Effect.promise<unknown>(() => response.json()),
+          );
+        });
+        const view = yield* read(reviewer);
+        expect(view.actions).toEqual([]);
+        expect(view.blockers.join(" ")).toContain("labels");
+        const available = yield* read(operator);
+        expect(available.actions.map(({ action }) => action)).toEqual([
+          "Cancel",
+        ]);
+        expect(available.blockers).toEqual(view.blockers);
+        yield* site.loadSnapshot(storage);
+        const inFlight = yield* read(operator);
+        expect(inFlight.blockers).toEqual(view.blockers);
       }),
     ),
   30000,
+);
+
+test(
+  "a legacy Rollback keeps its dispatch evidence when ResumeRollback hits the pilot label",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { live, send } = yield* activateSite(site, host);
+        const plan = site.earlier.plan;
+        if (!plan.evidence)
+          return yield* Effect.die("Missing retained evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...site.candidate.target,
+          plan: { ...plan, id: plan.evidence },
+        });
+        yield* send(operator, "Rollback", rollback);
+        yield* site.loadSnapshot(yield* legacyCollision(site));
+        const prior = { ...rollback, operation: site.applied.operation };
+        yield* send(operator, "Rollback", prior);
+        const target = { ...prior, generation: live.generation };
+        yield* site.configure({
+          ...site.staffed,
+          revoked: [operator],
+          rollbackRecovery: {
+            target,
+            successor: requester,
+            expires: (yield* Clock.currentTimeMillis) + 60_000,
+          },
+        });
+        const resume = site.candidate.recovery(
+          requester,
+          "ResumeRollback",
+          target,
+          "3",
+        );
+        expect((yield* resume).status).toBe(409);
+        const pending = yield* site.snapshot;
+        expect(pending.storage["pending"]).toEqual(target);
+        expect(pending.provider).toMatchObject({
+          attempts: 3,
+          switches: 2,
+          target: site.applied,
+        });
+        yield* host.restart;
+        expect((yield* resume).status).toBe(409);
+        expect(
+          (yield* site.candidate.recovery(requester, "Reconcile", target, "3"))
+            .status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(pending);
+      }),
+    ),
+  30_000,
 );
