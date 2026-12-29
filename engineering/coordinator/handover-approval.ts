@@ -792,11 +792,7 @@ export function attemptOrder(
 // A later applied generation must have settled before closing the gate.
 // Use the same signed report, refresh and acknowledgement bounds as
 // inspection, without requiring legacy Pause or Activate approvals.
-export function restoreAfter(
-  kv: ReadStore,
-  target: typeof Target.Type,
-  now: number,
-) {
+function settlement(kv: ReadStore, target: typeof Target.Type, now: number) {
   const source = kv.get("migration:source");
   const since = kv.get("appliedAt");
   if (
@@ -810,21 +806,23 @@ export function restoreAfter(
       since === undefined &&
       kv.get(reconcileKey(target)) === undefined &&
       unobserved(kv, target)
-      ? 0
+      ? { restoreAfter: 0, after: [], refresh: undefined }
       : undefined;
   if (!Schema.is(Schema.Natural)(since) || since > now) return;
   const acknowledged = reconciliation(kv, target, since, now);
-  return (
-    acknowledged &&
-    observationTimes(kv, target, since, acknowledged, now)?.restoreAfter
-  );
+  return acknowledged && observationTimes(kv, target, since, acknowledged, now);
 }
 
-function reopeningSequence(kv: ReadStore, closing: Approval, now: number) {
+export function reopeningSequence(
+  kv: ReadStore,
+  closing: Approval,
+  now: number,
+) {
   const window = decisionWindow(kv, closing, now, closing);
-  const since = restoreAfter(kv, closing.order.target, now);
-  if (!window || since === undefined) return;
-  const earliest = Math.max(closing.approvedAt, since);
+  const settled = settlement(kv, closing.order.target, now);
+  if (!window || !settled) return;
+  const { after, refresh, restoreAfter } = settled;
+  const earliest = Math.max(closing.approvedAt, restoreAfter);
   if (earliest > window.through) return;
   const ordered = attemptOrder(kv, closing, earliest);
   const decisions: Decision[] = [window];
@@ -845,7 +843,7 @@ function reopeningSequence(kv: ReadStore, closing: Approval, now: number) {
     valid(session: PolicySnapshot) {
       return orderedPolicies(
         {
-          prefix: [],
+          prefix: refresh ? [...after, refresh] : after,
           windows: [],
           suffix: [...uses, policyUse(session.authority, now)],
         },
@@ -914,7 +912,13 @@ function retainedDecisions(
       (!latest || !validDecision(latest, now) || !follows(last, latest))
     )
       return;
-    if (id === digest) selected = { latest, prior: latest ?? last };
+    if (id === digest) {
+      const matching =
+        latest?.digest === id && sameOrder(latest.order, order)
+          ? latest
+          : undefined;
+      selected = { latest: matching, prior: matching ?? last };
+    }
   }
   return selected;
 }

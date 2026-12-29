@@ -221,7 +221,7 @@ test(
   30000,
 );
 
-test.each(["JWT", "grant"])(
+test.each(["JWT", "grant", "policy"])(
   "the Restore closing %s must cover the final observation before a backup can reopen",
   (boundary) =>
     drill((site, host) =>
@@ -267,14 +267,16 @@ test.each(["JWT", "grant"])(
         );
         const expired = {
           ...saved,
-          approvedAt: observedAt - 1,
+          approvedAt: boundary === "policy" ? saved.approvedAt : observedAt - 1,
           authority:
-            boundary === "grant"
-              ? {
-                  ...saved.authority,
-                  policyVersion: current.authority.policyVersion,
-                }
-              : { ...saved.authority, expires: observedAt },
+            boundary === "policy"
+              ? { ...saved.authority, policyVersion: "changed" }
+              : boundary === "grant"
+                ? {
+                    ...saved.authority,
+                    policyVersion: current.authority.policyVersion,
+                  }
+                : { ...saved.authority, expires: observedAt },
         };
         const intact = { ...storage };
         delete intact[reopeningAttemptsKey];
@@ -292,6 +294,44 @@ test.each(["JWT", "grant"])(
         expect(yield* site.snapshot).toEqual(before);
         yield* site.loadSnapshot(intact);
         expect((yield* site.submit(operator, other)).status).toBe(200);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "an unused mismatched approval can be replaced without admitting the wrong order",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const pin = yield* site.stage(restorePaused);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        const other = yield* site.stage(restorePaused, covered);
+        expect((yield* site.approve(other, backup)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const key = "handover:approval:" + pin;
+        const original = yield* decodeRecord(storage[key]);
+        const alternate = yield* decodeRecord(
+          storage["handover:approval:" + other],
+        );
+        yield* site.stage(restorePaused);
+        for (const damaged of [
+          alternate,
+          { ...alternate, digest: original.digest },
+        ]) {
+          yield* site.loadSnapshot({ ...storage, [key]: damaged });
+          yield* host.restart;
+          expect((yield* site.submit(operator, pin)).status).toBe(403);
+          expect((yield* site.approve(pin)).status).toBe(200);
+          const replacement = yield* decodeRecord(
+            (yield* site.snapshot).storage[key],
+          );
+          expect(replacement.order).toEqual(original.order);
+          expect(replacement.digest).toBe(original.digest);
+        }
+        expect((yield* site.submit(operator, pin)).status).toBe(200);
       }),
     ),
   30000,

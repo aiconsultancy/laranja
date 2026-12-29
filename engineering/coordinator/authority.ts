@@ -795,10 +795,17 @@ export function observationTimes(
     Math.max(settledAfter, latest.observedAt) >= latest.authority.expires
   )
     return;
+  const observation = ({ authority, observedAt }: typeof first) =>
+    policyUse(
+      authority,
+      Math.max(observedAt, settledAfter),
+      Math.min(observedAt + observationWindowMs, authority.expires - 1),
+      [{ action: "Observe", principal: first.observer, target }],
+    );
   return {
     first,
-    latest,
-    settledAfter,
+    after: [...reconciled.steps, observation(first)],
+    refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
   };
 }
@@ -870,23 +877,16 @@ export function journalChronology(
       original,
     );
     if (!admission) return false;
-    const observation = ({ authority, observedAt }: typeof first) =>
-      policyUse(
-        authority,
-        Math.max(observedAt, times.settledAfter),
-        Math.min(observedAt + observationWindowMs, authority.expires - 1),
-        [{ action: "Observe", principal: first.observer, target }],
-      );
     windows.push({
       cancellations,
       refresh,
       admission: admission.steps,
       dispatched: true,
       through,
-      after: [...reconciled.steps, observation(first)],
+      after: times.after,
     });
     cancellations = [];
-    refresh = first === times.latest ? undefined : observation(times.latest);
+    refresh = times.refresh;
     restoreAfter = times.restoreAfter;
     return true;
   }

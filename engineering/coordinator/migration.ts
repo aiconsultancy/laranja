@@ -22,7 +22,7 @@ import {
   sameDecision,
   sameOrder,
   recordExecution,
-  restoreAfter,
+  reopeningSequence,
   orderedPolicies,
   decisionUse,
   type Decision,
@@ -967,7 +967,8 @@ export const migrate = Effect.fnUntraced(function* (
   const response = storage.transactionSync(() => {
     if (
       instruction._tag === "Restore" &&
-      restoreAfter(kv, target, now) === undefined
+      before.epoch === instruction.epoch &&
+      !reopeningSequence(kv, approval, now)?.valid(session)
     )
       return conflict();
     const latest = idlePointer(kv, scope);
