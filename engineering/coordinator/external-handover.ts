@@ -220,9 +220,11 @@ function key(report: Report) {
 
 const authorize = Effect.fnUntraced(function* (host: Host, request: Request) {
   if (request.method !== "POST") return yield* denied();
-  const destination = target(host.destination);
-  const snapshot = yield* Effect.try({
-    try: () => decode(host.current()),
+  const { destination, snapshot } = yield* Effect.try({
+    try: () => ({
+      destination: target(host.destination),
+      snapshot: decode(host.current()),
+    }),
     catch: unavailable,
   });
   if (

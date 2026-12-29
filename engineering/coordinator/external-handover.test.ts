@@ -846,3 +846,57 @@ test("archive refuses oversized storage failures and destination changes while w
     expect((yield* Effect.flip(accept(report, moved))).reason).toBe("denied");
     expect(store.kv.list({ prefix: "external-run:", limit: 1 })).toEqual([]);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("exactly two MiB round trip in SQLite but one additional decoded byte is refused", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { accept, load, store, report, host } = yield* fixture(db);
+    const html = Buffer.alloc(1048576, 97);
+    for (const n of [1048577, 1048576]) {
+      const css = Buffer.alloc(n, 98);
+      const submission = { ...report, artifactDigest: bundleDigest(html, css) };
+      const expected = {
+        html: html.toString("base64"),
+        css: css.toString("base64"),
+      };
+      const current = { ...host, completed: () => Effect.succeed(submission) };
+      const attempt = accept(submission, current, expected);
+      if (n > 1048576) {
+        expect((yield* Effect.flip(attempt)).reason).toBe("mismatch");
+        expect(store.writes()).toBe(0);
+      } else {
+        yield* attempt;
+        expect((yield* load(current)).bundle).toEqual(expected);
+        expect(store.writes()).toBe(1);
+      }
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an unavailable destination fails both paths and provider argument mutation stays isolated", () =>
+  Effect.gen(function* () {
+    using db = new Database();
+    const { accept, load, store, report, host } = yield* fixture(db);
+    const outage = {
+      ...host,
+      get destination(): never {
+        throw new Error("offline");
+      },
+    };
+    for (const task of [
+      Effect.flip(accept(report, outage)),
+      Effect.flip(load(outage)),
+    ])
+      expect((yield* task).reason).toBe("unavailable");
+    expect(store.writes()).toBe(0);
+    const server: Parameters<typeof acceptExternal>[1] = {
+      ...host,
+      completed(binding) {
+        Object.assign(binding.inputs.pin, { candidateId: "foreign" });
+        return host.completed();
+      },
+    };
+    yield* accept(report, server);
+    expect((yield* load(server)).report).toEqual(
+      yield* Schema.decodeEffect(ExternalReport)(report),
+    );
+  }).pipe(Effect.scoped, Effect.runPromise));
