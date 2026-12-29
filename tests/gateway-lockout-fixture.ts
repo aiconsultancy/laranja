@@ -1,8 +1,17 @@
+import { expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { ConfigProvider, Effect, Schema } from "effect";
+import {
+  Cause,
+  ConfigProvider,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Schema,
+} from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { publish, sha } from "../src/hosts/build.ts";
@@ -258,3 +267,34 @@ export function gatewayProvider({
       ),
   };
 }
+
+// Wait for the provider to commit before interrupting the CLI. Its HTTP
+// request never gets a reply, and the provider retains the new deployment.
+export const lostRollbackReply = Effect.gen(function* () {
+  const committed = yield* Deferred.make<AbortSignal>();
+  const afterCommit = (signal: AbortSignal) =>
+    new Promise<Response>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      Deferred.doneUnsafe(committed, Effect.succeed(signal));
+    });
+  const interrupt = Effect.fnUntraced(function* (
+    rollback: ReturnType<ReturnType<typeof gatewayProvider>["run"]>,
+  ) {
+    const attempt = yield* Effect.forkChild(rollback);
+    const signal = yield* Effect.raceFirst(
+      Deferred.await(committed),
+      Fiber.join(attempt).pipe(
+        Effect.andThen(Effect.die("rollback returned before disconnection")),
+      ),
+    );
+    yield* Fiber.interrupt(attempt);
+    const exit = yield* Fiber.await(attempt);
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(
+      true,
+    );
+    expect(signal.aborted).toBe(true);
+  });
+  return { afterCommit, interrupt };
+});

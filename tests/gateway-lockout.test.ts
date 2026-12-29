@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { basename } from "node:path";
 
-import { Cause, Clock, Deferred, Effect, Exit, Fiber, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import { SwitchReceipt } from "../src/hosts/gateway-update-history.ts";
-import { Version } from "../src/hosts/gateway-version.ts";
+import { gatewayVersionHeader, Version } from "../src/hosts/gateway-version.ts";
 import { projectLockoutIncident } from "../tools/lockout-incident.ts";
 import {
   approve,
@@ -16,6 +16,7 @@ import {
   expectedMutation,
   expectedReceipt,
   gatewayProvider,
+  lostRollbackReply,
   operatorDirectory,
   promotionHistory,
   retained,
@@ -24,6 +25,7 @@ import {
 import {
   lockoutTarget,
   observeOwner,
+  readOwner,
   runLockoutProbe,
   runLockoutReport,
 } from "./lockout-probe-fixture.ts";
@@ -35,6 +37,25 @@ const receipt = Schema.decodeUnknownEffect(
 const switchReceipt = Schema.decodeUnknownEffect(SwitchReceipt);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const servedVersionOf = Schema.decodeUnknownEffect(Version);
+
+test("owner identity and version in an unsuccessful or partial response cannot establish access", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const status of [201, 206, 302, 404, 429, 500, 503]) {
+        const response = Response.json(
+          { principal: lockoutTarget.owner, read: true },
+          {
+            status,
+            headers: { [gatewayVersionHeader]: retained.version },
+          },
+        );
+        expect(yield* Effect.flip(readOwner(response))).toBe(
+          "owner-response-unconfirmed",
+        );
+        expect(response.bodyUsed).toBe(false);
+      }
+    }),
+  ));
 
 test("keeps one lockout incident through an interrupted rollback and fresh owner sign-in", () =>
   Effect.gen(function* () {
@@ -57,18 +78,8 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
     };
     const priorOwnerObservation = yield* observeOwner(retained.version);
     yield* TestClock.adjust("1 second");
-    const committed = yield* Deferred.make<AbortSignal>();
-    const provider = gatewayProvider({
-      afterCommit: (signal) => {
-        Deferred.doneUnsafe(committed, Effect.succeed(signal));
-        // Traffic has already moved. The operator connection has no reply.
-        return new Promise<Response>((_, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason), {
-            once: true,
-          });
-        });
-      },
-    });
+    const lost = yield* lostRollbackReply;
+    const provider = gatewayProvider({ afterCommit: lost.afterCommit });
     const promotedVersion = yield* servedVersionOf(provider.activeVersion());
     const promotedProbe = {
       expected: candidate,
@@ -133,21 +144,9 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
     expect(reported.failure).toEqual(failed);
 
     yield* TestClock.adjust("1 second");
-    const attempt = yield* Effect.forkChild(
+    yield* lost.interrupt(
       provider.run("rollback-self", directory, promotion.deployment),
     );
-    const replySignal = yield* Effect.raceFirst(
-      Deferred.await(committed),
-      Fiber.join(attempt).pipe(
-        Effect.andThen(Effect.die("rollback returned before disconnection")),
-      ),
-    );
-    yield* Fiber.interrupt(attempt);
-    const interrupted = yield* Fiber.await(attempt);
-    expect(
-      Exit.isFailure(interrupted) && Cause.hasInterruptsOnly(interrupted.cause),
-    ).toBe(true);
-    expect(replySignal.aborted).toBe(true);
     expect(provider.activeVersion()).toBe(expectedReceipt.version);
     const files = readdirSync(directory).sort();
 
