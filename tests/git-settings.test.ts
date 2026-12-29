@@ -246,6 +246,8 @@ test("the approval event must match the exact Change stream and candidate even f
         { pin: sibling.pin, review: { ...review, candidates: [row, swapped] } },
         { pin: { ...pin, specification: sibling.pin.specification } },
         { approvalSequence: accepted.approvalSequence + 1 },
+        { sequenceAtMove: accepted.approvalSequence - 1 },
+        { sequenceAtMove: review.sequence + 1 },
         { review: { ...review, history: [] } },
         { review: { ...review, candidates: [row, row] } },
         ...[

@@ -238,7 +238,16 @@ const reserve = Effect.fnUntraced(function* (
     snapshot: structuredClone(current),
     archived: structuredClone(initial),
   };
-  return { env, values, scopeKey, owns, ledger, operator, attempts: 0 };
+  return {
+    env,
+    values,
+    scopeKey,
+    owns,
+    ledger,
+    operator,
+    attempts: 0,
+    currentJournal: storage.currentJournal,
+  };
 });
 type Project = Effect.Success<ReturnType<typeof reserve>>;
 const readArchive = Schema.decodeUnknownOption(GitSettingsArchive, strict);
@@ -537,6 +546,7 @@ const submitPatch = Effect.fnUntraced(function* (
   const journalMatches = (view: typeof Comparison.Type) => {
     const bytes = values.get(key);
     return (
+      project.currentJournal(key) &&
       view.streamId === pending.streamId &&
       bytes !== undefined &&
       changeReviewDigest(originPolicy, bytes) === view.review
@@ -780,8 +790,10 @@ const submitPatch = Effect.fnUntraced(function* (
     const review = yield* coordinateSettingsChange(env.STORE, actor, {
       changeId: pin.changeId,
     });
+    const now = yield* Clock.currentTimeMillis;
     const snapshot = load(project);
     if (
+      !actor.sessionActiveAt(now) ||
       project.ledger !== prior ||
       !owns() ||
       !journalMatches(review) ||

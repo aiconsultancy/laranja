@@ -82,6 +82,11 @@ function fixture(
     values.set(key, marker);
     return true;
   };
+  // Keep the latest contiguous settings journal independently. A restored
+  // local map can keep taking writes on a fork, but cannot advance custody.
+  const journals = new Map<string, string>();
+  const currentJournal = (key: string) =>
+    journals.has(key) && journals.get(key) === values.get(key);
   let releaseUploaded: Date | undefined;
   const STORE: Store = {
     async head(key) {
@@ -111,6 +116,8 @@ function fixture(
           : !("etagMatches" in onlyIf) || sha(old) !== onlyIf.etagMatches
       )
         return null;
+      if (key.startsWith("settings-changes/") && journals.get(key) === old)
+        journals.set(key, value);
       values.set(key, value);
       if (key === "release") releaseUploaded = releaseClock?.();
       return {};
@@ -205,6 +212,15 @@ function fixture(
       },
     };
   };
-  return { env, values, reserveKey, call, send, stage, verified };
+  return {
+    env,
+    values,
+    reserveKey,
+    currentJournal,
+    call,
+    send,
+    stage,
+    verified,
+  };
 }
 export { fixture, sign, issuer, audience, owner, worker, policy };

@@ -10,6 +10,7 @@ import {
   settingsArchive,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
+import { SyncChange } from "../src/hosts/hosted-change.ts";
 import {
   access,
   firstMove,
@@ -190,6 +191,98 @@ test("a consistent local pair ahead of operator history stops planning", () =>
     expect(project.history()).toEqual(before);
   }).pipe(Effect.runPromise));
 
+// A restored coordinator can keep accepting reports on its own branch.
+// Exercise its writes directly, without trusted operator cleanup.
+const report = Effect.fnUntraced(function* (
+  store: ReturnType<typeof fixture>["env"]["STORE"],
+  sync: typeof SyncChange.Type,
+  expected: typeof SyncChange.Type.expected,
+  generation: number,
+  available: boolean = true,
+) {
+  const reporter = yield* signed(yield* Effect.promise(() => sign("reporter")));
+  return yield* coordinateSettingsChange(
+    store,
+    reporter,
+    yield* Schema.decodeEffect(SyncChange)({
+      ...sync,
+      expected,
+      change: {
+        ...sync.change,
+        candidates: sync.change.candidates.map((row, i) =>
+          i === 1 ? { ...row, generation, available } : row,
+        ),
+      },
+    }),
+  );
+});
+
+test.each(["same generation", "advanced generation", "early decision"])(
+  "refuse a fork with the original approval and %s",
+  (fault) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const { values, env } = project.storage;
+      const entry = [...values].find(([name]) =>
+        name.startsWith("settings-changes/"),
+      );
+      const other = first.incoming.review.candidates[1];
+      if (!entry || !other) return yield* Effect.die("Missing alternative");
+      yield* first.retireOther;
+      const saved = yield* first.refresh(access);
+      const before = project.history();
+      const reporter = yield* signed(
+        yield* Effect.promise(() => sign("reporter")),
+      );
+      values.set(...entry);
+      let view = first.incoming.review;
+      if (fault === "early decision") {
+        view = yield* coordinateSettingsChange(env.STORE, reporter, {
+          ...first.decision,
+          expected: view.sequence,
+          review: view.review,
+          candidateId: other.pin.candidateId,
+        });
+        expect(view.history?.at(-1)?.sequence).toBe(
+          saved.incoming.review.sequence,
+        );
+        view = yield* report(env.STORE, first.sync, view.sequence, 2, false);
+      } else {
+        view = yield* report(env.STORE, first.sync, view.sequence, 2);
+        if (fault === "advanced generation") {
+          view = yield* report(env.STORE, first.sync, view.sequence, 3);
+        } else {
+          const { sync } = first;
+          view = yield* coordinateSettingsChange(
+            env.STORE,
+            reporter,
+            yield* Schema.decodeEffect(SyncChange)({
+              ...sync,
+              expected: view.sequence,
+              change: {
+                ...sync.change,
+                candidates: sync.change.candidates.map((row) => ({
+                  ...row,
+                  generation: 2,
+                })),
+              },
+            }),
+          );
+        }
+        expect(view.history).toEqual(saved.incoming.review.history);
+        expect(view.candidates[1]?.available).toBe(true);
+      }
+      expect(view.sequence).toBeGreaterThan(saved.incoming.review.sequence);
+      expect(view.history?.[0]).toEqual(first.incoming.review.history?.[0]);
+      expect(saved.incoming.review.candidates[1]?.available).toBe(false);
+      expect((yield* Effect.result(first.refresh(access)))._tag).toBe(
+        "Failure",
+      );
+      expect(project.history()).toEqual(before);
+    }).pipe(Effect.runPromise),
+);
+
 test("a forked journal cannot backfill a revoked approval after the protected move", () =>
   Effect.gen(function* () {
     const project = yield* openProject();
@@ -219,7 +312,14 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
     );
     expect(replacement.sequence).toBe(first.incoming.approvalSequence);
     expect(replacement.candidates[0].approval?.by).toBe(reporter.principal);
-    const { review } = yield* first.retireOther;
+    const review = yield* report(
+      env.STORE,
+      first.sync,
+      replacement.sequence,
+      2,
+      false,
+    );
+    expect((yield* Effect.result(first.retireOther))._tag).toBe("Failure");
     expect(review.sequence).toBeGreaterThan(first.incoming.sequenceAtMove);
     const refresh = yield* Effect.result(first.refresh(revoked));
     expect(refresh._tag).toBe("Failure");
@@ -276,16 +376,16 @@ test.each(["replaced", "lost"])(
       Object.assign(approval, { by: reporter.principal });
       expect(project.history()).toEqual(before);
       values.set(...entry);
-      if (damage === "replaced")
-        yield* coordinateSettingsChange(
-          env.STORE,
-          reporter,
-          approveAlternative,
-        );
-      else yield* first.retireOther;
-      const { review } = yield* damage === "replaced"
-        ? first.retireOther
-        : first.cleanup;
+      const fork = yield* damage === "replaced"
+        ? coordinateSettingsChange(env.STORE, reporter, approveAlternative)
+        : report(env.STORE, first.sync, first.incoming.review.sequence, 2);
+      const review = yield* report(
+        env.STORE,
+        first.sync,
+        fork.sequence,
+        3,
+        false,
+      );
       expect(review.history?.length).toBe(damage === "replaced" ? 2 : 1);
       expect(review.sequence).toBeGreaterThan(saved.incoming.review.sequence);
       expect(review.history?.[0]).toEqual(first.incoming.review.history?.[0]);
