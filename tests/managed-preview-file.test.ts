@@ -1,0 +1,393 @@
+import { expect, test } from "bun:test";
+import { deepStrictEqual } from "node:assert";
+
+import { type Brand, Effect, Schema } from "effect";
+
+import {
+  exportManagedPreview,
+  importManagedPreview,
+  ManagedPreviewFile,
+  ManagedPreviewReservationPin,
+} from "../src/hosts/managed-preview-file.ts";
+import {
+  type ManagedPreviewCatalog,
+  planManagedPreview,
+} from "../src/hosts/managed-preview.ts";
+import { pin } from "./inputs-fixture.ts";
+import { setup } from "./managed-fixture.ts";
+
+type Has<K extends string, V extends Brand.Brand<K>> = V;
+type Binding = (typeof ManagedPreviewFile.Type.bindings)[number];
+type Retained = Parameters<typeof importManagedPreview>[3];
+type PinOnly<T extends Retained> = T;
+export type Contract = [
+  Has<"ManagedPreviewReservationPin", Retained>,
+  // @ts-expect-error The input file cannot supply the reserved pin.
+  PinOnly<typeof ManagedPreviewFile.Type.fingerprint>,
+  Has<"ManagedPreviewFingerprint", typeof ManagedPreviewFile.Type.fingerprint>,
+  Has<"ManagedPreviewVariable", Binding["variable"]>,
+  Has<"ManagedPreviewAlias", Binding["alias"]>,
+];
+
+const reserved = {
+  operation: "preview-1",
+  origin: "https://preview.example.org",
+};
+const target = {
+  ...reserved,
+  installationId: setup.installationId,
+  serviceId: setup.serviceId,
+  environment: "preview",
+  pin,
+} as const;
+const first = "ref-" + "1".repeat(32);
+const other = "ref-" + "2".repeat(32);
+const variable = "SESSION_KEY";
+const binding = {
+  variable,
+  defaultAlias: first,
+  allowed: [
+    { alias: first, enabled: true },
+    { alias: other, enabled: true },
+  ],
+};
+const catalog = {
+  target,
+  domain: "ready",
+  tls: "ready",
+  bindings: [binding],
+} satisfies typeof ManagedPreviewCatalog.Encoded;
+const choice = { variable, alias: other };
+const overrides = { target, bindings: [choice] };
+
+test("only effective aliases round trip and the planner still checks readiness", () =>
+  Effect.gen(function* () {
+    const extra = {
+      variable: "QUEUE_TOKEN",
+      defaultAlias: first,
+      allowed: [{ alias: first, enabled: true }],
+    };
+    const trusted = { ...catalog, bindings: [binding, extra] };
+    const { manifest, fingerprint } = yield* exportManagedPreview(
+      setup,
+      reserved,
+      trusted,
+      overrides,
+    );
+    const bindings = [choice, { variable: extra.variable, alias: first }];
+    const file = Schema.fromJsonString(ManagedPreviewFile);
+    const decoded = yield* Schema.decodeEffect(file)(manifest);
+    deepStrictEqual(decoded, { version: 1, fingerprint, bindings });
+    expect(yield* Schema.encodeEffect(file)(decoded)).toBe(manifest);
+    for (const observed of [
+      trusted,
+      { ...trusted, domain: "pending" },
+      { ...trusted, tls: "failed" },
+    ]) {
+      deepStrictEqual(
+        yield* importManagedPreview(
+          setup,
+          reserved,
+          observed,
+          fingerprint,
+          manifest,
+        ),
+        yield* planManagedPreview(setup, reserved, observed, {
+          target,
+          bindings,
+        }),
+      );
+    }
+    const blocked = { ...setup, catalog: { ...setup.catalog, images: [] } };
+    expect(
+      yield* importManagedPreview(
+        blocked,
+        reserved,
+        trusted,
+        fingerprint,
+        manifest,
+      ),
+    ).toMatchObject({ status: "review", recipeIssues: ["runner-image"] });
+  }).pipe(Effect.runPromise));
+
+test("an independently retained selection rejects even another allowed choice on the same operation", () =>
+  Effect.gen(function* () {
+    const initial = yield* exportManagedPreview(setup, reserved, catalog);
+    const changed = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      overrides,
+    );
+    for (const file of [
+      changed.manifest,
+      initial.manifest.replace(first, other),
+    ])
+      expect(
+        (yield* Effect.flip(
+          importManagedPreview(
+            setup,
+            reserved,
+            catalog,
+            initial.fingerprint,
+            file,
+          ),
+        )).phase,
+      ).toBe("mismatch");
+    const next = { ...reserved, operation: "preview-2" };
+    const replacement = { ...catalog, target: { ...target, ...next } };
+    const fresh = yield* exportManagedPreview(setup, next, replacement, {
+      ...overrides,
+      target: replacement.target,
+    });
+    expect(fresh.fingerprint).not.toBe(changed.fingerprint);
+    expect(
+      yield* importManagedPreview(
+        setup,
+        next,
+        replacement,
+        fresh.fingerprint,
+        fresh.manifest,
+      ),
+    ).toMatchObject({ operation: next.operation, bindings: [choice] });
+  }).pipe(Effect.runPromise));
+
+test("even internally consistent replacements cannot inherit a prior export", () =>
+  Effect.gen(function* () {
+    const { manifest, fingerprint } = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+    );
+    for (const current of [
+      { ...target, operation: "preview-2" },
+      { ...target, origin: "https://other.example.org" },
+      { ...target, serviceId: "other" },
+      { ...target, installationId: "other" },
+      { ...target, pin: { ...pin, specification: "another proposal" } },
+      { ...target, pin: { ...pin, generation: 2 } },
+    ]) {
+      const preview = { operation: current.operation, origin: current.origin };
+      const next = {
+        ...setup,
+        installationId: current.installationId,
+        serviceId: current.serviceId,
+        registration: { ...setup.registration, pin: current.pin },
+      };
+      const replacement = { ...catalog, target: current };
+      expect(
+        (yield* planManagedPreview(next, preview, replacement)).status,
+      ).toBe("planned");
+      expect(
+        (yield* Effect.flip(
+          importManagedPreview(
+            next,
+            preview,
+            replacement,
+            fingerprint,
+            manifest,
+          ),
+        )).phase,
+      ).toBe("mismatch");
+    }
+    for (const bindings of [
+      [],
+      [binding, binding],
+      [{ ...binding, defaultAlias: other }],
+      [{ ...binding, allowed: binding.allowed.slice(0, 1) }],
+      [binding, { ...binding, variable: "QUEUE_TOKEN" }],
+    ])
+      expect(
+        (yield* Effect.flip(
+          importManagedPreview(
+            setup,
+            reserved,
+            { ...catalog, bindings },
+            fingerprint,
+            manifest,
+          ),
+        )).phase,
+      ).toBe("mismatch");
+  }).pipe(Effect.runPromise));
+
+test("no missing, disabled or repeated binding and no fallback on replay", () =>
+  Effect.gen(function* () {
+    const { manifest, fingerprint } = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      overrides,
+    );
+    for (const allowed of [
+      [],
+      [{ alias: first, enabled: true }],
+      [...binding.allowed, { alias: other, enabled: false }],
+      [
+        { alias: first, enabled: true },
+        { alias: other, enabled: false },
+      ],
+    ]) {
+      const stale = { ...catalog, bindings: [{ ...binding, allowed }] };
+      yield* Effect.flip(
+        exportManagedPreview(setup, reserved, stale, overrides),
+      );
+      yield* Effect.flip(
+        importManagedPreview(setup, reserved, stale, fingerprint, manifest),
+      );
+    }
+    yield* Effect.flip(
+      exportManagedPreview(setup, reserved, {
+        ...catalog,
+        bindings: [{ ...binding, defaultAlias: null }],
+      }),
+    );
+  }).pipe(Effect.runPromise));
+
+test("version, bounded compact encoding and field restrictions prevent ambiguous or private data", () =>
+  Effect.gen(function* () {
+    const { manifest, fingerprint } = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      overrides,
+    );
+    const secret = "synthetic-private-value";
+    const row = '{"variable":"' + variable + '","alias":"' + other + '"}';
+    for (const source of [
+      manifest.replace('"version":1', '"version":2'),
+      manifest.replace('"version":1', '"version":1.0'),
+      manifest.replace(fingerprint, "bad"),
+      manifest.replace(other, secret),
+      manifest.replace(variable, "VITE_TOKEN"),
+      manifest.replace(variable, "OTHER"),
+      manifest.replace(row, row + "," + row),
+      manifest.replace(row, ""),
+      manifest.replace('"alias":', '"alias":"' + secret + '","alias":'),
+      manifest.replace("{", '{"origin":"https://other.example.org",'),
+      manifest.replace("{", '{"__proto__":{},'),
+      manifest.replace("{", '{"guidance":"' + secret + '",'),
+      manifest.replace("{", '{"recipe":{},'),
+      manifest.replace("{", '{"bindings":[],'),
+      manifest + " ".repeat(8192),
+      "{",
+    ]) {
+      expect(source).not.toBe(manifest);
+      const error = yield* Effect.flip(
+        importManagedPreview(setup, reserved, catalog, fingerprint, source),
+      );
+      deepStrictEqual(Object.keys(error).sort(), ["_tag", "phase"]);
+      expect(String(error)).not.toContain(secret);
+    }
+    for (const patch of [
+      { recipe: { head: pin.revision, root: pin.root } },
+      { origin: "https://other.example.org" },
+      { bindings: [{ ...choice, value: secret }] },
+    ])
+      expect(
+        (yield* Effect.flip(
+          exportManagedPreview(setup, reserved, catalog, {
+            ...overrides,
+            ...patch,
+          }),
+        )).phase,
+      ).toBe("arguments");
+  }).pipe(Effect.runPromise));
+
+test("the smallest and largest supported catalogs export importable files", () =>
+  Effect.gen(function* () {
+    for (const count of [0, 32]) {
+      const bindings = Array.from({ length: count }, (_, i) => ({
+        ...binding,
+        variable: "V".repeat(61) + String(i).padStart(2, "0"),
+      }));
+      const trusted = { ...catalog, bindings };
+      const { manifest, fingerprint } = yield* exportManagedPreview(
+        setup,
+        reserved,
+        trusted,
+      );
+      const plan = yield* importManagedPreview(
+        setup,
+        reserved,
+        trusted,
+        fingerprint,
+        manifest,
+      );
+      expect(plan.bindings).toHaveLength(count);
+    }
+  }).pipe(Effect.runPromise));
+
+test("version one keeps the same exported bytes across catalog field order", () =>
+  Effect.gen(function* () {
+    const expected =
+      '{"version":1,"fingerprint":"36c38736e6a26819468a78835b8a1a8720d159f6cba762f54680b3406c596afe","bindings":[{"variable":"SESSION_KEY","alias":"ref-11111111111111111111111111111111"}]}';
+    const first = yield* exportManagedPreview(setup, reserved, catalog);
+    expect(first.manifest).toBe(expected);
+    const reordered = {
+      bindings: [
+        {
+          allowed: binding.allowed.map(({ alias, enabled }) => ({
+            enabled,
+            alias,
+          })),
+          defaultAlias: binding.defaultAlias,
+          variable,
+        },
+      ],
+      tls: catalog.tls,
+      domain: catalog.domain,
+      target: Object.fromEntries(Object.entries(target).reverse()),
+    };
+    expect(
+      (yield* exportManagedPreview(setup, reserved, reordered)).manifest,
+    ).toBe(expected);
+    const plan = yield* importManagedPreview(
+      setup,
+      reserved,
+      reordered,
+      first.fingerprint,
+      expected,
+    );
+    expect(plan.bindings[0]?.status).toBe("selected");
+  }).pipe(Effect.runPromise));
+
+test("restore the original pin from separate operator storage and refuse reordered aliases", () =>
+  Effect.gen(function* () {
+    const { manifest, fingerprint } = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+    );
+    const wire = Schema.fromJsonString(ManagedPreviewReservationPin);
+    const stored = yield* Schema.encodeEffect(wire)(fingerprint);
+    const restored = yield* Schema.decodeEffect(wire)(stored);
+    expect(restored).toBe(fingerprint);
+    for (const bad of [
+      manifest,
+      null,
+      " ",
+      "F".repeat(64),
+      fingerprint + "a",
+    ]) {
+      expect(
+        Schema.decodeUnknownOption(ManagedPreviewReservationPin)(bad)._tag,
+      ).toBe("None");
+    }
+    const result = yield* importManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      restored,
+      manifest,
+    );
+    expect(result.bindings).toMatchObject([{ variable, alias: first }]);
+    const reordered = {
+      ...catalog,
+      bindings: [{ ...binding, allowed: binding.allowed.toReversed() }],
+    };
+    expect(
+      (yield* Effect.flip(
+        importManagedPreview(setup, reserved, reordered, restored, manifest),
+      )).phase,
+    ).toBe("mismatch");
+  }).pipe(Effect.runPromise));
