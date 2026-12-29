@@ -19,7 +19,6 @@ import {
   executionEntry,
   JournalEntry,
   journalKey,
-  policyHistory,
   reconcileKey,
   RecoveryReceipt,
   rollbackRecovery,
@@ -620,9 +619,8 @@ function admissionWindow(
   };
 }
 
-// Only the latest indexed Cancel can supply the missing reservation
-// for an idle snapshot. An Admin can cancel under a replacement policy.
-export function cancelledWindow(
+// Each Cancel clears its own reservation. An Admin can cancel under a replacement policy.
+function cancelledWindow(
   kv: Reader,
   state: Extract<State, { _tag: "idle" }>,
   input: Change,
@@ -653,7 +651,7 @@ export function cancelledWindow(
   return window;
 }
 
-export function openWindow(
+function openWindow(
   kv: Reader,
   state: State,
   through: number,
@@ -667,7 +665,7 @@ export function openWindow(
 const decodeRecovery = Schema.decodeUnknownOption(RecoveryReceipt, {
   onExcessProperty: "error",
 });
-export function reconciliation(
+function reconciliation(
   kv: Reader,
   target: typeof Target.Type,
   since: number,
@@ -732,132 +730,177 @@ function observationTimes(
   };
 }
 
-// Earlier acknowledgements were overwritten. Every earlier settlement
-// must fit before the latest acknowledgement. Replay each time bound once.
-export function journalChronology(
-  kv: Reader,
-  activatedAfter: number,
-  applied: typeof Target.Type,
-  appliedAt: unknown,
-  now: number,
-  currentVersion: PolicyUse["policyVersion"],
+// A refresh can interleave with cancellations, reservations and a
+// rollback takeover. It must precede the next dispatch. Keep it with
+// its version if retained, otherwise fit it at a policy change. Only
+// scan back as far as the preceding Observe.
+function refreshPosition(
+  steps: readonly PolicyUse[],
+  start: number,
+  refresh: PolicyUse,
+  next: PolicyUse["policyVersion"],
 ) {
-  const policies = policyHistory(currentVersion);
-  let requested: PolicyUse["policyVersion"] | undefined;
-  // A refresh may follow the next Start but must precede dispatch.
-  // Distinguish the earliest next admission from the earliest next switch.
-  let settledAfter = activatedAfter;
-  let appliedAfter = activatedAfter;
-  let promotionUntil = Infinity;
-  return (input: Change, authority: typeof Authority.Type, after: State) => {
-    const { action, generation, scope, operation, plan } = input;
-    const until = Math.min(
-      authority.expires,
-      authority.delegation?.expires ?? Infinity,
-    );
-    if (until <= settledAfter) return false;
-    if (action._tag !== "Observe" && !policies.record(authority.policyVersion))
-      return false;
-    if (
-      (action._tag === "Approve" || action._tag === "Start") &&
-      requested !== authority.policyVersion
-    )
-      return false;
-    switch (action._tag) {
-      case "Request":
-        requested = authority.policyVersion;
-        promotionUntil = until;
-        break;
-      case "Approve":
-        promotionUntil = Math.min(promotionUntil, until);
-        break;
-      case "Start":
-        // Dispatch rechecked all three original grants.
-        if (
-          generation < applied.generation &&
-          (Math.min(promotionUntil, until) <= appliedAfter ||
-            !policies.dispatched())
-        )
-          return false;
-        break;
-      case "Rollback": {
-        if (after._tag !== "recovering") return false;
-        const recovery = rollbackRecovery(kv, after);
-        if (recovery === null) return false;
-        if (recovery) {
-          if (
-            recovery.original !== input.actor ||
-            !policies.record(recovery.authority.policyVersion) ||
-            recovery.recordedAt < settledAfter ||
-            recovery.recordedAt >= recovery.authority.expires
-          )
-            return false;
-          appliedAfter = Math.max(appliedAfter, recovery.recordedAt);
-        }
-        break;
-      }
-      case "Observe": {
-        if (!Schema.is(Schema.Natural)(appliedAt)) return false;
-        const latest = generation === applied.generation;
-        const lower = latest ? appliedAt : appliedAfter;
-        const upper = latest ? now : appliedAt;
-        const target = { scope, operation, plan, generation };
-        const reconciled = reconciliation(kv, target, lower, upper);
-        if (!reconciled) return false;
-        for (const step of reconciled.steps)
-          if (!policies.record(step.policyVersion)) return false;
-        const times = observationTimes(kv, target, lower, reconciled, upper);
-        if (
-          !times ||
-          !policies.record(authority.policyVersion) ||
-          !policies.dispatched() ||
-          !policies.refreshed(times.latest.authority.policyVersion)
-        )
-          return false;
-        settledAfter = times.settledAfter;
-        appliedAfter = times.restoreAfter;
-        break;
-      }
-      case "Cancel":
-        break;
+  let gap = start;
+  for (let i = start; i <= steps.length; i++) {
+    const before = steps[i - 1];
+    const after = steps[i];
+    // An undated use of the same version can come first. A dated
+    // takeover need not precede a refresh under the same rules.
+    if (after?.policyVersion === refresh.policyVersion) {
+      if (after.from > refresh.from) return i;
+    } else if (before?.policyVersion === refresh.policyVersion) {
+      return i;
     }
-    return true;
-  };
+    if (
+      before &&
+      before.policyVersion !== (after?.policyVersion ?? next) &&
+      before.from <= refresh.through
+    )
+      gap = i;
+  }
+  return next === refresh.policyVersion ? steps.length : gap;
 }
 
-export function inspectedObservation(
+// Collapse a promotion to its last required grant check. Dispatch
+// rechecks all original participants under their original version.
+// Rollback can dispatch under new rules. Its grant is known only if
+// the same version was still current at the first post-dispatch use.
+export function journalChronology(
   kv: Reader,
-  target: typeof Target.Type,
-  since: number,
-  reconciled: NonNullable<ReturnType<typeof reconciliation>>,
-  now: number,
-  state: State,
   original: typeof Pilot.Type,
+  retained: State,
+  applied: typeof Target.Type,
+  appliedAt: number | undefined,
+  now: number,
+  followingVersion: PolicyUse["policyVersion"],
 ) {
-  const times = observationTimes(kv, target, since, reconciled, now);
-  if (!times) return;
-  const { first, latest, settledAfter, restoreAfter } = times;
-  const admission = admissionWindow(
-    kv,
-    target,
-    { _tag: "settled", observer: first.observer, state },
-    since,
-    original,
-  );
-  if (!admission) return;
-  const observation = ({ authority, observedAt }: typeof first) =>
-    policyUse(
-      authority,
-      Math.max(observedAt, settledAfter),
-      Math.min(observedAt + observationWindowMs, authority.expires - 1),
-      [{ action: "Observe", principal: first.observer, target }],
+  const steps: PolicyUse[] = [];
+  let start = 0;
+  let refresh: PolicyUse | undefined;
+  let restoreAfter = 0;
+
+  function append(
+    admission: Admission,
+    dispatched: boolean,
+    through: number,
+    next: PolicyUse["policyVersion"],
+  ) {
+    const dispatcher = admission.steps.at(-1);
+    const rollback = dispatcher?.grants.some(
+      (grant) => grant.action === "Rollback",
     );
-  return {
-    steps: [...admission.steps, ...reconciled.steps, observation(first)],
-    refresh: first === latest ? undefined : observation(latest),
-    restoreAfter,
-    healthy: first.healthy,
-  };
+    const promotion = dispatched && !rollback;
+    if (!promotion) steps.push(...admission.steps);
+    if (refresh) {
+      const following =
+        promotion && dispatcher ? dispatcher.policyVersion : next;
+      steps.splice(
+        refreshPosition(steps, start, refresh, following),
+        0,
+        refresh,
+      );
+    }
+    if (promotion) steps.push(...admission.steps);
+    if (rollback && dispatched && dispatcher) {
+      const before = steps.at(-1);
+      if (!before) return false;
+      steps.push({
+        policyVersion: before.policyVersion,
+        from: 0,
+        through,
+        grants: before.policyVersion === next ? dispatcher.grants : [],
+      });
+    }
+    return true;
+  }
+
+  function record(
+    input: Change,
+    authority: typeof Authority.Type,
+    after: State,
+  ) {
+    const { action, scope, operation, plan, generation } = input;
+    if (action._tag === "Cancel") {
+      if (after._tag !== "idle") return false;
+      const admission = cancelledWindow(kv, after, input, authority, original);
+      if (!admission) return false;
+      steps.push(...admission.steps);
+      return true;
+    }
+    // Each reservation is checked in full at Cancel, Observe or finish.
+    if (action._tag !== "Observe") return true;
+    if (appliedAt === undefined) return false;
+    const target = { scope, operation, plan, generation };
+    const latest = generation === applied.generation;
+    const since = latest ? appliedAt : restoreAfter;
+    const upper = latest ? now : appliedAt;
+    const reconciled = reconciliation(kv, target, since, upper);
+    if (!reconciled) return false;
+    const times = observationTimes(kv, target, since, reconciled, upper);
+    if (!times || (latest && times.first.healthy === retained.failed))
+      return false;
+    const { first } = times;
+    // Earlier acknowledgement times were overwritten. They must fit
+    // before both the first report and any Reconcile.
+    const through = latest
+      ? appliedAt
+      : Math.min(first.observedAt, reconciled.steps[0]?.from ?? upper);
+    const admission = admissionWindow(
+      kv,
+      target,
+      {
+        _tag: "settled",
+        observer: first.observer,
+        state: latest ? retained : after,
+      },
+      through,
+      original,
+    );
+    if (
+      !admission ||
+      !append(
+        admission,
+        true,
+        through,
+        reconciled.steps[0]?.policyVersion ?? authority.policyVersion,
+      )
+    )
+      return false;
+    const observation = ({ authority, observedAt }: typeof first) =>
+      policyUse(
+        authority,
+        Math.max(observedAt, times.settledAfter),
+        Math.min(observedAt + observationWindowMs, authority.expires - 1),
+        [{ action: "Observe", principal: first.observer, target }],
+      );
+    steps.push(...reconciled.steps, observation(first));
+    start = steps.length;
+    refresh = first === times.latest ? undefined : observation(times.latest);
+    restoreAfter = times.restoreAfter;
+    return true;
+  }
+
+  function finish(acknowledged: boolean, pending: boolean) {
+    const through = acknowledged && appliedAt !== undefined ? appliedAt : now;
+    const admission = openWindow(kv, retained, through, original);
+    if (!admission) return;
+    const reconciled = acknowledged
+      ? reconciliation(kv, applied, through, now)
+      : { steps: [] };
+    if (
+      !reconciled ||
+      !append(
+        admission,
+        acknowledged || pending,
+        through,
+        reconciled.steps[0]?.policyVersion ?? followingVersion,
+      )
+    )
+      return;
+    steps.push(...reconciled.steps);
+    return { steps, restoreAfter };
+  }
+  return { record, finish };
 }
 
 export function refreshObservation(

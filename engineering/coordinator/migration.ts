@@ -8,14 +8,10 @@ import { Clock, Effect, Option, Schema, Stream } from "effect";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import {
-  cancelledWindow,
   deny,
-  inspectedObservation,
   journalChronology,
-  openWindow,
   type PolicyUse,
   policyUse,
-  reconciliation,
   unobserved,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
@@ -261,7 +257,6 @@ function switchTimes(
   original: typeof Target.Type,
   history: NonNullable<ReturnType<typeof transitionReceipts>>,
   stages: Iterable<typeof State.Type>,
-  activatedAfter: number,
   now: number,
   policyVersion: PolicyUse["policyVersion"],
 ) {
@@ -280,6 +275,24 @@ function switchTimes(
     kv.get(reconcileKey(state)) !== undefined
   )
     return undefined;
+  if (applied.generation === original.generation) {
+    if (
+      since !== undefined ||
+      !exact(applied, original) ||
+      kv.get(reconcileKey(applied)) !== undefined ||
+      !unobserved(kv, applied)
+    )
+      return;
+  } else if (!Schema.is(Schema.Natural)(since) || since > now) return;
+  const chronology = journalChronology(
+    kv,
+    instruction.original,
+    state,
+    applied,
+    since,
+    now,
+    policyVersion,
+  );
   const journal = inspectJournal(
     kv,
     instruction.original,
@@ -287,81 +300,15 @@ function switchTimes(
     state,
     applied,
     stages,
-    journalChronology(kv, activatedAfter, applied, since, now, policyVersion),
+    chronology.record,
   );
   if (
     !journal ||
-    (journal.latest &&
+    (journal.count > 0 &&
       !history.receipts.some((step) => step.instruction._tag === "Activate"))
   )
     return;
-  const { latest } = journal;
-  const admission =
-    state._tag === "idle" && latest?.input.action._tag === "Cancel"
-      ? cancelledWindow(
-          kv,
-          state,
-          latest.input,
-          latest.authority,
-          instruction.original,
-        )
-      : openWindow(
-          kv,
-          state,
-          acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
-          instruction.original,
-        );
-  if (!admission) return undefined;
-  const open = admission.steps;
-  if (applied.generation === original.generation) {
-    return since === undefined &&
-      exact(applied, original) &&
-      kv.get(reconcileKey(applied)) === undefined &&
-      unobserved(kv, applied)
-      ? { restoreAfter: 0, paths: [open] }
-      : undefined;
-  }
-  if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
-  const reconciled = reconciliation(kv, applied, since, now);
-  if (reconciled === undefined) return undefined;
-  if (acknowledged)
-    return { restoreAfter: 0, paths: [[...open, ...reconciled.steps]] };
-  const report = inspectedObservation(
-    kv,
-    applied,
-    since,
-    reconciled,
-    now,
-    state,
-    instruction.original,
-  );
-  if (!report || report.healthy !== !state.failed) return;
-  // A refresh may precede or follow open reservations or rollback
-  // takeover. A pending promotion, however, rechecked all its original
-  // grants on dispatch and does not allow refresh afterwards.
-  const pendingPromotion = state._tag === "executing" && pending !== undefined;
-  const paths: PolicyUse[][] = [];
-  const { steps, refresh, restoreAfter } = report;
-  if (!refresh) paths.push([...steps, ...open]);
-  else {
-    const last = pendingPromotion ? 0 : open.length;
-    for (let i = 0; i <= last; i++)
-      paths.push([...steps, ...open.slice(0, i), refresh, ...open.slice(i)]);
-  }
-  // A rollback may dispatch with freshly checked authority. If its
-  // last retained decision already used the inspection policy, the
-  // intervening dispatch must have used that same version too.
-  const dispatcher = open.at(-1);
-  if (state._tag === "recovering" && pending !== undefined && dispatcher)
-    for (const path of paths)
-      if (path.at(-1)?.policyVersion === policyVersion)
-        path.push({
-          policyVersion,
-          from: 0,
-          through: now,
-          grants: dispatcher.grants,
-        });
-  return { restoreAfter, paths };
+  return chronology.finish(acknowledged, pending !== undefined);
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -415,15 +362,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     source.target,
     history,
     staging,
-    Math.max(
-      earliest,
-      transitions.get("Pause")?.approval.approvedAt ?? 0,
-      transitions.get("Activate")?.approval.approvedAt ?? 0,
-    ),
     now,
-    checked.session.authority.policyVersion,
+    transitions.get("Restore")?.approval.authority.policyVersion ??
+      checked.session.authority.policyVersion,
   );
-  if (!times?.paths.length) return conflict();
+  if (!times) return conflict();
   const gates: Decision[] = [];
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used
@@ -466,13 +409,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     policyUse(checked.session.authority, now),
   ];
   if (
-    !times.paths.some((path) =>
-      orderedPolicies(
-        [...prefix, ...path, ...suffix],
-        imports,
-        [...gates, ...decisions],
-        checked.session,
-      ),
+    !orderedPolicies(
+      [...prefix, ...times.steps, ...suffix],
+      imports,
+      [...gates, ...decisions],
+      checked.session,
     )
   )
     return conflict();

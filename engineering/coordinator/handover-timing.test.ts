@@ -15,10 +15,10 @@ import {
   publish,
   restore,
   restorePaused,
-  type Site,
+  inspect,
 } from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
-import { JournalEntry, projectionLimit } from "./journal.ts";
+import { Authority, JournalEntry, projectionLimit } from "./journal.ts";
 import {
   access,
   agent,
@@ -276,21 +276,6 @@ test(
   30_000,
 );
 
-const inspect = Effect.fnUntraced(function* (
-  site: Site,
-  pin: string,
-  storage: Record<string, unknown>,
-  status: 200 | 409,
-) {
-  yield* site.loadSnapshot(storage);
-  const before = yield* site.snapshot;
-  const response = yield* site.readReceipt(operator, pin);
-  expect(response.status).toBe(status);
-  if (status === 409)
-    expect(yield* Effect.promise(() => response.text())).toBe("");
-  expect(yield* site.snapshot).toEqual(before);
-});
-
 test.each([false, true])(
   "an acknowledgement must follow every earlier signed observation (refresh %s)",
   (refreshed) =>
@@ -310,7 +295,7 @@ test.each([false, true])(
         yield* site.put(scope + "/observation", report);
         yield* send(observer, "Observe", live);
 
-        const { target, post } = yield* access(
+        const { target, post, rules } = yield* access(
           host,
           keys,
           Generation.make(live.generation),
@@ -358,6 +343,69 @@ test.each([false, true])(
           );
           yield* inspect(site, active, { ...storage, appliedAt: refresh }, 200);
           yield* inspect(site, active, storage, 200);
+        }
+        if (refreshed) {
+          // A replacement can keep the Access tokens valid while the
+          // runner's grant expires between Start and dispatch.
+          yield* site.configure({
+            ...rules,
+            expiries: rules.expiries.map((entry) =>
+              entry.principal === runner
+                ? { ...entry, expires: refresh }
+                : entry,
+            ),
+          });
+          const current = (yield* site.snapshot).control.find(
+            ({ key }) => key === scope + "/rules",
+          );
+          if (!current) return yield* Effect.die("Missing rules");
+          const patch: Record<string, unknown> = {};
+          for (const action of ["admit", "Approve", "Start"]) {
+            const key = action + ":" + target.operation;
+            const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+              waiting[key],
+            );
+            patch[key] = {
+              ...row,
+              authority: { ...row.authority, policyVersion: current.version },
+            };
+          }
+          const refreshKey = "refresh:" + live.operation;
+          const saved = yield* Schema.decodeUnknownEffect(
+            Schema.Struct({ authority: Authority }),
+          )(waiting[refreshKey]);
+          patch[refreshKey] = {
+            ...report,
+            observedAt: refresh,
+            authority: { ...saved.authority, policyVersion: current.version },
+          };
+          const before = {
+            ...waiting,
+            ...patch,
+            applied: live,
+            appliedAt: initial.storage["appliedAt"],
+          };
+          yield* inspect(site, active, before, 200);
+          yield* inspect(site, active, { ...before, pending: second }, 409);
+          yield* inspect(site, active, { ...waiting, ...patch }, 409);
+          const key = "Observe:" + second.operation;
+          const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+            settled[key],
+          );
+          yield* inspect(
+            site,
+            active,
+            {
+              ...settled,
+              ...patch,
+              [key]: {
+                ...row,
+                authority: { ...row.authority, policyVersion: current.version },
+              },
+            },
+            409,
+          );
+          yield* inspect(site, active, settled, 200);
         }
         // After another delivery, appliedAt alone can no longer reveal
         // a reversal between two superseded observations.
@@ -859,6 +907,25 @@ test(
           observedAt,
         });
         yield* send(observer, "Observe", live);
+        // A later policy can only be used after the preceding
+        // policy's last retained refresh.
+        const refreshedAt = yield* Clock.currentTimeMillis;
+        expect(refreshedAt).toBeGreaterThan(observedAt);
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: live,
+          healthy: true,
+          observedAt: refreshedAt,
+        });
+        expect(
+          (yield* site.candidate.post(
+            observer,
+            { target: live, observedAt: refreshedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
         const { target } = yield* access(
           host,
           keys,
@@ -886,7 +953,7 @@ test(
                 ...storage,
                 [key]: {
                   ...row,
-                  authority: { ...row.authority, expires: observedAt },
+                  authority: { ...row.authority, expires: refreshedAt },
                 },
               },
               409,

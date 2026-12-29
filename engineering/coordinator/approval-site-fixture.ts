@@ -257,3 +257,18 @@ export const deliverAfterActivate = Effect.fnUntraced(function* (
   yield* send(runner, "Deliver");
   return activated;
 });
+
+export const inspect = Effect.fnUntraced(function* (
+  site: Site,
+  pin: string,
+  storage: Record<string, unknown>,
+  status: 200 | 409,
+) {
+  yield* site.loadSnapshot(storage);
+  const before = yield* site.snapshot;
+  const response = yield* site.readReceipt(operator, pin);
+  expect(response.status).toBe(status);
+  if (status === 409)
+    expect(yield* Effect.promise(() => response.text())).toBe("");
+  expect(yield* site.snapshot).toEqual(before);
+});

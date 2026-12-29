@@ -224,48 +224,6 @@ function* slots(kv: JournalReader, prefix: string) {
   }
 }
 
-// A policy version names a single uninterrupted span. The refresh is
-// not an ordered command. It may fall anywhere after its Observe, up to
-// dispatch. A promotion dispatch still requires the Start policy.
-export function policyHistory(
-  current: (typeof Authority.Type)["policyVersion"],
-) {
-  type Version = typeof current;
-  const closed = new Set<Version>();
-  let active: Version | undefined;
-  let refresh: Version | undefined;
-  let gap = false;
-  function record(version: Version) {
-    if (closed.has(version)) return false;
-    if (active !== undefined && version !== active) {
-      if (active === current) return false;
-      closed.add(active);
-      gap = true;
-    }
-    active = version;
-    if (refresh === version) refresh = undefined;
-    return true;
-  }
-  return {
-    record,
-    refreshed(version: Version) {
-      if (closed.has(version)) return false;
-      refresh = version === active ? undefined : version;
-      gap = false;
-      return true;
-    },
-    dispatched() {
-      if (refresh === undefined) return true;
-      // No ordered row used this version. It must fit between two
-      // distinct versions and cannot be seen again after dispatch.
-      if (!gap || refresh === current) return false;
-      closed.add(refresh);
-      refresh = undefined;
-      return true;
-    },
-  };
-}
-
 // Reuse the aggregate's pure prediction and reply. The receipt reader
 // supplies the same report checks used for the last applied target.
 export function inspectJournal(
@@ -292,7 +250,6 @@ export function inspectJournal(
   let state = seed.value;
   let served = source;
   let position = 0;
-  let latest: { input: Change; authority: typeof Authority.Type } | undefined;
   // Only a cancelled reservation can repeat an admission at the same
   // generation without violating the model. The writer never reuses a key.
   const cancelled = new Set<Change["operation"]>();
@@ -333,7 +290,6 @@ export function inspectJournal(
       served = { scope, operation, plan, generation };
     if (state.generation !== outcome.state.generation) cancelled.clear();
     state = outcome.state;
-    latest = { input, authority };
   }
   if (position !== count || !sameState(state, retained)) return;
   if (inFlight(state) && state.generation === applied.generation)
@@ -344,5 +300,5 @@ export function inspectJournal(
   // orphan commands, including a completely unindexed cancellation.
   for (const prefix of ["admit:", "Approve:", "Start:", "Observe:", "Cancel:"])
     for (const _ of slots(kv, prefix)) if (--position < 0) return;
-  return position === 0 ? { latest } : undefined;
+  return position === 0 ? { count } : undefined;
 }

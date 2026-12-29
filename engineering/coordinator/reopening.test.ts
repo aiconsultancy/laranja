@@ -17,6 +17,7 @@ import {
   decodeRecord,
   drill,
   execution,
+  inspect,
   parties,
   pause,
   reopening,
@@ -476,7 +477,7 @@ const changedProofs = Effect.fnUntraced(function* (
 });
 
 test(
-  "a pending rollback after a refresh needs a feasible dispatch under the same rules",
+  "pending and acknowledged rollback after refresh need a feasible dispatch under the same rules",
   () =>
     drill((site, host) =>
       Effect.gen(function* () {
@@ -529,12 +530,10 @@ test(
         ).toBe(403);
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const { storage } = yield* site.snapshot;
-        yield* site.loadSnapshot({ ...storage, pending });
-        const before = yield* site.snapshot;
-        const denied = yield* site.readReceipt(operator, active);
-        expect(denied.status).toBe(409);
-        expect(yield* Effect.promise(() => denied.text())).toBe("");
-        expect(yield* site.snapshot).toEqual(before);
+        const appliedAt = yield* Clock.currentTimeMillis;
+        for (const change of [{ pending }, { applied: pending, appliedAt }]) {
+          yield* inspect(site, active, { ...storage, ...change }, 409);
+        }
         // A subsequent replacement leaves room for a different version
         // at dispatch. The reader cannot infer the grants in that gap.
         yield* site.configure({ ...site.staffed, revoked: [requester] });
@@ -611,19 +610,33 @@ test(
         // does not invalidate a successor's freshly authorised retry.
         const observedAt = yield* Clock.currentTimeMillis;
         expect(observedAt).toBeGreaterThan(recovery.recordedAt);
-        yield* site.loadSnapshot({
-          ...waiting,
-          pending: restored,
-          [recoveryKey]: recovery,
-          ["refresh:" + live.operation]: {
-            target: live,
-            observer,
-            healthy: false,
-            observedAt,
-            authority: recovery.authority,
-          },
-        });
-        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const observed = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          waiting["Observe:" + live.operation],
+        );
+        // A refresh under the displaced policy has to precede the
+        // takeover. A refresh under the takeover policy can follow it.
+        for (const [authority, status] of [
+          [observed.authority, 409],
+          [recovery.authority, 200],
+        ] as const) {
+          yield* inspect(
+            site,
+            active,
+            {
+              ...waiting,
+              pending: restored,
+              [recoveryKey]: recovery,
+              ["refresh:" + live.operation]: {
+                target: live,
+                observer,
+                healthy: false,
+                observedAt,
+                authority,
+              },
+            },
+            status,
+          );
+        }
         // A refresh after the nomination was removed cannot be
         // followed by a dispatch under those same replacement rules.
         const current = (yield* site.snapshot).control.find(

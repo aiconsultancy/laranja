@@ -403,25 +403,32 @@ Observe once the operation settles. A pending observation stays readable.
 While the imported pointer is still applied, a retained Start must be the
 one executing promotion, even when it reuses the pilot operation label.
 A refresh cannot replace a missing or invalid original report. After Restore,
-an advanced target needs a healthy result. Inspection checks the signed
-decisions for the last applied operation and any open reservation or switch.
-Inspection replays the signed journal from the imported pointer through
-the same release model, comparing each position and reply, the count, the
-applied target and the final snapshot. Missing, duplicate or unindexed
-decisions prevent a successful read. Earlier acknowledgement times were
-overwritten. The reader checks the remaining time bounds on both successful
-and failed switches. Settlement must precede the next admission, including later cancelled attempts. A retained takeover must name the actual rollback operator. A policy displaced during a refresh cannot return to authorise promotion dispatch. A refresh
-can follow the next Start but must precede the next dispatch. These checks
-allow events in the same millisecond. If the last decision is Cancel, the
-signed Request, any approval and the Admin cancellation must fit between
-Activate and any Restore. The Admin may have cancelled under a replacement
-policy. Structural replay does not recheck every older grant, authenticate
-archived bytes or detect a wholesale replacement with consistent history. The reader checks auxiliary records attached to relevant switches. It does not inventory every unrelated storage key.
+an advanced target needs a healthy result. Inspection replays the signed
+journal from the imported pointer through the same release model, comparing
+each position and reply, the count, the applied target and the final
+snapshot. Missing, duplicate or unindexed decisions prevent a successful read.
 
-Work grows linearly with retained rows. Inspection reads keys in fixed pages,
-retains each distinct policy version, one binding per distinct proof and tracks cancelled operation IDs
-until the generation advances. The 64-row projection limit does not truncate inspection. Measure the longest
-history and maximum cancellations per generation against the host budget
+Earlier acknowledgement times were overwritten. The reader checks the
+remaining time bounds on both successful and failed switches. Settlement
+must precede the next admission, including later cancelled attempts.
+Each cancellation needs its signed Request, any approval and the Admin
+cancellation. The Admin may have used a replacement policy.
+
+A refresh can follow the next Start but must precede dispatch. Promotion
+dispatch requires the original policy and grants. Rollback may use new
+rules, but a retained takeover must name the actual rollback operator.
+If one policy spans rollback dispatch through Reconcile, Observe or
+inspection, the dispatcher must have been eligible under those rules.
+These checks allow events in the same millisecond. Inspection cannot
+recover replaced grants, authenticate archived bytes or detect a wholesale
+replacement with consistent history. The reader checks auxiliary records
+attached to relevant switches. It does not inventory every unrelated key.
+
+Work grows linearly with retained rows. Inspection reads keys in fixed
+pages, retains policy uses and proof bindings, and tracks cancelled
+operation IDs until the generation advances. The 64-row projection limit
+does not truncate inspection. Measure the longest history and maximum
+cancellations per generation against the host budget
 before using this synchronous check on a live coordinator.
 
 Use fresh coordinator operation IDs. A provider can reserve every operation
