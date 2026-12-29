@@ -103,15 +103,17 @@ export const projectAccess = Effect.fnUntraced(function* <
       access: { ...original, verification: undefined },
     };
   const verification = verificationClock(yield* Clock.Clock, 0);
-  yield* verification.clock.currentTimeMillis;
-  const actor = yield* beforeDispatch(
-    request,
-    verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
-  );
-  const now = verification.clock.currentTimeMillisUnsafe();
-  if (!verification.validAt(actor.sessionActiveAt, now, now))
-    return yield* Effect.fail(error(403));
-  return { actor, access: { ...original, verification } };
+  return yield* Effect.gen(function* () {
+    yield* verification.clock.currentTimeMillis;
+    const actor = yield* beforeDispatch(
+      request,
+      verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
+    );
+    const now = verification.clock.currentTimeMillisUnsafe();
+    if (!verification.validAt(actor.sessionActiveAt, now, now))
+      return yield* Effect.fail(error(403));
+    return { actor, access: { ...original, verification } };
+  }).pipe(Effect.catchDefect(() => Effect.fail(error(403))));
 });
 
 // Before a reader takes ownership, only the local gateway can release an

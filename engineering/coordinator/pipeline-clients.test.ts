@@ -486,6 +486,8 @@ test.each([
   "read",
   "nested",
   "expiry",
+  "clock fault binding",
+  "clock fault authentication",
   "clock fault dispatch",
   "clock fault discovery",
   "clock fault project",
@@ -510,6 +512,7 @@ test.each([
           Effect.tap(() =>
             Effect.sync(() => {
               if (phase === "discovery") at -= 500;
+              if (phase === "clock fault authentication") fault = true;
             }),
           ),
         );
@@ -522,6 +525,7 @@ test.each([
         currentTimeMillis: Effect.sync(() => at),
         currentTimeMillisUnsafe: () => {
           if (fault) {
+            fault = false;
             threw = true;
             throw new Error("local clock unavailable");
           }
@@ -542,6 +546,7 @@ test.each([
           canDiscloseHistory(...params) {
             if (phase === "nested" && permits === 2) at -= 500;
             if (phase === "expiry") at = (now + 60) * 1000;
+            if (phase === "clock fault binding") fault = true;
             return host.canDiscloseHistory(...params);
           },
         })(...args);

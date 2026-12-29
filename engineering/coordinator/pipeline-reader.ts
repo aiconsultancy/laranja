@@ -63,10 +63,9 @@ export function pipelineReader(
       );
     const current = () => {
       if (!permitted() || !allowed()) return false;
-      const now = clock.currentTimeMillisUnsafe();
-      return (
-        actor.sessionActiveAt(now) && authorized() && !request.signal.aborted
-      );
+      // The gateway samples the same session and clock after the grant
+      // checks. A thrown sample must also invalidate later discovery.
+      return authorized() && !request.signal.aborted;
     };
     if (!current()) return;
     const read = Effect.gen(function* () {
