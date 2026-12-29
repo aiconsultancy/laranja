@@ -121,8 +121,8 @@ test("a changed or unavailable Platform pin still retains expiry under the write
             },
             // A writer swallowing guard exceptions cannot turn uncertainty
             // into a definite refusal.
-            insertIfCurrent(expected, receipt, guard) {
-              return host.insertIfCurrent(expected, receipt, () =>
+            insertIfCurrent(receipt, guard) {
+              return host.insertIfCurrent(receipt, () =>
                 Option.getOrElse(Option.liftThrowable(guard)(), () => false),
               );
             },
@@ -252,12 +252,12 @@ test.each(["before guard", "after refusal"])(
         const attempt = enrolApprover(
           {
             ...host,
-            insertIfCurrent(expected, receipt, guard) {
+            insertIfCurrent(receipt, guard) {
               const insert = () =>
                 db.run("INSERT INTO enrolment VALUES(1,?)", [
                   Option.getOrThrow(encodeReceipt(receipt)),
                 ]);
-              const result = host.insertIfCurrent(expected, receipt, () => {
+              const result = host.insertIfCurrent(receipt, () => {
                 if (stage === "before guard") insert();
                 const passed = guard();
                 refused = !passed;
@@ -304,7 +304,7 @@ test("a writer cannot pass off an identical saved receipt as a fresh insertion",
       const replay = enrolApprover(
         {
           ...host,
-          insertIfCurrent(_, receipt, guard) {
+          insertIfCurrent(receipt, guard) {
             expect(receipt).toEqual(accepted);
             return resumed.receipts.commit(
               restarted,
@@ -404,8 +404,8 @@ test("expiry between a passed guard and the journal insert cannot commit the rec
       const attempt = enrolApprover(
         {
           ...host,
-          insertIfCurrent(expected, receipt, guard) {
-            return host.insertIfCurrent(expected, receipt, () => {
+          insertIfCurrent(receipt, guard) {
+            return host.insertIfCurrent(receipt, () => {
               passed = guard();
               return passed;
             });
@@ -444,8 +444,8 @@ test.each([
         let committed = false;
         let repeated: boolean | undefined;
         const attempt = run(undefined, {
-          insertIfCurrent(expected, receipt, guard) {
-            committed = host.insertIfCurrent(expected, receipt, guard);
+          insertIfCurrent(receipt, guard) {
+            committed = host.insertIfCurrent(receipt, guard);
             if (outcome === "false") return false;
             if (outcome !== "lost reply") repeated = guard();
             if (outcome === "repeat then return") return committed;
@@ -486,14 +486,91 @@ test("a guard retained past the synchronous writer refuses without changing a co
         throw new Error("writer was not called");
       };
       const receipt = yield* run(undefined, {
-        insertIfCurrent(expected, proposed, guard) {
+        insertIfCurrent(proposed, guard) {
           retainedGuard = guard;
-          return host.insertIfCurrent(expected, proposed, guard);
+          return host.insertIfCurrent(proposed, guard);
         },
       });
       const before = readReady(db);
       expect(retainedGuard()).toBe(false);
       expect(readReady(db)).toEqual(before);
       expect(recorded(db)).toEqual(receipt);
+    }).pipe(Effect.scoped),
+  ));
+
+test("refreshing the writer's inputs after revocation cannot replace the reviewed rules", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { registration, host, run, recorded } = yield* setup(db);
+      let attempted = false;
+      const attempt = run(undefined, {
+        insertIfCurrent(receipt, guard) {
+          attempted = true;
+          const revoked = [registration.nomination.nominee];
+          Object.assign(registration.rules, { revoked });
+          // An in-place refresh of writer input cannot supply reviewed rules.
+          Object.assign(receipt, { rules: registration.rules });
+          return host.insertIfCurrent(receipt, guard);
+        },
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(409);
+      expect(attempted).toBe(true);
+      using restarted = db.reopen();
+      expect(recorded(restarted)).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("the guard compares nested policy in the live registration under the write lock", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { registration, host, run, recorded } = yield* setup(db);
+      let locked = false;
+      const attempt = run(undefined, {
+        insertIfCurrent(receipt, guard) {
+          return host.insertIfCurrent(receipt, () => {
+            locked = db.inTransaction;
+            Object.assign(registration.rules.policy, { verifiers: [] });
+            return guard();
+          });
+        },
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(409);
+      expect(locked).toBe(true);
+      expect(recorded(db)).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("a receipt writer cannot borrow a caller's transaction and report a durable commit", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run, recorded } = yield* setup(db);
+      let guarded = false;
+      let entered = false;
+      const attempt = run(undefined, {
+        insertIfCurrent(receipt, guard) {
+          db.run("BEGIN IMMEDIATE");
+          entered = db.inTransaction;
+          try {
+            return host.insertIfCurrent(receipt, () => {
+              guarded = true;
+              return guard();
+            });
+          } finally {
+            db.run("ROLLBACK");
+          }
+        },
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(entered).toBe(true);
+      expect(guarded).toBe(false);
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT ready FROM dispatch_ready").get()).toEqual(
+        { ready: 0 },
+      );
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(() => recorded(restarted)).toThrow();
     }).pipe(Effect.scoped),
   ));

@@ -279,6 +279,12 @@ export const handoff = Effect.fnUntraced(function* (
       },
       commit(journal: InstallationJournal, guard: () => boolean, data: string) {
         ok(db === journal && active);
+        // An ambient transaction would turn immediate() into a savepoint.
+        // Leave the durable stop in place even if the caller catches this.
+        if (db.inTransaction) {
+          active = undefined;
+          throw new Error("receipt writer requires its own transaction");
+        }
         const session = active;
         const { receipt } = session;
         // A guard sampled before the write lock cannot authorise this insert.

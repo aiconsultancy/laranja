@@ -162,10 +162,10 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     },
     verify: trackedAccess,
     platformPin: () => structuredClone(pin),
-    current: (time, control) => {
+    registrationReader: (time, control) => {
       writer.assertBound(db, time, control.store, original);
       recorded(db);
-      return structuredClone(current);
+      return () => structuredClone(current);
     },
     stop() {
       writer.assertJournal(db, original);
@@ -178,15 +178,14 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
         confirmTime,
       );
     },
-    insertIfCurrent(expected, receipt, guard) {
+    insertIfCurrent(receipt, guard) {
       const data = Option.getOrThrow(encode(receipt));
       return writer.commit(
         db,
         () =>
-          isDeepStrictEqual(current, expected) &&
-          expected.nomination.scope === scope &&
-          isDeepStrictEqual(receipt.nomination, expected.nomination) &&
-          isDeepStrictEqual(owner, expected.nomination.owner) &&
+          receipt.nomination.scope === scope &&
+          isDeepStrictEqual(receipt.nomination, current.nomination) &&
+          isDeepStrictEqual(owner, receipt.nomination.owner) &&
           guard(),
         data,
       );

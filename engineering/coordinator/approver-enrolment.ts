@@ -98,7 +98,7 @@ type Registration = typeof EnrolmentRegistration.Type;
 type Receipt = typeof EnrolmentReceipt.Type;
 type Advance = Parameters<typeof observeInvitationTime>[0];
 
-// Before any read, current must assert the same journal owns the clock,
+// Before any read, registrationReader must assert the same journal owns the clock,
 // owner store and writer. Use a tracked Access verifier with bounded signing
 // key retrieval. Serialize enrolments through readback. Durably clear
 // dispatch readiness before verification and restore only after retaining
@@ -130,10 +130,12 @@ interface EnrolmentHost {
   // signed exp and nbf refusals. A one-sample denial cannot prove that
   // a replacement adapter honoured this contract.
   readonly verify: typeof OwnerControl.Service.verify;
-  readonly current: (
+  // Bind the live reader before verification. Read again synchronously
+  // under the lock without relying on the writer to supply either value.
+  readonly registrationReader: (
     time: typeof InvitationTime.Service,
     control: typeof OwnerControl.Service,
-  ) => unknown;
+  ) => () => unknown;
   // Independently retained after the protected Platform read. The pin
   // is local to this operator and fenced through the synchronous insert.
   // Read synchronously, including inside the open transaction. Do not
@@ -147,11 +149,7 @@ interface EnrolmentHost {
     expected: Receipt,
     confirmTime: () => void,
   ) => () => void;
-  readonly insertIfCurrent: (
-    expected: Registration,
-    receipt: Receipt,
-    guard: () => boolean,
-  ) => boolean;
+  readonly insertIfCurrent: (receipt: Receipt, guard: () => boolean) => boolean;
   readonly recorded: () => unknown;
 }
 
@@ -161,6 +159,8 @@ const refused = () => deny();
 const sameOwner = Schema.toEquivalence(OwnerReservation);
 const sameClaim = Schema.toEquivalence(ClaimedOwnerRecord);
 const samePin = Schema.toEquivalence(VerificationPin);
+const registrationJson = Schema.fromJsonString(EnrolmentRegistration);
+const encodeRegistration = Schema.encodeUnknownOption(registrationJson, strict);
 const readPin = Schema.decodeUnknownOption(VerificationPin, strict);
 const sameReceipt = Schema.toEquivalence(EnrolmentReceipt);
 const makeReceipt = Schema.decodeOption(EnrolmentReceipt, strict);
@@ -399,10 +399,15 @@ export const enrolApprover = Effect.fnUntraced(
   function* (host: EnrolmentHost, request: Request) {
     const time = yield* InvitationTime;
     const control = yield* OwnerControl;
+    const readRegistration = host.registrationReader(time, control);
     const expected = yield* Schema.decodeUnknownEffect(EnrolmentRegistration)(
-      host.current(time, control),
+      readRegistration(),
       strict,
     ).pipe(Effect.mapError(conflict));
+    // Keep an immutable copy of every reviewed field outside the writer.
+    const reviewed = yield* Schema.encodeEffect(registrationJson)(
+      expected,
+    ).pipe(Effect.mapError(unavailable));
     const { nomination, rules } = expected;
     const pin = Option.getOrUndefined(readPin(host.platformPin()));
     const { reservation } = nomination.owner;
@@ -465,10 +470,12 @@ export const enrolApprover = Effect.fnUntraced(
         start: recordedAt,
         end: recordedAt + 1,
       };
-      const pinMatches = Option.liftThrowable(() =>
-        Option.exists(readPin(host.platformPin()), (live) =>
-          samePin(live, pin),
-        ),
+      const stillCurrent = Option.liftThrowable(
+        () =>
+          Option.exists(readPin(host.platformPin()), (live) =>
+            samePin(live, pin),
+          ) &&
+          Option.contains(encodeRegistration(readRegistration()), reviewed),
       );
       const decoded = makeReceipt({
         action: "EnrolApprover",
@@ -496,7 +503,7 @@ export const enrolApprover = Effect.fnUntraced(
       let passed: boolean | null = false;
       let contradiction = false;
       try {
-        const applied = host.insertIfCurrent(expected, decoded.value, () => {
+        const applied = host.insertIfCurrent(decoded.value, () => {
           if (!open) {
             contradiction = true;
             return false;
@@ -504,7 +511,7 @@ export const enrolApprover = Effect.fnUntraced(
           open = false;
           uncertain = true;
           // Even a changed or unavailable pin must retain an observed expiry.
-          const matches = pinMatches();
+          const matches = stillCurrent();
           const error = invitationSubmissionFailure(clock, advance, window);
           if (error?.reason === "unavailable") throw error;
           passed = Option.isNone(matches) ? null : !error && matches.value;
