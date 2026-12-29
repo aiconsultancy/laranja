@@ -2597,11 +2597,20 @@ test("offline rollback resolves a lost deployment response once and rejects repl
         ? { deployments: posts ? [reversed, promoted] : [promoted, previous] }
         : route.pathname.endsWith(old)
           ? drift
-          : {
-              id: worker,
-              name,
-              subdomain: { enabled: false, previews_enabled: false },
-            };
+          : route.pathname.endsWith(next)
+            ? {
+                ...version,
+                id: next,
+                modules: version.modules.map((entry) => ({
+                  ...entry,
+                  content_base64: Buffer.from("worker").toString("base64"),
+                })),
+              }
+            : {
+                id: worker,
+                name,
+                subdomain: { enabled: false, previews_enabled: false },
+              };
       return Response.json({ success: true, result });
     },
     { preconnect: fetch.preconnect },

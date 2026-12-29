@@ -138,6 +138,8 @@ laranja rollback-self "$directory" "$approved_digest" "$current_deployment_id"
 laranja status-self
 ~~~
 
+Before either traffic switch the independent CLI reads both Worker versions. It checks the approved module digests, STORE bucket, coordinator bindings and presence of the optional import secret. Staging and recovery require one `gateway.mjs` per version with canonical base64 content, as in the read-only reconciliation check. An older version can omit version metadata. If either version cannot be read or verified, keep writes frozen and use the independent recovery procedure. These checks cannot compare secret values or establish that a Worker enforces a coordinator hold.
+
 Rollback requires the exact deployment, approved version, promotion message and predecessor. It creates a new deployment of the retained version. Repeat the external health and permissions checks. If history differs, the prior version is unavailable, or compatibility is uncertain, stop and use the independent [recovery procedure](self-release.md#the-first-two-releases). Retain the protected plan and backup through the recovery window, then prune them under the installation's retention policy.
 
 ### Reconcile a lost rollback reply
