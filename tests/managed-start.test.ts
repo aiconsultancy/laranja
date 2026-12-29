@@ -377,9 +377,25 @@ test("an invalid signature, foreign connection or unrelated branch cannot trigge
     expect((yield* admit(push())).status).toBe("reserved");
   }).pipe(Effect.scoped, Effect.runPromise));
 
+// Exercise SQLite directly on a new connection, bypassing the first
+// operator’s independent stop. A refusal must preserve the exact bytes.
+const verifyStop = Effect.fnUntraced(function* (path: string) {
+  const db = yield* open(path);
+  const snapshot = () =>
+    db.prepare("SELECT snapshot FROM main.managed_start WHERE id=1").get()?.[
+      "snapshot"
+    ];
+  const before = snapshot();
+  expect(typeof before).toBe("string");
+  expect(yield* Effect.flip(beginStart(db))).toMatchObject({
+    phase: "changed",
+  });
+  expect(snapshot()).toBe(before);
+}, Effect.scoped);
+
 test("interrupting the provider refresh retires the request across both delivery IDs", () =>
   Effect.gen(function* () {
-    const { admit, refs, inspect, rows } = yield* fixture;
+    const { admit, refs, inspect, rows, path } = yield* fixture;
     const started = yield* Deferred.make<void>();
     refs.head = moved;
     const event = push(moved);
@@ -397,6 +413,7 @@ test("interrupting the provider refresh retires the request across both delivery
       true,
     );
     delete refs.duringRead;
+    yield* verifyStop(path);
     expect((yield* inspect).closed).toBe(true);
     refs.head = Revision.make(pin.revision);
     for (const deliveryId of [event.deliveryId, redeliveryId])
@@ -447,12 +464,13 @@ test("a stale base, replaced or unavailable branch, and observed movement back a
 
 test("a refusal survives the original delivery, a changed delivery ID and a fresh push back", () =>
   Effect.gen(function* () {
-    const { admit, refs, rows, inspect } = yield* fixture;
+    const { admit, refs, rows, inspect, path } = yield* fixture;
     refs.head = moved;
     const event = push(moved);
     expect(yield* Effect.flip(admit(event))).toMatchObject({
       phase: "changed",
     });
+    yield* verifyStop(path);
     const retired = yield* inspect;
     expect(retired.closed).toBe(true);
     expect(retired.workspace.history).toHaveLength(0);
@@ -614,6 +632,7 @@ test("an unconfirmed custody write after insertion stays closed for independent 
     );
     expect(yield* Effect.flip(admit(push()))).toMatchObject({ phase: "store" });
     yield* fault(path, "DROP TRIGGER stop");
+    yield* verifyStop(path);
     const pending = yield* rows;
     expect(pending).toHaveLength(1);
     expect(yield* inspect).toMatchObject({
