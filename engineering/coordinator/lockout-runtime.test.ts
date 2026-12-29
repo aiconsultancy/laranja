@@ -8,6 +8,7 @@ import {
   operatorDirectory,
 } from "../../tests/gateway-lockout-fixture.ts";
 import { runLockoutProbe } from "../../tests/lockout-probe-fixture.ts";
+import { Scope } from "./environment.ts";
 import {
   activeGateway,
   executablePair,
@@ -35,6 +36,14 @@ test(
         (host) =>
           Effect.gen(function* () {
             for (const bindings of [
+              ...["namespace_id", "dispatch_namespace", "environment"].map(
+                (key) =>
+                  retained.bundle.bindings.map((binding) =>
+                    binding.name === "ENVIRONMENTS"
+                      ? { ...binding, [key]: "other" }
+                      : binding,
+                  ),
+              ),
               retained.bundle.bindings.filter(
                 (item) => item.name !== "ENVIRONMENTS",
               ),
@@ -63,6 +72,24 @@ test(
               );
             }
             const gateway = yield* activeGateway(provider, retained, host);
+            // Calls on another object and path must not evade the wrong-audience control.
+            const path = "/_serving";
+            const scopes = [
+              "studio/welcome/production",
+              "other/welcome/production",
+              "other/welcome/production",
+            ];
+            for (const scope of scopes)
+              yield* host.request(
+                Scope.make(scope),
+                new Request("https://coordinator.invalid" + path, {
+                  method: "POST",
+                }),
+              );
+            expect(gateway.trace()).toEqual(
+              scopes.map((scope) => ({ scope, path, method: "POST" })),
+            );
+            expect(gateway.trace()).toEqual([]);
             const observation = yield* gateway.observe;
             expect(observation).toMatchObject({
               kind: "identity",

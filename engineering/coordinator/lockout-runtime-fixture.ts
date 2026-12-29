@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { Effect, Schema } from "effect";
 import {
@@ -147,19 +148,24 @@ export const activeGateway = Effect.fnUntraced(function* (
   const scope = bundle.bindings.find(
     (item) => item.name === "ENVIRONMENT_SCOPE",
   )?.text;
-  const namespace = bundle.bindings.find(
+  const namespaces = bundle.bindings.filter(
     (item) => item.name === "ENVIRONMENTS",
   );
   if (
     !declares("ENVIRONMENT_SCOPE", "plain_text") ||
     scope !== production ||
-    !declares("ENVIRONMENTS", "durable_object_namespace") ||
-    namespace?.class_name !== "TrustedHost" ||
-    namespace.script_name !== "synthetic-coordinator" ||
+    !isDeepStrictEqual(namespaces, [
+      {
+        name: "ENVIRONMENTS",
+        type: "durable_object_namespace",
+        class_name: "TrustedHost",
+        script_name: "synthetic-coordinator",
+      },
+    ]) ||
     bundle.bindings.some((item) => item.name === "ENVIRONMENT_EPOCH")
   )
     return yield* Effect.die("unexpected synthetic coordinator binding");
-  const address = yield* host.restartWithGateway({
+  const { address, trace } = yield* host.restartWithGateway({
     name: "gateway",
     routes: [lockoutTarget.origin + "/*"],
     modules: true,
@@ -173,7 +179,7 @@ export const activeGateway = Effect.fnUntraced(function* (
         ? { [gatewayVersionBinding]: { id: bundle.id } }
         : {}),
     },
-    r2Buckets: ["STORE"],
+    r2Buckets: { STORE: "synthetic-gateway-store" },
     outboundService: (request) =>
       request.method === "GET" &&
       request.url === issuer + "/cdn-cgi/access/certs"
@@ -241,5 +247,5 @@ export const activeGateway = Effect.fnUntraced(function* (
       ),
     );
   });
-  return { observe, fetch: transport(dispatch), bundle, environment };
+  return { observe, fetch: transport(dispatch), bundle, environment, trace };
 });

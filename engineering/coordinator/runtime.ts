@@ -64,7 +64,10 @@ export interface CoordinatorRuntime {
   readonly restart: Effect.Effect<void, CoordinatorRuntimeError>;
   readonly restartWithGateway: (
     worker: V4WorkerOptions,
-  ) => Effect.Effect<URL, CoordinatorRuntimeError>;
+  ) => Effect.Effect<
+    { address: URL; trace: () => unknown[] },
+    CoordinatorRuntimeError
+  >;
   readonly restartWithRelay: (
     relay: OperatorRelay,
   ) => Effect.Effect<void, CoordinatorRuntimeError>;
@@ -152,6 +155,8 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   issuer: string,
   relay?: V4WorkerOptions,
 ) {
+  // One observer for all objects in the namespace, private to this boot.
+  const calls: unknown[] = [];
   const host: V4WorkerOptions = {
     name: coordinator,
     modules: true,
@@ -160,6 +165,16 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     compatibilityFlags: ["nodejs_compat"],
     r2Buckets: origin ? ["STORE", "CONTROL", "PROVIDER"] : ["STORE", "CONTROL"],
     bindings: handoverScope ? { HANDOVER: handoverScope } : {},
+    serviceBindings:
+      relay?.name === "gateway"
+        ? {
+            TRACE: (request) =>
+              request.json().then((entry) => {
+                calls.push(entry);
+                return new MiniflareResponse(null);
+              }),
+          }
+        : {},
     outboundService: (request) =>
       jwks !== undefined &&
       request.method === "GET" &&
@@ -195,7 +210,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   const namespace = yield* attempt("boot", () =>
     runtime.getDurableObjectNamespace(binding, coordinator),
   );
-  return { runtime, namespace };
+  return { runtime, namespace, trace: () => calls.splice(0) };
 });
 
 export function withRuntime<A, E, R>(
@@ -309,8 +324,8 @@ export function withRuntime<A, E, R>(
             ENVIRONMENTS: { className: "TrustedHost", scriptName: coordinator },
           },
         });
-        const { runtime } = yield* resources;
-        return yield* attempt("boot", () => runtime.ready);
+        const { runtime, trace } = yield* resources;
+        return { address: yield* attempt("boot", () => runtime.ready), trace };
       }),
       restartWithRelay,
       operatorRequest: Effect.fnUntraced(function* (url, headers) {

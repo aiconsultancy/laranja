@@ -164,17 +164,16 @@ export const ownerLockout = Effect.fnUntraced(function* (
       return yield* Effect.die("old runtime still active");
     expect(Cause.squash(inactive.cause)).toBe("active deployment changed");
     const restored = yield* activeGateway(provider, retained, host);
-    const readTrace = Effect.gen(function* () {
-      const trace = yield* host.request(
-        target.scope,
-        new Request("https://coordinator.test/fixture-environment"),
-      );
-      expect(trace.status).toBe(200);
-      return yield* Effect.promise<unknown>(() => trace.json());
-    });
-    const held = Effect.gen(function* () {
-      expect((yield* restored.environment(pending)).status).toBe(409);
-      expect(yield* readTrace).toMatchObject({
+    const held = Effect.fnUntraced(function* (gateway: typeof restored) {
+      expect((yield* gateway.environment(pending)).status).toBe(409);
+      const calls = gateway.trace();
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toEqual({
+        scope: target.scope,
+        path: "/_environment",
+        method: "POST",
+      });
+      expect(calls[1]).toMatchObject({
         signed: true,
         status: 409,
         command: yield* Schema.encodeEffect(
@@ -190,11 +189,11 @@ export const ownerLockout = Effect.fnUntraced(function* (
         },
       });
     });
-    yield* held;
+    yield* held(restored);
     expect(
       (yield* restored.environment(pending, "wrong audience")).status,
     ).toBe(403);
-    expect(yield* readTrace).toBeNull();
+    expect(restored.trace()).toEqual([]);
     const stale = yield* restored.observe;
     expect(stale).toMatchObject({
       kind: "identity",
@@ -317,7 +316,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
     });
     expect(identity.observedAt).toBeGreaterThan(ownerAfter);
     const fresh = yield* probe(identity);
-    yield* held;
+    yield* held(restored);
     expect(fresh).toMatchObject({
       ownerAfter,
       outcome: "passed",
@@ -381,5 +380,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
       recovery: { status: "verified", receipt, probe: fresh },
       nextAction: "reconcile-coordinator",
     });
+    return () =>
+      activeGateway(provider, retained, host).pipe(Effect.flatMap(held));
   });
 });

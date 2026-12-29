@@ -484,21 +484,24 @@ test.each([
               expect(allowed).toBe(true);
               expect(provider.mutations).toEqual([expectedMutation]);
               expect(provider.activeVersion()).toBe(retained.version);
-              yield* recovery(saved);
+              const restartAndCheckHold = yield* recovery(saved);
               expect(yield* status(runner, "Deliver")).toBe(409);
-              yield* host.restart;
+              yield* restartAndCheckHold();
               expect((yield* start(human)).status).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);
               const beforeRetry = provider.requests.length;
               const retry = yield* Effect.flip(rollback);
               expect(retry.phase).toBe("update");
+              expect(
+                provider.requests.filter(({ method }) => method !== "GET"),
+              ).toEqual([{ url: deploymentsUrl, method: "POST" }]);
               expect(provider.requests.slice(beforeRetry)).toContainEqual({
                 method: "GET",
                 url: deploymentsUrl,
               });
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
-              yield* host.restart;
+              yield* restartAndCheckHold();
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);
