@@ -3,11 +3,16 @@ import { expect, test } from "bun:test";
 import { Effect, Schema } from "effect";
 
 import { planIntegratedTest } from "../src/hosts/managed-integration.ts";
-import { ManagedTestSetup } from "../src/hosts/managed-results.ts";
 import {
+  ManagedTestResult,
+  ManagedTestSetup,
+} from "../src/hosts/managed-results.ts";
+import {
+  ManagedRun,
   finishManagedTest,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
+import { PlanError } from "../src/preview-plan/index.ts";
 import { common, pin, primary, script } from "./inputs-fixture.ts";
 import { service, setup, trees, web } from "./managed-fixture.ts";
 import { database, open } from "./managed-run-fixture.ts";
@@ -218,15 +223,15 @@ test.each(["passed", "failed"] as const)(
       if (first.status !== "reserved")
         return yield* Effect.die("Missing preview");
       const { run } = first;
-      yield* finishManagedTest(db, writer, {
-        run,
-        result: {
-          key: run.key,
-          head: pin.revision,
-          result: outcome,
-          durationMs: 100,
-        },
+      const receipt = yield* Schema.decodeEffect(ManagedTestResult)({
+        key: run.key,
+        head: pin.revision,
+        result: outcome,
+        durationMs: 100,
       });
+      yield* finishManagedTest(db, writer, { run, result: receipt });
+      const sameRun = Schema.toEquivalence(ManagedRun);
+      const sameReceipt = Schema.toEquivalence(ManagedTestResult);
       const sameSetup = Schema.toEquivalence(ManagedTestSetup);
       const decode = Schema.decodeUnknownEffect(ManagedTestSetup);
       const unchanged = yield* decode(merge(head));
@@ -264,10 +269,25 @@ test.each(["passed", "failed"] as const)(
         if (selection.status === "held")
           return yield* Effect.die("Test was not planned");
         expect(selection.status).toBe(changed ? "replan" : "matching-inputs");
+        let reads = 0;
         const reserve = (current: unknown, store = db) =>
           reserveManagedTest(store, {
             current: Effect.succeed(current),
-            read: sourceRead,
+            read: (input) =>
+              Effect.gen(function* () {
+                const selected = yield* decode(current).pipe(
+                  Effect.mapError(() => PlanError.make({ phase: "grant" })),
+                );
+                const allowed = () =>
+                  currentPair() && sameSetup(selected, approved);
+                if (!allowed())
+                  return yield* PlanError.make({ phase: "grant" });
+                ++reads;
+                const files = yield* sourceRead(input);
+                if (!allowed())
+                  return yield* PlanError.make({ phase: "grant" });
+                return files;
+              }),
             eligible: (selected, entry) =>
               currentPair() &&
               sameSetup(approved, selected) &&
@@ -275,8 +295,8 @@ test.each(["passed", "failed"] as const)(
               (changed
                 ? entry.action === "reserve" || entry.action === "wait"
                 : entry.action === "reuse" &&
-                  entry.run.id === run.id &&
-                  entry.result.result === outcome),
+                  sameRun(entry.run, run) &&
+                  sameReceipt(entry.result, receipt)),
           });
         previewAllowed = false;
         expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
@@ -296,6 +316,7 @@ test.each(["passed", "failed"] as const)(
         liveMapping = { from: original, to: changed ? unchanged : rebuilt };
         expect((yield* Effect.flip(reserve(next))).phase).toBe("grant");
         liveMapping = { from: original, to: approved };
+        expect(reads).toBe(0);
         if (!changed) {
           const missing = yield* open(yield* database);
           expect((yield* Effect.flip(reserve(next, missing))).phase).toBe(
@@ -322,7 +343,9 @@ test.each(["passed", "failed"] as const)(
             )).phase,
           ).toBe("grant");
         }
+        const before = reads;
         const result = yield* reserve(next);
+        expect(reads - before).toBe(2);
         expect(result.status).toBe(expected);
         if (!changed)
           expect(result).toMatchObject({ status: "reused", result: outcome });
