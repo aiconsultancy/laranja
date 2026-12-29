@@ -527,3 +527,39 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       expect(visible).toBe(false);
     }
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a signed history read stops on expiry inside the final session check", () =>
+  Effect.gen(function* () {
+    const { db, now, reader, host } = yield* fixture;
+    const source = yield* Clock.Clock;
+    let at = now * 1000 + 500;
+    const clock: Clock.Clock = {
+      currentTimeMillis: Effect.sync(() => at),
+      currentTimeMillisUnsafe: () => at,
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+      sleep: (duration) => source.sleep(duration),
+    };
+    let calls = 0;
+    let expire = 0;
+    const check = () =>
+      readPipeline(
+        db,
+        {
+          ...host,
+          sessionCurrent: () => {
+            if (++calls === expire) at = (now + 60) * 1000;
+            return true;
+          },
+        },
+        request(reader),
+      ).pipe(Effect.provideService(Clock.Clock, clock));
+    expect((yield* check()).status).toBe(200);
+    expire = calls;
+    expect(expire).toBeGreaterThan(0);
+    calls = 0;
+    expect((yield* Effect.flip(check())).phase).toBe("grant");
+    expect(calls).toBe(expire);
+  }).pipe(Effect.scoped, Effect.runPromise));

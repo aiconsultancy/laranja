@@ -136,20 +136,26 @@ const readPipeline = Effect.fnUntraced(function* (
     | { readonly response: Response; readonly current: () => boolean }
     | undefined;
   let dispatched = started;
+  const inTime = () => {
+    const now = clock.monotonicTimeNanosUnsafe();
+    if (typeof now !== "bigint" || now < dispatched || now >= deadline)
+      return false;
+    dispatched = now;
+    return true;
+  };
   const reply = yield* Effect.suspend(() => {
-    dispatched = clock.monotonicTimeNanosUnsafe();
-    if (
-      typeof dispatched !== "bigint" ||
-      dispatched < started ||
-      dispatched >= deadline
-    )
-      return Effect.fail(denied());
-    return operator.pipeline.post(body).pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.nanos(deadline - dispatched),
-        orElse: () => Effect.fail(denied()),
-      }),
+    if (!inTime()) return Effect.fail(denied());
+    // Start the timer before calling the operator. Construction is
+    // synchronous and cannot be interrupted. Check again before execution.
+    const expiry = Effect.sleep(Duration.nanos(deadline - dispatched)).pipe(
+      Effect.andThen(Effect.fail(denied())),
     );
+    const request = Effect.suspend(() => {
+      if (!inTime()) return Effect.fail(denied());
+      const post = operator.pipeline.post(body);
+      return inTime() ? post : Effect.fail(denied());
+    });
+    return Effect.raceFirst(expiry, request);
   }).pipe(
     Effect.catchDefect(() => Effect.fail(denied())),
     Effect.provideService(PipelineHandoff, (response, current) => {
@@ -177,9 +183,7 @@ const readPipeline = Effect.fnUntraced(function* (
   return yield* Effect.try({
     try: () => {
       if (!current()) throw new Error("expired operator session");
-      const now = clock.monotonicTimeNanosUnsafe();
-      if (typeof now !== "bigint" || now < dispatched || now >= deadline)
-        throw new Error("expired operator session");
+      if (!inTime()) throw new Error("expired operator session");
       writing = true;
       logger.log(text);
     },

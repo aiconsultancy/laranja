@@ -880,7 +880,7 @@ test("an indeterminate installed host check refuses both discovery and signed hi
     }
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["gap", "expiry", "rewind"])(
+test.each(["gap", "expiry", "rewind", "construction"])(
   "the local CLI budgets the POST at dispatch (%s)",
   (mode) =>
     Effect.gen(function* () {
@@ -895,6 +895,7 @@ test.each(["gap", "expiry", "rewind"])(
             : deadline - 12000000n;
       const budgets: number[] = [];
       let posted = false;
+      let ran = false;
       const clock: Clock.Clock = {
         currentTimeNanos: source.currentTimeNanos,
         currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
@@ -902,6 +903,7 @@ test.each(["gap", "expiry", "rewind"])(
         currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe(),
         monotonicTimeNanos: source.monotonicTimeNanos,
         monotonicTimeNanosUnsafe: () => {
+          if (posted && mode === "construction") return deadline;
           if (!first) return dispatched;
           first = false;
           return 200000000n;
@@ -916,7 +918,10 @@ test.each(["gap", "expiry", "rewind"])(
           deadline: PipelineDeadline.make(deadline),
           post: () => {
             posted = true;
-            return Effect.never;
+            return Effect.suspend(() => {
+              ran = true;
+              return Effect.never;
+            });
           },
         },
       });
@@ -925,8 +930,9 @@ test.each(["gap", "expiry", "rewind"])(
           read.pipe(Effect.provideService(Clock.Clock, clock)),
         )).phase,
       ).toBe("access");
-      expect(posted).toBe(mode === "gap");
-      expect(budgets).toEqual(mode === "gap" ? [12] : []);
+      expect(posted).toBe(mode === "gap" || mode === "construction");
+      expect(ran).toBe(mode === "gap");
+      expect(budgets).toEqual(posted ? [12] : []);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 

@@ -169,10 +169,15 @@ const readAttempt = Effect.fn("pipeline.read")(
       )
         return false;
       const now = verification.clock.currentTimeMillisUnsafe();
+      if (
+        !verification.validAt(actor.sessionActiveAt, now, now) ||
+        request.signal.aborted ||
+        !sessionPermits(host)
+      )
+        return false;
+      const after = verification.clock.currentTimeMillisUnsafe();
       return (
-        !request.signal.aborted &&
-        verification.validAt(actor.sessionActiveAt, now, now) &&
-        sessionPermits(host) &&
+        verification.validAt(actor.sessionActiveAt, after, after) &&
         !request.signal.aborted
       );
     };
