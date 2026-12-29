@@ -446,6 +446,7 @@ test.each([
               expect((yield* start(human)).status).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);
               yield* recovery(saved);
+              yield* host.restart;
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
               expect((yield* start(human)).status).toBe(409);

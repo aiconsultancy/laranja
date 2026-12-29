@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 
 import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
@@ -81,6 +81,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
       read: true,
       servedVersion,
     });
+    const before = readdirSync(directory).sort();
     const mismatch = yield* Effect.flip(
       provider.run(
         "reconcile-rollback-self",
@@ -115,6 +116,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
     expect(provider.requests.filter(({ method }) => method !== "GET")).toEqual([
       { url: deploymentsUrl, method: "POST" },
     ]);
+    expect(readdirSync(directory).sort()).toEqual(before);
     expect(readFileSync(plan)).toEqual(incident.planBytes);
 
     // Advance only the simulated browser and probe past the checkpoint.
@@ -129,7 +131,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
         ownerAfter,
         observation,
       }).pipe(Effect.provideService(Clock.Clock, clock));
-    const observe = (id: typeof servedVersion) =>
+    const observe = (id: typeof servedVersion | null) =>
       observeOwner(id).pipe(Effect.provideService(Clock.Clock, clock));
     const project = (report?: Effect.Success<ReturnType<typeof probe>>) =>
       projectLockoutIncident({
@@ -144,7 +146,20 @@ export const ownerLockout = Effect.fnUntraced(function* (
     expect(wrong.checks.ownerSignIn.reason).toBe(
       "owner-observation-version-mismatch",
     );
-    for (const report of [undefined, old, wrong]) {
+    const noVersion = yield* observe(null);
+    expect(noVersion).toMatchObject({
+      kind: "identity",
+      principal: lockoutTarget.owner,
+      read: true,
+    });
+    expect(noVersion.observedAt).toBeGreaterThan(ownerAfter);
+    expect(noVersion).not.toHaveProperty("servedVersion");
+    const incomplete = yield* probe(noVersion);
+    expect(incomplete.checks.servedVersion.verdict).toBe("pass");
+    expect(incomplete.checks.ownerSignIn.reason).toBe(
+      "owner-observation-version-unconfirmed",
+    );
+    for (const report of [undefined, old, wrong, incomplete]) {
       expect(yield* project(report)).toMatchObject({
         incident: "confirmed",
         nextAction: "verify-recovery",

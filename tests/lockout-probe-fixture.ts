@@ -37,12 +37,19 @@ interface LockoutEvidence {
   readonly refuseVerifier?: boolean;
 }
 
-const gatewayResponse = (url: string, version: string, assertion?: string) =>
+const gatewayResponse = (
+  url: string,
+  version: string | null,
+  assertion?: string,
+) =>
   worker.fetch(
     new Request(url, {
       headers: assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {},
     }),
-    { ...fixture().env, [gatewayVersionBinding]: { id: version } },
+    {
+      ...fixture().env,
+      ...(version === null ? {} : { [gatewayVersionBinding]: { id: version } }),
+    },
   );
 
 const decodeIdentity = Schema.decodeUnknownEffect(
@@ -55,7 +62,7 @@ const decodeIdentity = Schema.decodeUnknownEffect(
 // Model the manual browser step with a synthetic signed Access assertion. The
 // saved evidence still contains only the observed identity, version and time.
 export const observeOwner = Effect.fnUntraced(function* (
-  servedVersion: string,
+  servedVersion: string | null,
   access: "allowed" | "refused" = "allowed",
 ) {
   const jwt = yield* Effect.promise(() =>
