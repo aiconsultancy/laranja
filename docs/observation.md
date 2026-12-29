@@ -84,6 +84,16 @@ The warning starts at the configured instant, even after a successful check. The
 
 Supply plain decoded records from the trusted receiver under a reliable clock. Verify the watch, permissions, observer identity, test provenance and latest sample independently. Keep the report private to an authorised operator. This offline comparison performs no provider checks, scheduling or notification. It cannot resolve an incident or authorise a release or recovery.
 
+### Check a service dependency offline
+
+Run `bun test tests/monitor-dependency.test.ts`. Give [monitorDependency](../tools/monitor-dependency.ts) the operator’s watch, the independent heartbeat receipt and up to three authenticated probes in increasing order of measurement time. Pin the same route scope, release pair and observer as above, plus the dependency kind, owner and permanent slot. Assign a new slot when the endpoint, identity, test or other binding changes. For a runner, also pin the approved CLI digest.
+
+Record whether the observer could read the intended Git repository, confirm a test webhook at its receiver, pull the expected registry artefact or reach the expected backend through the tunnel. A webhook enqueue acknowledgement alone cannot show delivery. Use `failed` for a confirmed failure, including a runner known to be unavailable. An available runner requires the digest of the executable actually running. A different digest gives `version-skew`. Use `unreachable` for inconclusive contact.
+
+Include the latest attempt and the last reliable probe, even after repeated contact failures. A rejected or repeated probe stops the comparison and leaves earlier accepted evidence as history. Only a matching latest probe and heartbeat both under 60 seconds old can give a current result. Loss of heartbeat recommends `alert-observer-loss`. Investigate the reported risk with the owner and repeat the indicated test. A pass leaves progression unassessed.
+
+The trusted receiver verifies permissions, identity, provenance, slot bindings, ordering and completeness before supplying plain records under synchronised clocks. Keep provider messages and secrets out of the samples. This private advisory performs no polling, retention, alert delivery or release action. It cannot establish customer impact or decide recovery.
+
 ## Production release evidence
 
 A [coordinator observer](../engineering/coordinator/README.md#independent-production-observation) uses a separate service identity with no team grants, verifier role or runner role. The gateway returns `X-Laranja-Generation` on production HTML and stylesheet responses, including an absent optional stylesheet. The external probe checks this value on both responses before comparing the bundle digest. This distinguishes a rollback from an older route serving the same content. Preview URLs omit the header. The dashboard’s project check remains separate and cannot settle a release.
