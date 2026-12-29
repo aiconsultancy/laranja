@@ -746,6 +746,45 @@ function restoreHistory(kv: InspectionStore, order: Approval["order"]) {
   return { records, closing };
 }
 
+// Shared by inspection and admission. Evaluate the original sequence
+// before grouping attempts by order for the renewal checks.
+export function attemptOrder(
+  kv: ReadStore,
+  execution: Approval,
+  earliest: number,
+) {
+  // A renewed approval can change time, and a backup can have a different
+  // order. One digest must always identify the same complete order.
+  // Each known renewal ended its predecessor's window, even when both
+  // have since been replaced. Keep the earliest feasible use per digest.
+  const orders = new Map([
+    [execution.digest, { approval: execution, earliest }],
+  ]);
+  return (approval: Approval, through: number) => {
+    earliest = Math.max(earliest, approval.approvedAt);
+    if (earliest > through) return false;
+    const { digest, order } = approval;
+    const previous = orders.get(digest);
+    if (previous) {
+      const prior = previous.approval;
+      if (
+        !sameOrder(prior.order, order) ||
+        (approval.approvedAt === prior.approvedAt
+          ? !sameDecision(approval, prior)
+          : approval.approvedAt < previous.earliest)
+      )
+        return false;
+    } else if (
+      hasExecution(kv, digest) ||
+      !sameInstruction(order.instruction, execution.order.instruction) ||
+      !sameTarget(order.target, execution.order.target)
+    )
+      return false;
+    orders.set(digest, { approval, earliest });
+    return true;
+  };
+}
+
 // Confirmation clears the entire attempts record, including backup orders.
 // Compare each digest's execution, attempts in write order and latest
 // approval before allowing either a renewal or a transition.
@@ -760,12 +799,18 @@ function retainedDecisions(
   const { records, closing } = history;
   const attempts = new Map<Approval["digest"], Approval[]>([[digest, []]]);
   if (closing) attempts.set(closing.digest, []);
+  const ordered = closing && attemptOrder(kv, closing, closing.approvedAt);
   for (const row of records) {
-    if (
-      !sameInstruction(row.order.instruction, order.instruction) ||
-      !sameTarget(row.order.target, order.target)
-    )
-      return;
+    // A missing latest approval may be restaged from retained evidence.
+    // It never extends that attempt beyond its recorded authority.
+    const latest = Option.getOrUndefined(
+      decodeApproval(kv.get(approvalKey(row.digest))),
+    );
+    const through =
+      latest && latest.approvedAt > row.approvedAt
+        ? Math.min(latest.approvedAt, row.authority.expires - 1)
+        : row.authority.expires - 1;
+    if (!ordered?.(row, through)) return;
     const steps = attempts.get(row.digest) ?? [];
     const previous = steps.at(-1);
     if (previous && previous.approvedAt >= row.approvedAt) return;

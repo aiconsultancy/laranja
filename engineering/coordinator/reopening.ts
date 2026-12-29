@@ -3,20 +3,17 @@ import { Effect, Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
-import { Target } from "./delivery.ts";
 import {
   HandoverApproval,
   ReopeningAttempts as Attempts,
   reopeningAttemptsKey as attemptsKey,
   reopeningKey as confirmedKey,
-  hasExecution,
+  attemptOrder,
   restoreOrderKey,
   decisionWindow,
-  sameDecision,
   type ReadStore,
   type Decision,
 } from "./handover-approval.ts";
-import { HandoverInstruction } from "./handover.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
@@ -53,9 +50,6 @@ const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
 
 // Project only the evidence needed to compare with R2. Never try to confirm
 // a write here, even if a stamp is visible on the live object.
-const sameTarget = Schema.toEquivalence(Target);
-const sameInstruction = Schema.toEquivalence(HandoverInstruction);
-const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
 export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
   execution: Approval | undefined,
@@ -73,38 +67,13 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
     return { decisions, record: undefined };
   }
-  // A renewed approval can change time, and a backup can have a different
-  // order. One digest must always identify the same complete order.
-  // Each known renewal ended its predecessor's window, even when both
-  // have since been replaced. Keep the earliest feasible use per digest.
-  const orders = new Map([
-    [execution.digest, { approval: execution, earliest }],
-  ]);
+  const ordered = attemptOrder(kv, execution, earliest);
   let superseded = false;
   const matches = (approval: Approval) => {
     const window = decisionWindow(kv, approval, now, execution);
-    earliest = Math.max(earliest, approval.approvedAt);
-    if (!window || earliest > window.through) return false;
+    if (!window || !ordered(approval, window.through)) return false;
     if (!window.exact) superseded = true;
-    const { digest, order } = approval;
-    const previous = orders.get(digest);
-    if (previous) {
-      const prior = previous.approval;
-      if (
-        !sameOrder(prior.order, order) ||
-        (approval.approvedAt === prior.approvedAt
-          ? !sameDecision(approval, prior)
-          : approval.approvedAt < previous.earliest)
-      )
-        return false;
-    } else if (
-      hasExecution(kv, digest) ||
-      !sameInstruction(order.instruction, execution.order.instruction) ||
-      !sameTarget(order.target, execution.order.target)
-    )
-      return false;
     decisions.push(window);
-    orders.set(digest, { approval, earliest });
     return true;
   };
   if (saved !== undefined) {

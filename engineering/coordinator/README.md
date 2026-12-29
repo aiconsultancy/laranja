@@ -645,11 +645,14 @@ and reopening records and the stamped R2 pointer independently.
 Label admission and projection read at most 64 executions plus one overflow
 row. Restore records the digest of the closing order in the same transaction
 as its execution. A retry or backup order checks that execution and every
-retained attempt, including the original fence version. A damaged order
+retained attempt, including the original fence version and the order
+of attempts across separate approvals. A damaged order
 or conflicting attempt stops reopening. Preserve both stores for independent
 reconciliation. For a journal already closed by an older writer without
 this index, the fallback reads up to 65 executions plus one overflow row.
-Reconcile an interrupted older Restore beyond that limit before upgrading.
+This limit applies to completed as well as interrupted older Restores.
+Beyond it, receipt replay and renewal refuse. Reconcile independently
+before upgrading.
 Before installation,
 measure Restore with the longest expected list of attempts and Deliver with
 the largest supported bundles against the host time limit.

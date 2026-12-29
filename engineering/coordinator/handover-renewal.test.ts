@@ -162,3 +162,58 @@ test.each(["source version", "closing decision", "legacy closing decision"])(
     ),
   30000,
 );
+
+test(
+  "the ordered attempts must fit the approvals across both Restore orders",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const pin = yield* site.stage(restorePaused);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        const fence = yield* site.readRelease;
+        const fault = scope + "/approval-fault";
+        yield* site.put(fault, "fail-reopening");
+        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        const other = yield* site.stage(restorePaused, covered);
+        expect((yield* site.approve(other, backup)).status).toBe(200);
+        expect((yield* site.submit(operator, other)).status).toBe(409);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(fault));
+        const { storage } = yield* site.snapshot;
+        const original = yield* decodeRecord(
+          storage["handover:execution:" + pin],
+        );
+        const second = yield* decodeRecord(
+          storage["handover:approval:" + other],
+        );
+        expect(original.approvedAt).toBeLessThan(second.approvedAt);
+        const first = {
+          ...original,
+          authority: { ...original.authority, expires: second.approvedAt },
+        };
+        const history = {
+          ...storage,
+          ["handover:execution:" + pin]: first,
+          [approvalKey(original.digest)]: first,
+        };
+        const restore = (approvals: readonly unknown[]) =>
+          site.loadSnapshot({
+            ...history,
+            [reopeningAttemptsKey]: { fence: fence.version, approvals },
+          });
+        yield* site.pinReceipt(restorePaused);
+        yield* restore([second, first]);
+        yield* host.restart;
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(operator, other)).status).toBe(409);
+        expect((yield* site.approve(other, backup)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* restore([first, second]);
+        expect((yield* site.submit(operator, other)).status).toBe(200);
+      }),
+    ),
+  30000,
+);
