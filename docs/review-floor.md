@@ -29,3 +29,11 @@ The v1 journal uses the schema’s exact field order for subject keys. The tests
 Before counting any reviews, examine the whole history, including later refused attempts. A later objection, retraction, conflicting result or lost provenance requires independent reconciliation. Never infer approval from the first recorded verdict alone.
 
 Pass a complete, stable plain dispatch and bounded bytes at handoff. The adapter copies them immediately so a receive buffer can be reused after the call. Run the returned effect once under the same operator fence. The verifier must never use the journal connection or change the transaction.
+
+## Check the critical preset offline
+
+Run `bun test tests/review-submit.test.ts` for the [critical evidence check](../src/hosts/review-evidence.ts). In this rehearsal a single exact subject has three approvals. One comes from each prescribed xhigh agent and one from an independent authorized human. An approval with observations is eligible only when the host verifies that no blocker remains. Each requires a distinct principal, independently resolved identity, dispatch and provenance. No author or delegating author may participate.
+
+Use the same private journal and operator fence as submission. Keep a separate trusted log of every attempt, including refused attempts and later objections. Authenticate the operator before any read. The synchronous host must independently verify the complete log in journal order, the current subject, trusted review requirements, all authors, grants, findings, original bytes and independent provenance. Return null if any proof has expired, been withdrawn or cannot be verified. Keep those facts stable across the entire check. Journal contents alone cannot prove completeness or current authorization.
+
+All three independently verified attempts must match the committed entries. A fourth attempt, including a refused objection, stops this simple check. Resolve ambiguous histories independently. Never drop a row or choose a favorable subset. A valid result reports the checked subject and dispatch IDs to the private operator. It cannot authorize merging or delivery. Revalidate at any subsequent decision. The separate quality checklists, branch rules and integration checks still apply. The rehearsal does not cover focused rechecks, evidence reuse across changes or hosted verification.
