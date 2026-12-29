@@ -618,22 +618,41 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
 test("direct delivery keeps skipped tests separate from measured health across release clients", async () => {
   const view = directEnvironmentView;
   if (!view.direct) throw new Error("Missing direct delivery fixture");
-  for (const [health, label] of [
-    ["healthy", "Healthy"],
-    ["unknown", "Health unknown"],
+  for (const [health, label, blockers] of [
+    ["healthy", "Healthy", []],
+    [
+      "unhealthy",
+      "Unhealthy",
+      ["The independent check failed. Investigate before recovery."],
+    ],
+    [
+      "unknown",
+      "Health unknown",
+      ["The observation expired. Check the service independently."],
+    ],
   ] as const) {
-    const snapshot = { ...view, health };
+    const snapshot = {
+      ...view,
+      health,
+      blockers,
+      history: view.history.map((row) =>
+        health === "unhealthy" && row.result === "verified"
+          ? { ...row, result: "failed" as const }
+          : row,
+      ),
+    };
+    expect(snapshot.actions).toEqual([]);
     const { call, inputs } = environmentSite(snapshot);
     const page = await call("/p/environment");
     expect(page.status).toBe(200);
     const content = await page.text();
     for (const text of [
-      "Direct delivery · ",
-      "welcome",
-      "Tests · Not run",
+      `<b>Direct delivery · <bdi>${view.direct.serviceId}</bdi></b>`,
+      "<span>Tests · Not run</span>",
       label,
+      ...blockers,
       "2026-12-18T14:21:00.000Z",
-      view.direct.planId,
+      `<summary>Release evidence</summary><dl><dt>Direct delivery plan ID</dt><dd>${view.direct.planId}</dd>`,
     ])
       expect(content).toContain(text);
     expect(content).not.toContain("<form");
@@ -642,16 +661,17 @@ test("direct delivery keeps skipped tests separate from measured health across r
     ).toEqual(snapshot);
     const get = await call("/p/mcp", rpc("get_environment"));
     expect(bodyOf(await get.json()).result.structuredContent).toEqual(snapshot);
-    const operation = "publish-welcome";
+    const operation = PhasePage.fields.operation.make("publish-welcome");
     const events = await call(
       "/p/mcp",
       rpc("get_environment_events", { operation }),
     );
-    expect(bodyOf(await events.json()).result.structuredContent).toMatchObject({
-      operation,
-      mode: "snapshot",
-      snapshot,
-    });
+    const pageData = Schema.decodeUnknownSync(PhasePage)(
+      bodyOf(await events.json()).result.structuredContent,
+    );
+    expect(pageData.operation).toBe(operation);
+    expect(pageData.mode).toBe("snapshot");
+    expect(pageData.snapshot).toEqual(snapshot);
     expect(inputs).toEqual([{}, {}, {}, {}]);
   }
 });
