@@ -363,27 +363,29 @@ test.each([0, 1] as const)(
 test("an exit cannot stand in for a selected report, even when the default is command-only", () =>
   Effect.gen(function* () {
     const db = yield* open(yield* database);
+    const selected = {
+      command: setup.execution.command,
+      report: "reports/browser.json",
+    };
     const configured = {
       ...setup,
       catalog: {
         ...setup.catalog,
         test: {
           required: true,
-          approved: [
-            ...commandSetup.catalog.test.approved,
-            ...setup.catalog.test.approved,
-          ],
+          approved: [...commandSetup.catalog.test.approved, selected],
         },
       },
       choices: {
         head: pin.revision,
         root: pin.root,
-        test: setup.catalog.test.approved[0],
+        test: selected,
       },
     };
     const source = {
       ...commands,
       current: Effect.succeed(configured),
+      verifiedReport: () => true,
       verified: () => true,
     };
     const job = yield* reserveManagedTest(db, source);
@@ -407,4 +409,32 @@ test("an exit cannot stand in for a selected report, even when the default is co
         )).phase,
       ).toBe("evidence");
     expect((yield* reserveManagedTest(db, source)).status).toBe("waiting");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("unsupported report paths cannot consume a run slot", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    for (const report of ["reports/unit.xml", "reports/unit.trx"]) {
+      const current = {
+        ...setup,
+        catalog: {
+          ...setup.catalog,
+          test: {
+            required: true,
+            approved: [{ command: "unit", report }],
+          },
+        },
+      };
+      const source = {
+        ...host,
+        current: Effect.succeed(current),
+        verifiedReport: () => true,
+      };
+      expect((yield* Effect.flip(reserveManagedTest(db, source))).phase).toBe(
+        "evidence",
+      );
+    }
+    expect(
+      db.prepare("SELECT COUNT(*) AS jobs FROM managed_tests").get()?.["jobs"],
+    ).toBe(0);
   }).pipe(Effect.scoped, Effect.runPromise));

@@ -21,15 +21,22 @@ import {
 } from "./inputs-fixture.ts";
 import {
   image,
-  check,
   execution,
   service,
-  setup,
+  setup as configured,
   web,
   shared,
   trees,
 } from "./managed-fixture.ts";
 
+const check = { command: execution.command, report: null };
+const setup = {
+  ...configured,
+  catalog: {
+    ...configured.catalog,
+    test: { required: true, approved: [check] },
+  },
+};
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 type Receipt = typeof ManagedTestResult.Type;
 type Pins = NonNullable<typeof ManagedTestSetup.Type.execution>;
@@ -74,13 +81,38 @@ const cached =
       key.fingerprint === receipt.key.fingerprint ? receipt : null,
     );
 
+test("a report check never reuses a summary-only advisory receipt", () =>
+  Effect.gen(function* () {
+    const origin = yield* initial;
+    for (const report of [
+      "reports/unit.xml",
+      "reports/unit.trx",
+      "reports/browser.json",
+    ]) {
+      const current = {
+        ...setup,
+        catalog: {
+          ...setup.catalog,
+          test: { required: true, approved: [{ ...check, report }] },
+        },
+      };
+      const structured = yield* select(current, () =>
+        Effect.die("summary lookup"),
+      );
+      if (structured.status !== "needed")
+        return yield* Effect.die("expected report host");
+      if (report === "reports/unit.xml")
+        expect(String(structured.key.fingerprint)).toBe(
+          "9db4758585dc922addd3b2a391361a22bc72d3084b89242d56d4b81b10b81359",
+        );
+      expect(structured.key.fingerprint).not.toBe(origin.key.fingerprint);
+    }
+  }).pipe(Effect.runPromise));
+
 test("matching red and green results survive new PRs, heads and reordered committed inputs", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const origin = yield* initial;
-      expect(String(origin.key.fingerprint)).toBe(
-        "9db4758585dc922addd3b2a391361a22bc72d3084b89242d56d4b81b10b81359",
-      );
       const head = "f".repeat(40);
       const base = "9".repeat(40);
       const branch = { ...source, ref: "refs/heads/another" };
@@ -262,7 +294,10 @@ test("isolate installations, project and service scope, repository bindings, pol
         {
           catalog: {
             ...catalog,
-            test: { required: true, approved: [{ ...check, report: null }] },
+            test: {
+              required: true,
+              approved: [{ ...check, report: "reports/browser.json" }],
+            },
           },
         },
         {

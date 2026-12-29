@@ -187,7 +187,10 @@ export const selectManagedTest = Effect.gen(function* () {
   const host = yield* ManagedTestHost;
   const planned = yield* prepareManagedTest(host);
   if (planned.status !== "needed") return planned;
-  const { setup, report: _report, ...target } = planned;
+  const { setup, report, ...target } = planned;
+  // This summary-only lookup cannot authenticate report bytes. Require
+  // the reservation host to verify the original run and digest.
+  if (report !== null) return target;
   const { key } = target;
   const result = yield* Schema.decodeUnknownEffect(
     Schema.NullOr(ManagedTestResult),

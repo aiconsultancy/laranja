@@ -26,12 +26,18 @@
         "name": "",
         "testDir": "/work/synthetic",
         "testIgnore": [],
-        "testMatch": ["**/*.@(spec|test).?(c|m)[jt]s?(x)"],
+        "testMatch": [
+          "**/*.@(spec|test).?(c|m)[jt]s?(x)"
+        ],
         "timeout": 30000
       }
     ],
     "quiet": false,
-    "reporter": [["json"]],
+    "reporter": [
+      [
+        "json"
+      ]
+    ],
     "reportSlowTests": {
       "max": 5,
       "threshold": 300000
@@ -50,7 +56,49 @@
       "file": "site.spec.cjs",
       "column": 0,
       "line": 0,
-      "specs": [],
+      "specs": [
+        {
+          "title": "throws",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 1,
+                  "error": {
+                    "value": "'synthetic'"
+                  },
+                  "errors": [
+                    {
+                      "message": "'synthetic'"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-29T02:34:11.124Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "e14a11516c0a10425841-881ce6b1755c5bfc5e97",
+          "file": "site.spec.cjs",
+          "line": 3,
+          "column": 1
+        }
+      ],
       "suites": [
         {
           "title": "",
@@ -79,7 +127,7 @@
                       "stdout": [],
                       "stderr": [],
                       "retry": 0,
-                      "startTime": "2026-12-29T02:22:36.314Z",
+                      "startTime": "2026-12-29T02:34:11.111Z",
                       "annotations": [],
                       "attachments": []
                     }
@@ -89,49 +137,8 @@
               ],
               "id": "e14a11516c0a10425841-ceb2a9e347b8ca6c4d1d",
               "file": "site.spec.cjs",
-              "line": 3,
-              "column": 3
-            },
-            {
-              "title": "saves",
-              "ok": false,
-              "tags": [],
-              "tests": [
-                {
-                  "timeout": 30000,
-                  "annotations": [],
-                  "expectedStatus": "passed",
-                  "projectId": "",
-                  "projectName": "",
-                  "results": [
-                    {
-                      "workerIndex": 0,
-                      "parallelIndex": 0,
-                      "status": "failed",
-                      "duration": 0,
-                      "error": {
-                        "value": "'synthetic failure'"
-                      },
-                      "errors": [
-                        {
-                          "message": "'synthetic failure'"
-                        }
-                      ],
-                      "stdout": [],
-                      "stderr": [],
-                      "retry": 0,
-                      "startTime": "2026-12-29T02:22:36.333Z",
-                      "annotations": [],
-                      "attachments": []
-                    }
-                  ],
-                  "status": "unexpected"
-                }
-              ],
-              "id": "e14a11516c0a10425841-93129ba0c9443c98e7a9",
-              "file": "site.spec.cjs",
-              "line": 4,
-              "column": 3
+              "line": 2,
+              "column": 23
             }
           ]
         }
@@ -140,8 +147,8 @@
   ],
   "errors": [],
   "stats": {
-    "startTime": "2026-12-29T02:22:35.212Z",
-    "duration": 1181.5380000000002,
+    "startTime": "2026-12-29T02:34:10.162Z",
+    "duration": 1069.967,
     "expected": 1,
     "skipped": 0,
     "unexpected": 1,

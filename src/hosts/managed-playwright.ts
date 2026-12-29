@@ -20,7 +20,7 @@ const startTime = Schema.String.check(
     const utc = DateTime.make(value);
     return Option.isSome(utc) && DateTime.formatIso(utc.value) === value;
   }),
-);
+).pipe(Schema.decodeTo(Schema.DateTimeUtcFromString));
 const Report = Schema.Struct({
   config: Schema.StructWithRest(
     Schema.Struct({
@@ -136,11 +136,14 @@ function shallow(value: unknown, depth = 0): boolean {
 function agrees(
   spec: typeof Spec.Type,
   project: typeof Project.Type,
-  duration: number,
+  stats: typeof Report.Type.stats,
 ) {
   const [test] = spec.tests;
   const [attempt] = test.results;
   const passed = attempt.status === "passed";
+  const offset =
+    DateTime.toEpochMillis(attempt.startTime) -
+    DateTime.toEpochMillis(stats.startTime);
   return (
     test.projectId === project.id &&
     test.projectName === project.name &&
@@ -149,7 +152,8 @@ function agrees(
     passed === (attempt.error === undefined) &&
     passed === (attempt.errors.length === 0) &&
     (!passed || attempt.errorLocation === undefined) &&
-    attempt.duration <= Math.ceil(duration)
+    offset >= 0 &&
+    offset <= Math.ceil(stats.duration) - attempt.duration
   );
 }
 
@@ -171,7 +175,7 @@ function corroborates(
       if (
         seen.size >= 256 ||
         seen.has(spec.id) ||
-        !agrees(spec, project, stats.duration)
+        !agrees(spec, project, stats)
       )
         return false;
       seen.add(spec.id);

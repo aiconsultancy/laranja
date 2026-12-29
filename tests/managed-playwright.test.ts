@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 import { type Brand, Effect, Schema } from "effect";
 
@@ -11,10 +12,20 @@ import {
   finishManagedPlaywright,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
-import mixedExample from "./fixtures/playwright-mixed.json" with { type: "json" };
-import passExample from "./fixtures/playwright-passed.json" with { type: "json" };
-import { pin } from "./inputs-fixture.ts";
+import { common, pin, primary } from "./inputs-fixture.ts";
 import { setup, trees } from "./managed-fixture.ts";
+import {
+  attempt,
+  config,
+  error,
+  failed,
+  failure,
+  item,
+  passed,
+  spec,
+  stats,
+  suite,
+} from "./managed-playwright-fixture.ts";
 import { database, open } from "./managed-run-fixture.ts";
 
 export type Contract<
@@ -46,90 +57,6 @@ const encode = Schema.encodeEffect(
 );
 const bytes = (value: unknown) => encode(value).pipe(Effect.map(text));
 
-// Synthetic subset of a 1.59.1 JSON file, including a nested describe block.
-// Attachment paths and error output are opaque, even when hostile.
-const startTime = "2026-01-02T03:04:05.000Z";
-const project = { id: "", name: "", repeatEach: 1, retries: 0 };
-const config = {
-  version: "1.59.1",
-  reporter: [["json"]],
-  shard: null,
-  projects: [project],
-};
-const stats = {
-  startTime,
-  duration: 101.5,
-  expected: 1,
-  unexpected: 0,
-  skipped: 0,
-  flaky: 0,
-};
-const attempt = {
-  workerIndex: 0,
-  parallelIndex: 0,
-  status: "passed",
-  duration: 5,
-  errors: [],
-  stdout: [{ text: "private output" }],
-  stderr: [],
-  retry: 0,
-  startTime,
-  annotations: [],
-  attachments: [],
-};
-const item = {
-  timeout: 30000,
-  annotations: [],
-  expectedStatus: "passed",
-  projectId: "",
-  projectName: "",
-  results: [attempt],
-  status: "expected",
-};
-const location = { file: "site.spec.ts", line: 2, column: 1 };
-const spec = {
-  ...location,
-  id: "a".repeat(20) + "-" + "b".repeat(20),
-  title: "site",
-  ok: true,
-  tags: [],
-  tests: [item],
-};
-const error = { message: "private error" };
-const failed = {
-  ...spec,
-  id: "a".repeat(20) + "-" + "c".repeat(20),
-  title: "login",
-  ok: false,
-  line: 3,
-  tests: [
-    {
-      ...item,
-      status: "unexpected",
-      results: [
-        {
-          ...attempt,
-          status: "failed",
-          error,
-          errors: [error],
-          attachments: [
-            { name: "log", contentType: "text/plain", path: "../../private" },
-          ],
-        },
-      ],
-    },
-  ],
-};
-const suite = { ...location, title: "smoke", specs: [spec] };
-const passed = { config, suites: [suite], errors: [], stats };
-const failure = {
-  ...passed,
-  stats: { ...stats, unexpected: 1 },
-  suites: [
-    { ...suite, specs: [spec], suites: [{ ...suite, specs: [failed] }] },
-  ],
-};
-
 test.each([0, 1] as const)(
   "trusted Playwright exit %i is bound to the exact file and reservation through reopen",
   (exitCode) =>
@@ -157,20 +84,8 @@ test.each([0, 1] as const)(
       expect(Schema.is(ManagedPlaywrightEvidence.fields.digest)("bad")).toBe(
         false,
       );
-      const eligibleWith =
-        (stored: typeof signed | undefined): Host["eligible"] =>
-        (_setup, check) =>
-          check.action !== "reuse" ||
-          (stored !== undefined &&
-            check.run.id === stored.exit.run.id &&
-            check.result.durationMs === stored.exit.durationMs &&
-            check.result.result ===
-              (stored.exit.exitCode ? "failed" : "passed") &&
-            stored.path === path &&
-            stored.digest === hash(input.bytes));
       const trusted: Host = {
         ...host,
-        eligible: eligibleWith(signed),
         verifiedReport: (setup, actual) =>
           setup.serviceId === job.run.key.serviceId &&
           Schema.toEquivalence(ManagedPlaywrightEvidence)(actual, signed),
@@ -246,6 +161,16 @@ test.each([0, 1] as const)(
           (yield* Effect.flip(finishManagedPlaywright(db, permissive, bad)))
             .phase,
         ).toBe("evidence");
+      const unavailable = {
+        ...trusted,
+        verifiedReport: () => {
+          throw new Error("offline");
+        },
+      };
+      expect(
+        (yield* Effect.flip(finishManagedPlaywright(db, unavailable, input)))
+          .phase,
+      ).toBe("store");
       expect((yield* reserveManagedTest(db, host)).status).toBe("waiting");
       const outcome = yield* finishManagedPlaywright(db, trusted, input);
       expect(outcome).toEqual({
@@ -262,21 +187,82 @@ test.each([0, 1] as const)(
         (yield* Effect.flip(finishManagedPlaywright(reopened, host, input)))
           .phase,
       ).toBe("grant");
+      const different = { ...input, bytes: otherBytes };
       expect(
         (yield* Effect.flip(
-          reserveManagedTest(reopened, {
-            ...trusted,
-            eligible: eligibleWith(undefined),
-          }),
+          finishManagedPlaywright(reopened, trusted, different),
         )).phase,
       ).toBe("grant");
+      // Even if a host accepts the replacement, the stored digest is immutable.
+      expect(
+        (yield* Effect.flip(
+          finishManagedPlaywright(reopened, permissive, different),
+        )).phase,
+      ).toBe("evidence");
+      const { verifiedReport: _missing, ...legacy } = trusted;
+      for (const denied of [
+        host,
+        legacy,
+        { ...trusted, eligible: () => false },
+      ])
+        expect(
+          (yield* Effect.flip(reserveManagedTest(reopened, denied))).phase,
+        ).toBe("grant");
+      expect(
+        (yield* Effect.flip(reserveManagedTest(reopened, unavailable))).phase,
+      ).toBe("store");
+      const head = "f".repeat(40);
+      const next = {
+        ...trusted,
+        current: Effect.succeed({
+          ...planned,
+          choices: { ...planned.choices, head },
+          catalog: { ...planned.catalog, head },
+          discovery: { ...planned.discovery, head },
+          registration: {
+            pin: { ...pin, revision: head, changeId: "C-25" },
+            contributions: [common, { ...primary, revision: head }],
+          },
+        }),
+      };
+      expect(yield* reserveManagedTest(reopened, next)).toMatchObject({
+        status: "reused",
+        head,
+        origin: outcome,
+      });
       expect(yield* reserveManagedTest(reopened, trusted)).toMatchObject({
         status: "reused",
         origin: outcome,
       });
+      const stored = reopened
+        .prepare("SELECT entry FROM managed_tests")
+        .get()?.["entry"];
+      expect(stored).toContain(signed.digest);
+      expect(stored).not.toContain("private");
+
+      reopened
+        .prepare("UPDATE managed_tests SET entry=json_set(entry,'$.digest',?)")
+        .run(hash(otherBytes));
       expect(
-        reopened.prepare("SELECT entry FROM managed_tests").get()?.["entry"],
-      ).not.toContain("private");
+        (yield* Effect.flip(reserveManagedTest(reopened, trusted))).phase,
+      ).toBe("grant");
+
+      // This is the exact pre-intake summary-only row, with the original
+      // fingerprint. Neither a broad grant nor a retry can upgrade it.
+      reopened.exec(
+        "UPDATE managed_tests SET entry=json_remove(entry,'$.digest')",
+      );
+      const prior = yield* open(file);
+      expect(
+        (yield* Effect.flip(reserveManagedTest(prior, permissive))).phase,
+      ).toBe("evidence");
+      expect(
+        (yield* Effect.flip(finishManagedPlaywright(prior, trusted, input)))
+          .phase,
+      ).toBe("evidence");
+      expect(
+        prior.prepare("SELECT entry FROM managed_tests").get()?.["entry"],
+      ).not.toContain("digest");
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
@@ -323,6 +309,13 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
       ...passed,
       suites: [{ ...suite, specs: [{ ...spec, tests: [test] }] }],
     });
+    const atEnd = yield* bytes(
+      withTest({
+        ...item,
+        results: [{ ...attempt, startTime: "2026-01-02T03:04:05.097Z" }],
+      }),
+    );
+    expect(String(yield* checkPlaywright(atEnd, 0, 507))).toBe(hash(atEnd));
     for (const bad of [
       {},
       { ...passed, errors: [error] },
@@ -334,7 +327,10 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
       { ...passed, config: { ...config, shard: { current: 1, total: 2 } } },
       {
         ...passed,
-        config: { ...config, projects: [{ ...project, retries: 1 }] },
+        config: {
+          ...config,
+          projects: [{ ...config.projects[0], retries: 1 }],
+        },
       },
       { ...passed, suites: [{ ...suite, specs: [] }] },
       {
@@ -363,6 +359,9 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
         { duration: -1 },
         { duration: 200 },
         { startTime: "bad" },
+        { startTime: "2025-01-02T03:04:05.000Z" },
+        { startTime: "2027-01-02T03:04:05.000Z" },
+        { startTime: "2026-01-02T03:04:05.098Z" },
       ].map((changes) =>
         withTest({ ...item, results: [{ ...attempt, ...changes }] }),
       ),
@@ -372,14 +371,16 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
   }).pipe(Effect.scoped, Effect.runPromise));
 
 // Generated offline with the 1.59.1 JSON reporter. Only checkout paths were
-// replaced. Restore the reporter's indentation after repository formatting.
+// replaced. Check the original bytes without re-encoding the fixtures.
 test("anonymous group and thrown string match the reporter files", () =>
   Effect.gen(function* () {
     for (const [example, code] of [
-      [passExample, 0],
-      [mixedExample, 1],
+      ["passed", 0],
+      ["mixed", 1],
     ] as const) {
-      const file = yield* bytes(example);
+      const file = readFileSync(
+        new URL(`./fixtures/playwright-${example}.json.raw`, import.meta.url),
+      );
       expect(String(yield* checkPlaywright(file, code, 5000))).toBe(hash(file));
     }
   }).pipe(Effect.runPromise));
