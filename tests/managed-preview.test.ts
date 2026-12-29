@@ -10,7 +10,7 @@ import {
   planManagedPreview,
 } from "../src/hosts/managed-preview.ts";
 import { pin } from "./inputs-fixture.ts";
-import { setup } from "./managed-fixture.ts";
+import { service, setup } from "./managed-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 type Catalog = typeof ManagedPreviewCatalog.Type;
@@ -133,6 +133,19 @@ test("an absent, disabled or unlisted reference holds setup without echoing inpu
       });
       expect(proposed.status).toBe("review");
       deepStrictEqual(proposed.bindings, [expected]);
+      const corrected = yield* planManagedPreview(
+        setup,
+        preview,
+        {
+          ...catalog,
+          bindings: [{ ...binding, defaultAlias: alias }],
+        },
+        overrides,
+      );
+      expect(corrected.status).toBe("planned");
+      deepStrictEqual(corrected.bindings, [
+        { ...choice, source: "override", status: "selected" },
+      ]);
       if (alias) {
         const requested = yield* planManagedPreview(setup, preview, catalog, {
           target,
@@ -385,4 +398,45 @@ test("same candidate cannot carry a previous override to a replacement preview",
       ...current,
       bindings: [{ ...choice, source: "override" }],
     });
+  }).pipe(Effect.runPromise));
+
+test("a replacement preview may only use recipe choices made for its own reservation", () =>
+  Effect.gen(function* () {
+    const current = {
+      ...setup,
+      discovery: {
+        ...setup.discovery,
+        services: [{ ...service, setup: { ...service.setup, test: null } }],
+      },
+    };
+    const recipe = {
+      head: pin.revision,
+      root: pin.root,
+      test: setup.catalog.test.approved[0],
+    };
+    const next = { ...preview, operation: "preview-2" };
+    const replacement = { ...catalog, target: { ...target, ...next } };
+    expect((yield* planManagedPreview(current, next, replacement)).status).toBe(
+      "review",
+    );
+    expect(
+      (yield* Effect.result(
+        planManagedPreview({ ...current, choices: recipe }, next, replacement),
+      ))._tag,
+    ).toBe("Failure");
+    const chosen = { ...overrides, recipe };
+    expect(
+      (yield* planManagedPreview(current, preview, catalog, chosen)).status,
+    ).toBe("planned");
+    expect(
+      (yield* Effect.flip(
+        planManagedPreview(current, next, replacement, chosen),
+      )).phase,
+    ).toBe("mismatch");
+    expect(
+      (yield* planManagedPreview(current, next, replacement, {
+        ...chosen,
+        target: replacement.target,
+      })).status,
+    ).toBe("planned");
   }).pipe(Effect.runPromise));

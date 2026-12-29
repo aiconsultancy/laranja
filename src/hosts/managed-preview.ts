@@ -1,10 +1,11 @@
-import { Effect, Schema } from "effect";
+import { Effect, Schema, Struct } from "effect";
 
 import { CandidatePin, PlanError } from "../preview-plan/index.ts";
 import { EnvironmentInput } from "./environment-contract.ts";
 import { managedRecipe, ManagedTestSetup } from "./managed-results.ts";
 import { Origin } from "./release-origin.ts";
 
+const PreviewSetup = ManagedTestSetup.mapFields(Struct.omit(["choices"]));
 const { installationId, serviceId } = ManagedTestSetup.fields;
 export const ManagedPreview = Schema.Struct({
   operation: EnvironmentInput.fields.operation,
@@ -46,6 +47,7 @@ export const ManagedPreviewCatalog = Schema.Struct({
 });
 export const ManagedPreviewChoices = Schema.Struct({
   target: Target,
+  recipe: ManagedTestSetup.fields.choices,
   bindings: Schema.Array(choice).check(Schema.isMaxLength(32)),
 });
 
@@ -68,6 +70,22 @@ function select(
   return { ...context, status: "selected", alias: entry.alias } as const;
 }
 
+const resolveBindings = Effect.fnUntraced(function* (
+  bindings: typeof ManagedPreviewCatalog.Type.bindings,
+  requested: typeof ManagedPreviewChoices.Type.bindings,
+) {
+  const names = new Set(bindings.map((row) => row.variable));
+  const selected = new Map(requested.map((row) => [row.variable, row.alias]));
+  if (
+    names.size !== bindings.length ||
+    selected.size !== requested.length ||
+    requested.some((row) => !names.has(row.variable))
+  )
+    return yield* mismatch();
+
+  return bindings.map((row) => select(row, selected.get(row.variable)));
+});
+
 // The operator reserves a fresh operation for each preview. Read its origin,
 // current candidate and catalog together. Overrides may only echo the target.
 export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
@@ -77,7 +95,10 @@ export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
     trustedCatalog: unknown,
     overrides?: unknown,
   ) {
-    const { setup, recipe } = yield* managedRecipe(current);
+    const setup = yield* Schema.decodeUnknownEffect(PreviewSetup)(
+      current,
+      strict,
+    ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
     const preview = yield* Schema.decodeUnknownEffect(ManagedPreview)(
       reserved,
       strict,
@@ -95,9 +116,6 @@ export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
           ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
     const { target, domain, tls, bindings } = catalog;
     const { pin } = setup.registration;
-    const requested = choices?.bindings ?? [];
-    const names = new Set(bindings.map((row) => row.variable));
-    const selected = new Map(requested.map((row) => [row.variable, row.alias]));
     if (
       !sameTarget(target, {
         ...preview,
@@ -106,15 +124,15 @@ export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
         environment: "preview",
         pin,
       }) ||
-      (choices && !sameTarget(target, choices.target)) ||
-      names.size !== bindings.length ||
-      selected.size !== requested.length ||
-      requested.some((row) => !names.has(row.variable))
+      (choices && !sameTarget(target, choices.target))
     )
       return yield* mismatch();
-
-    const references = bindings.map((row) =>
-      select(row, selected.get(row.variable)),
+    const references = yield* resolveBindings(
+      bindings,
+      choices?.bindings ?? [],
+    );
+    const { recipe } = yield* managedRecipe(
+      choices?.recipe ? { ...setup, choices: choices.recipe } : setup,
     );
     const review =
       recipe.status === "review" ||

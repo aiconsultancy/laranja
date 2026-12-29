@@ -100,11 +100,9 @@ function committed(inputs: Effect.Success<ReturnType<typeof planInputs>>) {
 
 // The preview setup advisory shares these checks without reading source
 // trees, preparing a test or changing its reuse key.
-export const managedRecipe = Effect.fnUntraced(function* (current: unknown) {
-  const setup = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(
-    current,
-    strict,
-  ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
+export const managedRecipe = Effect.fnUntraced(function* (
+  setup: typeof ManagedTestSetup.Type,
+) {
   const { registration, discovery, catalog, choices } = setup;
   const recipe = yield* planManaged(discovery, catalog, choices);
   const { pin } = registration;
@@ -116,13 +114,17 @@ export const managedRecipe = Effect.fnUntraced(function* (current: unknown) {
     pin.root !== recipe.root
   )
     return yield* mismatch();
-  return { setup, recipe, source: pin.source };
+  return { recipe, source: pin.source };
 });
 
 export const prepareManagedTest = Effect.fnUntraced(function* (
   host: Pick<typeof ManagedTestHost.Service, "current" | "read">,
 ) {
-  const { setup, recipe, source } = yield* managedRecipe(yield* host.current);
+  const setup = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(
+    yield* host.current,
+    strict,
+  ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
+  const { recipe, source } = yield* managedRecipe(setup);
   const { registration, execution, installationId, serviceId } = setup;
   const { root, head } = recipe;
   if (recipe.status === "review") return recipe;
