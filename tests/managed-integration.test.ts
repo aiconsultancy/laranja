@@ -1,0 +1,243 @@
+import { expect, test } from "bun:test";
+
+import { Effect } from "effect";
+
+import { planIntegratedTest } from "../src/hosts/managed-integration.ts";
+import {
+  finishManagedTest,
+  reserveManagedTest,
+} from "../src/hosts/managed-runs.ts";
+import { common, pin, primary, script } from "./inputs-fixture.ts";
+import { service, setup, trees, web } from "./managed-fixture.ts";
+import { database, open } from "./managed-run-fixture.ts";
+
+const head = "e".repeat(40);
+const source = { ...pin.source, ref: "refs/heads/main" };
+const integrated = {
+  ...setup,
+  registration: {
+    pin: { ...pin, source, revision: head },
+    contributions: [common, { ...primary, source, revision: head }],
+  },
+  catalog: { ...setup.catalog, head },
+  discovery: { ...setup.discovery, head },
+};
+const pair = { preview: setup, integrated };
+type Host = Parameters<typeof planIntegratedTest>[0];
+const read: Host["read"] = (input) => trees()(input);
+const host: Host = {
+  current: Effect.succeed(pair),
+  read,
+  authorized: () => true,
+};
+const plan = (files: typeof web) =>
+  planIntegratedTest({
+    ...host,
+    read: (input) =>
+      trees(input.source.ref === source.ref ? files : web)(input),
+  });
+
+test("replan only services whose selected test inputs changed at integration", () =>
+  Effect.gen(function* () {
+    const original = yield* plan(web);
+    expect(original.status).toBe("matching-inputs");
+    expect(yield* plan({ ...web, "apps/other/task": script })).toEqual(
+      original,
+    );
+    for (const path of [
+      "apps/web/test.ts",
+      "shared/styles/base.css",
+      "bun.lock",
+    ]) {
+      const changed = yield* plan({ ...web, [path]: script });
+      expect(changed).toMatchObject({
+        status: "replan",
+        reason: "changed-inputs",
+      });
+      if (changed.status === "replan" && "previous" in changed)
+        expect(changed.previous.fingerprint).not.toBe(changed.next.fingerprint);
+    }
+    for (const key of Object.keys(setup.execution).filter((k) =>
+      k.endsWith("Digest"),
+    )) {
+      const next = {
+        ...integrated,
+        execution: { ...integrated.execution, [key]: "f".repeat(64) },
+      };
+      expect(
+        yield* planIntegratedTest({
+          ...host,
+          current: Effect.succeed({ ...pair, integrated: next }),
+        }),
+      ).toMatchObject({ status: "replan", reason: "changed-inputs" });
+    }
+  }).pipe(Effect.runPromise));
+
+test("an unrelated service, different selection or stale approval cannot substitute a plan", () =>
+  Effect.gen(function* () {
+    for (const patch of [
+      { installationId: "other" },
+      { serviceId: "other" },
+      ...[
+        { version: 2 },
+        { candidateId: "other" },
+        { generation: 2 },
+        { source: { ...source, repositoryId: "foreign" } },
+      ].map((row) => ({
+        registration: {
+          ...integrated.registration,
+          pin: { ...integrated.registration.pin, ...row },
+        },
+      })),
+    ]) {
+      const failure = yield* Effect.flip(
+        planIntegratedTest({
+          ...host,
+          current: Effect.succeed({
+            ...pair,
+            integrated: { ...integrated, ...patch },
+          }),
+          read: () => Effect.die("unexpected tree read"),
+        }),
+      );
+      expect(failure.phase).toBe("changed");
+    }
+    let reads = 0;
+    expect(
+      (yield* Effect.flip(
+        planIntegratedTest({
+          ...host,
+          current: Effect.sync(() =>
+            ++reads === 1 ? pair : { preview: setup, integrated: setup },
+          ),
+        }),
+      )).phase,
+    ).toBe("changed");
+    for (const phase of [1, 2, 3]) {
+      let checks = 0;
+      expect(
+        (yield* Effect.flip(
+          planIntegratedTest({ ...host, authorized: () => ++checks !== phase }),
+        )).phase,
+      ).toBe("grant");
+    }
+  }).pipe(Effect.runPromise));
+
+test("no test and missing setup cannot turn into matching evidence", () =>
+  Effect.gen(function* () {
+    const review = {
+      ...integrated,
+      catalog: { ...integrated.catalog, images: [] },
+    };
+    const skipped = {
+      ...integrated,
+      discovery: {
+        ...integrated.discovery,
+        services: [{ ...service, setup: { ...service.setup, test: null } }],
+      },
+      catalog: {
+        ...integrated.catalog,
+        test: { required: false, approved: [] },
+      },
+    };
+    for (const [next, reason] of [
+      [review, "review"],
+      [skipped, "skipped"],
+    ] as const) {
+      const held = yield* planIntegratedTest({
+        ...host,
+        current: Effect.succeed({ ...pair, integrated: next }),
+      });
+      expect(held).toMatchObject({ status: "held", reason });
+      expect(held).not.toHaveProperty("next");
+      expect(
+        yield* planIntegratedTest({
+          ...host,
+          current: Effect.succeed({ preview: next, integrated }),
+        }),
+      ).toMatchObject({ status: "replan", reason: "no-preview-test" });
+    }
+  }).pipe(Effect.runPromise));
+
+test.each(["passed", "failed"] as const)(
+  "integration reuses one %s run and reserves changed inputs only once",
+  (outcome) =>
+    Effect.gen(function* () {
+      const exit = {
+        test: { required: true, approved: [{ command: "unit", report: null }] },
+      };
+      const preview = { ...setup, catalog: { ...setup.catalog, ...exit } };
+      const next = {
+        ...integrated,
+        catalog: { ...integrated.catalog, ...exit },
+      };
+      const db = yield* open(yield* database);
+      const writer = {
+        current: Effect.succeed(preview),
+        read,
+        eligible: () => true,
+      };
+      const first = yield* reserveManagedTest(db, writer);
+      if (first.status !== "reserved")
+        return yield* Effect.die("Missing preview");
+      const { run } = first;
+      yield* finishManagedTest(db, writer, {
+        run,
+        result: {
+          key: run.key,
+          head: pin.revision,
+          result: outcome,
+          durationMs: 100,
+        },
+      });
+      for (const changed of [false, true, true]) {
+        const files = changed ? { ...web, "bun.lock": script } : web;
+        const sourceRead: Host["read"] = (input) =>
+          trees(input.source.ref === source.ref ? files : web)(input);
+        const selection = yield* planIntegratedTest({
+          ...host,
+          current: Effect.succeed({ preview, integrated: next }),
+          read: sourceRead,
+        });
+        if (selection.status === "held")
+          return yield* Effect.die("Test was not planned");
+        expect(selection.status).toBe(changed ? "replan" : "matching-inputs");
+        const result = yield* reserveManagedTest(db, {
+          current: Effect.succeed(next),
+          read: sourceRead,
+          eligible: (_, entry) =>
+            entry.run.key.fingerprint === selection.next.fingerprint &&
+            (changed
+              ? entry.action === "reserve" || entry.action === "wait"
+              : entry.action === "reuse" &&
+                entry.run.id === run.id &&
+                entry.result.result === outcome),
+        });
+        if (!changed)
+          expect(result).toMatchObject({ status: "reused", result: outcome });
+        else expect(["reserved", "waiting"]).toContain(result.status);
+      }
+      expect(
+        db.prepare("SELECT fingerprint FROM managed_tests").all(),
+      ).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test("revoking access during a repository read stops the next read and withholds the plan", () =>
+  Effect.gen(function* () {
+    for (const stop of [1, 2, 3, 4]) {
+      let count = 0;
+      const result = yield* Effect.flip(
+        planIntegratedTest({
+          ...host,
+          read: (input) => {
+            count++;
+            return read(input);
+          },
+          authorized: () => count < stop,
+        }),
+      );
+      expect(result.phase).toBe("grant");
+      expect(count).toBe(stop);
+    }
+  }).pipe(Effect.runPromise));
