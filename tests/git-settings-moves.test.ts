@@ -3,6 +3,10 @@ import { expect, test } from "bun:test";
 import { Effect, Schema } from "effect";
 
 import {
+  coordinateChange,
+  coordinateSettingsChange,
+} from "../src/hosts/change-coordinator.ts";
+import {
   acceptedSettings,
   GitSettingsSnapshot,
   observeSettingsMove,
@@ -489,6 +493,18 @@ test("a substituted reviewer cannot survive reload even when both event copies a
         },
       };
       expect(altered.review.review).toBe(review.review);
+      const { incoming, writer } = yield* submitted();
+      expect(incoming.review).toEqual(review);
+      const initial = {
+        ...firstMove,
+        incoming: { ...incoming, review: altered.review },
+      };
+      const pending = writer(initial);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+          .phase,
+      ).toBe("conflict");
+      expect(pending.current()).toEqual(initial);
       for (const current of [
         host({ ...initialized, accepted: altered }, retained),
         host({ ...initialized, accepted }),
@@ -513,6 +529,14 @@ test("an inconsistent starting tip stops review before a first patch", () =>
           .phase,
       ).toBe("store");
       expect(Schema.is(GitSettingsSnapshot)(invalid)).toBe(false);
+      const start =
+        yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
+      const inconsistent = { ...start, head: Revision.make(firstMove.head) };
+      expect(
+        (yield* Effect.flip(
+          observeSettingsMove(inconsistent, Revision.make("e".repeat(40))),
+        )).phase,
+      ).toBe("store");
     }),
   ));
 
@@ -549,5 +573,166 @@ test("genuine approval cannot reuse the last Change or candidate branch", () =>
         ).toBe("conflict");
         expect((yield* restart(pending)).rejected).toEqual([incoming.head]);
       }
+    }),
+  ));
+
+test("the archive is checked again inside each decision transaction", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { accepted, retained } = yield* reviewed();
+      const current = { ...initialized, accepted, policy: recoveryPolicy };
+      for (const warningHours of [true, false]) {
+        const { incoming, writer, loseArchive, authorToken } = yield* submitted(
+          yaml
+            .replace("expected: 0", "expected: 1")
+            .replace("warningHours: 4", "warningHours: 1"),
+          current,
+          "normal",
+          undefined,
+          { retained },
+        );
+        const initial = {
+          ...current,
+          incoming,
+          refGeneration: 2,
+          head: incoming.head,
+          locked: { ...state.locked, warningHours },
+        };
+        const pending = writer(initial);
+        const verify: typeof authorize = (raw, req) =>
+          authorize(raw, req).pipe(Effect.tap(() => Effect.sync(loseArchive)));
+        expect(
+          (yield* Effect.flip(
+            verifySettingsAcceptance(
+              { ...pending, verify },
+              request(authorToken),
+            ),
+          )).phase,
+        ).toBe("conflict");
+        expect(pending.current()).toEqual(initial);
+        expect(pending.retained()).toBeNull();
+        expect(
+          (yield* Effect.flip(
+            verifySettingsAcceptance(pending, request(authorToken)),
+          )).phase,
+        ).toBe("store");
+      }
+    }),
+  ));
+
+test("a real approval by the author still records a settings rejection", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { incoming, writer } = yield* submitted(
+        yaml,
+        state,
+        "self-approval",
+      );
+      const row = incoming.review.candidates[0];
+      expect(row.approvalStatus).toBe("current");
+      expect(row.approval?.by).toBe(incoming.proposal.author);
+      const pending = writer({ ...firstMove, incoming });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+          .phase,
+      ).toBe("evidence");
+      expect((yield* restart(pending)).rejected).toEqual([incoming.head]);
+    }),
+  ));
+
+test("same-store settings and release approvals cannot cross journals even for the same Change", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { sync, decision, incoming } = yield* submitted();
+      const { env, values } = fixture();
+      const reporter = yield* signed(
+        yield* Effect.promise(() => sign("reporter")),
+      );
+      const reviewer = yield* signed(
+        yield* Effect.promise(() => sign("reviewer")),
+      );
+      const validate = () => Effect.die("No preview receipt");
+      const ordinary = yield* coordinateChange(
+        env.STORE,
+        reporter,
+        sync,
+        validate,
+      );
+      const settings = yield* coordinateSettingsChange(
+        env.STORE,
+        reporter,
+        sync,
+      );
+      expect(values.size).toBe(2);
+      expect(ordinary.candidates[0].pin).toEqual(settings.candidates[0].pin);
+      expect(settings.streamId).toBe(incoming.streamId);
+      expect(settings.review).toBe(decision.review);
+      expect(settings.streamId).not.toBe(ordinary.streamId);
+      expect(settings.review).not.toBe(ordinary.review);
+      const releaseDecision = { ...decision, review: ordinary.review };
+      expect(
+        (yield* Effect.flip(
+          coordinateChange(env.STORE, reviewer, decision, validate),
+        )).status,
+      ).toBe(409);
+      expect(
+        (yield* Effect.flip(
+          coordinateSettingsChange(env.STORE, reviewer, releaseDecision),
+        )).status,
+      ).toBe(409);
+      const approved = yield* coordinateSettingsChange(
+        env.STORE,
+        reviewer,
+        decision,
+      );
+      expect(approved).toEqual(incoming.review);
+      const unchanged = yield* coordinateChange(
+        env.STORE,
+        reporter,
+        { changeId: decision.changeId },
+        validate,
+      );
+      expect(unchanged.candidates[0].approvalStatus).toBe("missing");
+      const released = yield* coordinateChange(
+        env.STORE,
+        reviewer,
+        releaseDecision,
+        validate,
+      );
+      expect(released.candidates[0].approvalStatus).toBe("current");
+      expect(released.review).not.toBe(approved.review);
+      expect(
+        (yield* Effect.flip(
+          coordinateSettingsChange(env.STORE, reporter, {
+            ...decision,
+            action: "select",
+            expected: approved.sequence,
+            review: approved.review,
+          }),
+        )).status,
+      ).toBe(403);
+      const keys = [...values.keys()];
+      const ordinaryKey = keys.find((key) => key.startsWith("changes/"));
+      const settingsKey = keys.find((key) =>
+        key.startsWith("settings-changes/"),
+      );
+      if (!ordinaryKey || !settingsKey)
+        return yield* Effect.die("Missing separate journals");
+      const bytes = values.get(ordinaryKey);
+      const other = values.get(settingsKey);
+      if (!bytes || !other) return yield* Effect.die("Missing journal bytes");
+      values.set(ordinaryKey, other);
+      values.set(settingsKey, bytes);
+      const query = { changeId: decision.changeId };
+      expect(
+        (yield* Effect.flip(
+          coordinateChange(env.STORE, reporter, query, validate),
+        )).status,
+      ).toBe(503);
+      expect(
+        (yield* Effect.flip(
+          coordinateSettingsChange(env.STORE, reporter, query),
+        )).status,
+      ).toBe(503);
     }),
   ));

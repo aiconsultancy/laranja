@@ -5,8 +5,9 @@ import { Effect, Schema } from "effect";
 import { Policy } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
-  coordinateChange,
+  coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
+import { GitSettingsLoad } from "../src/hosts/git-settings-record.ts";
 import {
   GitSettingsObservation,
   GitSettingsReceipt,
@@ -176,6 +177,7 @@ type Scenario =
   | "repeat-tip"
   | "reuse-change"
   | "reuse-branch"
+  | "self-approval"
   | "other-intake";
 const config = RepositoryPath.make("laranja.yaml");
 const readme = RepositoryPath.make("README.md");
@@ -370,7 +372,6 @@ const submitted = Effect.fnUntraced(function* (
       generation: CandidatePin.fields.generation.make(live.generation + 1),
     };
   };
-  const validate = () => Effect.die("No preview receipt");
   // The source operator can report a patch proposed by another Admin.
   const reporter = second
     ? author
@@ -378,7 +379,7 @@ const submitted = Effect.fnUntraced(function* (
         yield* Effect.promise(() => sign("reporter")),
         current.policy,
       );
-  const pending = yield* coordinateChange(env.STORE, reporter, sync, validate);
+  const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
   const journalMatches = (view: typeof Comparison.Type) => {
@@ -421,11 +422,10 @@ const submitted = Effect.fnUntraced(function* (
     candidateId: candidate.candidateId,
     reason: "Checked the warning and guidance.",
   });
-  const approved = yield* coordinateChange(
+  const approved = yield* coordinateSettingsChange(
     env.STORE,
-    reviewer,
+    scenario === "self-approval" ? author : reviewer,
     decision,
-    validate,
   );
   const { approval, approvalStatus, pin } = approved.candidates[0];
   if (
@@ -476,11 +476,10 @@ const submitted = Effect.fnUntraced(function* (
           ),
         },
       });
-      const latest = yield* coordinateChange(
+      const latest = yield* coordinateSettingsChange(
         env.STORE,
         author,
         deleted,
-        validate,
       );
       expect(latest.candidates[0].available).toBe(which === "alternative");
       expect(latest.candidates[0].approvalStatus).toBe(
@@ -504,19 +503,25 @@ const submitted = Effect.fnUntraced(function* (
   // latest authenticated acceptance separately from the reloadable copy.
   let ledger: { snapshot: unknown; archived: Snapshot["accepted"] } = {
     snapshot: undefined,
-    archived: retained(),
+    archived: structuredClone(retained()),
+  };
+  const loseArchive = () => {
+    ledger = { ...ledger, archived: null };
+  };
+  const load = () => {
+    const value = { snapshot: ledger.snapshot, retained: ledger.archived };
+    return Schema.is(GitSettingsLoad)(value) ? value.snapshot : undefined;
   };
   const locks = Effect.fnUntraced(function* (locked: Snapshot["locked"]) {
-    const { snapshot } = ledger;
-    if (!Schema.is(GitSettingsSnapshot)(snapshot))
-      return yield* Effect.die("Missing snapshot");
+    const snapshot = load();
+    if (!snapshot) return yield* Effect.die("Missing snapshot");
     ledger = { ...ledger, snapshot: { ...snapshot, locked } };
   });
   const advanceRef = Effect.fnUntraced(function* (head: typeof Revision.Type) {
     const prior = ledger;
-    if (!Schema.is(GitSettingsSnapshot)(prior.snapshot))
-      return yield* Effect.die("Missing snapshot");
-    const moved = yield* observeSettingsMove(prior.snapshot, head);
+    const snapshot = load();
+    if (!snapshot) return yield* Effect.die("Missing snapshot");
+    const moved = yield* observeSettingsMove(snapshot, head);
     if (!owns() || ledger !== prior)
       return yield* PlanError.make({ phase: "conflict" });
     ledger = { ...prior, snapshot: moved };
@@ -526,7 +531,8 @@ const submitted = Effect.fnUntraced(function* (
   const bind = (comparison: typeof Comparison.Type, policy = originPolicy) => {
     const view = structuredClone(comparison);
     return (initial?: unknown) => {
-      ledger.snapshot ??= structuredClone(initial);
+      if (ledger.snapshot === undefined && initial !== undefined)
+        ledger = { ...ledger, snapshot: structuredClone(initial) };
       return {
         current: () => (owns() ? structuredClone(ledger.snapshot) : undefined),
         retained: () => structuredClone(ledger.archived),
@@ -536,11 +542,11 @@ const submitted = Effect.fnUntraced(function* (
           expected: Snapshot,
           next: Snapshot,
         ) => {
-          const { snapshot } = ledger;
+          const snapshot = load();
           if (
             !owns() ||
             configKey(expected.policy, expected.source.scope) !== scopeKey ||
-            !Schema.is(GitSettingsSnapshot)(snapshot) ||
+            !snapshot ||
             !sameSnapshot(expected, snapshot) ||
             !expected.incoming ||
             !samePolicy(expected.policy, policy) ||
@@ -567,14 +573,30 @@ const submitted = Effect.fnUntraced(function* (
     policy: typeof access,
     jwt: string = owner,
   ) {
+    const prior = ledger;
     const actor = yield* signed(jwt, policy);
     const currentPolicy = yield* Schema.decodeEffect(Policy)(policy);
-    const review = yield* coordinateChange(
-      env.STORE,
-      actor,
-      { changeId: pin.changeId },
-      validate,
-    );
+    const review = yield* coordinateSettingsChange(env.STORE, actor, {
+      changeId: pin.changeId,
+    });
+    if (ledger !== prior || !owns() || !journalMatches(review))
+      return yield* PlanError.make({ phase: "conflict" });
+    if (prior.snapshot !== undefined) {
+      const snapshot = load();
+      if (
+        !snapshot?.incoming ||
+        !sameObservation(snapshot.incoming, observed) ||
+        !samePolicy(snapshot.policy, currentPolicy)
+      )
+        return yield* PlanError.make({ phase: "conflict" });
+      ledger = {
+        ...prior,
+        snapshot: {
+          ...snapshot,
+          incoming: { ...snapshot.incoming, review: structuredClone(review) },
+        },
+      };
+    }
     return {
       incoming: { ...incoming, review },
       writer: bind(review, currentPolicy),
@@ -588,6 +610,9 @@ const submitted = Effect.fnUntraced(function* (
     incoming,
     authorToken,
     changeCandidate,
+    decision,
+    sync,
+    loseArchive,
     advanceRef,
     locks,
     cleanup: report("all"),

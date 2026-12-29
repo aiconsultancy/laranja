@@ -179,10 +179,10 @@ const inspect = Effect.fnUntraced(function* (
 type Tip = NonNullable<Snapshot["incoming"]>;
 type Session = Effect.Success<ReturnType<typeof open>>;
 
-function matchesChange(tip: Tip, snapshot: ReviewBase) {
-  const { pin, review, source } = tip;
+function matchesChange(tip: Tip, { policy, source }: ReviewBase) {
+  const { pin, review } = tip;
   return (
-    sameSource(source, snapshot.source) &&
+    sameSource(source, tip.source) &&
     sameScope(review.scope, source.scope) &&
     sameScope(pin.scope, source.scope) &&
     pin.source !== null &&
@@ -194,7 +194,8 @@ function matchesChange(tip: Tip, snapshot: ReviewBase) {
     pin.version === review.proposal.version &&
     pin.proposalDigest === review.proposalDigest &&
     tip.streamId === review.streamId &&
-    tip.streamId === changeStreamId(snapshot.policy, source.scope, pin.changeId)
+    tip.streamId ===
+      changeStreamId(policy, source.scope, pin.changeId, "git-settings")
   );
 }
 
@@ -292,7 +293,7 @@ function consistent(snapshot: Snapshot) {
   if (incoming) return pending(snapshot, incoming);
   return (
     settled.length === refGeneration &&
-    (!refGeneration || settled.at(-1) === head)
+    (refGeneration ? settled.at(-1) === head : head === snapshot.base)
   );
 }
 

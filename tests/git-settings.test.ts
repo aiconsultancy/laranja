@@ -199,16 +199,15 @@ test("reject a moved ref, changed file, altered plan or inconsistent protected-s
         },
         { review: { ...review, proposalDigest: "a".repeat(64) } },
       ]) {
-        const current = host(
-          {
-            ...initialized,
-            accepted: { ...accepted, ...patch },
-          },
-          retained,
-        );
+        const altered = { ...accepted, ...patch };
+        const current = host({ ...initialized, accepted: altered }, retained);
         expect(
           (yield* Effect.flip(acceptedSettings(current, request()))).phase,
         ).toBe("store");
+        const matching = { ...current, retained: () => altered };
+        expect(
+          (yield* Effect.flip(acceptedSettings(matching, request()))).phase,
+        ).toBe("conflict");
       }
       for (const change of [
         { prior: { ...prior, revision: 1 } },
@@ -266,16 +265,15 @@ test("the approval event must match the exact Change stream and candidate even f
           review: { ...review, candidates: [{ ...row, ...change }] },
         })),
       ]) {
-        const current = host(
-          {
-            ...initialized,
-            accepted: { ...accepted, ...patch },
-          },
-          retained,
-        );
+        const altered = { ...accepted, ...patch };
+        const current = host({ ...initialized, accepted: altered }, retained);
         expect(
           (yield* Effect.flip(acceptedSettings(current, request()))).phase,
         ).toBe("store");
+        const matching = { ...current, retained: () => altered };
+        expect(
+          (yield* Effect.flip(acceptedSettings(matching, request()))).phase,
+        ).toBe("evidence");
       }
     }),
   ));
@@ -964,15 +962,24 @@ test("even a genuine approval cannot substitute a different Admin's intake", () 
 test("an unrelated candidate removal preserves the original pre-move approval on refresh", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { incoming, retireOther } = yield* submitted();
-      const { review, writer } = yield* retireOther;
+      const { incoming, retireOther, writer, refresh } = yield* submitted();
+      const pending = writer({ ...firstMove, incoming });
+      const { review } = yield* retireOther;
       expect(review.sequence).toBeGreaterThan(incoming.sequenceAtMove);
-      const pending = writer({
-        ...firstMove,
-        incoming: { ...incoming, review },
-      });
-      const receipt = yield* verifySettingsAcceptance(pending, request());
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+          .phase,
+      ).toBe("conflict");
+      const fresh = yield* refresh(access);
+      expect((yield* restart(pending)).incoming?.review).toEqual(
+        fresh.incoming.review,
+      );
+      const receipt = yield* verifySettingsAcceptance(
+        fresh.writer(),
+        request(),
+      );
       expect(receipt.approvalSequence).toBe(incoming.approvalSequence);
       expect(receipt.review.review).toBe(review.review);
+      expect((yield* restart(pending)).accepted).toEqual(receipt);
     }),
   ));
