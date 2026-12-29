@@ -281,33 +281,27 @@ const client = Effect.fnUntraced(function* (
       current: () => true,
       writable: Effect.void,
       input: Stream.fromIterable(Array.from(input, (n) => Uint8Array.of(n))),
-      post: (body, handoff) =>
+      post: (body) =>
         Effect.sync(() => {
           calls.push(body);
           if (calls.length === 1)
-            return handoff(
-              Response.json({
-                jsonrpc,
-                id: 1,
-                result: {
-                  protocolVersion: "2025-11-25",
-                  capabilities: { tools: {} },
-                  serverInfo: { name: "laranja", version: "0.1.0" },
-                },
-              }),
-            );
-          handoff(
-            respond({
+            return Response.json({
               jsonrpc,
-              id: 3,
+              id: 1,
               result: {
-                content: [
-                  { type: "text", text: encode(directEnvironmentView) },
-                ],
-                structuredContent: directEnvironmentView,
+                protocolVersion: "2025-11-25",
+                capabilities: { tools: {} },
+                serverInfo: { name: "laranja", version: "0.1.0" },
               },
-            }),
-          );
+            });
+          return respond({
+            jsonrpc,
+            id: 3,
+            result: {
+              content: [{ type: "text", text: encode(directEnvironmentView) }],
+              structuredContent: directEnvironmentView,
+            },
+          });
         }),
       write: (frame) => {
         if (stop && output.length === 2)
@@ -628,6 +622,7 @@ test("capacity timeout ends a session without publishing the waiting frame", () 
 
 for (const mode of [
   "stall-body",
+  "stall-join",
   "stall-error",
   "stall-staging",
   "discard-body",
@@ -643,7 +638,14 @@ for (const mode of [
   });
 }
 
-for (const mode of ["reject-discard", "reject-read", "stall-gateway"]) {
+for (const mode of [
+  "reject-discard",
+  "reject-read",
+  "stall-gateway",
+  "stall-join-defect",
+  "stall-rpc-denial",
+  "stall-post-defect",
+]) {
   test(`stream failure revokes access before a second request (${mode})`, () => {
     const results = run(bytes(...start, get, events), mode);
     expect(results).toHaveLength(3);
@@ -652,7 +654,7 @@ for (const mode of ["reject-discard", "reject-read", "stall-gateway"]) {
   });
 }
 
-test("timeout during gateway response handoff cancels before another request", () => {
+test("an unread response closes before a delayed producer join and the next request", () => {
   const results = run(bytes(...start, get, events), "stall-handoff");
   expect(results[1]).toMatchObject({ id: get.id, error: { code: -32603 } });
   expect(data(results[2])).toMatchObject({ operation, mode: "snapshot" });
@@ -712,3 +714,74 @@ test.each([200, 503])(
       }),
     ),
 );
+
+test("an unexpected post defect ends gateway access", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { calls, output } = yield* client(() => {
+        throw new Error("private-token");
+      });
+      expect(calls).toHaveLength(2);
+      for (const result of output.slice(2))
+        expect(result).toMatchObject({ error: { code: -32003 } });
+    }),
+  ));
+
+test("an unavailable environment drops gateway detail and permits another read", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { calls, output } = yield* client(() =>
+        Response.json({
+          jsonrpc,
+          id: get.id,
+          error: { code: -32004, message: "private-token" },
+        }),
+      );
+      expect(calls).toHaveLength(3);
+      expect(output[2]).toEqual({
+        jsonrpc,
+        id: get.id,
+        error: { code: -32004, message: "Environment unavailable" },
+      });
+    }),
+  ));
+
+test("a failed stdout mirror stops before dispatching a staged request", () => {
+  expect(run(bytes(...start, get, events), "mirror-failure")).toHaveLength(1);
+});
+
+test("a reply that fits only without the terminating LF falls back to one complete error", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const reply = (length: number) => {
+        const view = {
+          ...directEnvironmentView,
+          blockers: ["x".repeat(length)],
+        };
+        return encode({
+          jsonrpc,
+          id: get.id,
+          result: {
+            content: [{ type: "text", text: encode(view) }],
+            structuredContent: view,
+          },
+        });
+      };
+      // Each extra byte appears in both result representations.
+      const fill = (256 * 1024 - reply(0).length) / 2;
+      const run = (n: number) =>
+        client(
+          () =>
+            new Response(reply(n), {
+              headers: { "content-type": "application/json" },
+            }),
+        );
+      expect(reply(fill)).toHaveLength(256 * 1024);
+      expect((yield* run(fill - 1)).output[2]).toHaveProperty("result");
+      expect((yield* run(fill)).output[2]).toEqual({
+        jsonrpc,
+        id: get.id,
+        error: { code: -32603, message: "Environment unavailable" },
+      });
+    }),
+  ));

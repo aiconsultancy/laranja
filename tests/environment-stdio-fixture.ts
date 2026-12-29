@@ -1,4 +1,4 @@
-import { Clock, Duration, Effect, Exit, Schema, Stream } from "effect";
+import { Clock, Duration, Effect, Schema, Stream } from "effect";
 import { customFetch, exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { Policy, verifier } from "../src/hosts/access.ts";
@@ -278,7 +278,7 @@ const rehearsal = Effect.gen(function* () {
     monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe() + elapsed,
     sleep: (d) =>
       clock.sleep(
-        deliveries > 0 &&
+        deliveries === 1 &&
           (mode?.startsWith("stall") ||
             mode === "no-reader" ||
             mode === "slow-discard" ||
@@ -288,64 +288,91 @@ const rehearsal = Effect.gen(function* () {
           : d,
       ),
   };
-  const post: typeof EnvironmentStdio.Service.post = (body, handoff) => {
-    posts++;
-    if (
-      (mode === "stall-gateway" || mode === "stall-handoff") &&
-      deliveries === 1
-    ) {
-      const response = new Response(
-        new ReadableStream<Uint8Array>({
-          cancel() {
-            // Prove the timeout landed on the intended side of getReader.
-            cancelled = response.body?.locked === (mode === "stall-gateway");
-            if (mode === "stall-gateway")
-              return Promise.reject(new Error("private-token"));
-            return undefined;
+  const post: typeof EnvironmentStdio.Service.post = Effect.fnUntraced(
+    function* (body: string) {
+      yield* drained;
+      posts++;
+      if (
+        (mode === "stall-join" || mode === "stall-join-defect") &&
+        deliveries === 1
+      ) {
+        const closed = Promise.withResolvers<void>();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await closed.promise;
+            await Bun.sleep(10);
+            cancelled = true;
+            if (mode === "stall-join-defect") throw new Error("private-token");
+          }),
+        );
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              closed.resolve();
+            },
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        (mode === "stall-rpc-denial" || mode === "stall-post-defect") &&
+        deliveries === 1
+      ) {
+        yield* Effect.addFinalizer(() => Effect.sleep("480 millis"));
+        if (mode === "stall-post-defect")
+          return yield* Effect.die("private-token");
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 3,
+          error: { code: -32003, message: "private-token" },
+        });
+      }
+      if (
+        (mode === "stall-gateway" ||
+          mode === "stall-handoff" ||
+          mode === "slow-discard") &&
+        deliveries === 1
+      ) {
+        if (mode === "stall-handoff")
+          yield* Effect.addFinalizer(() => Effect.sleep("480 millis"));
+        const reading = mode === "stall-gateway";
+        const response = new Response(
+          new ReadableStream<Uint8Array>({
+            async cancel() {
+              if (mode === "slow-discard") await Bun.sleep(480);
+              // Exercise both a locked reader and an unread body.
+              cancelled = response.body?.locked === reading;
+              if (reading) throw new Error("private-token");
+            },
+          }),
+          {
+            status: reading ? 200 : 503,
+            headers: { "content-type": "application/json" },
           },
-        }),
-        { headers: { "content-type": "application/json" } },
-      );
-      handoff(response);
-      return mode === "stall-handoff" ? Effect.never : Effect.void;
-    }
-    if (mode === "stall-handoff" && deliveries === 2 && !cancelled)
-      return Effect.fail(failed());
-    if (mode === "slow-discard" && deliveries === 1)
-      return Effect.sync(() =>
-        handoff(
-          new Response(
-            new ReadableStream<Uint8Array>({
-              async cancel() {
-                await Bun.sleep(480);
-                cancelled = true;
-              },
-            }),
-            { status: 503 },
-          ),
-        ),
-      );
-    if (mode === "slow-discard" && deliveries === 2 && !cancelled)
-      return Effect.fail(failed());
-    return handle(
-      new Request(uri, { method: "POST", headers, body }),
-      environment,
-    ).pipe(
-      Effect.onExit((exit) =>
-        Exit.isSuccess(exit)
-          ? Effect.sync(() => handoff(exit.value))
-          : Effect.void,
-      ),
-      Effect.asVoid,
-      Effect.ensuring(
+        );
+        return response;
+      }
+      if (
+        (mode === "stall-join" ||
+          mode === "stall-handoff" ||
+          mode === "slow-discard") &&
+        deliveries === 2 &&
+        !cancelled
+      )
+        return yield* failed();
+      yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
           await pending?.catch(() => undefined);
           pending = undefined;
           await stopped;
         }),
-      ),
-    );
-  };
+      );
+      return yield* handle(
+        new Request(uri, { method: "POST", headers, body }),
+        environment,
+      );
+    },
+  );
   // The authenticated reader lives here. Transfer a complete frame to its
   // pending read, with no intervening IO, queue or partial writes. Only
   // the test harness sees the synthetic transcript on process stdout.
@@ -364,7 +391,9 @@ const rehearsal = Effect.gen(function* () {
     });
     previous = pending
       .then(
-        async (frame) => (await Bun.write(Bun.stdout, frame)) === frame.length,
+        async (frame) =>
+          (await Bun.write(Bun.stdout, frame)) === frame.length &&
+          mode !== "mirror-failure",
       )
       .catch(() => false);
     if (mode === "expire-under-backpressure" && deliveries === 2) {
@@ -405,8 +434,21 @@ const rehearsal = Effect.gen(function* () {
     coordinatorCalls !== 1
   )
     return yield* failed();
-  if (mode === "stall-gateway" && (posts !== 2 || !cancelled))
+  if (
+    (mode === "stall-rpc-denial" || mode === "stall-post-defect") &&
+    (posts !== 2 || !current)
+  )
     return yield* failed();
+  if (
+    (mode === "stall-gateway" || mode === "stall-join-defect") &&
+    (posts !== 2 || !cancelled)
+  )
+    return yield* failed();
+  if (mode === "mirror-failure") {
+    if (result._tag !== "Failure" || coordinatorCalls !== 0 || posts !== 1)
+      return yield* failed();
+    return;
+  }
   if (!receive) yield* drained.pipe(Effect.timeout("10 seconds"));
   if (result._tag === "Failure") return yield* result.failure;
 });

@@ -1,4 +1,4 @@
-import { Clock, Context, Effect, Option, Schema, Stream } from "effect";
+import { Clock, Context, Effect, Option, Schema, Scope, Stream } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import type { verifier } from "./access.ts";
@@ -108,12 +108,11 @@ export class EnvironmentStdio extends Context.Service<
     // A synchronous, local binding and grant check. The host must fence
     // it through submission to write, with coherent suspension-aware time.
     readonly current: () => boolean;
-    // Transfer one response synchronously at creation, before waiting for
-    // producer cleanup. The host owns anything it has not handed over.
+    // Register the producer join in the request scope before returning
+    // one response. Until that return, the host owns any open streams.
     readonly post: (
       body: string,
-      handoff: (response: Response) => void,
-    ) => Effect.Effect<void, PlanError>;
+    ) => Effect.Effect<Response, PlanError, Scope.Scope>;
     // Wait for the local reader to be ready before the final grant check.
     // Submission transfers a complete frame to that reader synchronously.
     readonly writable: Effect.Effect<void, PlanError>;
@@ -150,28 +149,27 @@ const gatewayReply = Effect.fnUntraced(function* (
   requestId: Id,
   stop: () => void,
 ) {
-  let response: Response | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const revoke = () => {
     stop();
     return failed();
   };
-  // Own the response before post can suspend. On timeout, cancellation
-  // errors must revoke inside this finalizer, even if the caller is gone.
-  yield* Effect.addFinalizer(() => {
-    const source = reader ?? response?.body;
-    if (!source) return Effect.void;
-    return Effect.tryPromise({
-      try: () => source.cancel().finally(() => reader?.releaseLock()),
-      catch: revoke,
-    }).pipe(Effect.ignore);
-  });
-  yield* host.post(request, (next) => {
-    response = next;
-    if (next.status === 401 || next.status === 403) stop();
-  });
-  if (!response || !jsonResponse(response) || !response.body)
-    return yield* failed();
+  // Scope finalizers run in reverse order. Release even an unread body
+  // before joining the producer, which may itself be waiting for cancel.
+  const response = yield* Effect.acquireRelease(
+    Effect.suspend(() => host.post(request)),
+    (reply) => {
+      if (reply.status === 401 || reply.status === 403) stop();
+      const source = reader ?? reply.body;
+      if (!source) return Effect.void;
+      return Effect.tryPromise({
+        try: () => source.cancel().finally(() => reader?.releaseLock()),
+        catch: revoke,
+      }).pipe(Effect.ignore);
+    },
+    { interruptible: true },
+  );
+  if (!jsonResponse(response) || !response.body) return yield* failed();
   const stream = response.body;
   const input = yield* Effect.try({
     try: () => {
@@ -199,8 +197,10 @@ const gatewayReply = Effect.fnUntraced(function* (
     strict,
   );
   if (reply.id !== requestId) return yield* failed();
+  // Cleanup can outlive the deadline and replace this reply with a timeout.
+  if ("error" in reply && reply.error.code === -32003) stop();
   return reply;
-}, Effect.scoped);
+});
 
 function sameScope(
   scope: Host["actor"]["changeScope"],
@@ -303,8 +303,10 @@ const exchange = Effect.fnUntraced(function* (
     command.method === "tools/call" &&
     (!host.actor.allowed("status") ||
       !operations.some((op) => op.name === command.params.name && readable(op)))
-  )
+  ) {
+    revoke();
     return denied;
+  }
   // Do not forward client metadata or any part of the unparsed frame.
   const body = yield* Schema.encodeEffect(json)({
     jsonrpc: "2.0",
@@ -312,7 +314,17 @@ const exchange = Effect.fnUntraced(function* (
     method: command.method,
     ...(command.method === "tools/call" ? { params: command.params } : {}),
   });
-  const reply = yield* gatewayReply(host, body, requestId, revoke);
+  // Timeout can hide a defect in the request or in a producer join.
+  // Latch each before leaving that stage, even during interruption.
+  const stop = () => Effect.sync(revoke);
+  const reply = yield* Effect.acquireUseRelease(
+    Scope.make(),
+    (scope) =>
+      Scope.provide(gatewayReply(host, body, requestId, revoke), scope).pipe(
+        Effect.tapDefect(stop),
+      ),
+    (scope, exit) => Scope.close(scope, exit).pipe(Effect.onError(stop)),
+  );
   if ("error" in reply) {
     switch (reply.error.code) {
       case -32003:
@@ -328,9 +340,6 @@ const exchange = Effect.fnUntraced(function* (
   return { result: yield* projectResult(command, reply.result, host.actor) };
 });
 
-const accessRefused = (reply: Effect.Success<ReturnType<typeof exchange>>) =>
-  "error" in reply && reply.error.code === -32003;
-
 function line(requestId: Id | null, body: object) {
   const serialized = encode({
     jsonrpc: "2.0",
@@ -344,6 +353,7 @@ function line(requestId: Id | null, body: object) {
 
 const session = Effect.gen(function* () {
   const host = yield* EnvironmentStdio;
+  // The host must supply a monotonic clock that counts suspension time.
   const clock = yield* Clock.Clock;
   const status = host.actor.allowed("status");
   let valid = true;
@@ -436,9 +446,11 @@ const session = Effect.gen(function* () {
     }).pipe(
       Effect.timeout("10 seconds"),
       Effect.orElseSucceed(() => unavailable),
-      Effect.catchDefect(() => Effect.succeed(unavailable)),
+      Effect.catchDefect(() => {
+        valid = false;
+        return Effect.succeed(unavailable);
+      }),
     );
-    if (accessRefused(reply)) valid = false;
     const sent = yield* send(requestId, reply, true);
     if (method === "initialize" && "result" in reply && sent)
       phase = "initializing";
