@@ -214,7 +214,7 @@ test("only the launcher vectors are accepted and no caller can supply a pin, cre
     }),
   ));
 
-test("changed inputs and a changed executable invalidate the inspected plan before any write", () =>
+test("changed inputs, plan or executable are refused before any write", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
