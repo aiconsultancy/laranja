@@ -36,6 +36,16 @@ test(
         (host) =>
           Effect.gen(function* () {
             for (const bindings of [
+              [
+                ...retained.bundle.bindings,
+                { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "1" },
+              ],
+              [
+                ...retained.bundle.bindings,
+                ...retained.bundle.bindings.filter(
+                  (item) => item.name === "ENVIRONMENTS",
+                ),
+              ],
               ...["namespace_id", "dispatch_namespace", "environment"].map(
                 (key) =>
                   retained.bundle.bindings.map((binding) =>
@@ -74,21 +84,18 @@ test(
             const gateway = yield* activeGateway(provider, retained, host);
             // Calls on another object and path must not evade the wrong-audience control.
             const path = "/_serving";
-            const scopes = [
-              "studio/welcome/production",
-              "other/welcome/production",
-              "other/welcome/production",
+            const calls = [
+              { scope: "studio/welcome/production", path, method: "POST" },
+              { scope: "other/welcome/production", path, method: "POST" },
+              { scope: "other/welcome/production", path, method: "POST" },
+              { scope: "other/welcome/production", path, method: "GET" },
             ];
-            for (const scope of scopes)
+            for (const { scope, method } of calls)
               yield* host.request(
                 Scope.make(scope),
-                new Request("https://coordinator.invalid" + path, {
-                  method: "POST",
-                }),
+                new Request("https://coordinator.invalid" + path, { method }),
               );
-            expect(gateway.trace()).toEqual(
-              scopes.map((scope) => ({ scope, path, method: "POST" })),
-            );
+            expect(gateway.trace()).toEqual(calls);
             expect(gateway.trace()).toEqual([]);
             const observation = yield* gateway.observe;
             expect(observation).toMatchObject({

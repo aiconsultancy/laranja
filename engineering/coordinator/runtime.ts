@@ -320,6 +320,7 @@ export function withRuntime<A, E, R>(
           });
         yield* restart({
           ...worker,
+          name: "gateway",
           durableObjects: {
             ENVIRONMENTS: { className: "TrustedHost", scriptName: coordinator },
           },

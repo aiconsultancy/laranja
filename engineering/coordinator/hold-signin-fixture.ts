@@ -24,6 +24,7 @@ import {
 } from "../../tests/lockout-probe-fixture.ts";
 import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
 import { Target } from "./delivery.ts";
+import { Environment } from "./environment.ts";
 import type { DispatchReceipt } from "./hold-contract.ts";
 import {
   activeGateway,
@@ -117,6 +118,18 @@ export const ownerLockout = Effect.fnUntraced(function* (
   const { candidate, retained, promotionHistory, expectedReceipt } = pair;
   const broken = yield* activeGateway(provider, candidate, host);
   const pending = yield* pendingCancellation(host, broken, target, rules);
+  const { state } = yield* Schema.decodeUnknownEffect(
+    Schema.Struct({ state: Environment.definition.state }),
+  )(broken.trace().at(-1), { onExcessProperty: "error" });
+  expect(state).toMatchObject({
+    _tag: "reserved",
+    operation: pending.operation,
+    generation: pending.generation,
+    requester: human,
+    plan: { id: pending.planId },
+    scope: target.scope,
+    live: target.plan.release,
+  });
   const promoted = yield* version(provider.activeVersion());
   expect(promoted).toBe(promotion.version);
   const promotedAt = yield* Clock.currentTimeMillis;
@@ -173,20 +186,14 @@ export const ownerLockout = Effect.fnUntraced(function* (
         path: "/_environment",
         method: "POST",
       });
-      expect(calls[1]).toMatchObject({
-        signed: true,
+      expect(calls[1]).toStrictEqual({
+        assertionPresent: true,
         status: 409,
         command: yield* Schema.encodeEffect(
           Schema.fromJsonString(EnvironmentInput),
         )(pending),
         hold: saved.decision.hold,
-        state: {
-          _tag: "reserved",
-          operation: pending.operation,
-          generation: pending.generation,
-          requester: human,
-          plan: { id: pending.planId },
-        },
+        state,
       });
     });
     yield* held(restored);

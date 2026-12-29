@@ -370,6 +370,9 @@ export class TrustedHost extends Host {
             TRACE.fetch("https://trace.invalid/", { method: "POST", body }),
           ),
         ),
+        Effect.flatMap((response) =>
+          response.ok ? Effect.void : Effect.die("trace unavailable"),
+        ),
       );
     // Observe every object and path before dispatch. Include the outcome
     // of a held environment command, never the Access assertion.
@@ -378,17 +381,18 @@ export class TrustedHost extends Host {
     return Effect.runPromise(
       Effect.gen(function* () {
         yield* record({ scope, path, method: request.method });
-        if (
-          path !== "/_environment" ||
-          request.method !== "POST" ||
-          kv.get(recoveryHoldKey) === undefined
-        )
-          return yield* Effect.promise(handle);
+        if (path !== "/_environment") return yield* Effect.promise(handle);
+        if (kv.get(recoveryHoldKey) === undefined) {
+          const response = yield* Effect.promise(handle);
+          yield* record({ state: kv.get("state") });
+          return response;
+        }
+        if (request.method !== "POST") return yield* Effect.promise(handle);
         const copy = request.clone();
         const response = yield* Effect.promise(handle);
         yield* record({
           command: yield* Effect.promise(() => copy.text()),
-          signed: request.headers.has("Cf-Access-Jwt-Assertion"),
+          assertionPresent: request.headers.has("Cf-Access-Jwt-Assertion"),
           status: response.status,
           hold: kv.get(recoveryHoldKey),
           state: kv.get("state"),
