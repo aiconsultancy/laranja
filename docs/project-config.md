@@ -73,7 +73,7 @@ All handles for the scope share one authoritative snapshot. Fence the live prote
 
 In the decision transaction compare the independently archived acceptance with the expected receipt again. On acceptance update the authenticated archive at the same commit. A rejection leaves the archive unchanged. On every load supply that record via `retained()`, independently of the snapshot. Only a scope with no prior acceptance returns null. A missing or mismatched record stops reads and changes. Restore the projection from the authenticated archive before resuming.
 
-Both outcomes clear `incoming`. Omit it for decided heads. Archive superseded receipts and preserve the original evidence privately before removing a candidate branch. Disable automatic candidate branch deletion until acceptance is recorded. Cleanup before acceptance invalidates the approval and requires forward recovery. Cleanup afterward leaves the receipt intact. Never refresh the frozen approval or locks from a later comparison.
+Both outcomes clear `incoming`. Omit it for decided heads. Archive superseded receipts and preserve the original evidence privately before removing a candidate branch. Disable automatic candidate branch deletion until acceptance is recorded. Cleanup before acceptance invalidates the approval and requires forward recovery. Cleanup afterward leaves the receipt intact. Before deleting a candidate, check the current author's permission to report changes and confirm the exact live ref and generation still match the approved pin. Never refresh the frozen approval or locks from a later comparison.
 
 ### Recover after the protected branch moves
 
@@ -83,7 +83,7 @@ If the last accepted commit was A and the branch moved to B without a valid acce
 
 ### Before hosting
 
-Fence the gateway editor and writer for the scope, including in-flight writes. Supply fresh, consistent ownership, policy, locks, parent preferences and repository evidence through the synchronous `current()` snapshot. Preserve the separate journal namespaces and restrict access to their respective trusted entrypoints.
+Create the reservation and project ledger atomically or provide authenticated recovery of the original reservation after an interruption. A matching marker alone cannot establish ownership. Fence the gateway editor and writer for the scope, including in-flight writes. Supply fresh, consistent ownership, policy, locks, parent preferences and repository evidence through the synchronous `current()` snapshot. Preserve the separate journal namespaces and restrict access to their respective trusted entrypoints.
 
 The existing asynchronous Change store alone cannot provide this transaction. Use one transactional store or fence journal writes across the comparison and commit. Preserve journal order without resetting sequence numbers. Retain the exact authenticated coordinator response and the policy used to produce it. A different viewer can see different actions for identical journal bytes. After a journal or policy change, refresh only the comparison of the still-pending move under the current policy. Preserve the observed sequence, pin, proposal and original approval sequence. Always recheck current grants separately.
 

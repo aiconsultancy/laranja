@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 import { Policy } from "../src/hosts/access.ts";
 import {
@@ -531,10 +531,7 @@ const submitPatch = Effect.fnUntraced(function* (
       sameSource(requested.source, live.source)
     );
   }
-  const retire = (
-    which: "all" | "alternative",
-    sequence?: typeof approved.sequence,
-  ) =>
+  const retire = (which: "all" | "alternative") =>
     Effect.gen(function* () {
       const ledger = project.ledger;
       const policy =
@@ -542,18 +539,29 @@ const submitPatch = Effect.fnUntraced(function* (
       if (!owns() || !policy)
         return yield* PlanError.make({ phase: "conflict" });
       const actor = yield* signed(authorToken, policy);
-      const expected =
-        sequence ??
-        (yield* coordinateSettingsChange(env.STORE, actor, {
-          changeId: pin.changeId,
-        })).sequence;
-      if (!owns() || project.ledger !== ledger)
+      const view = yield* coordinateSettingsChange(env.STORE, actor, {
+        changeId: pin.changeId,
+      });
+      const now = yield* Clock.currentTimeMillis;
+      // Journal access alone does not permit a source update.
+      if (
+        !view.settings?.canReport ||
+        actor.principal !== intake.author ||
+        !actor.sessionActiveAt(now)
+      )
+        return yield* Effect.fail(new Response(null, { status: 403 }));
+      if (
+        !owns() ||
+        project.ledger !== ledger ||
+        !journalMatches(view) ||
+        !candidateMatches(view, pin)
+      )
         return yield* PlanError.make({ phase: "conflict" });
       // Removal can occur before the coordinator sees it.
       if (which === "all" && live.available) changeCandidate(null);
       const deleted = yield* Schema.decodeEffect(SyncChange)({
         ...sync,
-        expected,
+        expected: view.sequence,
         change: {
           ...sync.change,
           candidates: sync.change.candidates.map((c) =>
@@ -577,7 +585,7 @@ const submitPatch = Effect.fnUntraced(function* (
     });
   const atMove =
     scenario === "alternative-first"
-      ? (yield* retire("alternative", approved.sequence)).review
+      ? (yield* retire("alternative")).review
       : approved;
   const observed = structuredClone(early ?? (yield* move(atMove)));
   // Build the submitted claim separately. A later approval or another
@@ -750,7 +758,7 @@ const openProject = Effect.fnUntraced(function* (
   });
   const next = Effect.fnUntraced(function* (
     text: string,
-    scenario: "normal" | "repeat-tip" = "normal",
+    scenario: "normal" | "repeat-tip" | "addition" = "normal",
   ) {
     const prior = project.ledger;
     const snapshot = load(project);

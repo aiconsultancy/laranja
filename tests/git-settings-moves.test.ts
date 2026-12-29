@@ -651,6 +651,14 @@ test("same-store settings and release approvals cannot cross journals even for t
         sync,
         validate,
       );
+      expect([...values.values()]).toEqual([
+        yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+          snapshot: sync,
+          reportedBy: reporter.principal,
+          sequence: 1,
+          decisions: [],
+        }),
+      ]);
       const settings = yield* coordinateSettingsChange(
         env.STORE,
         reporter,

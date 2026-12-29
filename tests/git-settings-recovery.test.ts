@@ -177,7 +177,15 @@ test("the project survives a failed first intake without releasing or reserving 
       expect(storage.values.get(key)).toBe(marker);
       const gateway = projectConfig(storage.env.STORE, yield* signed(owner));
       expect((yield* Effect.flip(gateway.get({}))).status).toBe(409);
+      // A second attempt records approval but adds an unrelated file.
+      const refused = yield* Effect.flip(project.next(yaml, "addition"));
+      if (!("phase" in refused))
+        return yield* Effect.die("Expected a candidate tree refusal");
+      expect(refused.phase).toBe("tree");
+      expect(project.current()).toEqual(start);
+      expect(storage.values.size).toBe(2);
       const patch = yield* project.next(yaml);
+      expect(storage.values.size).toBe(3);
       expect(() => patch.writer(start)).toThrow("already initialized");
       const receipt = yield* verifySettingsAcceptance(
         patch.writer(),
@@ -295,26 +303,54 @@ test("a changed policy requires a fresh comparison before deciding the pending m
     }),
   ));
 
-test("an earlier author cannot report candidate cleanup after losing access", () =>
+test("read-only and revoked authors cannot remove a pending candidate before access is restored", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const project = yield* openProject();
-      const first = yield* project.next(yaml);
+      for (const viewer of [false, true]) {
+        const patch = yield* project.next(
+          viewer ? yaml.replace("expected: 0", "expected: 1") + "\n" : yaml,
+        );
+        const before = new Map(project.storage.values);
+        const members = access.members.filter(
+          (m) => m.principal !== "user:owner",
+        );
+        if (viewer) members.push({ principal: "user:owner", team: "review" });
+        const policy = { ...access, members };
+        yield* project.setPolicy(policy);
+        if (viewer) {
+          const view = yield* patch.refresh(policy);
+          expect(view.incoming.review.settings?.canReport).toBe(false);
+        }
+        const refused = yield* Effect.flip(patch.cleanup);
+        if (!("status" in refused))
+          return yield* Effect.die("Expected permission refusal");
+        expect(refused.status).toBe(403);
+        expect(project.storage.values).toEqual(before);
+        yield* project.setPolicy(access);
+        const current = yield* patch.refresh(access);
+        const receipt = yield* verifySettingsAcceptance(
+          current.writer(),
+          request(),
+        );
+        expect(receipt.head).toBe(patch.incoming.head);
+        yield* patch.cleanup;
+      }
+    }),
+  ));
+
+test("cleanup refuses a recreated candidate even at the original commit", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const patch = yield* project.next(yaml);
       const before = new Map(project.storage.values);
-      yield* project.setPolicy({
-        ...access,
-        members: access.members.filter((m) => m.principal !== "user:owner"),
-      });
-      const refused = yield* Effect.flip(first.cleanup);
-      if (!("status" in refused))
-        return yield* Effect.die("Expected permission refusal");
-      expect(refused.status).toBe(403);
+      patch.changeCandidate(null);
+      patch.changeCandidate(patch.incoming.head);
+      const refused = yield* Effect.flip(patch.cleanup);
+      if (!("phase" in refused))
+        return yield* Effect.die("Expected a candidate conflict");
+      expect(refused.phase).toBe("conflict");
       expect(project.storage.values).toEqual(before);
-      yield* project.setPolicy(access);
-      const receipt = yield* verifySettingsAcceptance(
-        first.writer(),
-        request(),
-      );
-      expect(receipt.head).toBe(first.incoming.head);
     }),
   ));
