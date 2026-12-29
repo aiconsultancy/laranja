@@ -21,7 +21,7 @@ const labels = {
   "build-script": "Build script",
   "test-script": "Test script",
   output: "Build output",
-  "package-only": "Package setup",
+  "package-only": "Only package services are supported",
   "runner-image": "Runner image",
   test: "Test command",
   "preview-smoke": "Preview smoke check",
@@ -154,7 +154,7 @@ function pipeline(h: Tags, history: typeof ManagedTestHistory.Type) {
                         .children(
                           attempt.match === "same-candidate"
                             ? "Same candidate"
-                            : "Another candidate · Matching inputs",
+                            : "Different candidate pin · Matching inputs",
                           " · ",
                           h.code(attempt.originHead.slice(0, 12)),
                         )

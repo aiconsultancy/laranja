@@ -565,6 +565,29 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       visible = false;
       expect((yield* Effect.flip(read())).phase).toBe("grant");
       visible = true;
+      for (const missing of ["permission", "proof", "invalid"] as const) {
+        const denied: Host = {
+          ...selectedHost,
+          reader(who) {
+            const { canDiscloseTimeout, verifiedTimeout, ...source } =
+              selectedHost.reader(who);
+            if (!verifiedTimeout || !canDiscloseTimeout)
+              throw new Error("Missing retry controls");
+            if (missing === "permission") return { ...source, verifiedTimeout };
+            if (missing === "proof") return { ...source, canDiscloseTimeout };
+            return {
+              ...source,
+              canDiscloseTimeout,
+              verifiedTimeout: () => false,
+            };
+          },
+        };
+        expect(
+          (yield* Effect.flip(
+            readPipeline(db, denied, request(reader, address)),
+          )).phase,
+        ).toBe("grant");
+      }
       const response = yield* read();
       const text = yield* Effect.promise(() => response.text());
       expect(text).toContain(first.run.id);
