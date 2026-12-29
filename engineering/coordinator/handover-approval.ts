@@ -11,6 +11,7 @@ import {
   controlRecord,
   current,
   deny,
+  type JournalWindow,
   type Session,
   policyUse,
   type PolicyUse,
@@ -233,11 +234,111 @@ function stagedUses(
   return result;
 }
 
+type Timeline = {
+  readonly prefix: readonly PolicyUse[];
+  readonly windows: readonly JournalWindow[];
+  readonly suffix: readonly PolicyUse[];
+};
+
+// Within one version put undated admissions first. Between versions,
+// use the last boundary whose entire prefix can precede the refresh.
+// An earlier boundary can only raise more admission lower bounds. Exact
+// approvals constrain both sides even when the journal has no times.
+function refreshPosition(
+  steps: readonly PolicyUse[],
+  start: number,
+  refresh: PolicyUse,
+  next: Version,
+  through: number,
+  approvals: ReadonlyMap<Version, PolicySpan>,
+) {
+  const deadline = Math.min(
+    through,
+    refresh.through,
+    approvals.get(refresh.policyVersion)?.first ?? Infinity,
+  );
+  let gap = start;
+  let earliest = 0;
+  for (let i = start; i <= steps.length; i++) {
+    const before = steps[i - 1];
+    const after = steps[i];
+    if (after?.policyVersion === refresh.policyVersion) {
+      if (after.from > refresh.from) return i;
+    } else if (before?.policyVersion === refresh.policyVersion) return i;
+    if (!before) continue;
+    earliest = Math.max(
+      earliest,
+      before.from,
+      approvals.get(before.policyVersion)?.last ?? 0,
+    );
+    if (
+      before.policyVersion !== (after?.policyVersion ?? next) &&
+      earliest <= deadline
+    )
+      gap = i;
+  }
+  return next === refresh.policyVersion ? steps.length : gap;
+}
+
+function journalUses(
+  { prefix, windows, suffix }: Timeline,
+  approvals: ReadonlyMap<Version, PolicySpan>,
+) {
+  const steps = [...prefix];
+  for (const {
+    cancellations,
+    admission,
+    dispatched,
+    refresh,
+    through,
+    after,
+  } of windows) {
+    const start = steps.length;
+    for (const step of cancellations) steps.push(step);
+    const dispatcher = admission.at(-1);
+    const rollback = dispatcher?.grants.some(
+      (grant) => grant.action === "Rollback",
+    );
+    // Promotions recheck every original grant on dispatch.
+    const promotion = dispatched && !rollback;
+    const next = after[0]?.policyVersion ?? suffix[0]?.policyVersion;
+    if (!next) return;
+    if (!promotion) steps.push(...admission);
+    if (refresh) {
+      const following =
+        promotion && dispatcher ? dispatcher.policyVersion : next;
+      steps.splice(
+        refreshPosition(steps, start, refresh, following, through, approvals),
+        0,
+        refresh,
+      );
+    }
+    if (promotion) steps.push(...admission);
+    if (dispatched && rollback && dispatcher) {
+      const before = steps.at(-1);
+      if (!before) return;
+      const { policyVersion } = before;
+      // A retry can use different rules unless a later decision or
+      // renewal proves this version still governed the dispatch.
+      const last = approvals.get(policyVersion)?.last ?? 0;
+      steps.push({
+        policyVersion,
+        from: 0,
+        through,
+        grants:
+          policyVersion === next || last > through ? dispatcher.grants : [],
+      });
+    }
+    steps.push(...after);
+  }
+  return [...steps, ...suffix];
+}
+
 // Each policy version names a single write of the scoped rules object.
 // If two retained uses need the same version, that version must have
 // remained current between them.
 export function orderedPolicies(
-  sequence: readonly PolicyUse[],
+  timeline: Timeline,
   imports: readonly Decision[],
   transitions: readonly Decision[],
   session: CheckedOrder["session"],
@@ -267,6 +368,8 @@ export function orderedPolicies(
     if (renewal && !record(approvalUse(renewal, { executed: false })))
       return false;
   }
+  const sequence = journalUses(timeline, ranges);
+  if (!sequence) return false;
   const stages = stagedUses(imports, ranges, sequence[0]?.policyVersion);
   if (!stages) return false;
   const versions = new Set<Version>();

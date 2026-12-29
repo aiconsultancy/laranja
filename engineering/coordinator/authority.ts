@@ -730,41 +730,17 @@ function observationTimes(
   };
 }
 
-// A refresh can interleave with cancellations, reservations and a
-// rollback takeover. It must precede the next dispatch. Keep it with
-// its version if retained, otherwise fit it at a policy change. Only
-// scan back as far as the preceding Observe.
-function refreshPosition(
-  steps: readonly PolicyUse[],
-  start: number,
-  refresh: PolicyUse,
-  next: PolicyUse["policyVersion"],
-) {
-  let gap = start;
-  for (let i = start; i <= steps.length; i++) {
-    const before = steps[i - 1];
-    const after = steps[i];
-    // An undated use of the same version can come first. A dated
-    // takeover need not precede a refresh under the same rules.
-    if (after?.policyVersion === refresh.policyVersion) {
-      if (after.from > refresh.from) return i;
-    } else if (before?.policyVersion === refresh.policyVersion) {
-      return i;
-    }
-    if (
-      before &&
-      before.policyVersion !== (after?.policyVersion ?? next) &&
-      before.from <= refresh.through
-    )
-      gap = i;
-  }
-  return next === refresh.policyVersion ? steps.length : gap;
-}
+// Keep the refresh separate until dated approvals and renewals are
+// available. It can interleave with cancellations and the next admission.
+export type JournalWindow = {
+  readonly cancellations: readonly PolicyUse[];
+  readonly refresh: PolicyUse | undefined;
+  readonly admission: readonly PolicyUse[];
+  readonly dispatched: boolean;
+  readonly through: number;
+  readonly after: readonly PolicyUse[];
+};
 
-// Collapse a promotion to its last required grant check. Dispatch
-// rechecks all original participants under their original version.
-// Rollback can dispatch under new rules. Its grant is known only if
-// the same version was still current at the first post-dispatch use.
 export function journalChronology(
   kv: Reader,
   original: typeof Pilot.Type,
@@ -772,47 +748,11 @@ export function journalChronology(
   applied: typeof Target.Type,
   appliedAt: number | undefined,
   now: number,
-  followingVersion: PolicyUse["policyVersion"],
 ) {
-  const steps: PolicyUse[] = [];
-  let start = 0;
+  const windows: JournalWindow[] = [];
+  let cancellations: PolicyUse[] = [];
   let refresh: PolicyUse | undefined;
   let restoreAfter = 0;
-
-  function append(
-    admission: Admission,
-    dispatched: boolean,
-    through: number,
-    next: PolicyUse["policyVersion"],
-  ) {
-    const dispatcher = admission.steps.at(-1);
-    const rollback = dispatcher?.grants.some(
-      (grant) => grant.action === "Rollback",
-    );
-    const promotion = dispatched && !rollback;
-    if (!promotion) steps.push(...admission.steps);
-    if (refresh) {
-      const following =
-        promotion && dispatcher ? dispatcher.policyVersion : next;
-      steps.splice(
-        refreshPosition(steps, start, refresh, following),
-        0,
-        refresh,
-      );
-    }
-    if (promotion) steps.push(...admission.steps);
-    if (rollback && dispatched && dispatcher) {
-      const before = steps.at(-1);
-      if (!before) return false;
-      steps.push({
-        policyVersion: before.policyVersion,
-        from: 0,
-        through,
-        grants: before.policyVersion === next ? dispatcher.grants : [],
-      });
-    }
-    return true;
-  }
 
   function record(
     input: Change,
@@ -824,7 +764,7 @@ export function journalChronology(
       if (after._tag !== "idle") return false;
       const admission = cancelledWindow(kv, after, input, authority, original);
       if (!admission) return false;
-      steps.push(...admission.steps);
+      cancellations.push(...admission.steps);
       return true;
     }
     // Each reservation is checked in full at Cancel, Observe or finish.
@@ -856,16 +796,7 @@ export function journalChronology(
       through,
       original,
     );
-    if (
-      !admission ||
-      !append(
-        admission,
-        true,
-        through,
-        reconciled.steps[0]?.policyVersion ?? authority.policyVersion,
-      )
-    )
-      return false;
+    if (!admission) return false;
     const observation = ({ authority, observedAt }: typeof first) =>
       policyUse(
         authority,
@@ -873,8 +804,15 @@ export function journalChronology(
         Math.min(observedAt + observationWindowMs, authority.expires - 1),
         [{ action: "Observe", principal: first.observer, target }],
       );
-    steps.push(...reconciled.steps, observation(first));
-    start = steps.length;
+    windows.push({
+      cancellations,
+      refresh,
+      admission: admission.steps,
+      dispatched: true,
+      through,
+      after: [...reconciled.steps, observation(first)],
+    });
+    cancellations = [];
     refresh = first === times.latest ? undefined : observation(times.latest);
     restoreAfter = times.restoreAfter;
     return true;
@@ -887,18 +825,16 @@ export function journalChronology(
     const reconciled = acknowledged
       ? reconciliation(kv, applied, through, now)
       : { steps: [] };
-    if (
-      !reconciled ||
-      !append(
-        admission,
-        acknowledged || pending,
-        through,
-        reconciled.steps[0]?.policyVersion ?? followingVersion,
-      )
-    )
-      return;
-    steps.push(...reconciled.steps);
-    return { steps, restoreAfter };
+    if (!reconciled) return;
+    windows.push({
+      cancellations,
+      refresh,
+      admission: admission.steps,
+      dispatched: acknowledged || pending,
+      through,
+      after: reconciled.steps,
+    });
+    return { windows, restoreAfter };
   }
   return { record, finish };
 }

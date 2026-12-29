@@ -7,13 +7,7 @@ import { Clock, Effect, Option, Schema, Stream } from "effect";
 
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
-import {
-  deny,
-  journalChronology,
-  type PolicyUse,
-  policyUse,
-  unobserved,
-} from "./authority.ts";
+import { deny, journalChronology, policyUse, unobserved } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Generation, inFlight, ReleaseId, Scope } from "./environment.ts";
 import {
@@ -258,7 +252,6 @@ function switchTimes(
   history: NonNullable<ReturnType<typeof transitionReceipts>>,
   stages: Iterable<typeof State.Type>,
   now: number,
-  policyVersion: PolicyUse["policyVersion"],
 ) {
   const { state, applied, pending, instruction } = history;
   const since = kv.get("appliedAt");
@@ -291,7 +284,6 @@ function switchTimes(
     applied,
     since,
     now,
-    policyVersion,
   );
   const journal = inspectJournal(
     kv,
@@ -357,15 +349,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
       ))
   )
     return conflict();
-  const times = switchTimes(
-    kv,
-    source.target,
-    history,
-    staging,
-    now,
-    transitions.get("Restore")?.approval.authority.policyVersion ??
-      checked.session.authority.policyVersion,
-  );
+  const times = switchTimes(kv, source.target, history, staging, now);
   if (!times) return conflict();
   const gates: Decision[] = [];
   for (const step of receipts) {
@@ -410,7 +394,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   ];
   if (
     !orderedPolicies(
-      [...prefix, ...times.steps, ...suffix],
+      { prefix, windows: times.windows, suffix },
       imports,
       [...gates, ...decisions],
       checked.session,

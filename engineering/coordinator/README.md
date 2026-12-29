@@ -417,8 +417,8 @@ cancellation. The Admin may have used a replacement policy.
 A refresh can follow the next Start but must precede dispatch. Promotion
 dispatch requires the original policy and grants. Rollback may use new
 rules, but a retained takeover must name the actual rollback operator.
-If one policy spans rollback dispatch through Reconcile, Observe or
-inspection, the dispatcher must have been eligible under those rules.
+If one policy spans rollback dispatch through a renewal, Reconcile,
+Observe or inspection, the dispatcher must have been eligible under those rules.
 These checks allow events in the same millisecond. Inspection cannot
 recover replaced grants, authenticate archived bytes or detect a wholesale
 replacement with consistent history. The reader checks auxiliary records
@@ -494,7 +494,7 @@ Run the model and signed inspection checks here to cover restart and
 recovery after lost replies.
 
 ~~~sh
-bun test handover-snapshot.test.ts handover-history.test.ts handover-timing.test.ts handover-receipt.test.ts reopening.test.ts
+bun test handover-snapshot.test.ts handover-history.test.ts handover-timing.test.ts handover-policy.test.ts handover-receipt.test.ts reopening.test.ts
 ~~~
 
 ## Nominated Admin channel
