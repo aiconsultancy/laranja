@@ -171,24 +171,18 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       writer.assertJournal(db, original);
       quarantine(db);
     },
-    prepareReceipt(receipt, confirmInsert) {
-      return writer.prepareReceipt(
+    prepareReceipt(receipt, guard, confirmInsert) {
+      strictEqual(receipt.nomination.scope, scope);
+      ok(isDeepStrictEqual(owner, receipt.nomination.owner));
+      writer.prepareReceipt(
         db,
         Option.getOrThrow(encode(receipt)),
+        guard,
         confirmInsert,
       );
     },
-    insertIfCurrent(receipt, guard) {
-      const data = Option.getOrThrow(encode(receipt));
-      return writer.commit(
-        db,
-        () =>
-          receipt.nomination.scope === scope &&
-          isDeepStrictEqual(receipt.nomination, current.nomination) &&
-          isDeepStrictEqual(owner, receipt.nomination.owner) &&
-          guard(),
-        data,
-      );
+    insertIfCurrent(receipt) {
+      return writer.commit(db, Option.getOrThrow(encode(receipt)));
     },
     recorded: () => {
       writer.assertJournal(db, original);

@@ -420,12 +420,9 @@ test("the verified Platform pin must cover this installation and survive the fin
       for (const changed of [other, { ...pin, epoch: pin.epoch + 1 }]) {
         let locked = false;
         const result = run(undefined, {
-          platformPin: () => (locked ? changed : pin),
-          insertIfCurrent(receipt, guard) {
-            return host.insertIfCurrent(receipt, () => {
-              locked = true;
-              return guard();
-            });
+          platformPin() {
+            locked = db.inTransaction;
+            return locked ? changed : pin;
           },
         });
         expect((yield* Effect.flip(result)).status).toBe(409);
@@ -671,11 +668,9 @@ test("quarantine during the final guard rolls back the insert and blocks recover
       using db = fresh();
       const { recorded, host, run } = yield* setup(db);
       const attempted = run(undefined, {
-        insertIfCurrent(receipt, guard) {
-          return host.insertIfCurrent(receipt, () => {
-            db.run("INSERT INTO quarantine VALUES(1)");
-            return guard();
-          });
+        platformPin() {
+          if (db.inTransaction) db.run("INSERT INTO quarantine VALUES(1)");
+          return host.platformPin();
         },
       });
       expect((yield* Effect.flip(attempted)).status).toBe(503);
@@ -700,16 +695,20 @@ test("an invalid receipt writer response leaves dispatch frozen after restart", 
         using db = fresh();
         const { run, at, original, host, hostFor, confirm } = yield* setup(db);
         const guards: boolean[] = [];
+        let guard = () => false;
         const writer: Pick<
           Parameters<typeof enrolApprover>[0],
-          "insertIfCurrent"
+          "prepareReceipt" | "insertIfCurrent"
         > = {
-          insertIfCurrent(receipt, guard) {
+          prepareReceipt(receipt, check, confirm) {
+            guard = check;
+            host.prepareReceipt(receipt, check, confirm);
+          },
+          insertIfCurrent(receipt) {
             if (mode === "skipped") return true;
             const passed = guard();
             guards.push(passed);
-            if (mode === "before-lock")
-              return host.insertIfCurrent(receipt, () => passed);
+            if (mode === "before-lock") return host.insertIfCurrent(receipt);
             if (mode === "repeated") guards.push(guard());
             return mode !== "false-after-pass" && passed;
           },
@@ -757,7 +756,7 @@ test("a redirected or substituted insert cannot restore enrolment readiness", ()
           END`);
         }
         const attempt = run(undefined, {
-          insertIfCurrent(receipt, guard) {
+          insertIfCurrent(receipt) {
             const actual = redirected
               ? receipt
               : EnrolmentReceipt.make({
@@ -766,7 +765,7 @@ test("a redirected or substituted insert cannot restore enrolment readiness", ()
                     receipt.authenticatedAt + 1,
                   ),
                 });
-            return host.insertIfCurrent(actual, guard);
+            return host.insertIfCurrent(actual);
           },
         });
         expect((yield* Effect.flip(attempt)).status).toBe(503);

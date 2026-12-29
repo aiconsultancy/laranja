@@ -142,15 +142,17 @@ interface EnrolmentHost {
   // use a journal reader that requires readiness or starts another lock.
   readonly platformPin: () => unknown;
   // Independently stop the admitted journal, even after a writer commits.
+  // Withdraw admission outside the journal before throwing on uncertainty.
   readonly stop: () => void;
-  // Pin the exact receipt independently of the writer. After inserting,
-  // run confirmInsert inside the transaction before restoring readiness.
-  // Only trusted journal operations may follow it until commit.
+  // Bind these trusted checks directly to the journal. Never hand them or
+  // the transaction to the writer. Compare the receipt before the lock,
+  // run guard before insertion and confirmInsert before restoring readiness.
   readonly prepareReceipt: (
     expected: Receipt,
+    guard: () => boolean,
     confirmInsert: () => void,
-  ) => () => void;
-  readonly insertIfCurrent: (receipt: Receipt, guard: () => boolean) => boolean;
+  ) => void;
+  readonly insertIfCurrent: (receipt: Receipt) => boolean;
   readonly recorded: () => unknown;
 }
 
@@ -503,49 +505,53 @@ export const enrolApprover = Effect.fnUntraced(
         "unused";
       let passed: boolean | null = false;
       let contradiction = false;
-      const uncertain = () => contradiction || guard === "checking";
+      const uncertain = () =>
+        contradiction ||
+        guard === "checking" ||
+        (guard === "checked" && passed === true);
       const closeGuard = () => {
         if (guard === "closed") return;
         const stop = uncertain();
         guard = "closed";
         if (stop) host.stop();
       };
-      const requireInsert = host.prepareReceipt(decoded.value, () => {
-        // The writer has returned from its guard wrapper. Confirm custody
-        // and time before the journal can commit, even if cleanup never runs.
+      const beforeInsert = () => {
+        if (guard === "closed") return false;
+        if (guard !== "unused") {
+          contradiction = true;
+          if (guard === "confirmed") closeGuard();
+          return false;
+        }
+        guard = "checking";
+        // Even a changed or unavailable pin must retain an observed expiry.
+        const matches = stillCurrent();
+        const error = invitationSubmissionFailure(clock, advance, window);
+        if (error?.reason === "unavailable") throw error;
+        passed = Option.isNone(matches) ? null : !error && matches.value;
+        guard = "checked";
+        return passed === true;
+      };
+      const confirmInsert = () => {
+        if (guard !== "checked" || contradiction || !passed) {
+          contradiction = true;
+          throw unavailable();
+        }
+        // A failed check cannot be retried inside the same transaction.
+        guard = "checking";
         const matches = stillCurrent();
         const written = clock.currentTimeMillisUnsafe();
         if (
-          guard !== "checked" ||
           contradiction ||
-          !passed ||
           !Option.contains(matches, true) ||
           written < sampled ||
           Math.floor(written / 1000) !== recordedAt
         )
           throw unavailable();
         guard = "confirmed";
-      });
+      };
       try {
-        const applied = host.insertIfCurrent(decoded.value, () => {
-          if (guard === "closed") return false;
-          if (guard !== "unused") {
-            contradiction = true;
-            // A committed write is already visible. Stop before returning
-            // control to a writer that may never reach the outer cleanup.
-            if (guard === "confirmed") closeGuard();
-            return false;
-          }
-          guard = "checking";
-          // Even a changed or unavailable pin must retain an observed expiry.
-          const matches = stillCurrent();
-          const error = invitationSubmissionFailure(clock, advance, window);
-          if (error?.reason === "unavailable") throw error;
-          passed = Option.isNone(matches) ? null : !error && matches.value;
-          if (passed) requireInsert();
-          guard = "checked";
-          return passed === true;
-        });
+        host.prepareReceipt(decoded.value, beforeInsert, confirmInsert);
+        const applied = host.insertIfCurrent(decoded.value);
         if (typeof applied !== "boolean" || applied !== Boolean(passed))
           contradiction = true;
         if (uncertain()) throw unavailable();

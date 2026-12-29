@@ -119,13 +119,6 @@ test("a changed or unavailable Platform pin still retains expiry under the write
               if (unavailable) throw new Error("pin unavailable");
               return { ...pin, epoch: pin.epoch + 1 };
             },
-            // A writer swallowing guard exceptions cannot turn uncertainty
-            // into a definite refusal.
-            insertIfCurrent(receipt, guard) {
-              return host.insertIfCurrent(receipt, () =>
-                Option.getOrElse(Option.liftThrowable(guard)(), () => false),
-              );
-            },
           },
           confirm(),
         ).pipe(
@@ -252,18 +245,18 @@ test.each(["before guard", "after refusal"])(
         const attempt = enrolApprover(
           {
             ...host,
-            insertIfCurrent(receipt, guard) {
-              const insert = () =>
+            platformPin() {
+              if (stage === "before guard" && db.inTransaction)
+                db.run("INSERT INTO enrolment VALUES(1,?)", ["foreign"]);
+              return host.platformPin();
+            },
+            insertIfCurrent(receipt) {
+              const result = host.insertIfCurrent(receipt);
+              refused = !result;
+              if (stage === "after refusal")
                 db.run("INSERT INTO enrolment VALUES(1,?)", [
                   Option.getOrThrow(encodeReceipt(receipt)),
                 ]);
-              const result = host.insertIfCurrent(receipt, () => {
-                if (stage === "before guard") insert();
-                const passed = guard();
-                refused = !passed;
-                return passed;
-              });
-              if (stage === "after refusal") insert();
               return result;
             },
           },
@@ -277,7 +270,7 @@ test.each(["before guard", "after refusal"])(
           ),
         );
         expect((yield* Effect.flip(attempt)).status).toBe(503);
-        expect(refused).toBe(true);
+        expect(refused).toBe(stage === "after refusal");
         using restarted = db.reopen();
         expect(
           restarted.query("SELECT ready FROM dispatch_ready").get(),
@@ -304,16 +297,13 @@ test("a writer cannot pass off an identical saved receipt as a fresh insertion",
       const replay = enrolApprover(
         {
           ...host,
-          insertIfCurrent(receipt, guard) {
+          platformPin() {
+            if (restarted.inTransaction) guarded = true;
+            return host.platformPin();
+          },
+          insertIfCurrent(receipt) {
             expect(receipt).toEqual(accepted);
-            return resumed.receipts.commit(
-              restarted,
-              () => {
-                guarded = true;
-                return guard();
-              },
-              Option.getOrThrow(encodeReceipt(receipt)),
-            );
+            return host.insertIfCurrent(receipt);
           },
         },
         confirm(),
@@ -404,11 +394,10 @@ test("expiry between a passed guard and the journal insert cannot commit the rec
       const attempt = enrolApprover(
         {
           ...host,
-          insertIfCurrent(receipt, guard) {
-            return host.insertIfCurrent(receipt, () => {
-              passed = guard();
-              return passed;
-            });
+          platformPin() {
+            if (db.inTransaction && db.query("SELECT id FROM enrolment").get())
+              passed = true;
+            return host.platformPin();
           },
         },
         confirm(),
@@ -442,10 +431,15 @@ test.each([
         const { run, host, recorded, hostFor, original, at, confirm } =
           yield* setup(db);
         let committed = false;
+        let guard = () => true;
         let repeated: boolean | undefined;
         const attempt = run(undefined, {
-          insertIfCurrent(receipt, guard) {
-            committed = host.insertIfCurrent(receipt, guard);
+          prepareReceipt(receipt, check, confirm) {
+            guard = check;
+            host.prepareReceipt(receipt, check, confirm);
+          },
+          insertIfCurrent(receipt) {
+            committed = host.insertIfCurrent(receipt);
             if (outcome === "false") return false;
             if (outcome !== "lost reply") repeated = guard();
             if (outcome === "repeat then return") return committed;
@@ -486,9 +480,9 @@ test("a guard retained past the synchronous writer refuses without changing a co
         throw new Error("writer was not called");
       };
       const receipt = yield* run(undefined, {
-        insertIfCurrent(proposed, guard) {
+        prepareReceipt(proposed, guard, confirm) {
           retainedGuard = guard;
-          return host.insertIfCurrent(proposed, guard);
+          host.prepareReceipt(proposed, guard, confirm);
         },
       });
       const before = readReady(db);
@@ -505,13 +499,13 @@ test("refreshing the writer's inputs after revocation cannot replace the reviewe
       const { registration, host, run, recorded } = yield* setup(db);
       let attempted = false;
       const attempt = run(undefined, {
-        insertIfCurrent(receipt, guard) {
+        insertIfCurrent(receipt) {
           attempted = true;
           const revoked = [registration.nomination.nominee];
           Object.assign(registration.rules, { revoked });
           // An in-place refresh of writer input cannot supply reviewed rules.
           Object.assign(receipt, { rules: registration.rules });
-          return host.insertIfCurrent(receipt, guard);
+          return host.insertIfCurrent(receipt);
         },
       });
       expect((yield* Effect.flip(attempt)).status).toBe(409);
@@ -528,12 +522,12 @@ test("the guard compares nested policy in the live registration under the write 
       const { registration, host, run, recorded } = yield* setup(db);
       let locked = false;
       const attempt = run(undefined, {
-        insertIfCurrent(receipt, guard) {
-          return host.insertIfCurrent(receipt, () => {
-            locked = db.inTransaction;
+        platformPin() {
+          if (db.inTransaction) {
+            locked = true;
             Object.assign(registration.rules.policy, { verifiers: [] });
-            return guard();
-          });
+          }
+          return host.platformPin();
         },
       });
       expect((yield* Effect.flip(attempt)).status).toBe(409);
@@ -552,14 +546,15 @@ test.each(["throw", "swallow"])(
         let guarded = false;
         let entered = false;
         const attempt = run(undefined, {
-          insertIfCurrent(receipt, guard) {
+          platformPin() {
+            if (db.inTransaction) guarded = true;
+            return host.platformPin();
+          },
+          insertIfCurrent(receipt) {
             db.run("BEGIN IMMEDIATE");
             entered = db.inTransaction;
             try {
-              return host.insertIfCurrent(receipt, () => {
-                guarded = true;
-                return guard();
-              });
+              return host.insertIfCurrent(receipt);
             } catch (error) {
               if (mode === "swallow") return false;
               throw error;
@@ -597,9 +592,10 @@ test.each(["repeat", "revocation", "pin"] as const)(
         const attempt = run(undefined, {
           platformPin: () =>
             change === "pin" && passed ? { ...pin, epoch: pin.epoch + 1 } : pin,
-          insertIfCurrent(receipt, guard) {
-            try {
-              return host.insertIfCurrent(receipt, () => {
+          prepareReceipt(receipt, guard, confirm) {
+            host.prepareReceipt(
+              receipt,
+              () => {
                 passed = guard();
                 if (change === "repeat") repeated = guard();
                 if (change === "revocation")
@@ -607,7 +603,13 @@ test.each(["repeat", "revocation", "pin"] as const)(
                     revoked: [registration.nomination.nominee],
                   });
                 return passed;
-              });
+              },
+              confirm,
+            );
+          },
+          insertIfCurrent(receipt) {
+            try {
+              return host.insertIfCurrent(receipt);
             } finally {
               // Observe the durable result before the handler's outer cleanup.
               committed = db
@@ -639,11 +641,16 @@ test.each(["ambient", "closed"])(
         using db = fresh();
         const { run, host, recorded } = yield* setup(db);
         let committed = false;
+        let guard = () => true;
         let repeated: boolean | undefined;
         let admitted = true;
         const attempt = run(undefined, {
-          insertIfCurrent(receipt, guard) {
-            committed = host.insertIfCurrent(receipt, guard);
+          prepareReceipt(receipt, check, confirm) {
+            guard = check;
+            host.prepareReceipt(receipt, check, confirm);
+          },
+          insertIfCurrent(receipt) {
+            committed = host.insertIfCurrent(receipt);
             if (connection === "ambient") db.run("BEGIN IMMEDIATE");
             else db.close();
             repeated = guard();
@@ -662,3 +669,121 @@ test.each(["ambient", "closed"])(
       }).pipe(Effect.scoped),
     ),
 );
+
+test.each(["rollback", "replacement"])(
+  "losing the journal transaction after the guard cannot leave a receipt (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, host, recorded } = yield* setup(db);
+        let passed = false;
+        let writerArguments = 0;
+        const attempt = run(undefined, {
+          insertIfCurrent(...args) {
+            writerArguments = args.length;
+            return host.insertIfCurrent(...args);
+          },
+          // Inject the fault in trusted preparation. The writer no longer
+          // receives the guard and cannot wrap it in the first place.
+          prepareReceipt(receipt, guard, confirm) {
+            host.prepareReceipt(
+              receipt,
+              () => {
+                passed = guard();
+                db.run("ROLLBACK");
+                if (fault === "replacement") db.run("BEGIN IMMEDIATE");
+                return passed;
+              },
+              confirm,
+            );
+          },
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        using restarted = db.reopen();
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+        expect(passed).toBe(true);
+        expect(writerArguments).toBe(1);
+        expect(() => recorded(restarted)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("a refusal cannot restore readiness inside an ambient transaction", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, recorded } = yield* setup(db);
+      const attempt = run(undefined, {
+        insertIfCurrent() {
+          db.run("BEGIN IMMEDIATE");
+          return false;
+        },
+      });
+      const outcome = yield* Effect.flip(attempt);
+      if (db.inTransaction) db.run("COMMIT");
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT ready FROM dispatch_ready").get()).toEqual(
+        { ready: 0 },
+      );
+      expect(outcome.status).toBe(503);
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(() => recorded(restarted)).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test.each(["return", "throw"])(
+  "a host that skips confirmation cannot report success or ordinary reply loss (%s)",
+  (outcome) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, host, recorded } = yield* setup(db);
+        const attempt = run(undefined, {
+          prepareReceipt(receipt, guard) {
+            host.prepareReceipt(receipt, guard, () => {});
+          },
+          insertIfCurrent(receipt) {
+            const inserted = host.insertIfCurrent(receipt);
+            if (outcome === "throw") throw new Error("reply lost");
+            return inserted;
+          },
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        using restarted = db.reopen();
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeTruthy();
+        expect(restarted.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        expect(() => recorded(restarted)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("a failed quarantine withdraws admission even when the writer catches the fault", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh(() => {
+        throw new Error("cannot delete admission");
+      });
+      const { run, host, recorded } = yield* setup(db);
+      let repeat = () => true;
+      let caught = false;
+      const attempt = run(undefined, {
+        prepareReceipt(receipt, guard, confirm) {
+          repeat = guard;
+          host.prepareReceipt(receipt, guard, confirm);
+        },
+        insertIfCurrent(receipt) {
+          const result = host.insertIfCurrent(receipt);
+          db.run("BEGIN IMMEDIATE");
+          caught = Option.isNone(Option.liftThrowable(repeat)());
+          return result;
+        },
+      });
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(caught).toBe(true);
+      using restarted = db.reopen();
+      expect(restarted.admitted()).toBe(false);
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeTruthy();
+      expect(() => recorded(restarted)).toThrow();
+    }).pipe(Effect.scoped),
+  ));

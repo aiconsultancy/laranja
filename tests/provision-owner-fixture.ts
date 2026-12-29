@@ -148,8 +148,9 @@ export const handoff = Effect.fnUntraced(function* (
   type Prepared = {
     readonly prior: string | undefined;
     readonly data: string;
+    readonly guard: () => boolean;
     readonly confirmInsert: () => void;
-    passed: boolean;
+    state: "prepared" | "attempted" | "inserted";
   };
   type Session = ReturnType<typeof enter> & { receipt?: Prepared };
   let active: Session | undefined;
@@ -168,15 +169,20 @@ export const handoff = Effect.fnUntraced(function* (
         // A writer that swallowed a pre-guard failure consumed the session
         // without inserting. Never report that uncertainty as a conflict.
         const { receipt } = session;
-        if (receipt && !active) ok(receipt.passed);
+        if (receipt && !active) ok(receipt.state === "inserted");
         // Time-only checks and a refused guard still preserve advances.
         if (active) {
+          // A nested readiness update can be rolled back by the writer.
+          ok(!db.inTransaction);
           if (!receipt) session.commit();
           else
             db.transaction(() => {
               // A refusal must leave the slot unchanged, even if a writer
               // skipped the bound transaction or changed it on return.
-              ok(!receipt.passed && enrolmentSlot(db) === receipt.prior);
+              ok(
+                receipt.state !== "inserted" &&
+                  enrolmentSlot(db) === receipt.prior,
+              );
               session.commit();
               ok(enrolmentSlot(db) === receipt.prior);
             }).immediate();
@@ -264,23 +270,19 @@ export const handoff = Effect.fnUntraced(function* (
       prepareReceipt(
         journal: InstallationJournal,
         data: string,
+        guard: () => boolean,
         confirmInsert: () => void,
       ) {
         ok(db === journal && claimed && active && !active.receipt);
-        const session = active;
-        const receipt: Prepared = {
+        active.receipt = {
           prior: enrolmentSlot(db),
           data,
+          guard,
           confirmInsert,
-          passed: false,
-        };
-        session.receipt = receipt;
-        return () => {
-          ok(active === session && !receipt.passed);
-          receipt.passed = true;
+          state: "prepared",
         };
       },
-      commit(journal: InstallationJournal, guard: () => boolean, data: string) {
+      commit(journal: InstallationJournal, data: string) {
         ok(db === journal && active);
         // An ambient transaction would turn immediate() into a savepoint.
         // Leave the durable stop in place even if the caller catches this.
@@ -290,19 +292,24 @@ export const handoff = Effect.fnUntraced(function* (
         }
         const session = active;
         const { receipt } = session;
-        // A guard sampled before the write lock cannot authorise this insert.
-        ok(receipt && !receipt.passed && receipt.data === data);
-        const insert = db.prepare("INSERT INTO enrolment VALUES(1,?)");
+        // No writer-supplied code runs inside the transaction. Only the
+        // checks retained independently at preparation may run here.
         // The guard advances a savepoint. On a clean refusal, retain that
         // advance before restoring readiness in a separate transaction.
         try {
-          return db
+          ok(receipt?.state === "prepared" && receipt.data === data);
+          receipt.state = "attempted";
+          const insert = db.prepare("INSERT INTO enrolment VALUES(1,?)");
+          const inserted = db
             .transaction(() => {
               validateRead(load(db));
               ok(enrolmentSlot(db) === receipt.prior);
               if (receipt.prior !== undefined) return false;
-              const passed = guard();
-              ok(passed === receipt.passed);
+              // A new transaction after rollback also reports inTransaction.
+              // Only this one can release the original savepoint.
+              db.run("SAVEPOINT before_insert");
+              const passed = receipt.guard();
+              db.run("RELEASE before_insert");
               if (!passed) {
                 ok(enrolmentSlot(db) === undefined);
                 return false;
@@ -311,13 +318,17 @@ export const handoff = Effect.fnUntraced(function* (
               // read between the time guard and the insert.
               active = undefined;
               strictEqual(insert.run(receipt.data).changes, 1);
+              db.run("SAVEPOINT after_insert");
               receipt.confirmInsert();
+              db.run("RELEASE after_insert");
               session.commit();
               // The insert and readiness are still uncommitted.
               ok(enrolmentSlot(db) === receipt.data);
               return true;
             })
             .immediate();
+          if (inserted) receipt.state = "inserted";
+          return inserted;
         } catch (error) {
           // A contradiction or uncertain write must not become a time-only
           // commit. Persist the stop outside the failed transaction.

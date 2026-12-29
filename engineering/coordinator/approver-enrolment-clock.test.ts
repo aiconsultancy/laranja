@@ -418,10 +418,12 @@ test("a swallowed guard exception leaves the submission uncertain", () =>
       const attempt = enrolApprover(
         {
           ...host,
-          insertIfCurrent(_, guard) {
+          insertIfCurrent(receipt) {
             db.run("INSERT INTO quarantine VALUES(1)");
             at++;
-            caught = Option.isNone(Option.liftThrowable(guard)());
+            caught = Option.isNone(
+              Option.liftThrowable(host.insertIfCurrent)(receipt),
+            );
             return false;
           },
         },
