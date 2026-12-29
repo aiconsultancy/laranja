@@ -162,6 +162,33 @@ test.each([0, 1] as const)(
         )).phase,
       ).toBe("evidence");
       const reopened = yield* open(file);
+      let active = true;
+      let lookups = 0;
+      const revoked = {
+        ...trusted,
+        eligible: () => active,
+        verifiedTimeout: () => {
+          active = false;
+          return true;
+        },
+        verifiedJUnit: () => {
+          lookups++;
+          active = false;
+          return true;
+        },
+      };
+      expect(
+        (yield* Effect.flip(reserveManagedTest(reopened, revoked))).phase,
+      ).toBe("grant");
+      expect(lookups).toBe(0);
+      expect(active).toBe(false);
+      active = true;
+      const late = { ...input, exit: { ...input.exit, run: receipt.run } };
+      expect(
+        (yield* Effect.flip(finishManagedJUnit(reopened, revoked, late))).phase,
+      ).toBe("grant");
+      expect(lookups).toBe(1);
+      expect(active).toBe(false);
       for (const denied of [host, lostReport])
         expect(
           (yield* Effect.flip(reserveManagedTest(reopened, denied))).phase,

@@ -381,15 +381,19 @@ function inspectReservation(
   if (host.eligible(setup, check) !== true) return null;
   // A denied caller must not trigger provenance checks or discover a
   // legacy row. Recheck authority after consulting the trusted verifier.
-  if (!verifyRetryHistory(host, setup, existing.retry)) return null;
+  if (
+    existing.retry &&
+    (!verifyRetryHistory(host, setup, existing.retry) ||
+      host.eligible(setup, check) !== true)
+  )
+    return null;
   const needsReport = existing.result !== null && report !== null;
   if (needsReport) {
     const verified = verifyOriginal(host, setup, report, existing);
+    if (host.eligible(setup, check) !== true) return null;
     if (verified === undefined) return "unverified";
     if (!verified) return null;
   } else if (digestCount(existing) > 0) return "unverified";
-  if ((needsReport || existing.retry) && host.eligible(setup, check) !== true)
-    return null;
   return existing.result
     ? ({
         status: "reused",
@@ -559,7 +563,12 @@ const record = Effect.fnUntraced(function* (
   const outcome = yield* store(db, () => {
     const check: Check = { action: "finish", run, result };
     if (host.eligible(planned.setup, check) !== true) return "denied";
-    if (command && command.verified(planned.setup) !== true) return "denied";
+    if (
+      command &&
+      (command.verified(planned.setup) !== true ||
+        host.eligible(planned.setup, check) !== true)
+    )
+      return "denied";
     const entry = read(db, run.key);
     if (!entry || !sameRun(entry.run, run)) return "conflict";
     const audit = entry.retry ? { retry: entry.retry } : {};
@@ -567,10 +576,7 @@ const record = Effect.fnUntraced(function* (
     const after = encode({ run, result, ...audit, ...command?.report?.proof });
     const update = prepareReplacement(db);
     if (!verifyRetryHistory(host, planned.setup, entry.retry)) return "denied";
-    if (
-      (entry.retry || command) &&
-      host.eligible(planned.setup, check) !== true
-    )
+    if (entry.retry && host.eligible(planned.setup, check) !== true)
       return "denied";
     if (update.run(after, run.key.fingerprint, before).changes === 1)
       return "recorded";
