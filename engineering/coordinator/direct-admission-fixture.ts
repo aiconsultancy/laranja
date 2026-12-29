@@ -82,7 +82,23 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       held: kv.get(recoveryHoldKey) !== undefined,
     });
   }
+  if (
+    request.method === "GET" &&
+    request.url === "https://fixture.invalid/snapshot"
+  )
+    return Response.json(Array.from(kv.list({})));
   if (request.method !== "POST") return deny(405);
+  const missing = [
+    "applied",
+    "count",
+    "original",
+    "state",
+    "dispatch",
+    "order:1",
+    "admit:ship",
+    "Approve:ship",
+  ].find((key) => request.url === "https://fixture.invalid/drop/" + key);
+  if (missing) return kv.delete(missing) ? new Response(null) : deny(409);
   const occupied = () => Array.from(kv.list({ limit: 1 })).length !== 0;
   if (
     request.url === "https://fixture.invalid/lose-current" ||

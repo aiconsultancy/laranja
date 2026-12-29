@@ -725,3 +725,62 @@ for (const stage of ["reserved", "approved"] as const)
     ),
     30000,
   );
+
+for (const key of [
+  "applied",
+  "count",
+  "state",
+  "original",
+  "dispatch",
+  "order:1",
+  "admit:ship",
+  "Approve:ship",
+])
+  test(
+    "losing " +
+      key +
+      " preserves the remaining registration and markers on restart",
+    rehearsal((runtime, keys) =>
+      Effect.gen(function* () {
+        const { registration, commands, install, send, owner, reviewer } =
+          yield* fixture(runtime, keys);
+        const next = { ...registration, policyVersion: "v2" };
+        yield* install(next);
+        const { reserve, approve } = yield* commands(next);
+        if (key.includes(":")) {
+          expect((yield* send(owner, reserve)).status).toBe(200);
+          expect((yield* send(reviewer, approve)).status).toBe(200);
+        }
+        const loss = yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/drop/" + key, {
+            method: "POST",
+          }),
+        );
+        expect(loss.status).toBe(200);
+        const snapshot = Effect.gen(function* () {
+          const response = yield* runtime.request(
+            scope,
+            new Request("https://fixture.invalid/snapshot"),
+          );
+          expect(response.status).toBe(200);
+          return yield* Effect.promise(() => response.text());
+        });
+        const saved = yield* snapshot;
+        yield* runtime.restart;
+        yield* install(
+          { ...registration, policyVersion: "v3" },
+          undefined,
+          409,
+        );
+        yield* install(next, undefined, 409);
+        for (const [actor, body] of [
+          [owner, reserve],
+          [reviewer, approve],
+        ] as const)
+          expect([403, 409]).toContain((yield* send(actor, body)).status);
+        expect(yield* snapshot).toBe(saved);
+      }),
+    ),
+    30000,
+  );

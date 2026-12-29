@@ -104,6 +104,7 @@ function history(kv: SyncKvStorage) {
 
 // Only the trusted installer calls this, inside its SQLite transaction.
 export function installFolder(kv: SyncKvStorage, next: Folder, first: boolean) {
+  if (!isolated(kv)) return false;
   const key = revisionKey(next);
   const retired: string[] = [];
   if (!first) {
