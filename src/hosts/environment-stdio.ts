@@ -150,6 +150,18 @@ const gatewayReply = Effect.fnUntraced(function* (
   return reply;
 });
 
+function sameScope(
+  scope: Host["actor"]["changeScope"],
+  view: typeof EnvironmentView.Type,
+) {
+  return (
+    scope &&
+    view.scope ===
+      [scope.organizationId, scope.projectId, "production"].join("/") &&
+    (!view.platform || view.platform.target.scope === view.scope)
+  );
+}
+
 const projectResult = Effect.fnUntraced(function* (
   command: Command,
   value: unknown,
@@ -191,11 +203,8 @@ const projectResult = Effect.fnUntraced(function* (
               strict,
             );
       const view = "snapshot" in data ? data.snapshot : data;
-      const scope = actor.changeScope;
       if (
-        !scope ||
-        view.scope !==
-          [scope.organizationId, scope.projectId, "production"].join("/") ||
+        !sameScope(actor.changeScope, view) ||
         ("snapshot" in data &&
           (command.params.name !== "get_environment_events" ||
             data.operation !== command.params.arguments.operation ||
@@ -213,10 +222,15 @@ const error = (code: number, message: string) => ({ error: { code, message } });
 const unavailable = error(-32603, "Environment unavailable");
 const denied = error(-32003, "Access denied");
 const invalid = error(-32600, "Invalid request");
+const jsonResponse = (response: Response) =>
+  response.status === 200 &&
+  !response.redirected &&
+  response.headers.get("content-type")?.split(";")[0] === "application/json";
 const exchange = Effect.fnUntraced(function* (
   host: Host,
   requestId: Id,
   command: Command,
+  revoke: () => void,
 ) {
   if (command.method === "tools/call" && !host.actor.allowed("status"))
     return denied;
@@ -228,17 +242,13 @@ const exchange = Effect.fnUntraced(function* (
     ...(command.method === "tools/call" ? { params: command.params } : {}),
   });
   const response = yield* host.post(body);
-  if (
-    response.status !== 200 ||
-    response.redirected ||
-    response.headers.get("content-type")?.split(";")[0] !== "application/json"
-  ) {
+  if (!jsonResponse(response)) {
+    const refused = response.status === 401 || response.status === 403;
+    if (refused) revoke();
     const { body } = response;
     if (body)
       yield* Effect.tryPromise({ try: () => body.cancel(), catch: failed });
-    return response.status === 401 || response.status === 403
-      ? denied
-      : unavailable;
+    return refused ? denied : unavailable;
   }
   const reply = yield* gatewayReply(response, requestId);
   if ("error" in reply) {
@@ -300,10 +310,14 @@ const session = Effect.gen(function* () {
   const send = (requestId: Id | null, value: object, check = false) =>
     Effect.try({
       try: () => {
-        const frame = line(requestId, value) ?? line(requestId, unavailable);
-        const ready = check && !active() ? line(requestId, denied) : frame;
+        const frame = line(requestId, value);
+        const ready =
+          check && !active()
+            ? line(requestId, denied)
+            : (frame ?? line(requestId, unavailable));
         if (!ready) throw failed();
         host.write(ready);
+        return ready === frame;
       },
       catch: failed,
     });
@@ -337,14 +351,16 @@ const session = Effect.gen(function* () {
     if (Option.isNone(parsed))
       return yield* send(requestId, error(-32602, "Invalid parameters"));
     if (!active()) return yield* send(requestId, denied);
-    const reply = yield* exchange(host, requestId, parsed.value).pipe(
+    const reply = yield* exchange(host, requestId, parsed.value, () => {
+      valid = false;
+    }).pipe(
       Effect.timeout("10 seconds"),
       Effect.orElseSucceed(() => unavailable),
       Effect.catchDefect(() => Effect.succeed(unavailable)),
     );
     if (reply === denied) valid = false;
-    yield* send(requestId, reply, true);
-    if (method === "initialize" && "result" in reply && valid)
+    const sent = yield* send(requestId, reply, true);
+    if (method === "initialize" && "result" in reply && sent)
       phase = "initializing";
   });
   const bytes = new Uint8Array(16384);

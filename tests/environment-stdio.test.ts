@@ -13,6 +13,7 @@ import { PlanError } from "../src/preview-plan/index.ts";
 import {
   directEnvironmentView,
   platformEnvironmentView,
+  platformRelease,
 } from "./environment-client-fixture.ts";
 import { owner, policy, trackedAccess } from "./site-fixture.ts";
 
@@ -332,7 +333,19 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
         expect(data(output[2])).toEqual(valid);
         expect(data(output[3])).toEqual(page);
       }
+      const foreign = {
+        ...platformEnvironmentView,
+        platform: {
+          ...platformRelease,
+          target: {
+            ...platformRelease.target,
+            scope: "foreign/welcome/production",
+          },
+        },
+      };
       for (const response of [
+        () => view(get.id, foreign),
+        () => view(events.id, { ...page, snapshot: foreign }),
         (row: unknown) => Response.json({ ...fields(row), jsonrpc, id: 4 }),
         () =>
           view(get.id, {
@@ -468,3 +481,26 @@ test.each([401, 403, 500, 200])(
       }),
     ),
 );
+
+test("a rejected cancellation cannot undo a gateway denial", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      let count = 0;
+      const { output, calls } = yield* client(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              cancel() {
+                count++;
+                return Promise.reject(new Error("private-token"));
+              },
+            }),
+            { status: 403 },
+          ),
+      );
+      expect(count).toBe(1);
+      expect(calls).toHaveLength(2);
+      for (const reply of output.slice(2))
+        expect(reply).toMatchObject({ error: { code: -32003 } });
+    }),
+  ));
