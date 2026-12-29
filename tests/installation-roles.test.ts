@@ -1,0 +1,427 @@
+import { expect, test } from "bun:test";
+import { ok } from "node:assert";
+import { randomBytes } from "node:crypto";
+
+import {
+  type Brand,
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  Redacted,
+  Schema,
+} from "effect";
+import type { JWTPayload } from "jose";
+
+import {
+  claimFirstOwner,
+  InvitationWatermark,
+  OwnerControl,
+} from "../src/hosts/first-owner.ts";
+import {
+  InstallationIdentities,
+  InstallationRoleVerifier,
+  InstallationRoleReport,
+  verifyInstallationRoles,
+} from "../src/hosts/installation-roles.ts";
+import { InstallationError } from "../src/hosts/installation.ts";
+import { InstallationVerifier } from "../src/hosts/verify-installation.ts";
+import { request } from "./first-owner-fixture.ts";
+import { target } from "./installation-fixture.ts";
+import { fresh, readReady } from "./provision-installation-fixture.ts";
+import { handoff, install } from "./provision-owner-fixture.ts";
+import { sign, trackedAccess } from "./site-fixture.ts";
+import { observedInstallation } from "./verify-installation-fixture.ts";
+
+type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
+type Report = typeof InstallationRoleReport.Type;
+type Verifier = typeof InstallationRoleVerifier.Service;
+type Role = Parameters<Verifier["challenge"]>[0];
+export type Contract = [
+  Has<
+    "InstallationCredentialId",
+    typeof InstallationIdentities.Type.builder.credential
+  >,
+  Has<"ProductionEnvironment", Report["scope"]>,
+  Has<"InstallationVerificationEpoch", Report["epoch"]>,
+  Has<"InstallationProbeId", Parameters<Verifier["challenge"]>[1]>,
+];
+const scope = "studio/laranja/production";
+const platform = { scope, name: "Laranja", team: "Platform" } as const;
+const roles = ["builder", "runner", "updater", "observer"] as const;
+const setup = Effect.fnUntraced(function* (
+  db: ReturnType<typeof fresh>,
+  pending = false,
+) {
+  const { original, now, login, clock, at } = yield* install(db);
+  const instance = yield* handoff(db, original);
+  const visitor = yield* Layer.build(instance.visitor);
+  if (!pending)
+    expect(
+      yield* claimFirstOwner(request(yield* login(1))).pipe(
+        Effect.provideContext(visitor),
+        at,
+      ),
+    ).toBe("claimed");
+  const invitation = original.control.invitation;
+  ok(invitation);
+  const { expected, measurement } = observedInstallation(
+    invitation.reservation,
+    now * 1000,
+  );
+  const current = () => ({ ...expected, platform, epoch: instance.epoch() });
+  const pin = current();
+  const probe: typeof InstallationVerifier.Service.probe = (_, probeId) =>
+    Effect.map(Clock.currentTimeMillis, (time) => ({
+      ...measurement,
+      probeId,
+      epoch: instance.epoch(),
+      startedAt: time,
+      finishedAt: time,
+      project: { ...measurement.project, platform },
+    }));
+  const access = (
+    role: Role,
+    operation: "build" | "supervise" | "recover" | "observe",
+  ) =>
+    ({
+      principal: "service:" + role + ".access",
+      credential: String(roles.indexOf(role) + 1).repeat(32),
+      holders: [role],
+      scopes: [scope],
+      operations: [operation],
+      state: "active",
+      expiresAt: (now + 120) * 1000,
+    }) as const;
+  const inventory = {
+    pin,
+    provisioner: {
+      principal: "service:bootstrap.access",
+      credential: "a".repeat(32),
+      holders: ["provisioner"],
+    },
+    workload: {
+      principal: "service:web.access",
+      credential: "b".repeat(32),
+      holders: ["workload"],
+    },
+    builder: access("builder", "build"),
+    runner: access("runner", "supervise"),
+    updater: access("updater", "recover"),
+    observer: access("observer", "observe"),
+  } as const satisfies typeof InstallationIdentities.Encoded;
+  // Resolve the synthetic secret at the issuer. Caller labels never select the
+  // signed principal or the actual grants. Only public IDs enter assertions.
+  const secrets = new Map(
+    roles.map(
+      (role) => [role, Redacted.make(randomBytes(32).toString("hex"))] as const,
+    ),
+  );
+  const provider = new Map(
+    [...secrets].map(
+      ([role, secret]) => [Redacted.value(secret), role] as const,
+    ),
+  );
+  const calls: {
+    role: Role;
+    id: Parameters<Verifier["challenge"]>[1];
+    response: Redacted.Redacted<string>;
+  }[] = [];
+  const challenge =
+    (
+      use: (role: Role) => Role,
+      patch: JWTPayload = {},
+    ): Verifier["challenge"] =>
+    (requested, id) =>
+      Effect.gen(function* () {
+        const credential = secrets.get(use(requested));
+        const role = credential && provider.get(Redacted.value(credential));
+        if (!role) return yield* InstallationError.make({ reason: "evidence" });
+        const response = Redacted.make(
+          yield* Effect.promise(() =>
+            sign("", {
+              common_name: role + ".access",
+              iat: now,
+              exp: now + 60,
+              role,
+              probeId: id,
+              pin,
+              access: inventory[role],
+              ...patch,
+            }),
+          ),
+        );
+        calls.push({ role, id, response });
+        return response;
+      });
+  const prove = challenge((role) => role);
+  const owner = OwnerControl.of({
+    ...Context.get(visitor, OwnerControl),
+    verify: trackedAccess,
+  });
+  const run = (
+    changes: Partial<Verifier> = {},
+    installation: Partial<typeof InstallationVerifier.Service> = {},
+  ) =>
+    verifyInstallationRoles.pipe(
+      Effect.provideService(OwnerControl, owner),
+      Effect.provideService(InstallationVerifier, {
+        current,
+        probe,
+        ...installation,
+      }),
+      Effect.provideService(InstallationRoleVerifier, {
+        current: () => inventory,
+        challenge: prove,
+        ...changes,
+      }),
+      Effect.provideContext(visitor),
+      at,
+    );
+  return { calls, run, challenge, prove, inventory, now, probe, pin, clock };
+});
+const refused = Effect.fnUntraced(function* (
+  read: ReturnType<Effect.Success<ReturnType<typeof setup>>["run"]>,
+) {
+  expect((yield* Effect.flip(read)).reason).toBe("evidence");
+});
+
+test("four distinct service challenges after a signed claim leave the pinned installer unchanged", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, inventory, calls, now, pin, prove } = yield* setup(db);
+      const before = readReady(db);
+      const decoded = yield* Schema.decodeEffect(InstallationIdentities)(
+        inventory,
+      );
+      expect(
+        yield* Schema.encodeEffect(InstallationIdentities)(decoded),
+      ).toEqual(inventory);
+      const report = yield* run();
+      expect(
+        yield* Schema.encodeEffect(InstallationRoleReport)(report),
+      ).toEqual({
+        scope,
+        advisory: true,
+        roles,
+        version: target.version,
+        epoch: pin.epoch,
+        checkedAt: now * 1000,
+      });
+      const wire = Schema.fromJsonString(InstallationRoleReport);
+      expect(
+        yield* Schema.decodeEffect(wire)(
+          yield* Schema.encodeEffect(wire)(report),
+        ),
+      ).toEqual(report);
+      expect(calls.map((c) => c.role).sort()).toEqual([...roles].sort());
+      const cached = calls.find((c) => c.role === "builder");
+      ok(cached);
+      yield* run();
+      expect(new Set(calls.map((c) => c.id)).size).toBe(8);
+      yield* refused(
+        run({
+          challenge: (role, id) =>
+            role === "builder"
+              ? Effect.succeed(cached.response)
+              : prove(role, id),
+        }),
+      );
+      expect(readReady(db)).toEqual(before);
+    }).pipe(Effect.scoped),
+  ));
+
+test("an unclaimed installation cannot challenge a service", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, calls, now } = yield* setup(db, true);
+      const before = readReady(db).control.invitation;
+      ok(before);
+      yield* refused(run());
+      expect(calls).toHaveLength(0);
+      expect(before.record.state).toBe("pending");
+      expect(before.greatestSecond).toBeLessThan(now);
+      expect(readReady(db).control.invitation).toEqual({
+        ...before,
+        greatestSecond: InvitationWatermark.make(now),
+      });
+    }).pipe(Effect.scoped),
+  ));
+
+test("preflight refuses effective aliases, excessive grants, stale pins and workload access", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, calls, inventory, now, pin } = yield* setup(db);
+      const { builder, runner, observer, provisioner, workload } = inventory;
+      for (const other of [runner, observer, workload, provisioner]) {
+        for (const clash of [
+          { principal: other.principal },
+          { credential: other.credential },
+        ]) {
+          yield* refused(
+            run({
+              current: () => ({
+                ...inventory,
+                builder: { ...builder, ...clash },
+              }),
+            }),
+          );
+        }
+      }
+      for (const patch of [
+        { pin: { ...pin, epoch: pin.epoch + 1 } },
+        { pin: { ...pin, platform: undefined } },
+        {
+          provisioner: { ...provisioner, holders: ["provisioner", "workload"] },
+        },
+        { updater: undefined },
+        ...[
+          { credential: "label" },
+          { principal: "service:Builder.access" },
+          { state: "revoked" },
+          { expiresAt: now * 1000 },
+          { scopes: ["other/laranja/production"] },
+          { holders: ["builder", "workload"] },
+          { holders: ["runner"] },
+          { operations: ["supervise"] },
+          { operations: ["build", "recover"] },
+          { delegated: true },
+        ].map((changes) => ({ builder: { ...builder, ...changes } })),
+      ])
+        yield* refused(run({ current: () => ({ ...inventory, ...patch }) }));
+      expect(calls).toHaveLength(0);
+    }).pipe(Effect.scoped),
+  ));
+
+test("each role proves possession, pin, freshness and exact access independently", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, inventory, now, challenge, pin } = yield* setup(db);
+      for (const role of roles) {
+        const other = role === "runner" ? "updater" : "runner";
+        yield* refused(
+          run({
+            challenge: challenge((requested) =>
+              requested === role ? other : requested,
+            ),
+          }),
+        );
+      }
+      for (const patch of [
+        { common_name: "web.access" },
+        { role: "builder" },
+        { iss: "https://other.cloudflareaccess.com" },
+        { aud: ["0".repeat(64)] },
+        { iat: now - 1 },
+        { exp: now + 121 },
+        { exp: now },
+        { nbf: now + 1 },
+        {
+          pin: {
+            ...pin,
+            release: { ...pin.release, moduleDigest: "1".repeat(64) },
+          },
+        },
+        { pin: { ...pin, epoch: pin.epoch + 1 } },
+        { probeId: "0".repeat(32) },
+        {
+          access: {
+            ...inventory.runner,
+            credential: inventory.provisioner.credential,
+          },
+        },
+        { access: { ...inventory.runner, state: "revoked" } },
+        {
+          access: { ...inventory.runner, operations: ["supervise", "observe"] },
+        },
+        { access: { ...inventory.runner, delegated: true } },
+      ]) {
+        const bad = challenge((role) => role, patch);
+        const good = challenge((role) => role);
+        yield* refused(
+          run({
+            challenge: (role, id) => (role === "runner" ? bad : good)(role, id),
+          }),
+        );
+      }
+      yield* refused(
+        run({ challenge: () => Effect.succeed(Redacted.make("invalid")) }),
+      );
+      yield* refused(run({ challenge: () => Effect.die("private failure") }));
+    }).pipe(Effect.scoped),
+  ));
+
+test.each(["revoked", "epoch", "freeze", "expired"] as const)(
+  "recheck after all four responses refuses %s before returning any report",
+  (change) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { calls, run, now, clock, inventory, pin, challenge, probe } =
+          yield* setup(db);
+        let measured = false;
+        const finalProbe: typeof probe = (target, id) =>
+          Effect.gen(function* () {
+            const result = yield* probe(target, id);
+            if (calls.length === 4) {
+              measured = true;
+              if (change === "freeze")
+                db.run("INSERT INTO quarantine VALUES(1)");
+              if (change === "expired") yield* clock.setTime((now + 1) * 1000);
+            }
+            return result;
+          });
+        yield* refused(
+          run(
+            {
+              current: () =>
+                measured && change === "revoked"
+                  ? {
+                      ...inventory,
+                      observer: { ...inventory.observer, state: "revoked" },
+                    }
+                  : inventory,
+              challenge: challenge((role) => role, { exp: now + 1 }),
+            },
+            {
+              current: () =>
+                measured && change === "epoch"
+                  ? { ...pin, epoch: pin.epoch + 1 }
+                  : pin,
+              probe: finalProbe,
+            },
+          ),
+        );
+        expect(measured).toBe(true);
+        expect(calls).toHaveLength(4);
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("an unanswered challenge expires without a partial result or a write", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, clock, now, prove } = yield* setup(db);
+      const before = readReady(db);
+      const entry = yield* Deferred.make<void>();
+      const pending = yield* run({
+        challenge: (role, id) =>
+          role === "observer"
+            ? Deferred.succeed(entry, undefined).pipe(
+                Effect.andThen(Effect.never),
+              )
+            : prove(role, id),
+      }).pipe(Effect.forkChild);
+      yield* Deferred.await(entry);
+      yield* clock.setTime((now + 30) * 1000);
+      yield* pending.pipe(Fiber.join, refused);
+      expect(readReady(db)).toEqual(before);
+    }).pipe(Effect.scoped),
+  ));
