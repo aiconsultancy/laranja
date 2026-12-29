@@ -1,4 +1,4 @@
-import { Console, Effect, Schema } from "effect";
+import { Clock, Console, Duration, Effect, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
@@ -100,8 +100,13 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
   return yield* Console.log(output);
 });
 
+export const PipelineDeadline = Schema.BigInt.check(
+  Schema.isGreaterThanBigInt(0n),
+).pipe(Schema.brand("PipelineDeadline"));
+
 type Operator = {
   readonly pipeline: {
+    readonly deadline: typeof PipelineDeadline.Type;
     readonly post: (body: string) => Effect.Effect<Response>;
   };
 };
@@ -118,10 +123,20 @@ const readPipeline = Effect.fnUntraced(function* (
     name: operation.name,
     arguments: input,
   }).pipe(Effect.mapError(invalid));
+  const clock = yield* Clock.Clock;
+  const deadline = operator.pipeline.deadline;
+  if (!Schema.is(PipelineDeadline)(deadline)) return yield* denied();
+  const remaining = deadline - clock.monotonicTimeNanosUnsafe();
+  if (remaining <= 0n) return yield* denied();
   let captured:
     | { readonly response: Response; readonly current: () => boolean }
     | undefined;
-  const reply = yield* operator.pipeline.post(body).pipe(
+  const reply = yield* Effect.suspend(() => operator.pipeline.post(body)).pipe(
+    Effect.catchDefect(() => Effect.fail(denied())),
+    Effect.timeoutOrElse({
+      duration: Duration.nanos(remaining),
+      orElse: () => Effect.fail(denied()),
+    }),
     Effect.provideService(PipelineHandoff, (response, current) => {
       captured = { response, current };
     }),
@@ -145,7 +160,8 @@ const readPipeline = Effect.fnUntraced(function* (
   // the final authorization sample and handing the line to the sink.
   return yield* Effect.try({
     try: () => {
-      if (!current()) throw new Error("expired operator session");
+      if (!current() || clock.monotonicTimeNanosUnsafe() >= deadline)
+        throw new Error("expired operator session");
       logger.log(text);
     },
     catch: denied,

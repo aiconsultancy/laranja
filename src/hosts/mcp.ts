@@ -339,9 +339,10 @@ const dispatchImport = Effect.fn("mcp.importPreview")(function* (
   }
   return yield* structured(previewList([imported.success], endpoint));
 });
-function isProjectCall(params: unknown) {
+function isProjectCall(project: ProjectSession, params: unknown) {
   return (
     Schema.is(ProjectCall)(params) &&
+    (params.name !== "get_pipeline" || !!project.pipeline) &&
     operations.some((op) => op.name === params.name)
   );
 }
@@ -407,7 +408,7 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release: ApplicationRelease | undefined;
   },
 ) {
-  if (project && isProjectCall(params))
+  if (project && isProjectCall(project, params))
     return yield* dispatchProject(project, params);
   const hosted = Schema.decodeUnknownOption(changeToolCall)(params, {
     onExcessProperty: "error",

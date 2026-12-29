@@ -5,7 +5,10 @@ import { customFetch } from "jose";
 
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
 import { ManagedTestHistory } from "../../src/hosts/managed-runs.ts";
-import { projectCommand } from "../../src/hosts/project-cli.ts";
+import {
+  PipelineDeadline,
+  projectCommand,
+} from "../../src/hosts/project-cli.ts";
 import {
   fixture as site,
   trackedKeyOptions,
@@ -44,6 +47,8 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     };
     let allowed = true;
     let eligible = true;
+    let atHandoff = false;
+    let advance = 0n;
     const selected = pipelineReader(db, {
       ...host,
       reader(who) {
@@ -53,8 +58,10 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
           eligible: (setup, entry) => eligible && source.eligible(setup, entry),
         };
       },
-      canDiscloseHistory: (who, destination) =>
-        allowed && host.canDiscloseHistory(who, destination),
+      canDiscloseHistory: (who, destination) => {
+        if (atHandoff) advance = 60_000_000_000n;
+        return allowed && host.canDiscloseHistory(who, destination);
+      },
     });
     const app = gateway(trackedAccess, undefined, selected);
     const post = Effect.fnUntraced(function* (
@@ -106,6 +113,9 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     });
     expect(yield* tools()).toContain(name);
     expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
+    expect(yield* post(reader, rpc, gateway(trackedAccess))).toMatchObject({
+      error: { code: -32602 },
+    });
     const local = gatewayHandler(trackedAccess, undefined, selected);
     let elapsed = 0;
     const source = yield* Clock.Clock;
@@ -113,7 +123,8 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       currentTimeNanos: source.currentTimeNanos,
       currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
       monotonicTimeNanos: source.monotonicTimeNanos,
-      monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+      monotonicTimeNanosUnsafe: () =>
+        source.monotonicTimeNanosUnsafe() + advance,
       currentTimeMillis: Effect.sync(
         () => source.currentTimeMillisUnsafe() + elapsed,
       ),
@@ -123,6 +134,9 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     };
     let transport = local;
     const endpoint = {
+      deadline: PipelineDeadline.make(
+        source.monotonicTimeNanosUnsafe() + 60_000_000_000n,
+      ),
       post: (body: string) => transport(projectRequest(body, reader), env),
     };
     const logger = yield* Console.Console;
@@ -176,6 +190,31 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(lines).toHaveLength(1);
     transport = local;
     elapsed = 0;
+    transport = (request, env) =>
+      local(request, env).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            atHandoff = true;
+          }),
+        ),
+      );
+    expect(
+      (yield* Effect.flip(cli.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    expect(advance).toBe(60_000_000_000n);
+    atHandoff = false;
+    for (const replacement of [
+      () => Effect.succeed(new Response("{}")),
+      () => Effect.die("private"),
+      (request: Request, env: Parameters<typeof local>[1]) =>
+        local(request, env).pipe(Effect.map((response) => response.clone())),
+    ]) {
+      transport = replacement;
+      expect((yield* Effect.flip(cli)).phase).toBe("access");
+    }
+    transport = local;
+    expect(lines).toHaveLength(1);
     const direct = yield* readPipeline(db, host, request(reader));
     expect<unknown>(yield* Effect.promise(() => direct.json())).toEqual(
       history,
@@ -570,7 +609,12 @@ test.each(["interrupt", "timeout"])(
         pipelineReader(db, host),
       );
       const read = projectCommand(["pipeline", "get", "--json"], {
-        pipeline: { post: (body) => handle(projectRequest(body, reader), env) },
+        pipeline: {
+          deadline: PipelineDeadline.make(
+            (yield* Clock.monotonicTimeNanos) + 60_000_000_000n,
+          ),
+          post: (body) => handle(projectRequest(body, reader), env),
+        },
       });
       if (mode === "interrupt") {
         const worker = yield* read.pipe(Effect.forkChild);

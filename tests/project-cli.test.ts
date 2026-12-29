@@ -3,15 +3,27 @@ import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { ConfigProvider, Effect } from "effect";
+import { type Brand, ConfigProvider, Effect, Schema } from "effect";
 
 import {
+  PipelineDeadline,
   projectRecovery,
   prepareProjectCommand,
   projectCommand,
 } from "../src/hosts/project-cli.ts";
 import { approval } from "./environment-client-fixture.ts";
 import { comparison } from "./hosted-client-fixture.ts";
+
+type Deadline<T extends Brand.Brand<"PipelineDeadline">> = T;
+export type OperatorDeadline = Deadline<
+  NonNullable<Parameters<typeof projectCommand>[1]>["pipeline"]["deadline"]
+>;
+test("the local Pipeline deadline is a positive monotonic timestamp in nanoseconds", () => {
+  const valid = PipelineDeadline.make(1n);
+  expect(Schema.encodeSync(PipelineDeadline)(valid)).toBe(1n);
+  for (const invalid of [-1n, 0n, 1, "1"])
+    expect(Schema.is(PipelineDeadline)(invalid)).toBe(false);
+});
 
 const edit = { expected: 0, guidance: "Check the guide", warningHours: 3 };
 const apply = { ...edit, digest: "c".repeat(64) };
