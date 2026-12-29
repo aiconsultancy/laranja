@@ -33,6 +33,9 @@ test.each([
   "origin",
   "late",
   "expired",
+  "session",
+  "boundary",
+  "last millisecond",
   "lost",
 ] as const)(
   "direct observation after %s",
@@ -50,7 +53,7 @@ test.each([
         } = yield* fixture(runtime, keys);
         const runner = yield* keys.token("service:runner.access");
         const observer = registration.rules.observer;
-        const token = yield* keys.token(observer);
+
         const command = Effect.fnUntraced(function* (
           action: string,
           body?: string,
@@ -99,6 +102,13 @@ test.each([
         if (scenario === "pending") expect(prior.pending).toEqual(first);
         else expect(prior.applied).toEqual(first);
         const observedAt = yield* Clock.currentTimeMillis;
+        const validity = Math.floor(observedAt / 1000) + 20;
+        const token = yield* keys.token(observer, {
+          iat: Math.floor(before / 1000) - 1,
+          ...(scenario === "session" || scenario === "failure"
+            ? { exp: validity }
+            : {}),
+        });
         const current = yield* Schema.decodeEffect(Report)({
           observer,
           observedAt,
@@ -108,24 +118,32 @@ test.each([
         const body = yield* report(current);
         const submit = send(token, body, path);
         if (scenario === "failure") {
-          for (const forged of [
-            { ...current, observedAt: before - 1 },
-            { ...current, observedAt: observedAt + 60000 },
-            { ...current, observer: "service:runner.access" },
-            { ...current, target },
-            { ...current, target: { ...first, operation: "foreign" } },
-            {
-              ...current,
-              target: {
-                ...first,
-                plan: { ...first.plan, release: "f".repeat(64) },
+          for (const [forged, code] of [
+            [{ ...current, observedAt: before - 1 }, 409],
+            [{ ...current, observedAt: observedAt + 60000 }, 403],
+            [{ ...current, observer: "service:runner.access" }, 403],
+            [{ ...current, target }, 403],
+            [{ ...current, target: { ...first, operation: "foreign" } }, 403],
+            [
+              {
+                ...current,
+                target: {
+                  ...first,
+                  plan: { ...first.plan, release: "f".repeat(64) },
+                },
               },
-            },
-            { ...current, unverified: true },
-          ])
-            expect((yield* send(token, yield* json(forged), path)).ok).toBe(
-              false,
+              409,
+            ],
+            [{ ...current, unverified: true }, 400],
+          ] as const)
+            expect((yield* send(token, yield* json(forged), path)).status).toBe(
+              code,
             );
+          const fresh = yield* keys.token(observer, {
+            iat: Math.floor(observedAt / 1000) + 1,
+          });
+          yield* command("late", String(observedAt + 2000));
+          expect((yield* send(fresh, body, path)).status).toBe(403);
           expect(yield* inspect).toEqual(prior);
           const accepted = yield* submit;
           expect(accepted.status).toBe(200);
@@ -142,14 +160,26 @@ test.each([
           // A new signed request can recover the old decision, even after
           // this sample would be too stale for a new observation.
           yield* command("late", String(observedAt + 30001));
-          expect((yield* submit).status).toBe(200);
+          expect((yield* submit).status).toBe(403);
+          const recovered = yield* send(fresh, body, path);
+          expect(recovered.status).toBe(200);
+          expect(
+            yield* Effect.promise<unknown>(() => recovered.json()),
+          ).toEqual({
+            operation: target.operation,
+            generation: 1,
+            result: "failed",
+          });
+          expect((yield* send(runner, body, path)).status).toBe(403);
           expect(
             (yield* send(
-              token,
+              fresh,
               yield* report({ ...current, healthy: true }),
               path,
             )).status,
           ).toBe(409);
+          yield* command("freeze");
+          expect((yield* send(fresh, body, path)).status).toBe(403);
           expect(yield* inspect).toEqual(settled);
           return;
         }
@@ -170,6 +200,15 @@ test.each([
           case "late":
             yield* command("late-commit", String(observedAt + 30001));
             break;
+          case "session":
+            yield* command("late-commit", String(validity * 1000));
+            break;
+          case "last millisecond":
+            yield* command("late-commit", String(observedAt + 29999));
+            break;
+          case "boundary":
+            yield* command("late-commit", String(observedAt + 30000));
+            break;
           case "expired":
             yield* command("late-commit", String(observedAt + 60000));
             break;
@@ -180,10 +219,17 @@ test.each([
             break;
         }
         yield* runtime.restart;
-        const refused = yield* submit;
-        expect(refused.ok).toBe(false);
-        if (scenario === "late") expect(refused.status).toBe(409);
-        if (scenario === "expired") expect(refused.status).toBe(403);
+        const reply = yield* submit;
+        if (scenario === "last millisecond") {
+          expect(reply.status).toBe(200);
+          expect((yield* inspect).count).toBe(4);
+          yield* command("late-commit", String(observedAt + 60000));
+          expect((yield* submit).status).toBe(403);
+          return;
+        }
+        expect(reply.status).toBe(
+          ["expired", "session", "hold", "lost"].includes(scenario) ? 403 : 409,
+        );
         expect(yield* inspect).toEqual(prior);
       }),
     )(),

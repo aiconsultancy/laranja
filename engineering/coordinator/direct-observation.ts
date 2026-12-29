@@ -166,7 +166,7 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
         if (!state) return conflict();
         const now = clock.currentTimeMillisUnsafe();
         if (now < received || !allowed(now)) return deny();
-        if (!settled && now - observedAt > observationWindowMs)
+        if (!settled && now - observedAt >= observationWindowMs)
           return conflict();
         const result = decide(kv, state, input, authority, now);
         if (!result.ok || kv.get(commandKey(input)) === undefined)
