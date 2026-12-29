@@ -38,7 +38,7 @@ import {
   savedHandover,
   transitionReceipts,
 } from "./handover.ts";
-import { reconcileKey } from "./journal.ts";
+import { journalKey, reconcileKey } from "./journal.ts";
 import { verifyPilot } from "./proof.ts";
 import {
   confirmReopening,
@@ -256,7 +256,7 @@ function matchesImport(
 // requires an acknowledgement after Activate. Observe settles that switch
 // atomically, even when a later operation has already been reserved.
 function switchTimes(
-  kv: Pick<SyncKvStorage, "get">,
+  kv: Pick<SyncKvStorage, "get" | "list">,
   original: typeof Target.Type,
   {
     state,
@@ -290,13 +290,24 @@ function switchTimes(
   if (!admission) return undefined;
   const open = admission.steps;
   const proofs = admission.proof ? [admission.proof] : [];
-  if (applied.generation === original.generation)
+  if (applied.generation === original.generation) {
+    // Start cannot be cancelled. While the imported pointer is still
+    // applied, only the first promotion can have started, under any label.
+    const starts = new Map(kv.list({ prefix: "Start:", limit: 2 }));
+    if (state._tag === "executing") {
+      if (
+        starts.size !== 1 ||
+        !starts.has(journalKey("Start", state.operation))
+      )
+        return;
+    } else if (starts.size !== 0) return;
     return since === undefined &&
       exact(applied, original) &&
       kv.get(reconcileKey(applied)) === undefined &&
       unobserved(kv, applied)
       ? { restoreAfter: 0, paths: [open], proofs }
       : undefined;
+  }
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
   const reconciled = reconciliation(kv, applied, since, now);
   if (reconciled === undefined) return undefined;

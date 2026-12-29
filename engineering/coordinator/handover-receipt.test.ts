@@ -4,6 +4,7 @@ import { Clock, Effect } from "effect";
 
 import {
   activate,
+  activateSite,
   backup,
   covered,
   decodeRecord,
@@ -20,6 +21,7 @@ import { transitionReceipts, type InspectionStore } from "./handover.ts";
 import { sha256 } from "./proof.ts";
 import { reopeningRecord } from "./reopening.ts";
 import {
+  access,
   agent,
   human as operator,
   observer,
@@ -789,4 +791,35 @@ test(
       }),
     ),
   30_000,
+);
+
+test(
+  "a whole idle snapshot cannot conceal Start under the imported operation label",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { active, send } = yield* activateSite(site, host);
+        const { target } = yield* access(
+          host,
+          keys,
+          site.state.generation,
+          site.applied.operation,
+        );
+        const idle = (yield* site.snapshot).storage["state"];
+        yield* send(agent, "Request", target);
+        yield* send(reviewer, "Approve", target);
+        yield* send(runner, "Start", target);
+        const { storage } = yield* site.snapshot;
+        expect(storage["Start:" + target.operation]).toBeDefined();
+        yield* site.loadSnapshot({ ...storage, state: idle });
+        const before = yield* site.snapshot;
+        const refusal = yield* site.readReceipt(operator, active);
+        expect(refusal.status).toBe(409);
+        expect(yield* Effect.promise(() => refusal.text())).toBe("");
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.loadSnapshot(storage);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+      }),
+    ),
+  30000,
 );

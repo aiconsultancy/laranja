@@ -395,6 +395,8 @@ The reply does not verify the current serving target or R2 state.
 
 After a coordinator delivery, inspection needs `appliedAt` and the matching
 Observe once the operation settles. A pending observation stays readable.
+While the imported pointer is still applied, a retained Start must be the
+one executing promotion, even when it reuses the pilot operation label.
 A refresh cannot replace a missing or invalid original report. After Restore,
 an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
