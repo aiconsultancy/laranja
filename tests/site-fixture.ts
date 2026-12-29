@@ -76,23 +76,29 @@ function fixture(
   // Model an independently owned, immutable reservation. Damage to the
   // local map cannot make that key available to a competing writer.
   const reservations = new Map<string, string>();
-  const reserveKey = (key: string, marker: string) => {
-    if (values.has(key) || reservations.has(key)) return false;
-    reservations.set(key, marker);
-    values.set(key, marker);
-    return true;
-  };
   // Source reports replace one another, so two forks can converge byte for
   // byte. Record divergence outside the local map until operator recovery.
   const journals = new Map<string, string>();
   const forked = new Set<string>();
-  const currentJournal = (key: string) => {
-    const bytes = journals.get(key);
-    return !forked.has(key) && values.get(key) === bytes ? bytes : undefined;
+  // Capture storage access before exposing the local projection. The final
+  // fence cannot call an instrumented reader or suspend between samples.
+  const stored = values.get.bind(values);
+  const write = values.set.bind(values);
+  const reserveKey = (key: string, marker: string) => {
+    if (stored(key) !== undefined || reservations.has(key)) return undefined;
+    reservations.set(key, marker);
+    write(key, marker);
+    const owns = () => stored(key) === marker;
+    const matches = (journal: string, bytes: string) =>
+      owns() &&
+      stored(journal) === bytes &&
+      journals.get(journal) === bytes &&
+      !forked.has(journal);
+    return { owns, matches };
   };
   const reconcileJournal = (key: string) =>
     journals.has(key) &&
-    journals.get(key) === values.get(key) &&
+    journals.get(key) === stored(key) &&
     forked.delete(key);
   let releaseUploaded: Date | undefined;
   const STORE: Store = {
@@ -116,7 +122,7 @@ function fixture(
     },
     async put(key, value, { onlyIf }) {
       if (reservations.has(key)) return null;
-      const old = values.get(key);
+      const old = stored(key);
       if (
         old === undefined
           ? !("etagDoesNotMatch" in onlyIf)
@@ -127,7 +133,7 @@ function fixture(
         if (journals.get(key) === old) journals.set(key, value);
         else forked.add(key);
       }
-      values.set(key, value);
+      write(key, value);
       if (key === "release") releaseUploaded = releaseClock?.();
       return {};
     },
@@ -225,7 +231,6 @@ function fixture(
     env,
     values,
     reserveKey,
-    currentJournal,
     reconcileJournal,
     call,
     send,

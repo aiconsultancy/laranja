@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema, Struct } from "effect";
 
-import { Policy } from "../src/hosts/access.ts";
+import { Policy, Principal } from "../src/hosts/access.ts";
 import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
 import {
   type GitSettingsArchive,
@@ -11,12 +11,14 @@ import {
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { SyncChange } from "../src/hosts/hosted-change.ts";
+import { Revision } from "../src/preview-plan/index.ts";
 import {
   access,
   continuesReview,
   firstMove,
   gitMove,
   openProject,
+  recoveryPolicy,
   request,
   restart,
   signed,
@@ -291,26 +293,138 @@ test.each([
     }).pipe(Effect.runPromise),
 );
 
-test("restoring the archive during the move's custody lookup cannot commit the earlier observation", () =>
-  Effect.gen(function* () {
-    const storage = fixture();
-    const project = yield* openProject({
-      ...storage,
-      currentJournal(key) {
-        project.restoreSnapshot(initial, null);
-        return storage.currentJournal(key);
-      },
-    });
-    const initial = yield* restart(project);
-    const before = project.history();
-    const result = yield* Effect.result(project.next(yaml));
-    expect(result._tag).toBe("Failure");
-    expect(result).toMatchObject({ failure: { phase: "conflict" } });
-    expect(project.history()).toEqual(before);
-    expect(project.retained()).toBeNull();
-  }).pipe(Effect.runPromise));
+test.each([
+  ["move", "marker"],
+  ["move", "archive"],
+  ["decision", "marker"],
+  ["decision", "fork"],
+  ["decision", "bytes"],
+] as const)(
+  "a %s cannot use stale evidence after a fault during the journal lookup (%s)",
+  (action, fault) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const { values, env } = project.storage;
+      const initial = yield* restart(project);
+      const first =
+        action === "decision" ? yield* project.next(yaml) : undefined;
+      const before = project.history();
+      const marker = [...values.keys()].find((key) =>
+        key.startsWith("preview-config/"),
+      );
+      if (!marker) return yield* Effect.die("Missing marker");
+      let armed = false;
+      let changed = false;
+      const writes: Promise<unknown>[] = [];
+      const put = env.STORE.put.bind(env.STORE);
+      env.STORE.put = (...args) =>
+        put(...args).then((written) => {
+          if ("etagMatches" in args[2].onlyIf) armed = true;
+          return written;
+        });
+      const read = values.get.bind(values);
+      values.get = (key) => {
+        const bytes = read(key);
+        if (armed && !changed && bytes && key.startsWith("settings-changes/")) {
+          changed = true;
+          if (fault === "archive") project.restoreSnapshot(initial, null);
+          else if (fault === "marker") values.delete(marker);
+          else if (fault === "bytes") values.set(key, bytes + "\n");
+          else {
+            // The synthetic store commits synchronously before replying.
+            values.delete(key);
+            writes.push(put(key, bytes, { onlyIf: { etagDoesNotMatch: "*" } }));
+          }
+        }
+        return bytes;
+      };
+      armed = !!first;
+      const result = first
+        ? yield* Effect.result(
+            verifySettingsAcceptance(first.writer(), request()),
+          )
+        : yield* Effect.result(project.next(yaml));
+      expect(changed).toBe(true);
+      if (fault === "archive") expect(project.retained()).toBeNull();
+      for (const write of writes)
+        expect(yield* Effect.promise(() => write)).toEqual({});
+      expect(result._tag).toBe("Failure");
+      expect(result).toMatchObject({ failure: { phase: "conflict" } });
+      expect(project.history()).toEqual(before);
+    }).pipe(Effect.runPromise),
+);
 
-test.each(["advanced generation", "recreation", "different revision"])(
+test.each(["move", "delete", "recreate", "recreate after retirement"])(
+  "an unreported alternative %s blocks both cleanup paths and preserves the primary",
+  (change) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      if (change === "recreate after retirement") yield* first.retireOther;
+      const fresh = yield* first.refresh(access);
+      const before = project.history();
+      const previous = new Map(project.storage.values);
+      if (change === "move")
+        first.changeAlternative(Revision.make("e".repeat(40)));
+      if (change === "delete" || change === "recreate")
+        first.changeAlternative(null);
+      if (change.startsWith("recreate"))
+        first.changeAlternative(first.incoming.head);
+      for (const cleanup of [first.retireOther, first.cleanup]) {
+        expect(yield* Effect.flip(cleanup)).toMatchObject({
+          phase: "conflict",
+        });
+      }
+      expect(project.storage.values).toEqual(previous);
+      expect(project.history()).toEqual(before);
+      const receipt = yield* verifySettingsAcceptance(
+        fresh.writer(),
+        request(),
+      );
+      expect(receipt.head).toBe(first.incoming.head);
+    }).pipe(Effect.runPromise),
+);
+
+test.each(["reviewer", "team"])(
+  "a replacement %s can recover after rejection of the first patch",
+  (replacement) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      yield* project.setPolicy(revoked);
+      const fresh = yield* first.refresh(revoked);
+      expect(
+        yield* Effect.flip(verifySettingsAcceptance(fresh.writer(), request())),
+      ).toMatchObject({ phase: "evidence" });
+      if (replacement === "team")
+        yield* project.setPolicy({
+          ...recoveryPolicy,
+          members: recoveryPolicy.members.filter(
+            (member) =>
+              member.team !== "ops" || member.principal.startsWith("user:new-"),
+          ),
+        });
+      const child = yield* project.next(yaml + "\n");
+      const receipt = yield* verifySettingsAcceptance(
+        child.writer(),
+        request(child.authorToken),
+      );
+      expect(receipt.base).toBe(first.incoming.head);
+      expect(receipt.review.candidates[0].approval?.by).toBe(
+        Principal.make(
+          replacement === "team" ? "user:new-reviewer" : "user:reporter",
+        ),
+      );
+      expect((yield* restart(project)).rejected).toEqual([first.incoming.head]);
+    }).pipe(Effect.runPromise),
+);
+
+test.each([
+  "advanced generation",
+  "recreation",
+  "different revision",
+  "reported recreation",
+])(
   "cleanup preserves the live primary after an alternative changes (%s)",
   (change) =>
     Effect.gen(function* () {
@@ -318,6 +432,10 @@ test.each(["advanced generation", "recreation", "different revision"])(
       const first = yield* project.next(yaml);
       const { env, values } = project.storage;
       const { sync } = first;
+      if (change === "reported recreation") {
+        first.changeAlternative(null);
+        first.changeAlternative(first.incoming.head);
+      }
       const alternate =
         change === "different revision"
           ? yield* Schema.decodeEffect(SyncChange)({
@@ -334,7 +452,9 @@ test.each(["advanced generation", "recreation", "different revision"])(
         env.STORE,
         alternate,
         first.incoming.review.sequence,
-        change === "advanced generation" ? 3 : 2,
+        change === "advanced generation" || change === "reported recreation"
+          ? 3
+          : 2,
         change !== "different revision",
       );
       const fresh = yield* first.refresh(access);
@@ -404,8 +524,8 @@ test.each(["cleanup", "refresh"])(
     }).pipe(Effect.runPromise),
 );
 
-test.each(["restore", "recreation"])(
-  "cleanup refuses a %s before the coordinator reply",
+test.each(["restore", "recreation", "alternative recreation"])(
+  "cleanup detects a change before the coordinator reply (%s)",
   (change) =>
     Effect.gen(function* () {
       const project = yield* openProject();
@@ -420,6 +540,8 @@ test.each(["restore", "recreation"])(
           if (response) {
             written = true;
             if (change === "restore") project.restoreSnapshot(pending, null);
+            else if (change === "alternative recreation")
+              first.changeAlternative(pending.head);
             else first.changeCandidate(pending.head);
           }
           return response;

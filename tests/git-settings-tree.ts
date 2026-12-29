@@ -1,9 +1,46 @@
+import { Schema } from "effect";
+
+import type { Comparison, SyncChange } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
 import {
+  CandidatePin,
+  currentCandidatePin,
   EntryIdentity,
   RepositoryPath,
   Revision,
 } from "../src/preview-plan/index.ts";
+
+// Both refs exist independently of the Change journal. A recreation at
+// the same commit is still a new generation, even before a source report.
+const samePin = Schema.toEquivalence(CandidatePin);
+export function candidateRef(sync: typeof SyncChange.Type, index: 0 | 1) {
+  const row = sync.change.candidates[index];
+  const initial = row && currentCandidatePin(sync.change, row.candidateId);
+  if (!initial || !row.available) throw new Error("Missing candidate branch");
+  let pin = initial;
+  let available = true;
+  const change = (revision: typeof Revision.Type | null) => {
+    pin = {
+      ...pin,
+      revision: revision ?? pin.revision,
+      generation: CandidatePin.fields.generation.make(pin.generation + 1),
+    };
+    available = revision !== null;
+  };
+  const matches = (view: typeof Comparison.Type) => {
+    const report = view.candidates[index];
+    return report?.available === available && samePin(pin, report.pin);
+  };
+  return {
+    change,
+    matches,
+    removable: () =>
+      pin.generation === initial.generation + (available ? 0 : 1),
+    remove: () => {
+      if (available) change(null);
+    },
+  };
+}
 
 interface Fixture {
   readonly head: string;

@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Policy } from "../src/hosts/access.ts";
+import { Policy, Principal } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
   coordinateSettingsChange,
@@ -30,12 +30,12 @@ import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
 import {
   CandidatePin,
   PlanError,
-  Revision,
   SourceAlias,
 } from "../src/preview-plan/index.ts";
 import {
   type Scenario,
   type GitTree,
+  candidateRef,
   config,
   blob,
   initialTree,
@@ -114,7 +114,6 @@ const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 const sameReview = Schema.toEquivalence(Comparison);
 const samePin = Schema.toEquivalence(CandidatePin);
-const sameSource = Schema.toEquivalence(CandidatePin.fields.source);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 type Archive = () => ReturnType<typeof settingsArchive> | null;
 // Seed independent synthetic histories only at setup or at a verified transition.
@@ -219,9 +218,9 @@ const reserve = Effect.fnUntraced(function* (
     key: scopeKey,
     owner: "git",
   });
-  const owns = () => values.get(scopeKey) === marker;
-  if (!storage.reserveKey(scopeKey, marker))
-    return yield* PlanError.make({ phase: "conflict" });
+  const reservation = storage.reserveKey(scopeKey, marker);
+  if (!reservation) return yield* PlanError.make({ phase: "conflict" });
+  const projected = () => values.get(scopeKey) === marker;
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
@@ -242,11 +241,12 @@ const reserve = Effect.fnUntraced(function* (
     env,
     values,
     scopeKey,
-    owns,
+    owns: () => projected() && reservation.owns(),
     ledger,
     operator,
     attempts: 0,
-    currentJournal: storage.currentJournal,
+    matchesJournal: (key: string, bytes: string) =>
+      projected() && reservation.matches(key, bytes),
   };
 });
 type Project = Effect.Success<ReturnType<typeof reserve>>;
@@ -415,11 +415,10 @@ const observeTree = Effect.fnUntraced(function* (
     observed.revision,
     incoming,
   );
-  if (
-    !project.owns() ||
-    (evidence && !evidence.journalMatches(evidence.comparison)) ||
-    project.ledger !== prior
-  )
+  const current = evidence
+    ? evidence.journalMatches(evidence.comparison)
+    : project.owns();
+  if (!current || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
   commit(
     project,
@@ -443,11 +442,9 @@ const submitPatch = Effect.fnUntraced(function* (
   const prior = project.ledger;
   const reader = projectReader(project);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
-  const replacement =
-    current.accepted !== null &&
-    current.policy.members.some(
-      (member) => member.principal === "user:new-owner",
-    );
+  const replacement = current.policy.members.some(
+    (member) => member.principal === "user:new-owner",
+  );
   // Failed attempts can leave a journal behind without advancing Git.
   const attempt = target(current, ++project.attempts);
   const id = attempt.changeId;
@@ -459,9 +456,11 @@ const submitPatch = Effect.fnUntraced(function* (
     ? yield* Effect.promise(() => sign("new-owner"))
     : owner;
   const author = yield* signed(authorToken, current.policy);
-  const token = yield* Effect.promise(() =>
-    sign(replacement ? "new-reviewer" : "reviewer"),
+  const reviewerName = ["new-reviewer", "reviewer", "reporter"].find((name) =>
+    author.canApproveChange(Principal.make("user:" + name)),
   );
+  if (!reviewerName) return yield* PlanError.make({ phase: "access" });
+  const token = yield* Effect.promise(() => sign(reviewerName));
   const reviewer = yield* signed(token, current.policy);
   const intake = yield* proposeSettings(reader, request(authorToken), text);
   // A second eligible Admin can submit the same bytes. Even a genuine
@@ -488,16 +487,6 @@ const submitPatch = Effect.fnUntraced(function* (
   const proposalDigest = hash(
     yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(proposal),
   );
-  // Authoritative branch state exists independently of coordinator reports.
-  let live = {
-    source: yield* Schema.decodeUnknownEffect(SourceAlias)({
-      ...current.source,
-      ref: "refs/heads/" + (scenario === "reuse-branch" ? "settings" : id),
-    }),
-    revision: git.next.revision,
-    generation: CandidatePin.fields.generation.make(1),
-    available: true,
-  };
   const sync = yield* Schema.decodeUnknownEffect(SyncChange)({
     action: "sync",
     expected: 0,
@@ -509,7 +498,12 @@ const submitPatch = Effect.fnUntraced(function* (
         {
           ...candidate,
           base: patch.base,
-          ...live,
+          source: {
+            ...current.source,
+            ref:
+              "refs/heads/" + (scenario === "reuse-branch" ? "settings" : id),
+          },
+          revision: git.next.revision,
           specification: patch.digest,
         },
         {
@@ -526,16 +520,8 @@ const submitPatch = Effect.fnUntraced(function* (
       selections: [],
     },
   });
-  // This ref can move independently of reports to the coordinator. A
-  // delete/recreate at the same SHA must still advance the live generation.
-  const changeCandidate = (revision: typeof Revision.Type | null) => {
-    live = {
-      ...live,
-      available: revision !== null,
-      revision: revision ?? live.revision,
-      generation: CandidatePin.fields.generation.make(live.generation + 1),
-    };
-  };
+  const primary = candidateRef(sync, 0);
+  const alternative = candidateRef(sync, 1);
   // The source operator can report a patch proposed by another Admin.
   const reporter = replacement
     ? author
@@ -549,19 +535,20 @@ const submitPatch = Effect.fnUntraced(function* (
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
   const journalMatches = (view: typeof Comparison.Type) => {
-    const bytes = project.currentJournal(key);
+    const bytes = values.get(key);
     return (
       view.streamId === pending.streamId &&
       bytes !== undefined &&
-      changeReviewDigest(originPolicy, bytes) === view.review
+      changeReviewDigest(originPolicy, bytes) === view.review &&
+      project.matchesJournal(key, bytes)
     );
   };
-  // Either store lookup can observe a concurrent restore. Compare the
-  // ledger identity last, before relying on any precomputed transition.
+  // Only the reservation can confirm the projected marker and journal
+  // together. A concurrent ledger restore must also invalidate the review.
   const currentReview = (
     ledger: Project["ledger"],
     view: typeof Comparison.Type,
-  ) => owns() && journalMatches(view) && project.ledger === ledger;
+  ) => journalMatches(view) && project.ledger === ledger;
   const move = Effect.fnUntraced(function* (view: typeof Comparison.Type) {
     const { parents, previous, next, file } = git;
     if (
@@ -642,35 +629,13 @@ const submitPatch = Effect.fnUntraced(function* (
     pin.specification !== patch.digest
   )
     return yield* Effect.die("Missing signed approval for the patch");
-  function candidateMatches(
+  const candidateMatches = (
     view: typeof Comparison.Type,
     requested: typeof pin,
-  ) {
-    const row = view.candidates.find(
-      (row) => row.pin.candidateId === requested.candidateId,
-    );
-    return (
-      row?.available &&
-      live.available &&
-      samePin(requested, row.pin) &&
-      requested.generation === live.generation &&
-      requested.revision === live.revision &&
-      sameSource(requested.source, live.source)
-    );
-  }
-  // This fixture can remove only the original alternative. Full cleanup
-  // also accepts its exact, already reported deletion.
-  function originalAlternative(view: typeof Comparison.Type) {
-    const original = approved.candidates[1]?.pin;
-    const other = view.candidates[1];
-    if (!original || !other) return false;
-    return samePin(other.pin, {
-      ...original,
-      generation: other.available
-        ? original.generation
-        : CandidatePin.fields.generation.make(original.generation + 1),
-    });
-  }
+  ) =>
+    view.candidates[0].available &&
+    samePin(requested, view.candidates[0].pin) &&
+    primary.matches(view);
   const retire = (which: "all" | "alternative") =>
     Effect.gen(function* () {
       const ledger = project.ledger;
@@ -703,15 +668,20 @@ const submitPatch = Effect.fnUntraced(function* (
       if (
         !currentReview(ledger, view) ||
         !candidateMatches(view, pin) ||
-        !originalAlternative(view)
+        !alternative.matches(view) ||
+        !alternative.removable()
       )
         return yield* PlanError.make({ phase: "conflict" });
       // Only a fully checked transition may delete the source. A lost
       // report after removal requires independent source reconciliation.
-      if (which === "all") changeCandidate(null);
-      const reported = live;
+      if (which === "all") primary.remove();
+      alternative.remove();
       const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
-      if (!currentReview(ledger, latest) || live !== reported)
+      if (
+        !currentReview(ledger, latest) ||
+        !primary.matches(latest) ||
+        !alternative.matches(latest)
+      )
         return yield* PlanError.make({ phase: "conflict" });
       expect(latest.candidates[0].available).toBe(which === "alternative");
       if (which === "all" || samePolicy(originPolicy, policy))
@@ -840,7 +810,8 @@ const submitPatch = Effect.fnUntraced(function* (
   return {
     incoming: structuredClone(incoming),
     authorToken,
-    changeCandidate,
+    changeCandidate: primary.change,
+    changeAlternative: alternative.change,
     decision,
     sync: structuredClone(sync),
     loseArchive,
