@@ -403,6 +403,7 @@ const observeTree = Effect.fnUntraced(function* (
   evidence?: {
     observed: typeof GitSettingsObservation.Type;
     comparison: typeof Comparison.Type;
+    journalMatches: (view: typeof Comparison.Type) => boolean;
   },
 ) {
   const snapshot = load(project);
@@ -414,7 +415,11 @@ const observeTree = Effect.fnUntraced(function* (
     observed.revision,
     incoming,
   );
-  if (!project.owns() || project.ledger !== prior)
+  if (
+    !project.owns() ||
+    project.ledger !== prior ||
+    (evidence && !evidence.journalMatches(evidence.comparison))
+  )
     return yield* PlanError.make({ phase: "conflict" });
   commit(
     project,
@@ -544,17 +549,14 @@ const submitPatch = Effect.fnUntraced(function* (
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
   const journalMatches = (view: typeof Comparison.Type) => {
-    const bytes = values.get(key);
+    const bytes = project.currentJournal(key);
     return (
-      project.currentJournal(key) &&
       view.streamId === pending.streamId &&
       bytes !== undefined &&
       changeReviewDigest(originPolicy, bytes) === view.review
     );
   };
   const move = Effect.fnUntraced(function* (view: typeof Comparison.Type) {
-    if (!journalMatches(view))
-      return yield* Effect.die("Journal moved before protected update");
     const { parents, previous, next, file } = git;
     if (
       parents.length !== 1 ||
@@ -604,6 +606,7 @@ const submitPatch = Effect.fnUntraced(function* (
     const moved = yield* observeTree(project, prior, next, authenticated, {
       observed,
       comparison: view,
+      journalMatches,
     });
     if (kind === "shared" && authenticated && !moved.incoming)
       return yield* PlanError.make({ phase: "conflict" });
@@ -693,6 +696,8 @@ const submitPatch = Effect.fnUntraced(function* (
         },
       });
       const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
+      if (!journalMatches(latest))
+        return yield* PlanError.make({ phase: "conflict" });
       expect(latest.candidates[0].available).toBe(which === "alternative");
       if (which === "all" || samePolicy(originPolicy, policy))
         expect(latest.candidates[0].approvalStatus).toBe(
@@ -930,6 +935,7 @@ const reviewed = Effect.fnUntraced(function* (
 
 export {
   access,
+  continuesReview,
   recoveryPolicy,
   retain,
   advance,

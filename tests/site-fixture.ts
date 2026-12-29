@@ -82,11 +82,18 @@ function fixture(
     values.set(key, marker);
     return true;
   };
-  // Keep the latest contiguous settings journal independently. A restored
-  // local map can keep taking writes on a fork, but cannot advance custody.
+  // Source reports replace one another, so two forks can converge byte for
+  // byte. Record divergence outside the local map until operator recovery.
   const journals = new Map<string, string>();
-  const currentJournal = (key: string) =>
-    journals.has(key) && journals.get(key) === values.get(key);
+  const forked = new Set<string>();
+  const currentJournal = (key: string) => {
+    const bytes = journals.get(key);
+    return !forked.has(key) && values.get(key) === bytes ? bytes : undefined;
+  };
+  const reconcileJournal = (key: string) =>
+    journals.has(key) &&
+    journals.get(key) === values.get(key) &&
+    forked.delete(key);
   let releaseUploaded: Date | undefined;
   const STORE: Store = {
     async head(key) {
@@ -116,8 +123,10 @@ function fixture(
           : !("etagMatches" in onlyIf) || sha(old) !== onlyIf.etagMatches
       )
         return null;
-      if (key.startsWith("settings-changes/") && journals.get(key) === old)
-        journals.set(key, value);
+      if (key.startsWith("settings-changes/") && !forked.has(key)) {
+        if (journals.get(key) === old) journals.set(key, value);
+        else forked.add(key);
+      }
       values.set(key, value);
       if (key === "release") releaseUploaded = releaseClock?.();
       return {};
@@ -217,6 +226,7 @@ function fixture(
     values,
     reserveKey,
     currentJournal,
+    reconcileJournal,
     call,
     send,
     stage,

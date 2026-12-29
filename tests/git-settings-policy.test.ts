@@ -13,6 +13,7 @@ import {
 import { SyncChange } from "../src/hosts/hosted-change.ts";
 import {
   access,
+  continuesReview,
   firstMove,
   gitMove,
   openProject,
@@ -162,6 +163,16 @@ test("a rolled-back journal cannot replace the last authenticated comparison", (
       first.incoming.review.sequence,
     );
     const before = project.history();
+    expect(continuesReview(first.incoming, current.incoming.review)).toBe(true);
+    expect(continuesReview(current.incoming, first.incoming.review)).toBe(
+      false,
+    );
+    expect(
+      continuesReview(current.incoming, {
+        ...current.incoming.review,
+        review: first.incoming.review.review,
+      }),
+    ).toBe(false);
     values.set(...entry);
     expect((yield* Effect.result(first.refresh(access)))._tag).toBe("Failure");
     expect(project.history()).toEqual(before);
@@ -216,6 +227,114 @@ const report = Effect.fnUntraced(function* (
     }),
   );
 });
+
+test("converging source reports cannot restore custody or advance it through later writes", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const { env, values } = project.storage;
+    const entry = [...values].find(([name]) =>
+      name.startsWith("settings-changes/"),
+    );
+    if (!entry) return yield* Effect.die("Missing settings journal");
+    const [key, approved] = entry;
+    const sequence = first.incoming.review.sequence;
+    const trusted = yield* report(env.STORE, first.sync, sequence, 2, false);
+    const latest = yield* report(env.STORE, first.sync, trusted.sequence, 3);
+    const bytes = values.get(key);
+    if (!bytes) return yield* Effect.die("Missing retained report");
+    const saved = yield* first.refresh(access);
+    const before = project.history();
+    values.set(key, approved);
+    const fork = yield* report(env.STORE, first.sync, sequence, 2);
+    expect(fork.review).not.toBe(trusted.review);
+    const copy = yield* report(env.STORE, first.sync, fork.sequence, 3);
+    expect(copy).toEqual(latest);
+    expect(values.get(key)).toBe(bytes);
+    expect(yield* Effect.flip(first.refresh(access))).toMatchObject({
+      phase: "conflict",
+    });
+    expect(yield* Effect.flip(first.cleanup)).toMatchObject({
+      phase: "conflict",
+    });
+    expect(
+      (yield* Effect.flip(verifySettingsAcceptance(saved.writer(), request())))
+        .phase,
+    ).toBe("conflict");
+    yield* report(env.STORE, first.sync, copy.sequence, 4);
+    expect(yield* Effect.flip(first.refresh(access))).toMatchObject({
+      phase: "conflict",
+    });
+    expect(project.history()).toEqual(before);
+    expect(project.storage.reconcileJournal(key)).toBe(false);
+    values.set(key, bytes);
+    expect(project.storage.reconcileJournal(key)).toBe(true);
+    const next = yield* report(env.STORE, first.sync, latest.sequence, 4);
+    const restored = yield* first.refresh(access);
+    expect(restored.incoming.review.sequence).toBe(next.sequence);
+    const receipt = yield* verifySettingsAcceptance(
+      restored.writer(),
+      request(),
+    );
+    expect(receipt.head).toBe(first.incoming.head);
+  }).pipe(Effect.runPromise));
+
+test("a journal restore at the final ownership check prevents a protected move", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const before = project.history();
+    const { values } = project.storage;
+    const read = values.get.bind(values);
+    let pending: string | undefined;
+    let restored = false;
+    values.get = (key) => {
+      if (key.startsWith("preview-config/")) {
+        const entry = [...values].find(([name]) =>
+          name.startsWith("settings-changes/"),
+        );
+        if (entry && pending && pending !== entry[1]) {
+          values.set(entry[0], pending);
+          restored = true;
+        }
+        pending ??= entry?.[1];
+      }
+      return read(key);
+    };
+    const result = yield* Effect.result(project.next(yaml));
+    expect(restored).toBe(true);
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { phase: "conflict" },
+    });
+    expect(project.history()).toEqual(before);
+  }).pipe(Effect.runPromise));
+
+test("cleanup refuses a successful write if custody is lost before its reply", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const { env, values } = project.storage;
+    const before = project.history();
+    const put = env.STORE.put.bind(env.STORE);
+    let restored = false;
+    env.STORE.put = (...args) => {
+      const prior = values.get(args[0]);
+      return put(...args).then((written) => {
+        if (prior && written) {
+          values.set(args[0], prior);
+          restored = true;
+        }
+        return written;
+      });
+    };
+    const result = yield* Effect.result(first.cleanup);
+    expect(restored).toBe(true);
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { phase: "conflict" },
+    });
+    expect(project.history()).toEqual(before);
+  }).pipe(Effect.runPromise));
 
 test.each(["same generation", "advanced generation", "early decision"])(
   "refuse a fork with the original approval and %s",
@@ -276,6 +395,10 @@ test.each(["same generation", "advanced generation", "early decision"])(
       expect(view.sequence).toBeGreaterThan(saved.incoming.review.sequence);
       expect(view.history?.[0]).toEqual(first.incoming.review.history?.[0]);
       expect(saved.incoming.review.candidates[1]?.available).toBe(false);
+      // Exercise event ordering independently of the store's custody check.
+      expect(continuesReview(saved.incoming, view)).toBe(
+        fault !== "early decision",
+      );
       expect((yield* Effect.result(first.refresh(access)))._tag).toBe(
         "Failure",
       );
@@ -331,8 +454,13 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
       (yield* Effect.flip(verifySettingsAcceptance(first.writer(), request())))
         .phase,
     ).toBe("conflict");
-    // Restore the original journal. The actual approval is still revoked.
+    // Restoring bytes alone cannot clear a fork. The operator must reconcile.
+    expect(project.storage.reconcileJournal(entry[0])).toBe(false);
     values.set(...entry);
+    expect(yield* Effect.flip(first.refresh(revoked))).toMatchObject({
+      phase: "conflict",
+    });
+    expect(project.storage.reconcileJournal(entry[0])).toBe(true);
     const restored = yield* first.refresh(revoked);
     expect(
       (yield* Effect.flip(
@@ -373,6 +501,7 @@ test.each(["replaced", "lost"])(
       const reporter = yield* signed(
         yield* Effect.promise(() => sign("reporter")),
       );
+      const retained = structuredClone(saved.incoming);
       Object.assign(approval, { by: reporter.principal });
       expect(project.history()).toEqual(before);
       values.set(...entry);
@@ -387,6 +516,7 @@ test.each(["replaced", "lost"])(
         false,
       );
       expect(review.history?.length).toBe(damage === "replaced" ? 2 : 1);
+      expect(continuesReview(retained, review)).toBe(false);
       expect(review.sequence).toBeGreaterThan(saved.incoming.review.sequence);
       expect(review.history?.[0]).toEqual(first.incoming.review.history?.[0]);
       expect((yield* Effect.result(first.refresh(access)))._tag).toBe(
