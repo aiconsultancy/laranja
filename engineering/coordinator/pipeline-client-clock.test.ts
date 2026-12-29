@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Clock, Duration, Deferred } from "effect";
+import { Effect, Clock, Duration, Deferred, Schema } from "effect";
+import { customFetch } from "jose";
 
 import { gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
@@ -8,8 +9,18 @@ import {
   projectCommand,
 } from "../../src/hosts/project-cli.ts";
 import { verificationClock } from "../../src/hosts/verification-clock.ts";
-import { fixture as site } from "../../tests/site-fixture.ts";
-import { origin } from "./managed-pipeline-fixture.ts";
+import {
+  fixture as site,
+  trackedKeyOptions,
+} from "../../tests/site-fixture.ts";
+import {
+  binding,
+  fixture,
+  request,
+  trackedAccess,
+  origin,
+} from "./managed-pipeline-fixture.ts";
+import { pipelineAccess } from "./pipeline-access.ts";
 
 test.each(["gap", "expiry", "rewind", "construction"])(
   "the local CLI budgets the POST at dispatch (%s)",
@@ -102,8 +113,9 @@ test.each([
   "abort",
   "post delay",
   "clone",
-  "sync clone expiry",
-  "sync clone abort",
+  "sync clone",
+  "sync expiry",
+  "sync abort",
   "already aborted",
 ])("early refusal at gateway admission joins cancellation on %s", (mode) => {
   const controller = new AbortController();
@@ -148,11 +160,11 @@ test.each([
             cloned = true;
             return copy;
           };
-          if (mode.startsWith("sync clone")) {
-            const clone = substitute();
-            if (mode === "sync clone abort") controller.abort();
+          if (mode === "sync clone") return gate(substitute(), env);
+          if (mode.startsWith("sync")) {
+            if (mode === "sync abort") controller.abort();
             else delayed = true;
-            return gate(clone, env);
+            return gate(input, env);
           }
           return Effect.suspend(() => {
             if (mode === "clone") return gate(substitute(), env);
@@ -213,3 +225,72 @@ test("an operator disconnect joins the stalled post before gateway admission", (
     expect(joined).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise);
 });
+
+test.each(["keys", "dispatch"])("the read window closes during %s", (phase) =>
+  Effect.gen(function* () {
+    const { reader, now } = yield* fixture;
+    const policy = yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(binding.policy);
+    const source = yield* Clock.Clock;
+    let selected = false;
+    let accessed = false;
+    let completed = false;
+    let expired = false;
+    const clock: Clock.Clock = {
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      currentTimeMillis: Effect.succeed(now * 1000),
+      currentTimeMillisUnsafe: () => {
+        if (selected) expired = true;
+        // A wall-clock sample immediately after loading keys catches
+        // expiry. Later effectful verification samples see a rewind.
+        return (completed ? now + 60 : now) * 1000;
+      },
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => (expired ? 60_000_000_000n : 0n),
+      sleep: (duration) => source.sleep(duration),
+    };
+    if (phase === "keys") {
+      const access = pipelineAccess((url) =>
+        trackedKeyOptions[customFetch](url).then((reply) => {
+          completed = true;
+          return reply;
+        }),
+      );
+      const checked = access(policy, request(reader), () => {
+        completed = false;
+      });
+      expect(
+        (yield* Effect.flip(
+          checked.pipe(Effect.provideService(Clock.Clock, clock)),
+        )).status,
+      ).toBe(403);
+      return;
+    }
+    const handle = gatewayHandler(trackedAccess, undefined, () => {
+      selected = true;
+      return {
+        current: () => true,
+        read: Effect.suspend(() => {
+          accessed = true;
+          return Effect.fail(new Response(null, { status: 403 }));
+        }),
+      };
+    });
+    const env = { ...site().env, ACCESS_POLICY: policy };
+    const read = projectCommand(["pipeline", "get", "--json"], {
+      pipeline: {
+        deadline: PipelineDeadline.make(60_000_000_000n),
+        identity: () => ({ origin, assertion: reader }),
+        post: (input) => handle(input, env),
+      },
+    });
+    expect(
+      (yield* Effect.flip(read.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    expect(expired).toBe(true);
+    expect(accessed).toBe(false);
+  }).pipe(Effect.scoped, Effect.runPromise),
+);

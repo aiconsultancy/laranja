@@ -15,6 +15,7 @@ export function pipelineAccess(
       Effect.scoped(
         Effect.gen(function* () {
           const interrupted = yield* Effect.abortSignal;
+          const samples = verificationClock(yield* Clock.Clock, 0);
           const verify = verifier(
             {
               [customFetch]: (url, options) =>
@@ -25,13 +26,21 @@ export function pipelineAccess(
                     request.signal,
                     interrupted,
                   ]),
-                }),
+                }).then((response) =>
+                  response.arrayBuffer().then((bytes) => {
+                    // Pin completion of the trusted body before jose can
+                    // yield for signature verification and miss a rewind.
+                    samples.clock.currentTimeMillisUnsafe();
+                    return response.status === 200
+                      ? new Response(bytes)
+                      : new Response(null, { status: 403 });
+                  }),
+                ),
             },
             "tracked",
           );
           // Close the signal scope first, then join the verification in the
           // outer scope. Never report cancellation with a key read in flight.
-          const samples = verificationClock(yield* Clock.Clock, 0);
           yield* samples.clock.currentTimeMillis;
           const verifying = yield* Effect.forkIn(
             verify(raw, request, onVerifiedTime).pipe(

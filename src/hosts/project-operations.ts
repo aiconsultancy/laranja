@@ -223,7 +223,11 @@ const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {
   const { changeScope } = session.actor;
   const read = session.pipeline?.();
   if (!read || !changeScope) return yield* Effect.fail(reject(403));
-  const history = yield* read.pipe(Effect.mapError(() => reject(403)));
+  // Session selection can itself cross the local operator deadline.
+  const handoff = yield* PipelineHandoff;
+  const history = yield* Effect.suspend(() =>
+    handoff && !handoff.current() ? Effect.fail(reject(403)) : read,
+  ).pipe(Effect.mapError(() => reject(403)));
   if (!sameScope(changeScope, history.scope))
     return yield* Effect.fail(reject(403));
   return history;
@@ -236,6 +240,7 @@ export const operations = [
       cli: { words: ["pipeline", "get"] },
       description:
         "Read the selected preview service’s managed test history. Check the origin revision and preview readiness separately.",
+      // Selecting the private binding here also gates discovery at delivery.
       allowed: (s) => !!s.actor.changeScope && read(s) && !!s.pipeline?.(),
       readOnlyHint: true,
     },
