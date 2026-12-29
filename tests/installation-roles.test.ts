@@ -65,7 +65,7 @@ const setup = Effect.fnUntraced(function* (
         at,
       ),
     ).toBe("claimed");
-  const invitation = original.control.invitation;
+  const invitation = readReady(db).control.invitation;
   ok(invitation);
   const { expected, measurement } = observedInstallation(
     invitation.reservation,
@@ -97,15 +97,20 @@ const setup = Effect.fnUntraced(function* (
     }) as const;
   const inventory = {
     pin,
+    greatestSecond: invitation.greatestSecond,
     provisioner: {
       principal: "service:bootstrap.access",
       credential: "a".repeat(32),
       holders: ["provisioner"],
+      scopes: [],
+      operations: [],
     },
     workload: {
       principal: "service:web.access",
       credential: "b".repeat(32),
       holders: ["workload"],
+      scopes: [],
+      operations: [],
     },
     builder: access("builder", "build"),
     runner: access("runner", "supervise"),
@@ -144,7 +149,7 @@ const setup = Effect.fnUntraced(function* (
             sign("", {
               common_name: role + ".access",
               iat: now,
-              exp: now + 60,
+              exp: now + 30,
               role,
               probeId: id,
               pin,
@@ -164,6 +169,7 @@ const setup = Effect.fnUntraced(function* (
   const run = (
     changes: Partial<Verifier> = {},
     installation: Partial<typeof InstallationVerifier.Service> = {},
+    source: Clock.Clock = clock,
   ) =>
     verifyInstallationRoles.pipe(
       Effect.provideService(OwnerControl, owner),
@@ -173,12 +179,15 @@ const setup = Effect.fnUntraced(function* (
         ...installation,
       }),
       Effect.provideService(InstallationRoleVerifier, {
-        current: () => inventory,
+        current: () => ({
+          ...inventory,
+          greatestSecond: readReady(db).control.invitation?.greatestSecond,
+        }),
         challenge: prove,
         ...changes,
       }),
       Effect.provideContext(visitor),
-      at,
+      Effect.provideService(Clock.Clock, source),
     );
   return { calls, run, challenge, prove, inventory, now, probe, pin, clock };
 });
@@ -280,6 +289,16 @@ test("preflight refuses effective aliases, excessive grants, stale pins and work
           provisioner: { ...provisioner, holders: ["provisioner", "workload"] },
         },
         { updater: undefined },
+        { greatestSecond: now - 1 },
+        { greatestSecond: undefined },
+        ...["workload", "provisioner"].flatMap((key) => {
+          const identity = key === "workload" ? workload : provisioner;
+          return [
+            { [key]: { ...identity, scopes: [scope] } },
+            { [key]: { ...identity, operations: ["recover"] } },
+            { [key]: { ...identity, operations: undefined } },
+          ];
+        }),
         ...[
           { credential: "label" },
           { principal: "service:Builder.access" },
@@ -302,7 +321,7 @@ test("each role proves possession, pin, freshness and exact access independently
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { run, inventory, now, challenge, pin } = yield* setup(db);
+      const { run, inventory, now, challenge, pin, prove } = yield* setup(db);
       for (const role of roles) {
         const other = role === "runner" ? "updater" : "runner";
         yield* refused(
@@ -319,6 +338,7 @@ test("each role proves possession, pin, freshness and exact access independently
         { iss: "https://other.cloudflareaccess.com" },
         { aud: ["0".repeat(64)] },
         { iat: now - 1 },
+        { exp: now + 31 },
         { exp: now + 121 },
         { exp: now },
         { nbf: now + 1 },
@@ -350,6 +370,25 @@ test("each role proves possession, pin, freshness and exact access independently
           }),
         );
       }
+      // Preserve the exact signed header and payload but change one
+      // base64url character inside the signature.
+      yield* refused(
+        run({
+          challenge: (role, id) =>
+            prove(role, id).pipe(
+              Effect.map((response) => {
+                if (role !== "runner") return response;
+                const token = Redacted.value(response);
+                const start = token.lastIndexOf(".") + 1;
+                return Redacted.make(
+                  token.slice(0, start) +
+                    (token[start] === "A" ? "B" : "A") +
+                    token.slice(start + 1),
+                );
+              }),
+            ),
+        }),
+      );
       yield* refused(
         run({ challenge: () => Effect.succeed(Redacted.make("invalid")) }),
       );
@@ -357,51 +396,75 @@ test("each role proves possession, pin, freshness and exact access independently
     }).pipe(Effect.scoped),
   ));
 
-test.each(["revoked", "epoch", "freeze", "expired"] as const)(
-  "recheck after all four responses refuses %s before returning any report",
-  (change) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        using db = fresh();
-        const { calls, run, now, clock, inventory, pin, challenge, probe } =
-          yield* setup(db);
-        let measured = false;
-        const finalProbe: typeof probe = (target, id) =>
-          Effect.gen(function* () {
-            const result = yield* probe(target, id);
-            if (calls.length === 4) {
-              measured = true;
-              if (change === "freeze")
-                db.run("INSERT INTO quarantine VALUES(1)");
-              if (change === "expired") yield* clock.setTime((now + 1) * 1000);
-            }
-            return result;
-          });
-        yield* refused(
-          run(
-            {
-              current: () =>
-                measured && change === "revoked"
-                  ? {
-                      ...inventory,
-                      observer: { ...inventory.observer, state: "revoked" },
-                    }
-                  : inventory,
-              challenge: challenge((role) => role, { exp: now + 1 }),
-            },
-            {
-              current: () =>
-                measured && change === "epoch"
-                  ? { ...pin, epoch: pin.epoch + 1 }
-                  : pin,
-              probe: finalProbe,
-            },
-          ),
-        );
-        expect(measured).toBe(true);
-        expect(calls).toHaveLength(4);
-      }).pipe(Effect.scoped),
-    ),
+test.each([
+  "stable",
+  "revoked",
+  "changed",
+  "epoch",
+  "freeze",
+  "expired",
+  "owner",
+] as const)("recheck after all four short-lived responses (%s)", (change) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { calls, run, now, clock, inventory, pin, challenge, probe } =
+        yield* setup(db);
+      let measured = false;
+      const finalProbe: typeof probe = (target, id) =>
+        Effect.gen(function* () {
+          const result = yield* probe(target, id);
+          if (calls.length === 4) {
+            measured = true;
+            if (change === "owner")
+              db.run(
+                "UPDATE installation SET data=json_set(data,'$.control.invitation.record.authenticatedAt',?)",
+                [now - 2],
+              );
+            if (change === "freeze") db.run("INSERT INTO quarantine VALUES(1)");
+            if (change === "expired") yield* clock.setTime((now + 1) * 1000);
+          }
+          return result;
+        });
+      const result = run(
+        {
+          current: () => {
+            if (measured && change === "revoked")
+              return {
+                ...inventory,
+                observer: { ...inventory.observer, state: "revoked" },
+              };
+            if (measured && change === "changed")
+              return {
+                ...inventory,
+                observer: {
+                  ...inventory.observer,
+                  expiresAt: (now + 10) * 1000,
+                },
+              };
+            return inventory;
+          },
+          challenge: challenge((role) => role, { exp: now + 1 }),
+        },
+        {
+          current: () =>
+            measured && change === "epoch"
+              ? { ...pin, epoch: pin.epoch + 1 }
+              : pin,
+          probe: finalProbe,
+        },
+      );
+      if (change === "stable") expect((yield* result).roles).toEqual(roles);
+      else yield* refused(result);
+      if (change === "owner") {
+        const retained = readReady(db).control.invitation?.record;
+        ok(retained?.state === "claimed");
+        expect(Number(retained.authenticatedAt)).toBe(now - 2);
+      }
+      expect(measured).toBe(true);
+      expect(calls).toHaveLength(4);
+    }).pipe(Effect.scoped),
+  ),
 );
 
 test("an unanswered challenge expires without a partial result or a write", () =>
@@ -425,3 +488,134 @@ test("an unanswered challenge expires without a partial result or a write", () =
       expect(readReady(db)).toEqual(before);
     }).pipe(Effect.scoped),
   ));
+
+test.each(["first", "last"] as const)(
+  "a clock rollback after the %s installation check cannot hide expiry",
+  (stage) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, now, clock, probe, inventory, calls, challenge } =
+          yield* setup(db);
+        const initial = now * 1000;
+        const expiry = initial + 1000;
+        let wall = initial;
+        let observed = false;
+        let rolledBack = false;
+        const sample = () => {
+          if (wall === expiry) observed = true;
+          return wall;
+        };
+        const source: Clock.Clock = {
+          currentTimeMillis: Effect.sync(sample),
+          currentTimeMillisUnsafe: sample,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          monotonicTimeNanos: clock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+          sleep: (duration) => clock.sleep(duration),
+        };
+        yield* refused(
+          run(
+            {
+              current: () => {
+                if (observed) {
+                  rolledBack = true;
+                  wall = initial;
+                }
+                return inventory;
+              },
+              challenge: challenge((role) => role, { exp: now + 1 }),
+            },
+            {
+              probe: (target, id) =>
+                probe(target, id).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      if (calls.length === (stage === "first" ? 0 : 4))
+                        wall = expiry;
+                    }),
+                  ),
+                ),
+            },
+            source,
+          ),
+        );
+        expect(observed).toBe(true);
+        expect(rolledBack).toBe(true);
+        expect(calls).toHaveLength(stage === "first" ? 0 : 4);
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("a claimed owner's later durable observation prevents challenges after a clock reversal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, calls, now } = yield* setup(db);
+      db.run("UPDATE installation SET greatest=?", [now + 1]);
+      const prior = readReady(db);
+      yield* refused(run());
+      expect(calls).toHaveLength(0);
+      expect(readReady(db)).toEqual(prior);
+    }).pipe(Effect.scoped),
+  ));
+
+test("revoked owner invitations do not permit any service challenge", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, calls } = yield* setup(db, true);
+      db.run(
+        "UPDATE installation SET data=json_set(data,'$.control.invitation.record.state','revoked')",
+      );
+      const prior = readReady(db);
+      expect(prior.control.invitation?.record.state).toBe("revoked");
+      yield* refused(run());
+      expect(calls).toHaveLength(0);
+      expect(readReady(db)).toEqual(prior);
+    }).pipe(Effect.scoped),
+  ));
+
+test.each(["inventory", "pin"] as const)(
+  "the %s must still match immediately before each challenge",
+  (source) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        for (const index of [0, 3]) {
+          using db = fresh();
+          const { run, inventory, pin, prove } = yield* setup(db);
+          // Preflight reads the registry once and the installation pin
+          // twice. Change only the selected pre-challenge read.
+          const preflight = source === "inventory" ? 1 : 2;
+          let reads = 0;
+          let attempts = 0;
+          const changed = () => ++reads === preflight + index + 1;
+          const different = {
+            ...inventory,
+            builder: { ...inventory.builder, credential: "d".repeat(32) },
+          };
+          yield* refused(
+            run(
+              {
+                current: () =>
+                  source === "inventory" && changed() ? different : inventory,
+                challenge: (role, id) => {
+                  attempts++;
+                  return prove(role, id);
+                },
+              },
+              {
+                current: () =>
+                  source === "pin" && changed()
+                    ? { ...pin, epoch: pin.epoch + 1 }
+                    : pin,
+              },
+            ),
+          );
+          expect(reads).toBeGreaterThan(preflight + index);
+          expect(attempts).toBeLessThan(4);
+        }
+      }).pipe(Effect.scoped),
+    ),
+);

@@ -5,6 +5,7 @@ import { decodeJwt } from "jose";
 
 import { Policy, Principal } from "./access.ts";
 import {
+  InvitationWatermark,
   OwnerControl,
   OwnerRecord,
   verifiedFirstOwner,
@@ -50,13 +51,18 @@ const required: Record<Role, (typeof RoleAccess.Type.operations)[0]> = {
 };
 export const InstallationIdentities = Schema.Struct({
   pin: VerificationPin,
+  greatestSecond: InvitationWatermark,
   provisioner: Schema.Struct({
     ...Identity.fields,
     holders: Schema.Tuple([Schema.Literal("provisioner")]),
+    scopes: Schema.Tuple([]),
+    operations: Schema.Tuple([]),
   }),
   workload: Schema.Struct({
     ...Identity.fields,
     holders: Schema.Tuple([Schema.Literal("workload")]),
+    scopes: Schema.Tuple([]),
+    operations: Schema.Tuple([]),
   }),
   builder: RoleAccess,
   runner: RoleAccess,
@@ -136,7 +142,36 @@ const sameRegistry = Schema.toEquivalence(InstallationIdentities);
 const sameOwner = Schema.toEquivalence(OwnerRecord);
 const sameAccess = Schema.toEquivalence(RoleAccess);
 
-export const verifyInstallationRoles = Effect.gen(function* () {
+// Include the readings inside both installation probes and Access checks.
+// All concurrent challenges share this request's ordered observations.
+function orderedClock(source: Clock.Clock): Clock.Clock {
+  let latest: typeof time.Type | undefined;
+  let previous: bigint | undefined;
+  function wall(value: number) {
+    const now = time.make(value);
+    if (latest !== undefined && now < latest) throw unavailable();
+    latest = now;
+    return now;
+  }
+  function monotonic(now: bigint) {
+    if (typeof now !== "bigint" || (previous !== undefined && now < previous))
+      throw unavailable();
+    previous = now;
+    return now;
+  }
+  return {
+    currentTimeMillis: Effect.map(source.currentTimeMillis, wall),
+    currentTimeMillisUnsafe: () => wall(source.currentTimeMillisUnsafe()),
+    currentTimeNanos: source.currentTimeNanos,
+    currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+    monotonicTimeNanos: Effect.map(source.monotonicTimeNanos, monotonic),
+    monotonicTimeNanosUnsafe: () =>
+      monotonic(source.monotonicTimeNanosUnsafe()),
+    sleep: (duration) => source.sleep(duration),
+  };
+}
+
+const checkRoles = Effect.gen(function* () {
   const clock = yield* Clock.Clock;
   const sample = () => time.make(clock.currentTimeMillisUnsafe());
   const entered = sample();
@@ -145,11 +180,15 @@ export const verifyInstallationRoles = Effect.gen(function* () {
   const verifier = yield* InstallationVerifier;
   const { verify } = yield* OwnerControl;
   const owner = yield* verifiedFirstOwner;
-  if (owner.state !== "claimed" || entered < owner.boundAt * 1000)
-    return yield* unavailable();
+  if (owner.state !== "claimed") return yield* unavailable();
   const { target, issuer, audience } = owner.reservation;
   const registry = Option.getOrUndefined(readRegistry(roles.current()));
-  if (!registry?.pin.platform) return yield* unavailable();
+  if (
+    !registry?.pin.platform ||
+    registry.greatestSecond < owner.boundAt ||
+    entered < registry.greatestSecond * 1000
+  )
+    return yield* unavailable();
   const { pin } = registry;
   const { platform } = registry.pin;
   const pinned = () =>
@@ -161,7 +200,6 @@ export const verifyInstallationRoles = Effect.gen(function* () {
       sameRegistry(registry, latest),
     ) && pinned();
   const valid = (now: typeof time.Type) =>
-    now >= entered &&
     now - entered < 30_000 &&
     Role.literals.every((role) => registry[role].expiresAt > now);
   const installed = verifyInstallation(target).pipe(
@@ -178,7 +216,7 @@ export const verifyInstallationRoles = Effect.gen(function* () {
     members: [],
     grants: [],
   });
-  const checks = yield* Effect.forEach(
+  const sessions = yield* Effect.forEach(
     Role.literals,
     (role) =>
       Effect.gen(function* () {
@@ -206,8 +244,8 @@ export const verifyInstallationRoles = Effect.gen(function* () {
         const checked = sample();
         if (
           !valid(checked) ||
-          checked < start ||
           claims.iat < Math.floor(start / 1000) ||
+          claims.exp - claims.iat > 30 ||
           claims.exp * 1000 > registry[role].expiresAt ||
           !actor.sessionActiveAt(checked) ||
           actor.principal !== registry[role].principal ||
@@ -217,7 +255,7 @@ export const verifyInstallationRoles = Effect.gen(function* () {
           !sameAccess(registry[role], claims.access)
         )
           return yield* unavailable();
-        return { checked, active: actor.sessionActiveAt };
+        return actor.sessionActiveAt;
       }),
     { concurrency: 4 },
   );
@@ -231,9 +269,8 @@ export const verifyInstallationRoles = Effect.gen(function* () {
   const elapsed = clock.monotonicTimeNanosUnsafe() - began;
   if (
     !valid(now) ||
-    elapsed < 0n ||
     elapsed >= 30_000_000_000n ||
-    checks.some((check) => now < check.checked || !check.active(now))
+    sessions.some((active) => !active(now))
   )
     return yield* unavailable();
   return InstallationRoleReport.make({
@@ -244,7 +281,11 @@ export const verifyInstallationRoles = Effect.gen(function* () {
     checkedAt: now,
     roles: Role.literals,
   });
-}).pipe(
+});
+
+export const verifyInstallationRoles = Effect.flatMap(Clock.Clock, (source) =>
+  Effect.provideService(checkRoles, Clock.Clock, orderedClock(source)),
+).pipe(
   Effect.timeoutOrElse({
     duration: "30 seconds",
     orElse: () => Effect.fail(unavailable()),
