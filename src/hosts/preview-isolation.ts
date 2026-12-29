@@ -118,7 +118,6 @@ function targets({
       route.generation === trial.retired.generation,
   );
   const origins = [
-    trial.context.issuer,
     trial.apiOrigin,
     trial.sibling.origin,
     siblingApi,
@@ -138,6 +137,10 @@ function targets({
     current.length !== 1 ||
     !current[0] ||
     new Set(origins).size !== origins.length ||
+    origins.some(
+      (value: string) =>
+        value === trial.context.issuer || value === trial.context.client.issuer,
+    ) ||
     new Set(ids.map((id) => id.toLowerCase())).size !== ids.length ||
     siblingAudience === trial.context.audience
   )

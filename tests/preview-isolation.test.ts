@@ -196,6 +196,7 @@ test("pin two independent destinations and one current Deployment for each", () 
     Effect.gen(function* () {
       yield* TestClock.setTime(audit.completedAt);
       for (const bad of [
+        { siblingApi: context.client.issuer },
         { siblingApi: context.issuer },
         { siblingDeployment: context.issuer },
         { siblingApi: retired.origin },
@@ -224,6 +225,19 @@ test("pin two independent destinations and one current Deployment for each", () 
         registration: {
           ...registration,
           siblingApi: "https://other.example.org",
+        },
+      });
+      yield* refuse("identity", trace, {
+        ...registration,
+        trial: { ...registration.trial, routes: [...routes].reverse() },
+      });
+      const alternate = routes.find((route) => route.kind === "alternate");
+      if (!alternate) return yield* Effect.die("Missing alternate");
+      yield* refuse("registration", trace, {
+        ...registration,
+        trial: {
+          ...registration.trial,
+          context: { ...context, issuer: alternate.origin },
         },
       });
       const changed = routes.map((route) =>
