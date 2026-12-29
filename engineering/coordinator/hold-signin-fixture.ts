@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { Clock, Effect, Schema } from "effect";
+import { Cause, Clock, Effect, Exit, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
@@ -83,7 +83,10 @@ export const ownerLockout = Effect.fnUntraced(function* (
       deployment: promotion.deployment,
     });
     const servedVersion = yield* version(provider.activeVersion());
-    expect((yield* Effect.exit(broken.observe))._tag).toBe("Failure");
+    const inactive = yield* Effect.exit(broken.observe);
+    if (!Exit.isFailure(inactive))
+      return yield* Effect.die("old runtime still active");
+    expect(Cause.squash(inactive.cause)).toBe("active deployment changed");
     const restored = yield* activeGateway(provider, retained);
     const stale = yield* restored.observe;
     expect(stale).toMatchObject({

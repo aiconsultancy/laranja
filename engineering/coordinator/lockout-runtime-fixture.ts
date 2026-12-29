@@ -47,6 +47,31 @@ export const executablePair = Effect.gen(function* () {
   return gatewayPair(retained, promoted);
 });
 
+// Keep the socket and the body on the same cancellation signal. The
+// loopback deadline uses real time even when the probe runs on a test clock.
+export function readGatewayResponse(
+  open: (signal: AbortSignal) => Promise<
+    Pick<Response, "arrayBuffer" | "status"> & {
+      readonly headers: Iterable<readonly [string, string]>;
+    }
+  >,
+  current: () => boolean,
+) {
+  return Effect.promise((cancel) => {
+    const signal = AbortSignal.any([cancel, AbortSignal.timeout(5000)]);
+    return open(signal).then((response) =>
+      response.arrayBuffer().then((bytes) => {
+        signal.throwIfAborted();
+        if (!current()) throw new Error("deployment changed during request");
+        return new Response(bytes, {
+          status: response.status,
+          headers: Object.fromEntries(response.headers),
+        });
+      }),
+    );
+  });
+}
+
 // Only the locally built synthetic provider exports can reach Workerd.
 // The deployment, not the probe, selects the module and its version binding.
 export const activeGateway = Effect.fnUntraced(function* (
@@ -59,6 +84,7 @@ export const activeGateway = Effect.fnUntraced(function* (
     bundle?.modules.length !== 1 ||
     !entry ||
     bundle.main_module !== entry.name ||
+    entry.content_type !== "application/javascript+module" ||
     bundle.id !== expected.version ||
     bundle.id !== provider.activeVersion()
   )
@@ -79,6 +105,8 @@ export const activeGateway = Effect.fnUntraced(function* (
     !declares("STORE", "r2_bucket")
   )
     return yield* Effect.die("missing gateway bindings");
+  // The identity and version requests use no coordinator binding. This
+  // harness cannot verify enforcement of the hold through that binding.
   const runtime = yield* Effect.acquireRelease(
     Effect.sync(
       () =>
@@ -126,22 +154,18 @@ export const activeGateway = Effect.fnUntraced(function* (
     listener.search = site.search;
     if (listener.hostname !== "127.0.0.1")
       return yield* Effect.die("expected loopback");
-    const result = yield* Effect.promise((signal) =>
-      miniflareFetch(listener, {
-        signal,
-        headers: {
-          [CoreHeaders.ORIGINAL_URL]: url,
-          ...(assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {}),
-        },
-        redirect: "manual",
-      }),
+    return yield* readGatewayResponse(
+      (signal) =>
+        miniflareFetch(listener, {
+          signal,
+          headers: {
+            [CoreHeaders.ORIGINAL_URL]: url,
+            ...(assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {}),
+          },
+          redirect: "manual",
+        }),
+      () => provider.activeBundle() === bundle,
     );
-    if (provider.activeBundle() !== bundle)
-      return yield* Effect.die("deployment changed during request");
-    return new Response(yield* Effect.promise(() => result.arrayBuffer()), {
-      status: result.status,
-      headers: Object.fromEntries(result.headers),
-    });
   });
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const dispatch = (url: string, signal: AbortSignal, assertion?: string) =>
