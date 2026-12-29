@@ -12,6 +12,7 @@ import { Target } from "./delivery.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { scope } from "./direct-folder-fixture.ts";
 import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
+import { Environment } from "./environment.ts";
 import { measureApplied } from "./observe.ts";
 import { namespace } from "./selected-fixture.ts";
 
@@ -73,12 +74,36 @@ test(
         yield* Schema.decodeEffect(Schema.fromJsonString(Target))(input),
       ).toEqual(first);
       const before = yield* inspect;
+      const records = new Map(
+        yield* Schema.decodeEffect(
+          Schema.Tuple([Schema.String, Schema.Unknown]).pipe(
+            Schema.Array,
+            Schema.fromJsonString,
+          ),
+        )(before),
+      );
+      const phase = yield* Schema.decodeUnknownEffect(
+        Environment.definition.state,
+      )(records.get("state"));
+      expect(phase).toMatchObject({
+        _tag: "executing",
+        ...first,
+      });
+      expect(records.get("count")).toBe(3);
+      expect(records.get("applied")).toEqual(first);
+      expect(records.has("pending")).toBe(false);
+      const appliedAt = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+        records.get("appliedAt"),
+      );
+      expect(appliedAt).toBeGreaterThan(0);
+      expect(appliedAt).toBeLessThanOrEqual(yield* Clock.currentTimeMillis);
       yield* runtime.restart;
       expect(yield* inspect).toBe(before);
       // Do not open the general host to direct commands or other reads.
       for (const route of [
         "/",
         "/_status",
+        "/_observation",
         "/_environment",
         "/_serving?rev=1",
         "/_recovery",
@@ -92,6 +117,12 @@ test(
         expect(response.status).toBe(404);
       }
       const store = yield* runtime.bucket;
+      expect(
+        (yield* runtime.request(
+          scope,
+          new Request("https://coordinator.invalid/_serving"),
+        )).status,
+      ).toBe(405);
       const files = yield* Effect.promise(() => store.list());
       const file = files.objects.find((obj) =>
         obj.key.endsWith("/assets/" + target.plan.release),
@@ -152,6 +183,10 @@ test(
       for (const url of [origin + "/", origin + "/styles.css"])
         expect((yield* fetchSite(url)).status).toBe(200);
       expect(yield* inspect).toBe(before);
+      const control = yield* runtime.control;
+      expect(
+        yield* Effect.promise(() => control.head(scope + "/observation")),
+      ).toBeNull();
     }),
   ),
   60000,
