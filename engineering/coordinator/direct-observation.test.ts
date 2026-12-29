@@ -190,6 +190,14 @@ test.each([
               direct: { tests: "Not run" },
             });
             expect(result.history[0]?.result).toBe("failed");
+            expect(result.blockers).toContain(
+              "The independent check failed. Investigate before recovery.",
+            );
+            expect(
+              result.blockers.includes(
+                "The observation expired. Check the service independently.",
+              ),
+            ).toBe(health === "unknown");
           });
           yield* check("unhealthy");
           yield* command("late", String(observedAt + 29999));
@@ -226,6 +234,12 @@ test.each([
               path,
             )).status,
           ).toBe(409);
+          const bucket = yield* runtime.bucket;
+          yield* Effect.promise(() => bucket.delete(manifestKey(first)));
+          expect((yield* view).status).toBe(503);
+          yield* command("late-return", String(observedAt + 60000));
+          expect((yield* view).status).toBe(403);
+          yield* command("late-return", String(observedAt + 30001));
           yield* command("freeze");
           expect((yield* send(fresh, body, path)).status).toBe(403);
           expect((yield* view).status).toBe(403);

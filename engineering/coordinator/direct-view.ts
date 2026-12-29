@@ -80,90 +80,95 @@ export const directView = Effect.fn("coordinator.directView")(function* (
     !active(rules, reader.principal, verifiedAt)
   )
     return deny();
-  const original = yield* directRequest(folder, operation);
-  if (
-    original.generation !== 0 ||
-    !sameTarget({ ...target, generation: original.generation }, original)
-  )
-    return unavailable();
-  yield* checkWriter(kv, bindings, request, scope);
-  if (!(yield* confirmed(bindings, target).pipe(Effect.mapError(unavailable))))
-    return unavailable();
+  const result = yield* Effect.gen(function* () {
+    const original = yield* directRequest(folder, operation);
+    if (
+      original.generation !== 0 ||
+      !sameTarget({ ...target, generation: original.generation }, original)
+    )
+      return unavailable();
+    yield* checkWriter(kv, bindings, request, scope);
+    if (
+      !(yield* confirmed(bindings, target).pipe(Effect.mapError(unavailable)))
+    )
+      return unavailable();
 
-  const entry = decision(kv.get(journalKey("Observe", operation)));
-  if (Option.isNone(entry)) return unavailable();
-  const { input } = entry.value;
-  if (
-    input.action._tag !== "Observe" ||
-    input.actor !== rules.observer ||
-    !input.allowed ||
-    !input.action.fresh ||
-    !sameTarget(input, target)
-  )
-    return unavailable();
-  const state = directSnapshot(kv, folder, target, original, input, true);
-  const rows = records(kv, scope);
-  if (!state || !Array.isArray(rows)) return unavailable();
-  const { observedAt, healthy } = input.action;
-  if (observedAt === undefined || !plan.evidence || observedAt > started)
-    return unavailable();
-  const at = source.currentTimeMillisUnsafe();
-  if (
-    !window.validAt(reader.sessionActiveAt, at, at) ||
-    !active(rules, reader.principal, at)
-  )
-    return deny();
-  const view = yield* Schema.decodeEffect(EnvironmentView)(
-    {
-      scope,
-      generation,
-      direct: {
-        tests: folder.archive.view.tests,
-        serviceId: folder.binding.serviceId,
-        planId: plan.id,
+    const entry = decision(kv.get(journalKey("Observe", operation)));
+    if (Option.isNone(entry)) return unavailable();
+    const { input } = entry.value;
+    if (
+      input.action._tag !== "Observe" ||
+      input.actor !== rules.observer ||
+      !input.allowed ||
+      !input.action.fresh ||
+      !sameTarget(input, target)
+    )
+      return unavailable();
+    const state = directSnapshot(kv, folder, target, original, input, true);
+    const rows = records(kv, scope);
+    if (!state || !Array.isArray(rows)) return unavailable();
+    const { observedAt, healthy } = input.action;
+    if (observedAt === undefined || !plan.evidence || observedAt > started)
+      return unavailable();
+    const view = yield* Schema.decodeEffect(EnvironmentView)(
+      {
+        scope,
+        generation,
+        direct: {
+          tests: folder.archive.view.tests,
+          serviceId: folder.binding.serviceId,
+          planId: plan.id,
+        },
+        current: plan.release,
+        previous: null,
+        changeId: null,
+        candidate: null,
+        evidence: plan.evidence,
+        phase: state._tag,
+        observedAt,
+        health: healthy ? "healthy" : "unhealthy",
+        blockers: healthy
+          ? []
+          : ["The independent check failed. Investigate before recovery."],
+        actions: [],
+        history: rows
+          .reverse()
+          .map(({ operation, result, actor, generation }) => ({
+            operation,
+            result,
+            actor,
+            generation,
+          })),
       },
-      current: plan.release,
-      previous: null,
-      changeId: null,
-      candidate: null,
-      evidence: plan.evidence,
-      phase: state._tag,
-      observedAt,
-      health: healthy ? "healthy" : "unhealthy",
-      blockers: healthy
-        ? []
-        : ["The independent check failed. Investigate before recovery."],
-      actions: [],
-      history: rows
-        .reverse()
-        .map(({ operation, result, actor, generation }) => ({
-          operation,
-          result,
-          actor,
-          generation,
-        })),
-    },
-    strict,
-  ).pipe(Effect.mapError(unavailable));
-  // Prepare both representations before the last authority and time check.
-  // Expiry changes the health claim only, never the recorded observation.
-  const reply = (result: typeof EnvironmentView.Type) =>
-    Response.json(result, { headers: { "Cache-Control": "no-store" } });
-  const measured = reply(view);
-  const stale = reply({
-    ...view,
-    health: "unknown",
-    blockers: [
-      ...view.blockers,
-      "The observation expired. Check the service independently.",
-    ],
-  });
+      strict,
+    ).pipe(Effect.mapError(unavailable));
+    // Prepare both representations before the last authority and time check.
+    // Expiry changes the health claim only, never the recorded observation.
+    const reply = (result: typeof EnvironmentView.Type) =>
+      Response.json(result, { headers: { "Cache-Control": "no-store" } });
+    const measured = reply(view);
+    const stale = reply({
+      ...view,
+      health: "unknown",
+      blockers: [
+        ...view.blockers,
+        "The observation expired. Check the service independently.",
+      ],
+    });
+    return { observedAt, measured, stale };
+  }).pipe(Effect.orElseSucceed((error) => error));
+
+  // Failed backing reads disclose state too. Check the same grant and
+  // signed session at delivery regardless of the outcome.
   yield* beforeReturn;
   const returned = source.currentTimeMillisUnsafe();
   if (
-    !window.validAt(reader.sessionActiveAt, at, returned) ||
+    !window.validAt(reader.sessionActiveAt, verifiedAt, returned) ||
     !active(rules, reader.principal, returned)
   )
     return deny();
-  return returned - observedAt < observationWindowMs ? measured : stale;
+  if (result instanceof Response) return result;
+  return returned - result.observedAt < observationWindowMs
+    ? result.measured
+    : result.stale;
 });
