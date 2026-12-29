@@ -53,6 +53,14 @@ To override the defaults, supply the same head and root in `choices`. Use a lowe
 
 A missing test script requires an explicit approved test when policy requires testing. A detected test without an approved job, missing required smoke check, absent image or unresolved setup returns `review` with reasons and no sequence. Unconfigured optional checks appear as `skipped`. If an optional test is available but there is no test script or override, the reason is `optional-unselected`. Other service kinds need review. The library produces advice only. It never runs commands, reads reports, proves health, grants approval or changes traffic. The CLI still stops at discovery.
 
+### Check preview setup
+
+Run `bun test tests/managed-preview.test.ts` for the [offline advisory](../src/hosts/managed-preview.ts). Call `planManagedPreview(current, trustedCatalog, overrides?)` with the current `ManagedTestSetup` and an independent operator catalog. The host checks access, service ownership, the complete current candidate pin and catalog freshness together. Pin the catalog and any overrides to that installation, service, preview environment and exact candidate, including its project and source. Never take the catalog or origin from branch files.
+
+The catalog proposes one isolated HTTPS origin. Mark `domain` ready after verifying control and routing to this preview, and `tls` ready after confirming a valid certificate for the host. Pending, failed or unknown evidence, unresolved bindings and recipe issues all require review. The planner makes no network checks.
+
+List up to 32 required preview runtime variables with a default alias or `null` and up to 32 allowed aliases each. Use random public identifiers like `ref-` followed by 32 lowercase hexadecimal digits, independent of provider paths and secret values. An explicit choice replaces that variable’s default. A missing or unlisted alias returns `missing`, and a disabled alias returns `disabled`. Neither falls back to another reference. Only enabled selections expose an alias. Keep these bindings outside Vite, builds and tests. The advisory rejects `VITE_` names, never resolves secrets and cannot configure a preview, change the test fingerprint or grant access.
+
 ## Plan registered inputs across repositories
 
 Run `bun test tests/inputs.test.ts` for the [offline example](../tests/inputs.test.ts). The [planner](../src/preview-plan/internal/inputs.ts) takes a candidate pin and a complete list of contributions from trusted project configuration. A host must check availability, compare the pin with `currentCandidatePin`, check current grants, resolve authoritative refs and provide the complete immutable base and head trees for every source. This helper has no CLI binding yet.
