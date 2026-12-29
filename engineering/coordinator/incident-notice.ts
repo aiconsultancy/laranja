@@ -210,7 +210,7 @@ interface ReminderIngress {
   readonly listenerOrigin: string;
   readonly method: string;
   readonly target: string;
-  readonly headers: Headers;
+  readonly rawHeaders: readonly (readonly [string, string])[];
   readonly body: ReadableStream<Uint8Array> | null;
 }
 
@@ -234,12 +234,20 @@ export const incidentReminder = Effect.fn("incident.reminder")(function* (
   )
     return withheld();
   const request = yield* Effect.try({
-    try: () =>
-      new Request(endpoint.href, {
+    try: () => {
+      // Preserve field occurrences until duplicates have been ruled out.
+      // Even two identical assertions are ambiguous at a proxy boundary.
+      const fields = new Headers();
+      for (const [name, value] of source.rawHeaders) {
+        if (fields.has(name)) throw new Error("Repeated header");
+        fields.set(name, value);
+      }
+      return new Request(endpoint.href, {
         method,
-        headers: source.headers,
+        headers: fields,
         body: source.body,
-      }),
+      });
+    },
     catch: withheld,
   });
   const { headers } = request;

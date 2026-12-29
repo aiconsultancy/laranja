@@ -33,6 +33,7 @@ const browser = Effect.fnUntraced(function* (db: Database) {
       target = endpoint.pathname,
       method = "POST",
       headers = {},
+      repeat,
       current = () => inbox,
       time = clock,
       stream,
@@ -41,10 +42,11 @@ const browser = Effect.fnUntraced(function* (db: Database) {
       listenerOrigin?: string;
       target?: string;
       method?: string;
+      repeat?: string;
       headers?: Record<string, string | null>;
       current?: () => unknown;
       time?: Clock.Clock;
-      stream?: (fields: Headers) => ReadableStream<Uint8Array>;
+      stream?: (fields: [string, string][]) => ReadableStream<Uint8Array>;
     } = {},
   ) {
     const fields = new Headers({
@@ -59,6 +61,8 @@ const browser = Effect.fnUntraced(function* (db: Database) {
       if (value === null) fields.delete(name);
       else fields.set(name, value);
     }
+    const rawHeaders = Array.from(fields.entries());
+    if (repeat) rawHeaders.push([repeat, fields.get(repeat) ?? ""]);
     const response = yield* incidentReminder(
       configured,
       store,
@@ -69,8 +73,8 @@ const browser = Effect.fnUntraced(function* (db: Database) {
         listenerOrigin,
         method,
         target,
-        headers: fields,
-        body: stream ? stream(fields) : new Response(body).body,
+        rawHeaders,
+        body: stream ? stream(rawHeaders) : new Response(body).body,
       },
     ).pipe(Effect.provideService(Clock.Clock, time));
     expect(response.headers.get("Cache-Control")).toBe("no-store");
@@ -143,6 +147,15 @@ test("only the exact signed-in browser POST can acknowledge this private reminde
         { "Content-Length": String(ack.length + 1) },
       ])
         refused(yield* send(ack, { headers, current: unexpected }));
+      for (const repeat of [
+        "Cf-ACCESS-Jwt-Assertion",
+        "ORIGIN",
+        "Content-Length",
+        "Sec-Fetch-Site",
+        "Content-Type",
+        "X-Laranja-Command",
+      ])
+        refused(yield* send(ack, { repeat, current: unexpected }));
       for (const method of ["PUT", "post", "PoSt"])
         refused(yield* send(ack, { method, current: unexpected }));
       for (const target of [
@@ -263,14 +276,20 @@ test("streaming cannot replace a caller, wait indefinitely or carry expired auth
         yield* send(ack, {
           headers: { "Cf-Access-Jwt-Assertion": other },
           stream: (fields) =>
-            new ReadableStream({
-              pull(controller) {
-                fields.set("Cf-Access-Jwt-Assertion", humanToken);
-                changed = true;
-                controller.enqueue(new TextEncoder().encode(ack));
-                controller.close();
+            new ReadableStream(
+              {
+                pull(controller) {
+                  for (const pair of fields)
+                    if (pair[0].toLowerCase() === "cf-access-jwt-assertion") {
+                      pair[1] = humanToken;
+                      changed = true;
+                    }
+                  controller.enqueue(new TextEncoder().encode(ack));
+                  controller.close();
+                },
               },
-            }),
+              { highWaterMark: 0 },
+            ),
         }),
       );
       expect(changed).toBe(true);
