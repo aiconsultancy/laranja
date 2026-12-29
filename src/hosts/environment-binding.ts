@@ -86,6 +86,9 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
           const source = result.body;
           if (!source) return yield* Effect.fail(unavailable());
           const text = yield* Stream.fromReadableStream({
+            // Release the reader first. The outer finalizer aborts the
+            // request before waiting for a producer that may need that signal.
+            releaseLockOnEnd: true,
             evaluate: () => source,
             onError: unavailable,
           }).pipe(Stream.decodeText(), Stream.mkString);
@@ -99,8 +102,7 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
           if (exit._tag === "Success") return;
           controller.abort();
           const result = await response.catch(() => undefined);
-          if (result && !result.bodyUsed)
-            await result.body?.cancel().catch(() => undefined);
+          await result?.body?.cancel().catch(() => undefined);
         }),
     );
   });

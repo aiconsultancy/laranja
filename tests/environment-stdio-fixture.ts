@@ -101,8 +101,9 @@ const rehearsal = Effect.gen(function* () {
                     controller.enqueue(new TextEncoder().encode("{"));
                   },
                   async cancel() {
+                    const stopped = request.signal.aborted;
                     await Bun.sleep(10);
-                    cancelled = true;
+                    cancelled = stopped;
                   },
                 }),
                 { status: mode === "stall-body" ? 200 : 409 },
@@ -190,14 +191,34 @@ const rehearsal = Effect.gen(function* () {
     monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe() + elapsed,
     sleep: (d) =>
       clock.sleep(
-        (mode?.startsWith("stall") || mode === "no-reader") &&
+        (mode?.startsWith("stall") ||
+          mode === "no-reader" ||
+          mode === "slow-discard") &&
           Duration.toMillis(d) === 10000
           ? Duration.millis(350)
           : d,
       ),
   };
-  const post: typeof EnvironmentStdio.Service.post = (body) =>
-    handle(new Request(uri, { method: "POST", headers, body }), environment);
+  const post: typeof EnvironmentStdio.Service.post = (body) => {
+    if (mode === "slow-discard" && deliveries === 1)
+      return Effect.succeed(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async cancel() {
+              await Bun.sleep(480);
+              cancelled = true;
+            },
+          }),
+          { status: 503 },
+        ),
+      );
+    if (mode === "slow-discard" && deliveries === 2 && !cancelled)
+      return Effect.fail(failed());
+    return handle(
+      new Request(uri, { method: "POST", headers, body }),
+      environment,
+    );
+  };
   // The authenticated reader lives here. Transfer a complete frame to its
   // pending read, with no intervening IO, queue or partial writes. Only
   // the test harness sees the synthetic transcript on process stdout.

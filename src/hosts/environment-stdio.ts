@@ -267,7 +267,10 @@ const exchange = Effect.fnUntraced(function* (
     if (refused) revoke();
     const { body } = response;
     if (body)
-      yield* Effect.tryPromise({ try: () => body.cancel(), catch: failed });
+      yield* Effect.tryPromise({
+        try: () => body.cancel(),
+        catch: failed,
+      }).pipe(Effect.uninterruptible);
     return refused ? denied : unavailable;
   }
   const reply = yield* gatewayReply(response, requestId);
