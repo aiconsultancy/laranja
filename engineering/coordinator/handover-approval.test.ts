@@ -637,15 +637,22 @@ test(
   30_000,
 );
 
-test.each([
+const expiryCases = [
   operator,
   requester,
   approver,
   "operator session",
   "approver session",
-])(
-  "Activate refuses expiry at the SQLite boundary (%s)",
-  (expires) =>
+].flatMap(
+  (who) =>
+    [
+      [who, pause],
+      [who, activate],
+    ] as const,
+);
+test.each(expiryCases)(
+  "expiry of %s before the first write blocks %o",
+  (expires, step) =>
     drill((site, host, keys) =>
       Effect.gen(function* () {
         const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 60;
@@ -657,8 +664,8 @@ test.each([
           ),
         });
         yield* site.importPilot;
-        yield* site.run(pause, site.paused);
-        const order = yield* site.stage(activate);
+        if (step === activate) yield* site.run(pause, site.paused);
+        const order = yield* site.stage(step);
         const signed = Effect.fnUntraced(function* (
           who: string,
           path: string,
@@ -729,13 +736,17 @@ test(
           yield* site.put(scope + "/fixture-time", { phase: "commit", at });
           expect((yield* site.submit(operator, pin)).status).toBe(403);
           yield* host.restart;
-          const after = yield* site.snapshot;
-          expect(after.storage).toEqual(before.storage);
+          expect(yield* site.snapshot).toEqual(before);
           if (step === pause) {
+            // A second expiry can occur after R2 accepted the fence.
+            yield* site.put(scope + "/fixture-time", { phase: "second", at });
+            expect((yield* site.submit(operator, pin)).status).toBe(403);
+            yield* host.restart;
+            expect((yield* site.snapshot).storage).toEqual(before.storage);
             expect((yield* site.readRelease).text).toBe(
               yield* encodeFence(site.firstVersion, site.first),
             );
-          } else expect(after).toEqual(before);
+          }
           if (step === restorePaused) {
             yield* site.put(scope + "/fixture-time", { phase: "second", at });
             expect((yield* site.submit(operator, pin)).status).toBe(403);

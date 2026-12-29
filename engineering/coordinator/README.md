@@ -176,7 +176,7 @@ The [identity adapter](identity.ts) uses the gateway’s Access verifier and iss
 
 Accepted commands record actor, optional delegation, assertion expiry and policy version. Tokens stay out of storage. History distinguishes actor and delegator. A retry needs current authority and the same actor and delegation to read a receipt. It cannot renew approval. Replacing the policy, even with identical contents, invalidates pending promotion approvals. A currently authorised runner may still read back a completed switch without writing again.
 
-Before each desired write, Deliver checks that the provider still serves the recorded predecessor, including the empty origin for a first deployment. An unexplained switch stops delivery without manufacturing matching desired evidence. Before an ordinary Deliver writes desired state or dispatches, it checks ownership again after reading proof. After provider readback, the host rechecks writer ownership between policy version checks. At the SQLite acknowledgement it samples time again and checks the signed session and current grant. A refusal leaves the pending switch intact. A fresh authorised retry can confirm the exact desired pointer, manifest and serving target without the original archive. Reconcile retains its independent Admin path. A replacement rollback operator still needs a current nomination and the original operator must remain ineligible.
+Before each desired write, Deliver checks that the provider still serves the recorded predecessor, including the empty origin for a first deployment. An unexplained switch seen at that check stops delivery. Hold the external provider fence through proof verification and the write. A switch after the check can otherwise leave desired evidence for an unacknowledged target. Before an ordinary Deliver writes desired state or dispatches, it checks ownership again after reading proof. After provider readback, the host rechecks writer ownership between policy version checks. At the SQLite acknowledgement it samples time again and checks the signed session and current grant. A refusal leaves the pending switch intact. A fresh authorised retry can confirm the exact desired pointer, manifest and serving target without the original archive. Reconcile retains its independent Admin path. A replacement rollback operator still needs a current nomination and the original operator must remain ineligible.
 
 Before a new Start or Rollback, the host checks the applied record against the provider, desired pointer and current manifest. For a first Start the origin and pointer must be empty. The next manifest must be absent or match the exact execution bytes, including the operation ID. A conflict leaves a promotion cancellable and a rollback unreserved. The environment view checks the same records and the recovery archive before offering Rollback. An unavailable offer does not hide recorded history.
 
@@ -478,7 +478,9 @@ Every rollback to coordinator-promoted evidence needs the exact Request
 proof, including the verifier and base generation. An imported target
 can predate the journal. Its proof must agree with the staged release and
 predate every staging that used it. Import does not verify the pilot manifest’s plan ID against that digest.
-The reply does not verify the current serving target or R2 state.
+The reply does not verify the current serving target. For a confirmed
+Restore, inspection also compares the retained decision with R2 as
+described below.
 
 After a coordinator delivery, inspection needs `appliedAt` and the matching
 Observe once the operation settles. A pending observation stays readable.
@@ -559,7 +561,8 @@ coordinator samples time after the last external read and again inside
 SQLite. The signed session, grants and any required promotion proof must
 still be valid at that sample. Exact receipt retries remain read-only.
 Signed handover transitions also check the operator session, exact stored
-approval and all three grants inside SQLite. If Pause expires after the R2
+approval and all three grants inside SQLite. Pause checks them immediately
+before its conditional R2 write too. If Pause expires after the R2
 fence lands, keep it in place and resume with the approved order. Restore
 checks authority before recording a reopening attempt and again when
 confirming it in SQLite. An expiry after the pilot write can leave a
@@ -854,8 +857,11 @@ be compared. Inspection skips unused orders and cannot tell when an
 unrecorded policy change happened.
 
 Approval windows must allow the steps and attempts to run in order.
-An execution proves its own decision even when the separate approval row is
-missing. In that case the check uses the decision’s recorded expiry. A lost
+Every signed Import execution requires a matching approval, even after
+supersession. Renewal cannot replace a missing Import approval. Preserve
+both stores and reconcile independently. For other executed transitions,
+the execution can prove its decision even when the separate approval row
+is missing. The check then uses the decision’s recorded expiry. A lost
 renewal could have shortened the window. Reconcile any missing records with
 your independent copies before relying on the timing.
 
@@ -882,7 +888,12 @@ independently.
 
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the
-fence looks unchanged. Account for outstanding writes and check R2 separately.
+fence looks unchanged. Before returning a confirmed Restore, inspection
+requires the reopened pointer or a later pilot generation. A conflicting
+stamp on the original reopened bytes or a recorded fence matching the
+reopened R2 version blocks the receipt. An absent stamp or later release
+cannot independently verify the winner. Account for outstanding writes
+and check R2 separately.
 
 | Restore `reopening` | What SQLite recorded |
 | --- | --- |

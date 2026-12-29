@@ -431,6 +431,32 @@ test.each(["JWT", "grant", "policy", "health", "backup", "recurrence"])(
 );
 
 test(
+  "a missing superseded Import approval cannot be replaced after restart",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const first = yield* site.importPilot;
+        yield* activateSite(site, host);
+        expect(yield* site.stage(site.importOrder)).toBe(first);
+        const { storage } = yield* site.snapshot;
+        const saved = yield* decodeRecord(
+          storage["handover:execution:" + first],
+        );
+        const { [approvalKey(saved.digest)]: lost, ...damaged } = storage;
+        expect(lost).toEqual(saved);
+        yield* site.loadSnapshot(damaged);
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        expect((yield* site.approve(first)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.loadSnapshot(storage);
+        expect((yield* site.approve(first)).status).toBe(200);
+      }),
+    ),
+  30_000,
+);
+
+test(
   "an unused mismatched approval can be replaced without admitting the wrong order",
   () =>
     drill((site, host) =>

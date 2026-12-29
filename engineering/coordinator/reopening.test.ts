@@ -509,13 +509,13 @@ test.each(["lose-reopening", "late-reopening"])(
             history: attempts(uncertain),
           },
         };
-        const retry = Effect.fnUntraced(function* () {
-          yield* site.loadSnapshot(wrongWinner);
-          yield* host.restart;
-          expect((yield* submit(operator, pin)).status).toBe(409);
-          expect((yield* snapshot).storage).toEqual(wrongWinner);
-        });
-        yield* retry();
+        yield* site.loadSnapshot(wrongWinner);
+        yield* host.restart;
+        const denied = yield* site.readReceipt(operator, pin);
+        expect(denied.status).toBe(409);
+        expect(yield* Effect.promise(() => denied.text())).toBe("");
+        expect((yield* submit(operator, pin)).status).toBe(409);
+        expect((yield* snapshot).storage).toEqual(wrongWinner);
         yield* site.loadSnapshot(truncated);
         expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
         yield* site.loadSnapshot({

@@ -682,6 +682,13 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const superseded = result?._tag === "Superseded";
   const reopening =
     !superseded && instruction._tag === "Restore" ? result : undefined;
+  if (reopening?._tag === "Confirmed") {
+    // Match the same R2 evidence as a Restore retry. Inspection never
+    // confirms a pending attempt or writes either store.
+    const pilot = yield* readPilot(bindings.STORE);
+    const found = yield* findReopening(kv, pilot, receipt.fence.pointer);
+    if (!found || (!found.unchanged && !found.published)) return conflict();
+  }
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.
   // Keep the independently checked later receipt available without claiming
@@ -851,10 +858,12 @@ export const migrate = Effect.fnUntraced(function* (
         latest.version !== source.version ||
         latest.etag !== source.etag ||
         pilot.version !== source.version ||
-        pilot.etag !== source.etag ||
-        !sameDecision(proposed, (yield* recheck).approval)
+        pilot.etag !== source.etag
       )
         return conflict();
+      const { approval, validNow } = yield* recheck;
+      if (!sameDecision(proposed, approval)) return conflict();
+      if (!validNow()) return deny();
       const saved = yield* Effect.tryPromise({
         try: () =>
           bindings.STORE.put(key, expectedMarker, {

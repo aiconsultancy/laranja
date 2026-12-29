@@ -12,6 +12,7 @@ import {
   drill,
   execution,
   pause,
+  publish,
   restore,
 } from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
@@ -45,7 +46,7 @@ const admit = (approval: Approval, approvedAt: number, expires: number) => {
 test(
   "a signed receipt needs a feasible sequence of approval windows, with independent support for each reopening stamp",
   () =>
-    drill((site) =>
+    drill((site, host) =>
       Effect.gen(function* () {
         const imported = yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
@@ -94,6 +95,10 @@ test(
           expect(yield* site.snapshot).toEqual(saved);
           return response;
         });
+        // The synthetic times contradict the original R2 stamp. Only after
+        // a later pilot release can we inspect these historical windows.
+        yield* read({}, 409);
+        yield* publish(site, host);
         const replaced = (decision: Approval) => ({
           ...decision,
           authority: {

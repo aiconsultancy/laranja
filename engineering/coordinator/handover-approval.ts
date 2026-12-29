@@ -927,7 +927,7 @@ function retainedDecisions(
         executed ||
         !last ||
         last.digest !== id ||
-        !validDecision(last, now) ||
+        !decisionWindow(kv, last, now, last) ||
         (order.instruction._tag === "Restore" && closing?.digest !== id)
       )
         return;
@@ -939,8 +939,8 @@ function retainedDecisions(
     }
     const value = kv.get(approvalKey(id));
     const latest = Option.getOrUndefined(decodeApproval(value));
-    // A missing or unreadable unused approval can be replaced. A record that has
-    // admitted a write must survive for independent reconciliation.
+    // Unused approvals can be replaced. The execution window above requires
+    // an independent approval for every signed Import, even after supersession.
     if (
       last &&
       value !== undefined &&
