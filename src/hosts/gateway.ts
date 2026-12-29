@@ -938,6 +938,11 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
   ) {
+    const handoff = yield* PipelineHandoff;
+    if (handoff && !handoff.accept(request)) {
+      yield* releaseUnread(request);
+      return error(403);
+    }
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");

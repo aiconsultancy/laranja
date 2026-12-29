@@ -73,6 +73,20 @@ const binding = Schema.decodeUnknownOption(PipelineBinding, strict);
 const sameBinding = Schema.toEquivalence(PipelineBinding);
 const samePin = Schema.toEquivalence(CandidatePin);
 const sameScope = Schema.toEquivalence(ChangeScope);
+export function consistentPipeline({
+  setup,
+  destination,
+  policy,
+}: typeof PipelineBinding.Type) {
+  return (
+    setup.installationId === destination.installationId &&
+    setup.serviceId === destination.serviceId &&
+    samePin(setup.registration.pin, destination.pin) &&
+    policy.changeScope !== undefined &&
+    sameScope(policy.changeScope, destination.pin.scope)
+  );
+}
+
 const denied = () => PlanError.make({ phase: "grant" });
 const unavailable = () => PlanError.make({ phase: "store" });
 
@@ -129,11 +143,7 @@ const readAttempt = Effect.fn("pipeline.read")(
       request.method !== "GET" ||
       request.body !== null ||
       (!page && request.url !== origin + "/pipeline") ||
-      setup.installationId !== destination.installationId ||
-      setup.serviceId !== destination.serviceId ||
-      !samePin(setup.registration.pin, pin) ||
-      !policy.changeScope ||
-      !sameScope(policy.changeScope, pin.scope)
+      !consistentPipeline(snapshot)
     )
       return yield* denied();
 

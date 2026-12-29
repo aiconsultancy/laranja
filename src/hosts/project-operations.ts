@@ -199,7 +199,15 @@ function operation<const N extends string, I, E, O, F>(
 // A CLI invocation can receive the final grant check for its own
 // response. Ordinary gateway requests have no local output sink.
 export const PipelineHandoff = Context.Reference<
-  ((response: Response, current: () => boolean) => void) | undefined
+  | {
+      accept: (request: Request) => boolean;
+      retain: (
+        request: Request,
+        response: Response,
+        current: () => boolean,
+      ) => void;
+    }
+  | undefined
 >("laranja/hosts/PipelineHandoff", { defaultValue: () => undefined });
 const PipelineQuery = Schema.Record(Schema.String, Schema.Never);
 const sameScope = Schema.toEquivalence(ManagedTestHistory.fields.scope);

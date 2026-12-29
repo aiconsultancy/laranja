@@ -120,13 +120,12 @@ export function withPipeline(
   const unchanged = () => {
     if (refused || !verification) return false;
     try {
-      const bound =
-        !request.signal.aborted &&
-        policy === currentPolicy() &&
-        assertion === request.headers.get("Cf-Access-Jwt-Assertion");
       const now = verification.clock.currentTimeMillisUnsafe();
       refused =
-        !bound || !verification.validAt(base.actor.sessionActiveAt, now, now);
+        !verification.validAt(base.actor.sessionActiveAt, now, now) ||
+        policy !== currentPolicy() ||
+        assertion !== request.headers.get("Cf-Access-Jwt-Assertion") ||
+        request.signal.aborted;
     } catch {
       refused = true;
     }
@@ -180,7 +179,7 @@ export function withPipeline(
         response.status === 200 &&
         new URL(request.url).pathname === "/p/project"
       )
-        retainHistoryCheck?.(response, current);
+        retainHistoryCheck?.retain(request, response, current);
       return response;
     } catch {
       return error(403);

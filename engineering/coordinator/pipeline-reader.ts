@@ -9,6 +9,7 @@ import { ChangeScope } from "../../src/preview-plan/index.ts";
 import {
   PipelineBinding,
   checkedPipeline,
+  consistentPipeline,
   sessionPermits,
 } from "./managed-pipeline.ts";
 
@@ -42,7 +43,7 @@ export function pipelineReader(
       return;
     const scope = actor.changeScope;
     const saved = binding(host.current());
-    if (Option.isNone(saved)) return;
+    if (Option.isNone(saved) || !consistentPipeline(saved.value)) return;
     const { destination, policy: expected } = saved.value;
     if (
       destination.origin !== endpoint ||

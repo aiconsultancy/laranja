@@ -161,18 +161,48 @@ const readPipeline = Effect.fnUntraced(function* (
       (input) =>
         Effect.suspend(() => {
           if (!inTime()) return Effect.fail(denied());
+          const url = input.url;
+          const assertion = input.headers.get("Cf-Access-Jwt-Assertion");
+          if (
+            !assertion ||
+            input.method !== "POST" ||
+            url !== new URL(url).origin + "/p/project"
+          )
+            return Effect.fail(denied());
+          let accepted = false;
+          let refused = false;
+          const bound = (candidate: Request) => {
+            refused ||=
+              candidate !== input ||
+              input.url !== url ||
+              input.headers.get("Cf-Access-Jwt-Assertion") !== assertion ||
+              input.signal.aborted;
+            return !refused;
+          };
           const post = operator.pipeline.post(input);
-          return inTime() ? post : Effect.fail(denied());
+          if (!inTime() || !bound(input)) return Effect.fail(denied());
+          return post.pipe(
+            Effect.provideService(PipelineHandoff, {
+              accept(candidate) {
+                refused ||= accepted;
+                accepted = true;
+                return bound(candidate);
+              },
+              retain(candidate, response, current) {
+                refused ||= !accepted || captured !== undefined;
+                if (bound(candidate))
+                  captured = {
+                    response,
+                    current: () => current() && bound(candidate),
+                  };
+              },
+            }),
+          );
         }),
       releaseUnread,
     );
     return Effect.raceFirst(expiry, request);
-  }).pipe(
-    Effect.catchDefect(() => Effect.fail(denied())),
-    Effect.provideService(PipelineHandoff, (response, current) => {
-      captured = { response, current };
-    }),
-  );
+  }).pipe(Effect.catchDefect(() => Effect.fail(denied())));
   if (reply.status !== 200) return yield* denied();
   if (!captured || captured.response !== reply) return yield* denied();
   const { current } = captured;

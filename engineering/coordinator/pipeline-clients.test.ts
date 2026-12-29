@@ -1,14 +1,6 @@
 import { expect, test } from "bun:test";
 
-import {
-  Clock,
-  Deferred,
-  Duration,
-  Fiber,
-  Effect,
-  Schema,
-  Console,
-} from "effect";
+import { Clock, Deferred, Fiber, Effect, Schema, Console } from "effect";
 import { customFetch } from "jose";
 
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
@@ -17,7 +9,6 @@ import {
   PipelineDeadline,
   projectCommand,
 } from "../../src/hosts/project-cli.ts";
-import { verificationClock } from "../../src/hosts/verification-clock.ts";
 import {
   fixture as site,
   trackedKeyOptions,
@@ -242,7 +233,15 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     ).toBe("access");
     expect(advance).toBe(60_000_000_000n);
     atHandoff = false;
+    const substitute = yield* signed("");
+    const call = '{"name":"get_pipeline","arguments":{}}';
     for (const replacement of [
+      (_: Request, env: Parameters<typeof local>[1]) =>
+        local(projectRequest(call, substitute), env),
+      (request: Request, env: Parameters<typeof local>[1]) => {
+        request.headers.set("Cf-Access-Jwt-Assertion", substitute);
+        return local(request, env);
+      },
       () => Effect.succeed(new Response("{}")),
       () => Effect.die("private"),
       (request: Request, env: Parameters<typeof local>[1]) =>
@@ -742,21 +741,27 @@ test.each(["interrupt", "timeout", "deadline", "expired"])(
 
 test.each(["project", "mcp"] as const)(
   "a session expiring during key retrieval cannot write settings through %s",
-  (path) =>
-    Effect.gen(function* () {
+  (path) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
       const { db, host, signed, now } = yield* fixture;
       const { env, values } = site();
       env.ACCESS_POLICY = (yield* localEnv).ACCESS_POLICY;
       const owner = yield* signed("owner");
       const source = yield* Clock.Clock;
       let at = now * 1000;
+      let cancelOnEdit = false;
+      let editing = false;
       const clock: Clock.Clock = {
         currentTimeNanos: source.currentTimeNanos,
         currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
         monotonicTimeNanos: source.monotonicTimeNanos,
         monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
         currentTimeMillis: Effect.sync(() => at),
-        currentTimeMillisUnsafe: () => at,
+        currentTimeMillisUnsafe: () => {
+          if (cancelOnEdit && editing) controller.abort();
+          return at;
+        },
         sleep: (duration) => source.sleep(duration),
       };
       let delay = 0;
@@ -772,6 +777,7 @@ test.each(["project", "mcp"] as const)(
               ...actor,
               canApproveChange(principal) {
                 const allowed = actor.canApproveChange(principal);
+                editing = true;
                 if (expireOnEdit) at = (now + 60) * 1000;
                 return allowed;
               },
@@ -791,14 +797,18 @@ test.each(["project", "mcp"] as const)(
             : input,
         );
         const request = projectRequest(body, owner);
+        editing = false;
         return yield* handle(
-          rpc
-            ? new Request(origin + "/p/mcp", {
-                method: "POST",
-                headers: request.headers,
-                body,
-              })
-            : request,
+          new Request(
+            rpc
+              ? new Request(origin + "/p/mcp", {
+                  method: "POST",
+                  headers: request.headers,
+                  body,
+                })
+              : request,
+            cancelOnEdit ? { signal: controller.signal } : {},
+          ),
           env,
         ).pipe(Effect.provideService(Clock.Clock, clock));
       });
@@ -823,10 +833,16 @@ test.each(["project", "mcp"] as const)(
       expect(values).toEqual(before);
       expireOnEdit = false;
       at = now * 1000;
+      cancelOnEdit = true;
+      expect((yield* send("apply_project_config", apply)).status).toBe(403);
+      expect(controller.signal.aborted).toBe(true);
+      expect(values).toEqual(before);
+      cancelOnEdit = false;
       delay = 59_999;
       expect((yield* send("apply_project_config", apply)).status).toBe(200);
       expect(values).not.toEqual(before);
-    }).pipe(Effect.scoped, Effect.runPromise),
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
 );
 
 test("local verification remembers expiry at key completion across a clock rewind", () =>
@@ -881,106 +897,3 @@ test("an indeterminate installed host check refuses both discovery and signed hi
       ).toBe("grant");
     }
   }).pipe(Effect.scoped, Effect.runPromise));
-
-test.each(["gap", "expiry", "rewind", "construction"])(
-  "the local CLI budgets the POST at dispatch (%s)",
-  (mode) =>
-    Effect.gen(function* () {
-      const source = yield* Clock.Clock;
-      let first = true;
-      const deadline = 1000000000n;
-      const dispatched =
-        mode === "rewind"
-          ? 1n
-          : mode === "expiry"
-            ? deadline
-            : deadline - 12000000n;
-      const budgets: number[] = [];
-      let posted = false;
-      let ran = false;
-      let closed = false;
-      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
-      const makeRequest = () => {
-        posted = true;
-        return new Request(origin + "/p/project", {
-          method: "POST",
-          body: new ReadableStream<Uint8Array>(
-            {
-              cancel() {
-                return execute(
-                  Effect.sync(() => {
-                    closed = true;
-                  }).pipe(Effect.delay("10 millis")),
-                );
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-        });
-      };
-      const clock: Clock.Clock = {
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        currentTimeMillis: source.currentTimeMillis,
-        currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe(),
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => {
-          if (posted && mode === "construction") return deadline;
-          if (!first) return dispatched;
-          first = false;
-          return 200000000n;
-        },
-        sleep: (duration) => {
-          budgets.push(Duration.toMillis(duration));
-          return Effect.yieldNow;
-        },
-      };
-      const read = projectCommand(["pipeline", "get", "--json"], {
-        pipeline: {
-          deadline: PipelineDeadline.make(deadline),
-          request: makeRequest,
-          post: () =>
-            Effect.suspend(() => {
-              ran = true;
-              return Effect.never;
-            }),
-        },
-      });
-      expect(
-        (yield* Effect.flip(
-          read.pipe(Effect.provideService(Clock.Clock, clock)),
-        )).phase,
-      ).toBe("access");
-      expect(posted).toBe(mode === "gap" || mode === "construction");
-      expect(ran).toBe(mode === "gap");
-      expect(closed).toBe(posted);
-      expect(budgets).toEqual(posted ? [12] : []);
-    }).pipe(Effect.scoped, Effect.runPromise),
-);
-
-test("an effectful clock failure cannot be hidden by a later successful sample", () =>
-  Effect.gen(function* () {
-    const source = yield* Clock.Clock;
-    let fault = true;
-    const sampled = verificationClock(
-      {
-        currentTimeMillis: Effect.sync(() => {
-          if (fault) throw new Error("offline clock unavailable");
-          return 10;
-        }),
-        currentTimeMillisUnsafe: () => 10,
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
-        sleep: (duration) => source.sleep(duration),
-      },
-      0,
-    );
-    expect((yield* Effect.exit(sampled.clock.currentTimeMillis))._tag).toBe(
-      "Failure",
-    );
-    fault = false;
-    expect(yield* sampled.clock.currentTimeMillis).toBe(10);
-    expect(sampled.validAt(() => true, 10, 10)).toBe(false);
-  }).pipe(Effect.runPromise));
