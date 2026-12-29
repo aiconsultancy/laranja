@@ -45,7 +45,7 @@ const withheld = () =>
 
 // Offline pull delivery. Re-resolve the assignment at the transaction
 // boundary. Return no raw sample, verifier identity, history or action.
-const withNotice = Effect.fnUntraced(function* <A>(
+export const withNotice = Effect.fnUntraced(function* <A>(
   storage: Storage,
   owner: typeof Scope.Type,
   current: () => unknown,

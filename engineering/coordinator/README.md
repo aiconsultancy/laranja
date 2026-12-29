@@ -65,6 +65,14 @@ Send a same-origin POST with `Origin`, `Sec-Fetch-Site: same-origin`, `X-Laranja
 
 Access authenticates the principal and leaves the request body unsigned. The assigned recipient may be a human or service. Browser headers alone establish neither identity nor authority. Before hosting, protect the browser origin, isolate the trusted Access ingress and preserve the original headers and bytes through admission. Dispose of unread bodies. Stream cancellation may stall. Enforce an independent transport deadline, interrupt the outstanding operation on expiry and redact unexpected faults at the outer host boundary with an empty, uncached response. This exercise registers no route and covers no outbound sender, retry scheduler or escalation.
 
+### Escalate a missed recovery approval offline
+
+Run `bun test ./incident-escalation.test.ts` here. The trusted operator retains the original consent request, incident, team, primary deadline and nominated backup with a separate deadline. Once the primary deadline passes, the operator must stage exact consent naming that backup for the same held order. A missed deadline alone leaves the original request in place. Keep the backup window inside the original order and operator session.
+
+The [private reminder](incident-escalation.ts) checks the authenticated incident, applied target and time, hold, policy version and staged control bytes. It rechecks the nomination, current operator and backup grants, and absence of a decision at delivery. The backup must be a different human from the operator and primary approver, with production Admin access through the nominated team. Group repeated polls by the reminder ID. Acknowledging the ordinary incident leaves the approval pending. Always use the independent approval channel for the decision.
+
+This rehearsal uses synthetic held records and signed observer and recipient assertions. The host must supply trustworthy staging times, an immutable original nomination and a consistent view of the current controls under the operator fence. Withdraw the assignment on cancellation. Neither a reminder nor its deadline grants authority. There is no route, external sender or recovery write.
+
 ### Retry a service delivery offline
 
 Run `bun test ./incident-transport.test.ts`. A configured destination service presents an Access-signed bearer assertion with a POST to request one delivery attempt. This fixture verifies the assertion only. Each attempt requires the same private inbox assignment, current grants, session and eligible observer as the historical read. The in-memory destination groups offers by the existing delivery ID. The offer contains only that ID, the incident ID, release and operation scope. It stays the same as measurements accumulate.
