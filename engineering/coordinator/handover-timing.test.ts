@@ -341,6 +341,18 @@ test(
           ),
         );
         expect(decisions["count"]).toBe(2);
+        yield* inspect(
+          site,
+          active,
+          {
+            ...storage,
+            count: 1,
+            "order:1": storage["order:2"],
+            "order:2": undefined,
+          },
+          409,
+        );
+        yield* inspect(site, active, storage, 200);
 
         // Graft only the accepted rows and index into each real snapshot.
         yield* site.pinReceipt(pause, applied);
@@ -396,6 +408,8 @@ test(
         const refused = (patch: Record<string, unknown>) =>
           inspect(site, restored, { ...storage, ...patch }, 409);
         yield* inspect(site, restored, storage, 200);
+        yield* refused({ count: 2, "order:2": cancel, "order:3": undefined });
+        yield* refused({ "order:1": "Approve:" + op, "order:2": request });
         for (const key of [request, "Approve:" + op, cancel]) {
           const row = yield* decode(storage[key]);
           yield* refused({

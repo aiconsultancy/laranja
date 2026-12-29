@@ -402,18 +402,21 @@ an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
 It checks whether the retained releases fit the number of completed switches
 and the generations in the retained rollback proofs. It reads admission rows
-by operation and compares the last indexed decision to the current phase.
+by operation, checks the positions of the last operation’s decisions and
+compares the final decision to the current phase.
 If that decision is Cancel, the signed Request, any retained approval and
 the Admin cancellation must fit between Activate and any Restore. The
 Admin may have cancelled under a replacement policy. Inspection does not
-audit older index positions, reconstruct older releases or check archived bytes.
+audit earlier operations’ index positions, reconstruct older releases or check archived bytes.
 
 Use fresh coordinator operation IDs. A provider can reserve every operation
 label staged by Import, even though a static origin compares generations.
 If the latest coordinator acknowledgement reuses the source label or any
 retained staging label, inspection returns an empty 409. Keep writes paused
 and verify the actual provider history independently. A later 200 after
-another release cannot resolve the earlier ambiguity.
+another release cannot resolve the earlier ambiguity. If Restore leaves that
+acknowledgement in place, the conflict persists. Check proposed labels before
+Activate. During an operator recovery hold even receipt reads return 409.
 
 A rules version identifies one write to the scoped policy. The approvals
 and renewals for executed or attempted orders, retained release decisions

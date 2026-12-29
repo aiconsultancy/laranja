@@ -18,7 +18,14 @@ import {
   unobserved,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Generation, inFlight, ReleaseId, Scope } from "./environment.ts";
+import {
+  type Change,
+  Generation,
+  inFlight,
+  isRollback,
+  ReleaseId,
+  Scope,
+} from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
@@ -258,9 +265,55 @@ function matchesImport(
   return found || !imports.length ? pointers.values() : undefined;
 }
 
-// The last domain decision and the environment snapshot commit together.
-// Read one indexed decision, including Rollback which shares the admission
-// namespace with cancellable Requests. Older positions are not reconstructed.
+// A reservation excludes competing operations. The latest operation's
+// decisions must therefore occupy consecutive positions at the journal tail.
+// Earlier completed switches each needed at least admission and observation.
+function indexedTail(
+  kv: Pick<SyncKvStorage, "get">,
+  input: Change,
+  count: number,
+  switches: number,
+  applied: typeof Target.Type,
+) {
+  const { action, operation, plan } = input;
+  const tag = action._tag;
+  const tail: Change["action"]["_tag"][] = ["Request"];
+  if (tag === "Cancel") {
+    if (kv.get(journalKey("Approve", operation)) !== undefined)
+      tail.push("Approve");
+    tail.push("Cancel");
+  } else if (tag === "Rollback" || (tag === "Observe" && isRollback(plan))) {
+    tail[0] = "Rollback";
+    if (tag === "Observe") tail.push(tag);
+  } else if (tag !== "Request") {
+    tail.push("Approve");
+    if (tag !== "Approve") tail.push("Start");
+    if (tag === "Observe") tail.push(tag);
+  }
+  const advanced = tag === "Start" || tag === "Rollback" || tag === "Observe";
+  const earlier = switches - (advanced ? 1 : 0);
+  // A known earlier promotion also required Approve and Start.
+  const priorPromotion =
+    earlier > 0 &&
+    !isRollback(applied.plan) &&
+    (advanced
+      ? applied.generation === input.generation && tag !== "Observe"
+      : true);
+  const remaining = count - tail.length;
+  const extra = remaining - (earlier * 2 + (priorPromotion ? 2 : 0));
+  // Completing a promotion instead of a rollback costs two extra rows.
+  // Any prior cancellation consumes two or three. One spare row is impossible.
+  return (
+    earlier >= 0 &&
+    extra >= 0 &&
+    extra !== 1 &&
+    tail.every(
+      (step, i) =>
+        kv.get("order:" + (remaining + i + 1)) === journalKey(step, operation),
+    )
+  );
+}
+
 function latestWindow(
   kv: Pick<SyncKvStorage, "get">,
   original: typeof Target.Type,
@@ -301,7 +354,14 @@ function latestWindow(
     commandKey(input) !== key ||
     input.scope !== original.scope ||
     input.operation !== receipt.operation ||
-    receipt.generation !== state.generation
+    receipt.generation !== state.generation ||
+    !indexedTail(
+      kv,
+      input,
+      count,
+      state.generation - original.generation,
+      applied,
+    )
   )
     return;
   if (state._tag === "idle") {
