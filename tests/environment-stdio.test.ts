@@ -129,7 +129,7 @@ test("a real stdio client lists just two tools, reads Direct delivery and resume
   expect(fresh.cursor).not.toBe(page.cursor);
 });
 
-test.each(["reader", "expire", "rollback", "revoke", "refused"])(
+test.each(["reader", "expire", "rollback", "suspend", "revoke", "refused"])(
   "the signed gateway reader cannot deliver unavailable state (%s)",
   (mode) => {
     const result = run(bytes(...start, list, get, events), mode);

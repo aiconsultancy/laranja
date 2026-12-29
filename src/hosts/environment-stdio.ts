@@ -162,6 +162,10 @@ function sameScope(
   );
 }
 
+const readable = (op: (typeof operations)[number]) =>
+  (op.name === "get_environment" || op.name === "get_environment_events") &&
+  op.tool.annotations.readOnlyHint;
+
 const projectResult = Effect.fnUntraced(function* (
   command: Command,
   value: unknown,
@@ -179,11 +183,7 @@ const projectResult = Effect.fnUntraced(function* (
         tools: operations
           .filter(
             (op) =>
-              (op.name === "get_environment" ||
-                op.name === "get_environment_events") &&
-              op.tool.annotations.readOnlyHint &&
-              names.has(op.name) &&
-              actor.allowed("status"),
+              readable(op) && names.has(op.name) && actor.allowed("status"),
           )
           .map((op) => op.tool),
       };
@@ -232,7 +232,11 @@ const exchange = Effect.fnUntraced(function* (
   command: Command,
   revoke: () => void,
 ) {
-  if (command.method === "tools/call" && !host.actor.allowed("status"))
+  if (
+    command.method === "tools/call" &&
+    (!host.actor.allowed("status") ||
+      !operations.some((op) => op.name === command.params.name && readable(op)))
+  )
     return denied;
   // Do not forward client metadata or any part of the unparsed frame.
   const body = yield* Schema.encodeEffect(json)({
@@ -286,22 +290,24 @@ const session = Effect.gen(function* () {
   // never extend the lifetime of an authenticated session.
   let previousTick = clock.monotonicTimeNanosUnsafe();
   let previousWall = clock.currentTimeMillisUnsafe();
-  let floor = BigInt(previousWall) * 1_000_000n;
+  let offset = BigInt(previousWall) * 1_000_000n - previousTick;
   const active = () => {
     valid &&=
       host.current() &&
       host.actor.allowed("read") &&
       host.actor.allowed("status") === status;
-    const tick = clock.monotonicTimeNanosUnsafe();
+    // Include a pause during the wall read without adding past sampling
+    // delays again. Each observation can only shorten the session.
+    const before = clock.monotonicTimeNanosUnsafe();
     const now = clock.currentTimeMillisUnsafe();
-    valid &&= tick >= previousTick && now >= previousWall;
-    floor += tick - previousTick;
-    const sampled = BigInt(now) * 1_000_000n;
-    if (sampled > floor) floor = sampled;
+    const after = clock.monotonicTimeNanosUnsafe();
+    valid &&= before >= previousTick && after >= before && now >= previousWall;
+    const sampled = BigInt(now) * 1_000_000n - before;
+    if (sampled > offset) offset = sampled;
+    const latest = Number((after + offset + 999_999n) / 1_000_000n);
     valid &&=
-      host.actor.sessionActiveAt(now) &&
-      host.actor.sessionActiveAt(Number(floor / 1_000_000n));
-    previousTick = tick;
+      host.actor.sessionActiveAt(now) && host.actor.sessionActiveAt(latest);
+    previousTick = after;
     previousWall = now;
     return valid;
   };
