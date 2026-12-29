@@ -4,6 +4,7 @@ import { deepStrictEqual } from "node:assert";
 import { type Brand, Effect, Schema } from "effect";
 
 import {
+  ManagedPreview,
   ManagedPreviewCatalog,
   ManagedPreviewChoices,
   planManagedPreview,
@@ -17,12 +18,23 @@ type Binding = (typeof ManagedPreviewChoices.Type.bindings)[number];
 export type Contract = [
   Has<"ManagedPreviewVariable", Binding["variable"]>,
   Has<"ManagedPreviewAlias", Binding["alias"]>,
-  Has<"ReleaseOrigin", Catalog["origin"]>,
+  Has<"ReleaseOrigin", Catalog["target"]["origin"]>,
+  Has<"EnvironmentOperation", Catalog["target"]["operation"]>,
+  Has<"ReleaseOrigin", typeof ManagedPreviewChoices.Type.target.origin>,
+  Has<
+    "EnvironmentOperation",
+    typeof ManagedPreviewChoices.Type.target.operation
+  >,
   Has<"ManagedInstallationId", Catalog["target"]["installationId"]>,
   Has<"DiagnosticServiceId", Catalog["target"]["serviceId"]>,
 ];
 
+const preview = {
+  operation: "preview-1",
+  origin: "https://signup-24.preview.example.org",
+} satisfies typeof ManagedPreview.Encoded;
 const target = {
+  ...preview,
   installationId: setup.installationId,
   serviceId: setup.serviceId,
   environment: "preview",
@@ -43,7 +55,6 @@ const binding = {
 };
 const catalog = {
   target,
-  origin: "https://signup-24.preview.example.org",
   domain: "ready",
   tls: "ready",
   bindings: [binding],
@@ -56,6 +67,10 @@ const overrides = {
 
 test("the operator suggests a preview origin and a scoped public reference without changing the recipe", () =>
   Effect.gen(function* () {
+    const reserved = yield* Schema.decodeEffect(ManagedPreview)(preview);
+    expect(yield* Schema.encodeEffect(ManagedPreview)(reserved)).toEqual(
+      preview,
+    );
     const decoded = yield* Schema.decodeEffect(ManagedPreviewCatalog)(catalog);
     expect(yield* Schema.encodeEffect(ManagedPreviewCatalog)(decoded)).toEqual(
       catalog,
@@ -66,7 +81,7 @@ test("the operator suggests a preview origin and a scoped public reference witho
     expect(
       yield* Schema.encodeEffect(ManagedPreviewChoices)(requested),
     ).toEqual(overrides);
-    const proposed = yield* planManagedPreview(setup, catalog);
+    const proposed = yield* planManagedPreview(setup, preview, catalog);
     deepStrictEqual(proposed, {
       advisory: true,
       status: "planned",
@@ -82,19 +97,22 @@ test("the operator suggests a preview origin and a scoped public reference witho
       base: pin.base,
       head: pin.revision,
       recipeIssues: [],
-      origin: catalog.origin,
+      ...preview,
       domain: "ready",
       tls: "ready",
       bindings: [
         { variable, source: "default", status: "selected", alias: first },
       ],
     });
-    deepStrictEqual(yield* planManagedPreview(setup, catalog, overrides), {
-      ...proposed,
-      bindings: [{ ...choice, source: "override", status: "selected" }],
-    });
+    deepStrictEqual(
+      yield* planManagedPreview(setup, preview, catalog, overrides),
+      {
+        ...proposed,
+        bindings: [{ ...choice, source: "override", status: "selected" }],
+      },
+    );
     expect(
-      yield* planManagedPreview(setup, { ...catalog, bindings: [] }),
+      yield* planManagedPreview(setup, preview, { ...catalog, bindings: [] }),
     ).toMatchObject({
       status: "planned",
       bindings: [],
@@ -109,14 +127,14 @@ test("an absent, disabled or unlisted reference holds setup without echoing inpu
       ["ref-" + "4".repeat(32), "missing"],
     ] as const) {
       const expected = { variable, status, source: "default" };
-      const proposed = yield* planManagedPreview(setup, {
+      const proposed = yield* planManagedPreview(setup, preview, {
         ...catalog,
         bindings: [{ ...binding, defaultAlias: alias }],
       });
       expect(proposed.status).toBe("review");
       deepStrictEqual(proposed.bindings, [expected]);
       if (alias) {
-        const requested = yield* planManagedPreview(setup, catalog, {
+        const requested = yield* planManagedPreview(setup, preview, catalog, {
           target,
           bindings: [{ variable, alias }],
         });
@@ -137,6 +155,7 @@ test("an allowed alias for a different variable cannot satisfy this binding", ()
     };
     const plan = yield* planManagedPreview(
       setup,
+      preview,
       { ...catalog, bindings: [binding, required] },
       { target, bindings: [{ variable: required.variable, alias: first }] },
     );
@@ -152,12 +171,19 @@ test("domain, TLS and recipe blockers survive a valid choice", () =>
     for (const status of ["unknown", "pending", "failed"]) {
       for (const patch of [{ domain: status }, { tls: status }]) {
         expect(
-          yield* planManagedPreview(setup, { ...catalog, ...patch }, overrides),
+          yield* planManagedPreview(
+            setup,
+            preview,
+            { ...catalog, ...patch },
+            overrides,
+          ),
         ).toMatchObject({ status: "review", ...patch });
       }
     }
     const held = { ...setup, catalog: { ...setup.catalog, images: [] } };
-    expect(yield* planManagedPreview(held, catalog, overrides)).toMatchObject({
+    expect(
+      yield* planManagedPreview(held, preview, catalog, overrides),
+    ).toMatchObject({
       status: "review",
       recipeIssues: ["runner-image"],
     });
@@ -171,23 +197,46 @@ test("the trusted setup, independent catalog and explicit choices must agree on 
       ...[
         { scope: { ...pin.scope, projectId: "other" } },
         { scope: { ...pin.scope, organizationId: "other" } },
+        { changeId: "C-25" },
+        { version: 2 },
         { generation: 2 },
+        { contributor: "other" },
+        { base: "e".repeat(40) },
         { proposalDigest: "e".repeat(64) },
         { candidateId: "other" },
         { revision: "c".repeat(40) },
+        { source: null },
+        { source: { ...pin.source, provider: "github" } },
         { source: { ...pin.source, repositoryId: "other" } },
+        { source: { ...pin.source, connectionId: "other" } },
+        { source: { ...pin.source, ref: "refs/heads/other" } },
+        {
+          source: {
+            ...pin.source,
+            scope: { ...pin.scope, projectId: "other" },
+          },
+        },
+        {
+          source: {
+            ...pin.source,
+            scope: { ...pin.scope, organizationId: "other" },
+          },
+        },
         { specification: "different" },
         { root: "other" },
       ].map((patch) => ({ ...target, pin: { ...pin, ...patch } })),
     ]) {
       expect(
         (yield* Effect.flip(
-          planManagedPreview(setup, { ...catalog, target: stale }),
+          planManagedPreview(setup, preview, { ...catalog, target: stale }),
         )).phase,
       ).toBe("mismatch");
       expect(
         (yield* Effect.flip(
-          planManagedPreview(setup, catalog, { ...overrides, target: stale }),
+          planManagedPreview(setup, preview, catalog, {
+            ...overrides,
+            target: stale,
+          }),
         )).phase,
       ).toBe("mismatch");
     }
@@ -203,53 +252,98 @@ test("the trusted setup, independent catalog and explicit choices must agree on 
       { ...setup, catalog: { ...setup.catalog, head: "c".repeat(40) } },
     ])
       expect(
-        (yield* Effect.flip(planManagedPreview(current, catalog))).phase,
+        (yield* Effect.flip(planManagedPreview(current, preview, catalog)))
+          .phase,
       ).toBe("mismatch");
   }).pipe(Effect.runPromise));
 
 test("no branch URL, raw secret, Vite variable, ambiguous or unknown binding can enter advice", () =>
   Effect.gen(function* () {
     const value = "synthetic-private-value";
-    for (const patch of [
-      { target: { ...target, environment: "production" } },
-      { origin: "http://preview.example.org" },
-      { origin: "https://preview.example.org/path" },
-      { bindings: [{ ...binding, variable: "VITE_SESSION_KEY" }] },
-      {
-        bindings: [
-          {
-            ...binding,
-            allowed: [...binding.allowed, { alias: first, enabled: false }],
-          },
-        ],
-      },
-      {
-        bindings: [{ ...binding, allowed: [{ alias: value, enabled: true }] }],
-      },
-      { bindings: [{ ...binding, value }] },
-      { bindings: Array.from({ length: 33 }, () => binding) },
-    ])
-      expect(
-        (yield* Effect.flip(
-          planManagedPreview(setup, { ...catalog, ...patch }),
-        )).phase,
-      ).toBe("evidence");
-    for (const patch of [
-      { target: { ...target, environment: "production" } },
-      { origin: "https://other.example.org" },
-      { bindings: [{ ...choice, value }] },
-      { bindings: [{ variable, alias: value }] },
-      { bindings: [{ variable, alias: "https://vault.example.org/path" }] },
-    ]) {
-      const error = yield* Effect.flip(
-        planManagedPreview(setup, catalog, { ...overrides, ...patch }),
+    const vault = "https://vault.example.org/path";
+    const branch = "https://other.example.org";
+    const invalid = "http://preview.example.org";
+    const path = "https://preview.example.org/path";
+    const redacted = (
+      error: Effect.Error<ReturnType<typeof planManagedPreview>>,
+      phase: "evidence" | "arguments",
+      rejected: string,
+    ) => {
+      deepStrictEqual(Object.keys(error).sort(), ["_tag", "phase"]);
+      expect(error.phase).toBe(phase);
+      expect(String(error)).not.toContain(rejected);
+    };
+    for (const [reservation, rejected] of [
+      [{ ...preview, operation: "new/branch" }, "new/branch"],
+      [{ ...preview, origin: invalid }, invalid],
+      [{ ...preview, value }, value],
+    ] as const)
+      redacted(
+        yield* Effect.flip(planManagedPreview(setup, reservation, catalog)),
+        "evidence",
+        rejected,
       );
-      expect(error.phase).toBe("arguments");
-      expect(String(error)).not.toContain(value);
-    }
+    for (const [patch, rejected] of [
+      [{ target: { ...target, environment: "production" } }, "production"],
+      [{ target: { ...target, origin: invalid } }, invalid],
+      [{ target: { ...target, origin: path } }, path],
+      [{ target: { ...target, operation: "new/branch" } }, "new/branch"],
+      [
+        { bindings: [{ ...binding, variable: "VITE_SESSION_KEY" }] },
+        "VITE_SESSION_KEY",
+      ],
+      [
+        {
+          bindings: [
+            {
+              ...binding,
+              allowed: [...binding.allowed, { alias: first, enabled: false }],
+            },
+          ],
+        },
+        first,
+      ],
+      [
+        {
+          bindings: [
+            { ...binding, allowed: [{ alias: value, enabled: true }] },
+          ],
+        },
+        value,
+      ],
+      [{ bindings: [{ ...binding, value }] }, value],
+      [{ bindings: Array.from({ length: 33 }, () => binding) }, variable],
+    ] as const)
+      redacted(
+        yield* Effect.flip(
+          planManagedPreview(setup, preview, { ...catalog, ...patch }),
+        ),
+        "evidence",
+        rejected,
+      );
+    for (const [patch, rejected] of [
+      [{ target: { ...target, environment: "production" } }, "production"],
+      [{ origin: branch }, branch],
+      [{ bindings: [{ ...choice, value }] }, value],
+      [{ bindings: [{ variable, alias: value }] }, value],
+      [{ bindings: [{ variable, alias: vault }] }, vault],
+    ] as const)
+      redacted(
+        yield* Effect.flip(
+          planManagedPreview(setup, preview, catalog, {
+            ...overrides,
+            ...patch,
+          }),
+        ),
+        "arguments",
+        rejected,
+      );
     expect(
       (yield* Effect.flip(
-        planManagedPreview(setup, { ...catalog, bindings: [binding, binding] }),
+        planManagedPreview(setup, preview, {
+          ...catalog,
+          bindings: [binding, binding],
+        }),
       )).phase,
     ).toBe("mismatch");
     for (const bindings of [
@@ -258,7 +352,37 @@ test("no branch URL, raw secret, Vite variable, ambiguous or unknown binding can
     ])
       expect(
         (yield* Effect.flip(
-          planManagedPreview(setup, catalog, { target, bindings }),
+          planManagedPreview(setup, preview, catalog, { target, bindings }),
         )).phase,
       ).toBe("mismatch");
+  }).pipe(Effect.runPromise));
+
+test("same candidate cannot carry a previous override to a replacement preview", () =>
+  Effect.gen(function* () {
+    const operation = "preview-2";
+    const origin = "https://new.preview.example.org";
+    for (const change of [{ operation }, { origin }, { operation, origin }]) {
+      const current = { ...preview, ...change };
+      const next = { ...target, ...change };
+      const replacement = { ...catalog, target: next };
+      for (const attempted of [
+        planManagedPreview(setup, current, catalog),
+        planManagedPreview(setup, current, catalog, overrides),
+        planManagedPreview(setup, current, replacement, overrides),
+      ])
+        expect((yield* Effect.flip(attempted)).phase).toBe("mismatch");
+    }
+    const current = { operation, origin };
+    const next = { ...target, ...current };
+    const planned = yield* planManagedPreview(
+      setup,
+      current,
+      { ...catalog, target: next },
+      { ...overrides, target: next },
+    );
+    expect(planned).toMatchObject({
+      status: "planned",
+      ...current,
+      bindings: [{ ...choice, source: "override" }],
+    });
   }).pipe(Effect.runPromise));

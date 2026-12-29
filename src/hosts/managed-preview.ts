@@ -1,11 +1,17 @@
 import { Effect, Schema } from "effect";
 
 import { CandidatePin, PlanError } from "../preview-plan/index.ts";
+import { EnvironmentInput } from "./environment-contract.ts";
 import { managedRecipe, ManagedTestSetup } from "./managed-results.ts";
 import { Origin } from "./release-origin.ts";
 
 const { installationId, serviceId } = ManagedTestSetup.fields;
+export const ManagedPreview = Schema.Struct({
+  operation: EnvironmentInput.fields.operation,
+  origin: Origin,
+});
 const Target = Schema.Struct({
+  ...ManagedPreview.fields,
   installationId,
   serviceId,
   environment: Schema.Literal("preview"),
@@ -34,7 +40,6 @@ const binding = Schema.Struct({
 const readiness = Schema.Literals(["ready", "pending", "failed", "unknown"]);
 export const ManagedPreviewCatalog = Schema.Struct({
   target: Target,
-  origin: Origin,
   domain: readiness,
   tls: readiness,
   bindings: Schema.Array(binding).check(Schema.isMaxLength(32)),
@@ -63,11 +68,20 @@ function select(
   return { ...context, status: "selected", alias: entry.alias } as const;
 }
 
-// A trusted host supplies the current managed setup and independent preview
-// catalog under the same read fence. Only the binding selections are requests.
+// The operator reserves a fresh operation for each preview. Read its origin,
+// current candidate and catalog together. Overrides may only echo the target.
 export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
-  function* (current: unknown, trustedCatalog: unknown, overrides?: unknown) {
+  function* (
+    current: unknown,
+    reserved: unknown,
+    trustedCatalog: unknown,
+    overrides?: unknown,
+  ) {
     const { setup, recipe } = yield* managedRecipe(current);
+    const preview = yield* Schema.decodeUnknownEffect(ManagedPreview)(
+      reserved,
+      strict,
+    ).pipe(Effect.mapError(() => PlanError.make({ phase: "evidence" })));
     const catalog = yield* Schema.decodeUnknownEffect(ManagedPreviewCatalog)(
       trustedCatalog,
       strict,
@@ -79,13 +93,14 @@ export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
             overrides,
             strict,
           ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
-    const { target, origin, domain, tls, bindings } = catalog;
+    const { target, domain, tls, bindings } = catalog;
     const { pin } = setup.registration;
     const requested = choices?.bindings ?? [];
     const names = new Set(bindings.map((row) => row.variable));
     const selected = new Map(requested.map((row) => [row.variable, row.alias]));
     if (
       !sameTarget(target, {
+        ...preview,
         installationId: setup.installationId,
         serviceId: setup.serviceId,
         environment: "preview",
@@ -122,7 +137,7 @@ export const planManagedPreview = Effect.fn("hosts.planManagedPreview")(
       base: pin.base,
       head: recipe.head,
       recipeIssues: recipe.status === "review" ? recipe.reasons : [],
-      origin,
+      ...preview,
       domain,
       tls,
       bindings: references,
