@@ -17,6 +17,7 @@ import {
   planInputs,
 } from "../../src/preview-plan/index.ts";
 import { Receipt } from "../../src/release/index.ts";
+import { recoveryClock } from "./hold-clock.ts";
 import type { Storage } from "./incident-journal.ts";
 
 // The host binds a single producer and exact immutable run attempt to the
@@ -95,6 +96,7 @@ const sameReport = Schema.toEquivalence(ExternalReport);
 const readReport = Schema.decodeUnknownOption(ExternalReport, strict);
 const sameRun = Schema.toEquivalence(Run);
 const sameScope = Schema.toEquivalence(ChangeScope);
+const sameTarget = Schema.toEquivalence(Target);
 const samePin = Schema.toEquivalence(CandidatePin);
 export class IntakeError extends Schema.TaggedError<IntakeError>()(
   "IntakeError",
@@ -161,6 +163,27 @@ function eligible({ producer, policy, inputs }: Binding) {
   );
 }
 
+const validBundle = (bundle: typeof Bundle.Type, report: Report) =>
+  bundle.html.length + (bundle.css?.length ?? 0) <= 2_796_208 &&
+  verified(bundle, report.artifactDigest) !== undefined;
+
+// One private SQLite value pairs the receipt with the exact canonical
+// upload. A red attempt has no reusable bytes. Never repair a legacy
+// summary or damaged entry from a fresh upload.
+const Archived = Schema.Struct({
+  version: Schema.Literal(1),
+  report: ExternalReport,
+  bundle: Schema.NullOr(Bundle),
+}).check(
+  Schema.makeFilter(({ report, bundle }) =>
+    report.result === "passed"
+      ? bundle !== null && validBundle(bundle, report)
+      : bundle === null,
+  ),
+);
+const archived = Schema.decodeUnknownOption(Archived, strict);
+const sameBundle = Schema.toEquivalence(Schema.NullOr(Bundle));
+
 const checkBundle = Effect.fnUntraced(function* (
   upload: unknown,
   report: Report,
@@ -168,11 +191,8 @@ const checkBundle = Effect.fnUntraced(function* (
   const bundle = yield* Schema.decodeUnknownEffect(Bundle)(upload, strict).pipe(
     Effect.mapError(mismatch),
   );
-  if (
-    bundle.html.length + (bundle.css?.length ?? 0) > 2_796_208 ||
-    !verified(bundle, report.artifactDigest)
-  )
-    return yield* mismatch();
+  if (!validBundle(bundle, report)) return yield* mismatch();
+  return bundle;
 });
 
 function key(report: Report) {
@@ -198,19 +218,13 @@ function key(report: Report) {
   );
 }
 
-// A retry must match the immutable receipt and still be authorised. Red
-// reports are retained as red. No build, approval, selection or release.
-export const acceptExternal = Effect.fn("handover.acceptExternal")(function* (
-  storage: Storage,
-  host: Host,
-  request: Request,
-  submitted: unknown,
-  upload: unknown,
-) {
+const authorize = Effect.fnUntraced(function* (host: Host, request: Request) {
   if (request.method !== "POST") return yield* denied();
-  const destination = target(host.destination);
-  const snapshot = yield* Effect.try({
-    try: () => decode(host.current()),
+  const { destination, snapshot } = yield* Effect.try({
+    try: () => ({
+      destination: target(host.destination),
+      snapshot: decode(host.current()),
+    }),
     catch: unavailable,
   });
   if (
@@ -225,56 +239,159 @@ export const acceptExternal = Effect.fn("handover.acceptExternal")(function* (
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     binding.policy,
   ).pipe(Effect.mapError(unavailable));
-  const actor = yield* host.verify(raw, request).pipe(Effect.mapError(denied));
+  const verification = recoveryClock(yield* Clock.Clock, 0);
+  // Include key retrieval even if a host supplies the system clock verifier.
+  yield* verification.clock.currentTimeMillis;
+  const actor = yield* host
+    .verify(raw, request)
+    .pipe(
+      Effect.provideService(Clock.Clock, verification.clock),
+      Effect.mapError(denied),
+    );
   if (actor.principal !== binding.producer) return yield* denied();
+  const current = () => {
+    const latest = decode(host.current());
+    const destinationNow = target(host.destination);
+    const now = verification.clock.currentTimeMillisUnsafe();
+    if (
+      !Option.exists(latest, (value) => same(binding, value)) ||
+      !Option.exists(destinationNow, (value) =>
+        sameTarget(destination.value, value),
+      ) ||
+      !verification.validAt(actor.sessionActiveAt, now, now)
+    )
+      throw denied();
+  };
+  return { binding, actor, current };
+});
+
+type Session = Effect.Success<ReturnType<typeof authorize>>;
+function matchesBinding(report: Report, { binding, actor }: Session) {
+  return (
+    report.checks.length === binding.requiredChecks.length &&
+    binding.requiredChecks.every((id) =>
+      report.checks.some((c) => c.id === id),
+    ) &&
+    sameRun(report, binding) &&
+    samePin(report.pin, binding.inputs.pin) &&
+    report.issuer === actor.issuer &&
+    report.audience === actor.audience
+  );
+}
+
+const completed = Effect.fnUntraced(function* (
+  host: Host,
+  session: Session,
+  submitted?: Report,
+) {
+  const { binding } = session;
+  const report = Option.getOrUndefined(
+    readReport(yield* host.completed(structuredClone(binding))),
+  );
+  if (
+    !report ||
+    !matchesBinding(report, session) ||
+    (submitted && !sameReport(report, submitted))
+  )
+    return yield* mismatch();
+  if (report.testedInputs !== (yield* testedInputs(binding.inputs, host.read)))
+    return yield* mismatch();
+  return report;
+});
+
+type Reader = {
+  readonly transactionSync: Storage["transactionSync"];
+  readonly kv: Pick<Storage["kv"], "get">;
+};
+
+function archive(
+  access:
+    | { readonly action: "read"; readonly storage: Reader }
+    | {
+        readonly action: "submit";
+        readonly storage: Storage;
+        readonly bundle: typeof Bundle.Type | null;
+      },
+  current: () => void,
+  report: Report,
+) {
+  const { storage } = access;
+  const address = key(report);
+  return Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        current();
+        const saved = storage.kv.get(address);
+        if (saved === undefined) {
+          if (access.action === "read") throw unavailable();
+          current();
+          access.storage.kv.put(address, {
+            version: 1,
+            report,
+            bundle: access.bundle,
+          });
+        }
+        const entry = archived(
+          saved === undefined ? storage.kv.get(address) : saved,
+        );
+        current();
+        if (Option.isNone(entry)) throw unavailable();
+        if (!sameReport(entry.value.report, report)) throw conflict();
+        if (
+          access.action === "submit" &&
+          !sameBundle(entry.value.bundle, access.bundle)
+        )
+          throw unavailable();
+        return entry.value;
+      }),
+    catch: (cause) => (Schema.is(IntakeError)(cause) ? cause : unavailable()),
+  });
+}
+
+// A retry must match the immutable receipt and still be authorised. Red
+// reports are retained as red. No build, approval, selection or release.
+export const acceptExternal = Effect.fn("handover.acceptExternal")(function* (
+  storage: Storage,
+  host: Host,
+  request: Request,
+  submitted: unknown,
+  upload: unknown,
+) {
+  const session = yield* authorize(host, request);
   const report = yield* Schema.decodeUnknownEffect(ExternalReport)(
     submitted,
     strict,
   ).pipe(Effect.mapError(mismatch));
-  if (
-    report.checks.length !== binding.requiredChecks.length ||
-    !binding.requiredChecks.every((id) =>
-      report.checks.some((c) => c.id === id),
-    ) ||
-    !sameRun(report, binding) ||
-    !samePin(report.pin, binding.inputs.pin) ||
-    report.issuer !== actor.issuer ||
-    report.audience !== actor.audience
-  )
-    return yield* mismatch();
-  yield* checkBundle(upload, report);
-  const authoritative = readReport(yield* host.completed(binding));
-  if (Option.isNone(authoritative) || !sameReport(report, authoritative.value))
-    return yield* mismatch();
-  if (report.testedInputs !== (yield* testedInputs(binding.inputs, host.read)))
-    return yield* mismatch();
-  const clock = yield* Clock.Clock;
-  const address = key(report);
-  const result = yield* Effect.try({
-    try: () =>
-      storage.transactionSync(() => {
-        const saved = storage.kv.get(address);
-        const previous = readReport(saved);
-        const latest = decode(host.current());
-        if (
-          Option.isNone(latest) ||
-          !same(binding, latest.value) ||
-          !actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
-        )
-          return denied();
-        if (saved !== undefined) {
-          if (Option.isNone(previous)) return unavailable();
-          if (!sameReport(previous.value, report)) return conflict();
-        } else {
-          storage.kv.put(address, report);
-          const stored = readReport(storage.kv.get(address));
-          if (Option.isNone(stored) || !sameReport(stored.value, report))
-            throw unavailable();
-        }
-        return { report, extraBuilds: 0 } as const;
-      }),
-    catch: unavailable,
-  });
-  if (Schema.is(IntakeError)(result)) return yield* result;
-  return result;
+  if (!matchesBinding(report, session)) return yield* mismatch();
+  const bundle = yield* checkBundle(upload, report);
+  yield* completed(host, session, report);
+  yield* archive(
+    {
+      action: "submit",
+      storage,
+      bundle: report.result === "passed" ? bundle : null,
+    },
+    session.current,
+    report,
+  );
+  return { report, extraBuilds: 0 } as const;
+});
+
+// Host-only readback. The producer selects neither a destination nor a key.
+// No upload, builder or fallback to an earlier attempt is available here.
+export const loadExternal = Effect.fn("handover.loadExternal")(function* (
+  storage: Reader,
+  host: Host,
+  request: Request,
+) {
+  const session = yield* authorize(host, request);
+  const report = yield* completed(host, session);
+  if (report.result !== "passed") return yield* mismatch();
+  const { bundle } = yield* archive(
+    { action: "read", storage },
+    session.current,
+    report,
+  );
+  if (!bundle) return yield* unavailable();
+  return { report, bundle, extraBuilds: 0 } as const;
 });
