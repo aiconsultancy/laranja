@@ -237,8 +237,8 @@ test(
           callback,
         )).status,
       ).toBe(409);
-      expect((yield* send(owner, reserve)).ok).toBe(false);
-      expect((yield* send(runner, deliver, path)).ok).toBe(false);
+      expect((yield* send(owner, reserve)).status).toBe(409);
+      expect((yield* send(runner, deliver, path)).status).toBe(403);
       expect(yield* inspect).toBe(settled);
       expect((yield* fetchSite(origin + "/")).status).toBe(200);
     }),

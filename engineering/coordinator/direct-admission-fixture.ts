@@ -17,6 +17,7 @@ import { observeDirect } from "./direct-observation.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
 import { Scope } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
+import { journalKey } from "./journal.ts";
 import { TrustedHost as Host } from "./trusted.ts";
 import { seed } from "./worker.ts";
 
@@ -181,6 +182,7 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   if (
     request.url === "https://fixture.invalid/late" ||
+    request.url === "https://fixture.invalid/late-staged" ||
     request.url === "https://fixture.invalid/late-commit"
   ) {
     const at = yield* Schema.decodeEffect(
@@ -189,7 +191,11 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       yield* Effect.tryPromise({ try: () => request.text(), catch: failed }),
     ).pipe(Effect.mapError(failed));
     kv.put(
-      request.url.endsWith("-commit") ? "fixture:commit" : "fixture:at",
+      request.url.endsWith("-staged")
+        ? "fixture:staged"
+        : request.url.endsWith("-commit")
+          ? "fixture:commit"
+          : "fixture:at",
       at,
     );
     return new Response(null);
@@ -232,13 +238,33 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       yield* fake.setTime(
         typeof at === "number" ? at : clock.currentTimeMillisUnsafe(),
       );
-    const time = fake ?? clock;
+    const source = fake ?? clock;
+    const staged = kv.get("fixture:staged");
+    // Make time move only once the decision is visible inside SQLite.
+    const time: Clock.Clock =
+      typeof staged === "number" && observing
+        ? {
+            currentTimeMillis: source.currentTimeMillis,
+            currentTimeMillisUnsafe: () =>
+              kv.get(journalKey("Observe", intent.target.operation)) ===
+              undefined
+                ? source.currentTimeMillisUnsafe()
+                : staged,
+            currentTimeNanos: source.currentTimeNanos,
+            currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+            monotonicTimeNanos: source.monotonicTimeNanos,
+            monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+            sleep: (duration) => source.sleep(duration),
+          }
+        : source;
     const beforeCommit =
       fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void;
-    const run = Schema.is(Report)(intent)
+    const operation = Schema.is(Report)(intent)
       ? observeDirect(ctx, bindings, request, intent, beforeCommit)
       : executeDirect(ctx, bindings, request, intent, stop, beforeCommit);
-    const response = yield* run.pipe(Effect.provideService(Clock.Clock, time));
+    const response = yield* operation.pipe(
+      Effect.provideService(Clock.Clock, time),
+    );
     response.headers.set("Cache-Control", "no-store");
     return response;
   }

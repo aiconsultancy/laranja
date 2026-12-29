@@ -4,7 +4,7 @@ import { Clock, Effect, Schema } from "effect";
 
 import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { pointerKey } from "./desired.ts";
+import { manifestKey, pointerKey } from "./desired.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { scope } from "./direct-folder-fixture.ts";
 import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
@@ -30,6 +30,11 @@ test.each([
   "pending",
   "hold",
   "desired",
+  "manifest",
+  "staged",
+  "staged session",
+  "rewind",
+  "staged grant",
   "origin",
   "late",
   "expired",
@@ -105,7 +110,9 @@ test.each([
         const validity = Math.floor(observedAt / 1000) + 20;
         const token = yield* keys.token(observer, {
           iat: Math.floor(before / 1000) - 1,
-          ...(scenario === "session" || scenario === "failure"
+          ...(scenario === "session" ||
+          scenario === "staged session" ||
+          scenario === "failure"
             ? { exp: validity }
             : {}),
         });
@@ -192,6 +199,24 @@ test.each([
             yield* Effect.promise(() => store.delete(pointerKey(scope)));
             break;
           }
+          case "manifest": {
+            const store = yield* runtime.bucket;
+            yield* Effect.promise(() => store.delete(manifestKey(first)));
+            break;
+          }
+          case "staged":
+            yield* command("late-commit", String(observedAt + 29999));
+            yield* command("late-staged", String(observedAt + 30000));
+            break;
+          case "staged session":
+            yield* command("late-staged", String(validity * 1000));
+            break;
+          case "staged grant":
+            yield* command("late-staged", String(observedAt + 60000));
+            break;
+          case "rewind":
+            yield* command("late-staged", String(observedAt - 1));
+            break;
           case "origin": {
             const origin = yield* runtime.origin;
             yield* Effect.promise(() => origin.delete(originKey(scope)));
@@ -228,8 +253,19 @@ test.each([
           return;
         }
         expect(reply.status).toBe(
-          ["expired", "session", "hold", "lost"].includes(scenario) ? 403 : 409,
+          [
+            "expired",
+            "session",
+            "hold",
+            "lost",
+            "staged session",
+            "staged grant",
+            "rewind",
+          ].includes(scenario)
+            ? 403
+            : 409,
         );
+        yield* runtime.restart;
         expect(yield* inspect).toEqual(prior);
       }),
     )(),

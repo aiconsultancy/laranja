@@ -158,6 +158,12 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
     )
       return conflict();
   }
+  // Direct reports expire at equality. Check both sides of staging,
+  // including the synchronous journal writes inside the transaction.
+  function checkTime(now: number, previous: number) {
+    if (now < previous || !allowed(now)) throw deny();
+    if (!settled && now - observedAt >= observationWindowMs) throw conflict();
+  }
   yield* beforeCommit;
   return yield* Effect.try({
     try: () =>
@@ -165,14 +171,13 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
         const state = snapshot();
         if (!state) return conflict();
         const now = clock.currentTimeMillisUnsafe();
-        if (now < received || !allowed(now)) return deny();
-        if (!settled && now - observedAt >= observationWindowMs)
-          return conflict();
+        checkTime(now, received);
         const result = decide(kv, state, input, authority, now);
         if (!result.ok || kv.get(commandKey(input)) === undefined)
-          return conflict();
+          throw conflict();
+        checkTime(clock.currentTimeMillisUnsafe(), now);
         return result;
       }),
-    catch: () => deny(503),
+    catch: (error) => (error instanceof Response ? error : deny(503)),
   });
 });
