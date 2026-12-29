@@ -8,6 +8,7 @@ import {
   ManagedReportPath,
   PlanError,
 } from "../preview-plan/index.ts";
+import { prepareIntegration } from "./managed-integration.ts";
 import { checkJUnit, JUnitReportDigest } from "./managed-junit.ts";
 import {
   checkPlaywright,
@@ -374,21 +375,22 @@ function inspectReservation(
   setup: typeof ManagedTestSetup.Type,
   report: typeof ManagedReportPath.Type | null,
   existing: typeof Stored.Type,
+  eligible: Host["eligible"],
 ) {
   const check = permission(existing);
-  if (host.eligible(setup, check) !== true) return null;
+  if (eligible(setup, check) !== true) return null;
   // A denied caller must not trigger provenance checks or discover a
   // legacy row. Recheck authority after consulting the trusted verifier.
   if (
     existing.retry &&
     (!verifyRetryHistory(host, setup, existing.retry) ||
-      host.eligible(setup, check) !== true)
+      eligible(setup, check) !== true)
   )
     return null;
   const needsReport = existing.result !== null && report !== null;
   if (needsReport) {
     const verified = verifyOriginal(host, setup, report, existing);
-    if (host.eligible(setup, check) !== true) return null;
+    if (eligible(setup, check) !== true) return null;
     if (verified === undefined) return "unverified";
     if (!verified) return null;
   } else if (digestCount(existing) > 0) return "unverified";
@@ -401,12 +403,16 @@ function inspectReservation(
     : ({ status: "waiting" } as const);
 }
 
-export const reserveManagedTest = Effect.fnUntraced(function* (
+type Needed = Extract<
+  Effect.Success<ReturnType<typeof prepareManagedTest>>,
+  { status: "needed" }
+>;
+const reserve = Effect.fnUntraced(function* (
   db: DatabaseSync,
   host: Host,
+  planned: Needed,
+  eligible: Host["eligible"],
 ) {
-  const planned = yield* prepareReservation(host);
-  if (planned.status !== "needed") return planned;
   const { setup, report, ...target } = planned;
   const { key } = target;
   const state = yield* store(db, () => {
@@ -417,8 +423,7 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       const insert = db.prepare(
         "INSERT INTO main.managed_tests (fingerprint,entry) VALUES (?, ?) ON CONFLICT(fingerprint) DO NOTHING",
       );
-      if (host.eligible(setup, { action: "reserve", run }) !== true)
-        return null;
+      if (eligible(setup, { action: "reserve", run }) !== true) return null;
       if (insert.run(key.fingerprint, bytes).changes === 1)
         return { status: "reserved", run } as const;
       // A competing writer won between lookup and insertion. Recheck the
@@ -426,12 +431,56 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
       existing = read(db, key);
       if (!existing) throw new Error("unconfirmed reservation");
     }
-    return inspectReservation(host, setup, report, existing);
+    return inspectReservation(host, setup, report, existing, eligible);
   });
   if (!state) return yield* denied();
   if (state === "unverified") return yield* invalid();
   return { ...target, ...state };
 });
+
+export const reserveManagedTest = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: Host,
+) {
+  const planned = yield* prepareReservation(host);
+  if (planned.status !== "needed") return planned;
+  return yield* reserve(db, host, planned, (setup, entry) =>
+    host.eligible(setup, entry),
+  );
+});
+
+// The operator owns the approved pair for this entire decision. Never
+// accept a caller-supplied plan or run a second, independent source scan.
+export const reserveIntegratedTest = Effect.fn("managed.reserveIntegrated")(
+  function* (
+    db: DatabaseSync,
+    host: Parameters<typeof prepareIntegration>[0] &
+      Omit<Host, "current" | "read">,
+  ) {
+    const { approved, integrated, plan } = yield* prepareIntegration(host);
+    const allowed = () => host.authorized(approved) === true;
+    const check = Effect.gen(function* () {
+      if (!(yield* Effect.try({ try: allowed, catch: denied })))
+        return yield* denied();
+    });
+    yield* check;
+    if (plan.status === "held" || integrated.status !== "needed")
+      return { plan, attempt: null };
+    const eligible: Host["eligible"] = (setup, entry) =>
+      (plan.status === "replan" || entry.action === "reuse") &&
+      sameKey(plan.next, entry.run.key) &&
+      allowed() &&
+      host.eligible(setup, entry) === true &&
+      allowed();
+    yield* requireVerifier(host, integrated.report);
+    const attempt = yield* Effect.result(
+      reserve(db, host, integrated, eligible),
+    );
+    yield* check;
+    if (attempt._tag === "Failure") return yield* attempt.failure;
+    return { plan, attempt: attempt.success };
+  },
+);
 
 export const finishManagedTest = Effect.fnUntraced(function* (
   db: DatabaseSync,
@@ -695,7 +744,11 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     const snapshot = (entry: typeof Stored.Type | undefined) =>
       entry && encode(entry);
     const bytes = snapshot(row);
-    const checked = row ? inspectReservation(host, setup, report, row) : true;
+    const checked = row
+      ? inspectReservation(host, setup, report, row, (selection, entry) =>
+          host.eligible(selection, entry),
+        )
+      : true;
     if (!checked || host.authorizedHistory(setup, key) !== true) return null;
     // Even an evidence error discloses a stored result. Require independent
     // confirmation of the entire chain, including a missing row, first.
