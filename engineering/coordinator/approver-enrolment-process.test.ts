@@ -45,7 +45,7 @@ test("a second admitted journal with identical bytes cannot resume the transferr
       using seed = fresh();
       const { records, original } = yield* setup(seed);
       using custody = seed.transfer();
-      using journal = custody.attach("inspection");
+      using journal = custody.attach("manual-comparison");
       using other = fresh();
       const destination = other.filename;
       other.close();
@@ -622,6 +622,7 @@ test(
         const file = custody.filename;
         renameSync(file, file + ".held");
         try {
+          expect(custody.filename).toBe(file);
           expect(() => custody.reconcile()).toThrow();
         } finally {
           renameSync(file + ".held", file);

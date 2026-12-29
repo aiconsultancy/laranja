@@ -22,6 +22,7 @@ import {
 import { pin, target } from "./installation-fixture.ts";
 import {
   beginDispatch,
+  holdReplay,
   initialFor,
   load,
   operator,
@@ -73,7 +74,7 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
   const held = db.transfer();
   return {
     resume(image: Uint8Array) {
-      const current = held.attach("inspection");
+      const current = held.attach("manual-comparison");
       try {
         readReady(current, (snapshot) => {
           retained(snapshot, original);
@@ -88,7 +89,7 @@ export function takeCustody(db: InstallationJournal, original: Snapshot) {
     // An operator diagnosis, including after a freeze. Like normal reads,
     // a failed open withdraws admission and corrupt data can quarantine.
     inspect() {
-      using current = held.attach("inspection");
+      using current = held.attach("manual-comparison");
       return {
         snapshot: load(current),
         admitted: current.admitted(),
@@ -273,21 +274,16 @@ export const handoff = Effect.fnUntraced(function* (
         return operatorGate.withPermits(1)(
           Effect.acquireUseRelease(
             Effect.sync(() => {
-              enrolment = { prior: retained() };
-              return db.hold();
+              const prior = retained();
+              const finish = holdReplay(db, validateRead);
+              enrolment = { prior };
+              return finish;
             }),
             () => effect,
-            (release) =>
+            (finish) =>
               Effect.sync(() => {
-                try {
-                  // A timeout can leave dispatch stopped without quarantine.
-                  // Never release a transferred attempt on assumed readiness.
-                  if (db.requiresComparison && db.admitted())
-                    readReady(db, validateRead);
-                } finally {
-                  enrolment = undefined;
-                  release();
-                }
+                enrolment = undefined;
+                finish?.();
               }),
           ),
         );

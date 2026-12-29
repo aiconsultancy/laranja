@@ -319,32 +319,46 @@ function verifyState(
 }
 
 type ValidateRead = (snapshot: typeof Snapshot.Type) => void;
+// A timeout can leave dispatch stopped. Compare private evidence before
+// refusing the read so contradictions still quarantine. Only a replay
+// admitted on this connection may finish the comparison after withdrawal.
+function checkedRead(db: InstallationJournal, validateRead?: ValidateRead) {
+  strictEqual(db.inTransaction, false);
+  if (!db.requiresComparison) checkReady(db, true);
+  const snapshot = load(db);
+  const validate = (check: ValidateRead) => {
+    try {
+      check(snapshot);
+    } catch (error) {
+      quarantine(db);
+      throw error;
+    }
+  };
+  if (db.requiresComparison) {
+    validate((current) => db.compare(current));
+    checkReady(db, true);
+  }
+  if (validateRead) validate(validateRead);
+  return snapshot;
+}
+
+export function holdReplay(
+  db: InstallationJournal,
+  validateRead: ValidateRead,
+) {
+  return db.holdReplay(
+    () => quarantine(db),
+    () => checkedRead(db, validateRead),
+  );
+}
+
 export function readReady(
   db: InstallationJournal,
   validateRead?: ValidateRead,
 ) {
   return db.inspect(() => {
-    strictEqual(db.inTransaction, false);
     if (db.requiresComparison) ok(db.admitted());
-    else checkReady(db, true);
-    const snapshot = load(db);
-    const validate = (check: ValidateRead) => {
-      try {
-        check(snapshot);
-      } catch (error) {
-        quarantine(db);
-        throw error;
-      }
-    };
-    if (db.requiresComparison) {
-      // A timeout can leave dispatch stopped. Compare private evidence
-      // before refusing the read so contradictions still quarantine.
-      validate((current) => db.compare(current));
-      checkReady(db, true);
-    }
-    // Never hand an unready snapshot to the reader.
-    if (validateRead) validate(validateRead);
-    return snapshot;
+    return checkedRead(db, validateRead);
   });
 }
 

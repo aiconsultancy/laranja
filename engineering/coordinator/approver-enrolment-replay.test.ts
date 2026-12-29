@@ -25,6 +25,9 @@ import { enrolApprover, EnrolmentReceipt } from "./approver-enrolment.ts";
 test.each([
   "timeout",
   "timeout overlap",
+  "timeout overlap deleted",
+  "timeout overlap edited",
+  "timeout overlap closed",
   "timeout deleted",
   "timeout edited",
   "rollback",
@@ -65,16 +68,36 @@ test.each([
           yield* Deferred.await(verified);
           const originalReceipt = enrolmentSlot(db);
           ok(originalReceipt);
-          if (fault === "timeout deleted") inject(db, "DELETE FROM enrolment");
-          if (fault === "timeout edited")
+          if (fault.startsWith("timeout overlap")) {
+            expect(() => readReady(db)).toThrow();
+            expect(db.admitted()).toBe(false);
+            expect(db.query("SELECT id FROM quarantine").get()).toBeNull();
+          }
+          if (fault.endsWith("deleted")) inject(db, "DELETE FROM enrolment");
+          if (fault.endsWith("edited"))
             inject(
               db,
               "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
               [now + 3],
             );
-          if (fault === "timeout overlap") {
-            expect(() => readReady(db)).toThrow();
-            expect(db.admitted()).toBe(false);
+          if (fault === "timeout overlap closed") {
+            db.close();
+            using replacement = custody.attach();
+            expect(replacement.admitted()).toBe(false);
+            expect(() => replacement.run("DELETE FROM enrolment")).toThrow();
+            const atClose = replacement
+              .query("SELECT id FROM quarantine")
+              .get();
+            inject(replacement, "DELETE FROM quarantine");
+            inject(replacement, "DELETE FROM enrolment");
+            yield* clock.adjust(10_000);
+            expect((yield* Fiber.join(replay)).status).toBe(503);
+            expect(atClose).toEqual({ id: 1 });
+            expect(
+              replacement.query("SELECT id FROM quarantine").get(),
+            ).toBeNull();
+            expect(() => readReady(replacement)).toThrow();
+            return;
           }
           if (timeout) yield* clock.adjust(10_000);
           expect((yield* Fiber.join(replay)).status).toBe(timeout ? 503 : 409);

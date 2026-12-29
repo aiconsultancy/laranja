@@ -49,7 +49,7 @@ const encode = Schema.encodeOption(codec);
 const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 // The private directory and database move together by rename. Retain
 // their local identities outside SQLite for this one supervised transfer.
-const journalIdentity = (db: Database) => {
+export const journalIdentity = (db: Database) => {
   const file = statSync(db.filename, { bigint: true });
   const directory = statSync(dirname(db.filename), { bigint: true });
   return {
@@ -220,10 +220,7 @@ export function superviseChild(
     | (ReturnType<typeof readBaseline> & { wire: string })
     | undefined;
   return {
-    get filename() {
-      using db = held.attach("inspection");
-      return db.filename;
-    },
+    filename: held.filename,
     launch(checkpoint: string) {
       ok(phase === "initial");
       phase = "pending";
@@ -289,7 +286,7 @@ export function superviseChild(
       if (!held.owns(db)) return db; // Already withdrawn, diagnostics only.
       const checked = inspect(db, () => readReady(db));
       // A refused inspection closed and retired the previous connection.
-      return Option.isSome(checked) ? db : held.attach("inspection");
+      return Option.isSome(checked) ? db : held.attach("manual-comparison");
     },
     [Symbol.dispose]() {
       held[Symbol.dispose]();

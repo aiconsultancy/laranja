@@ -32,7 +32,9 @@ test("the transferred launcher permit admits one connection only", () => {
   using db = fresh();
   using held = db.transfer();
   held.launch((root, permit) => {
-    expect(() => held.attach("inspection")).toThrow("operator journal in use");
+    expect(() => held.attach("manual-comparison")).toThrow(
+      "operator journal in use",
+    );
     {
       using issued = reopenLauncher(root, permit);
       expect(issued.admitted()).toBe(true);
@@ -53,7 +55,7 @@ test.each(["removed", "surviving"])(
       if (fail) throw new Error("cleanup failed");
       rmSync(directory, { recursive: true, force: true });
     });
-    using active = held.attach("inspection");
+    using active = held.attach("manual-comparison");
     expect(held.owns(active)).toBe(true);
     const marker = join(dirname(active.filename), "admitted");
     if (state === "surviving") {
@@ -69,7 +71,7 @@ test.each(["removed", "surviving"])(
     expect(active.admitted()).toBe(false);
     expect(held.owns(active)).toBe(false);
     active.close();
-    using next = held.attach("inspection");
+    using next = held.attach("manual-comparison");
     expect(next.admitted()).toBe(false);
     expect(held.owns(next)).toBe(false);
     expect(() => next.run("UPDATE dispatch_ready SET ready=ready")).toThrow();

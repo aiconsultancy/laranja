@@ -43,7 +43,8 @@ export class InstallationJournal extends Database {
   private readonly owner: boolean;
   private readonly diagnostic: boolean;
   private closed = false;
-  private pending = 0;
+  private inspections = 0;
+  private stopReplay: (() => void) | undefined;
   private constructor(supervisor: Supervisor, owner: boolean) {
     const { root } = supervisor;
     const diagnostic =
@@ -127,6 +128,7 @@ export class InstallationJournal extends Database {
       removeAdmission(join(root, "admitted"));
     };
     return {
+      filename: join(root, "installation.sqlite"),
       launch<A>(run: (root: string, permit: string) => A) {
         if (active || launch !== "initial" || admission.retired)
           throw new Error("cannot launch child");
@@ -151,17 +153,19 @@ export class InstallationJournal extends Database {
       owns(connection: InstallationJournal) {
         return !admission.retired && active === connection;
       },
-      attach(compare: NonNullable<Supervisor["compare"]> | "inspection") {
+      attach(
+        compare: NonNullable<Supervisor["compare"]> | "manual-comparison",
+      ) {
         if (active || launch === "running")
           throw new Error("operator journal in use");
-        if (compare !== "inspection" && typeof compare !== "function")
+        if (compare !== "manual-comparison" && typeof compare !== "function")
           throw new Error("operator comparison required");
         if (!existsSync(join(root, "admitted"))) admission.retired = true;
         const supervisor: Supervisor = {
           root,
           admission,
           removeAdmission,
-          ...(compare !== "inspection" && { compare }),
+          ...(compare !== "manual-comparison" && { compare }),
           release() {
             if (active?.supervisor === supervisor) active = undefined;
           },
@@ -229,26 +233,31 @@ export class InstallationJournal extends Database {
     this.withdrawAttachment();
     return false;
   }
-  // Hold through the operator's entire attempt, including the interval
-  // during inventory when readiness is on and no transaction is open.
-  hold() {
-    this.pending++;
+  // The admitted operator retains one final comparison on this connection
+  // even if an overlapping read withdraws ordinary access. Closing the
+  // connection consumes that right before a successor can open.
+  holdReplay(stop: () => void, compare: () => void) {
+    if (!this.requiresComparison || !this.admitted()) return;
+    if (this.stopReplay) throw new Error("replay already in progress");
+    this.stopReplay = stop;
     return () => {
-      this.pending--;
+      if (this.stopReplay !== stop) return;
+      this.stopReplay = undefined;
+      this.inspect(compare);
     };
   }
   // A failed synchronous inspection on the active attachment withdraws
   // admission for this supervisor. Keep the connection for diagnosis.
   inspect<A>(read: () => A) {
     if (!this.requiresComparison) return read();
-    const release = this.hold();
+    this.inspections++;
     try {
       return read();
     } catch (error) {
       this.withdrawAttachment();
       throw error;
     } finally {
-      release();
+      this.inspections--;
     }
   }
   retire() {
@@ -264,10 +273,20 @@ export class InstallationJournal extends Database {
     }
   }
   override close(throwOnError?: boolean) {
-    if (this.pending > 0) this.withdrawAttachment();
-    super.close(throwOnError);
-    this.closed = true;
-    this.supervisor.release?.();
+    if (this.closed) return;
+    const stop = this.stopReplay;
+    this.stopReplay = undefined;
+    if (this.inspections > 0 || stop) this.withdrawAttachment();
+    try {
+      // A held replay cannot finish on a replacement attachment.
+      if (stop && !this.inTransaction) stop();
+    } finally {
+      if (!this.closed) {
+        super.close(throwOnError);
+        this.closed = true;
+        this.supervisor.release?.();
+      }
+    }
   }
   reopen() {
     if (this.requiresComparison || this.supervisor.singleUse)

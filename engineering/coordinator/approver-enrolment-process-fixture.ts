@@ -14,6 +14,7 @@ import {
   CommitFrame,
   EnrolmentRecords,
   beginEnrolment,
+  journalIdentity,
 } from "./approver-enrolment-fixture.ts";
 import { enrolApprover, EnrolmentReceipt } from "./approver-enrolment.ts";
 
@@ -65,7 +66,7 @@ if (import.meta.main) {
           // Preserve exactly what the journal accepted, before returning.
           const wire = Option.getOrThrow(
             Schema.encodeOption(CommitFrame)({
-              journal: records.journal,
+              journal: journalIdentity(db),
               data,
             }),
           );
