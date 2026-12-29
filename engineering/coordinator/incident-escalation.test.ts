@@ -294,15 +294,16 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
         const consent = yield* canonical({ ...replacement, hold: revised });
         const primary = { ...nomination.primary, hold: revised };
         store.transactionSync(() => store.kv.put(recoveryHoldKey, revised));
-        yield* refuse(() => ({
+        const current = {
           ...staged,
-          nomination: {
-            ...nomination,
-            primary,
-            requestedAt: revised.recordedAt,
-          },
+          nomination: { ...nomination, primary },
           consent,
-        }));
+        };
+        if (revised.recordedAt === appliedAt) {
+          expect(
+            (yield* poll(() => current, store, undefined, current)).incident,
+          ).toBe(saved.incident);
+        } else yield* refuse(() => current);
       }
       store.transactionSync(() => store.kv.put(recoveryHoldKey, hold));
       const decision = GatewayDecision.make({

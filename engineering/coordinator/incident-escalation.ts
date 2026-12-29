@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { grantsFor, Principal, type verifier } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
@@ -8,6 +8,7 @@ import {
   deny,
   journalChronology,
   type JournalWindow,
+  type PolicyUse,
   policyUse,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
@@ -64,6 +65,9 @@ export const RetainedEscalation = Schema.Struct({
     actor: Principal,
     target: Target,
     expires: Expiry,
+    // ResumeRollback alone rechecks the same dispatch session after
+    // provider application. No replacement actor or session can be supplied.
+    beforeAcknowledge: Schema.optionalKey(PolicyFact),
   }),
   nomination: Nomination,
 });
@@ -111,34 +115,44 @@ const consentText = Schema.encodeEffect(Schema.fromJsonString(Consent));
 
 const sameRules = Schema.toEquivalence(Rules);
 
-function corroborated(
-  { history, dispatch, nomination, inbox }: Escalation,
-  window: JournalWindow,
-) {
-  const { rules, target } = inbox.registration;
-  const { authority, recordedAt, actor } = nomination.primary.hold;
-  const versions = new Map([[authority.policyVersion, rules]]);
-  const admission = window.admission.at(-1);
-  const executor = admission?.grants.find(
+function dispatchChecks({ dispatch, inbox }: Escalation, admission: PolicyUse) {
+  const executor = admission.grants.find(
     ({ action }) => action === "Rollback" || action === "Start",
   );
   // Deliver rechecks all original promotion participants. Rollback may
   // retry with a fresh session and policy, including after a takeover.
   if (
-    !admission ||
     !executor ||
     executor.principal !== dispatch.actor ||
-    !sameTarget(dispatch.target, target) ||
+    !sameTarget(dispatch.target, inbox.registration.target) ||
     dispatch.at >= dispatch.expires ||
     (executor.action === "Start" &&
       (dispatch.policyVersion !== admission.policyVersion ||
         dispatch.at > admission.through))
   )
-    return false;
+    return;
+  const recheck = dispatch.beforeAcknowledge;
+  if (executor.action === "Rollback" && executor.replacing) {
+    if (!recheck || recheck.at >= dispatch.expires) return;
+    return [dispatch, recheck];
+  }
+  return recheck ? undefined : [dispatch];
+}
+
+function corroborated(snapshot: Escalation, window: JournalWindow) {
+  const { history, dispatch, nomination, inbox } = snapshot;
+  const { rules, target } = inbox.registration;
+  const { authority, recordedAt, actor } = nomination.primary.hold;
+  const versions = new Map([[authority.policyVersion, rules]]);
+  const admission = window.admission.at(-1);
   const steps = [...window.cancellations, ...window.admission];
-  if (steps.length !== history.length) return false;
-  steps.push(policyUse(dispatch, dispatch.at, dispatch.at, admission.grants));
-  const facts = [...history, dispatch];
+  if (!admission || steps.length !== history.length) return false;
+  const checks = dispatchChecks(snapshot, admission);
+  if (!checks) return false;
+  // A post-provider check must retain the dispatch policy and grants.
+  for (const { at } of checks)
+    steps.push(policyUse(dispatch, at, at, admission.grants));
+  const facts = [...history, ...checks];
   for (const [index, use] of steps.entries()) {
     const fact = facts[index];
     if (!fact || fact.policyVersion !== use.policyVersion) return false;
@@ -232,7 +246,6 @@ function pending({ kv }: JournalStorage, snapshot: Escalation) {
   return (
     Option.isSome(saved) &&
     sameHold(saved.value, hold) &&
-    appliedExecution(kv, snapshot) &&
     kv.get("appliedAt") === appliedAt &&
     kv.get(decisionKey) === undefined &&
     kv.get(dispatchKey) === undefined &&
@@ -244,7 +257,8 @@ function pending({ kv }: JournalStorage, snapshot: Escalation) {
     hold.order.policyVersion === policyVersion &&
     incident === inbox.id &&
     team === inbox.team &&
-    backup === inbox.recipient
+    backup === inbox.recipient &&
+    appliedExecution(kv, snapshot)
   );
 }
 
@@ -309,6 +323,7 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
       return initial.value.inbox;
     return undefined;
   };
+  const clock = yield* Clock.Clock;
   return yield* withNotice(
     storage,
     owner,
@@ -318,6 +333,13 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
     (inbox, notice) => {
       // Only a verified recipient can trigger historical decoding and
       // replay. Check the full record under the same fence as delivery.
+      const at = clock.currentTimeMillisUnsafe();
+      if (
+        !Schema.is(Timestamp)(at) ||
+        at < initial.value.stagedAt ||
+        at >= initial.value.nomination.until
+      )
+        return () => undefined;
       const checked = decode(current());
       if (
         Option.isNone(checked) ||
@@ -339,7 +361,7 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
         ),
       );
       return (now) => {
-        if (!eligible(snapshot, notice.firstAt, now)) return;
+        if (now < at || !eligible(snapshot, notice.firstAt, now)) return;
         return ApprovalReminder.make({
           id,
           kind: "approval-overdue",

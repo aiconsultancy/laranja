@@ -305,9 +305,10 @@ export const trial = Effect.fnUntraced(function* (
     source = store,
     actor: Request = login,
     record = retained,
+    time: Clock.Clock = clock,
   ) =>
     missedApproval(source, owner, record, current, verify, actor).pipe(
-      Effect.provideService(Clock.Clock, clock),
+      Effect.provideService(Clock.Clock, time),
     );
   const refuse = Effect.fnUntraced(function* (
     current: () => unknown,
