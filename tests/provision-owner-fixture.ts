@@ -202,18 +202,27 @@ export const handoff = Effect.fnUntraced(function* (
   return {
     // A trusted operator receipt shares the active dispatch transaction
     // and its final readiness checks. Never expose this to a visitor.
-    commitReceipt: (
-      journal: InstallationJournal,
-      guard: () => boolean,
-      submit: () => void,
-    ) => {
-      ok(db === journal);
-      ok(active);
-      const { snapshot, commit } = active;
-      if (!guard()) return false;
-      active = undefined;
-      commit({ submit, expected: snapshot });
-      return true;
+    receipts: {
+      assertBound(
+        journal: InstallationJournal,
+        clock: typeof time,
+        binding: typeof store,
+      ) {
+        ok(journal === db && clock === time && binding === store);
+      },
+      commit: (
+        journal: InstallationJournal,
+        guard: () => boolean,
+        submit: () => void,
+      ) => {
+        ok(db === journal);
+        ok(active);
+        const { snapshot, commit } = active;
+        if (!guard()) return false;
+        active = undefined;
+        commit({ submit, expected: snapshot });
+        return true;
+      },
     },
     // All other probe inputs are fixed. Both pin checks and the probe
     // require admission and readiness even if the owner state is unchanged.

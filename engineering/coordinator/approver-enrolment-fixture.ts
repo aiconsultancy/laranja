@@ -34,11 +34,7 @@ const encode = Schema.encodeOption(codec);
 const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 export const setup = Effect.fnUntraced(function* (db: Database) {
   const { original, now, clock, login, at } = yield* install(db);
-  const {
-    visitor: services,
-    reader,
-    commitReceipt,
-  } = yield* handoff(db, original);
+  const { visitor: services, reader, receipts } = yield* handoff(db, original);
   const visitor = yield* Layer.build(services);
   expect(
     yield* claimFirstOwner(request(yield* login(1))).pipe(
@@ -90,6 +86,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       const { invitation } = snapshot.control;
       ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
       ok(isDeepStrictEqual(invitation.record, receipt.nomination.owner));
+      ok(isDeepStrictEqual(receipt.nomination.owner, owner));
       strictEqual(row.data, Option.getOrThrow(encode(receipt)));
       found = receipt;
     });
@@ -98,10 +95,11 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
   const hostFor = (
     db: Database,
     current = registration,
-    commit = commitReceipt,
+    writer = receipts,
   ): Host => ({
     verify: trackedAccess,
-    current: () => {
+    current: (time, control) => {
+      writer.assertBound(db, time, control.store);
       recorded(db);
       return structuredClone(current);
     },
@@ -119,7 +117,9 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
         return false;
       const data = Option.getOrThrow(encode(receipt));
       const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
-      return commit(db, guard, () => strictEqual(insert.run(data).changes, 1));
+      return writer.commit(db, guard, () =>
+        strictEqual(insert.run(data).changes, 1),
+      );
     },
     recorded: () => {
       const receipt = recorded(db);

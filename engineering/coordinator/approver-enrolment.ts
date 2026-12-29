@@ -7,7 +7,8 @@ import {
   invitationSubmissionFailure,
   InvitationTime,
   OwnerControl,
-  OwnerRecord,
+  ClaimedOwnerRecord,
+  observeInvitationTime,
   OwnerReservation,
 } from "../../src/hosts/first-owner.ts";
 import { hash } from "../../src/hosts/import-site.ts";
@@ -27,7 +28,7 @@ export const ApproverNomination = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/)).pipe(
     Schema.brand("ApproverNominationId"),
   ),
-  owner: OwnerRecord.members[2],
+  owner: ClaimedOwnerRecord,
   scope: Scope,
   nominee: Principal.check(Schema.isPattern(/^user:/)),
   openedAt: seconds.pipe(Schema.brand("ApproverNominationTime")),
@@ -103,7 +104,10 @@ type Receipt = typeof EnrolmentReceipt.Type;
 // installation with the same retained claim and intact clock.
 interface EnrolmentHost {
   readonly verify: typeof OwnerControl.Service.verify;
-  readonly current: () => unknown;
+  readonly current: (
+    time: typeof InvitationTime.Service,
+    control: typeof OwnerControl.Service,
+  ) => unknown;
   readonly insertIfCurrent: (
     expected: Registration,
     receipt: Receipt,
@@ -182,8 +186,13 @@ const confirmation = Effect.fnUntraced(function* (
   const actor = yield* verify(
     raw,
     new Request(request.url, { headers: { [header]: token } }),
-    (sampled) =>
-      time.exclusive((advance) => advance(Math.floor(sampled / 1000))),
+    (sampled) => {
+      const observed = time.exclusive((advance) =>
+        observeInvitationTime(advance, sampled),
+      );
+      if (typeof observed !== "number" && observed.reason === "unavailable")
+        throw observed;
+    },
   ).pipe(Effect.provideService(Clock.Clock, tracked.clock));
   // The coordinator's verifier grant excludes production Admins. There
   // is no release target yet and this operation cannot decide a Change.
@@ -211,8 +220,10 @@ const confirmation = Effect.fnUntraced(function* (
 
 export const enrolApprover = Effect.fn("installation.enrolApprover")(
   function* (host: EnrolmentHost, request: Request) {
+    const time = yield* InvitationTime;
+    const control = yield* OwnerControl;
     const expected = yield* Schema.decodeUnknownEffect(EnrolmentRegistration)(
-      host.current(),
+      host.current(time, control),
       strict,
     ).pipe(Effect.mapError(conflict));
     const { nomination, rules } = expected;
@@ -221,26 +232,19 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       request,
       host.verify,
     );
-    const time = yield* InvitationTime;
     const clock = yield* Clock.Clock;
     // Retain a trusted observation across the asynchronous inventory read.
     const checkedAt = time.exclusive((advance) => {
       const now = clock.currentTimeMillisUnsafe();
-      return (
-        invitationSubmissionFailure(clock, advance, {
-          start: Math.max(
-            Math.floor(now / 1000),
-            proof.iat,
-            proof.nbf ?? proof.iat,
-          ),
-          end: proof.exp,
-        }) ?? now
-      );
+      const observed = observeInvitationTime(advance, now);
+      return typeof observed === "number" ? now : observed;
     });
     if (typeof checkedAt !== "number")
       return yield* Effect.fail(
         checkedAt.reason === "unavailable" ? unavailable() : conflict(),
       );
+    if (!tracked.validAt(actor.sessionActiveAt, checkedAt, checkedAt))
+      return yield* Effect.fail(conflict());
     if (
       (yield* firstOwnerStatus.pipe(
         Effect.mapError((error) =>
@@ -252,7 +256,9 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
 
     const receipt = time.exclusive((advance) => {
       const sampled = clock.currentTimeMillisUnsafe();
-      const recordedAt = Math.floor(sampled / 1000);
+      const recordedAt = observeInvitationTime(advance, sampled);
+      if (typeof recordedAt !== "number")
+        return recordedAt.reason === "unavailable" ? null : undefined;
       const window = {
         start: recordedAt,
         end: recordedAt + 1,
@@ -263,8 +269,6 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
         uncertain = error?.reason === "unavailable";
         return !error;
       };
-      // Persist the observation even when a nomination or grant is stale.
-      if (!current()) return uncertain ? null : undefined;
       const decoded = makeReceipt({
         action: "EnrolApprover",
         nomination,

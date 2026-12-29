@@ -111,7 +111,7 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
         const current = hostFor(
           restarted,
           { ...registration, nomination },
-          restart.commitReceipt,
+          restart.receipts,
         );
         const replay = enrolApprover(
           current,
@@ -316,7 +316,6 @@ test("revocation and expiry during submission survive retry and time reversal", 
       expect(
         (yield* Effect.flip(
           run(undefined, {
-            current: () => moved,
             insertIfCurrent(...args) {
               Object.assign(registration.rules, {
                 revoked: [registration.nomination.nominee],
@@ -585,18 +584,25 @@ test("a second matching journal cannot pair its insert with the original dispatc
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { hostFor, run, recorded } = yield* setup(db);
+      const { hostFor, run, recorded, now, signIn, confirm } = yield* setup(db);
       using other = fresh();
       save(other, readReady(db));
       other.run("UPDATE dispatch_ready SET seeded=1");
       other.run(
         "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
       );
-      expect(recorded(other)).toBeNull();
-      expect((yield* Effect.flip(run(undefined, hostFor(other)))).status).toBe(
-        503,
-      );
-      expect(recorded(other)).toBeNull();
+      const before = readReady(db);
+      for (const input of [
+        confirm(),
+        confirm(yield* signIn({ exp: now + 5 })),
+      ]) {
+        expect((yield* Effect.flip(run(input, hostFor(other)))).status).toBe(
+          503,
+        );
+        expect(recorded(other)).toBeNull();
+        expect(readReady(other)).toEqual(before);
+        expect(readReady(db)).toEqual(before);
+      }
       expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));

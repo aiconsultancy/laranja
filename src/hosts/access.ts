@@ -114,6 +114,27 @@ export function changeAuthority(
 
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+// The mapper only classifies jose's verified expiration. No journal I/O
+// runs in a promise rejection handler or uses a timestamp from a token.
+function verifiedExpiry(error: unknown, sampled: number | undefined) {
+  if (
+    sampled === undefined ||
+    !(error instanceof errors.JWTExpired) ||
+    error.claim !== "exp"
+  )
+    return;
+  const { payload } = error;
+  if (
+    payload.iat !== undefined &&
+    payload.exp !== undefined &&
+    payload.iat < payload.exp &&
+    payload.exp <= Math.floor(sampled / 1000) &&
+    Schema.is(Principal)(identity(payload))
+  )
+    return sampled;
+  return undefined;
+}
+
 export const verifier = (
   options: RemoteJWKSetOptions = {},
   time: "system" | "tracked" = "system",
@@ -127,9 +148,9 @@ export const verifier = (
   return Effect.fn("gateway.authorize")(function* (
     raw: string,
     request: Request,
-    onVerifiedExpiry?: (sampledMillis: number) => void,
+    onVerifiedTime?: (sampledMillis: number) => void,
   ) {
-    if (onVerifiedExpiry && time !== "tracked")
+    if (onVerifiedTime && time !== "tracked")
       return yield* Effect.fail(denied());
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (!token || token.length > 16384) return yield* Effect.fail(denied());
@@ -152,6 +173,9 @@ export const verifier = (
     // system clock. Tracked callers also check the session at commit.
     const sampled =
       time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
+    const retain = (millis: number | undefined) => {
+      if (millis !== undefined) onVerifiedTime?.(millis);
+    };
     const { payload } = yield* Effect.tryPromise({
       try: () =>
         jwtVerify(token, keys, {
@@ -165,30 +189,21 @@ export const verifier = (
                 currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
               }),
         }),
-      catch: (error) => {
-        // jose checks the signature, issuer, audience and required claims
-        // before reporting expiration. Only retain our own clock sample.
-        if (
-          onVerifiedExpiry &&
-          sampled !== undefined &&
-          error instanceof errors.JWTExpired &&
-          error.claim === "exp" &&
-          error.payload.iat !== undefined &&
-          error.payload.exp !== undefined &&
-          error.payload.iat < error.payload.exp &&
-          error.payload.exp <= Math.floor(sampled / 1000) &&
-          Schema.is(Principal)(identity(error.payload))
-        )
-          onVerifiedExpiry(sampled);
-        return denied();
-      },
-    });
-    const now = yield* Clock.currentTimeMillis;
-    if (payload.iat === undefined || payload.iat > now / 1000)
-      return yield* Effect.fail(denied());
+      catch: (error) => verifiedExpiry(error, sampled),
+    }).pipe(
+      Effect.catch((expired) => {
+        retain(expired);
+        return Effect.fail(denied());
+      }),
+    );
     const who = yield* Schema.decodeUnknownEffect(Principal)(
       identity(payload),
     ).pipe(Effect.mapError(denied));
+    retain(sampled);
+    const now = yield* Clock.currentTimeMillis;
+    retain(now);
+    if (payload.iat === undefined || payload.iat > now / 1000)
+      return yield* Effect.fail(denied());
     const authority = changeAuthority(policy, who);
     const grants = grantsFor(policy, who);
     return {
