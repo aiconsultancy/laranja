@@ -66,6 +66,10 @@ const rehearsal = Effect.gen(function* () {
   };
   const actor = yield* authorize(raw, new Request(uri, { headers }));
   let current = true;
+  const delayedJoin =
+    mode === "stall-rpc-denial" ||
+    mode === "stall-http-denial" ||
+    mode === "stall-post-defect";
   let stalled = false;
   let coordinatorCalls = 0;
   let posts = 0;
@@ -314,17 +318,20 @@ const rehearsal = Effect.gen(function* () {
           { headers: { "content-type": "application/json" } },
         );
       }
-      if (
-        (mode === "stall-rpc-denial" || mode === "stall-post-defect") &&
-        deliveries === 1
-      ) {
+      if (delayedJoin && deliveries === 1) {
         yield* Effect.addFinalizer(() => Effect.sleep("480 millis"));
         if (mode === "stall-post-defect")
           return yield* Effect.die("private-token");
+        if (mode === "stall-http-denial")
+          return new Response("private-token", { status: 403 });
         return Response.json({
           jsonrpc: "2.0",
           id: 3,
-          error: { code: -32003, message: "private-token" },
+          error: {
+            code: -32003,
+            message: "private-token",
+            data: { detail: "/private/path" },
+          },
         });
       }
       if (
@@ -434,11 +441,7 @@ const rehearsal = Effect.gen(function* () {
     coordinatorCalls !== 1
   )
     return yield* failed();
-  if (
-    (mode === "stall-rpc-denial" || mode === "stall-post-defect") &&
-    (posts !== 2 || !current)
-  )
-    return yield* failed();
+  if (delayedJoin && (posts !== 2 || !current)) return yield* failed();
   if (
     (mode === "stall-gateway" || mode === "stall-join-defect") &&
     (posts !== 2 || !cancelled)

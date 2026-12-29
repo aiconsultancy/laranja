@@ -63,7 +63,11 @@ const ResponseBody = Schema.Union([
   Schema.Struct({
     jsonrpc: Schema.Literal("2.0"),
     id,
-    error: Schema.Struct({ code: Schema.Int, message: Schema.String }),
+    error: Schema.Struct({
+      code: Schema.Int,
+      message: Schema.String,
+      data: Schema.optionalKey(Schema.Unknown),
+    }),
   }),
 ]);
 const Server = Schema.Struct({
@@ -197,9 +201,12 @@ const gatewayReply = Effect.fnUntraced(function* (
     strict,
   );
   if (reply.id !== requestId) return yield* failed();
+  if ("result" in reply) return reply;
   // Cleanup can outlive the deadline and replace this reply with a timeout.
-  if ("error" in reply && reply.error.code === -32003) stop();
-  return reply;
+  // Keep only the code across the producer join.
+  const { code } = reply.error;
+  if (code === -32003) stop();
+  return { error: { code } };
 });
 
 function sameScope(

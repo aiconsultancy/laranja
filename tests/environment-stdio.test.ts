@@ -48,6 +48,11 @@ const events = {
   id: "events-4",
   params: { name: "get_environment_events", arguments: { operation } },
 };
+const deniedReads = [get.id, events.id].map((id) => ({
+  jsonrpc,
+  id,
+  error: { code: -32003, message: "Access denied" },
+}));
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const bytes = (...messages: readonly unknown[]) =>
   Buffer.from(messages.map((m) => encode(m) + "\n").join(""));
@@ -151,15 +156,7 @@ test.each([
     const result = run(bytes(...start, list, get, events), mode);
     if (mode === "reader")
       expect(result[1]).toEqual({ jsonrpc, id: 2, result: { tools: [] } });
-    for (const [index, id] of [
-      [2, 3],
-      [3, events.id],
-    ] as const)
-      expect(result[index]).toEqual({
-        jsonrpc,
-        id,
-        error: { code: -32003, message: "Access denied" },
-      });
+    expect(result.slice(2)).toEqual(deniedReads);
   },
 );
 
@@ -423,6 +420,8 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
         () => view(events.id, { ...page, operation: "other" }),
         () => view(events.id, { ...page, mode: "resumed" }),
         (row: unknown) => Response.json({ ...fields(row), jsonrpc, error }),
+        (row: unknown) =>
+          Response.json({ ...fields(row), jsonrpc, data: "private-token" }),
         accessDenied,
         () =>
           Response.json({
@@ -551,6 +550,35 @@ test.each([401, 403, 500, 200])(
     ),
 );
 
+test("only a matching denial latches access and its optional data stays private", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const error = {
+        code: -32003,
+        message: "private-token",
+        data: [null, { path: "/private/path" }],
+      };
+      const { calls, output } = yield* client(() =>
+        Response.json({ jsonrpc, id: get.id, error }),
+      );
+      expect(calls).toHaveLength(2);
+      expect(output.slice(2)).toEqual(deniedReads);
+      for (const invalid of [
+        { jsonrpc, id: 4, error },
+        { jsonrpc, id: get.id, error, result: {} },
+        { jsonrpc, id: get.id, error: { ...error, extra: true } },
+      ]) {
+        const rejected = yield* client(() => Response.json(invalid));
+        expect(rejected.calls).toHaveLength(3);
+        expect(rejected.output[2]).toEqual({
+          jsonrpc,
+          id: get.id,
+          error: { code: -32603, message: "Environment unavailable" },
+        });
+      }
+    }),
+  ));
+
 test("a rejected cancellation cannot undo a gateway denial", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -644,13 +672,12 @@ for (const mode of [
   "stall-gateway",
   "stall-join-defect",
   "stall-rpc-denial",
+  "stall-http-denial",
   "stall-post-defect",
 ]) {
   test(`stream failure revokes access before a second request (${mode})`, () => {
     const results = run(bytes(...start, get, events), mode);
-    expect(results).toHaveLength(3);
-    for (const result of results.slice(1))
-      expect(result).toMatchObject({ error: { code: -32003 } });
+    expect(results.slice(1)).toEqual(deniedReads);
   });
 }
 
@@ -662,9 +689,7 @@ test("an unread response closes before a delayed producer join and the next requ
 
 test("a slow coordinator denial revokes the session before cleanup", () => {
   const results = run(bytes(...start, get, events), "slow-denial");
-  for (const result of results.slice(1))
-    expect(result).toMatchObject({ error: { code: -32003 } });
-  expect(results).toHaveLength(3);
+  expect(results.slice(1)).toEqual(deniedReads);
 });
 
 test("tool discovery rejects duplicate or incomplete local definitions", () =>
