@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema, Stream } from "effect";
+import { Clock, Duration, Effect, Schema, Stream } from "effect";
 import { customFetch, exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { Policy, verifier } from "../src/hosts/access.ts";
@@ -7,7 +7,7 @@ import {
   EnvironmentStdio,
   serveEnvironmentStdio,
 } from "../src/hosts/environment-stdio.ts";
-import { gateway } from "../src/hosts/gateway.ts";
+import { gatewayHandler } from "../src/hosts/gateway.ts";
 import { PlanError } from "../src/preview-plan/index.ts";
 
 const failed = () => PlanError.make({ phase: "evidence" });
@@ -58,7 +58,7 @@ const rehearsal = Effect.gen(function* () {
     },
     "tracked",
   );
-  const worker = gateway(authorize, () => Effect.die(failed()));
+  const handle = gatewayHandler(authorize, () => Effect.die(failed()));
   const headers = {
     "Cf-Access-Jwt-Assertion": signed,
     "Content-Type": "application/json",
@@ -66,6 +66,8 @@ const rehearsal = Effect.gen(function* () {
   };
   const actor = yield* authorize(raw, new Request(uri, { headers }));
   let current = true;
+  let stalled = false;
+  let cancelled = false;
   let expired = false;
   let reversed = false;
   let elapsed = 0n;
@@ -90,6 +92,22 @@ const rehearsal = Effect.gen(function* () {
             (await request.text()) !== "{}"
           )
             return new Response(null, { status: 403 });
+          if (mode === "stall") {
+            if (!stalled) {
+              stalled = true;
+              return new Promise<Response>((resolve) => {
+                request.signal.addEventListener(
+                  "abort",
+                  () => {
+                    cancelled = true;
+                    resolve(new Response(null, { status: 503 }));
+                  },
+                  { once: true },
+                );
+              });
+            }
+            if (!cancelled) return new Response(null, { status: 409 });
+          }
           if (mode === "hold")
             return new Response("/private/path private-token", { status: 409 });
           if (mode === "refused")
@@ -152,17 +170,16 @@ const rehearsal = Effect.gen(function* () {
     currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
     monotonicTimeNanos: clock.monotonicTimeNanos,
     monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe() + elapsed,
-    sleep: (d) => clock.sleep(d),
+    sleep: (d) =>
+      clock.sleep(
+        (mode === "stall" || mode === "no-reader") &&
+          Duration.toMillis(d) === 10000
+          ? Duration.millis(350)
+          : d,
+      ),
   };
   const post: typeof EnvironmentStdio.Service.post = (body) =>
-    Effect.tryPromise({
-      try: (signal) =>
-        worker.fetch(
-          new Request(uri, { method: "POST", headers, body, signal }),
-          environment,
-        ),
-      catch: failed,
-    });
+    handle(new Request(uri, { method: "POST", headers, body }), environment);
   // The authenticated reader lives here. Transfer a complete frame to its
   // pending read, with no intervening IO, queue or partial writes. Only
   // the test harness sees the synthetic transcript on process stdout.
@@ -175,6 +192,7 @@ const rehearsal = Effect.gen(function* () {
   }).pipe(Effect.flatMap((ok) => (ok ? Effect.void : Effect.fail(failed()))));
   const writable = Effect.gen(function* () {
     yield* drained;
+    if (mode === "no-reader" && deliveries === 1) return yield* Effect.never;
     const pending = new Promise<Uint8Array>((resolve) => {
       receive = resolve;
     });

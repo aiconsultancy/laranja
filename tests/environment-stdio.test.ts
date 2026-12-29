@@ -530,8 +530,9 @@ test.each([401, 403, 500, 200])(
       Effect.gen(function* () {
         let opened = 0;
         let cancelled = 0;
+        const order: number[] = [];
         const { output } = yield* client(() => {
-          expect(cancelled).toBe(opened);
+          order.push(cancelled);
           opened++;
           return new Response(
             new ReadableStream<Uint8Array>({
@@ -542,7 +543,7 @@ test.each([401, 403, 500, 200])(
             { status, headers: { "content-type": "text/plain" } },
           );
         });
-        expect(opened).toBeGreaterThan(0);
+        expect(order).toEqual(status === 401 || status === 403 ? [0] : [0, 1]);
         expect(cancelled).toBe(opened);
         expect(encode(output)).not.toContain("structuredContent");
       }),
@@ -606,4 +607,14 @@ test("a second read with the same id is refused in the ready phase", () => {
     error: { code: -32600, message: "Invalid request" },
   });
   expect(data(output[3])).toMatchObject({ operation, mode: "snapshot" });
+});
+
+test("a timeout interrupts the stalled coordinator before a second read begins", () => {
+  const results = run(bytes(...start, get, events), "stall");
+  expect(results[1]).toMatchObject({ id: get.id, error: { code: -32603 } });
+  expect(data(results[2])).toMatchObject({ operation, mode: "snapshot" });
+});
+
+test("capacity timeout ends a session without publishing the waiting frame", () => {
+  expect(run(bytes(...start, get, events), "no-reader", 1)).toHaveLength(1);
 });
