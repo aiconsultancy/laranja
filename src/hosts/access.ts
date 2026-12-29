@@ -1,6 +1,7 @@
 import { Clock, DateTime, Effect, Schema } from "effect";
 import {
   createRemoteJWKSet,
+  errors,
   jwtVerify,
   type RemoteJWKSetOptions,
   type JWTPayload,
@@ -126,7 +127,10 @@ export const verifier = (
   return Effect.fn("gateway.authorize")(function* (
     raw: string,
     request: Request,
+    onVerifiedExpiry?: (sampledMillis: number) => void,
   ) {
+    if (onVerifiedExpiry && time !== "tracked")
+      return yield* Effect.fail(denied());
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (!token || token.length > 16384) return yield* Effect.fail(denied());
     const policy = yield* Schema.decodeEffect(Schema.fromJsonString(Policy))(
@@ -161,7 +165,23 @@ export const verifier = (
                 currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
               }),
         }),
-      catch: denied,
+      catch: (error) => {
+        // jose checks the signature, issuer, audience and required claims
+        // before reporting expiration. Only retain our own clock sample.
+        if (
+          onVerifiedExpiry &&
+          sampled !== undefined &&
+          error instanceof errors.JWTExpired &&
+          error.claim === "exp" &&
+          error.payload.iat !== undefined &&
+          error.payload.exp !== undefined &&
+          error.payload.iat < error.payload.exp &&
+          error.payload.exp <= Math.floor(sampled / 1000) &&
+          Schema.is(Principal)(identity(error.payload))
+        )
+          onVerifiedExpiry(sampled);
+        return denied();
+      },
     });
     const now = yield* Clock.currentTimeMillis;
     if (payload.iat === undefined || payload.iat > now / 1000)

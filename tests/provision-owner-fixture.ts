@@ -202,7 +202,12 @@ export const handoff = Effect.fnUntraced(function* (
   return {
     // A trusted operator receipt shares the active dispatch transaction
     // and its final readiness checks. Never expose this to a visitor.
-    commitReceipt: (guard: () => boolean, submit: () => void) => {
+    commitReceipt: (
+      journal: InstallationJournal,
+      guard: () => boolean,
+      submit: () => void,
+    ) => {
+      ok(db === journal);
       ok(active);
       const { snapshot, commit } = active;
       if (!guard()) return false;

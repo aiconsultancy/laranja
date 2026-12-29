@@ -17,7 +17,7 @@ import {
   install,
   retained,
 } from "../../tests/provision-owner-fixture.ts";
-import { policy, sign } from "../../tests/site-fixture.ts";
+import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
 import {
   ApproverNomination,
   enrolApprover,
@@ -78,25 +78,33 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     },
     policyVersion,
   };
-  const recorded = (db: Database) => {
-    const snapshot = readReady(db, (current) => retained(current, original));
-    const row = db
-      .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
-      .get();
-    if (!row) return null;
-    const receipt = Option.getOrThrow(decode(row.data));
-    const { invitation } = snapshot.control;
-    ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
-    ok(isDeepStrictEqual(invitation.record, receipt.nomination.owner));
-    strictEqual(row.data, Option.getOrThrow(encode(receipt)));
-    return receipt;
+  const recorded = (db: Database): typeof EnrolmentReceipt.Type | null => {
+    let found: typeof EnrolmentReceipt.Type | null = null;
+    readReady(db, (snapshot) => {
+      retained(snapshot, original);
+      const row = db
+        .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
+        .get();
+      if (!row) return;
+      const receipt = Option.getOrThrow(decode(row.data));
+      const { invitation } = snapshot.control;
+      ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
+      ok(isDeepStrictEqual(invitation.record, receipt.nomination.owner));
+      strictEqual(row.data, Option.getOrThrow(encode(receipt)));
+      found = receipt;
+    });
+    return found;
   };
   const hostFor = (
     db: Database,
     current = registration,
     commit = commitReceipt,
   ): Host => ({
-    current: () => structuredClone(current),
+    verify: trackedAccess,
+    current: () => {
+      recorded(db);
+      return structuredClone(current);
+    },
     insertIfCurrent(expected, receipt, guard) {
       const live = load(db);
       if (
@@ -111,7 +119,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
         return false;
       const data = Option.getOrThrow(encode(receipt));
       const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
-      return commit(guard, () => strictEqual(insert.run(data).changes, 1));
+      return commit(db, guard, () => strictEqual(insert.run(data).changes, 1));
     },
     recorded: () => {
       const receipt = recorded(db);

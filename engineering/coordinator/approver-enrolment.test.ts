@@ -20,7 +20,7 @@ import {
   save,
 } from "../../tests/provision-installation-fixture.ts";
 import { handoff } from "../../tests/provision-owner-fixture.ts";
-import { policy, sign } from "../../tests/site-fixture.ts";
+import { authorize, policy, sign } from "../../tests/site-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import {
   enrolApprover,
@@ -39,6 +39,7 @@ export type EnrolmentContract = [
     Effect.Success<ReturnType<typeof nominationDigest>>
   >,
   Has<"ApproverNominationId", Receipt["nomination"]["id"]>,
+  Has<"ApproverNominationExpiry", Receipt["nomination"]["expires"]>,
   Has<"ApproverNominationTime", Receipt["nomination"]["openedAt"]>,
   Has<"ApproverSignIn", Receipt["authenticatedAt"]>,
   Has<"ApproverEnrolmentTime", Receipt["recordedAt"]>,
@@ -172,7 +173,7 @@ test("a fresh human must explicitly confirm this nomination on this installation
         yield* Effect.promise(() => sign("")),
         yield* signIn({ email: "OWNER@example.org" }),
         yield* signIn({ email_verified: false }),
-        yield* signIn({ laranja_enrolment: "b".repeat(32) }),
+        yield* signIn({ laranja_enrolment: "b".repeat(64) }),
         yield* signIn({ identity_provider_id: "other" }),
         yield* signIn({ auth_time: now + 4 }),
         yield* signIn({ aud: [policy.audience, "extra"] }),
@@ -203,7 +204,8 @@ test("the operator must retain the exact claim, project, nomination and active i
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { recorded, registration, run, hostFor, now } = yield* setup(db);
+      const { recorded, registration, run, hostFor, now, signIn, confirm } =
+        yield* setup(db);
       const { rules, nomination, project } = registration;
       const change = (patch: Partial<Registration>, status = 403) =>
         Effect.flip(
@@ -213,6 +215,7 @@ test("the operator must retain the exact claim, project, nomination and active i
         { nominee: "user:owner" },
         { nominee: "service:bot.access" },
         { id: "bad" },
+        { expires: now + 120 },
         { openedAt: now },
       ])
         yield* change({ nomination: { ...nomination, ...patch } }, 409);
@@ -226,6 +229,16 @@ test("the operator must retain the exact claim, project, nomination and active i
           owner: { ...nomination.owner, boundAt: now - 1 },
         },
       });
+      const altered = {
+        ...nomination,
+        owner: { ...nomination.owner, boundAt: now - 1 },
+      };
+      const signed = confirm(yield* signIn({}, "check", altered));
+      expect(
+        (yield* Effect.flip(
+          run(signed, hostFor(db, { ...registration, nomination: altered })),
+        )).status,
+      ).toBe(409);
       yield* change({ project: { ...project, plan: "b".repeat(64) } });
       yield* change({
         project: { ...project, scope: "studio/other/production" },
@@ -238,22 +251,35 @@ test("the operator must retain the exact claim, project, nomination and active i
       ])
         yield* change({ rules: { ...rules, ...patch } }, 409);
       const { operation, generation, plan } = request;
+      const delegation = {
+        operation,
+        generation,
+        plan,
+        id: "test",
+        team: "review",
+        agent: "service:bot.access",
+        delegator: nomination.nominee,
+        expires: (now + 90) * 1000,
+      };
       for (const patch of [
         { observer: nomination.nominee },
         { policy: { ...rules.policy, runner: nomination.nominee } },
+        { delegations: [delegation] },
         {
           delegations: [
             {
-              operation,
-              generation,
-              plan,
-              id: "test",
-              team: "review",
-              agent: "service:bot.access",
-              delegator: nomination.nominee,
-              expires: (now + 90) * 1000,
+              ...delegation,
+              agent: nomination.nominee,
+              delegator: "user:reader",
             },
           ],
+        },
+        {
+          rollbackRecovery: {
+            target: { operation, generation, plan, scope: rules.scope },
+            successor: nomination.nominee,
+            expires: delegation.expires,
+          },
         },
         { policy: { ...rules.policy, verifiers: [] } },
         {
@@ -348,7 +374,7 @@ test("the original signed session must still be valid after inspecting the insta
       });
       const attempt = enrolApprover(
         host,
-        confirm(yield* signIn({ exp: now + 60 })),
+        confirm(yield* signIn({ nbf: now + 5, exp: now + 60 })),
       ).pipe(
         Effect.provideService(InstallationReader, delayed),
         Effect.provideContext(visitor),
@@ -436,14 +462,24 @@ test("the first verified expiry advances operator time before a clock reversal",
       using db = fresh();
       const { recorded, now, clock, run, confirm, signIn } = yield* setup(db);
       const token = yield* signIn({ exp: now + 60 });
-      yield* clock.setTime((now + 60) * 1000);
-      expect((yield* Effect.flip(run(confirm("unverified")))).status).toBe(403);
+      yield* clock.setTime((now + 62) * 1000);
+      for (const invalid of [
+        "unverified",
+        token + "a",
+        yield* signIn({ exp: now + 60, aud: ["other"] }),
+        yield* signIn({ exp: now + 60, sub: "" }),
+      ]) {
+        expect((yield* Effect.flip(run(confirm(invalid)))).status).toBe(403);
+      }
+      expect(
+        (yield* Effect.flip(run(confirm(token), { verify: authorize }))).status,
+      ).toBe(403);
       expect(readReady(db).control.invitation?.greatestSecond).toBe(
         InvitationWatermark.make(now),
       );
-      expect((yield* Effect.flip(run(confirm(token)))).status).toBe(409);
+      expect((yield* Effect.flip(run(confirm(token)))).status).toBe(403);
       expect(readReady(db).control.invitation?.greatestSecond).toBe(
-        InvitationWatermark.make(now + 60),
+        InvitationWatermark.make(now + 62),
       );
       yield* clock.setTime((now + 5) * 1000);
       expect((yield* Effect.flip(run(confirm(token)))).status).toBe(409);
@@ -537,5 +573,30 @@ test("receipt recovery requires the entire last eligible second and a retained c
       ).toBe(true);
       db.run("UPDATE installation SET greatest = ?", [now + 88]);
       expect(() => recorded(db)).toThrow();
+      expect(db.query("SELECT id FROM quarantine").get()).toBeTruthy();
+      db.run("UPDATE installation SET greatest = ?", [now + 90]);
+      using restart = db.reopen();
+      expect(() => recorded(restart)).toThrow();
+      expect((yield* Effect.flip(run())).status).toBe(503);
+    }).pipe(Effect.scoped),
+  ));
+
+test("a second matching journal cannot pair its insert with the original dispatch", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { hostFor, run, recorded } = yield* setup(db);
+      using other = fresh();
+      save(other, readReady(db));
+      other.run("UPDATE dispatch_ready SET seeded=1");
+      other.run(
+        "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
+      );
+      expect(recorded(other)).toBeNull();
+      expect((yield* Effect.flip(run(undefined, hostFor(other)))).status).toBe(
+        503,
+      );
+      expect(recorded(other)).toBeNull();
+      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
     }).pipe(Effect.scoped),
   ));
