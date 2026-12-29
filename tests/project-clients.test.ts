@@ -6,6 +6,7 @@ import { PhasePage } from "../src/hosts/environment-events.ts";
 import { Generation } from "../src/release/index.ts";
 import {
   approval,
+  directEnvironmentView,
   environmentSite,
   environmentView,
   platformEnvironmentView,
@@ -364,6 +365,7 @@ test("dashboard confirms one exact environment action and reloads the view witho
   expect(page.headers.get("Cache-Control")).toBe("no-store");
   const content = await page.text();
   expect(content).not.toContain("Platform release");
+  expect(content).not.toContain("Tests ·");
   expect(content).toContain("Approve release");
   expect(content).toContain("user:alex");
   expect(content).toContain(approval.planId);
@@ -611,4 +613,45 @@ test("follow release decisions across CLI and MCP with fresh actions and permiss
   expect(
     await (await next.call("/p/mcp", rpc(name, query))).json(),
   ).toMatchObject({ error: { code: -32003 } });
+});
+
+test("direct delivery keeps skipped tests separate from measured health across release clients", async () => {
+  const view = directEnvironmentView;
+  if (!view.direct) throw new Error("Missing direct delivery fixture");
+  for (const [health, label] of [
+    ["healthy", "Healthy"],
+    ["unknown", "Health unknown"],
+  ] as const) {
+    const snapshot = { ...view, health };
+    const { call, inputs } = environmentSite(snapshot);
+    const page = await call("/p/environment");
+    expect(page.status).toBe(200);
+    const content = await page.text();
+    for (const text of [
+      "Direct delivery · ",
+      "welcome",
+      "Tests · Not run",
+      label,
+      "2026-12-18T14:21:00.000Z",
+      view.direct.planId,
+    ])
+      expect(content).toContain(text);
+    expect(content).not.toContain("<form");
+    expect(
+      await (await call("/p/project", command("get_environment"))).json(),
+    ).toEqual(snapshot);
+    const get = await call("/p/mcp", rpc("get_environment"));
+    expect(bodyOf(await get.json()).result.structuredContent).toEqual(snapshot);
+    const operation = "publish-welcome";
+    const events = await call(
+      "/p/mcp",
+      rpc("get_environment_events", { operation }),
+    );
+    expect(bodyOf(await events.json()).result.structuredContent).toMatchObject({
+      operation,
+      mode: "snapshot",
+      snapshot,
+    });
+    expect(inputs).toEqual([{}, {}, {}, {}]);
+  }
 });

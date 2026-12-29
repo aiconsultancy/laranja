@@ -1,0 +1,5 @@
+{
+  "title": "Show skipped tests alongside observed health",
+  "layout": "side-by-side",
+  "panels": [{ "image": "wide-before.png" }, { "image": "wide-after.png" }]
+}
