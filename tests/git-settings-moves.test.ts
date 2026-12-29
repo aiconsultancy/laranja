@@ -44,7 +44,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       const { accepted, retained } = yield* reviewed();
       const current = { ...initialized, accepted, policy: recoveryPolicy };
       const text = yaml.replace("expected: 0", "expected: 1");
-      const { incoming, writer, authorToken } = yield* submitted(
+      const { incoming, writer, locks, authorToken } = yield* submitted(
         text,
         current,
         "normal",
@@ -55,6 +55,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       const start =
         yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(current);
       const moved = yield* observeSettingsMove(start, incoming.head, incoming);
+      yield* locks({ ...state.locked, warningHours: true });
       const rejected = writer({
         ...moved,
         incoming,
@@ -172,7 +173,8 @@ test("the exact retained pin and live ref are required for either outcome", () =
       ]) {
         const changedPin = action === "swap" || action === "specification";
         for (const warningHours of changedPin ? [false] : [true, false]) {
-          const { incoming, writer, changeCandidate } = yield* submitted();
+          const { incoming, writer, locks, changeCandidate } =
+            yield* submitted();
           const sibling = incoming.review.candidates[1]?.pin;
           if (!sibling) return yield* Effect.die("Missing alternative pin");
           const pin = action === "swap" ? sibling : { ...incoming.pin };
@@ -192,6 +194,7 @@ test("the exact retained pin and live ref are required for either outcome", () =
                   : pin,
             },
           };
+          yield* locks(initial.locked);
           const pending = { ...writer(initial), retained: retain(initial) };
           expect(
             (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
@@ -288,6 +291,13 @@ test("Git and gateway writers compete for the same project object, including an 
       expect((yield* acceptedSettings(pending, request())).head).toBe(
         receipt.head,
       );
+
+      const marker = storage.values.get(key);
+      if (!marker) return yield* Effect.die("Missing reservation");
+      storage.values.delete(key);
+      expect((yield* Effect.flip(inFlight.apply(apply))).status).toBe(409);
+      expect(storage.values.has(key)).toBe(false);
+      storage.values.set(key, marker);
 
       const sibling = projectConfig(
         store,
@@ -415,6 +425,7 @@ test("the first decision across handles survives a concurrent change of locks", 
     Effect.gen(function* () {
       for (const warningHours of [true, false]) {
         const { incoming, writer, locks, refresh } = yield* submitted();
+        yield* locks({ ...state.locked, warningHours });
         const first = writer({
           ...firstMove,
           incoming,
@@ -588,15 +599,16 @@ test("the archive is checked again inside each decision transaction", () =>
       const { accepted, retained } = yield* reviewed();
       const current = { ...initialized, accepted, policy: recoveryPolicy };
       for (const warningHours of [true, false]) {
-        const { incoming, writer, loseArchive, authorToken } = yield* submitted(
-          yaml
-            .replace("expected: 0", "expected: 1")
-            .replace("warningHours: 4", "warningHours: 1"),
-          current,
-          "normal",
-          undefined,
-          { retained },
-        );
+        const { incoming, writer, locks, loseArchive, authorToken } =
+          yield* submitted(
+            yaml
+              .replace("expected: 0", "expected: 1")
+              .replace("warningHours: 4", "warningHours: 1"),
+            current,
+            "normal",
+            undefined,
+            { retained },
+          );
         const initial = {
           ...current,
           incoming,
@@ -604,6 +616,7 @@ test("the archive is checked again inside each decision transaction", () =>
           head: incoming.head,
           locked: { ...state.locked, warningHours },
         };
+        yield* locks(initial.locked);
         const pending = writer(initial);
         const verify: typeof authorize = (raw, req) =>
           authorize(raw, req).pipe(Effect.tap(() => Effect.sync(loseArchive)));

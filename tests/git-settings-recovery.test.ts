@@ -835,3 +835,26 @@ test("an operator can revoke a review and tighten a lock while the projection is
       (yield* Effect.flip(verifySettingsAcceptance(writer, request()))).phase,
     ).toBe("conflict");
   }).pipe(Effect.runPromise));
+
+test("a stale standalone projection cannot unlock a protected edit", () =>
+  Effect.gen(function* () {
+    const { incoming, locks, writer } = yield* submitted();
+    yield* locks({ ...state.locked, warningHours: true });
+    const pending = writer({ ...firstMove, incoming });
+    expect(
+      (yield* Effect.flip(verifySettingsAcceptance(pending, request()))).phase,
+    ).toBe("store");
+    expect(pending.current()).toBeUndefined();
+  }).pipe(Effect.runPromise));
+
+test("a shared project preserves undecidable evidence before a late approval", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const patch = yield* project.next(yaml, "late-approval");
+    const original = project.history().at(-1);
+    expect(original?.observed?.approvalSequence).toBeNull();
+    expect(original?.comparison?.sequence).toBe(patch.incoming.sequenceAtMove);
+    expect(original?.comparison?.candidates[0].approval).toBeNull();
+    expect(original?.archive.incoming).toBeUndefined();
+    expect((yield* restart(patch.writer())).incoming).toBeUndefined();
+  }).pipe(Effect.runPromise));

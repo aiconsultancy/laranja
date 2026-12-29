@@ -467,7 +467,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
       const { accepted, retained } = yield* reviewed();
       const current = { ...initialized, accepted, policy: recoveryPolicy };
       const proposed = yaml.replace("expected: 0", "expected: 1");
-      const { incoming, authorToken, writer, tree } = yield* submitted(
+      const { incoming, authorToken, writer, locks, tree } = yield* submitted(
         proposed.replace("warningHours: 4", "warningHours: 0"),
         current,
         "normal",
@@ -481,6 +481,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
         locked: { ...state.locked, warningHours: true },
       };
       const actor = request(authorToken);
+      yield* locks(pending.locked);
       const durable = writer(pending);
       const text = proposed.replace("Check navigation.", "Review on mobile.");
       const early = yield* proposeSettings(durable, actor, text);
@@ -583,7 +584,7 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
         locked: { guidance: false, warningHours: true },
         policy: recoveryPolicy,
       };
-      const { incoming, authorToken, writer } = yield* submitted(
+      const { incoming, authorToken, writer, locks } = yield* submitted(
         yaml.replace("expected: 0", "expected: 1"),
         current,
         "normal",
@@ -614,6 +615,7 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
         (yield* Effect.flip(verifySettingsAcceptance(wrongRef, actor))).phase,
       ).toBe("store");
       expect(wrongRef.current()).toEqual(swapped);
+      yield* locks(state.locked);
       const pending = writer({ ...first, locked: state.locked });
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(pending, actor))).phase,
@@ -746,6 +748,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
           incoming: child.incoming,
         };
         // Independent hosts exercise the two outcomes from this same starting state.
+        yield* child.locks({ ...state.locked, warningHours: true });
         const blocked = child.writer({
           ...tip,
           locked: { ...state.locked, warningHours: true },
@@ -785,12 +788,13 @@ test("an expired caller cannot publish either acceptance or rejection", () =>
       const verify: typeof authorize = (raw, req) =>
         authorize(raw, req).pipe(Effect.tap(() => TestClock.adjust("2 hours")));
       for (const warningHours of [true, false]) {
-        const { incoming, writer } = yield* submitted();
+        const { incoming, writer, locks } = yield* submitted();
         const initial = {
           ...firstMove,
           incoming,
           locked: { ...state.locked, warningHours },
         };
+        yield* locks(initial.locked);
         const pending = { ...writer(initial), verify };
         const failure = yield* Effect.gen(function* () {
           yield* TestClock.setTime(now);
@@ -808,7 +812,7 @@ test("a journal write between approval and binding cannot authorise acceptance o
   Effect.runPromise(
     Effect.gen(function* () {
       for (const warningHours of [true, false]) {
-        const { incoming, cleanup, writer } = yield* submitted();
+        const { incoming, cleanup, writer, locks } = yield* submitted();
         const latest = yield* cleanup;
         expect(latest.review.review).not.toBe(incoming.review.review);
         const initial = {
@@ -816,6 +820,7 @@ test("a journal write between approval and binding cannot authorise acceptance o
           incoming,
           locked: { ...state.locked, warningHours },
         };
+        yield* locks(initial.locked);
         const pending = writer(initial);
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(pending, request())))

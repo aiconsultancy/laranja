@@ -338,6 +338,10 @@ const observeTree = Effect.fnUntraced(function* (
   prior: Project["ledger"],
   tree: GitTree,
   incoming?: Snapshot["incoming"],
+  evidence?: {
+    observed: typeof GitSettingsObservation.Type;
+    comparison: typeof Comparison.Type;
+  },
 ) {
   const snapshot = load(project);
   if (!snapshot || project.ledger !== prior || snapshot.head === tree.revision)
@@ -355,8 +359,8 @@ const observeTree = Effect.fnUntraced(function* (
     moved,
     settingsArchive(moved),
     observed,
-    incoming,
-    incoming?.review,
+    evidence?.observed,
+    evidence?.comparison,
   );
   if (incoming && !moved.incoming)
     return yield* PlanError.make({ phase: "conflict" });
@@ -694,11 +698,6 @@ const submitPatch = Effect.fnUntraced(function* (
             observed,
             originalReview,
           );
-        // This one-time standalone setup also selects the simulated live
-        // controls. Recovery on a shared handle cannot initialise them.
-        project.operator.policy = structuredClone(policy);
-        if (Schema.is(GitSettingsSnapshot)(initial))
-          project.operator.locked = structuredClone(initial.locked);
         const checked =
           refreshed && moved.incoming
             ? { ...moved, incoming: { ...moved.incoming, review: view } }
@@ -767,6 +766,10 @@ const submitPatch = Effect.fnUntraced(function* (
         incoming: { ...snapshot.incoming, review },
       };
       commit(project, updated, settingsArchive(updated));
+    } else {
+      // Only a trusted, authenticated refresh can change the standalone
+      // fixture policy. Initialising a projection never sets live controls.
+      project.operator.policy = structuredClone(currentPolicy);
     }
     return {
       incoming: { ...incoming, review },
@@ -783,6 +786,7 @@ const submitPatch = Effect.fnUntraced(function* (
   return {
     incoming,
     authenticated,
+    evidence: structuredClone({ observed, comparison: originalReview }),
     authorToken,
     changeCandidate,
     decision,
@@ -848,20 +852,20 @@ const openProject = Effect.fnUntraced(function* (
   });
   const next = Effect.fnUntraced(function* (
     text: string,
-    scenario: "normal" | "repeat-tip" | "addition" = "normal",
+    scenario: "normal" | "repeat-tip" | "addition" | "late-approval" = "normal",
   ) {
     const prior = project.ledger;
     const snapshot = load(project);
     if (!project.owns() || !snapshot || !prior.tree)
       return yield* PlanError.make({ phase: "conflict" });
-    const { authenticated, ...patch } = yield* submitPatch(
+    const { authenticated, evidence, ...patch } = yield* submitPatch(
       project,
       text,
       snapshot,
       scenario,
       prior.tree,
     );
-    yield* observeTree(project, prior, patch.tree, authenticated);
+    yield* observeTree(project, prior, patch.tree, authenticated, evidence);
     return patch;
   });
   // Simulate loss of the local projection or of its whole backup pair.
