@@ -18,7 +18,7 @@ import { owner } from "./incident-fixture.ts";
 import { setup } from "./incident-notice-fixture.ts";
 import { deliverIncidentNotice } from "./incident-notice.ts";
 import { JournalEntry, journalKey } from "./journal.ts";
-import { human, runner } from "./signed-fixture.ts";
+import { agent, human, reviewer, runner } from "./signed-fixture.ts";
 
 export const primary = Principal.make("user:primary");
 export const backup = Principal.make("user:backup");
@@ -101,22 +101,60 @@ export const trial = Effect.fnUntraced(function* (
   });
   const replacement = Consent.make({ ...original, approver: backup });
   const { target } = hold.order;
+  const previewVerifier = "service:preview-check.access";
   const priorPolicy = {
     ...registration.rules,
+    expiries: [
+      ...registration.rules.expiries,
+      ...[reviewer, previewVerifier].map((principal) => ({
+        principal,
+        expires: now + 60_000,
+      })),
+    ],
     policy: {
       ...registration.rules.policy,
       members: [
         { team, principal: human },
+        { team, principal: reviewer },
+        { team: "review", principal: agent },
+        { team: "review", principal: previewVerifier },
         { team: "review", principal: primary },
       ],
       grants: [
         { team, production: "Admin", preview: "Admin" },
         { team: "review", production: null, preview: "Developer" },
       ] as const,
-      verifiers: [primary],
+      verifiers: [primary, previewVerifier],
     },
   };
+  if (!target.plan.evidence) return yield* Effect.die("expected static target");
+  const proof = {
+    promotionId: target.plan.id,
+    id: target.plan.evidence,
+    release: target.plan.release,
+    generation: target.generation - 1,
+    verifier: primary,
+  };
   const staged = yield* Schema.decodeEffect(Escalation)({
+    candidates:
+      mode === "rollback"
+        ? []
+        : [
+            {
+              ...proof,
+              expires: now + 60_000,
+              selection: {
+                streamId: hash("stream"),
+                candidateId: "site",
+                generation: 1,
+                pinDigest: hash("selected"),
+                sequence: 3,
+                selectedBy: agent,
+                approvedBy: reviewer,
+                verifiedBy: previewVerifier,
+              },
+            },
+          ],
     source: {
       scope: owner,
       operation: "deploy-r41",
@@ -158,7 +196,6 @@ export const trial = Effect.fnUntraced(function* (
     policyVersion,
     stagedAt: now + 2000,
   });
-  if (!target.plan.evidence) return yield* Effect.die("expected static target");
   const previous =
     mode === "rollback"
       ? { release: target.plan.release, evidence: target.plan.evidence }
@@ -243,13 +280,7 @@ export const trial = Effect.fnUntraced(function* (
       action: {
         _tag: "Request",
         compatible: true,
-        proof: {
-          promotionId: target.plan.id,
-          id: target.plan.evidence,
-          release: target.plan.release,
-          generation: prior.generation,
-          verifier: primary,
-        },
+        proof,
       },
     },
     receipt: {

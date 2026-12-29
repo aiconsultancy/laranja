@@ -69,6 +69,15 @@ test.each(["promotion", "rollback"] as const)(
         recordedAt,
         authority,
       };
+      if (action === "rollback") {
+        const retry = yield* Schema.decodeEffect(Escalation)({
+          ...staged,
+          dispatch: { ...staged.dispatch, policyVersion: "retry", rules },
+        });
+        expect(yield* poll(() => retry, store, undefined, retry)).toEqual(
+          first,
+        );
+      }
       put(takeover);
       yield* refuse(() => staged);
       if (action !== "rollback") return;
@@ -342,8 +351,37 @@ test("only an authenticated poll replays the journal, once in the delivery trans
       yield* clock.setTime(at);
       expect((yield* Effect.flip(poll(undefined, source))).status).toBe(403);
     }
-    expect(scans).toEqual([]);
     yield* clock.setTime(staged.stagedAt);
+    const { inbox } = staged;
+    const { registration } = inbox;
+    for (const actor of [human, primary, backup]) {
+      const rules = { ...registration.rules, revoked: [actor] };
+      const current = () => ({
+        ...staged,
+        inbox: { ...inbox, registration: { ...registration, rules } },
+      });
+      expect((yield* Effect.flip(poll(current, source))).status).toBe(403);
+    }
+    // The summary already observed expiry. A rewind before preparation
+    // must not reopen the window, even if every later sample is in time.
+    const expiry = staged.nomination.primary.hold.order.expires;
+    const samples: number[] = [];
+    const rewind = {
+      ...clock,
+      currentTimeMillisUnsafe: () => {
+        if (!db.inTransaction) return staged.stagedAt;
+        const now = samples.length ? staged.stagedAt : expiry;
+        samples.push(now);
+        return now;
+      },
+    };
+    expect(
+      (yield* Effect.flip(
+        poll(undefined, source, undefined, undefined, rewind),
+      )).status,
+    ).toBe(403);
+    expect(samples).toEqual([expiry, staged.stagedAt]);
+    expect(scans).toEqual([]);
     yield* poll(undefined, source);
     expect(scans).toEqual([true]);
     // The final sample still decides delivery if replay crosses the
@@ -380,33 +418,52 @@ test("cancelled reservations span pages and policies with matching times and gra
     const authority = request.authority;
     const prior = { ...fact, at: fact.at - 2, policyVersion: "earlier" };
     const cancel = { ...fact, at: fact.at - 1 };
-    const rows = 2 * (projectionLimit + 1);
+    const approval = yield* Schema.decodeUnknownEffect(JournalEntry)(
+      store.kv.get(journalKey("Approve", operation)),
+    );
+    const cancellations = projectionLimit + 1;
+    // The first cancelled reservation reached Approve. Its recheck still
+    // uses one candidate fact and one policy row.
+    const rows = 2 * cancellations + 1;
     store.transactionSync(() => {
       for (let i = 3; i > 0; i--)
         store.kv.put("order:" + (i + rows), store.kv.get("order:" + i));
       store.kv.put("count", rows + 3);
-      for (let i = 0; i < rows; i += 2) {
+      let position = 0;
+      const append = (key: string, value: unknown) => {
+        store.kv.put("order:" + ++position, key);
+        store.kv.put(key, value);
+      };
+      for (let i = 0; i < cancellations; i++) {
         const operation = "earlier-" + i;
         const earlier = { ...request.input, operation };
         const receipt = { ...request.receipt, operation };
-        store.kv.put("order:" + (i + 1), "admit:" + operation);
-        store.kv.put("order:" + (i + 2), "Cancel:" + operation);
-        store.kv.put("admit:" + operation, {
+        const grant =
+          i === 0
+            ? { ...authority, policyVersion: prior.policyVersion }
+            : authority;
+        append("admit:" + operation, {
           input: earlier,
           receipt,
-          authority:
-            i === 0
-              ? { ...authority, policyVersion: prior.policyVersion }
-              : authority,
+          authority: grant,
         });
-        store.kv.put("Cancel:" + operation, {
+        if (i === 0)
+          append("Approve:" + operation, {
+            input: { ...approval.input, operation },
+            receipt: { ...approval.receipt, operation },
+            authority: grant,
+          });
+        append("Cancel:" + operation, {
           input: { ...earlier, action: { _tag: "Cancel" } },
           receipt: { ...receipt, result: "cancelled" },
           authority,
         });
       }
     });
-    const tail = [...Array.from({ length: rows - 2 }, () => cancel), fact];
+    const tail = [
+      ...Array.from({ length: 2 * (cancellations - 1) }, () => cancel),
+      fact,
+    ];
     const revised = yield* Schema.decodeEffect(Escalation)({
       ...staged,
       history: [prior, cancel, ...tail],

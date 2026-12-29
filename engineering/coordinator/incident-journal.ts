@@ -433,6 +433,7 @@ export function visibleSummary(
   const { issuer, audience } = rules.policy;
   const now = clock.currentTimeMillisUnsafe();
   if (
+    !Schema.is(Timestamp)(now) ||
     !grant(rules, rules.observer, "Observe", target, now) ||
     rules.delegations.some(
       (d) =>
@@ -456,6 +457,7 @@ export function visibleSummary(
   const first = samples.reduce((a, b) => (a.at < b.at ? a : b));
   const latest = samples.reduce((a, b) => (a.at > b.at ? a : b));
   return {
+    checkedAt: now,
     id: loaded.id,
     ...subject,
     firstAt: first.at,

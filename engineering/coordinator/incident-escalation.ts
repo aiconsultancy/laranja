@@ -1,9 +1,15 @@
-import { Clock, Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
-import { grantsFor, Principal, type verifier } from "../../src/hosts/access.ts";
+import {
+  changeAuthority,
+  grantsFor,
+  Principal,
+  type verifier,
+} from "../../src/hosts/access.ts";
+import { ReleaseSelection } from "../../src/hosts/change-coordinator.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
-import { State } from "../../src/release/index.ts";
+import { Receipt, State } from "../../src/release/index.ts";
 import {
   deny,
   journalChronology,
@@ -12,7 +18,13 @@ import {
   policyUse,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment, inFlight, type Scope } from "./environment.ts";
+import {
+  Change,
+  Environment,
+  inFlight,
+  promotionProof,
+  type Scope,
+} from "./environment.ts";
 import { orderedPolicies } from "./handover-approval.ts";
 import {
   decisionKey,
@@ -31,7 +43,7 @@ import {
   rollbackRecoveryKey,
 } from "./journal.ts";
 import { matchesTarget } from "./migration.ts";
-import { Expiry, grant, possibleGrant, Rules } from "./permissions.ts";
+import { active, Expiry, grant, possibleGrant, Rules } from "./permissions.ts";
 import { possibleSnapshot } from "./snapshot.ts";
 import { execution } from "./worker.ts";
 
@@ -57,7 +69,15 @@ const PolicyFact = Schema.Struct({
   policyVersion: Order.fields.policyVersion,
   rules: Rules,
 });
+// Exact facts from verifyCandidate, independently retained with the
+// evidence archive. A release pointer cannot supply a missing selection.
+const Candidate = Schema.Struct({
+  ...Change.fields.action.cases.Request.fields.proof.schema.fields,
+  expires: Receipt.fields.expires,
+  selection: Schema.optionalKey(ReleaseSelection),
+});
 export const RetainedEscalation = Schema.Struct({
+  candidates: Schema.Array(Candidate),
   source: Target,
   history: Schema.Array(PolicyFact),
   dispatch: Schema.Struct({
@@ -139,11 +159,53 @@ function dispatchChecks({ dispatch, inbox }: Escalation, admission: PolicyUse) {
   return recheck ? undefined : [dispatch];
 }
 
+function validCandidate(
+  candidate: typeof Candidate.Type,
+  use: PolicyUse,
+  rules: typeof Rules.Type,
+  at: typeof Timestamp.Type,
+  observer: typeof Principal.Type,
+) {
+  const request = use.grants.find(({ action }) => action === "Request");
+  const verifier = use.grants.find(({ action }) => action === "Approve");
+  if (
+    !request ||
+    candidate.expires <= at ||
+    candidate.verifier !== verifier?.principal ||
+    !promotionProof(request.target.plan, candidate, request.target.generation)
+  )
+    return false;
+  const { selection } = candidate;
+  const authority = changeAuthority(rules.policy, request.principal);
+  const scope = authority.changeScope;
+  if (!scope) return selection === undefined;
+  if (
+    !selection ||
+    request.target.scope !==
+      [scope.organizationId, scope.projectId, "production"].join("/")
+  )
+    return false;
+  const { approvedBy, selectedBy, verifiedBy } = selection;
+  return (
+    approvedBy !== selectedBy &&
+    authority.canApproveChange(approvedBy) &&
+    authority.canSelectChange(selectedBy) &&
+    authority.canVerify(verifiedBy) &&
+    [approvedBy, selectedBy, verifiedBy].every(
+      (id) => id !== observer && active(rules, id, at),
+    )
+  );
+}
+
 function corroborated(snapshot: Escalation, window: JournalWindow) {
   const { history, dispatch, nomination, inbox } = snapshot;
   const { rules, target } = inbox.registration;
   const { authority, recordedAt, actor } = nomination.primary.hold;
   const versions = new Map([[authority.policyVersion, rules]]);
+  const candidates = new Map(snapshot.candidates.map((row) => [row.id, row]));
+  if (candidates.size !== snapshot.candidates.length) return false;
+  const used = new Set<typeof Candidate.Type.id>();
+  const { observer } = rules;
   const admission = window.admission.at(-1);
   const steps = [...window.cancellations, ...window.admission];
   if (!admission || steps.length !== history.length) return false;
@@ -166,9 +228,18 @@ function corroborated(snapshot: Escalation, window: JournalWindow) {
       !use.grants.every((required) => possibleGrant(rules, required, at, at))
     )
       return false;
+    const request = use.grants.find(({ action }) => action === "Request");
+    if (request) {
+      const id = request.target.plan.evidence;
+      const candidate = id && candidates.get(id);
+      if (!candidate || !validCandidate(candidate, use, rules, at, observer))
+        return false;
+      used.add(candidate.id);
+    }
     versions.set(policyVersion, rules);
     steps[index] = { ...use, from: at, through: at };
   }
+  if (used.size !== candidates.size) return false;
   const suffix = [
     policyUse(authority, recordedAt, recordedAt, [
       { action: "Rollback", principal: actor, target },
@@ -186,7 +257,11 @@ function corroborated(snapshot: Escalation, window: JournalWindow) {
 // Acknowledgement must still precede observation and the signed hold.
 function appliedExecution(kv: JournalReader, snapshot: Escalation) {
   const { source, inbox, nomination } = snapshot;
-  const { target, appliedAt } = inbox.registration;
+  const {
+    target,
+    appliedAt,
+    rules: { observer },
+  } = inbox.registration;
   const state = readState(kv.get("state"));
   const applied = readTarget(kv.get("applied"));
   const original = readOriginal(kv.get("original"));
@@ -200,6 +275,11 @@ function appliedExecution(kv: JournalReader, snapshot: Escalation) {
     Option.isNone(applied) ||
     !sameTarget(applied.value, target) ||
     !inFlight(state.value) ||
+    state.value.executor === observer ||
+    state.value.verifier === observer ||
+    (state.value._tag === "executing" &&
+      (state.value.requester === observer ||
+        state.value.approver === observer)) ||
     !sameTarget(execution(state.value), target) ||
     !possibleSnapshot(original.value, state.value, target) ||
     kv.get("dispatch") !== true ||
@@ -263,7 +343,7 @@ function pending({ kv }: JournalStorage, snapshot: Escalation) {
 }
 
 function eligible(
-  snapshot: Escalation,
+  snapshot: typeof Controls.Type,
   firstAt: typeof Timestamp.Type,
   now: typeof Timestamp.Type,
 ) {
@@ -323,22 +403,16 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
       return initial.value.inbox;
     return undefined;
   };
-  const clock = yield* Clock.Clock;
   return yield* withNotice(
     storage,
     owner,
     resolve,
     verify,
     request,
-    (inbox, notice) => {
+    (inbox, notice, checkedAt) => {
       // Only a verified recipient can trigger historical decoding and
       // replay. Check the full record under the same fence as delivery.
-      const at = clock.currentTimeMillisUnsafe();
-      if (
-        !Schema.is(Timestamp)(at) ||
-        at < initial.value.stagedAt ||
-        at >= initial.value.nomination.until
-      )
+      if (!eligible(initial.value, notice.firstAt, checkedAt))
         return () => undefined;
       const checked = decode(current());
       if (
@@ -361,7 +435,7 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
         ),
       );
       return (now) => {
-        if (now < at || !eligible(snapshot, notice.firstAt, now)) return;
+        if (!eligible(snapshot, notice.firstAt, now)) return;
         return ApprovalReminder.make({
           id,
           kind: "approval-overdue",

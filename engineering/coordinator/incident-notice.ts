@@ -54,6 +54,7 @@ export const withNotice = Effect.fnUntraced(function* <A>(
   prepare: (
     inbox: typeof Inbox.Type,
     summary: typeof IncidentNotice.Type,
+    checkedAt: typeof Timestamp.Type,
   ) => (now: typeof Timestamp.Type) => A | undefined,
 ) {
   const initial = yield* Effect.try({
@@ -84,14 +85,26 @@ export const withNotice = Effect.fnUntraced(function* <A>(
       storage.transactionSync(() => {
         const summary = visibleSummary(storage, owner, registration, clock);
         if (!summary || summary.id !== id) return;
-        const complete = prepare(initial.value, IncidentNotice.make(summary));
+        // Preserve the first authenticated time across preparation and
+        // replay, without adding it to the recipient's notice.
+        const { checkedAt, ...visible } = summary;
+        if (
+          !actor.sessionActiveAt(checkedAt) ||
+          !active(rules, recipient, checkedAt)
+        )
+          return;
+        const complete = prepare(
+          initial.value,
+          IncidentNotice.make(visible),
+          checkedAt,
+        );
         const latest = decode(current());
         const now = clock.currentTimeMillisUnsafe();
         if (
           Option.isNone(latest) ||
           !same(initial.value, latest.value) ||
           !Schema.is(Timestamp)(now) ||
-          summary.latestAt > now ||
+          now < checkedAt ||
           !actor.sessionActiveAt(now) ||
           !active(rules, recipient, now) ||
           !grant(rules, rules.observer, "Observe", registration.target, now)
