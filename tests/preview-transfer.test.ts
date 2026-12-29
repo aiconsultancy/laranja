@@ -431,3 +431,68 @@ test("a replacement approval after readback cannot confirm an earlier destinatio
       )).phase,
     ).toBe("mismatch");
   }).pipe(Effect.runPromise));
+
+test("two agreeing registrations cannot substitute an unselected candidate", () =>
+  Effect.gen(function* () {
+    const other = { ...pin, candidateId: "alternate" };
+    const pair = {
+      ...change,
+      candidates: [
+        ...change.candidates,
+        { ...candidate, candidateId: other.candidateId, available: true },
+      ],
+    };
+    const selected = { ...approval, change: pair };
+    expect(
+      (yield* compare({ approvedNonProduction: Effect.succeed(selected) }))
+        .candidateId,
+    ).toBe(
+      TransferApproval.fields.source.fields.pin.fields.candidateId.make(
+        pin.candidateId,
+      ),
+    );
+    yield* mismatch({
+      approvedNonProduction: Effect.succeed({
+        ...selected,
+        source: { ...source, pin: other },
+        destination: { ...destination, pin: other },
+      }),
+      tested: Effect.die("unexpected source access"),
+    });
+    let current = true;
+    const revised = {
+      ...selected,
+      change: {
+        ...pair,
+        selections: [
+          ...pair.selections,
+          { ...change.selections[0], pin: other },
+        ],
+      },
+    };
+    yield* mismatch({
+      approvedNonProduction: Effect.sync(() => (current ? selected : revised)),
+      observed: Effect.sync(() => {
+        current = false;
+        return observed;
+      }),
+    });
+  }).pipe(Effect.runPromise));
+
+test("identical replacement bytes in both accounts still need the approved digests", () =>
+  Effect.gen(function* () {
+    for (const patch of [
+      { module: Buffer.from("export default {}") },
+      {
+        assets: {
+          ...assets,
+          html: Buffer.from("<p>different</p>").toString("base64"),
+        },
+      },
+    ]) {
+      yield* mismatch({
+        tested: Effect.succeed({ ...tested, ...patch }),
+        observed: Effect.succeed({ ...observed, ...patch }),
+      });
+    }
+  }).pipe(Effect.runPromise));
