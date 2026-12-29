@@ -7,6 +7,7 @@ import {
   type verifier,
 } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
+import { commandBody } from "../../src/hosts/gateway-input.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import type { Scope } from "./environment.ts";
 import {
@@ -103,12 +104,12 @@ const withNotice = Effect.fnUntraced(function* <A>(
   return notice ?? (yield* Effect.fail(withheld()));
 });
 
-type Context = [
+type Context<Input = Request> = [
   storage: Storage,
   owner: typeof Scope.Type,
   current: () => unknown,
   verify: ReturnType<typeof verifier>,
-  request: Request,
+  request: Input,
 ];
 export const readIncidentNotice = Effect.fn("incident.readNotice")(
   (...context: Context) =>
@@ -201,6 +202,85 @@ export const deliverIncidentNotice = Effect.fn("incident.deliverNotice")(
     );
   },
 );
+
+// The trusted listener supplies its own origin and the unmodified HTTP
+// method and origin-form request target. Never recover them from a Fetch
+// URL, forwarding headers or caller-provided metadata.
+interface ReminderIngress {
+  readonly listenerOrigin: string;
+  readonly method: string;
+  readonly target: string;
+  readonly rawHeaders: readonly (readonly [string, string])[];
+  readonly body: ReadableStream<Uint8Array> | null;
+}
+
+// Offline browser boundary. Access authenticates the caller. The body is unsigned.
+const commandCodec = Schema.fromJsonString(DeliveryRequest);
+const replyCodec = Schema.fromJsonString(NoticeDelivery);
+export const incidentReminder = Effect.fn("incident.reminder")(function* (
+  endpoint: URL,
+  ...context: Context<ReminderIngress>
+) {
+  const [storage, owner, current, verify, source] = context;
+  const { method, target, listenerOrigin } = source;
+  // Fetch normalises method case and resolves dot segments. Reject aliases
+  // before constructing the request or touching its body.
+  if (
+    method !== "POST" ||
+    endpoint.protocol !== "https:" ||
+    listenerOrigin !== endpoint.origin ||
+    target !== endpoint.pathname ||
+    endpoint.href !== listenerOrigin + target
+  )
+    return withheld();
+  const request = yield* Effect.try({
+    try: () => {
+      // Preserve field occurrences until duplicates have been ruled out.
+      // Even two identical assertions are ambiguous at a proxy boundary.
+      const fields = new Headers();
+      for (const [name, value] of source.rawHeaders) {
+        if (fields.has(name)) throw new Error("Repeated header");
+        fields.set(name, value);
+      }
+      return new Request(endpoint.href, {
+        method,
+        headers: fields,
+        body: source.body,
+      });
+    },
+    catch: withheld,
+  });
+  const { headers } = request;
+  if (
+    headers.get("Origin") !== listenerOrigin ||
+    headers.get("Sec-Fetch-Site") !== "same-origin" ||
+    headers.get("Content-Type") !== "application/json" ||
+    headers.has("Content-Encoding") ||
+    headers.has("Transfer-Encoding")
+  )
+    return withheld();
+  const raw = yield* commandBody(request, 256).pipe(Effect.timeout("1 second"));
+  // Both command shapes are ASCII. Reject a stripped BOM, duplicate keys,
+  // escapes and alternative serialisations before resolving the inbox.
+  if (headers.get("Content-Length") !== String(raw.length)) return withheld();
+  const input = yield* Schema.decodeEffect(commandCodec)(raw, strict);
+  if ((yield* Schema.encodeEffect(commandCodec)(input)) !== raw)
+    return withheld();
+  const result = yield* deliverIncidentNotice(
+    input,
+    storage,
+    owner,
+    current,
+    verify,
+    request,
+  );
+  return new Response(yield* Schema.encodeEffect(replyCodec)(result), {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}, Effect.orElseSucceed(withheld));
 
 // A configured service pulls one reminder for its own destination. Only an
 // explicit transport receipt stops retries as delivered. It does not claim
