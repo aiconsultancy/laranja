@@ -187,6 +187,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       ok(isDeepStrictEqual(owner, receipt.nomination.owner));
       writer.prepareReceipt(
         db,
+        retainedReceipt,
         Option.getOrThrow(encode(receipt)),
         guard,
         confirmInsert,

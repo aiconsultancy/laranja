@@ -4,7 +4,7 @@ import { Clock, Effect, Layer, Option, Schema } from "effect";
 
 import { Policy } from "../../src/hosts/access.ts";
 import { fresh } from "../../tests/provision-installation-fixture.ts";
-import { handoff } from "../../tests/provision-owner-fixture.ts";
+import { enrolmentSlot, handoff } from "../../tests/provision-owner-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
 import { enrolApprover, EnrolmentReceipt } from "./approver-enrolment.ts";
 
@@ -360,6 +360,48 @@ test.each(["unprepared", "deleted", "edited"])(
         expect(host.recorded).toThrow();
         using reopened = db.reopen();
         expect(reopened.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        expect(() => recorded(reopened)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each(["deleted", "edited", "unexpected"])(
+  "the writer compares its locked slot with retained history after inspection (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { host, recorded, run, now, clock } = yield* setup(db);
+        if (fault !== "unexpected") {
+          yield* run();
+          yield* clock.setTime((now + 6) * 1000);
+        }
+        const before = enrolmentSlot(db);
+        const result = run(undefined, {
+          prepareReceipt(receipt, guard, confirm) {
+            if (fault === "unexpected")
+              db.run("INSERT INTO enrolment VALUES(1,?)", [
+                Option.getOrThrow(
+                  Schema.encodeOption(Schema.fromJsonString(EnrolmentReceipt))(
+                    receipt,
+                  ),
+                ),
+              ]);
+            else if (fault === "deleted") db.run("DELETE FROM enrolment");
+            else
+              db.run(
+                "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
+                [now + 3],
+              );
+            host.prepareReceipt(receipt, guard, confirm);
+          },
+        });
+        expect((yield* Effect.flip(result)).status).toBe(503);
+        expect(db.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        db.run("DELETE FROM enrolment");
+        if (before !== undefined)
+          db.run("INSERT INTO enrolment VALUES(1,?)", [before]);
+        using reopened = db.reopen();
         expect(() => recorded(reopened)).toThrow();
       }).pipe(Effect.scoped),
     ),

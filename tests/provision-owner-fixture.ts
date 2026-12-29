@@ -280,6 +280,7 @@ export const handoff = Effect.fnUntraced(function* (
       },
       prepareReceipt(
         journal: InstallationJournal,
+        prior: string | undefined,
         data: string,
         guard: () => boolean,
         confirmInsert: () => void,
@@ -287,7 +288,8 @@ export const handoff = Effect.fnUntraced(function* (
         ok(db === journal && claimed && active && !active.receipt);
         ok(!db.inTransaction);
         active.receipt = {
-          prior: enrolmentSlot(db),
+          // Never adopt a new baseline from a slot changed since inspection.
+          prior,
           data,
           guard,
           confirmInsert,
