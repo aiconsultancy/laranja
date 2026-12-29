@@ -194,6 +194,7 @@ const fixture = Effect.gen(function* () {
     options: {
       loseReply?: boolean;
       registration?: unknown;
+      checkpoint?: (phase: "hint" | "refresh") => Effect.Effect<void>;
       afterHint?: () => void;
       afterTree?: () => void;
     } = {},
@@ -207,30 +208,43 @@ const fixture = Effect.gen(function* () {
       sameSetup(operator.current, prior.approved) &&
       sameSetup(approved, prior.approved);
     if (!held()) return yield* stale();
-    const observed = yield* receiveGithub(
-      binding,
-      prior.workspace,
-      Redacted.make(secret),
-      event,
-    ).pipe(
-      Effect.provide(layer),
-      // A rejected delivery never reached the provider read.
-      Effect.tapErrorTag("GithubPushError", () => custody.ignore),
+    const observed = yield* Effect.uninterruptibleMask((restore) =>
+      restore(
+        receiveGithub(
+          binding,
+          prior.workspace,
+          Redacted.make(secret),
+          event,
+        ).pipe(Effect.provide(layer)),
+      ).pipe(
+        Effect.tapErrorTag("GithubPushError", () => custody.ignore),
+        Effect.tap((value) =>
+          value.lastDelivery === "duplicate" || value.lastDelivery === "ignored"
+            ? custody.ignore
+            : (options.checkpoint?.("hint") ?? Effect.void).pipe(
+                Effect.andThen(custody.observe(value)),
+              ),
+        ),
+      ),
     );
     if (
       observed.lastDelivery === "duplicate" ||
       observed.lastDelivery === "ignored"
-    ) {
-      yield* custody.ignore;
+    )
       return { status: observed.lastDelivery };
-    }
-    yield* custody.observe(observed);
     options.afterHint?.();
     if (!held()) return yield* stale();
-    const current = yield* refreshGithub(binding, observed).pipe(
-      Effect.provide(layer),
+    const current = yield* Effect.uninterruptibleMask((restore) =>
+      restore(
+        refreshGithub(binding, observed).pipe(Effect.provide(layer)),
+      ).pipe(
+        Effect.tap((value) =>
+          (options.checkpoint?.("refresh") ?? Effect.void).pipe(
+            Effect.andThen(custody.observe(value)),
+          ),
+        ),
+      ),
     );
-    yield* custody.observe(current);
     const active = currentCandidatePin(current.change, candidate.candidateId);
     const requested = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(
       {
@@ -611,6 +625,63 @@ test("missing, malformed or unwritable custody stops before the provider read", 
         phase: "store",
       });
       expect(refs.reads).toBe(1);
+      expect(yield* rows).toEqual([]);
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("failed readback after the update rolls back the reopening", () =>
+  Effect.gen(function* () {
+    const { admit, path, inspect, rows } = yield* fixture;
+    yield* fault(
+      path,
+      `CREATE TRIGGER alter_checkpoint AFTER UPDATE ON managed_start
+      WHEN EXISTS (SELECT 1 FROM managed_tests)
+      BEGIN UPDATE managed_start SET snapshot=json_set(snapshot,'$.workspace.lastDelivery','ignored'); END`,
+    );
+    expect(yield* Effect.flip(admit(push()))).toMatchObject({ phase: "store" });
+    yield* fault(path, "DROP TRIGGER alter_checkpoint");
+    expect(yield* inspect).toMatchObject({ closed: true, pending: null });
+    expect(yield* Effect.flip(admit(push()))).toMatchObject({
+      phase: "changed",
+    });
+    expect(yield* rows).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("cancelling either successful observation handoff still records the latest Change", () =>
+  Effect.gen(function* () {
+    for (const phase of ["hint", "refresh"]) {
+      const { admit, refs, inspect, rows } = yield* fixture;
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      if (phase === "hint") refs.head = moved;
+      const worker = yield* admit(push(), {
+        afterHint: () => {
+          refs.head = moved;
+        },
+        checkpoint: (step) =>
+          step === phase
+            ? Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+              )
+            : Effect.void,
+      }).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const stop = yield* Fiber.interrupt(worker).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(stop);
+      const exit = yield* Fiber.await(worker);
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(
+        true,
+      );
+      const state = yield* inspect;
+      expect(state.closed).toBe(true);
+      expect(
+        currentCandidatePin(state.workspace.change, candidate.candidateId)
+          ?.revision,
+      ).toBe(moved);
+      expect(state.workspace.history).toHaveLength(0);
       expect(yield* rows).toEqual([]);
     }
   }).pipe(Effect.scoped, Effect.runPromise));

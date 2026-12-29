@@ -78,13 +78,19 @@ export const beginStart = Effect.fnUntraced(function* (db: DatabaseSync) {
   const save = (next: StartRecord) =>
     store(db, () => {
       const bytes = encode(next);
-      const result = db
-        .prepare(
-          "UPDATE main.managed_start SET snapshot = ? WHERE id = 1 AND snapshot = ?",
-        )
-        .run(bytes, expected);
-      if (result.changes !== 1 || raw(db) !== bytes)
-        throw new Error("unconfirmed custody");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = db
+          .prepare(
+            "UPDATE main.managed_start SET snapshot = ? WHERE id = 1 AND snapshot = ?",
+          )
+          .run(bytes, expected);
+        if (result.changes !== 1 || raw(db) !== bytes)
+          throw new Error("unconfirmed custody");
+        db.exec("COMMIT");
+      } finally {
+        if (db.isTransaction) db.exec("ROLLBACK");
+      }
       expected = bytes;
     });
   // Only this attempt can advance from its own stop. Reopening never clears it.
