@@ -11,9 +11,6 @@ import {
   authorize,
   controlRecord,
   current,
-  observationTimes,
-  reconciliation,
-  unobserved,
   deny,
   type JournalWindow,
   type Session,
@@ -26,11 +23,13 @@ import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import {
   currentHandover,
   idlePointer,
+  transitionReceipts,
+  switchTimes,
   ImportSource,
   HandoverInstruction,
   type InspectionStore,
 } from "./handover.ts";
-import { Authority, reconcileKey } from "./journal.ts";
+import { Authority } from "./journal.ts";
 import {
   grant,
   compatibleGrants,
@@ -791,44 +790,35 @@ export function attemptOrder(
   };
 }
 
-// A later applied generation must have settled before closing the gate.
-// Use the same signed report, refresh and acknowledgement bounds as
-// inspection, without requiring legacy Pause or Activate approvals.
-function settlement(kv: ReadStore, target: typeof Target.Type, now: number) {
-  const source = kv.get("migration:source");
-  const since = kv.get("appliedAt");
-  if (
-    !Schema.is(ImportSource)(source) ||
-    source.target.scope !== target.scope ||
-    target.generation < source.target.generation
-  )
-    return;
-  if (source.target.generation === target.generation)
-    return sameTarget(source.target, target) &&
-      since === undefined &&
-      kv.get(reconcileKey(target)) === undefined &&
-      unobserved(kv, target)
-      ? { restoreAfter: 0, after: [], refresh: undefined }
-      : undefined;
-  if (!Schema.is(Schema.Natural)(since) || since > now) return;
-  const acknowledged = reconciliation(kv, target, since, now);
-  const reports =
-    acknowledged && observationTimes(kv, target, since, acknowledged, now);
-  // Only a healthy idle pointer can be handed back to the pilot.
-  return reports?.first.healthy && idlePointer(kv, target.scope)
-    ? reports
-    : undefined;
-}
-
+// Replay every retained decision before either closing or reopening.
+// Earlier writers may lack signed approvals for Pause and Activate,
+// but the gate receipts and application journal must still agree.
 export function reopeningSequence(
-  kv: ReadStore,
+  kv: InspectionStore,
   closing: Approval,
   now: number,
 ) {
+  const { target } = closing.order;
+  const source = kv.get("migration:source");
+  const history = transitionReceipts(kv, target.scope);
+  if (
+    !history ||
+    !Schema.is(ImportSource)(source) ||
+    !sameInstruction(source.instruction, history.instruction) ||
+    !sameTarget(target, history.applied) ||
+    !idlePointer(kv, target.scope)
+  )
+    return;
   const window = decisionWindow(kv, closing, now, closing);
-  const settled = settlement(kv, closing.order.target, now);
+  const settled = switchTimes(
+    kv,
+    source.target,
+    history,
+    [source.instruction.original],
+    now,
+  );
   if (!window || !settled) return;
-  const { after, refresh, restoreAfter } = settled;
+  const { restoreAfter, windows } = settled;
   const earliest = Math.max(closing.approvedAt, restoreAfter);
   if (earliest > window.through) return;
   const ordered = attemptOrder(kv, closing, earliest);
@@ -850,8 +840,8 @@ export function reopeningSequence(
     valid(session: PolicySnapshot) {
       return orderedPolicies(
         {
-          prefix: refresh ? [...after, refresh] : after,
-          windows: [],
+          prefix: [],
+          windows,
           suffix: [...uses, policyUse(session.authority, now)],
         },
         [],

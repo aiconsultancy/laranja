@@ -66,7 +66,7 @@ const command = Effect.fnUntraced(function* (
       !inFlight(state) ||
       state.executor !== principal ||
       rollbackRecovery(kv, execution(state)) !== undefined ||
-      !started(kv, execution(state)) ||
+      !started(kv, execution(state), state.executor) ||
       target.generation + 1 !== state.generation
     )
       return deny(409);

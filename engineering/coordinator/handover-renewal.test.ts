@@ -232,7 +232,7 @@ test(
   30000,
 );
 
-test.each(["JWT", "grant", "policy", "health", "backup"])(
+test.each(["JWT", "grant", "policy", "health", "backup", "recurrence"])(
   "the Restore closing %s must cover the final observation before a backup can reopen",
   (boundary) =>
     drill((site, host) =>
@@ -279,7 +279,8 @@ test.each(["JWT", "grant", "policy", "health", "backup"])(
         expect((yield* site.submit(operator, first)).status).toBe(409);
         const control = yield* host.control;
         yield* Effect.promise(() => control.delete(fault));
-        if (boundary === "backup") yield* site.configure(site.staffed);
+        if (boundary === "backup" || boundary === "recurrence")
+          yield* site.configure(site.staffed);
         if (boundary === "grant")
           yield* site.configure({
             ...site.staffed,
@@ -314,19 +315,29 @@ test.each(["JWT", "grant", "policy", "health", "backup"])(
         const intact = { ...storage };
         delete intact[reopeningAttemptsKey];
         const patch =
-          boundary === "backup"
+          boundary === "recurrence"
             ? {
-                [approvalKey(current.digest)]: {
-                  ...current,
-                  approvedAt: observedAt - 1,
+                [key]: {
+                  ...report,
+                  authority: {
+                    ...report.authority,
+                    policyVersion: "intervening",
+                  },
                 },
               }
-            : boundary === "health"
-              ? { [key]: unhealthy }
-              : {
-                  ["handover:execution:" + first]: expired,
-                  [approvalKey(saved.digest)]: expired,
-                };
+            : boundary === "backup"
+              ? {
+                  [approvalKey(current.digest)]: {
+                    ...current,
+                    approvedAt: observedAt - 1,
+                  },
+                }
+              : boundary === "health"
+                ? { [key]: unhealthy }
+                : {
+                    ["handover:execution:" + first]: expired,
+                    [approvalKey(saved.digest)]: expired,
+                  };
         yield* site.loadSnapshot({ ...intact, ...patch });
         yield* site.pinReceipt(restore, live);
         yield* host.restart;

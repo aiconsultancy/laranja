@@ -412,7 +412,7 @@ const options = Effect.fnUntraced(function* (
     if (
       state.executor === principal &&
       !applied &&
-      started(kv, execution(state)) &&
+      started(kv, execution(state), state.executor) &&
       rollbackRecovery(kv, execution(state)) === undefined
     ) {
       // Only a provider-confirmed pending switch can finish without a

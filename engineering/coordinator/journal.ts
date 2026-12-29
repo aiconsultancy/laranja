@@ -160,8 +160,13 @@ export function executionEntry(
   return undefined;
 }
 
-export function started(kv: ExecutionReader, target: typeof Target.Type) {
-  return executionEntry(kv, target) !== undefined;
+export function started(
+  kv: ExecutionReader,
+  target: typeof Target.Type,
+  executor?: Change["actor"],
+) {
+  const entry = executionEntry(kv, target);
+  return !!entry && (executor === undefined || entry.input.actor === executor);
 }
 
 // Both indexes and the snapshot commit in the caller's single SQLite transaction.

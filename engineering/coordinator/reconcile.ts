@@ -77,7 +77,7 @@ export const reconcile = Effect.fnUntraced(function* (
     state.staticScope !== scope ||
     !inFlight(state) ||
     !sameTarget(execution(state), target) ||
-    !started(kv, target)
+    !started(kv, target, state.executor)
   )
     return deny(409);
 
@@ -90,6 +90,7 @@ export const reconcile = Effect.fnUntraced(function* (
     const receipt = readReceipt(saved);
     if (
       !ack.applied ||
+      !matchesRollbackClaim(kv, target, recovery, ack.since) ||
       Option.isNone(receipt) ||
       !sameTarget(receipt.value.target, target)
     )

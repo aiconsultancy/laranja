@@ -285,7 +285,12 @@ text is compact JSON with no trailing newline.
 
 A later approval cannot resolve contradictory records. Before a renewal
 or transition, Restore checks each order named by the retained attempts or
-confirmation. Matching timestamps for one order must name the same decision.
+confirmation. Before closing the coordinator or reopening the pilot, it
+replays the application journal with the same timing checks as receipt
+inspection. An earlier writer can lack signed Pause or Activate approvals.
+The retained transitions and release decisions must still agree. A policy
+version cannot return after another version has replaced it.
+Matching timestamps for one order must name the same decision.
 An attempt stamp cannot appear twice. Preserve the journal and reconcile a
 conflict before retrying. Run `bun test ./handover-renewal.test.ts` here.
 

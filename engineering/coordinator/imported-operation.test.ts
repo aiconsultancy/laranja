@@ -8,6 +8,7 @@ import {
   activate,
   activateSite,
   covered,
+  requester,
   restore,
   pause,
   restorePaused,
@@ -19,6 +20,7 @@ import {
 import { Target } from "./delivery.ts";
 import { pointerKey, manifestKey } from "./desired.ts";
 import { identities } from "./identity-fixture.ts";
+import { JournalEntry } from "./journal.ts";
 import { activeCandidateKey } from "./proof.ts";
 import { withRuntime } from "./runtime.ts";
 import { json, selected, success } from "./selected-fixture.ts";
@@ -400,6 +402,30 @@ test.each([false, true])(
           operation: rollback.operation,
           plan: { ...site.earlier.plan, id: evidence },
         });
+        const waiting = (yield* site.snapshot).storage;
+        const key = "admit:" + rollback.operation;
+        const roll = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          waiting[key],
+        );
+        expect<string>(roll.input.actor).toBe(operator);
+        yield* site.loadSnapshot({
+          ...waiting,
+          [key]: { ...roll, input: { ...roll.input, actor: requester } },
+        });
+        yield* host.restart;
+        const changed = yield* site.snapshot;
+        const stale = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+          yield* success(yield* act({})),
+        );
+        expect(stale.actions.some((row) => row.action === "Deliver")).toBe(
+          false,
+        );
+        expect(
+          (yield* post(operator, { action: "Deliver", target }, scope, "3"))
+            .status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(changed);
+        yield* site.loadSnapshot(waiting);
         yield* send(operator, "Deliver", target);
         yield* send(operator, "Deliver", target);
         expect((yield* site.snapshot).provider).toMatchObject({

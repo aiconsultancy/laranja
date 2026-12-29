@@ -638,6 +638,21 @@ test(
         const acknowledged = yield* Schema.decodeUnknownEffect(Schema.Natural)(
           storage["appliedAt"],
         );
+        const replay = site.candidate.recovery(
+          operator,
+          "Reconcile",
+          restored,
+          "3",
+        );
+        expect((yield* replay).status).toBe(200);
+        const acknowledgedStorage = (yield* site.snapshot).storage;
+        expect((yield* replay).status).toBe(200);
+        yield* site.loadSnapshot({
+          ...acknowledgedStorage,
+          [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 },
+        });
+        expect((yield* replay).status).toBe(409);
+        yield* site.loadSnapshot(storage);
         // A takeover can be recorded before dispatch. A late refresh
         // does not invalidate a successor's freshly authorised retry.
         const observedAt = yield* Clock.currentTimeMillis;

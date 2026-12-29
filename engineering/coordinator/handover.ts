@@ -1,9 +1,11 @@
 import { Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
+import { journalChronology, unobserved } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight, Scope } from "./environment.ts";
 import { Epoch } from "./handover-order.ts";
+import { inspectJournal, reconcileKey } from "./journal.ts";
 import { possibleSnapshot, proofBindings, snapshot } from "./snapshot.ts";
 import { execution, seed } from "./worker.ts";
 
@@ -393,4 +395,64 @@ export function handover(
   kv.put(fenceKey, fence);
   kv.put(receiptSlot(instruction), Receipt.make({ instruction, fence }));
   return reply(fence);
+}
+
+// Pause clears the acknowledgement time. A later applied generation
+// requires an acknowledgement after Activate. Observe settles that switch
+// atomically, even when a later operation has already been reserved.
+export function switchTimes(
+  kv: InspectionStore,
+  original: typeof Target.Type,
+  history: NonNullable<ReturnType<typeof transitionReceipts>>,
+  stages: Iterable<typeof State.Type>,
+  now: number,
+) {
+  const { state, applied, pending, instruction } = history;
+  const since = kv.get("appliedAt");
+  if (
+    applied.scope !== original.scope ||
+    applied.generation < original.generation
+  )
+    return undefined;
+  const acknowledged =
+    inFlight(state) && state.generation === applied.generation;
+  if (
+    state._tag !== "idle" &&
+    !acknowledged &&
+    kv.get(reconcileKey(state)) !== undefined
+  )
+    return undefined;
+  if (applied.generation === original.generation) {
+    if (
+      since !== undefined ||
+      !sameTarget(applied, original) ||
+      kv.get(reconcileKey(applied)) !== undefined ||
+      !unobserved(kv, applied)
+    )
+      return;
+  } else if (!Schema.is(Schema.Natural)(since) || since > now) return;
+  const chronology = journalChronology(
+    kv,
+    instruction.original,
+    state,
+    applied,
+    since,
+    now,
+  );
+  const journal = inspectJournal(
+    kv,
+    instruction.original,
+    original,
+    state,
+    applied,
+    stages,
+    chronology.record,
+  );
+  if (
+    !journal ||
+    (journal.count > 0 &&
+      !history.receipts.some((step) => step.instruction._tag === "Activate"))
+  )
+    return;
+  return chronology.finish(acknowledged, pending !== undefined);
 }
