@@ -854,3 +854,39 @@ test("a monotonic reversal or a full 30 seconds stops delivery even with fixed w
       expect(calls).toHaveLength(8);
     }).pipe(Effect.scoped),
   ));
+
+test("the last monotonic read can cross a short assertion deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, now, run, calls, inventory, challenge, prove } =
+        yield* setup(db);
+      const short = challenge((role) => role, { exp: now + 1 });
+      let final = false;
+      let boundary = false;
+      const source = sampledClock(
+        clock,
+        () => now * 1000 + (boundary ? 1000 : final ? 999 : 0),
+        () => {
+          if (final) boundary = true;
+          return boundary ? 1_000_000_000n : 0n;
+        },
+      );
+      yield* refused(
+        run(
+          {
+            current: () => {
+              final = calls.length === 4;
+              return inventory;
+            },
+            challenge: (role, id) =>
+              role === "builder" ? short(role, id) : prove(role, id),
+          },
+          {},
+          source,
+        ),
+      );
+      expect(boundary).toBe(true);
+      expect(calls).toHaveLength(4);
+    }).pipe(Effect.scoped),
+  ));

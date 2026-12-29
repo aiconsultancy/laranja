@@ -293,8 +293,9 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
     !current()
   )
     return yield* unavailable();
-  const now = sample();
   const elapsed = clock.monotonicTimeNanosUnsafe() - began;
+  // Check credential and assertion deadlines after the last clock adapter call.
+  const now = sample();
   if (
     !valid(now) ||
     elapsed >= 30_000_000_000n ||
