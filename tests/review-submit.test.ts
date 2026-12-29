@@ -8,6 +8,10 @@ import { type Brand, Effect, Option, Schema } from "effect";
 
 import { hash } from "../src/hosts/import-site.ts";
 import {
+  criticalReviewEvidence,
+  type ReviewBodyDigest,
+} from "../src/hosts/review-evidence.ts";
+import {
   initializeReviewJournal,
   ReviewDispatch,
   ReviewSubmission,
@@ -21,6 +25,7 @@ type Agent = Extract<Dispatch["role"], { _tag: "agent" }>;
 const dispatchId = (name: string) =>
   ReviewDispatch.fields.dispatchId.make(hash(name));
 export type Contract = [
+  Has<"ReviewBodyDigest", typeof ReviewBodyDigest.Type>,
   Has<"ReviewModel", NonNullable<Agent["model"]>>,
   Has<"ReviewEffort", NonNullable<Agent["effort"]>>,
   Has<"ReviewDispatchId", Dispatch["dispatchId"]>,
@@ -445,4 +450,201 @@ test("a host callback that drops the transaction cannot cause an autocommit", ()
       (yield* submitReview(db, host, ticket, body).pipe(Effect.flip)).phase,
     ).toBe("store");
     expect(attempts(db)).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+const opus = Schema.decodeSync(ReviewDispatch)({
+  ...receipt,
+  principal: "service:three.access",
+  identity: hash("three"),
+  dispatchId: dispatchId("three"),
+  role: { ...receipt.role, model: "claude-opus-5-6" },
+  provenance: hash("third"),
+});
+const attempt = (
+  dispatch: Dispatch,
+  submission: typeof ReviewSubmission.Encoded = approved,
+) => ({ dispatch, submission, bodyDigest: hash(bytes(textOf(submission))) });
+const checked = {
+  subject,
+  authors,
+  attempts: [
+    attempt(ticket),
+    attempt(opus),
+    attempt(human, { ...approved, verdict: "approved-with-observations" }),
+  ],
+} as const;
+const verify = (
+  db: DatabaseSync,
+  current: Parameters<typeof criticalReviewEvidence>[1]["current"] = () =>
+    checked,
+) => criticalReviewEvidence(db, { current }, ticket.subject);
+const save = (db: DatabaseSync, proof: ReturnType<typeof attempt>) =>
+  submitReview(db, verified, proof.dispatch, bytes(textOf(proof.submission)));
+
+test("critical evidence requires three independent current reviews, including a human, after restart", () =>
+  Effect.gen(function* () {
+    const path = yield* database;
+    yield* Effect.gen(function* () {
+      const db = yield* open(path);
+      for (const proof of checked.attempts) {
+        expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
+        expect(yield* save(db, proof)).toBe("recorded");
+      }
+    }).pipe(Effect.scoped);
+    const db = yield* open(path);
+    const before = attempts(db);
+    expect(yield* verify(db)).toEqual({
+      subject: ticket.subject,
+      preset: "critical",
+      dispatches: [ticket.dispatchId, opus.dispatchId, human.dispatchId],
+    });
+    const [one, two, three] = checked.attempts;
+    for (const current of [
+      null,
+      { ...checked, authors: [...authors, human.identity] },
+      {
+        ...checked,
+        attempts: [
+          { ...one, bodyDigest: hash(bytes(textOf(one.submission) + "\n")) },
+          two,
+          three,
+        ] as const,
+      },
+      { ...checked, attempts: [one, one, three] as const },
+      { ...checked, attempts: [two, one, three] as const },
+      {
+        ...checked,
+        attempts: [
+          one,
+          two,
+          attempt(
+            {
+              ...human,
+              authority: ReviewDispatch.fields.authority.make(
+                hash("other authority"),
+              ),
+            },
+            three.submission,
+          ),
+        ] as const,
+      },
+      {
+        ...checked,
+        attempts: [
+          one,
+          two,
+          attempt(human, { ...three.submission, findings: hash("edited") }),
+        ] as const,
+      },
+      { ...checked, subject: { ...subject, diff: hash("new") } },
+      { ...checked, subject: { ...subject, policy: hash("new") } },
+      {
+        ...checked,
+        subject: {
+          ...subject,
+          candidate: { ...pin, revision: "e".repeat(40) },
+        },
+      },
+    ])
+      expect((yield* verify(db, () => current).pipe(Effect.flip)).phase).toBe(
+        "verify",
+      );
+    expect(
+      (yield* verify(db, () => {
+        throw new Error("private cause");
+      }).pipe(Effect.flip)).phase,
+    ).toBe("verify");
+    expect(
+      (yield* verify(db, () => {
+        db.exec("BEGIN");
+        return checked;
+      }).pipe(Effect.flip)).phase,
+    ).toBe("verify");
+    db.exec("ROLLBACK");
+    expect(attempts(db)).toEqual(before);
+    // Even a refused objection closes this clean-history rehearsal.
+    expect(
+      yield* save(
+        db,
+        attempt(
+          {
+            ...ticket,
+            dispatchId: dispatchId("withdraw"),
+            provenance: ReviewDispatch.fields.provenance.make(hash("withdraw")),
+          },
+          { ...approved, verdict: "changes-requested" },
+        ),
+      ),
+    ).toBe("refused");
+    expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an intact journal of three submissions cannot substitute a repeated model, blocker or inconclusive verdict", () =>
+  Effect.gen(function* () {
+    for (const middle of [
+      attempt({ ...opus, role: ticket.role }),
+      attempt(opus, { ...approved, verdict: "changes-requested" }),
+      attempt(opus, { ...approved, verdict: "inconclusive" }),
+    ]) {
+      const db = yield* open(yield* database);
+      const input = {
+        ...checked,
+        attempts: [checked.attempts[0], middle, checked.attempts[2]] as const,
+      };
+      for (const proof of input.attempts)
+        expect(yield* save(db, proof)).toBe("recorded");
+      expect((yield* verify(db, () => input).pipe(Effect.flip)).phase).toBe(
+        "verify",
+      );
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("critical evidence refuses uncommitted or inconsistent operator records", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    for (const proof of checked.attempts)
+      expect(yield* save(db, proof)).toBe("recorded");
+    db.exec("BEGIN");
+    expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
+    db.exec("ROLLBACK");
+    for (const column of [
+      "submission",
+      "body_digest",
+      "dispatch",
+      "subject",
+      "provenance",
+      "identity",
+      "principal",
+      "dispatch_id",
+      "disposition",
+    ]) {
+      const original = attempts(db)[1]?.[column];
+      if (typeof original !== "string")
+        return yield* Effect.die("Missing column");
+      const update = db.prepare(
+        "UPDATE main.review_attempts_v1 SET " + column + "=? WHERE sequence=2",
+      );
+      update.run("changed");
+      expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
+      update.run(original);
+      expect((yield* verify(db)).preset).toBe("critical");
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("pin the requested subject before execution and reject drift even with a complete log", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    for (const proof of checked.attempts)
+      expect(yield* save(db, proof)).toBe("recorded");
+    const request = {
+      ...ticket.subject,
+      diff: ReviewDispatch.fields.subject.fields.diff.make(hash("other diff")),
+    };
+    const pending = criticalReviewEvidence(
+      db,
+      { current: () => checked },
+      request,
+    );
+    request.diff = ticket.subject.diff;
+    expect((yield* pending.pipe(Effect.flip)).phase).toBe("verify");
   }).pipe(Effect.scoped, Effect.runPromise));

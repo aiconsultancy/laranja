@@ -106,14 +106,7 @@ type Host = {
   // bytes and findings, current candidate, policy and the complete author set.
   readonly current: (dispatch: Dispatch, bytes: Uint8Array) => unknown;
 };
-function classify(
-  host: Host,
-  ticket: Dispatch,
-  bytes: Uint8Array,
-  value: typeof ReviewSubmission.Type | undefined,
-) {
-  if (!value) return "invalid";
-  if (!sameSubject(ticket.subject, value.subject)) return "stale";
+export function reviewerRefusal(ticket: Dispatch) {
   if (ticket.principal.startsWith("user:") !== (ticket.role._tag === "human"))
     return "role";
   if (
@@ -123,6 +116,18 @@ function classify(
         ticket.role.model !== "gpt-6.2-sol"))
   )
     return "ineligible";
+  return;
+}
+function classify(
+  host: Host,
+  ticket: Dispatch,
+  bytes: Uint8Array,
+  value: typeof ReviewSubmission.Type | undefined,
+) {
+  if (!value) return "invalid";
+  if (!sameSubject(ticket.subject, value.subject)) return "stale";
+  const reason = reviewerRefusal(ticket);
+  if (reason) return reason;
   const now = Option.getOrUndefined(
     authority(host.current(structuredClone(ticket), bytes.slice())),
   );
