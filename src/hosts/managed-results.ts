@@ -98,8 +98,9 @@ function committed(inputs: Effect.Success<ReturnType<typeof planInputs>>) {
   ]);
 }
 
-export const selectManagedTest = Effect.gen(function* () {
-  const host = yield* ManagedTestHost;
+export const prepareManagedTest = Effect.fnUntraced(function* (
+  host: Pick<typeof ManagedTestHost.Service, "current" | "read">,
+) {
   const setup = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(
     yield* host.current,
     strict,
@@ -172,23 +173,30 @@ export const selectManagedTest = Effect.gen(function* () {
     root,
     fingerprint: fingerprint.make(hash(bytes)),
   });
-  const result = yield* Schema.decodeUnknownEffect(
-    Schema.NullOr(ManagedTestResult),
-  )(yield* host.lookupVerified(key, pin), strict).pipe(
-    Effect.mapError(invalid),
-  );
-  if (!result)
-    return {
-      ...target,
-      key,
-      required: check.required,
-      status: "needed",
-    } as const;
-  if (!sameKey(key, result.key)) return yield* invalid();
   return {
     ...target,
     key,
     required: check.required,
+    status: "needed",
+    setup,
+  } as const;
+});
+
+export const selectManagedTest = Effect.gen(function* () {
+  const host = yield* ManagedTestHost;
+  const planned = yield* prepareManagedTest(host);
+  if (planned.status !== "needed") return planned;
+  const { setup, ...target } = planned;
+  const { key } = target;
+  const result = yield* Schema.decodeUnknownEffect(
+    Schema.NullOr(ManagedTestResult),
+  )(yield* host.lookupVerified(key, setup.registration.pin), strict).pipe(
+    Effect.mapError(invalid),
+  );
+  if (!result) return target;
+  if (!sameKey(key, result.key)) return yield* invalid();
+  return {
+    ...target,
     result: result.result,
     status: "reused",
     origin: result,
