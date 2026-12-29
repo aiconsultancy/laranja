@@ -109,7 +109,9 @@ type Advance = Parameters<typeof observeInvitationTime>[0];
 // terminal owner record under the installation lock. Any contradiction
 // with the independently retained claim must leave dispatch durably
 // stopped, including under the write lock. Commit together with dispatch
-// readiness. False means definitely not inserted. Throw on uncertainty.
+// readiness. For a refusal, compare the independently retained slot before
+// and after restoring readiness, even when prepareReceipt was never called.
+// False means definitely not inserted. Throw on uncertainty.
 interface EnrolmentHost {
   readonly exclusive: <A, E, R>(
     effect: Effect.Effect<A, E, R>,

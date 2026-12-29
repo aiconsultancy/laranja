@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { Clock, Effect, Layer, Option, Schema } from "effect";
 
 import { Policy } from "../../src/hosts/access.ts";
+import { InstallationReader } from "../../src/hosts/installation.ts";
 import { fresh } from "../../tests/provision-installation-fixture.ts";
 import { enrolmentSlot, handoff } from "../../tests/provision-owner-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
@@ -403,6 +404,144 @@ test.each(["deleted", "edited", "unexpected"])(
           db.run("INSERT INTO enrolment VALUES(1,?)", [before]);
         using reopened = db.reopen();
         expect(() => recorded(reopened)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each([
+  "intact",
+  "session",
+  "grant",
+  "inventory",
+  "readiness",
+  "unexpected",
+])(
+  "a refusal before preparation checks the retained receipt through readiness (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const {
+          now,
+          run,
+          recorded,
+          host,
+          confirm,
+          signIn,
+          registration,
+          reader,
+          clock,
+          visitor,
+          at,
+        } = yield* setup(db);
+        const accepted = fault === "unexpected" ? null : yield* run();
+        const original = enrolmentSlot(db);
+        if (fault === "grant")
+          Object.assign(registration.rules, {
+            expiries: [
+              {
+                principal: registration.nomination.nominee,
+                expires: (now + 6) * 1000,
+              },
+            ],
+          });
+        const token = yield* signIn({
+          exp: now + (fault === "grant" || fault === "inventory" ? 60 : 6),
+        });
+        let inspected = false;
+        let prepared = false;
+        const replay = enrolApprover(
+          {
+            ...host,
+            prepareReceipt(...args) {
+              prepared = true;
+              host.prepareReceipt(...args);
+            },
+          },
+          confirm(token),
+        ).pipe(
+          Effect.provideService(InstallationReader, {
+            ...reader,
+            read: (input) =>
+              reader.read(input).pipe(
+                Effect.tap(() => {
+                  inspected = true;
+                  if (fault === "readiness") {
+                    db.run(`CREATE TEMP TRIGGER lose_receipt AFTER UPDATE OF ready ON dispatch_ready
+                    WHEN NEW.ready=1 BEGIN DELETE FROM enrolment; END`);
+                  } else if (fault === "unexpected")
+                    db.run("INSERT INTO enrolment VALUES(1,'unexpected')");
+                  else if (fault !== "intact") db.run("DELETE FROM enrolment");
+                  return clock.adjust(2000);
+                }),
+                Effect.map((result) => (fault === "inventory" ? null : result)),
+              ),
+          }),
+          Effect.provideContext(visitor),
+          at,
+        );
+        const refusal = yield* Effect.flip(replay);
+        expect(inspected).toBe(true);
+        expect(prepared).toBe(false);
+        expect(refusal.status).toBe(fault === "intact" ? 409 : 503);
+        expect(db.query("SELECT greatest FROM installation").get()).toEqual({
+          greatest: now + 7,
+        });
+        if (fault === "intact") {
+          expect(host.recorded()).toEqual(accepted);
+          return;
+        }
+        if (fault === "readiness") expect(enrolmentSlot(db)).toBe(original);
+        else if (original === undefined) db.run("DELETE FROM enrolment");
+        else db.run("INSERT INTO enrolment VALUES(1,?)", [original]);
+        using reopened = db.reopen();
+        expect(
+          reopened.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(reopened.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        expect(() => recorded(reopened)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each(["verification", "before inventory"])(
+  "a time-only commit detects receipt loss (%s)",
+  (stage) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, now, host, signIn, confirm } = yield* setup(db);
+        yield* run();
+        const token = yield* signIn({
+          exp: now + (stage === "verification" ? 5 : 60),
+        });
+        let prepared = false;
+        const replay = run(confirm(token), {
+          beginVerification(...args) {
+            const session = host.beginVerification(...args);
+            return {
+              ...session,
+              commit() {
+                if (stage === "verification") db.run("DELETE FROM enrolment");
+                session.commit();
+                if (stage === "before inventory")
+                  db.run("DELETE FROM enrolment");
+              },
+            };
+          },
+          prepareReceipt(...args) {
+            prepared = true;
+            host.prepareReceipt(...args);
+          },
+        });
+        const refusal = yield* Effect.flip(replay);
+        expect(prepared).toBe(false);
+        expect(refusal.status).toBe(503);
+        using reopened = db.reopen();
+        expect(reopened.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        expect(
+          reopened.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
       }).pipe(Effect.scoped),
     ),
 );

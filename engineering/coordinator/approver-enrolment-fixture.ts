@@ -163,7 +163,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     current = registration,
     writer = receipts,
   ): Host & { recorded: () => ReturnType<typeof recorded> } => ({
-    exclusive: writer.exclusive,
+    exclusive: (effect) => writer.exclusive(effect, () => retainedReceipt),
     beginVerification: (time, control) => {
       ok(admitted.sameAdmission(db));
       writer.assertBound(db, time, control.store, original);
@@ -187,7 +187,6 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       ok(isDeepStrictEqual(owner, receipt.nomination.owner));
       writer.prepareReceipt(
         db,
-        retainedReceipt,
         Option.getOrThrow(encode(receipt)),
         guard,
         confirmInsert,

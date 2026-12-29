@@ -89,7 +89,7 @@ test("the signed nomination matches an independent fixed digest", () =>
     }),
   ));
 
-test("only one signed enrolment wins and a restarted operator cannot replay or replace it", () =>
+test("only one signed enrolment wins and the supervisor rejects replay and replacement after reopening SQLite", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();

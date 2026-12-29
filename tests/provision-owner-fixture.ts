@@ -126,10 +126,18 @@ export const handoff = Effect.fnUntraced(function* (
     return { snapshot, invitation };
   };
   const claimed = original.control.invitation.record.state === "claimed";
+  // Only an enrolment holds this baseline, from admission to readback.
+  // Undefined inside the record means the supervisor expects no receipt.
+  let enrolment: { readonly prior: string | undefined } | undefined;
   const enter = () => {
     try {
       const { snapshot, invitation } = read();
-      return { snapshot, invitation, ...beginDispatch(db, snapshot) };
+      return {
+        snapshot,
+        invitation,
+        enrolment,
+        ...beginDispatch(db, snapshot),
+      };
     } catch (error) {
       // The claimed installation must stop on uncertain admission at
       // verification, before inventory and at final dispatch.
@@ -146,7 +154,6 @@ export const handoff = Effect.fnUntraced(function* (
   };
   const operatorGate = yield* Semaphore.make(1);
   type Prepared = {
-    readonly prior: string | undefined;
     readonly data: string;
     readonly guard: () => boolean;
     readonly confirmInsert: () => void;
@@ -154,6 +161,25 @@ export const handoff = Effect.fnUntraced(function* (
   };
   type Session = ReturnType<typeof enter> & { receipt?: Prepared };
   let active: Session | undefined;
+  // All non-inserting outcomes restore readiness through the same check,
+  // including refusals before preparation and time-only verification.
+  const restore = (session: Session) => {
+    ok(!db.inTransaction);
+    if (!session.enrolment) return session.commit();
+    ok(session.enrolment === enrolment);
+    const { prior } = session.enrolment;
+    try {
+      db.transaction(() => {
+        ok(enrolmentSlot(db) === prior);
+        session.commit();
+        ok(enrolmentSlot(db) === prior);
+      }).immediate();
+    } catch (error) {
+      // Preserve the stop even if a later read sees the original bytes.
+      quarantine(db);
+      throw error;
+    }
+  };
   const time = InvitationTime.of({
     exclusive(run) {
       const session: Session = enter();
@@ -170,30 +196,10 @@ export const handoff = Effect.fnUntraced(function* (
         // without inserting. Never report that uncertainty as a conflict.
         const { receipt } = session;
         if (receipt && !active) ok(receipt.state === "inserted");
-        // Time-only checks and a refused guard still preserve advances.
         if (active) {
-          // A nested readiness update can be rolled back by the writer.
-          ok(!db.inTransaction);
-          if (!receipt) session.commit();
-          else
-            try {
-              db.transaction(() => {
-                // A refusal must leave the slot unchanged, even if a writer
-                // skipped the bound transaction or changed it on return.
-                ok(
-                  receipt.state !== "inserted" &&
-                    enrolmentSlot(db) === receipt.prior,
-                );
-                session.commit();
-                ok(enrolmentSlot(db) === receipt.prior);
-              }).immediate();
-            } catch (error) {
-              // The refusal transaction has rolled back. Preserve a stop even
-              // when the slot is restored before the next operator read.
-              active = undefined;
-              quarantine(db);
-              throw error;
-            }
+          active = undefined;
+          ok(receipt?.state !== "inserted");
+          restore(session);
         }
         return result;
       } finally {
@@ -259,20 +265,36 @@ export const handoff = Effect.fnUntraced(function* (
     receipts: {
       // One operator per handed-off journal. No SQLite transaction stays
       // open across verification. A dead operator leaves readiness off.
-      exclusive: operatorGate.withPermits(1),
+      exclusive<A, E, R>(
+        effect: Effect.Effect<A, E, R>,
+        retained: () => string | undefined,
+      ) {
+        // Read after acquiring the permit so a queued replay sees the winner.
+        return operatorGate.withPermits(1)(
+          Effect.acquireUseRelease(
+            Effect.sync(() => {
+              enrolment = { prior: retained() };
+            }),
+            () => effect,
+            () =>
+              Effect.sync(() => {
+                enrolment = undefined;
+              }),
+          ),
+        );
+      },
       beginVerification(journal: InstallationJournal) {
-        ok(db === journal && claimed);
-        const { advance, commit } = enter();
+        ok(db === journal && claimed && enrolment);
+        const session = enter();
         // The verifier runs outside SQLite. It must not turn either
         // durable retention step into a savepoint owned by its caller.
         return {
           advance(second: number) {
-            ok(!db.inTransaction);
-            return advance(second);
+            ok(!db.inTransaction && enrolment === session.enrolment);
+            return session.advance(second);
           },
           commit() {
-            ok(!db.inTransaction);
-            commit();
+            restore(session);
           },
         };
       },
@@ -288,16 +310,13 @@ export const handoff = Effect.fnUntraced(function* (
       },
       prepareReceipt(
         journal: InstallationJournal,
-        prior: string | undefined,
         data: string,
         guard: () => boolean,
         confirmInsert: () => void,
       ) {
-        ok(db === journal && claimed && active && !active.receipt);
+        ok(db === journal && claimed && active?.enrolment && !active.receipt);
         ok(!db.inTransaction);
         active.receipt = {
-          // Never adopt a new baseline from a slot changed since inspection.
-          prior,
           data,
           guard,
           confirmInsert,
@@ -320,13 +339,15 @@ export const handoff = Effect.fnUntraced(function* (
         // advance before restoring readiness in a separate transaction.
         try {
           ok(receipt?.state === "prepared" && receipt.data === data);
+          ok(session.enrolment);
+          const { prior } = session.enrolment;
           receipt.state = "attempted";
           const insert = db.prepare("INSERT INTO enrolment VALUES(1,?)");
           const inserted = db
             .transaction(() => {
               validateRead(load(db));
-              ok(enrolmentSlot(db) === receipt.prior);
-              if (receipt.prior !== undefined) return false;
+              ok(enrolmentSlot(db) === prior);
+              if (prior !== undefined) return false;
               // A new transaction after rollback also reports inTransaction.
               // Only this one can release the original savepoint.
               db.run("SAVEPOINT before_insert");
