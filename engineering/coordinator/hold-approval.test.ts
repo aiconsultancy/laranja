@@ -1,12 +1,23 @@
 import { expect, test } from "bun:test";
 import { isDeepStrictEqual } from "node:util";
 
-import { Clock, Effect, Schema } from "effect";
+import {
+  Cause,
+  Clock,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Schema,
+} from "effect";
+import { TestClock } from "effect/testing";
 
 import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
 import {
   approve as publishPlan,
   candidate,
+  type Checkpoint,
   expectedMutation,
   expectedReceipt,
   gatewayProvider,
@@ -21,6 +32,7 @@ import {
   HoldRecord,
 } from "./hold-contract.ts";
 import { identities } from "./identity-fixture.ts";
+import type { Rules } from "./permissions.ts";
 import { withRuntime } from "./runtime.ts";
 import { access, human, agent, reviewer, runner } from "./signed-fixture.ts";
 
@@ -30,17 +42,84 @@ const scope = Scope.make("studio/welcome/production");
 const bind = (bundle: typeof candidate.bundle) =>
   bundle.bindings.find((item) => item.name === "ENVIRONMENT_SCOPE")?.text;
 
-test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
+function matchesDecision(
+  saved: typeof DispatchReceipt.Type,
+  decision: typeof GatewayDecision.Type,
+  expiries: typeof Rules.Encoded.expiries,
+) {
+  const { hold, approver } = decision;
+  const grantExpiry = (id: typeof approver) =>
+    expiries.find((row) => row.principal === id)?.expires ?? 0;
+  return (
+    Schema.toEquivalence(GatewayDecision)(saved.decision, decision) &&
+    saved.authority.policyVersion === hold.order.policyVersion &&
+    !saved.authority.delegation &&
+    saved.recordedAt >= decision.recordedAt &&
+    saved.expires <=
+      Math.min(
+        hold.order.expires,
+        hold.authority.expires,
+        decision.authority.expires,
+        saved.authority.expires,
+        grantExpiry(hold.order.operator),
+        grantExpiry(approver),
+      )
+  );
+}
+
+// Advance only the CLI's read-only reconciliation polls. The operator and
+// Workerd clocks are separate from the CLI's retry schedule.
+const unconfirmed = Effect.fnUntraced(function* (
+  rollback: ReturnType<ReturnType<typeof gatewayProvider>["run"]>,
+) {
+  const polling = yield* TestClock.make();
+  const refusal = yield* Effect.flip(rollback).pipe(
+    Effect.provideService(Clock.Clock, {
+      ...polling,
+      sleep: (duration) =>
+        Duration.toMillis(duration) === 2000
+          ? polling.adjust(duration)
+          : polling.sleep(duration),
+    }),
+  );
+  expect(refusal.phase).toBe("unconfirmed");
+});
+
+test.each([
+  "approved",
+  "withdrawn",
+  "expired",
+  "lost dispatch",
+  "interrupted",
+  "wrong mutation",
+  "permit expired",
+  "approval session expired",
+  "hold session expired",
+  "approver grant expired",
+  "operator grant expired",
+  "policy replaced",
+  "approver revoked",
+])(
   "independent gateway rollback requires a separate decision on a durable hold (%s)",
   (mode) =>
     Effect.gen(function* () {
       const keys = yield* identities();
       const directory = yield* operatorDirectory;
       publishPlan(directory);
-      let checkpoint: ((body: unknown) => Promise<() => boolean>) | undefined;
+      const shortSession =
+        mode === "approval session expired"
+          ? backup
+          : mode === "hold session expired"
+            ? human
+            : undefined;
+      const delayed =
+        shortSession !== undefined ||
+        mode === "approver grant expired" ||
+        mode === "operator grant expired";
+      let checkpoint: Checkpoint | undefined;
       const provider = gatewayProvider({
-        beforeCommit: (body) =>
-          checkpoint ? checkpoint(body) : Promise.resolve(() => false),
+        beforeCommit: (body, signal) =>
+          checkpoint ? checkpoint(body, signal) : Promise.resolve(() => false),
       });
       const promotion = yield* Schema.decodeUnknownEffect(SwitchReceipt)({
         action: "promoted",
@@ -53,6 +132,19 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
       yield* withRuntime(
         (host) =>
           Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
+            const shortExpiry = now + 60_000;
+            let issued = false;
+            const signed = {
+              ...keys,
+              token: (id: string) =>
+                keys.token(
+                  id,
+                  !issued && id === shortSession
+                    ? { exp: Math.floor(shortExpiry / 1000) }
+                    : {},
+                ),
+            };
             const {
               rules,
               configure,
@@ -62,8 +154,13 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
               accepted,
               approve,
               target,
-            } = yield* access(host, keys, undefined, undefined, scope);
-            const now = yield* Clock.currentTimeMillis;
+            } = yield* access(host, signed, undefined, undefined, scope);
+            const backupExpires =
+              mode === "expired"
+                ? now - 1
+                : mode === "approver grant expired" || mode === "permit expired"
+                  ? shortExpiry
+                  : now + 600000;
             const staffed = {
               ...rules,
               policy: {
@@ -75,12 +172,13 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
                 ],
               },
               expiries: [
-                ...rules.expiries,
+                ...rules.expiries.map((row) =>
+                  mode === "operator grant expired" && row.principal === human
+                    ? { ...row, expires: shortExpiry }
+                    : row,
+                ),
                 { principal: alternate, expires: now + 600000 },
-                {
-                  principal: backup,
-                  expires: mode === "expired" ? now - 1 : now + 600000,
-                },
+                { principal: backup, expires: backupExpires },
               ],
             };
             // Single trusted control writer. Freeze all three records before
@@ -181,6 +279,14 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
               onExcessProperty: "error",
             });
             expect(acceptedDecision).toMatchObject(decision);
+            // Dispatch always uses a fresh operator token, even in the late profile.
+            issued = true;
+            if (shortSession) {
+              const session = shortSession === human ? hold : acceptedDecision;
+              expect(Number(session.authority.expires)).toBe(
+                Math.floor(shortExpiry / 1000) * 1000,
+              );
+            }
             const pinned = acceptedDecision.hold.order;
             expect(pinned.approval).toBe(promotion.approval);
             expect(pinned.deployment).toBe(promotion.deployment);
@@ -207,18 +313,33 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
               expect((yield* confirm(backup)).status).toBe(409);
               expect(yield* status(agent, "Request")).toBe(409);
               expect(provider.requests).toEqual([]);
-              return;
             }
-            const clock = yield* Clock.Clock;
+            // Fault injection bypasses the normal frozen control writer.
+            if (mode === "policy replaced") yield* configure(staffed);
+            if (mode === "approver revoked")
+              yield* configure({ ...staffed, revoked: [backup] });
+            const expected =
+              mode === "wrong mutation"
+                ? {
+                    ...expectedMutation,
+                    annotations: { "workers/message": "wrong plan" },
+                  }
+                : expectedMutation;
+            const waiting = yield* Deferred.make<AbortSignal>();
+            const release = yield* Deferred.make<void>();
+            const evaluated = yield* Deferred.make<boolean>();
+            const boundary =
+              mode === "permit expired" ? yield* TestClock.make() : undefined;
+            const clock = boundary ?? (yield* Clock.Clock);
             const runCheckpoint = Effect.runPromiseWith(
               yield* Effect.context<never>(),
             );
             const checkpoints: number[] = [];
-            checkpoint = (body) =>
+            const deadlines: number[] = [];
+            checkpoint = (body, signal) =>
               runCheckpoint(
                 Effect.gen(function* () {
-                  if (!isDeepStrictEqual(body, expectedMutation))
-                    return () => false;
+                  if (!isDeepStrictEqual(body, expected)) return () => false;
                   const response = yield* start(human);
                   checkpoints.push(response.status);
                   if (response.status !== 200) return () => false;
@@ -227,40 +348,73 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
                   )(yield* Effect.promise<unknown>(() => response.json()), {
                     onExcessProperty: "error",
                   });
+                  deadlines.push(saved.expires);
                   if (
-                    !Schema.toEquivalence(GatewayDecision)(
-                      saved.decision,
-                      acceptedDecision,
-                    ) ||
-                    saved.authority.policyVersion !== pinned.policyVersion ||
-                    saved.authority.delegation ||
-                    saved.recordedAt < acceptedDecision.recordedAt ||
-                    saved.expires >
-                      Math.min(
-                        pinned.expires,
-                        hold.authority.expires,
-                        acceptedDecision.authority.expires,
-                        saved.authority.expires,
-                      )
+                    !matchesDecision(saved, acceptedDecision, staffed.expiries)
                   )
                     return () => false;
-                  return () => {
+                  if (mode === "interrupted") {
+                    yield* Deferred.succeed(waiting, signal);
+                    yield* Deferred.await(release);
+                  }
+                  if (boundary) yield* boundary.setTime(saved.expires);
+                  return (active: string | undefined) => {
                     const sendAt = clock.currentTimeMillisUnsafe();
-                    return (
+                    const allowed =
                       frozen &&
+                      active === pinned.deployment &&
                       saved.recordedAt <= sendAt &&
-                      sendAt < saved.expires
-                    );
+                      sendAt < saved.expires;
+                    Deferred.doneUnsafe(evaluated, Effect.succeed(allowed));
+                    return allowed;
                   };
                 }),
               );
             // The test operator owns the immutable directory and the provider lock.
-            const receipt = yield* provider.run(
+            const rollback = provider.run(
               "rollback-self",
               directory,
               pinned.deployment,
               pinned.approval,
             );
+            if (mode !== "approved") {
+              if (mode === "interrupted") {
+                const attempt = yield* Effect.forkChild(rollback);
+                const signal = yield* Deferred.await(waiting);
+                yield* Fiber.interrupt(attempt);
+                const exit = yield* Fiber.await(attempt);
+                expect(
+                  Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause),
+                ).toBe(true);
+                expect(signal.aborted).toBe(true);
+                yield* Deferred.succeed(release, undefined);
+                // The checkpoint returns a valid permit after client cancellation.
+                expect(yield* Deferred.await(evaluated)).toBe(true);
+              } else yield* unconfirmed(rollback);
+              if (mode === "permit expired") {
+                expect(deadlines).toEqual([shortExpiry]);
+                expect(yield* Deferred.await(evaluated)).toBe(false);
+              }
+              if (mode === "interrupted" || mode === "permit expired") {
+                expect(checkpoints).toEqual([200]);
+                yield* host.restart;
+                expect((yield* start(human)).status).toBe(409);
+              } else if (mode === "wrong mutation")
+                expect(checkpoints).toEqual([]);
+              else
+                expect(checkpoints).toEqual([
+                  mode === "lost dispatch" ? 409 : 403,
+                ]);
+              expect(
+                provider.requests.filter((r) => r.method === "POST"),
+              ).toHaveLength(1);
+              expect(provider.mutations).toEqual([]);
+              expect(provider.activeVersion()).toBe(candidate.version);
+              expect(provider.unexpected).toEqual([]);
+              expect(yield* status(agent, "Request")).toBe(409);
+              return;
+            }
+            const receipt = yield* rollback;
             expect(
               yield* Schema.decodeEffect(Schema.fromJsonString(SwitchReceipt))(
                 receipt,
@@ -290,7 +444,7 @@ test.each(["approved", "withdrawn", "expired", "lost dispatch"])(
           }),
         keys.jwks,
         undefined,
-        "hold",
+        delayed ? "late-hold" : "hold",
       );
     }).pipe(Effect.scoped, Effect.runPromise),
   30000,

@@ -79,8 +79,8 @@ const readDecision = Schema.decodeUnknownOption(GatewayDecision, strict);
 const sameDecision = Schema.toEquivalence(GatewayDecision);
 const sameHold = Schema.toEquivalence(HoldRecord);
 
-// Called inside the same transaction as the release, writer and hold
-// checks. A failed readback consumes the slot. Never issue a second permit.
+// The operator fences the external writer check through the switch. Release,
+// hold and checkpoint share this transaction. Failed readback consumes the slot.
 function dispatch(
   host: Host,
   decision: typeof GatewayDecision.Type,
@@ -146,6 +146,7 @@ const handleRecovery = Effect.fnUntraced(function* (
   host: Host,
   request: Request,
   path: "/_hold" | "/_approve-recovery" | "/_dispatch-recovery",
+  dispatchDelayMs: number,
 ) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
@@ -259,7 +260,8 @@ const handleRecovery = Effect.fnUntraced(function* (
       !started(kv, target)
     )
       return deny(409);
-    const recordedAt = clock.currentTimeMillisUnsafe();
+    const recordedAt =
+      clock.currentTimeMillisUnsafe() + (approved ? dispatchDelayMs : 0);
     if (
       !(
         recordedAt >= checkedAt &&
@@ -344,6 +346,7 @@ const handleRecovery = Effect.fnUntraced(function* (
 });
 
 export class TrustedHost extends Host {
+  protected readonly dispatchDelayMs: number = 0;
   override fetch(request: Request) {
     const path = new URL(request.url).pathname;
     if (
@@ -354,7 +357,7 @@ export class TrustedHost extends Host {
       return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
       Effect.runPromise(
-        handleRecovery(this, request, path).pipe(
+        handleRecovery(this, request, path, this.dispatchDelayMs).pipe(
           Effect.orElseSucceed((error) => error),
         ),
       ),

@@ -102,6 +102,7 @@ const bundle = Effect.fnUntraced(function* (entry: string) {
 type Profile =
   | "direct"
   | "hold"
+  | "late-hold"
   | "approval"
   | "lose-provider-reply"
   | "serving"
@@ -110,6 +111,7 @@ type Profile =
 function hostEntry(trusted: boolean, profile?: Profile) {
   if (profile === "direct") return "./direct-admission-fixture.ts";
   if (profile === "hold") return "./hold-fixture.ts";
+  if (profile === "late-hold") return "./late-hold-fixture.ts";
   if (profile === "approval") return "./approval-fixture.ts";
   const host =
     profile === "origin"
