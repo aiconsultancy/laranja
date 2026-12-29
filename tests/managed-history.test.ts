@@ -173,6 +173,18 @@ test.each([0, 1] as const)(
       yield* finishManagedJUnit(writer, trusted, report);
       const read = (patch: Partial<Reader>) =>
         readManagedTestHistory(db, { ...reader, verifiedJUnit, ...patch });
+      const late = (change: () => void) => {
+        let eligible = true;
+        return read({
+          eligible: () => eligible,
+          confirmedHistory: () => {
+            change();
+            eligible = false;
+            return true;
+          },
+        });
+      };
+      expect((yield* Effect.flip(late(() => {}))).phase).toBe("grant");
       const completed = yield* read({});
       const publicView =
         yield* Schema.encodeEffect(ManagedTestHistory)(completed);
@@ -241,6 +253,31 @@ test.each([0, 1] as const)(
       expect(active).toBe(false);
       expect(
         (yield* Effect.flip(read({ confirmedHistory: () => false }))).phase,
+      ).toBe("grant");
+      expect((yield* Effect.flip(late(() => {}))).phase).toBe("grant");
+      active = true;
+      expect(
+        (yield* Effect.flip(
+          read({
+            authorizedHistory: () => active,
+            confirmedHistory: () => {
+              writer.exec("UPDATE managed_tests SET entry='{}'");
+              active = false;
+              return true;
+            },
+          }),
+        )).phase,
+      ).toBe("grant");
+      writer.exec("UPDATE managed_tests SET entry=(SELECT entry FROM saved)");
+      writer.exec(
+        "UPDATE managed_tests SET entry=json_set(json_remove(entry, '$.junitPath', '$.junitDigest'), '$.result', NULL)",
+      );
+      expect(
+        (yield* Effect.flip(
+          read({
+            confirmedHistory: (_, _key, chain) => chain.result !== null,
+          }),
+        )).phase,
       ).toBe("grant");
       writer.exec("UPDATE managed_tests SET entry=(SELECT entry FROM saved)");
       // A replacement stripped of its timeout is a valid legacy shape,
@@ -333,6 +370,16 @@ test("an independently pinned fingerprint detects drift and concurrent reservati
     });
     expect((yield* Effect.flip(refused)).phase).toBe("grant");
     expect((yield* reserveManagedTest(other, host)).status).toBe("reserved");
+    let allowed = true;
+    const pending = readManagedTestHistory(db, {
+      ...host,
+      eligible: () => allowed,
+      confirmedHistory: () => {
+        allowed = false;
+        return true;
+      },
+    });
+    expect((yield* Effect.flip(pending)).phase).toBe("grant");
     const confirmed = yield* reserveManagedTest(other, host);
     if (confirmed.status !== "waiting") return yield* Effect.die("Missing job");
     const drift = readManagedTestHistory(db, {

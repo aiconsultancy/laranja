@@ -363,15 +363,19 @@ export const retryManagedTest = Effect.fnUntraced(function* (
   return { ...target, status: "reserved", run: decision } as const;
 });
 
+function permission(existing: typeof Stored.Type): Check {
+  return existing.result
+    ? { action: "reuse", run: existing.run, result: existing.result }
+    : { action: "wait", run: existing.run };
+}
+
 function inspectReservation(
   host: Host,
   setup: typeof ManagedTestSetup.Type,
   report: typeof ManagedReportPath.Type | null,
   existing: typeof Stored.Type,
 ) {
-  const check: Check = existing.result
-    ? { action: "reuse", run: existing.run, result: existing.result }
-    : { action: "wait", run: existing.run };
+  const check = permission(existing);
   if (host.eligible(setup, check) !== true) return null;
   // A denied caller must not trigger provenance checks or discover a
   // legacy row. Recheck authority after consulting the trusted verifier.
@@ -585,18 +589,19 @@ const record = Effect.fnUntraced(function* (
 });
 
 type HistoryHost = Host & {
-  // Check access to this candidate and registration before looking up
-  // attempts. On return also confirm the complete independent run chain.
+  // Check access to this candidate and registration throughout the read.
   readonly authorizedHistory: (
     setup: typeof ManagedTestSetup.Type,
     key: Run["key"] | null,
   ) => boolean;
+  // Independently confirm both attempts and the recorded outcome.
   readonly confirmedHistory: (
     setup: typeof ManagedTestSetup.Type,
     key: Run["key"],
     history: {
       readonly run: Run | null;
       readonly previous: Run | null;
+      readonly result: Result | null;
     },
   ) => boolean;
 };
@@ -674,8 +679,19 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
 
   const { key, report, required } = planned;
   yield* requireVerifier(host, report);
+  const confirm = (row: typeof Stored.Type | undefined) =>
+    host.confirmedHistory(setup, key, {
+      run: row?.run ?? null,
+      previous: row?.retry?.run ?? null,
+      result: row?.result ?? null,
+    }) === true;
+  let attempt: Check | undefined;
+  const permitted = () =>
+    (!attempt || host.eligible(setup, attempt) === true) &&
+    host.authorizedHistory(setup, key) === true;
   const result = yield* store(db, () => {
     const row = read(db, key);
+    if (row) attempt = permission(row);
     const snapshot = (entry: typeof Stored.Type | undefined) =>
       entry && encode(entry);
     const bytes = snapshot(row);
@@ -683,15 +699,9 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     if (!checked || host.authorizedHistory(setup, key) !== true) return null;
     // Even an evidence error discloses a stored result. Require independent
     // confirmation of the entire chain, including a missing row, first.
-    if (
-      host.confirmedHistory(setup, key, {
-        run: row?.run ?? null,
-        previous: row?.retry?.run ?? null,
-      }) !== true
-    )
-      return null;
+    if (!confirm(row) || !permitted()) return null;
     const latest = read(db, key);
-    if (host.authorizedHistory(setup, key) !== true) return null;
+    if (!permitted()) return null;
     if (snapshot(row) !== bytes || snapshot(latest) !== bytes) return "changed";
     if (checked === "unverified") return checked;
     return history(
@@ -699,7 +709,13 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
         ? projectAttempt(pin, required, latest)
         : { status: "held", reason: "unreserved", required },
     );
-  });
+  }).pipe(
+    Effect.catch((failure) =>
+      Effect.try({ try: permitted, catch: denied }).pipe(
+        Effect.flatMap((allowed) => Effect.fail(allowed ? failure : denied())),
+      ),
+    ),
+  );
   if (!result) return yield* denied();
   if (result === "unverified") return yield* invalid();
   if (result === "changed") return yield* PlanError.make({ phase: "changed" });
