@@ -180,6 +180,7 @@ const fixture = Effect.gen(function* () {
     },
   });
   const operator = {
+    stopped: false,
     current: yield* Schema.decodeEffect(ManagedTestSetup)(approved),
   };
   yield* open(path).pipe(
@@ -199,6 +200,18 @@ const fixture = Effect.gen(function* () {
       afterTree?: () => void;
     } = {},
   ) {
+    // SQLite cannot retain a refusal when opening it or writing the first
+    // stop fails. Only the surviving exclusive operator may admit retries.
+    if (operator.stopped) return yield* stale();
+    operator.stopped = true;
+    const reopen = (confirmed: Effect.Effect<void, PlanError>) =>
+      confirmed.pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            operator.stopped = false;
+          }),
+        ),
+      );
     const db = yield* open(path);
     const custody = yield* beginStart(db);
     const { prior } = custody;
@@ -217,10 +230,10 @@ const fixture = Effect.gen(function* () {
           event,
         ).pipe(Effect.provide(layer)),
       ).pipe(
-        Effect.tapErrorTag("GithubPushError", () => custody.ignore),
+        Effect.tapErrorTag("GithubPushError", () => reopen(custody.ignore)),
         Effect.tap((value) =>
           value.lastDelivery === "duplicate" || value.lastDelivery === "ignored"
-            ? custody.ignore
+            ? reopen(custody.ignore)
             : (options.checkpoint?.("hint") ?? Effect.void).pipe(
                 Effect.andThen(custody.observe(value)),
               ),
@@ -292,7 +305,9 @@ const fixture = Effect.gen(function* () {
       return yield* stale();
     const pending = result.status === "reserved" ? result.run : prior.pending;
     if (!pending || !held()) return yield* stale();
-    yield* custody.confirm(current, pending, options.loseReply === true);
+    yield* reopen(
+      custody.confirm(current, pending, options.loseReply === true),
+    );
     if (options.loseReply) return yield* PlanError.make({ phase: "store" });
     return result;
   }, Effect.scoped);
@@ -684,4 +699,22 @@ test("cancelling either successful observation handoff still records the latest 
       expect(state.workspace.history).toHaveLength(0);
       expect(yield* rows).toEqual([]);
     }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the operator withholds redelivery when the first stop could not be committed", () =>
+  Effect.gen(function* () {
+    const { admit, refs, inspect, path, rows } = yield* fixture;
+    yield* fault(
+      path,
+      "CREATE TRIGGER stop BEFORE UPDATE ON managed_start BEGIN SELECT RAISE(IGNORE); END",
+    );
+    expect(yield* Effect.flip(admit(push()))).toMatchObject({ phase: "store" });
+    yield* fault(path, "DROP TRIGGER stop");
+    expect((yield* inspect).closed).toBe(false);
+    for (const deliveryId of [push().deliveryId, redeliveryId])
+      expect(
+        yield* Effect.flip(admit({ ...push(), deliveryId })),
+      ).toMatchObject({ phase: "changed" });
+    expect(refs.reads).toBe(1);
+    expect(yield* rows).toEqual([]);
   }).pipe(Effect.scoped, Effect.runPromise));
