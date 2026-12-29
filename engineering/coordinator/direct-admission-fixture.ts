@@ -94,6 +94,14 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
     ).pipe(Effect.mapError(failed));
     return kv.delete(revisionKey(folder)) ? new Response(null) : deny(409);
   }
+  if (request.url === "https://fixture.invalid/lose-reservation")
+    return kv.delete(retainedFolder) ? new Response(null) : deny(409);
+  if (request.url === "https://fixture.invalid/lose-prior") {
+    const prior = Array.from(kv.list({ prefix: "direct:revision:" })).find(
+      ([, value]) => value === false,
+    );
+    return prior && kv.delete(prior[0]) ? new Response(null) : deny(409);
+  }
   if (request.url === "https://fixture.invalid/orphans")
     return storage.transactionSync(() => {
       if (occupied()) return deny(409);

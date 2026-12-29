@@ -44,6 +44,14 @@ const samePointer = Schema.toEquivalence(Pointer);
 type Folder = typeof DirectRegistration.Type;
 const prefix = "direct:revision:";
 const maxVersions = 256;
+const encodeFolder = Schema.encodeOption(
+  Schema.fromJsonString(DirectRegistration),
+);
+function marker(current: Folder, retired: string[]) {
+  return hash(
+    [Option.getOrThrow(encodeFolder(current)), ...retired.sort()].join("\n"),
+  );
+}
 export const revisionKey = (folder: Folder) =>
   prefix + hash(folder.policyVersion);
 
@@ -59,12 +67,33 @@ function history(kv: SyncKvStorage) {
     if (value !== false || retired.length >= maxVersions - 1) return;
     retired.push(name);
   }
-  if (kv.get(key) !== hash(retired.sort().join("\n"))) return;
+  if (kv.get(key) !== marker(current.value, retired)) return;
   const saved = kv.get(retainedFolder);
-  if (saved !== undefined) {
+  const snapshot = stateOf(kv.get("state"));
+  if (Option.isNone(snapshot)) return;
+  const state = snapshot.value;
+  if (state._tag === "idle") {
+    if (saved !== undefined || !exactJournal(kv, [])) return;
+  } else {
+    if (state._tag !== "reserved" && state._tag !== "approved") return;
+    const request = journalKey("Request", state.operation);
+    const decisions =
+      state._tag === "reserved"
+        ? [request]
+        : [request, journalKey("Approve", state.operation)];
+    if (!exactJournal(kv, decisions)) return;
     const original = registration(saved);
     if (
       Option.isNone(original) ||
+      decisions.some((key) => {
+        const decision = entry(kv.get(key));
+        return (
+          Option.isNone(decision) ||
+          decision.value.authority?.policyVersion !==
+            original.value.policyVersion ||
+          !sameTarget(decision.value.input, state)
+        );
+      }) ||
       (!sameRegistration(original.value, current.value) &&
         !retired.includes(revisionKey(original.value)))
     )
@@ -87,7 +116,7 @@ export function installFolder(kv: SyncKvStorage, next: Folder, first: boolean) {
     retired.push(...prior.retired, previous);
     kv.put(previous, false);
   }
-  kv.put(key, hash(retired.sort().join("\n")));
+  kv.put(key, marker(next, retired));
   kv.put(currentFolder, next);
   return true;
 }

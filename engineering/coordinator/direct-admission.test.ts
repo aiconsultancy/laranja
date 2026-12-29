@@ -301,7 +301,7 @@ test(
 );
 
 test(
-  "recheck the exact registration, grants, original Access expiry and hold in the decision transaction",
+  "refuse same-version replacement and recheck original Access expiry and holds before admission",
   rehearsal((runtime, keys) =>
     Effect.gen(function* () {
       const {
@@ -637,6 +637,87 @@ for (const missing of ["current", "retired"])
           undefined,
           409,
         );
+        expect((yield* send(owner, reserve)).status).toBe(403);
+        expect((yield* send(reviewer, approve)).status).toBe(403);
+        expect(yield* inspect).toEqual(saved);
+      }),
+    ),
+    30000,
+  );
+
+for (const stage of ["idle", "reserved", "approved"] as const)
+  test(
+    "lost independent history freezes the " + stage + " journal across restart",
+    rehearsal((runtime, keys) =>
+      Effect.gen(function* () {
+        const {
+          registration,
+          commands,
+          install,
+          inspect,
+          send,
+          owner,
+          reviewer,
+        } = yield* fixture(runtime, keys);
+        const next = { ...registration, policyVersion: "v2" };
+        yield* install(next);
+        const { reserve, approve } = yield* commands(next);
+        if (stage !== "idle")
+          expect((yield* send(owner, reserve)).status).toBe(200);
+        if (stage === "approved")
+          expect((yield* send(reviewer, approve)).status).toBe(200);
+        const loss = yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/lose-prior", { method: "POST" }),
+        );
+        expect(loss.status).toBe(200);
+        const saved = yield* inspect;
+        yield* runtime.restart;
+        yield* install(registration, undefined, 409);
+        yield* install(next, undefined, 409);
+        expect((yield* send(owner, reserve)).status).toBe(403);
+        expect((yield* send(reviewer, approve)).status).toBe(403);
+        expect(yield* inspect).toEqual(saved);
+      }),
+    ),
+    30000,
+  );
+
+for (const stage of ["reserved", "approved"] as const)
+  test(
+    "losing the " +
+      stage +
+      " registration preserves the remaining recovery copy",
+    rehearsal((runtime, keys) =>
+      Effect.gen(function* () {
+        const {
+          registration,
+          install,
+          inspect,
+          send,
+          owner,
+          reviewer,
+          reserve,
+          approve,
+        } = yield* fixture(runtime, keys);
+        expect((yield* send(owner, reserve)).status).toBe(200);
+        if (stage === "approved")
+          expect((yield* send(reviewer, approve)).status).toBe(200);
+        const loss = yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/lose-reservation", {
+            method: "POST",
+          }),
+        );
+        expect(loss.status).toBe(200);
+        const saved = yield* inspect;
+        yield* runtime.restart;
+        yield* install(
+          { ...registration, policyVersion: "v2" },
+          undefined,
+          409,
+        );
+        yield* install(registration, undefined, 409);
         expect((yield* send(owner, reserve)).status).toBe(403);
         expect((yield* send(reviewer, approve)).status).toBe(403);
         expect(yield* inspect).toEqual(saved);
