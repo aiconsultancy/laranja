@@ -145,6 +145,7 @@ const launch = Effect.gen(function* () {
   );
   if (mode === "interrupt" && installer.writes.includes("invite")) {
     // The seed transaction has committed. Lose this installer before its reply.
+    writeFileSync("interrupting", "invite", { flag: "wx" });
     process.kill(process.pid, "SIGKILL");
     return yield* Effect.die("expected interruption");
   }

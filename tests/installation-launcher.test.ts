@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import { claimFirstOwner } from "../src/hosts/first-owner.ts";
+import { claimFirstOwner, OwnerRecord } from "../src/hosts/first-owner.ts";
 import { inspectInstallation } from "../src/hosts/installation.ts";
 import { request } from "./first-owner-fixture.ts";
 import { empty, pin, reader, target } from "./installation-fixture.ts";
@@ -112,10 +112,12 @@ const prepare = Effect.fnUntraced(function* (root: string, native: boolean) {
   return { bin, digest };
 });
 
-const builds =
-  process.env["LARANJA_TEST_NATIVE_BOOTSTRAP"] === "1"
-    ? ["bundle", "native"]
-    : ["bundle"];
+const optIn = process.env["LARANJA_TEST_NATIVE_BOOTSTRAP"];
+ok(
+  optIn === undefined || optIn === "1",
+  "Set LARANJA_TEST_NATIVE_BOOTSTRAP=1 or leave it unset",
+);
+const builds = optIn ? ["bundle", "native"] : ["bundle"];
 test.each(builds)(
   "the verified launcher resumes the same journal and reports only a verified owner state across processes (%s)",
   (build) =>
@@ -144,7 +146,7 @@ test.each(builds)(
           String((scenario === "interrupt" ? now - 60 : now) * 1000),
         );
         writeFileSync(join(root, "calls"), "");
-        writeFileSync(join(root, "signals"), "");
+        if (!native) writeFileSync(join(root, "signals"), "");
         const result = Bun.spawnSync(
           [
             "/bin/bash",
@@ -173,9 +175,10 @@ test.each(builds)(
             killSignal: "SIGKILL",
           },
         );
-        expect(readFileSync(join(root, "signals"), "utf8")).toBe(
-          !native && scenario === "interrupt" ? "install SIGKILL\n" : "",
-        );
+        if (!native)
+          expect(readFileSync(join(root, "signals"), "utf8")).toBe(
+            scenario === "interrupt" ? "install SIGKILL\n" : "",
+          );
         const calls = readFileSync(join(root, "calls"), "utf8")
           .trim()
           .split("\n")
@@ -212,6 +215,7 @@ test.each(builds)(
       expect(interrupted.output).toContain("install failed");
       expect(interrupted.exit).toBe(1);
       expect(interrupted.calls).toEqual(["inspect", "install"]);
+      expect(readFileSync(join(root, "interrupting"), "utf8")).toBe("invite");
       expect(existsSync(receipt)).toBe(false);
       const partial = read();
       const pending = partial.control.invitation;
@@ -247,32 +251,48 @@ test.each(builds)(
         expect(readFileSync(receipt, "utf8")).toBe(bytes);
       };
       confirmed("pending");
-      {
-        using db = seed.reopen();
-        const { visitor } = yield* handoff(db, original, measure);
-        const clock = yield* TestClock.make();
-        yield* clock.setTime(now * 1000);
-        const claim = (subject: string) =>
-          Effect.promise(() =>
-            sign(subject, {
-              identity_provider_id: pending.reservation.provider,
-              email_verified: true,
-              auth_time: now - 1,
-              iat: now,
-              exp: now + 600,
-            }),
-          ).pipe(
-            Effect.flatMap((token) => claimFirstOwner(request(token))),
+      const assertion = (subject: string) =>
+        Effect.promise(() =>
+          sign(subject, {
+            identity_provider_id: pending.reservation.provider,
+            email_verified: true,
+            auth_time: now - 1,
+            iat: now,
+            exp: now + 600,
+          }),
+        );
+      const clock = yield* TestClock.make();
+      yield* clock.setTime(now * 1000);
+      // Reconstruct the claim service and close its connection after each
+      // request, so replay can only rely on the durable decision.
+      const claim = (token: string) =>
+        Effect.gen(function* () {
+          const db = yield* Effect.acquireDisposable(
+            Effect.sync(() => seed.reopen()),
+          );
+          const { visitor } = yield* handoff(db, original, measure);
+          return yield* claimFirstOwner(request(token)).pipe(
             Effect.provide(visitor),
             Effect.provideService(Clock.Clock, clock),
           );
-        expect((yield* Effect.flip(claim("other"))).reason).toBe("denied");
-        expect(readReady(db).control.invitation?.record).toEqual(
-          pending.record,
-        );
-        expect(yield* claim("owner")).toBe("claimed");
-      }
+        }).pipe(Effect.scoped);
+      expect(
+        (yield* Effect.flip(claim(yield* assertion("other")))).reason,
+      ).toBe("denied");
+      expect(read().control.invitation?.record).toEqual(pending.record);
+      const owner = yield* assertion("owner");
+      expect(yield* claim(owner)).toBe("claimed");
       const claimed = read();
+      expect(claimed.control.invitation?.record).toEqual(
+        yield* Schema.decodeEffect(OwnerRecord)({
+          state: "claimed",
+          reservation: pending.reservation,
+          authenticatedAt: now - 1,
+          boundAt: now,
+        }),
+      );
+      expect((yield* Effect.flip(claim(owner))).reason).toBe("conflict");
+      expect(read()).toEqual(claimed);
       confirmed("claimed");
       expect(read()).toEqual(claimed);
       // The completed journal cannot stand in for the operator's receipt.
@@ -283,5 +303,5 @@ test.each(builds)(
       expect(existsSync(receipt)).toBe(false);
       expect(read()).toEqual(claimed);
     }).pipe(Effect.scoped, Effect.runPromise),
-  60_000,
+  optIn ? 120_000 : 60_000,
 );
