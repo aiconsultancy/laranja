@@ -171,7 +171,8 @@ const apiClient = <T extends string | null>(actor: T, offset: number) => {
     write: { ...pair.write, ...time },
   };
 };
-const denial = (offset: number) => {
+type Routes = typeof RevocationTrial.Encoded.routes;
+const denial = (offset: number, routes: Routes) => {
   const period = {
     startedAt: start + offset + 2,
     completedAt: start + offset + 6,
@@ -219,7 +220,7 @@ const readback = (offset: number) => ({
   actor: controlRef,
   ...readAudit,
 });
-export const trace = {
+export const traceFor = (routes: Routes): typeof RevocationTrace.Encoded => ({
   context,
   original,
   sessionStartedAt: start - 1000,
@@ -271,9 +272,9 @@ export const trace = {
     scope: "registered-origins",
     at: start + 15,
   },
-  beforeRemoval: denial(20),
+  beforeRemoval: denial(20, routes),
   removal: { ...event, at: start + 30, state: "requested" },
-  afterRemoval: denial(40),
+  afterRemoval: denial(40, routes),
   propagation: {
     ...event,
     startedAt: start + 35,
@@ -291,7 +292,7 @@ export const trace = {
   },
   reuse: readback(80),
   afterReplacement: {
-    ...denial(90),
+    ...denial(90, routes),
     completedAt: start + 100,
     replacementServing: {
       ...readback(90),
@@ -305,4 +306,5 @@ export const trace = {
     },
   },
   surviving: { ...served(110), stack: sibling, ...readAudit },
-} as const satisfies typeof RevocationTrace.Encoded;
+});
+export const trace = traceFor(routes);

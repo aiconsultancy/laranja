@@ -11,6 +11,9 @@ const { candidateId, generation, previewId, backend, storeId } = retired.fields;
 const { surviving } = RevocationTrace.fields;
 const at = surviving.fields.completedAt;
 const id = Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,127}$/));
+export const PreviewDeploymentId = id.pipe(
+  Schema.brand("WorkerPreviewDeploymentId"),
+);
 const destination = Schema.Struct({
   context,
   cluster: id.pipe(Schema.brand("PreviewClusterId")),
@@ -123,7 +126,7 @@ function isolated(
   trace: Trace,
 ) {
   if (!sameContext(inventory.destination.context, trial.context)) return false;
-  const { retired, sibling, replacement } = inventory;
+  const { retired, replacement } = inventory;
   if (
     replacement.candidateId !== retired.candidateId ||
     replacement.generation <= retired.generation ||
@@ -140,9 +143,17 @@ function isolated(
     )
       return false;
   }
-  // This fixture uses distinct canonical identifiers even across providers.
-  const { cluster, tunnel, databaseServer, context } = inventory.destination;
+  return distinctRetirementIds(inventory, []);
+}
+
+// The synthetic trial uses distinct canonical IDs even across providers.
+export function distinctRetirementIds(
+  { destination, retired, sibling, replacement }: Inventory,
+  deployments: ReadonlyArray<typeof PreviewDeploymentId.Type>,
+) {
+  const { cluster, tunnel, databaseServer, context } = destination;
   const ids = [
+    ...deployments,
     cluster,
     tunnel,
     databaseServer,
