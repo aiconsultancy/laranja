@@ -134,7 +134,44 @@ test.each([
   30_000,
 );
 
-test.each(["overlap", "after refusal"])(
+test.each(["previous", "current"])(
+  "a stale session cannot arm cleanup on a successor writer (%s connection)",
+  (target) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original, at } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        interruptEnrolment(custody, "committed");
+        using previous = custody.attach();
+        const prior = yield* handoff(previous, original);
+        const stale = yield* custody.resume(previous, prior.receipts);
+        previous.close();
+        using current = custody.attach();
+        const { visitor, receipts } = yield* handoff(current, original);
+        inject(current, "DELETE FROM enrolment");
+        const replay = enrolApprover(
+          stale.hostFor(
+            target === "previous" ? previous : current,
+            undefined,
+            receipts,
+          ),
+          stale.confirm(),
+        ).pipe(Effect.provideContext(yield* Layer.build(visitor)), at);
+        expect((yield* Effect.flip(replay)).status).toBe(503);
+        expect(current.admitted()).toBe(true);
+        expect(current.query("SELECT id FROM quarantine").get()).toBeNull();
+        // Only a new inspection by the successor may detect this fault.
+        expect(() => readReady(current)).toThrow();
+        expect(current.query("SELECT id FROM quarantine").get()).toEqual({
+          id: 1,
+        });
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
+test.each(["overlap", "after refusal", "closed"])(
   "the supervisor stops before returning a replay result (%s)",
   (fault) =>
     Effect.runPromise(
@@ -159,12 +196,13 @@ test.each(["overlap", "after refusal"])(
         });
         const afterRefusal = (denial: unknown) =>
           Effect.sync(() => {
-            if (fault !== "after refusal") return;
+            if (fault === "overlap") return;
             ok(denial instanceof Response && denial.status === 409);
             expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
               ready: 1,
             });
-            inject(db, "DELETE FROM enrolment");
+            if (fault === "closed") db.close();
+            else inject(db, "DELETE FROM enrolment");
             observed = true;
           });
         const replay = enrolApprover(
@@ -180,11 +218,16 @@ test.each(["overlap", "after refusal"])(
         expect((yield* Effect.flip(replay)).status).toBe(503);
         expect(observed).toBe(true);
         expect(db.admitted()).toBe(false);
-        expect(enrolmentSlot(db)).toBe(
-          fault === "overlap" ? receipt : undefined,
+        db.close();
+        using next = custody.attach();
+        expect(next.admitted()).toBe(false);
+        expect(enrolmentSlot(next)).toBe(
+          fault === "after refusal" ? undefined : receipt,
         );
-        expect(db.query("SELECT id FROM quarantine").get()).toEqual({ id: 1 });
-        expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+        expect(next.query("SELECT id FROM quarantine").get()).toEqual({
+          id: 1,
+        });
+        expect(next.query("SELECT ready FROM dispatch_ready").get()).toEqual({
           ready: 0,
         });
       }).pipe(Effect.scoped),

@@ -35,6 +35,23 @@ function reopenLauncher(root: string, permit?: string) {
   }
 }
 
+test("a transfer without admission stays withdrawn after restoring the marker", () => {
+  using db = fresh();
+  const root = dirname(db.filename);
+  const marker = join(root, "admitted");
+  rmSync(marker);
+  expect(() => db.transfer()).toThrow("cannot transfer installation");
+  writeFileSync(marker, "", { flag: "wx" });
+  expect(db.admitted()).toBe(false);
+  expect(() => readReady(db)).toThrow();
+  for (const open of [() => db.reopen(), () => reopenLauncher(root)]) {
+    using next = open();
+    expect(next.admitted()).toBe(false);
+    expect(() => readReady(next)).toThrow();
+    expect(() => next.run("DELETE FROM installation")).toThrow();
+  }
+});
+
 test("a failed transfer withdraws the serial launcher before moving the journal", () => {
   using db = fresh();
   const root = dirname(db.filename);

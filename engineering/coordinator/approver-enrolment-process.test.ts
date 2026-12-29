@@ -526,9 +526,15 @@ test.each(["deleted receipt", "matching initial image", "unexpected receipt"])(
   30_000,
 );
 
-test.each(["verified", "gap"])(
-  "a changed owner quarantines a ready journal even without a child frame (%s)",
-  (phase) =>
+test.each([
+  ["verified", "normal"],
+  ["gap", "normal"],
+  ["verified", "timeout"],
+  ["gap", "timeout"],
+  ["committed", "unexpected exit"],
+] as const)(
+  "a changed owner quarantines a ready journal regardless of child evidence (%s, %s)",
+  (phase, fault) =>
     Effect.runPromise(
       Effect.gen(function* () {
         using seed = fresh();
@@ -549,14 +555,16 @@ test.each(["verified", "gap"])(
               "SELECT data FROM enrolment WHERE id=1",
             )
             .get()?.data;
-          expect(Boolean(before)).toBe(phase === "gap");
+          expect(Boolean(before)).toBe(phase !== "verified");
           db.run("UPDATE dispatch_ready SET ready=1");
           db.run(
             "UPDATE installation SET data=json_set(data,'$.control.invitation.record.boundAt',?)",
             [now - 1],
           );
         }
-        expect(custody.reconcile()).toBe("withdrawn");
+        expect(custody.reconcile(fault === "normal" ? undefined : fault)).toBe(
+          "withdrawn",
+        );
         using reopened = custody.attach();
         expect(reopened.admitted()).toBe(false);
         expect(enrolmentSlot(reopened)).toBe(before);
@@ -566,6 +574,33 @@ test.each(["verified", "gap"])(
         expect(
           reopened.query("SELECT ready FROM dispatch_ready").get(),
         ).toEqual({ ready: 0 });
+      }).pipe(Effect.scoped),
+    ),
+  30_000,
+);
+
+test(
+  "a timeout after insertion still permits diagnosis of the rolled back transaction",
+  () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using seed = fresh();
+        const { records, original } = yield* setup(seed);
+        using custody = superviseChild(seed, records);
+        expect(custody.launch("inserted")).toEqual({
+          signal: "SIGKILL",
+          reached: true,
+        });
+        expect(custody.reconcile("timeout")).toBe("withdrawn");
+        using reopened = custody.attach();
+        expect(reopened.admitted()).toBe(false);
+        retained(load(reopened), original);
+        expect(enrolmentSlot(reopened)).toBeUndefined();
+        expect(
+          reopened.query("SELECT ready FROM dispatch_ready").get(),
+        ).toEqual({ ready: 0 });
+        expect(reopened.query("SELECT id FROM quarantine").get()).toBeNull();
+        expect(() => reopened.run("DELETE FROM installation")).toThrow();
       }).pipe(Effect.scoped),
     ),
   30_000,

@@ -167,41 +167,42 @@ function baseline(records: typeof EnrolmentRecords.Type, wire: string | null) {
 function readBaseline(
   db: Database,
   records: typeof EnrolmentRecords.Type,
-  expected: ReturnType<typeof baseline>,
+  expected: ReturnType<typeof baseline> | undefined,
 ) {
   ok(db.admitted() && isDeepStrictEqual(journalIdentity(db), records.journal));
-  const { wire, data } = expected;
-  if (wire === null) {
+  if (expected?.wire === null) {
     readReady(db, (snapshot) => {
       ok(!db.requiresComparison);
       ok(isDeepStrictEqual(snapshot, records.original));
       ok(enrolmentSlot(db) === undefined);
     });
-  } else if (data !== undefined) {
+  } else if (expected?.data !== undefined) {
     // The issuing supervisor compares its message inside every read,
     // including the first one, before checking dispatch readiness.
     ok(db.requiresComparison);
     readReady(db);
   } else {
-    ok(wire === "" && !db.inTransaction);
-    // The operator retains the owner even without a receipt message.
-    // A ready slot may reflect a lost commit, so leave it for inspection.
-    let stopped: boolean;
+    ok(!db.inTransaction);
+    // Status and decoding failures invalidate all child evidence. Still
+    // compare the independent owner and leave any unexplained row intact.
+    let stopped = false;
     try {
       retained(load(db), records.original);
-      stopped = Boolean(
-        db
-          .query(
-            "SELECT id FROM dispatch_ready WHERE ready=0 AND NOT EXISTS (SELECT 1 FROM quarantine)",
-          )
-          .get(),
-      );
+      stopped =
+        expected?.wire === "" &&
+        Boolean(
+          db
+            .query(
+              "SELECT id FROM dispatch_ready WHERE ready=0 AND NOT EXISTS (SELECT 1 FROM quarantine)",
+            )
+            .get(),
+        );
       if (stopped) ok(enrolmentSlot(db) === undefined);
     } catch (error) {
       quarantine(db);
       throw error;
     }
-    ok(stopped);
+    ok(expected && stopped);
   }
   return expected;
 }
@@ -265,7 +266,11 @@ export function superviseChild(
       try {
         using db = held.attach(compare);
         const checked = inspect(db, () => {
-          transfer = baseline(records, current.inspect(fault));
+          transfer = Option.getOrUndefined(
+            Option.liftThrowable(() =>
+              baseline(records, current.inspect(fault)),
+            )(),
+          );
           return readBaseline(db, records, transfer);
         });
         if (Option.isNone(checked)) return "withdrawn";
@@ -475,7 +480,12 @@ const openEnrolment = Effect.fnUntraced(function* (
     current: Registration = registration,
     writer = receipts,
   ): Host & { recorded: () => ReturnType<typeof recorded> } => ({
-    exclusive: (effect) => writer.exclusive(effect, () => retainedReceipt),
+    exclusive(effect) {
+      // The writer arms cleanup on its own journal as it acquires the gate.
+      // Reject a foreign session before it can touch that connection.
+      assertCustody(db, writer);
+      return writer.exclusive(effect, () => retainedReceipt);
+    },
     beginVerification: (time, control) =>
       inspectCurrent(db, () => {
         writer.assertBound(db, time, control.store, original);

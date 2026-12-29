@@ -116,13 +116,16 @@ export class InstallationJournal extends Database {
       rmSync(directory, { recursive: true, force: true }),
     move: (from: string, to: string) => void = renameSync,
   ) {
-    if (!this.owner || !this.admitted() || this.inTransaction)
+    if (!this.owner || this.closed || this.inTransaction)
       throw new Error("cannot transfer installation");
-    // Park the marker before closing or allocating the destination. A
-    // serial launcher cannot resume a failed or interrupted transfer.
+    // Record transfer intent before checking the marker. Even a missing
+    // marker followed by restoration must leave serial launches stopped.
     this.supervisor.transferring = true;
+    const intent = join(this.supervisor.root, parked);
     try {
-      renameSync(this.marker, join(this.supervisor.root, parked));
+      writeFileSync(intent, "", { flag: "wx", mode: 0o600 });
+      if (!this.admitted()) throw new Error("cannot transfer installation");
+      renameSync(this.marker, intent);
     } catch (error) {
       this.retire();
       throw error;
@@ -265,7 +268,7 @@ export class InstallationJournal extends Database {
     if (this.stopReplay) throw new Error("replay already in progress");
     this.stopReplay = stop;
     return () => {
-      if (this.stopReplay !== stop) return;
+      if (this.stopReplay !== stop) throw new Error("replay connection lost");
       this.stopReplay = undefined;
       this.inspect(compare);
     };
