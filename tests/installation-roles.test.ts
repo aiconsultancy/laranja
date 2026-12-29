@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
-import { randomBytes } from "node:crypto";
 
 import {
   type Brand,
@@ -8,11 +7,9 @@ import {
   Deferred,
   Effect,
   Fiber,
-  Layer,
   Redacted,
   Schema,
 } from "effect";
-import type { JWTPayload } from "jose";
 
 import {
   claimFirstOwner,
@@ -22,21 +19,17 @@ import {
   InstallationIdentities,
   InstallationRoleVerifier,
   InstallationRoleReport,
-  verifyInstallationRoles,
 } from "../src/hosts/installation-roles.ts";
-import { InstallationError } from "../src/hosts/installation.ts";
-import { InstallationVerifier } from "../src/hosts/verify-installation.ts";
 import { request } from "./first-owner-fixture.ts";
 import { target } from "./installation-fixture.ts";
+import { roles, scope, setup } from "./installation-roles-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
-import { handoff, install } from "./provision-owner-fixture.ts";
-import { sign, signingKeys } from "./site-fixture.ts";
-import { observedInstallation } from "./verify-installation-fixture.ts";
+import { handoff } from "./provision-owner-fixture.ts";
+import { sign } from "./site-fixture.ts";
 
 type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
 type Report = typeof InstallationRoleReport.Type;
 type Verifier = typeof InstallationRoleVerifier.Service;
-type Role = Parameters<Verifier["challenge"]>[0];
 export type Contract = [
   Has<
     "InstallationCredentialId",
@@ -46,163 +39,6 @@ export type Contract = [
   Has<"InstallationVerificationEpoch", Report["epoch"]>,
   Has<"InstallationProbeId", Parameters<Verifier["challenge"]>[1]>,
 ];
-const scope = "studio/laranja/production";
-const platform = { scope, name: "Laranja", team: "Platform" } as const;
-const roles = ["builder", "runner", "updater", "observer"] as const;
-const setup = Effect.fnUntraced(function* (
-  db: ReturnType<typeof fresh>,
-  pending = false,
-) {
-  const { original, now, login, clock, at } = yield* install(db);
-  const instance = yield* handoff(db, original);
-  const visitor = yield* Layer.build(instance.visitor);
-  if (!pending)
-    expect(
-      yield* claimFirstOwner(request(yield* login(1))).pipe(
-        Effect.provideContext(visitor),
-        at,
-      ),
-    ).toBe("claimed");
-  const invitation = readReady(db).control.invitation;
-  ok(invitation);
-  const { expected, measurement } = observedInstallation(
-    invitation.reservation,
-    now * 1000,
-  );
-  const current = () => ({ ...expected, platform, epoch: instance.epoch() });
-  const pin = current();
-  const probe: typeof InstallationVerifier.Service.probe = (_, probeId) =>
-    Effect.map(Clock.currentTimeMillis, (time) => ({
-      ...measurement,
-      probeId,
-      epoch: instance.epoch(),
-      startedAt: time,
-      finishedAt: time,
-      project: { ...measurement.project, platform },
-    }));
-  const access = (
-    role: Role,
-    operation: "build" | "supervise" | "recover" | "observe",
-  ) =>
-    ({
-      principal: "service:" + role + ".access",
-      credential: String(roles.indexOf(role) + 1).repeat(32),
-      holders: [role],
-      scopes: [scope],
-      operations: [operation],
-      state: "active",
-      expiresAt: (now + 120) * 1000,
-    }) as const;
-  const inventory = {
-    pin,
-    greatestSecond: invitation.greatestSecond,
-    provisioner: {
-      principal: "service:bootstrap.access",
-      credential: "a".repeat(32),
-      holders: ["provisioner"],
-      scopes: [],
-      operations: [],
-    },
-    workload: {
-      principal: "service:web.access",
-      credential: "b".repeat(32),
-      holders: ["workload"],
-      scopes: [],
-      operations: [],
-    },
-    builder: access("builder", "build"),
-    runner: access("runner", "supervise"),
-    updater: access("updater", "recover"),
-    observer: access("observer", "observe"),
-  } as const satisfies typeof InstallationIdentities.Encoded;
-  // Resolve the synthetic secret at the issuer. Caller labels never select the
-  // signed principal or the actual grants. Only public IDs enter assertions.
-  const secrets = new Map(
-    roles.map(
-      (role) => [role, Redacted.make(randomBytes(32).toString("hex"))] as const,
-    ),
-  );
-  const provider = new Map(
-    [...secrets].map(
-      ([role, secret]) => [Redacted.value(secret), role] as const,
-    ),
-  );
-  const calls: {
-    role: Role;
-    id: Parameters<Verifier["challenge"]>[1];
-    response: Redacted.Redacted<string>;
-  }[] = [];
-  const challenge =
-    (
-      use: (role: Role) => Role,
-      patch: JWTPayload = {},
-    ): Verifier["challenge"] =>
-    (requested, id) =>
-      Effect.gen(function* () {
-        const credential = secrets.get(use(requested));
-        const role = credential && provider.get(Redacted.value(credential));
-        if (!role) return yield* InstallationError.make({ reason: "evidence" });
-        const response = Redacted.make(
-          yield* Effect.promise(() =>
-            sign("", {
-              common_name: role + ".access",
-              iat: now,
-              exp: now + 30,
-              role,
-              probeId: id,
-              pin,
-              access: inventory[role],
-              ...patch,
-            }),
-          ),
-        );
-        calls.push({ role, id, response });
-        return response;
-      });
-  const prove = challenge((role) => role);
-  const fetchKeys: Verifier["fetchKeys"] = async (url) => {
-    expect(url).toBe(invitation.reservation.issuer + "/cdn-cgi/access/certs");
-    return Response.json(signingKeys);
-  };
-  const run = (
-    changes: Partial<Verifier> = {},
-    installation: Partial<typeof InstallationVerifier.Service> = {},
-    source: Clock.Clock = clock,
-  ) =>
-    verifyInstallationRoles.pipe(
-      Effect.provideService(InstallationVerifier, {
-        current,
-        probe,
-        ...installation,
-      }),
-      Effect.provideService(InstallationRoleVerifier, {
-        current: () => ({
-          ...inventory,
-          greatestSecond: readReady(db).control.invitation?.greatestSecond,
-        }),
-        fetchKeys,
-        challenge: prove,
-        ...changes,
-      }),
-      Effect.provideContext(visitor),
-      Effect.provideService(Clock.Clock, source),
-    );
-  return {
-    calls,
-    run,
-    challenge,
-    prove,
-    inventory,
-    now,
-    probe,
-    pin,
-    clock,
-    original,
-    login,
-    at,
-    fetchKeys,
-  };
-});
 const refused = Effect.fnUntraced(function* (
   read: ReturnType<Effect.Success<ReturnType<typeof setup>>["run"]>,
 ) {
@@ -541,12 +377,7 @@ test.each([1, 31_000])(
         using restarted = db.reopen();
         expect(readReady(restarted).control.invitation).toEqual({
           ...before,
-          greatestSecond: InvitationWatermark.make(
-            Math.max(
-              before.greatestSecond,
-              Math.floor((now * 1000 - step) / 1000),
-            ),
-          ),
+          greatestSecond: InvitationWatermark.make(now),
         });
         const instance = yield* handoff(restarted, original);
         expect(
@@ -562,8 +393,54 @@ test.each([1, 31_000])(
     ),
 );
 
+test("observing the pending deadline survives a one-second rollback and restart", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, run, calls, original, at } = yield* setup(db, true);
+      const before = original.control.invitation;
+      ok(before);
+      const { expiresAt, provider } = before.reservation;
+      const prior = expiresAt - 1;
+      let readings = 0;
+      const source = sampledClock(
+        clock,
+        () => (++readings === 1 ? expiresAt : prior) * 1000,
+      );
+      yield* refused(run({}, {}, source));
+      expect(readings).toBeGreaterThan(1);
+      expect(calls).toHaveLength(0);
+      using restarted = db.reopen();
+      const { visitor } = yield* handoff(restarted, original);
+      yield* clock.setTime(prior * 1000);
+      const assertion = yield* Effect.promise(() =>
+        sign("owner", {
+          email_verified: true,
+          identity_provider_id: provider,
+          auth_time: prior - 1,
+          iat: prior,
+          exp: prior + 60,
+        }),
+      );
+      expect(
+        yield* claimFirstOwner(request(assertion)).pipe(
+          Effect.provide(visitor),
+          at,
+          Effect.match({
+            onFailure: (error) => error.reason,
+            onSuccess: (state) => state,
+          }),
+        ),
+      ).toBe("denied");
+      expect(readReady(restarted).control.invitation).toEqual({
+        ...before,
+        greatestSecond: InvitationWatermark.make(expiresAt),
+      });
+    }).pipe(Effect.scoped),
+  ));
+
 test.each(["first", "last"] as const)(
-  "a clock rollback after the %s installation check cannot hide expiry",
+  "a rollback after the %s installation check refuses even unexpired assertions",
   (stage) =>
     Effect.runPromise(
       Effect.gen(function* () {
@@ -571,12 +448,12 @@ test.each(["first", "last"] as const)(
         const { run, now, clock, probe, inventory, calls, challenge } =
           yield* setup(db);
         const initial = now * 1000;
-        const expiry = initial + 1000;
+        const advanced = initial + 999;
         let wall = initial;
         let observed = false;
         let rolledBack = false;
         const sample = () => {
-          if (wall === expiry) observed = true;
+          if (wall === advanced) observed = true;
           return wall;
         };
         const source = sampledClock(clock, sample);
@@ -598,7 +475,7 @@ test.each(["first", "last"] as const)(
                   Effect.tap(() =>
                     Effect.sync(() => {
                       if (calls.length === (stage === "first" ? 0 : 4))
-                        wall = expiry;
+                        wall = advanced;
                     }),
                   ),
                 ),
@@ -869,6 +746,46 @@ test("a monotonic reversal or a full 30 seconds stops delivery even with fixed w
     }).pipe(Effect.scoped),
   ));
 
+test("fractional entry time and elapsed time together can cross assertion expiry", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { clock, now, run, calls, challenge, inventory } = yield* setup(db);
+      const attempt = (fraction: bigint) => {
+        const before = calls.length;
+        let final = false;
+        let sampled = false;
+        const wall = () => {
+          if (final) sampled = true;
+          return now * 1000 + (final ? 998 : 0);
+        };
+        const nanos = () => BigInt(wall()) * 1_000_000n + fraction;
+        // The slow delivery wall and the 0.1 ms sampling gap project to
+        // 999 ms. Only the precise entry plus 999.2 ms reaches expiry.
+        const elapsed = () =>
+          sampled ? 999_200_000n : final ? 999_100_000n : 0n;
+        return run(
+          {
+            challenge: challenge((role) => role, { exp: now + 1 }),
+            current: () => {
+              final = calls.length === before + 4;
+              return inventory;
+            },
+          },
+          {},
+          {
+            ...sampledClock(clock, wall, elapsed),
+            currentTimeNanos: Effect.sync(nanos),
+            currentTimeNanosUnsafe: nanos,
+          },
+        );
+      };
+      expect((yield* attempt(0n)).roles).toEqual(roles);
+      yield* refused(attempt(900_000n));
+      expect(calls).toHaveLength(8);
+    }).pipe(Effect.scoped),
+  ));
+
 test("the last monotonic read can cross a short assertion deadline", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -877,13 +794,17 @@ test("the last monotonic read can cross a short assertion deadline", () =>
         yield* setup(db);
       const short = challenge((role) => role, { exp: now + 1 });
       let final = false;
+      let sampled = false;
       let boundary = false;
       const source = sampledClock(
         clock,
-        () => now * 1000 + (boundary ? 1000 : final ? 999 : 0),
         () => {
-          if (final) boundary = true;
-          return boundary ? 1_000_000_000n : 0n;
+          if (final) sampled = true;
+          return now * 1000 + (final ? 999 : 0);
+        },
+        () => {
+          if (sampled) boundary = true;
+          return boundary ? 1_000_000_000n : final ? 999_000_000n : 0n;
         },
       );
       yield* refused(

@@ -195,13 +195,16 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   const clock = yield* Clock.Clock;
   const sample = () => time.make(clock.currentTimeMillisUnsafe());
   const began = clock.monotonicTimeNanosUnsafe();
-  const entered = sample();
+  // Let a pending owner's first wall reading happen inside InvitationTime.
+  // A rollback must not erase a deadline observed before the journal read.
   const roles = yield* InstallationRoleVerifier;
   const verifier = yield* InstallationVerifier;
   const owner = yield* verifiedFirstOwner;
   const { fetchKeys } = roles;
   if (owner.state !== "claimed" || typeof fetchKeys !== "function")
     return yield* unavailable();
+  const enteredNanos = clock.currentTimeNanosUnsafe();
+  const entered = time.make(Number(enteredNanos / 1_000_000n));
   // The host supplies only trusted keys. JOSE must sample the same ordered
   // clock as both installation probes and the other concurrent assertions.
   const verify = accessVerifier(
@@ -302,11 +305,12 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   if (elapsed >= 30_000_000_000n) return yield* unavailable();
   // Conservatively allow for the entire sampling gap at millisecond
   // precision when checking absolute credential and token expiry.
-  // A slow wall clock cannot erase whole milliseconds already elapsed.
+  // Add before truncating so a slow wall clock cannot hide an expiry
+  // crossed by the fractional milliseconds of entry and elapsed time.
   const latest = time.make(
     Math.max(
       delivery + Number((after - before + 999_999n) / 1_000_000n),
-      entered + Number(elapsed / 1_000_000n),
+      Number((enteredNanos + elapsed) / 1_000_000n),
     ),
   );
   if (
