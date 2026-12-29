@@ -9,17 +9,26 @@ import {
 } from "./review-submit.ts";
 
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
-// This is a separate record of a narrow check. It cannot be submitted
-// as an independent verdict on the new subject.
+// This is a separate record of a narrow check. The host must keep its
+// dispatch out of the full-review submission path.
 const Followup = Schema.Struct({
   original: ReviewDispatch,
+  authors: Schema.Array(ReviewDispatch.fields.identity).check(
+    Schema.isMinLength(1),
+  ),
+  outcome: Schema.Literal("resolved"),
   submission: ReviewSubmission,
   next: ReviewSubject,
   delta: digest.pipe(Schema.brand("ReviewDeltaDigest")),
   verification: digest.pipe(Schema.brand("ReviewCheckDigest")),
   check: Schema.TaggedUnion({
     wording: { checkedBy: ReviewDispatch.fields.principal },
-    blocker: { recheck: ReviewDispatch },
+    blocker: {
+      recheck: Schema.Struct({
+        ...ReviewDispatch.fields,
+        purpose: Schema.Literal("focused"),
+      }),
+    },
   }),
 });
 const strict = { onExcessProperty: "error" } as const;
@@ -31,16 +40,23 @@ const snapshot = Option.liftThrowable((value: typeof ReviewSubject.Type) =>
 );
 type Host = {
   // Under the operator fence, authenticate the old journal entry, complete
-  // delta, continuing authority, all findings and the actual check evidence.
+  // delta, all authors on both heads, continuing authority, all findings
+  // and the actual check evidence.
   // Return null on changed risk, unrelated edits or required full review.
-  readonly current: () => typeof Followup.Encoded | null;
+  readonly current: () => unknown;
 };
 
-function sameCandidate({ original, submission, next }: typeof Followup.Type) {
+function sameCandidate({
+  authors,
+  original,
+  submission,
+  next,
+}: typeof Followup.Type) {
   const prior = original.subject;
   const { revision, generation } = next.candidate;
   if (
     reviewerRefusal(original) ||
+    authors.includes(original.identity) ||
     !same(prior, submission.subject) ||
     prior.diff === next.diff ||
     prior.candidate.revision === revision ||

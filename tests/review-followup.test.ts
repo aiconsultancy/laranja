@@ -31,6 +31,7 @@ const next = {
 };
 const recheck = {
   ...original,
+  purpose: "focused",
   subject: next,
   receivedAt: 300,
   dispatchId: hash("second"),
@@ -41,6 +42,8 @@ const finding = "A repeated id executes twice";
 const fix = "Retain the first receipt";
 const blocker = {
   original,
+  authors: [hash("writer")],
+  outcome: "resolved",
   submission: {
     action: "review.submit",
     subject: original.subject,
@@ -114,6 +117,24 @@ test("a blocker cannot be settled by a copy edit, stale dispatch or another revi
     Effect.gen(function* () {
       for (const replay of [
         { ...blocker, check: wording.check },
+        { ...blocker, authors: [] },
+        { ...blocker, authors: [recheck.identity] },
+        { ...blocker, outcome: "open" },
+        {
+          ...blocker,
+          submission: { ...blocker.submission, verdict: "inconclusive" },
+        },
+        {
+          ...wording,
+          submission: { ...wording.submission, verdict: "approved" },
+        },
+        {
+          ...wording,
+          original: {
+            ...original,
+            role: { ...original.role, effort: "medium" },
+          },
+        },
         { ...blocker, submission: wording.submission },
         { ...blocker, submission: { ...blocker.submission, subject: next } },
         { ...blocker, delta: "bad" },
@@ -121,6 +142,7 @@ test("a blocker cannot be settled by a copy edit, stale dispatch or another revi
         { ...blocker, approved: true },
         ...[
           { subject: original.subject },
+          { purpose: "full" },
           { principal: "service:two.access" },
           { identity: hash("other") },
           { role: { ...recheck.role, model: "claude-opus-5-6" } },
@@ -171,6 +193,15 @@ test("even a matching operator record cannot bridge changed policy or scope", ()
             .phase,
         ).toBe("verify");
       }
+      const unavailable = reviewFollowup(
+        {
+          current: () => {
+            throw new Error("unavailable");
+          },
+        },
+        subject,
+      );
+      expect((yield* unavailable.pipe(Effect.flip)).phase).toBe("verify");
       const requested = { ...subject };
       const effect = reviewFollowup({ current: () => wording }, requested);
       requested.diff = ReviewSubject.fields.diff.make(hash("replaced"));
