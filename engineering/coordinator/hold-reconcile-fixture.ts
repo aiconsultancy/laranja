@@ -3,15 +3,18 @@ import { expect } from "bun:test";
 import { DateTime, Effect, Option, Schema } from "effect";
 
 import type { Target } from "./delivery.ts";
+import { decisionKey, dispatchKey } from "./hold-contract.ts";
 import {
   Confirmation,
   Reconcile,
   Reconciled,
+  recordRecovery,
   RetainedIncident,
   verifyConfirmation,
   freshConfirmation,
 } from "./hold-reconcile.ts";
 import { gatewayKeys } from "./lockout-runtime-fixture.ts";
+import { Rules } from "./permissions.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
 import { human, reviewer } from "./signed-fixture.ts";
 
@@ -24,6 +27,7 @@ const bytes = (text: string) => new TextEncoder().encode(text);
 export const retainIncident = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   scope: typeof Target.Type.scope,
+  policy: typeof Rules.Encoded,
   original: unknown,
 ) {
   const keep = Effect.fnUntraced(function* (name: string, body: string) {
@@ -64,6 +68,7 @@ export const retainIncident = Effect.fnUntraced(function* (
     const body = yield* Schema.encodeEffect(Schema.fromJsonString(Reconcile))(
       command,
     );
+    expect(yield* json(command)).toBe(body);
     const keys = yield* gatewayKeys;
     const submit = Effect.fnUntraced(function* (
       text: string,
@@ -88,6 +93,12 @@ export const retainIncident = Effect.fnUntraced(function* (
     );
     for (const bad of [
       { ...confirmation, identity: earlier },
+      { ...confirmation, identity: { ...identity, principal: reviewer } },
+      {
+        ...confirmation,
+        identity: { ...identity, origin: "https://other.example.com" },
+      },
+      { ...confirmation, identity: { ...identity, read: false } },
       { ...confirmation, probe: wrongProbe },
       { ...confirmation, ownerAfter: dispatch.recordedAt - 1 },
       {
@@ -185,9 +196,60 @@ export const retainIncident = Effect.fnUntraced(function* (
       return result.record;
     });
     const first = yield* check("recorded");
+    checkTransaction(first, yield* Schema.decodeEffect(Rules)(policy, strict));
     return Effect.fnUntraced(function* () {
       expect(yield* check("replay")).toEqual(first);
       expect((yield* submit(body, reviewer)).status).toBe(403);
     });
   });
 });
+
+// Isolate the commit checks using the exact command and authority from the
+// signed round trip. A byte mismatch on the wire would mask these refusals.
+function checkTransaction(
+  { command, authority, appliedAt, recordedAt }: typeof Reconciled.Type,
+  rules: typeof Rules.Type,
+) {
+  const { dispatch, ownerAfter } = command.confirmation;
+  const { decision } = dispatch;
+  const saved = new Map<string, unknown>([
+    ["appliedAt", appliedAt],
+    [decisionKey, decision],
+    [dispatchKey, dispatch],
+  ]);
+  const session = { authority, rules };
+  const writes: string[] = [];
+  const kv = {
+    get: (name: string) => saved.get(name),
+    put(name: string, value: typeof Reconciled.Type) {
+      writes.push(name);
+      saved.set(name, value);
+    },
+  };
+  const record = (now: number, current = session) =>
+    recordRecovery(kv, command, current, now).status;
+  saved.set(dispatchKey, { ...dispatch, expires: dispatch.expires - 1 });
+  expect(record(recordedAt)).toBe(409);
+  saved.set(dispatchKey, dispatch);
+  saved.set(decisionKey, { ...decision, recordedAt: decision.recordedAt - 1 });
+  expect(record(recordedAt)).toBe(409);
+  saved.set(decisionKey, decision);
+  saved.set("appliedAt", recordedAt);
+  expect(record(recordedAt)).toBe(409);
+  saved.set("appliedAt", appliedAt);
+  expect(
+    record(recordedAt, {
+      authority,
+      rules: { ...rules, revoked: [decision.approver] },
+    }),
+  ).toBe(409);
+  expect(record(ownerAfter + 30_001)).toBe(409);
+  expect(writes).toEqual([]);
+  expect(record(ownerAfter + 30_000)).toBe(200);
+  expect(writes).toHaveLength(1);
+  const name = writes[0];
+  if (!name) throw new Error("Missing recovery");
+  saved.set(name, { command });
+  expect(record(ownerAfter + 30_000)).toBe(409);
+  expect(writes).toHaveLength(1);
+}

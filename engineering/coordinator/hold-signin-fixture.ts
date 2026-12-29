@@ -169,7 +169,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
     nextAction: "verify-recovery",
   });
 
-  const reconcileWriter = yield* retainIncident(host, target.scope, {
+  const reconcileWriter = yield* retainIncident(host, target.scope, rules, {
     target: incident.target,
     promotion,
     failure,

@@ -1,4 +1,3 @@
-import type { SyncKvStorage } from "@cloudflare/workers-types";
 import { Effect, Option, Schema } from "effect";
 
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
@@ -16,7 +15,7 @@ import {
   OwnerObservation,
   OwnerTarget,
 } from "../../tools/owner-probe-contract.ts";
-import { deny, type Session } from "./authority.ts";
+import { deny, observationWindowMs, type Session } from "./authority.ts";
 import {
   DispatchReceipt,
   decisionKey,
@@ -156,14 +155,17 @@ export const freshConfirmation = (
   Schema.is(Timestamp)(now) &&
   ownerAfter < Date.parse(probe.observedAt) &&
   Date.parse(probe.observedAt) <= now &&
-  now - ownerAfter <= 30_000;
+  now - ownerAfter <= observationWindowMs;
 
 // Run only under the hold handler's transaction after it rechecks the
 // operator, staged records, active writer, release, approval and hold.
 export function recordRecovery(
-  kv: SyncKvStorage,
+  kv: {
+    get(key: string): unknown;
+    put(key: string, value: typeof Reconciled.Type): void;
+  },
   command: typeof Reconcile.Type,
-  { rules, authority }: Session,
+  { rules, authority }: Pick<Session, "rules" | "authority">,
   now: number,
 ) {
   const { dispatch } = command.confirmation;

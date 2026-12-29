@@ -285,7 +285,8 @@ const handleRecovery = Effect.fnUntraced(function* (
     )
       return deny(409);
     const recordedAt =
-      clock.currentTimeMillisUnsafe() + (approved ? dispatchDelayMs : 0);
+      clock.currentTimeMillisUnsafe() +
+      (path === "/_dispatch-recovery" ? dispatchDelayMs : 0);
     if (
       !verification.validAt(session.sessionActiveAt, checkedAt, recordedAt) ||
       recordedAt >= authority.expires ||
