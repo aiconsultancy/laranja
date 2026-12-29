@@ -1,7 +1,7 @@
 import { Console, Effect, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
-import { gatewayControl, localGateway } from "./cloud.ts";
+import { gatewayControl } from "./cloud.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
 import {
@@ -98,7 +98,11 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
 
 export const projectCommand = Effect.fn("cli.project")(function* (
   args: readonly string[],
-  operator?: { readonly pipeline: Parameters<typeof localGateway>[0] },
+  operator?: {
+    readonly pipeline: {
+      readonly post: (body: string) => Effect.Effect<Response>;
+    };
+  },
 ) {
   const get = invoke("get_project_config", ProjectConfig, {});
   if (args.length === 2 && args[0] === "config" && args[1] === "export")
@@ -106,11 +110,22 @@ export const projectCommand = Effect.fn("cli.project")(function* (
   const { operation, input, probe, preferences } =
     yield* prepareProjectCommand(args);
   if (operation.name === "get_pipeline") {
-    if (typeof operator?.pipeline !== "function")
-      return yield* PlanError.make({ phase: "access" });
+    // No HTTP configuration or credentials here. The operator owns the
+    // fixed local gateway, signed identity and fence for the entire call.
+    const denied = () => PlanError.make({ phase: "access" });
+    if (typeof operator?.pipeline?.post !== "function") return yield* denied();
+    const body = yield* Schema.encodeEffect(Schema.fromJsonString(ProjectCall))(
+      { name: operation.name, arguments: input },
+    ).pipe(Effect.mapError(invalid));
+    const reply = yield* operator.pipeline.post(body);
+    if (reply.status !== 200) return yield* denied();
+    const data: unknown = yield* Effect.tryPromise({
+      try: () => reply.json(),
+      catch: denied,
+    });
     return yield* write(
-      yield* invoke(operation.name, operation.output, input).pipe(
-        localGateway(operator.pipeline),
+      yield* Schema.decodeUnknownEffect(operation.output)(data, strict).pipe(
+        Effect.mapError(denied),
       ),
     );
   }

@@ -149,6 +149,7 @@ export function withPipeline(
         ),
       );
     } catch {
+      if (selected) failed = true;
       return;
     }
   };

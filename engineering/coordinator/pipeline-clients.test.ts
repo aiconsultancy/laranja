@@ -1,17 +1,8 @@
 import { expect, test } from "bun:test";
 
-import {
-  Clock,
-  Deferred,
-  Fiber,
-  Effect,
-  Schema,
-  ConfigProvider,
-  Console,
-} from "effect";
+import { Clock, Deferred, Fiber, Effect, Schema, Console } from "effect";
 import { customFetch } from "jose";
 
-import { localGateway } from "../../src/hosts/cloud.ts";
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
 import { ManagedTestHistory } from "../../src/hosts/managed-runs.ts";
 import { projectCommand } from "../../src/hosts/project-cli.ts";
@@ -29,6 +20,18 @@ import {
 import { readPipeline } from "./managed-pipeline.ts";
 import { pipelineAccess } from "./pipeline-access.ts";
 import { pipelineReader } from "./pipeline-reader.ts";
+
+const projectRequest = (body: string, reader: string) =>
+  new Request(origin + "/p/project", {
+    method: "POST",
+    body,
+    headers: {
+      "X-Laranja-Command": "1",
+      "Content-Type": "application/json",
+      "Content-Length": String(Buffer.byteLength(body)),
+      "Cf-Access-Jwt-Assertion": reader,
+    },
+  });
 
 test("the signed project CLI and MCP share one selected Pipeline result and lose access together", () =>
   Effect.gen(function* () {
@@ -103,28 +106,13 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     });
     expect(yield* tools()).toContain(name);
     expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
-    let transport = app;
-    const endpoint = Object.assign(
-      (url: unknown, init?: RequestInit) => {
-        const request = new Request(String(url), init);
-        expect(request.url).toBe(origin + "/p/project");
-        expect(request.headers.get("Cookie")).toBe(
-          "CF_Authorization=" + reader,
-        );
-        request.headers.set("Cf-Access-Jwt-Assertion", reader);
-        return request
-          .clone()
-          .arrayBuffer()
-          .then((bytes) => {
-            request.headers.set("Content-Length", String(bytes.byteLength));
-            return transport.fetch(request, env);
-          });
-      },
-      { preconnect: fetch.preconnect },
-    );
+    const local = gatewayHandler(trackedAccess, undefined, selected);
+    let transport = local;
+    const endpoint = {
+      post: (body: string) => transport(projectRequest(body, reader), env),
+    };
     const logger = yield* Console.Console;
     const lines: unknown[] = [];
-    let sends = 0;
     const client = (local: boolean) =>
       projectCommand(
         ["pipeline", "get", "--json"],
@@ -140,30 +128,12 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
             },
           }),
         ),
-        localGateway(
-          Object.assign(
-            () => {
-              sends++;
-              return Promise.resolve(new Response(null, { status: 403 }));
-            },
-            { preconnect: fetch.preconnect },
-          ),
-        ),
-        Effect.provideService(
-          ConfigProvider.ConfigProvider,
-          ConfigProvider.fromUnknown({
-            LARANJA_ACCESS_JWT: reader,
-            LARANJA_ORIGIN: origin,
-          }),
-        ),
       );
     expect(yield* Effect.flip(client(false))).toMatchObject({
       phase: "access",
     });
-    expect(sends).toBe(0);
     const cli = client(true);
     yield* cli;
-    expect(sends).toBe(0);
     const raw = yield* Schema.decodeUnknownEffect(Schema.String)(lines[0]);
     const history = yield* Schema.decodeEffect(
       Schema.fromJsonString(ManagedTestHistory),
@@ -241,7 +211,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       expect(yield* post(reader, rpc, bad)).toBe(403);
     }
     let checked = false;
-    transport = gateway(trackedAccess, undefined, (...args) => {
+    transport = gatewayHandler(trackedAccess, undefined, (...args) => {
       const access = selected(...args);
       if (!access) return;
       return {
@@ -263,7 +233,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(checked).toBe(true);
     expect(lines).toHaveLength(1);
     eligible = true;
-    transport = app;
+    transport = local;
     const other = gateway(
       trackedAccess,
       undefined,
@@ -541,4 +511,46 @@ test.each(["request", "interrupt", "nested", "body"] as const)(
       );
     }).pipe(Effect.timeout("2 seconds"), Effect.scoped, Effect.runPromise);
   },
+);
+
+test.each(["interrupt", "timeout"])(
+  "the local CLI joins the operator gateway on %s",
+  (mode) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const env = yield* localEnv;
+      const started = yield* Deferred.make<void>();
+      let closed = false;
+      const handle = gatewayHandler(
+        () =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined);
+            return yield* Effect.never;
+          }).pipe(
+            Effect.ensuring(
+              Effect.delay(
+                Effect.sync(() => {
+                  closed = true;
+                }),
+                "15 millis",
+              ),
+            ),
+          ),
+        undefined,
+        pipelineReader(db, host),
+      );
+      const read = projectCommand(["pipeline", "get", "--json"], {
+        pipeline: { post: (body) => handle(projectRequest(body, reader), env) },
+      });
+      if (mode === "interrupt") {
+        const worker = yield* read.pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* Fiber.interrupt(worker);
+      } else {
+        expect(
+          (yield* Effect.flip(read.pipe(Effect.timeout("200 millis"))))._tag,
+        ).toBe("TimeoutError");
+      }
+      expect(closed).toBe(true);
+    }).pipe(Effect.timeout("3 seconds"), Effect.scoped, Effect.runPromise),
 );
