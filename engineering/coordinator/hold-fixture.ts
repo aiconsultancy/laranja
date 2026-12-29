@@ -6,6 +6,8 @@ import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
 import { recoveryClock } from "./hold-clock.ts";
 import {
+  decisionKey,
+  dispatchKey,
   Consent,
   DispatchRequest,
   DispatchReceipt,
@@ -22,8 +24,6 @@ import { execution } from "./worker.ts";
 export { TrialProvider } from "./trusted-fixture.ts";
 
 const verifyRecovery = verifier({}, "tracked");
-const decisionKey = "recovery:gateway-approval";
-const dispatchKey = "recovery:gateway-dispatch";
 const strict = { onExcessProperty: "error" } as const;
 const same = Schema.toEquivalence(Target);
 const sameOrder = Schema.toEquivalence(Order);

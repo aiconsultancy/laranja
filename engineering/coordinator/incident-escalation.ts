@@ -6,7 +6,13 @@ import { hash } from "../../src/hosts/import-site.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight, type Scope } from "./environment.ts";
-import { Consent, HoldRecord, Order } from "./hold-contract.ts";
+import {
+  decisionKey,
+  dispatchKey,
+  Consent,
+  HoldRecord,
+  Order,
+} from "./hold-contract.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { IncidentId, Subject, type Storage } from "./incident-journal.ts";
 import { Inbox, withNotice } from "./incident-notice.ts";
@@ -92,8 +98,8 @@ function pending({ kv }: Storage, snapshot: Escalation) {
     sameHold(saved.value, hold) &&
     appliedExecution(kv, target) &&
     kv.get("appliedAt") === appliedAt &&
-    kv.get("recovery:gateway-approval") === undefined &&
-    kv.get("recovery:gateway-dispatch") === undefined &&
+    kv.get(decisionKey) === undefined &&
+    kv.get(dispatchKey) === undefined &&
     sameTarget(hold.order.target, target) &&
     appliedAt <= hold.recordedAt &&
     hold.actor === hold.order.operator &&
