@@ -8,7 +8,6 @@ import {
   ManagedReportPath,
   PlanError,
 } from "../preview-plan/index.ts";
-import { Principal } from "../release/index.ts";
 import { checkJUnit, JUnitReportDigest } from "./managed-junit.ts";
 import {
   checkPlaywright,
@@ -19,28 +18,18 @@ import {
   type ManagedTestHost,
   ManagedTestResult,
   type ManagedTestSetup,
+  prepareManagedPlan,
   prepareManagedTest,
 } from "./managed-results.ts";
+import {
+  ManagedRun,
+  ManagedRetry,
+  ManagedTestHistory,
+} from "./managed-run-contract.ts";
 import { checkTRX, TRXReportDigest } from "./managed-trx.ts";
 
-export const ManagedRun = Schema.Struct({
-  id: Schema.String.check(Schema.isUUID(4)).pipe(Schema.brand("ManagedRunId")),
-  key: ManagedTestResult.fields.key,
-  pin: CandidatePin,
-});
-export const ManagedRetry = Schema.Struct({
-  run: ManagedRun,
-  execution: ManagedExecution,
-  operator: Principal,
-  reason: Schema.Literal("timeout"),
-  worker: Schema.Literal("stopped"),
-  durationMs: ManagedTestResult.fields.durationMs.check(
-    Schema.isGreaterThan(0),
-  ),
-  digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
-    Schema.brand("ManagedTimeoutDigest"),
-  ),
-});
+export { ManagedRun, ManagedRetry, ManagedTestHistory };
+
 const Report = Schema.Struct({
   run: ManagedRun,
   result: ManagedTestResult,
@@ -298,13 +287,18 @@ function verifyOriginal(
   return;
 }
 
+const requireVerifier = Effect.fnUntraced(function* (
+  host: Host,
+  report: typeof ManagedReportPath.Type | null,
+) {
+  if (report === null) return;
+  const verifier = verifierFor(report);
+  if (!verifier) return yield* invalid();
+  if (typeof host[verifier] !== "function") return yield* denied();
+});
 const prepareReservation = Effect.fnUntraced(function* (host: Host) {
   const planned = yield* prepareManagedTest(host);
-  if (planned.status === "needed" && planned.report !== null) {
-    const verifier = verifierFor(planned.report);
-    if (!verifier) return yield* invalid();
-    if (typeof host[verifier] !== "function") return yield* denied();
-  }
+  if (planned.status === "needed") yield* requireVerifier(host, planned.report);
   return planned;
 });
 
@@ -587,5 +581,122 @@ const record = Effect.fnUntraced(function* (
   });
   if (outcome === "denied") return yield* denied();
   if (outcome === "conflict") return yield* invalid();
+  return result;
+});
+
+type HistoryHost = Host & {
+  // Check access to this candidate and registration before looking up
+  // attempts. On return also confirm the complete independent run chain.
+  readonly authorizedHistory: (
+    setup: typeof ManagedTestSetup.Type,
+    key: Run["key"] | null,
+    history?: {
+      readonly run: Run | null;
+      readonly previous: Run | null;
+    },
+  ) => boolean;
+};
+
+function projectAttempt(
+  pin: Run["pin"],
+  required: boolean,
+  row: typeof Stored.Type,
+): typeof ManagedTestHistory.Type.test {
+  const { run, retry, result } = row;
+  const origin = {
+    runId: run.id,
+    originHead: run.pin.revision,
+    required,
+    match: samePin(pin, run.pin) ? "same-candidate" : "matching-inputs",
+    ...(retry && {
+      previous: {
+        runId: retry.run.id,
+        durationMs: retry.durationMs,
+        reason: retry.reason,
+      },
+    }),
+  } as const;
+  return result
+    ? { ...origin, status: result.result, durationMs: result.durationMs }
+    : { ...origin, status: "waiting", reason: "awaiting-verified-result" };
+}
+
+export const readManagedTestHistory = Effect.fn("managed.history")(function* (
+  db: DatabaseSync,
+  host: HistoryHost,
+) {
+  const planned = yield* prepareManagedPlan(host);
+  const { setup, head } = planned;
+  const {
+    installationId,
+    serviceId,
+    registration: { pin },
+  } = setup;
+  const { scope, changeId, version, candidateId, generation } = pin;
+  const history = (test: typeof ManagedTestHistory.Type.test) =>
+    ManagedTestHistory.make({
+      advisory: true,
+      installationId,
+      serviceId,
+      scope,
+      changeId,
+      version,
+      candidateId,
+      generation,
+      head,
+      test,
+    });
+  const granted = yield* Effect.try({
+    try: () =>
+      host.authorizedHistory(
+        setup,
+        planned.status === "needed" ? planned.key : null,
+      ) === true,
+    catch: () => PlanError.make({ phase: "store" }),
+  });
+  if (!granted) return yield* denied();
+  if (planned.status === "review")
+    return history({
+      status: "held",
+      reason: "review",
+      reasons: planned.reasons,
+    });
+  if (planned.status === "skipped")
+    return history({
+      status: "skipped",
+      required: false,
+      reason: planned.reason,
+    });
+
+  const { key, report, required } = planned;
+  yield* requireVerifier(host, report);
+  const result = yield* store(db, () => {
+    const row = read(db, key);
+    const snapshot = (entry: typeof Stored.Type | undefined) =>
+      entry && encode(entry);
+    const bytes = snapshot(row);
+    if (row) {
+      const checked = inspectReservation(host, setup, report, row);
+      if (!checked || checked === "unverified") return checked;
+    }
+    if (
+      host.authorizedHistory(setup, key, {
+        run: row?.run ?? null,
+        previous: row?.retry?.run ?? null,
+      }) !== true
+    )
+      return null;
+    // A competing finish or replacement invalidates the sampled attempt.
+    const latest = read(db, key);
+    if (snapshot(row) !== bytes || snapshot(latest) !== bytes) return "changed";
+    return history(
+      latest
+        ? projectAttempt(pin, required, latest)
+        : { status: "held", reason: "unreserved", required },
+    );
+  });
+  if (!result) return yield* denied();
+  if (result === "unverified") return yield* invalid();
+  if (result === "changed") return yield* PlanError.make({ phase: "changed" });
   return result;
 });

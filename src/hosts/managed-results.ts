@@ -117,7 +117,7 @@ export const managedRecipe = Effect.fnUntraced(function* (
   return { recipe, source: pin.source };
 });
 
-export const prepareManagedTest = Effect.fnUntraced(function* (
+export const prepareManagedPlan = Effect.fnUntraced(function* (
   host: Pick<typeof ManagedTestHost.Service, "current" | "read">,
 ) {
   const setup = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(
@@ -127,10 +127,10 @@ export const prepareManagedTest = Effect.fnUntraced(function* (
   const { recipe, source } = yield* managedRecipe(setup);
   const { registration, execution, installationId, serviceId } = setup;
   const { root, head } = recipe;
-  if (recipe.status === "review") return recipe;
+  if (recipe.status === "review") return { ...recipe, setup };
   const { check } = recipe.steps[0];
   const target = { advisory: true, root, head } as const;
-  if (check.status === "skipped") return { ...target, ...check };
+  if (check.status === "skipped") return { ...target, ...check, setup };
   if (
     !execution ||
     execution.command !== check.command ||
@@ -183,6 +183,16 @@ export const prepareManagedTest = Effect.fnUntraced(function* (
     status: "needed",
     setup,
   } as const;
+});
+
+// Keep the trusted setup private for review and skipped advisory replies.
+export const prepareManagedTest = Effect.fnUntraced(function* (
+  host: Pick<typeof ManagedTestHost.Service, "current" | "read">,
+) {
+  const planned = yield* prepareManagedPlan(host);
+  if (planned.status === "needed") return planned;
+  const { setup: _, ...advice } = planned;
+  return advice;
 });
 
 export const selectManagedTest = Effect.gen(function* () {
