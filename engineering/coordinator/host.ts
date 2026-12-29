@@ -230,12 +230,18 @@ const recover = Effect.fnUntraced(function* (
   }
 });
 
+export const recoveryHoldKey = "recovery:hold";
+
 const run = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
   request: Request,
 ) {
   const path = new URL(request.url).pathname;
+  // Only the isolated recovery rehearsal can set this stop. A malformed
+  // record still fences admission, delivery, platform and handover writes.
+  if (path !== "/_serving" && ctx.storage.kv.get(recoveryHoldKey) !== undefined)
+    return deny(409);
   if (path === "/_handover") return yield* migrate(ctx, bindings, request);
   if (path === "/_handover-approval")
     return yield* approveOrder(ctx, bindings, request);
