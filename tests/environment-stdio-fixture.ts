@@ -71,6 +71,7 @@ const rehearsal = Effect.gen(function* () {
   let expired = false;
   let elapsed = 0n;
   let pause = false;
+  let checking = false;
   let revokeAtDelivery = false;
   const environment = {
     ACCESS_POLICY: raw,
@@ -99,6 +100,7 @@ const rehearsal = Effect.gen(function* () {
           // The wall clock now looks current, despite a full minute passing.
           if (mode === "rollback") elapsed = 60_000_000_000n;
           if (mode === "suspend") pause = true;
+          if (mode === "suspend-in-grant") checking = true;
           if (mode === "revoke-at-delivery") revokeAtDelivery = true;
           return Response.json({
             scope,
@@ -167,10 +169,14 @@ const rehearsal = Effect.gen(function* () {
         onError: failed,
       }),
       actor,
-      current: () =>
-        current &&
-        actor.principal === principal &&
-        environment.ACCESS_POLICY === raw,
+      current: () => {
+        if (checking) elapsed = 60_000_000_000n;
+        return (
+          current &&
+          actor.principal === principal &&
+          environment.ACCESS_POLICY === raw
+        );
+      },
       post,
       write(frame) {
         if (writeSync(1, frame) !== frame.length) throw failed();

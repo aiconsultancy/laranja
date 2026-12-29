@@ -134,6 +134,7 @@ test.each([
   "expire",
   "rollback",
   "suspend",
+  "suspend-in-grant",
   "revoke",
   "revoke-at-delivery",
   "refused",
@@ -537,3 +538,14 @@ test("an overflowing open JSON reply cancels the gateway producer", () =>
         expect(reply).toMatchObject({ error: { code: -32603 } });
     }),
   ));
+
+test("a second read with the same id is refused in the ready phase", () => {
+  const output = run(bytes(...start, get, get, events));
+  expect(data(output[1])).toEqual(directEnvironmentView);
+  expect(output[2]).toEqual({
+    id: get.id,
+    jsonrpc,
+    error: { code: -32600, message: "Invalid request" },
+  });
+  expect(data(output[3])).toMatchObject({ operation, mode: "snapshot" });
+});

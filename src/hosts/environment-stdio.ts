@@ -296,7 +296,7 @@ const session = Effect.gen(function* () {
   let previousTick = clock.monotonicTimeNanosUnsafe();
   let previousWall = clock.currentTimeMillisUnsafe();
   let offset = BigInt(previousWall) * 1_000_000n - previousTick;
-  const active = () => {
+  const inTime = () => {
     // Include a pause during the wall read without adding past sampling
     // delays again. Each observation can only shorten the session.
     const before = clock.monotonicTimeNanosUnsafe();
@@ -310,10 +310,17 @@ const session = Effect.gen(function* () {
       host.actor.sessionActiveAt(now) && host.actor.sessionActiveAt(latest);
     previousTick = after;
     previousWall = now;
+    return valid;
+  };
+  const active = () => {
+    // Check expiry on both sides of the binding check. From a successful
+    // current() through write the host holds the local grant fence.
     valid &&=
+      inTime() &&
       host.actor.allowed("read") &&
       host.actor.allowed("status") === status &&
-      host.current();
+      host.current() &&
+      inTime();
     return valid;
   };
   const seen = new Set<Id>();
