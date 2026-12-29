@@ -158,7 +158,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       deadline: PipelineDeadline.make(
         source.monotonicTimeNanosUnsafe() + 60_000_000_000n,
       ),
-      request: (body: string) => projectRequest(body, reader),
+      identity: () => ({ origin, assertion: reader }),
       post: (request: Request) => transport(request, env),
     };
     const logger = yield* Console.Console;
@@ -232,6 +232,25 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
         .phase,
     ).toBe("access");
     expect(advance).toBe(60_000_000_000n);
+    advance = 0n;
+    let refused: Response | undefined;
+    transport = (request, env) =>
+      local(request, env).pipe(
+        Effect.tap((response) =>
+          Effect.sync(() => {
+            refused = response;
+          }),
+        ),
+      );
+    expect(
+      (yield* Effect.flip(cli.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    const final = refused;
+    if (!final) return yield* Effect.die("No gateway response");
+    expect(final.status).toBe(403);
+    expect(yield* Effect.promise(() => final.text())).toBe("");
+    advance = 0n;
     atHandoff = false;
     const substitute = yield* signed("");
     const call = '{"name":"get_pipeline","arguments":{}}';
@@ -722,7 +741,7 @@ test.each(["interrupt", "timeout", "deadline", "expired"])(
                   ? 0n
                   : 60_000_000_000n),
           ),
-          request: (body) => projectRequest(body, reader),
+          identity: () => ({ origin, assertion: reader }),
           post: (input) => {
             submitted = true;
             return handle(input, env);
@@ -839,8 +858,8 @@ test.each(["project", "mcp"] as const)(
           deadline: PipelineDeadline.make(
             source.monotonicTimeNanosUnsafe() + 60_000_000_000n,
           ),
-          request: () => projectRequest(stale, owner),
-          post: (input) => handle(input, env),
+          identity: () => ({ origin, assertion: owner }),
+          post: () => handle(projectRequest(stale, owner), env),
         },
       });
       expect((yield* Effect.flip(read)).phase).toBe("access");

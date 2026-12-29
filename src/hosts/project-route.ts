@@ -177,9 +177,11 @@ export function withPipeline(
       if (!current()) return error(403);
       if (
         response.status === 200 &&
-        new URL(request.url).pathname === "/p/project"
+        new URL(request.url).pathname === "/p/project" &&
+        retainHistoryCheck &&
+        !retainHistoryCheck.retain(request, response, current)
       )
-        retainHistoryCheck?.retain(request, response, current);
+        return error(403);
       return response;
     } catch {
       return error(403);

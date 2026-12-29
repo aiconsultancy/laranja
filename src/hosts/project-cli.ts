@@ -16,6 +16,7 @@ import {
   ProjectCall,
   PipelineHandoff,
 } from "./project-operations.ts";
+import { Origin } from "./release-origin.ts";
 
 type Operation = (typeof operations)[number];
 export function projectRecovery(
@@ -108,7 +109,11 @@ export const PipelineDeadline = Schema.BigInt.check(
 type Operator = {
   readonly pipeline: {
     readonly deadline: typeof PipelineDeadline.Type;
-    readonly request: (body: string) => Request;
+    readonly identity: () => {
+      readonly origin: string;
+      readonly assertion: string;
+      readonly signal?: AbortSignal;
+    };
     readonly post: (request: Request) => Effect.Effect<Response>;
   };
 };
@@ -153,11 +158,34 @@ const readPipeline = Effect.fnUntraced(function* (
       Effect.andThen(Effect.fail(denied())),
     );
     const request = Effect.acquireUseRelease(
-      Effect.suspend(() =>
-        inTime()
-          ? Effect.succeed(operator.pipeline.request(body))
-          : Effect.fail(denied()),
-      ),
+      Effect.suspend(() => {
+        if (!inTime()) return Effect.fail(denied());
+        const { origin, assertion, signal } = operator.pipeline.identity();
+        if (
+          !Schema.is(Origin)(origin) ||
+          typeof assertion !== "string" ||
+          !assertion ||
+          assertion.trim() !== assertion ||
+          signal?.aborted ||
+          !inTime()
+        )
+          return Effect.fail(denied());
+        // Keep the entire query in CLI-owned memory. An operator never
+        // supplies a streaming request or controls the operation body.
+        return Effect.succeed(
+          new Request(origin + "/p/project", {
+            method: "POST",
+            body,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(new TextEncoder().encode(body).length),
+              "X-Laranja-Command": "1",
+              "Cf-Access-Jwt-Assertion": assertion,
+            },
+            ...(signal && { signal }),
+          }),
+        );
+      }),
       (input) =>
         Effect.suspend(() => {
           if (!inTime()) return Effect.fail(denied());
@@ -206,11 +234,12 @@ const readPipeline = Effect.fnUntraced(function* (
               },
               retain(candidate, response, current) {
                 refused ||= !accepted || captured !== undefined;
-                if (bound(candidate))
-                  captured = {
-                    response,
-                    current: () => current() && bound(candidate),
-                  };
+                if (!bound(candidate)) return false;
+                captured = {
+                  response,
+                  current: () => current() && bound(candidate),
+                };
+                return true;
               },
             }),
           );

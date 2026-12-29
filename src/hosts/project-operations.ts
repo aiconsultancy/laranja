@@ -213,7 +213,7 @@ export const PipelineHandoff = Context.Reference<
         request: Request,
         response: Response,
         current: () => boolean,
-      ) => void;
+      ) => boolean;
     }
   | undefined
 >("laranja/hosts/PipelineHandoff", { defaultValue: () => undefined });

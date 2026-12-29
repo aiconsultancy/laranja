@@ -27,26 +27,9 @@ test.each(["gap", "expiry", "rewind", "construction"])(
       const budgets: number[] = [];
       let posted = false;
       let ran = false;
-      let closed = false;
-      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
-      const makeRequest = () => {
+      const identity = () => {
         posted = true;
-        return new Request(origin + "/p/project", {
-          method: "POST",
-          headers: { "Cf-Access-Jwt-Assertion": "local" },
-          body: new ReadableStream<Uint8Array>(
-            {
-              cancel() {
-                return execute(
-                  Effect.sync(() => {
-                    closed = true;
-                  }).pipe(Effect.delay("10 millis")),
-                );
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-        });
+        return { origin, assertion: "local" };
       };
       const clock: Clock.Clock = {
         currentTimeNanos: source.currentTimeNanos,
@@ -68,7 +51,7 @@ test.each(["gap", "expiry", "rewind", "construction"])(
       const read = projectCommand(["pipeline", "get", "--json"], {
         pipeline: {
           deadline: PipelineDeadline.make(deadline),
-          request: makeRequest,
+          identity,
           post: () =>
             Effect.suspend(() => {
               ran = true;
@@ -83,7 +66,7 @@ test.each(["gap", "expiry", "rewind", "construction"])(
       ).toBe("access");
       expect(posted).toBe(mode === "gap" || mode === "construction");
       expect(ran).toBe(mode === "gap");
-      expect(closed).toBe(posted);
+
       expect(budgets).toEqual(posted ? [12] : []);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
@@ -115,72 +98,67 @@ test("an effectful clock failure cannot be hidden by a later successful sample",
     expect(sampled.validAt(() => true, 10, 10)).toBe(false);
   }).pipe(Effect.runPromise));
 
-test.each(["abort", "post delay", "clone"])(
-  "early refusal at gateway admission joins cancellation on %s",
-  (mode) => {
-    const controller = new AbortController();
-    return Effect.gen(function* () {
-      const source = yield* Clock.Clock;
-      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
-      const env = site().env;
-      let started = false;
-      let closed = false;
-      let verified = false;
-      let delayed = false;
-      const gate = gatewayHandler(() =>
-        Effect.suspend(() => {
-          verified = true;
-          return Effect.fail(new Response(null, { status: 403 }));
+test.each([
+  "abort",
+  "post delay",
+  "clone",
+  "sync clone expiry",
+  "sync clone abort",
+  "already aborted",
+])("early refusal at gateway admission joins cancellation on %s", (mode) => {
+  const controller = new AbortController();
+  return Effect.gen(function* () {
+    const source = yield* Clock.Clock;
+    const env = site().env;
+    let posted = false;
+    if (mode === "already aborted") controller.abort();
+    let verified = false;
+    let delayed = false;
+    const gate = gatewayHandler(() =>
+      Effect.suspend(() => {
+        verified = true;
+        return Effect.fail(new Response(null, { status: 403 }));
+      }),
+    );
+    const clock: Clock.Clock = {
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      currentTimeMillis: source.currentTimeMillis,
+      currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe(),
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => (delayed ? 1000000n : 0n),
+      sleep: () => source.sleep(Duration.millis(15)),
+    };
+    const read = projectCommand(["pipeline", "get", "--json"], {
+      pipeline: {
+        deadline: PipelineDeadline.make(1000000n),
+        identity: () => ({
+          origin,
+          assertion: "local",
+          signal: controller.signal,
         }),
-      );
-      const clock: Clock.Clock = {
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        currentTimeMillis: source.currentTimeMillis,
-        currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe(),
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => (delayed ? 1000000n : 0n),
-        sleep: () => source.sleep(Duration.millis(15)),
-      };
-      const read = projectCommand(["pipeline", "get", "--json"], {
-        pipeline: {
-          deadline: PipelineDeadline.make(1000000n),
-          request: () =>
-            new Request(origin + "/p/project", {
-              method: "POST",
-              headers: { "Cf-Access-Jwt-Assertion": "local" },
-              signal: controller.signal,
-              body: new ReadableStream<Uint8Array>(
-                {
-                  cancel() {
-                    started = true;
-                    return execute(
-                      Effect.sync(() => {
-                        closed = true;
-                      }).pipe(Effect.delay("60 millis")),
-                    );
-                  },
-                },
-                { highWaterMark: 0 },
-              ),
-            }),
-          post: (input) =>
-            Effect.suspend(() => {
-              if (mode === "clone") return gate(input.clone(), env);
-              if (mode === "abort") controller.abort();
-              else delayed = true;
-              return gate(input, env);
-            }),
+        post: (input) => {
+          posted = true;
+          if (mode.startsWith("sync clone")) {
+            const clone = input.clone();
+            if (mode === "sync clone abort") controller.abort();
+            else delayed = true;
+            return gate(clone, env);
+          }
+          return Effect.suspend(() => {
+            if (mode === "clone") return gate(input.clone(), env);
+            if (mode === "abort") controller.abort();
+            else delayed = true;
+            return gate(input, env);
+          });
         },
-      });
-      expect(
-        (yield* Effect.flip(
-          read.pipe(Effect.provideService(Clock.Clock, clock)),
-        )).phase,
-      ).toBe("access");
-      expect(verified).toBe(false);
-      expect(started).toBe(true);
-      expect(closed).toBe(true);
-    }).pipe(Effect.scoped, Effect.runPromise);
-  },
-);
+      },
+    });
+    expect(
+      (yield* Effect.flip(read.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    expect(verified).toBe(false);
+    expect(posted).toBe(mode !== "already aborted");
+  }).pipe(Effect.scoped, Effect.runPromise);
+});
