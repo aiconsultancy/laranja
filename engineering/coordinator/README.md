@@ -290,24 +290,53 @@ digest of the order that reopened the pilot.
 No order can reopen a replaced fence. That needs a manual write, approved by
 somebody other than the person who makes it.
 
-1. Confirm that SQLite holds the Restore receipt and that the coordinator is no
-   longer the writer.
-2. Account for every held, failed or timed-out pilot release or fence write.
-   This write can bring back an ETag that a delayed one still expects.
+1. Confirm that SQLite holds the Restore receipt and blocks new coordinator releases.
+2. Account for every held, failed or timed-out pilot release, fence write and
+   Restore attempt. A manual write can bring back an ETag that a delayed one
+   still expects.
 3. Choose the pointer whose generation, release digest and evidence match both
    the provider and the latest verified release. It is the one inside the
    current fence or, if the pilot has published nothing since Restore, the one
-   in the Restore receipt. Prove that from the saved R2 objects and write
-   history. A missing stamp proves nothing. If neither pointer matches or the
-   history is unclear, leave the pilot fenced and escalate.
+   in the Restore receipt. Prove that from independently saved object copies,
+   metadata and operator records. Check `previous` and `previousEvidence`
+   against those independent records too, including when either is absent.
+   Do not assume R2 retains earlier versions.
+   A missing stamp proves nothing. If neither pointer matches or the history
+   is unclear, leave the pilot fenced and escalate.
 4. Write that pointer as compact JSON followed by one newline, with `If-Match`
    set to the current fence’s ETag. If R2 refuses, stop.
 
-Before a live Pause, choose the tool for these conditional writes and rehearse
-it. It must send `If-Match`.
+**Before a live Pause**, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
+through a reviewed private binding. Keep the executable relay closed during
+inspection. Confirm each nominated operator can sign in as a direct Admin.
+Losing that login or grant removes access to that operator’s receipts.
+A backup approver cannot take over inspection.
 
-No route returns the saved receipt or attempts yet. Arrange reviewed, read-only
-access to the coordinator’s storage before a live Pause.
+Count distinct executed Import orders before Pause. Inspection can check
+64 executions and the coordinator keeps them permanently. At most 61 Import
+digests leave room for Pause, Activate and Restore. If the count is higher
+or uncertain, keep the pilot in control and escalate without deleting records.
+
+Choose and rehearse a tool that sends `If-Match` for conditional
+writes. Retain the exact bytes and digest of each order before replacing it,
+including any backup orders. Save the R2 `release` bytes, version, ETag and
+any approval stamp before Pause and immediately before and after each later
+replacement. Recheck after a lost reply. Keep these records independently.
+Before Pause, arrange to retain the coordinator’s SQLite records throughout
+the handover, including the release journal, acknowledgement time
+(`appliedAt`), recovery decisions, original Observe and any refresh.
+
+While Restore is unresolved, inspect and save the receipt and reopening
+evidence **before each approval renewal**. The approval reply omits
+`approvedAt`. It cannot reconstruct a stamp. A renewal can displace the
+last evidence needed to return the stamps.
+
+An older Import may have staged the source before execution records existed.
+Retain the [Import status](#check-an-uncertain-import), the original order
+and the matching R2 and provider evidence before Pause. Status alone cannot
+prove who staged the source. If the history is uncertain, leave the pilot
+in control and escalate. Never repeat an uncertain Import or rewrite its
+record to fill the gap.
 
 **The coordinator records what each approval admitted.** It keeps the approval
 behind the latest Import staging, each SQLite transition and the R2 write that
@@ -321,10 +350,152 @@ the first approver is unavailable, store a new order that names the backup.
 Without an approver, a paused installation cannot use this route to restore.
 
 An older order without `approval` can only be inspected with the Import check
-below. Nobody can approve or run it. Issue a new order to run that step.
+below. Nobody can approve or run it. Resolve its outcome before issuing
+any new order.
 
 The coordinator compares identities. Before granting roles, confirm that the
 operator, requester and approver accounts belong to the people you expect.
+
+### Inspect a saved handover receipt
+
+Hold releases, close the approval and execution relays and drain outstanding
+requests. Retain every original order and its digest, including orders naming a
+backup approver. To inspect Pause, Activate or Restore, copy the exact order
+that committed the SQLite transition to `<scope>/handover-receipt` in CONTROL.
+If the committing order is uncertain, inspect the retained copies for that
+step one at a time. A 409 is inconclusive, even if another order succeeded.
+Never restore an executable order to `<scope>/handover` just to inspect it.
+For Import use the [separate check](#check-an-uncertain-import).
+
+Keep exclusive control of the inspection key from creation through cleanup.
+Create it only if absent, record its version and check the version again
+before deleting it. A check followed by a delete is not atomic. If the
+version changes or exclusive control is lost, stop without deleting it.
+
+The original nominated operator needs a current direct production Admin grant
+and their own Access login. Through the private TrustedHost binding for that
+scope, send an empty `POST /_handover-receipt` with the signed
+`Cf-Access-Jwt-Assertion` and the original digest in `X-Laranja-Order`.
+This build provides no public route or relay for that request. Keep the
+assertion out of logs. Inspection checks the current order copy and rules
+again before returning. It neither needs nor renews an approval.
+
+Compare the returned order digest, approval time, instruction, epoch, phase
+and pointer with your records. Pause and Activate receipts may be historical.
+The coordinator checks the chain of SQLite receipts up to the current gate.
+A 200 requires an Import execution with the same instruction and target.
+Older stagings may have left no execution. A successful response cannot
+establish that the retained list includes every Import or pilot label.
+Executions do not record the R2 version or ETag. If identical bytes were
+staged twice, inspection cannot establish which approval staged a particular
+version. A staged generation cannot exceed the final Import generation.
+Each generation must name one manifest target and one pilot pointer across
+stagings. Evidence IDs must agree on release and proof. Among retained
+coordinator proofs, a promotion command digest must name one evidence ID.
+Every rollback to coordinator-promoted evidence needs the exact Request
+proof, including the verifier and base generation. An imported target
+can predate the journal. Its proof must agree with the staged release and
+predate every staging that used it. Import does not verify the pilot manifest’s plan ID against that digest.
+The reply does not verify the current serving target or R2 state.
+
+After a coordinator delivery, inspection needs `appliedAt` and the matching
+Observe once the operation settles. A pending observation stays readable.
+While the imported pointer is still applied, a retained Start must be the
+one executing promotion, even when it reuses the pilot operation label.
+A refresh cannot replace a missing or invalid original report. After Restore,
+an advanced target needs a healthy result. Inspection replays the signed
+journal from the imported pointer through the same release model, comparing
+each position and reply, the count, the applied target and the final
+snapshot. Missing, duplicate or unindexed decisions prevent a successful read.
+
+Earlier acknowledgement times were overwritten. The reader checks the
+remaining time bounds on both successful and failed switches. Settlement
+must precede the next admission, including later cancelled attempts.
+Each cancellation needs its signed Request, any approval and the Admin
+cancellation. The Admin may have used a replacement policy.
+
+A refresh can follow the next Start but must precede dispatch. Promotion
+dispatch requires the original policy and grants. Rollback may use new
+rules, but a retained takeover must name the actual rollback operator.
+If one policy spans rollback dispatch through a renewal, Reconcile,
+Observe or inspection, the dispatcher must have been eligible under those rules.
+These checks allow events in the same millisecond. Inspection cannot
+recover replaced grants, authenticate archived bytes or detect a wholesale
+replacement with consistent history. The reader checks auxiliary records
+attached to relevant switches. It does not inventory every unrelated key.
+
+Work grows linearly with retained rows. Inspection reads keys in fixed
+pages, retains policy uses and proof bindings, and tracks cancelled
+operation IDs until the generation advances. The 64-row projection limit
+does not truncate inspection. Measure the longest history and maximum
+cancellations per generation against the host budget
+before using this synchronous check on a live coordinator.
+
+Use fresh coordinator operation IDs. A provider can reserve every operation
+label staged by Import, even though a static origin compares generations.
+If the latest coordinator acknowledgement reuses the source label or any
+retained staging label, inspection returns an empty 409. Keep writes paused
+and verify the actual provider history independently. A later 200 after
+another release cannot resolve the earlier ambiguity. If Restore leaves that
+acknowledgement in place, the conflict persists. Check proposed labels before
+Activate. During an operator recovery hold even receipt reads return 409.
+
+A rules version identifies one write to the scoped policy. The approvals
+and renewals for executed or attempted orders, retained release decisions
+and inspection must fit an order in which no replaced version becomes
+current again. Inspection checks roles against the rules where the version
+still matches. For older versions only the retained role assignments can
+be compared. Inspection skips unused orders and cannot tell when an
+unrecorded policy change happened.
+
+Approval windows must allow the steps and attempts to run in order.
+An execution proves its own decision even when the separate approval row is
+missing. In that case the check uses the decision’s recorded expiry. A lost
+renewal could have shortened the window. Reconcile any missing records with
+your independent copies before relying on the timing.
+
+A stamp needs the exact decision in the SQLite execution or the separate
+retained approval. A later renewal alone cannot prove an earlier stamp.
+
+Only if the remaining checks pass, a 409 can include the checked receipt
+with either or both of these warnings.
+
+- `"importExecution": "unverified"` means no Import execution survives.
+  A legacy staging and a lost record look alike. The later receipt cannot
+  establish Import provenance.
+- `"reopeningEvidence": "unverified"` means a renewal displaced an approval
+  needed to corroborate a reopening stamp. The reply omits all reopening
+  details, including any claim of confirmation.
+
+Keep writes on hold and reconcile those records with independent evidence.
+Other conflicts, including contradictory records or more than 64 executions
+including earlier Import stagings, return no receipt. Inspection also returns
+an empty 409 if a clock moves backwards and a renewal predates its recorded
+decision, or if a renewal in the same millisecond records different authority
+such as a new token expiry. Preserve the records and reconcile the timing
+independently.
+
+A Restore receipt requires the gate to be `restored`, which blocks new
+coordinator releases. An earlier R2 write can still land late, even if the
+fence looks unchanged. Account for outstanding writes and check R2 separately.
+
+| Restore `reopening` | What SQLite recorded |
+| --- | --- |
+| `NoRecord` | No saved attempt or confirmation. The R2 outcome is unknown. |
+| `Unconfirmed` | The original fence version and every attempted approval stamp. Compare them with saved R2 metadata and operator records. Reading never confirms a write. |
+| `Confirmed` | The stamp that reopened the pilot. Confirmation removes the attempts. Later writes may have changed R2. |
+
+Each stamp is the order digest, a colon and the approval time in Unix
+milliseconds. A different approval may have reopened the pilot. A refusal,
+missing order or unexpected reply leaves the result unknown. Keep writes on
+hold. No receipt authorises a retry or a manual write.
+
+Run the model and signed inspection checks here to cover restart and
+recovery after lost replies.
+
+~~~sh
+bun test handover-snapshot.test.ts handover-history.test.ts handover-timing.test.ts handover-policy.test.ts handover-receipt.test.ts handover.test.ts reopening.test.ts hold.test.ts
+~~~
 
 ## Nominated Admin channel
 

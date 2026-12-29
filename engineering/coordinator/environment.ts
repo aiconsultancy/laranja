@@ -156,6 +156,10 @@ export class Change extends Command("Change", {
   },
 }) {}
 
+export function alreadyLive(state: typeof State.Type, plan: typeof Plan.Type) {
+  return state.liveEvidence !== undefined && state.live === plan.release;
+}
+
 function reserve(
   state: typeof State.Type,
   command: Change,
@@ -171,14 +175,10 @@ function reserve(
     if (scope !== state.staticScope) return Denied.make({ reason: "denied" });
     if (plan.kind !== "static" || !proof || !isDigest(plan.id))
       return Denied.make({ reason: "incompatible" });
-    if (
-      !matchesProof(plan, proof) ||
-      proof.promotionId !== plan.id ||
-      proof.generation !== state.generation
-    )
+    if (!promotionProof(plan, proof, state.generation))
       return Denied.make({ reason: "drift" });
     if (proof.verifier === actor) return Denied.make({ reason: "self" });
-    if (state.liveEvidence && state.live === plan.release)
+    if (alreadyLive(state, plan))
       return Denied.make({ reason: "already-current" });
   } else if (plan.kind === "static" || proof)
     return Denied.make({ reason: "denied" });
@@ -193,12 +193,34 @@ function reserve(
   ];
 }
 
-const isDigest = (reference: string) => /^[a-f0-9]{64}$/.test(reference);
+export const isDigest = (reference: string) => /^[a-f0-9]{64}$/.test(reference);
 
 function matchesProof(plan: typeof Plan.Type, proof: typeof StaticProof.Type) {
   return (
     plan.evidence === proof.id && plan.release === ReleaseId.make(proof.release)
   );
+}
+
+// Admission and historical inspection must bind the same immutable facts.
+export function promotionProof(
+  plan: typeof Plan.Type,
+  proof: typeof StaticProof.Type,
+  generation: typeof Generation.Type,
+) {
+  return (
+    isDigest(plan.id) &&
+    matchesProof(plan, proof) &&
+    proof.promotionId === plan.id &&
+    proof.generation === generation
+  );
+}
+
+export function rollbackProof(
+  plan: typeof Plan.Type,
+  proof: typeof StaticProof.Type,
+  generation: typeof Generation.Type,
+) {
+  return matchesProof(plan, proof) && proof.generation < generation;
 }
 
 // After a failed cutover, live still names the last verified site. Only a
@@ -234,8 +256,7 @@ function rollback(
   const { plan, scope, operation, actor } = command;
   if (
     !samePlan(plan, retained) ||
-    !matchesProof(plan, action.proof) ||
-    action.proof.generation >= generation
+    !rollbackProof(plan, action.proof, generation)
   )
     return Denied.make({ reason: "drift" });
   if (!action.artifactVerified) return Denied.make({ reason: "incompatible" });

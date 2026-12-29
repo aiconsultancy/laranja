@@ -3,7 +3,7 @@ import { expect } from "bun:test";
 import { Clock, Effect, Schema } from "effect";
 
 import { Generation } from "../../src/release/index.ts";
-import type { Target } from "./delivery.ts";
+import { Target } from "./delivery.ts";
 import { HandoverApproval } from "./handover-approval.ts";
 import { identities } from "./identity-fixture.ts";
 import type { Rules } from "./permissions.ts";
@@ -11,6 +11,8 @@ import { pilot } from "./pilot-fixture.ts";
 import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
 import {
   access,
+  agent,
+  runner,
   human as operator,
   reviewer as approver,
   scope,
@@ -108,7 +110,28 @@ const setUp = Effect.fnUntraced(function* (
     ...site,
     candidate,
     snapshot,
+    loadSnapshot: Effect.fnUntraced(function* (
+      storage: Record<string, unknown>,
+    ) {
+      const loaded = yield* host.request(
+        scope,
+        new Request("https://coordinator.test/fixture-snapshot", {
+          method: "PUT",
+          body: yield* Schema.encodeEffect(
+            Schema.fromJsonString(Schema.Unknown),
+          )(storage),
+        }),
+      );
+      expect(loaded.status).toBe(200);
+    }),
     expectRefused,
+    pinReceipt: (instruction: object, target = earlier, approval = parties) =>
+      put(scope + "/handover-receipt", {
+        operator,
+        instruction,
+        target,
+        approval,
+      }),
     configure,
     put,
     staffed,
@@ -165,3 +188,87 @@ export const drill = <E>(
       );
     }),
   );
+
+export const publish = Effect.fnUntraced(function* (
+  site: Site,
+  host: CoordinatorRuntime,
+  pointer: Site["state"] = site.state,
+) {
+  const store = yield* host.bucket;
+  const next = yield* Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Unknown),
+  )(pointer);
+  yield* Effect.promise(() => store.put("release", next));
+  yield* site.switchPilot(site.earlier, site.applied);
+});
+
+export const activateSite = Effect.fnUntraced(function* (
+  site: Site,
+  host: CoordinatorRuntime,
+  state: Site["state"] = site.state,
+) {
+  const { applied, candidate, readRelease, run } = site;
+  const { post, target } = candidate;
+  yield* publish(site, host, state);
+  const start = {
+    _tag: "Import",
+    scope,
+    original: state,
+    expected: state,
+  };
+  const at = (epoch: number, writer: string) => ({
+    epoch,
+    writer,
+    pointer: state,
+  });
+  yield* run(start, at(1, "pilot"), parties, applied);
+  yield* run(pause, at(2, "paused"), parties, applied);
+  const active = yield* run(activate, at(3, "coordinator"), parties, applied);
+  yield* site.pinReceipt(activate, applied);
+  const fence = yield* readRelease;
+
+  const live = yield* Schema.decodeEffect(Target)({
+    ...target,
+    generation: target.generation + 1,
+  });
+  const send = Effect.fnUntraced(function* (
+    who: string,
+    action: string,
+    subject: typeof Target.Type = target,
+  ) {
+    const body = { action, target: subject };
+    const response = yield* post(who, body, scope, "3");
+    expect(response.status).toBe(200);
+    expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+  });
+  return { active, live, send, fence };
+});
+
+export const deliverAfterActivate = Effect.fnUntraced(function* (
+  site: Site,
+  host: CoordinatorRuntime,
+  state: Site["state"] = site.state,
+) {
+  const activated = yield* activateSite(site, host, state);
+  const { send } = activated;
+  yield* send(agent, "Request");
+  yield* send(approver, "Approve");
+  yield* send(runner, "Start");
+  yield* send(runner, "Deliver");
+  return activated;
+});
+
+export const inspect = Effect.fnUntraced(function* (
+  site: Site,
+  pin: string,
+  storage: Record<string, unknown>,
+  status: 200 | 409,
+) {
+  yield* site.loadSnapshot(storage);
+  const before = yield* site.snapshot;
+  const response = yield* site.readReceipt(operator, pin);
+  expect(response.status).toBe(status);
+  if (status === 409)
+    expect(yield* Effect.promise(() => response.text())).toBe("");
+  expect(yield* site.snapshot).toEqual(before);
+});

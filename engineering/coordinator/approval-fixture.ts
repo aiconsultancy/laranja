@@ -20,6 +20,8 @@ const Fault = Schema.fromJsonString(
     ...Damage.literals,
     "expire-late",
     "replace-rules",
+    "replace-receipt-order",
+    "replace-receipt-rules",
     "fail-reopening",
     "lose-reopening",
     "late-reopening",
@@ -48,6 +50,8 @@ function damage(kv: SyncKvStorage, fault: typeof Damage.Type) {
 // - "expire-late" expires them on the second order check after that read, which
 //   is the last check before a step's final write.
 // - "replace-rules" lands after the next check has read the old rules.
+// - "replace-receipt-*" rewrites the selected CONTROL object immediately
+//   before the inspection rechecks it, keeping the bytes identical.
 // - "fail-reopening" holds back the write that reopens the pilot.
 // - "lose-reopening" drops R2's confirmation of that write.
 // - "late-reopening" lands the write that was held back just before it.
@@ -69,6 +73,7 @@ export class TrustedHost extends Host {
     const rulesKey = HANDOVER + "/rules";
     const orderKey = HANDOVER + "/handover";
     let checks = 0;
+    let inspectionReads = 0;
     let heldBack: Effect.Effect<unknown> | undefined;
     const read = Effect.fnUntraced(function* (key: string) {
       const item = yield* Effect.promise(() => CONTROL.get(key));
@@ -81,6 +86,18 @@ export class TrustedHost extends Host {
         : yield* Schema.decodeEffect(Fault)(text).pipe(Effect.orDie);
     });
     const beforeRead = Effect.fnUntraced(function* (key: string) {
+      if (key === HANDOVER + "/handover-receipt" && ++inspectionReads === 2) {
+        const active = yield* fault;
+        if (
+          active === "replace-receipt-order" ||
+          active === "replace-receipt-rules"
+        ) {
+          const changed = active === "replace-receipt-order" ? key : rulesKey;
+          const text = yield* read(changed);
+          if (text !== undefined)
+            yield* Effect.promise(() => CONTROL.put(changed, text));
+        }
+      }
       if (key !== orderKey) return;
       checks++;
       if (checks === 2 && (yield* fault) === "expire-late")
@@ -167,8 +184,22 @@ export class TrustedHost extends Host {
   }
 
   override fetch(request: Request) {
-    if (request.method !== "GET") return super.fetch(request);
     const { kv } = this.ctx.storage;
+    // Only the disposable Miniflare fixture can load a synthetic history.
+    if (
+      request.method === "PUT" &&
+      new URL(request.url).pathname === "/fixture-snapshot"
+    )
+      return request.json().then((value: unknown) => {
+        if (!Schema.is(Schema.Record(Schema.String, Schema.Unknown))(value))
+          return new Response(null, { status: 400 });
+        this.ctx.storage.transactionSync(() => {
+          for (const [key] of Array.from(kv.list())) kv.delete(key);
+          for (const [key, row] of Object.entries(value)) kv.put(key, row);
+        });
+        return new Response(null);
+      });
+    if (request.method !== "GET") return super.fetch(request);
     return Promise.resolve(Response.json(Object.fromEntries(kv.list())));
   }
 }

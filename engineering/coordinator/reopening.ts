@@ -1,13 +1,18 @@
-import type {
-  DurableObjectStorage,
-  R2Bucket,
-  SyncKvStorage,
-} from "@cloudflare/workers-types";
+import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
 import { Effect, Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
-import { HandoverApproval } from "./handover-approval.ts";
+import { Target } from "./delivery.ts";
+import {
+  HandoverApproval,
+  hasExecution,
+  decisionWindow,
+  sameDecision,
+  type ReadStore,
+  type Decision,
+} from "./handover-approval.ts";
+import { HandoverInstruction } from "./handover.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
@@ -37,13 +42,98 @@ const Attempts = Schema.Struct({
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
-const readAttempts = Effect.fnUntraced(function* (
-  kv: Pick<SyncKvStorage, "get">,
-) {
+const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
   const saved = kv.get(attemptsKey);
   return saved === undefined
     ? undefined
     : yield* decodeAttempts(saved).pipe(Effect.mapError(conflict));
+});
+
+// Project only the evidence needed to compare with R2. Never try to confirm
+// a write here, even if a stamp is visible on the live object.
+const sameTarget = Schema.toEquivalence(Target);
+const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
+export const reopeningRecord = Effect.fnUntraced(function* (
+  kv: ReadStore,
+  execution: Approval | undefined,
+  sourceVersion: string,
+  now: number,
+  earliest: number = execution?.approvedAt ?? 0,
+) {
+  const decisions: Decision[] = [];
+  const attempts = yield* readAttempts(kv);
+  const saved = kv.get(confirmedKey);
+  if (!execution) {
+    if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
+    return { decisions, record: undefined };
+  }
+  // A renewed approval can change time, and a backup can have a different
+  // order. One digest must always identify the same complete order.
+  // Each known renewal ended its predecessor's window, even when both
+  // have since been replaced. Keep the earliest feasible use per digest.
+  const orders = new Map([
+    [execution.digest, { approval: execution, earliest }],
+  ]);
+  let superseded = false;
+  const matches = (approval: Approval) => {
+    const window = decisionWindow(kv, approval, now, execution);
+    earliest = Math.max(earliest, approval.approvedAt);
+    if (!window || earliest > window.through) return false;
+    if (!window.exact) superseded = true;
+    const { digest, order } = approval;
+    const previous = orders.get(digest);
+    if (previous) {
+      const prior = previous.approval;
+      if (
+        !sameOrder(prior.order, order) ||
+        (approval.approvedAt === prior.approvedAt
+          ? !sameDecision(approval, prior)
+          : approval.approvedAt < previous.earliest)
+      )
+        return false;
+    } else if (
+      hasExecution(kv, digest) ||
+      !sameInstruction(order.instruction, execution.order.instruction) ||
+      !sameTarget(order.target, execution.order.target)
+    )
+      return false;
+    decisions.push(window);
+    orders.set(digest, { approval, earliest });
+    return true;
+  };
+  if (saved !== undefined) {
+    const approval = yield* decodeConfirmed(saved).pipe(
+      Effect.mapError(conflict),
+    );
+    if (attempts || !matches(approval)) return yield* Effect.fail(conflict());
+    return {
+      decisions,
+      record: superseded
+        ? ({ _tag: "Superseded" } as const)
+        : ({ _tag: "Confirmed", stamp: stampOf(approval) } as const),
+    };
+  }
+  if (!attempts) return { decisions, record: { _tag: "NoRecord" } as const };
+  const { fence, approvals } = attempts;
+  // The staged version still held the pilot pointer. Pause had to replace
+  // that object before any Restore attempt could target its fence.
+  if (
+    !fence ||
+    fence === sourceVersion ||
+    !approvals.length ||
+    !approvals.every(matches)
+  )
+    return yield* Effect.fail(conflict());
+  const stamps = approvals.map(stampOf);
+  if (new Set(stamps).size !== stamps.length)
+    return yield* Effect.fail(conflict());
+  return {
+    decisions,
+    record: superseded
+      ? ({ _tag: "Superseded" } as const)
+      : ({ _tag: "Unconfirmed", fence, stamps } as const),
+  };
 });
 
 // Import accepts canonical pilot bytes. A trailing newline on restoration also
@@ -55,7 +145,7 @@ const reopenedText = (pointer: Pointer) =>
 // It changes nothing. Until a reopening is confirmed, only R2's stamp proves it.
 // Matching bytes or a later release without that stamp prove nothing.
 export const findReopening = Effect.fnUntraced(function* (
-  kv: Pick<SyncKvStorage, "get">,
+  kv: ReadStore,
   pilot: Pilot,
   restored: Pointer,
 ) {

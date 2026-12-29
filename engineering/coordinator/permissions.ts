@@ -199,3 +199,127 @@ export function grant(
     ? { principal, delegation }
     : undefined;
 }
+
+// Facts required by retained decisions. A rollback proof identifies a
+// historical verifier, not an approver under the rollback policy.
+type Actor = typeof Principal.Type;
+export type RequiredGrant = {
+  readonly principal: Actor;
+  readonly target: typeof Target.Type;
+} & (
+  | { action: "Request"; delegation: typeof Delegation.Type | undefined }
+  | {
+      action: "Rollback";
+      replacing?: { actor: Actor; reserved: typeof Target.Type };
+    }
+  | { action: "Approve" | "Start" | "Observe" | "Cancel" }
+);
+const sameTarget = Schema.toEquivalence(Target);
+const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
+
+// Only an identical rules version can corroborate an actual grant.
+// Expiries are checked at the earliest feasible use, never at read time.
+export function possibleGrant(
+  rules: typeof Rules.Type,
+  required: RequiredGrant,
+  from: number,
+  through: number,
+) {
+  const { principal, target, action } = required;
+  let at = from;
+  if (action === "Rollback" && required.replacing) {
+    const { actor, reserved } = required.replacing;
+    const nomination = rules.rollbackRecovery;
+    if (
+      !nomination ||
+      nomination.successor !== principal ||
+      !sameTarget(nomination.target, target)
+    )
+      return false;
+    // A prior executor can become ineligible under unchanged rules by
+    // expiring. A later retry by the same successor needs a fresh grant.
+    if (grant(rules, actor, "Rollback", reserved, at)) {
+      const row = rules.expiries.find((entry) => entry.principal === actor);
+      if (!row || row.expires > through) return false;
+      at = row.expires;
+    }
+    if (at >= nomination.expires) return false;
+  }
+  const allowed = grant(rules, principal, action, target, at);
+  return (
+    !!allowed &&
+    sameDelegation(
+      allowed.delegation,
+      action === "Request" ? required.delegation : undefined,
+    )
+  );
+}
+
+export type GrantFact = {
+  readonly required: RequiredGrant;
+  readonly from: number;
+  readonly through: number;
+};
+
+// Replaced rules are unavailable. Compare only the fixed assignments
+// and expiry ordering implied by decisions under one version.
+export function compatibleGrants(facts: readonly GrantFact[]) {
+  const members = new Set<Actor>();
+  const admins = new Map<Actor, number>();
+  const verifiers = new Set<Actor>();
+  const nominations = new Map<
+    typeof DelegationId.Type,
+    typeof Delegation.Type
+  >();
+  let runner: Actor | undefined;
+  let observer: Actor | undefined;
+  let takeover:
+    | { target: typeof Target.Type; original: Actor; through: number }
+    | undefined;
+  for (const { required, from, through } of facts) {
+    const { principal } = required;
+    if (required.action === "Start") {
+      if (runner && runner !== principal) return false;
+      runner = principal;
+      continue;
+    }
+    if (required.action === "Observe") {
+      if (observer && observer !== principal) return false;
+      observer = principal;
+      continue;
+    }
+    members.add(principal);
+    if (required.action === "Approve") {
+      verifiers.add(principal);
+      continue;
+    }
+    let admin = principal;
+    if (required.action === "Request" && required.delegation) {
+      const { delegation } = required;
+      const prior = nominations.get(delegation.id);
+      if (prior && !sameDelegation(prior, delegation)) return false;
+      nominations.set(delegation.id, delegation);
+      admin = delegation.delegator;
+      members.add(admin);
+    }
+    admins.set(admin, Math.max(admins.get(admin) ?? 0, from));
+    if (required.action === "Rollback" && required.replacing) {
+      if (takeover && !sameTarget(takeover.target, required.target))
+        return false;
+      takeover ??= {
+        target: required.target,
+        original: required.replacing.actor,
+        through,
+      };
+    }
+  }
+  // ResumeRollback requires the original Admin to be ineligible. A grant
+  // cannot become active again until the rules change.
+  if (takeover && (admins.get(takeover.original) ?? -1) >= takeover.through)
+    return false;
+  return (
+    (!runner || (runner !== observer && !members.has(runner))) &&
+    (!observer || !members.has(observer)) &&
+    ![...verifiers].some((actor) => admins.has(actor))
+  );
+}

@@ -9,22 +9,34 @@ import {
 import { encodeFence, State } from "../../src/release/index.ts";
 import {
   activate,
+  deliverAfterActivate,
+  publish,
   attempts,
   backup,
   covered,
   decodeRecord,
   drill,
   execution,
+  inspect,
   parties,
   pause,
   reopening,
+  requester,
   restore,
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
+import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { Environment } from "./environment.ts";
 import { approvalKey } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
+import {
+  Authority,
+  JournalEntry,
+  RollbackRecoveryReceipt,
+  rollbackRecoveryKey,
+} from "./journal.ts";
 import type { CoordinatorRuntime } from "./runtime.ts";
 import {
   agent,
@@ -88,6 +100,12 @@ test(
         );
         const failed = yield* interrupt(covered);
         expect(execution(failed.after, failed.pin)).toBeUndefined();
+        yield* site.pinReceipt(restore);
+        // The expiry fault rewrote retained authorities under their original
+        // stamps. Inspection must refuse these contradictory decisions.
+        const damaged = yield* site.readReceipt(operator, closing.pin);
+        expect(damaged.status).toBe(409);
+        expect(yield* Effect.promise(() => damaged.text())).toBe("");
 
         // The first order finishes. Each write keeps the approval it used.
         expect(yield* site.run(restore, reopened)).toBe(closing.pin);
@@ -183,17 +201,6 @@ const interruptReopening = Effect.fnUntraced(function* (
   expect(reopening(after)).toBeUndefined();
   return { pin, admitted, fence, after };
 });
-const publish = Effect.fnUntraced(function* (
-  site: Site,
-  host: CoordinatorRuntime,
-) {
-  const store = yield* host.bucket;
-  const next = yield* Schema.encodeEffect(
-    Schema.fromJsonString(Schema.Unknown),
-  )(site.state);
-  yield* Effect.promise(() => store.put("release", next));
-  yield* site.switchPilot(site.earlier, site.applied);
-});
 test.each(["same order", "backup order"])(
   "a lost R2 confirmation keeps its original approval: %s",
   (next) =>
@@ -255,6 +262,48 @@ test.each(["same approval", "backup order"])(
             : admitted,
         );
         expect(attempts(settled)).toBeUndefined();
+        // Inspect through the original order even if the backup reopened R2.
+        yield* site.pinReceipt(restorePaused);
+        const beforeRead = yield* snapshot;
+        const read = yield* site.readReceipt(operator, pin);
+        expect(read.status).toBe(200);
+        const winner = yield* decodeRecord(reopening(settled));
+        expect(yield* Effect.promise<unknown>(() => read.json())).toEqual({
+          order: pin,
+          approvedAt: (yield* decodeRecord(admitted)).approvedAt,
+          receipt: settled.storage["handover:receipt:" + restorePaused.epoch],
+          reopening: {
+            _tag: "Confirmed",
+            stamp: order + ":" + winner.approvedAt,
+          },
+        });
+        expect(yield* snapshot).toEqual(beforeRead);
+        // Renewing the winning order replaces its approval. Only the exact
+        // SQLite execution can still corroborate the old decision.
+        expect(
+          (yield* approve(order, backedUp ? backup : approver)).status,
+        ).toBe(200);
+        const renewed = yield* snapshot;
+        const latest = yield* decodeRecord(
+          renewed.storage[approvalKey(OrderDigest.make(order))],
+        );
+        expect(latest.approvedAt).toBeGreaterThan(winner.approvedAt);
+        const checked = yield* site.readReceipt(operator, pin);
+        expect(checked.status).toBe(backedUp ? 409 : 200);
+        expect(yield* Effect.promise<unknown>(() => checked.json())).toEqual({
+          order: pin,
+          approvedAt: (yield* decodeRecord(admitted)).approvedAt,
+          receipt: settled.storage["handover:receipt:" + restorePaused.epoch],
+          ...(backedUp
+            ? { reopeningEvidence: "unverified" }
+            : {
+                reopening: {
+                  _tag: "Confirmed",
+                  stamp: order + ":" + winner.approvedAt,
+                },
+              }),
+        });
+        expect(yield* snapshot).toEqual(renewed);
       }),
     ),
   30_000,
@@ -360,6 +409,29 @@ test.each(["lose-reopening", "late-reopening"])(
         });
         const reopened = { epoch: 3, writer: "pilot", pointer: first };
         const written = yield* readRelease;
+        // The second order tried the write too. Reading through the first
+        // order must not confirm either one, even with a stamp visible in R2.
+        yield* site.pinReceipt(restorePaused);
+        yield* host.restart;
+        const beforeRead = yield* snapshot;
+        const read = yield* site.readReceipt(operator, pin);
+        expect(read.status).toBe(200);
+        const firstAttempt = yield* decodeRecord(admitted);
+        const secondAttempt = yield* decodeRecord(newest);
+        expect(yield* Effect.promise<unknown>(() => read.json())).toEqual({
+          order: pin,
+          approvedAt: firstAttempt.approvedAt,
+          receipt: uncertain.storage["handover:receipt:" + restorePaused.epoch],
+          reopening: {
+            _tag: "Unconfirmed",
+            fence: fence.version,
+            stamps: [
+              pin + ":" + firstAttempt.approvedAt,
+              other + ":" + secondAttempt.approvedAt,
+            ],
+          },
+        });
+        expect(yield* snapshot).toEqual(beforeRead);
         expect(yield* site.run(restorePaused, reopened)).toBe(pin);
         expect(reopening(yield* snapshot)).toEqual(
           outcome === "late-reopening" ? admitted : newest,
@@ -370,48 +442,304 @@ test.each(["lose-reopening", "late-reopening"])(
   30_000,
 );
 
+const changedProofs = Effect.fnUntraced(function* (
+  storage: Record<string, unknown>,
+  target: typeof Target.Type,
+) {
+  const key = "admit:" + target.operation;
+  const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(storage[key]);
+  const { input } = entry;
+  const { action } = input;
+  if (
+    (action._tag !== "Request" && action._tag !== "Rollback") ||
+    !action.proof
+  )
+    return yield* Effect.die("Missing signed artifact proof");
+  const proof = action.proof;
+  const other = "3".repeat(64);
+  const patches =
+    action._tag === "Request"
+      ? [{ generation: input.generation + 1 }, { promotionId: other }]
+      : [
+          { generation: input.generation },
+          { generation: input.generation - 1 },
+          { promotionId: "not-a-digest" },
+        ];
+  return [...patches, { release: other }, { id: other }].map((change) => ({
+    [key]: {
+      ...entry,
+      input: {
+        ...input,
+        action: { ...action, proof: { ...proof, ...change } },
+      },
+    },
+  }));
+});
+
+test(
+  "pending and acknowledged rollback after refresh need a feasible dispatch under the same rules",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const report = Effect.gen(function* () {
+          const observedAt = yield* Clock.currentTimeMillis;
+          yield* site.put(scope + "/observation", {
+            observer,
+            target: live,
+            observedAt,
+            healthy: false,
+          });
+          return observedAt;
+        });
+        yield* report;
+        yield* send(observer, "Observe", live);
+        const { plan } = site.applied;
+        if (!plan.evidence)
+          return yield* Effect.die("Missing imported evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...site.applied,
+          operation: "recover",
+          generation: live.generation,
+          plan: { ...plan, id: plan.evidence },
+        });
+        const pending = yield* Schema.decodeEffect(Target)({
+          ...rollback,
+          generation: rollback.generation + 1,
+        });
+        yield* send(requester, "Rollback", rollback);
+        const { post } = site.candidate;
+        yield* site.configure({ ...site.staffed, revoked: [requester] });
+        const observedAt = yield* report;
+        expect(
+          (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
+        expect(
+          (yield* post(
+            requester,
+            { action: "Deliver", target: rollback },
+            scope,
+            "3",
+          )).status,
+        ).toBe(403);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const appliedAt = yield* Clock.currentTimeMillis;
+        for (const change of [{ pending }, { applied: pending, appliedAt }]) {
+          yield* inspect(site, active, { ...storage, ...change }, 409);
+        }
+        // A subsequent replacement leaves room for a different version
+        // at dispatch. The reader cannot infer the grants in that gap.
+        yield* site.configure({ ...site.staffed, revoked: [requester] });
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a failed observation stays readable through rollback and Restore",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { active, live, send } = yield* deliverAfterActivate(site, host);
+        const { applied, put } = site;
+        yield* put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: false,
+        });
+        yield* send(observer, "Observe", live);
+        if (!applied.plan.evidence)
+          return yield* Effect.die("Missing imported evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...applied,
+          operation: "recover",
+          generation: live.generation,
+          plan: { ...applied.plan, id: applied.plan.evidence },
+        });
+        yield* send(operator, "Rollback", rollback);
+        const waiting = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...waiting,
+          ["admit:" + rollback.operation]: undefined,
+        });
+        const invalid = yield* site.readReceipt(operator, active);
+        expect(invalid.status).toBe(409);
+        expect(yield* Effect.promise(() => invalid.text())).toBe("");
+        yield* site.loadSnapshot(waiting);
+        const restored = yield* Schema.decodeEffect(Target)({
+          ...rollback,
+          generation: live.generation + 1,
+        });
+        yield* site.configure({
+          ...site.staffed,
+          revoked: [operator],
+          rollbackRecovery: {
+            target: restored,
+            successor: requester,
+            expires: (yield* Clock.currentTimeMillis) + 60_000,
+          },
+        });
+        expect(
+          (yield* site.candidate.recovery(
+            requester,
+            "ResumeRollback",
+            restored,
+            "3",
+          )).status,
+        ).toBe(200);
+        yield* site.configure(site.staffed);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        const recoveryKey = rollbackRecoveryKey(restored);
+        const recovery = yield* Schema.decodeUnknownEffect(
+          RollbackRecoveryReceipt,
+        )(storage[recoveryKey]);
+        const acknowledged = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          storage["appliedAt"],
+        );
+        // A takeover can be recorded before dispatch. A late refresh
+        // does not invalidate a successor's freshly authorised retry.
+        const observedAt = yield* Clock.currentTimeMillis;
+        expect(observedAt).toBeGreaterThan(recovery.recordedAt);
+        const observed = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          waiting["Observe:" + live.operation],
+        );
+        // A refresh under the displaced policy has to precede the
+        // takeover. A refresh under the takeover policy can follow it.
+        for (const [authority, status] of [
+          [observed.authority, 409],
+          [recovery.authority, 200],
+        ] as const) {
+          yield* inspect(
+            site,
+            active,
+            {
+              ...waiting,
+              pending: restored,
+              [recoveryKey]: recovery,
+              ["refresh:" + live.operation]: {
+                target: live,
+                observer,
+                healthy: false,
+                observedAt,
+                authority,
+              },
+            },
+            status,
+          );
+        }
+        // A refresh after the nomination was removed cannot be
+        // followed by a dispatch under those same replacement rules.
+        const current = (yield* site.snapshot).control.find(
+          ({ key }) => key === scope + "/rules",
+        );
+        if (!current) return yield* Effect.die("Missing current policy");
+        const refreshed = {
+          ...waiting,
+          [recoveryKey]: recovery,
+          ["refresh:" + live.operation]: {
+            target: live,
+            observer,
+            healthy: false,
+            observedAt,
+            authority: {
+              ...recovery.authority,
+              policyVersion: current.version,
+            },
+          },
+        };
+        yield* site.loadSnapshot(refreshed);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        yield* site.loadSnapshot({ ...refreshed, pending: restored });
+        const blocked = yield* site.readReceipt(operator, active);
+        expect(blocked.status).toBe(409);
+        expect(yield* Effect.promise(() => blocked.text())).toBe("");
+        for (const patch of [
+          // The same version cannot still admit the original Admin
+          // after the successor took over.
+          {
+            ["recovery:reconcile:" + restored.operation]: {
+              target: restored,
+              operator,
+              acknowledgedAt: acknowledged,
+              authority: recovery.authority,
+            },
+          },
+          { [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 } },
+          { ["admit:" + restored.operation]: undefined },
+          ...(yield* changedProofs(storage, restored)),
+        ]) {
+          yield* site.loadSnapshot({ ...storage, ...patch });
+          const denied = yield* site.readReceipt(operator, active);
+          expect(denied.status).toBe(409);
+          expect(yield* Effect.promise(() => denied.text())).toBe("");
+        }
+        yield* site.loadSnapshot(storage);
+        yield* put(scope + "/observation", {
+          observer,
+          target: restored,
+          observedAt: yield* Clock.currentTimeMillis,
+          healthy: true,
+        });
+        yield* send(observer, "Observe", restored);
+        const order = yield* site.run(
+          restore,
+          {
+            epoch: 4,
+            writer: "pilot",
+            pointer: {
+              generation: restored.generation,
+              current: restored.plan.release,
+              currentEvidence: restored.plan.evidence,
+              previous: null,
+            },
+          },
+          parties,
+          restored,
+        );
+        yield* site.pinReceipt(restore, restored);
+        expect((yield* site.readReceipt(operator, order)).status).toBe(200);
+        const saved = (yield* site.snapshot).storage;
+        for (const patch of yield* changedProofs(saved, restored)) {
+          yield* site.loadSnapshot({ ...saved, ...patch });
+          const denied = yield* site.readReceipt(operator, order);
+          expect(denied.status).toBe(409);
+          expect(yield* Effect.promise(() => denied.text())).toBe("");
+        }
+      }),
+    ),
+  30_000,
+);
+
 test.each(["original", "replaced"])(
   "a newer coordinator release interrupted before its Restore write returns to the pilot: %s fence",
   (held) =>
     drill((site, host) =>
       Effect.gen(function* () {
-        const { applied, approve, candidate, readRelease, run } = site;
-        const { snapshot, stage, state, submit } = site;
+        const {
+          approve,
+          candidate,
+          readRelease,
+          snapshot,
+          stage,
+          state,
+          submit,
+        } = site;
         const { post, put, target } = candidate;
-        yield* publish(site, host);
-        const start = {
-          _tag: "Import",
-          scope,
-          original: state,
-          expected: state,
-        };
-        const at = (epoch: number, writer: string) => ({
-          epoch,
-          writer,
-          pointer: state,
-        });
-        yield* run(start, at(1, "pilot"), parties, applied);
-        yield* run(pause, at(2, "paused"), parties, applied);
-        yield* run(activate, at(3, "coordinator"), parties, applied);
-        const fence = yield* readRelease;
-
-        const live = yield* Schema.decodeEffect(Target)({
-          ...target,
-          generation: target.generation + 1,
-        });
-        const send = Effect.fnUntraced(function* (
-          who: string,
-          action: string,
-          subject: typeof Target.Type = target,
-        ) {
-          const body = { action, target: subject };
-          const response = yield* post(who, body, scope, "3");
-          expect(response.status).toBe(200);
-        });
-        yield* send(agent, "Request");
-        yield* send(approver, "Approve");
-        yield* send(runner, "Start");
-        yield* send(runner, "Deliver");
+        const { active, live, send, fence } = yield* deliverAfterActivate(
+          site,
+          host,
+        );
+        const waiting = (yield* snapshot).storage;
         yield* put(scope + "/observation", {
           observer,
           target: live,
@@ -419,6 +747,76 @@ test.each(["original", "replaced"])(
           healthy: true,
         });
         yield* send(observer, "Observe", live);
+        const settled = (yield* snapshot).storage;
+        const key = "Observe:" + live.operation;
+        const refreshKey = "refresh:" + live.operation;
+        const observed = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          settled[key],
+        );
+        const { input, authority, receipt: outcome } = observed;
+        const { action } = input;
+        if (
+          !authority ||
+          action._tag !== "Observe" ||
+          action.observedAt === undefined
+        )
+          return yield* Effect.die("Missing signed Observe");
+        const idle = yield* Schema.decodeUnknownEffect(
+          Environment.definition.state.cases.idle,
+        )(settled["state"]);
+        const start = "Start:" + live.operation;
+        const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          settled[start],
+        );
+        const activation = yield* decodeRecord(
+          settled["handover:execution:" + active],
+        );
+        const failed = {
+          ...observed,
+          input: { ...input, action: { ...action, healthy: false } },
+          receipt: { ...outcome, result: "failed" },
+        };
+        for (const patch of [
+          { [key]: undefined },
+          { [key]: failed },
+          ...(yield* changedProofs(settled, live)),
+          { [start]: undefined },
+          {
+            [start]: {
+              ...entry,
+              authority: { ...entry.authority, expires: activation.approvedAt },
+            },
+          },
+          { state: waiting["state"] },
+          { state: { ...idle, previous: undefined } },
+          { state: { ...idle, failed: true } },
+          ...[runner, agent, approver, operator].map((actor) => ({
+            [key]: { ...observed, input: { ...input, actor } },
+          })),
+        ]) {
+          yield* site.loadSnapshot({ ...settled, ...patch });
+          const refused = yield* site.readReceipt(operator, active);
+          expect(refused.status).toBe(409);
+          expect(yield* Effect.promise(() => refused.text())).toBe("");
+        }
+        yield* site.loadSnapshot(settled);
+        const observedAt = yield* Clock.currentTimeMillis;
+        yield* put(scope + "/observation", {
+          observer,
+          target: live,
+          observedAt,
+          healthy: true,
+        });
+        expect(
+          (yield* post(
+            observer,
+            { target: live, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const store = yield* host.bucket;
         yield* site.stageBundle(target.plan.release, candidate.html);
         yield* Effect.promise(() =>
@@ -434,9 +832,87 @@ test.each(["original", "replaced"])(
         yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
         const { provider, storage } = yield* snapshot;
         expect(storage["handover:fence"]).toMatchObject({ epoch: 4 });
-        const receipt = yield* Schema.decodeUnknownEffect(
-          Schema.Struct({ fence: Schema.Struct({ pointer: State }) }),
-        )(storage["handover:receipt:" + restore.epoch]);
+        yield* site.pinReceipt(restore, live);
+        const read = yield* site.readReceipt(operator, pin);
+        expect(read.status).toBe(200);
+        const answer = yield* Effect.promise<unknown>(() => read.json());
+        expect(answer).toMatchObject({
+          receipt: storage["handover:receipt:" + restore.epoch],
+        });
+        // Restoring an advanced target requires an acknowledgement and
+        // a healthy observation during coordinator ownership. An approval
+        // that ended before either event cannot have admitted Restore.
+        const since = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          storage["appliedAt"],
+        );
+        const admission = yield* decodeRecord(
+          storage["handover:execution:" + pin],
+        );
+        const expired = {
+          ...admission,
+          approvedAt: since - 1,
+          authority: { ...admission.authority, expires: since },
+        };
+        const refresh = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            ...Report.fields,
+            authority: Authority,
+          }),
+        )(storage[refreshKey]);
+        for (const patch of [
+          { appliedAt: undefined },
+          { appliedAt: since + 60_000 },
+          { appliedAt: 0 },
+          { [key]: undefined },
+          {
+            [key]: {
+              ...observed,
+              input: { ...input, action: { ...action, observedAt: since - 1 } },
+            },
+          },
+          {
+            [key]: {
+              ...observed,
+              authority: { ...authority, expires: action.observedAt },
+            },
+          },
+          {
+            [refreshKey]: {
+              ...refresh,
+              authority: { ...refresh.authority, expires: observedAt },
+            },
+          },
+          // Restore used the original policy. A later refresh could not
+          // have used a replacement and then returned to that version.
+          {
+            [refreshKey]: {
+              ...refresh,
+              authority: { ...refresh.authority, policyVersion: "changed" },
+            },
+          },
+          { [refreshKey]: { ...refresh, observer: runner } },
+          { [refreshKey]: { ...refresh, observedAt: observedAt + 60_000 } },
+          {
+            ["handover:execution:" + pin]: expired,
+            ["handover:approval:" + pin]: expired,
+            "handover:reopening-attempts": undefined,
+          },
+        ]) {
+          yield* site.loadSnapshot({ ...storage, ...patch });
+          const initial = yield* snapshot;
+          const refused = yield* site.readReceipt(operator, pin);
+          expect(refused.status).toBe(409);
+          expect(yield* Effect.promise(() => refused.text())).toBe("");
+          expect(yield* snapshot).toEqual(initial);
+        }
+        yield* site.loadSnapshot(storage);
+        const { receipt } = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            receipt: Schema.Struct({
+              fence: Schema.Struct({ pointer: State }),
+            }),
+          }),
+        )(answer);
         const { pointer } = receipt.fence;
         expect(pointer).toMatchObject({
           generation: live.generation,

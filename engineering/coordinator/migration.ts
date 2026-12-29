@@ -3,17 +3,22 @@ import type {
   R2Bucket,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
-import { Effect, Option, Schema, Stream } from "effect";
+import { Clock, Effect, Option, Schema, Stream } from "effect";
 
+import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
-import { deny } from "./authority.ts";
+import { deny, journalChronology, policyUse, unobserved } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Scope, Generation, ReleaseId } from "./environment.ts";
+import { Generation, inFlight, ReleaseId, Scope } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
+  committedApprovals,
   executedBy,
   recordExecution,
+  orderedPolicies,
+  decisionUse,
+  type Decision,
 } from "./handover-approval.ts";
 import {
   currentHandover,
@@ -23,9 +28,16 @@ import {
   HandoverInstruction,
   permits,
   savedHandover,
+  transitionReceipts,
 } from "./handover.ts";
+import { inspectJournal, reconcileKey } from "./journal.ts";
 import { verifyPilot } from "./proof.ts";
-import { confirmReopening, findReopening, reopenPilot } from "./reopening.ts";
+import {
+  confirmReopening,
+  findReopening,
+  reopenPilot,
+  reopeningRecord,
+} from "./reopening.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -51,7 +63,7 @@ const sameSource = Schema.toEquivalence(Source);
 const decodeSource = Schema.decodeUnknownOption(Source, {
   onExcessProperty: "error",
 });
-const readSource = (kv: SyncKvStorage) =>
+const readSource = (kv: Pick<SyncKvStorage, "get">) =>
   Option.getOrUndefined(decodeSource(kv.get(backup)));
 const marker = (source: typeof Source.Type) =>
   encodeFence(source.version, source.instruction.original).pipe(
@@ -126,6 +138,15 @@ export const checkWriter = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
 });
 
+function matchesTarget(pointer: typeof State.Type, target: typeof Target.Type) {
+  return (
+    pointer.current !== null &&
+    Generation.make(pointer.generation) === target.generation &&
+    ReleaseId.make(pointer.current) === target.plan.release &&
+    pointer.currentEvidence === target.plan.evidence
+  );
+}
+
 const verifiedSource = Effect.fnUntraced(function* (
   kv: Pick<SyncKvStorage, "get">,
   store: R2Bucket,
@@ -138,10 +159,7 @@ const verifiedSource = Effect.fnUntraced(function* (
     currentHandover(kv) !== null ||
     kv.get("state") !== undefined ||
     !samePointer(original, instruction.expected) ||
-    original.current === null ||
-    target.generation !== Generation.make(original.generation) ||
-    target.plan.release !== ReleaseId.make(original.current) ||
-    target.plan.evidence !== original.currentEvidence ||
+    !matchesTarget(original, target) ||
     pilot.text !== (yield* encodePointer(original))
   )
     return yield* Effect.fail(conflict());
@@ -156,18 +174,10 @@ const verifiedSource = Effect.fnUntraced(function* (
   return source;
 });
 
-export const importStatus = Effect.fnUntraced(function* (
-  ctx: Pick<DurableObjectState, "id"> & {
-    readonly storage: { readonly kv: Pick<SyncKvStorage, "get"> };
-  },
-  bindings: TrustedBindings,
-  request: Request,
-) {
-  const {
-    order: { instruction, target },
-    recheck,
-  } = yield* checkedOrder(ctx, bindings, request, "operator");
-  if (instruction._tag !== "Import") return conflict();
+type ReadHost = Pick<DurableObjectState, "id"> & {
+  readonly storage: { readonly kv: Pick<SyncKvStorage, "get" | "list"> };
+};
+const requireEmptyBody = Effect.fnUntraced(function* (request: Request) {
   const { body } = request;
   if (body !== null) {
     // Workerd can expose an empty POST as a stream. Read at most one data
@@ -181,8 +191,251 @@ export const importStatus = Effect.fnUntraced(function* (
       Effect.timeout("1 second"),
       Effect.mapError(() => deny(400)),
     );
-    if (Option.isSome(first)) return deny(400);
+    if (Option.isSome(first)) return yield* Effect.fail(deny(400));
   }
+});
+
+const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+
+function matchesImport(
+  source: typeof Source.Type,
+  imports: NonNullable<ReturnType<typeof committedApprovals>>["imports"],
+  applied: typeof Target.Type,
+  pending: typeof Target.Type | undefined,
+) {
+  // confirmed() and dispatch both require a create-only manifest for
+  // this scope and generation. Operation labels alone are not unique
+  // across pilot stagings and the coordinator's own journal.
+  const manifests = new Map([[applied.generation, applied]]);
+  const agrees = (target: typeof Target.Type) => {
+    const prior = manifests.get(target.generation);
+    if (prior) return exact(prior, target);
+    manifests.set(target.generation, target);
+    return true;
+  };
+  if (!agrees(source.target) || (pending !== undefined && !agrees(pending)))
+    return;
+  // Every staging needed confirmed() before Pause. advance() cannot
+  // rewind desired.json, and a pilot release always increments generation.
+  const original = source.instruction.original;
+  const pointers = new Map([[original.generation, original]]);
+  let found = false;
+  for (const step of imports) {
+    const { instruction, target } = step.approval.order;
+    if (instruction._tag !== "Import") return;
+    const pointer = instruction.original;
+    const prior = pointers.get(pointer.generation);
+    if (
+      pointer.generation > original.generation ||
+      (prior && !samePointer(prior, pointer)) ||
+      !samePointer(pointer, instruction.expected) ||
+      !matchesTarget(pointer, target) ||
+      !agrees(target)
+    )
+      return;
+    pointers.set(pointer.generation, pointer);
+    if (
+      sameInstruction(instruction, source.instruction) &&
+      exact(target, source.target)
+    )
+      found = true;
+  }
+  return found || !imports.length ? [...pointers.values()] : undefined;
+}
+
+// Pause clears the acknowledgement time. A later applied generation
+// requires an acknowledgement after Activate. Observe settles that switch
+// atomically, even when a later operation has already been reserved.
+function switchTimes(
+  kv: Pick<SyncKvStorage, "get" | "list">,
+  original: typeof Target.Type,
+  history: NonNullable<ReturnType<typeof transitionReceipts>>,
+  stages: Iterable<typeof State.Type>,
+  now: number,
+) {
+  const { state, applied, pending, instruction } = history;
+  const since = kv.get("appliedAt");
+  if (
+    applied.scope !== original.scope ||
+    applied.generation < original.generation
+  )
+    return undefined;
+  const acknowledged =
+    inFlight(state) && state.generation === applied.generation;
+  if (
+    state._tag !== "idle" &&
+    !acknowledged &&
+    kv.get(reconcileKey(state)) !== undefined
+  )
+    return undefined;
+  if (applied.generation === original.generation) {
+    if (
+      since !== undefined ||
+      !exact(applied, original) ||
+      kv.get(reconcileKey(applied)) !== undefined ||
+      !unobserved(kv, applied)
+    )
+      return;
+  } else if (!Schema.is(Schema.Natural)(since) || since > now) return;
+  const chronology = journalChronology(
+    kv,
+    instruction.original,
+    state,
+    applied,
+    since,
+    now,
+  );
+  const journal = inspectJournal(
+    kv,
+    instruction.original,
+    original,
+    state,
+    applied,
+    stages,
+    chronology.record,
+  );
+  if (
+    !journal ||
+    (journal.count > 0 &&
+      !history.receipts.some((step) => step.instruction._tag === "Activate"))
+  )
+    return;
+  return chronology.finish(acknowledged, pending !== undefined);
+}
+
+// A private inspection uses a separate CONTROL key. Supplying an old order
+// here cannot make it available to the approval or execution handlers.
+export const handoverReceipt = Effect.fnUntraced(function* (
+  ctx: ReadHost,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const checked = yield* checkedOrder(ctx, bindings, request, "reader");
+  yield* requireEmptyBody(request);
+  const {
+    order: { instruction },
+    digest,
+    recheck,
+    scope,
+  } = checked;
+  if (!Schema.is(ProductionEnvironment)(scope)) return deny();
+  if (instruction._tag === "Import") return conflict();
+  const { kv } = ctx.storage;
+  const now = yield* Clock.currentTimeMillis;
+  const saved = committedApprovals(kv, checked, now);
+  const history = transitionReceipts(kv, scope);
+  if (!saved || !history || history.receipts.length !== saved.transitions.size)
+    return conflict();
+  const { execution, transitions, imports } = saved;
+  const { receipts, applied } = history;
+  // Approvals can be obtained early. Only their use must follow phase order.
+  // All Import stagings preceded Pause, with a matching staging last.
+  let earliest = Math.max(
+    0,
+    ...imports.map((entry) => entry.approval.approvedAt),
+  );
+  const source = readSource(kv);
+  if (!source || !sameInstruction(source.instruction, history.instruction))
+    return conflict();
+  const staging = matchesImport(source, imports, applied, history.pending);
+  if (!staging) return conflict();
+  // Static origins compare generations, while some providers additionally
+  // reserve the pilot operation label. Do not certify an ambiguous switch.
+  if (
+    applied.generation !== source.target.generation &&
+    (applied.operation === source.target.operation ||
+      imports.some(
+        ({ approval }) => approval.order.target.operation === applied.operation,
+      ))
+  )
+    return conflict();
+  const times = switchTimes(kv, source.target, history, staging, now);
+  if (!times) return conflict();
+  const gates: Decision[] = [];
+  for (const step of receipts) {
+    // Restore captures the last applied target. Earlier transitions used
+    // the staged pilot target, even if the coordinator has since advanced.
+    const expected =
+      step.instruction._tag === "Restore" ? applied : source.target;
+    const window = transitions.get(step.instruction._tag);
+    if (!window) return conflict();
+    gates.push(window);
+    const admission = window.approval;
+    earliest = Math.max(
+      earliest,
+      admission.approvedAt,
+      step.instruction._tag === "Restore" ? times.restoreAfter : 0,
+    );
+    if (
+      earliest > window.through ||
+      !sameInstruction(step.instruction, admission.order.instruction) ||
+      !exact(expected, admission.order.target) ||
+      !matchesTarget(step.fence.pointer, admission.order.target)
+    )
+      return conflict();
+  }
+  const receipt = receipts.find((step) =>
+    sameInstruction(step.instruction, instruction),
+  );
+  if (!receipt) return conflict();
+  const { record: result, decisions } = yield* reopeningRecord(
+    kv,
+    transitions.get("Restore")?.approval,
+    source.version,
+    now,
+    earliest,
+  );
+  const restore = transitions.get("Restore");
+  const prefix = gates.filter((step) => step !== restore).map(decisionUse);
+  const suffix = [
+    ...(restore ? [decisionUse(restore)] : []),
+    ...decisions.map(decisionUse),
+    policyUse(checked.session.authority, now),
+  ];
+  if (
+    !orderedPolicies(
+      { prefix, windows: times.windows, suffix },
+      imports,
+      [...gates, ...decisions],
+      checked.session,
+    )
+  )
+    return conflict();
+  const superseded = result?._tag === "Superseded";
+  const reopening =
+    !superseded && instruction._tag === "Restore" ? result : undefined;
+  yield* recheck;
+  // A pre-approval staging is indistinguishable from a missing execution.
+  // Keep the independently checked later receipt available without claiming
+  // a complete history.
+  const unverified = imports.length === 0;
+  return Response.json(
+    {
+      order: digest,
+      approvedAt: execution.approvedAt,
+      receipt,
+      reopening,
+      ...(unverified ? { importExecution: "unverified" } : {}),
+      ...(superseded ? { reopeningEvidence: "unverified" } : {}),
+    },
+    {
+      status: unverified || superseded ? 409 : 200,
+      headers: { "Cache-Control": "no-store" },
+    },
+  );
+});
+
+export const importStatus = Effect.fnUntraced(function* (
+  ctx: ReadHost,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const {
+    order: { instruction, target },
+    recheck,
+  } = yield* checkedOrder(ctx, bindings, request, "operator");
+  if (instruction._tag !== "Import") return conflict();
+  yield* requireEmptyBody(request);
   const { kv } = ctx.storage;
   const pilot = yield* readPilot(bindings.STORE);
   if (!(yield* confirmed(bindings, target))) return conflict();

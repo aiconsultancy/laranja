@@ -23,6 +23,7 @@ import { rollbackRecovery, started } from "./journal.ts";
 import {
   checkWriter,
   hasImport,
+  handoverReceipt,
   importStatus,
   migrate,
   type TrustedBindings,
@@ -245,6 +246,8 @@ const run = Effect.fnUntraced(function* (
   if (path === "/_handover") return yield* migrate(ctx, bindings, request);
   if (path === "/_handover-approval")
     return yield* approveOrder(ctx, bindings, request);
+  if (path === "/_handover-receipt")
+    return yield* handoverReceipt(ctx, bindings, request);
   if (path === "/_import-status")
     return yield* importStatus(ctx, bindings, request);
   const body = yield* Effect.tryPromise({

@@ -203,6 +203,7 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
                 "/_recovery",
                 "/_handover",
                 "/_handover-approval",
+                "/_handover-receipt",
                 "/_platform",
                 "/_observation",
                 "/other",

@@ -14,7 +14,11 @@ import { history } from "./static-fixture.ts";
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 export const parties = { requester: operator, approver };
 
-type HandoverPath = "/_handover" | "/_handover-approval" | "/_import-status";
+type HandoverPath =
+  | "/_handover"
+  | "/_handover-approval"
+  | "/_import-status"
+  | "/_handover-receipt";
 
 // A pilot that serves generation 16, with generation 17 archived and ready,
 // plus the operator and approver calls that a handover needs.
@@ -171,6 +175,8 @@ export const pilot = Effect.fnUntraced(function* (
     submit: (who: string, ...pins: string[]) => call("/_handover", who, pins),
     approve: (pin: string, who: string = approver) =>
       call("/_handover-approval", who, [pin]),
+    readReceipt: (who: string, pin: string, body?: string) =>
+      call("/_handover-receipt", who, [pin], body),
     readImport: (who: string, pin: string, body?: string) =>
       call("/_import-status", who, [pin], body),
   };

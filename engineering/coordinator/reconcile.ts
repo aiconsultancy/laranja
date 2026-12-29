@@ -4,12 +4,12 @@ import type {
 } from "@cloudflare/workers-types";
 import { Effect, Option, Schema } from "effect";
 
-import { Principal } from "../../src/release/index.ts";
 import { current, deny, type Session } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
 import {
-  Authority,
+  RecoveryReceipt,
+  reconcileKey,
   recoveryAttribution,
   rollbackRecovery,
   started,
@@ -17,12 +17,6 @@ import {
 import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { confirmed, execution } from "./worker.ts";
 
-const RecoveryReceipt = Schema.Struct({
-  target: Target,
-  operator: Principal,
-  acknowledgedAt: Schema.Natural,
-  authority: Authority,
-});
 const sameTarget = Schema.toEquivalence(Target);
 const strict = { onExcessProperty: "error" } as const;
 const readApplied = Schema.decodeUnknownOption(Schema.NullOr(Target), strict);
@@ -89,7 +83,7 @@ export const reconcile = Effect.fnUntraced(function* (
   const ack = acknowledgement(kv, target);
   const recovery = rollbackRecovery(kv, target);
   if (!ack || recovery === null) return deny(409);
-  const key = "recovery:reconcile:" + target.operation;
+  const key = reconcileKey(target);
   const saved = kv.get(key);
   if (saved !== undefined) {
     const receipt = readReceipt(saved);

@@ -1,10 +1,17 @@
 import type { SyncKvStorage } from "@cloudflare/workers-types";
-import { Option, Schema, type SchemaAST } from "effect";
+import { DateTime, Option, Schema, type SchemaAST } from "effect";
 
-import { Principal } from "../../src/release/index.ts";
+import { Principal, type State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Change, Generation, isRollback } from "./environment.ts";
+import {
+  Change,
+  Environment,
+  Generation,
+  inFlight,
+  isRollback,
+} from "./environment.ts";
 import { Delegation, Expiry } from "./permissions.ts";
+import { proofBindings, snapshot } from "./snapshot.ts";
 
 export const Authority = Schema.Struct({
   policyVersion: Schema.NonEmptyString.pipe(Schema.brand("TrialPolicyVersion")),
@@ -42,6 +49,15 @@ const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
 const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const sameTarget = Schema.toEquivalence(Target);
 
+export const RecoveryReceipt = Schema.Struct({
+  target: Target,
+  operator: Principal,
+  acknowledgedAt: Schema.Natural,
+  authority: Authority,
+});
+export const reconcileKey = (target: typeof Target.Type) =>
+  "recovery:reconcile:" + target.operation;
+
 export const RollbackRecoveryReceipt = Schema.Struct({
   target: Target,
   original: Principal,
@@ -57,7 +73,7 @@ export const rollbackRecoveryKey = (target: typeof Target.Type) =>
   "recovery:resume-rollback:" + target.operation;
 
 export function rollbackRecovery(
-  kv: SyncKvStorage,
+  kv: Pick<SyncKvStorage, "get">,
   target: typeof Target.Type,
 ) {
   const saved = kv.get(rollbackRecoveryKey(target));
@@ -95,7 +111,10 @@ export function journalKey(
   );
 }
 
-export function executionEntry(kv: SyncKvStorage, target: typeof Target.Type) {
+export function executionEntry(
+  kv: Pick<SyncKvStorage, "get">,
+  target: typeof Target.Type,
+) {
   const action = isRollback(target.plan) ? "Rollback" : "Start";
   const record = decodeEntry(kv.get(journalKey(action, target.operation)));
   if (Option.isNone(record)) return undefined;
@@ -181,4 +200,105 @@ export function records(
     );
   }
   return rows;
+}
+
+type JournalReader = Pick<SyncKvStorage, "get" | "list">;
+const sameState = Schema.toEquivalence(Environment.definition.state);
+
+// KV order is lexical (1, 10, 11, 2). Count real slots in fixed pages,
+// then fetch by numeric position. Never iterate up to a stored count.
+function* slots(kv: JournalReader, prefix: string) {
+  let startAfter: string | undefined;
+  for (;;) {
+    let size = 0;
+    for (const [key] of kv.list({
+      prefix,
+      limit: projectionLimit,
+      ...(startAfter ? { startAfter } : {}),
+    })) {
+      startAfter = key;
+      size++;
+      yield key;
+    }
+    if (size < projectionLimit) return;
+  }
+}
+
+// Reuse the aggregate's pure prediction and reply. The receipt reader
+// supplies the same report checks used for the last applied target.
+export function inspectJournal(
+  kv: JournalReader,
+  original: typeof State.Type,
+  source: typeof Target.Type,
+  retained: typeof Environment.definition.state.Type,
+  applied: typeof Target.Type,
+  stages: Iterable<typeof State.Type>,
+  chronological: (
+    input: Change,
+    authority: typeof Authority.Type,
+    after: typeof Environment.definition.state.Type,
+  ) => boolean,
+) {
+  const count = kv.get("count");
+  if (!Schema.is(counter)(count)) return;
+  const seed = Schema.decodeOption(Environment.definition.state)(
+    snapshot(source.scope, original),
+    strict,
+  );
+  const bind = proofBindings(original, stages, retained);
+  if (!bind || Option.isNone(seed)) return;
+  let state = seed.value;
+  let served = source;
+  let position = 0;
+  // Only a cancelled reservation can repeat an admission at the same
+  // generation without violating the model. The writer never reuses a key.
+  const cancelled = new Set<Change["operation"]>();
+  const now = DateTime.makeUnsafe(0); // Decisions use recorded facts, never the replay clock.
+  for (const _ of slots(kv, "order:")) {
+    if (++position > count) return;
+    const key = kv.get("order:" + position);
+    if (
+      typeof key !== "string" ||
+      !/^(?:Start|Approve|admit|Observe|Cancel):[a-z][a-z0-9-]{0,62}$/.test(key)
+    )
+      return;
+    const row = decodeEntry(kv.get(key));
+    if (Option.isNone(row)) return;
+    const { input, authority, receipt } = row.value;
+    const { scope, operation, plan, generation, action } = input;
+    if (
+      !authority ||
+      scope !== source.scope ||
+      commandKey(input) !== key ||
+      operation !== receipt.operation ||
+      cancelled.has(operation) ||
+      ((action._tag === "Request" || action._tag === "Rollback") &&
+        !bind(action))
+    )
+      return;
+    const outcome = Environment.predict(state, input, { now, commandId: key });
+    if (
+      outcome._tag !== "Accepted" ||
+      !chronological(input, authority, outcome.state) ||
+      outcome.state.generation !== receipt.generation ||
+      Environment.definition.reply?.Change(outcome.state, outcome.events)
+        ?.result !== receipt.result
+    )
+      return;
+    if (action._tag === "Cancel") cancelled.add(operation);
+    if (action._tag === "Observe")
+      served = { scope, operation, plan, generation };
+    if (state.generation !== outcome.state.generation) cancelled.clear();
+    state = outcome.state;
+  }
+  if (position !== count || !sameState(state, retained)) return;
+  if (inFlight(state) && state.generation === applied.generation)
+    served = state;
+  if (!sameTarget(served, applied)) return;
+
+  // Every indexed row above is distinct. Equal cardinality rules out
+  // orphan commands, including a completely unindexed cancellation.
+  for (const prefix of ["admit:", "Approve:", "Start:", "Observe:", "Cancel:"])
+    for (const _ of slots(kv, prefix)) if (--position < 0) return;
+  return position === 0 ? { count } : undefined;
 }

@@ -2,9 +2,9 @@ import { Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Environment, Scope } from "./environment.ts";
-import { snapshot } from "./snapshot.ts";
-import { seed } from "./worker.ts";
+import { Environment, inFlight, Scope } from "./environment.ts";
+import { possibleSnapshot, snapshot } from "./snapshot.ts";
+import { execution, seed } from "./worker.ts";
 
 export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
   Schema.brand("TrialWriterEpoch"),
@@ -144,9 +144,148 @@ function changePhase(
   return undefined;
 }
 
+const receiptPrefix = "handover:receipt:";
+const receiptKey = (slot: "import" | typeof Epoch.Type) => receiptPrefix + slot;
 const receiptSlot = (instruction: typeof HandoverInstruction.Type) =>
-  "handover:receipt:" +
-  (instruction._tag === "Import" ? "import" : instruction.epoch);
+  receiptKey(instruction._tag === "Import" ? "import" : instruction.epoch);
+
+const sameFence = Schema.toEquivalence(Fence);
+function follows(
+  before: typeof Fence.Type,
+  { instruction, fence }: typeof Receipt.Type,
+) {
+  if (
+    instruction._tag === "Import" ||
+    instruction.scope !== before.scope ||
+    fence.scope !== before.scope ||
+    instruction.epoch !== before.epoch ||
+    fence.epoch !== before.epoch + 1 ||
+    fence.phase !== changePhase(before.phase, instruction._tag)
+  )
+    return false;
+  // Only an active coordinator could have advanced the release.
+  return (
+    samePointer(before.pointer, fence.pointer) ||
+    (before.phase === "active" &&
+      fence.pointer.generation > before.pointer.generation)
+  );
+}
+
+export interface InspectionStore {
+  get(key: string): unknown;
+  list(options: { prefix: string; limit: number }): Iterable<[string, unknown]>;
+}
+
+const sameTarget = Schema.toEquivalence(Target);
+// Inspect the exact stored variant before deciding which admission
+// checks apply. An idle record must not carry reservation fields.
+const Coordinator = Schema.Struct({
+  state: model,
+  applied: Target,
+  pending: Schema.UndefinedOr(Target),
+});
+const decodeCoordinator = Schema.decodeUnknownOption(Coordinator, {
+  onExcessProperty: "error",
+});
+
+// An active gate can have a reservation, an unacknowledged switch or a
+// failed observation. Its imported fence need not be the serving target.
+function activeState(
+  { scope, pointer }: typeof Fence.Type,
+  { state, applied, pending }: typeof Coordinator.Type,
+) {
+  if (
+    state.staticScope !== scope ||
+    (state._tag !== "idle" && state.scope !== scope) ||
+    applied.scope !== scope ||
+    applied.generation < pointer.generation
+  )
+    return false;
+
+  if (inFlight(state)) {
+    const target = execution(state);
+    if (sameTarget(target, applied)) return pending === undefined;
+    if (
+      state.generation !== applied.generation + 1 ||
+      (pending !== undefined && !sameTarget(target, pending))
+    )
+      return false;
+  } else if (pending !== undefined || state.generation !== applied.generation)
+    return false;
+
+  // A failed observation keeps the previous verified release in state.
+  return state.failed
+    ? applied.generation > pointer.generation
+    : state.live === applied.plan.release &&
+        state.liveEvidence === applied.plan.evidence;
+}
+
+// Four slots at most. Fetch a fifth to catch truncation and account for
+// every key, including gaps and orphan receipts outside the legal range.
+export function transitionReceipts(
+  kv: InspectionStore,
+  expectedScope: typeof Scope.Type,
+) {
+  const current = readFence(kv);
+  const slots = new Map(kv.list({ prefix: receiptPrefix, limit: 5 }));
+  const start = Option.getOrUndefined(
+    decodeReceipt(slots.get(receiptKey("import"))),
+  );
+  if (
+    !current ||
+    start?.instruction._tag !== "Import" ||
+    kv.get("dispatch") !== true
+  )
+    return undefined;
+  const { scope, original, expected } = start.instruction;
+  let previous = start.fence;
+  const imported = Option.getOrUndefined(decodePointer(kv.get("original")));
+  if (
+    scope !== expectedScope ||
+    !imported ||
+    !samePointer(imported, original) ||
+    previous.scope !== scope ||
+    previous.phase !== "imported" ||
+    previous.epoch !== 1 ||
+    original.current === null ||
+    !samePointer(original, expected) ||
+    !samePointer(previous.pointer, original)
+  )
+    return undefined;
+  const receipts: (typeof Receipt.Type)[] = [];
+  for (const epoch of [1, 2, 3]) {
+    const saved = slots.get(receiptKey(Epoch.make(epoch)));
+    if (saved === undefined) continue;
+    const receipt = Option.getOrUndefined(decodeReceipt(saved));
+    if (!receipt || previous.epoch !== epoch || !follows(previous, receipt))
+      return undefined;
+    receipts.push(receipt);
+    previous = receipt.fence;
+  }
+  if (slots.size !== receipts.length + 1 || !sameFence(previous, current))
+    return undefined;
+  const coordinator = Option.getOrUndefined(
+    decodeCoordinator({
+      state: kv.get("state"),
+      applied: kv.get("applied"),
+      pending: kv.get("pending"),
+    }),
+  );
+  if (
+    !coordinator ||
+    !possibleSnapshot(original, coordinator.state, coordinator.applied)
+  )
+    return undefined;
+  // A paused or restored gate freezes the coordinator. Compare even the
+  // previous release and its evidence against the saved coordinator state.
+  if (current.phase === "active") {
+    if (!activeState(current, coordinator)) return undefined;
+  } else {
+    const pointer = idlePointer(kv, scope);
+    if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
+  }
+  return { instruction: start.instruction, receipts, ...coordinator };
+}
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.
 export function savedHandover(
