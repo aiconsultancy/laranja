@@ -33,7 +33,7 @@ import { ownerLockout } from "./hold-signin-fixture.ts";
 import { identities } from "./identity-fixture.ts";
 import { executablePair, gatewayKeys } from "./lockout-runtime-fixture.ts";
 import type { Rules } from "./permissions.ts";
-import { withRuntime } from "./runtime.ts";
+import { holdFault, holdFaults, withRuntime } from "./runtime.ts";
 import {
   access,
   human,
@@ -99,6 +99,7 @@ test.each([
   "expired",
   "lost dispatch",
   "lost provider reply",
+  ...holdFaults,
   "interrupted",
   "wrong mutation",
   "permit expired",
@@ -117,13 +118,11 @@ test.each([
   "independent gateway rollback requires a separate decision on a durable hold (%s)",
   (mode) =>
     Effect.gen(function* () {
-      const keys =
-        mode === "lost provider reply"
-          ? yield* gatewayKeys
-          : yield* identities();
+      const fault = holdFault(mode);
+      const interrupted = mode === "lost provider reply" || fault !== undefined;
+      const keys = interrupted ? yield* gatewayKeys : yield* identities();
       const directory = yield* operatorDirectory;
-      const pair =
-        mode === "lost provider reply" ? yield* executablePair : standardPair;
+      const pair = interrupted ? yield* executablePair : standardPair;
       const {
         candidate,
         retained,
@@ -151,8 +150,7 @@ test.each([
       const replacement = SwitchReceipt.fields.deployment.make(
         "66666666-6666-4666-8666-666666666666",
       );
-      const lost =
-        mode === "lost provider reply" ? yield* lostRollbackReply : undefined;
+      const lost = interrupted ? yield* lostRollbackReply : undefined;
       const provider = gatewayProvider({
         ...(lost ? { afterCommit: lost.afterCommit } : {}),
         initialHistory: history,
@@ -260,6 +258,7 @@ test.each([
                   host,
                   target,
                   staffed,
+                  fault,
                 )
               : undefined;
             const control = yield* host.control;
@@ -278,6 +277,8 @@ test.each([
             expect(yield* edit("recovery-hold", order)).toBe(true);
             const first = yield* post(human, order, scope, undefined, "/_hold");
             expect(first.status).toBe(200);
+            if (fault && fault !== "readback-hold")
+              expect(first.headers.get("X-Test-Checkpoint")).toBe("null");
             const hold = yield* Schema.decodeUnknownEffect(HoldRecord)(
               yield* Effect.promise<unknown>(() => first.json()),
               { onExcessProperty: "error" },
@@ -600,7 +601,7 @@ test.each([
           }),
         keys.jwks,
         undefined,
-        rewind ? "rewind-hold" : delayed ? "late-hold" : "hold",
+        fault ?? (rewind ? "rewind-hold" : delayed ? "late-hold" : "hold"),
         keys.issuer,
       );
     }).pipe(Effect.scoped, Effect.runPromise),

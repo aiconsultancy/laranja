@@ -9,7 +9,10 @@ import {
   EnvironmentInput,
   EnvironmentView,
 } from "../../src/hosts/environment-contract.ts";
-import { SwitchReceipt } from "../../src/hosts/gateway-update-history.ts";
+import {
+  deploymentHistory,
+  SwitchReceipt,
+} from "../../src/hosts/gateway-update-history.ts";
 import { Version } from "../../src/hosts/gateway-version.ts";
 import { Generation } from "../../src/release/index.ts";
 import {
@@ -26,13 +29,14 @@ import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
 import { Target } from "./delivery.ts";
 import { Environment } from "./environment.ts";
 import type { DispatchReceipt } from "./hold-contract.ts";
+import { retainIncident } from "./hold-reconcile-fixture.ts";
 import {
   activeGateway,
   gatewayKeys,
   gatewayProject,
 } from "./lockout-runtime-fixture.ts";
 import type { Rules } from "./permissions.ts";
-import type { CoordinatorRuntime } from "./runtime.ts";
+import type { CoordinatorRuntime, HoldFault } from "./runtime.ts";
 import { access, human } from "./signed-fixture.ts";
 
 const version = Schema.decodeUnknownEffect(Version);
@@ -114,6 +118,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   target: typeof Target.Type,
   rules: typeof Rules.Encoded,
+  fault: HoldFault | undefined,
 ) {
   const { candidate, retained, promotionHistory, expectedReceipt } = pair;
   const broken = yield* activeGateway(provider, candidate, host);
@@ -165,6 +170,18 @@ export const ownerLockout = Effect.fnUntraced(function* (
     nextAction: "verify-recovery",
   });
 
+  const reconcileWriter = yield* retainIncident(
+    host,
+    target.scope,
+    { ...rules, policy: { ...rules.policy, changeScope: gatewayProject } },
+    state,
+    {
+      target: incident.target,
+      promotion,
+      failure,
+      plan: incident.planBytes.toString("utf8"),
+    },
+  );
   return Effect.fnUntraced(function* (saved: typeof DispatchReceipt.Type) {
     const { approval, deployment } = saved.decision.hold.order;
     expect({ approval, deployment }).toEqual({
@@ -387,7 +404,23 @@ export const ownerLockout = Effect.fnUntraced(function* (
       recovery: { status: "verified", receipt, probe: fresh },
       nextAction: "reconcile-coordinator",
     });
-    return () =>
-      activeGateway(provider, retained, host).pipe(Effect.flatMap(held));
+    expect(yield* reconcile).toEqual(receipt);
+    const replay = yield* reconcileWriter(
+      {
+        dispatch: saved,
+        receipt,
+        ownerAfter,
+        identity,
+        probe: fresh,
+        history: yield* deploymentHistory(provider.lastDeploymentRead()),
+      },
+      stale,
+      wrong,
+      fault,
+    );
+    return Effect.fnUntraced(function* () {
+      yield* held(yield* activeGateway(provider, retained, host));
+      yield* replay();
+    });
   });
 });

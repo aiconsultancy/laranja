@@ -218,6 +218,7 @@ export function gatewayProvider({
   readonly afterCommit?: (signal: AbortSignal) => Promise<Response>;
 } = {}) {
   let deployments = initialHistory;
+  let readback: unknown;
   const requests: { url: string; method: string }[] = [];
   const mutations: unknown[] = [];
   const unexpected: string[] = [];
@@ -240,6 +241,7 @@ export function gatewayProvider({
                 subdomain: { enabled: false, previews_enabled: false },
               });
             case deploymentsUrl:
+              readback = structuredClone({ deployments });
               return success({ deployments });
             case `${installation}/versions/${priorVersion}?include=modules`:
               return success(retainedBundle);
@@ -277,6 +279,7 @@ export function gatewayProvider({
     requests,
     mutations,
     unexpected,
+    lastDeploymentRead: () => structuredClone(readback),
     activeVersion: () => deployments[0]?.versions[0]?.version_id,
     activeBundle: () => {
       const current = deployments[0]?.versions;

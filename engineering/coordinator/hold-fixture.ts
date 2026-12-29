@@ -2,6 +2,7 @@ import type { Fetcher } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
+import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
@@ -16,6 +17,12 @@ import {
   Order,
   GatewayDecision,
 } from "./hold-contract.ts";
+import {
+  canonicalControl,
+  heldApplicationTime,
+  recordRecovery,
+  verifyConfirmation,
+} from "./hold-reconcile.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { started } from "./journal.ts";
 import { checkWriter } from "./migration.ts";
@@ -149,9 +156,14 @@ function dispatch(
 const handleRecovery = Effect.fnUntraced(function* (
   host: Host,
   request: Request,
-  path: "/_hold" | "/_approve-recovery" | "/_dispatch-recovery",
+  path:
+    | "/_hold"
+    | "/_approve-recovery"
+    | "/_dispatch-recovery"
+    | "/_reconcile-recovery",
   dispatchDelayMs: number,
   verificationLeadMs: number,
+  reconcile: typeof recordRecovery,
 ) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
@@ -162,22 +174,8 @@ const handleRecovery = Effect.fnUntraced(function* (
   if (!request.body) return deny();
   const staged = yield* stagedBytes(bindings, key);
   const { bytes } = staged;
-  const text = yield* Effect.try({
-    try: () =>
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
-    catch: () => deny(),
-  });
-  const codec = Schema.fromJsonString(Order);
-  const order = yield* Schema.decodeEffect(codec)(text, strict).pipe(
-    Effect.mapError(() => deny()),
-  );
   // Exactly one encoding per order, including on an authorised retry.
-  if (
-    (yield* Schema.encodeEffect(codec)(order).pipe(
-      Effect.mapError(() => deny()),
-    )) !== text
-  )
-    return deny();
+  const order = yield* canonicalControl(Order, bytes);
   const { target, operator, policyVersion } = order;
   if (target.scope !== scope || !scope.endsWith("/production")) return deny();
   const clock = yield* Clock.Clock;
@@ -201,19 +199,38 @@ const handleRecovery = Effect.fnUntraced(function* (
     path !== "/_hold"
       ? yield* stagedBytes(bindings, scope + "/recovery-consent")
       : undefined;
-  const approved =
-    path === "/_dispatch-recovery"
-      ? Option.getOrUndefined(readDecision(kv.get(decisionKey)))
-      : undefined;
-  if (path === "/_dispatch-recovery" && !approved) return deny(409);
-  const expectedBody = approved
-    ? new TextEncoder().encode(
-        yield* Schema.encodeEffect(Schema.fromJsonString(DispatchRequest))({
-          action: "DispatchGatewayRollback",
-          decision: approved,
-        }).pipe(Effect.mapError(() => deny())),
-      )
-    : (consent?.bytes ?? bytes);
+  const controls = consent ? [staged, consent] : [staged];
+  const final =
+    path === "/_dispatch-recovery" || path === "/_reconcile-recovery";
+  const approved = final
+    ? Option.getOrUndefined(readDecision(kv.get(decisionKey)))
+    : undefined;
+  if (final && !approved) return deny(409);
+  let expectedBody = consent?.bytes ?? bytes;
+  let recovery:
+    | Effect.Success<ReturnType<typeof verifyConfirmation>>
+    | undefined;
+  if (path === "/_reconcile-recovery") {
+    const incident = yield* stagedBytes(bindings, scope + "/recovery-incident");
+    const confirmation = yield* stagedBytes(
+      bindings,
+      scope + "/recovery-confirmation",
+    );
+    controls.push(incident, confirmation);
+    recovery = yield* verifyConfirmation(
+      incident.bytes,
+      confirmation.bytes,
+      order,
+    );
+    expectedBody = recovery.body;
+  } else if (approved) {
+    expectedBody = new TextEncoder().encode(
+      yield* Schema.encodeEffect(Schema.fromJsonString(DispatchRequest))({
+        action: "DispatchGatewayRollback",
+        decision: approved,
+      }).pipe(Effect.mapError(() => deny())),
+    );
+  }
   if (!(yield* exactBody(request.body, expectedBody))) return deny();
   const savedHold = read(kv.get(recoveryHoldKey));
   if (consent) {
@@ -237,7 +254,7 @@ const handleRecovery = Effect.fnUntraced(function* (
       return deny();
   }
   yield* checkWriter(kv, bindings, request, target.scope);
-  for (const record of consent ? [staged, consent] : [staged]) {
+  for (const record of controls) {
     const latest = yield* Effect.tryPromise({
       try: () => bindings.CONTROL.head(record.key),
       catch: () => deny(),
@@ -245,7 +262,7 @@ const handleRecovery = Effect.fnUntraced(function* (
     if (latest?.version !== record.version) return deny();
   }
   const checkedAt = yield* current(bindings.CONTROL, session);
-  return storage.transactionSync(() => {
+  const commit = () => {
     const saved = kv.get(recoveryHoldKey);
     const previous = read(saved);
     const applied = Schema.decodeUnknownOption(
@@ -271,7 +288,8 @@ const handleRecovery = Effect.fnUntraced(function* (
     )
       return deny(409);
     const recordedAt =
-      clock.currentTimeMillisUnsafe() + (approved ? dispatchDelayMs : 0);
+      clock.currentTimeMillisUnsafe() +
+      (path === "/_dispatch-recovery" ? dispatchDelayMs : 0);
     if (
       !verification.validAt(session.sessionActiveAt, checkedAt, recordedAt) ||
       recordedAt >= authority.expires ||
@@ -299,6 +317,10 @@ const handleRecovery = Effect.fnUntraced(function* (
           !grant(rules, operator, "Rollback", target, recordedAt)
         )
           return deny();
+        if (path === "/_reconcile-recovery")
+          return approved && recovery
+            ? reconcile(kv, recovery.command, session, recordedAt)
+            : deny(409);
         if (approved)
           return dispatch(host, approved, authority, rules, recordedAt);
         // Only the first successful approval returns a decision. A lost
@@ -339,10 +361,21 @@ const handleRecovery = Effect.fnUntraced(function* (
       kv.get(dispatchKey) !== undefined
     )
       return deny(409);
+    const appliedAt = kv.get("appliedAt");
+    // Never make the emergency stop depend on observation metadata.
+    // An absent or uncertain checkpoint cannot support reconciliation.
+    const checkpoint =
+      Schema.is(Timestamp)(appliedAt) &&
+      appliedAt <= recordedAt &&
+      kv.get(heldApplicationTime) === undefined
+        ? appliedAt
+        : null;
+    kv.put(heldApplicationTime, checkpoint);
     const record = HoldRecord.make({ order, actor, authority, recordedAt });
     kv.put(recoveryHoldKey, record);
     const result = read(kv.get(recoveryHoldKey));
     if (
+      kv.get(heldApplicationTime) !== checkpoint ||
       Option.isNone(result) ||
       !Schema.toEquivalence(HoldRecord)(record, result.value)
     )
@@ -350,10 +383,16 @@ const handleRecovery = Effect.fnUntraced(function* (
     return Response.json(result.value, {
       headers: { "Cache-Control": "no-store" },
     });
+  };
+  if (path !== "/_reconcile-recovery") return storage.transactionSync(commit);
+  return yield* Effect.try({
+    try: () => storage.transactionSync(commit),
+    catch: () => deny(503),
   });
 });
 
 export class TrustedHost extends Host {
+  protected readonly reconcile = recordRecovery;
   protected readonly dispatchDelayMs: number = 0;
   protected readonly verificationLeadMs: number = 0;
   declare readonly bindings: Host["bindings"] & { TRACE?: Fetcher };
@@ -406,7 +445,8 @@ export class TrustedHost extends Host {
     if (
       path !== "/_hold" &&
       path !== "/_approve-recovery" &&
-      path !== "/_dispatch-recovery"
+      path !== "/_dispatch-recovery" &&
+      path !== "/_reconcile-recovery"
     )
       return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
@@ -417,6 +457,7 @@ export class TrustedHost extends Host {
           path,
           this.dispatchDelayMs,
           path === "/_dispatch-recovery" ? this.verificationLeadMs : 0,
+          this.reconcile,
         ).pipe(Effect.orElseSucceed((error) => error)),
       ),
     );
