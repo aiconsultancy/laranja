@@ -601,7 +601,7 @@ test("a missing acknowledgement needs independent operator readback", () =>
       const { hostFor, registration, run, now } = yield* setup(db);
       const recovery = hostFor(db, structuredClone(registration));
       expect(
-        (yield* Effect.flip(run(undefined, { recorded: () => null }))).status,
+        (yield* Effect.flip(run(undefined, { readback: () => null }))).status,
       ).toBe(503);
       const receipt = yield* Schema.decodeUnknownEffect(EnrolmentReceipt)(
         recovery.recorded(),

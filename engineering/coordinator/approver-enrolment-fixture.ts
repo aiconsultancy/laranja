@@ -154,7 +154,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     db: Database,
     current = registration,
     writer = receipts,
-  ): Host => ({
+  ): Host & { recorded: () => ReturnType<typeof recorded> } => ({
     exclusive: writer.exclusive,
     beginVerification: (time, control) => {
       writer.assertBound(db, time, control.store, original);
@@ -184,6 +184,11 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     insertIfCurrent(receipt) {
       return writer.commit(db, Option.getOrThrow(encode(receipt)));
     },
+    readback: () => {
+      writer.assertJournal(db, original);
+      return recorded(db);
+    },
+    // Historical recovery uses the independently retained nomination.
     recorded: () => {
       writer.assertJournal(db, original);
       const receipt = recorded(db);

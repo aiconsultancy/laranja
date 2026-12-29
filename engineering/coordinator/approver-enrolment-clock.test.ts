@@ -372,7 +372,9 @@ test("expiry at SQLite write lock acquisition refuses the insert and retains the
 test("a failed outer commit keeps readiness frozen even when the last guard sample rolls back", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const refused of [true, false]) {
+      for (const mode of ["refused", "inserted", "swallowed"]) {
+        const refused = mode === "refused";
+        let caught = false;
         using db = fresh();
         const { now, clock, host, visitor, confirm, recorded } =
           yield* setup(db);
@@ -386,7 +388,19 @@ test("a failed outer commit keeps readiness frozen even when the last guard samp
           : "INSERT ON enrolment";
         db.run(`CREATE TRIGGER fail_commit AFTER ${trigger}
           BEGIN INSERT INTO fault VALUES (1); END`);
-        const attempt = enrolApprover(host, confirm()).pipe(
+        const attempt = enrolApprover(
+          {
+            ...host,
+            insertIfCurrent(receipt) {
+              if (mode !== "swallowed") return host.insertIfCurrent(receipt);
+              caught = Option.isNone(
+                Option.liftThrowable(host.insertIfCurrent)(receipt),
+              );
+              return true;
+            },
+          },
+          confirm(),
+        ).pipe(
           Effect.provideContext(visitor),
           atClaimDispatch(
             clock,
@@ -395,6 +409,7 @@ test("a failed outer commit keeps readiness frozen even when the last guard samp
           ),
         );
         expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(caught).toBe(mode === "swallowed");
         using restarted = db.reopen();
         expect(
           restarted.query("SELECT greatest FROM installation").get(),

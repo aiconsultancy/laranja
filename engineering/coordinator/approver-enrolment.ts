@@ -108,13 +108,8 @@ type Advance = Parameters<typeof observeInvitationTime>[0];
 // nomination. Fence the registration, actual installation and
 // terminal owner record under the installation lock. Any contradiction
 // with the independently retained claim must leave dispatch durably
-// stopped, including under the write lock. Acquire the write
-// transaction before comparing them and the empty slot. Run guard once,
-// immediately before synchronous insertion. Never retain the guard beyond
-// insertIfCurrent. A late call returns false and cannot reopen the journal.
-// Commit together with dispatch readiness. False means definitely not
-// inserted. Throw on uncertainty. Only read back from an admitted, ready
-// installation with the same retained claim and intact clock.
+// stopped, including under the write lock. Commit together with dispatch
+// readiness. False means definitely not inserted. Throw on uncertainty.
 interface EnrolmentHost {
   readonly exclusive: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
@@ -145,15 +140,21 @@ interface EnrolmentHost {
   // Withdraw admission outside the journal before throwing on uncertainty.
   readonly stop: () => void;
   // Bind these trusted checks directly to the journal. Never hand them or
-  // the transaction to the writer. Compare the receipt before the lock,
-  // run guard before insertion and confirmInsert before restoring readiness.
+  // the transaction to the writer. Reject ambient transactions on insertion
+  // and refusal. Under the write lock compare the retained claim and empty
+  // slot, run guard once, insert the pinned bytes and call confirmInsert.
+  // Verify transaction continuity across both checks. No failed commit
+  // may restore readiness. Discard both checks at the end of dispatch.
   readonly prepareReceipt: (
     expected: Receipt,
     guard: () => boolean,
     confirmInsert: () => void,
   ) => void;
   readonly insertIfCurrent: (receipt: Receipt) => boolean;
-  readonly recorded: () => unknown;
+  // Read only from the same admitted journal with a ready installation,
+  // intact clock and matching retained owner. Return the slot even when
+  // the nomination differs. Only absence or lost transport is ambiguous.
+  readonly readback: () => unknown;
 }
 
 const conflict = () => deny(409);
@@ -333,11 +334,11 @@ const verifyAccess = Effect.fnUntraced(function* (
   session.commit();
   if (Result.isFailure(auth)) return yield* Effect.fail(auth.failure);
   // Only dispatch may sample synchronously, inside its journal guard.
-  const clock: Clock.Clock = {
+  const clock = {
     ...verificationClock,
     currentTimeMillisUnsafe: () =>
       milliseconds(source.currentTimeMillisUnsafe()),
-  };
+  } satisfies Clock.Clock;
   return { actor: auth.success, tracked: { ...tracked, clock, deadline } };
 });
 
@@ -515,6 +516,16 @@ export const enrolApprover = Effect.fnUntraced(
         guard = "closed";
         if (stop) host.stop();
       };
+      let latest = sampled;
+      const submissionClock = {
+        ...clock,
+        currentTimeMillisUnsafe() {
+          const now = clock.currentTimeMillisUnsafe();
+          if (now < latest) throw unavailable();
+          latest = now;
+          return now;
+        },
+      };
       const beforeInsert = () => {
         if (guard === "closed") return false;
         if (guard !== "unused") {
@@ -525,7 +536,11 @@ export const enrolApprover = Effect.fnUntraced(
         guard = "checking";
         // Even a changed or unavailable pin must retain an observed expiry.
         const matches = stillCurrent();
-        const error = invitationSubmissionFailure(clock, advance, window);
+        const error = invitationSubmissionFailure(
+          submissionClock,
+          advance,
+          window,
+        );
         if (error?.reason === "unavailable") throw error;
         passed = Option.isNone(matches) ? null : !error && matches.value;
         guard = "checked";
@@ -539,19 +554,20 @@ export const enrolApprover = Effect.fnUntraced(
         // A failed check cannot be retried inside the same transaction.
         guard = "checking";
         const matches = stillCurrent();
-        const written = clock.currentTimeMillisUnsafe();
+        const written = submissionClock.currentTimeMillisUnsafe();
         if (
           contradiction ||
           !Option.contains(matches, true) ||
-          written < sampled ||
           Math.floor(written / 1000) !== recordedAt
         )
           throw unavailable();
         guard = "confirmed";
       };
       try {
-        host.prepareReceipt(decoded.value, beforeInsert, confirmInsert);
-        const applied = host.insertIfCurrent(decoded.value);
+        // Keep the comparison value private even after a successful insert.
+        const proposed = structuredClone(decoded.value);
+        host.prepareReceipt(proposed, beforeInsert, confirmInsert);
+        const applied = host.insertIfCurrent(proposed);
         if (typeof applied !== "boolean" || applied !== Boolean(passed))
           contradiction = true;
         if (uncertain()) throw unavailable();
@@ -575,10 +591,15 @@ export const enrolApprover = Effect.fnUntraced(
     );
     if (receipt === null) return yield* Effect.fail(unavailable());
     if (!receipt) return yield* Effect.fail(conflict());
-    const saved = readReceipt(host.recorded());
-    if (!Option.exists(saved, (value) => sameReceipt(value, receipt)))
+    const raw = host.readback();
+    if (raw === null || raw === undefined)
       return yield* Effect.fail(unavailable());
-    return receipt;
+    const saved = readReceipt(raw);
+    if (Option.isNone(saved) || !sameReceipt(saved.value, receipt)) {
+      host.stop();
+      return yield* Effect.fail(unavailable());
+    }
+    return saved.value;
   },
   (effect, host) => Effect.suspend(() => host.exclusive(effect)),
   // Sanitise adapter defects before closing the operator span.

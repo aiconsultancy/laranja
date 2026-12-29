@@ -787,3 +787,120 @@ test("a failed quarantine withdraws admission even when the writer catches the f
       expect(() => recorded(restarted)).toThrow();
     }).pipe(Effect.scoped),
   ));
+
+test.each(["time", "nomination", "both copies"])(
+  "an affirmative readback contradiction quarantines through restoration and restart (%s)",
+  (change) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, now, host, recorded } = yield* setup(db);
+        let original = "";
+        let read = false;
+        const attempt = run(undefined, {
+          insertIfCurrent(receipt) {
+            original = Option.getOrThrow(encodeReceipt(receipt));
+            const applied = host.insertIfCurrent(receipt);
+            if (change === "nomination")
+              db.run(
+                "UPDATE enrolment SET data=json_set(data,'$.nomination.id',?)",
+                ["c".repeat(32)],
+              );
+            else
+              db.run(
+                "UPDATE enrolment SET data=json_set(data,'$.authenticatedAt',?)",
+                [now + 3],
+              );
+            if (change === "both copies")
+              Object.assign(receipt, { authenticatedAt: now + 3 });
+            return applied;
+          },
+          readback() {
+            read = true;
+            return host.readback();
+          },
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        expect(read).toBe(true);
+        expect(db.query("SELECT id FROM quarantine").get()).toBeTruthy();
+        expect(db.query("SELECT ready FROM dispatch_ready").get()).toEqual({
+          ready: 0,
+        });
+        db.run("UPDATE enrolment SET data=?", [original]);
+        using restarted = db.reopen();
+        expect(() => recorded(restarted)).toThrow();
+        expect(restarted.query("SELECT id FROM quarantine").get()).toBeTruthy();
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test("a writer cannot decorate or retain the returned receipt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, host, recorded } = yield* setup(db);
+      let mutate: () => void = () => {
+        throw new Error("writer was not called");
+      };
+      const result = yield* run(undefined, {
+        insertIfCurrent(receipt) {
+          const applied = host.insertIfCurrent(receipt);
+          Object.assign(receipt, { extra: "writer-only" });
+          mutate = () => {
+            Object.assign(receipt.nomination, { id: "c".repeat(32) });
+          };
+          return applied;
+        },
+      });
+      expect(recorded(db)).toEqual(result);
+      mutate();
+      expect(recorded(db)).toEqual(result);
+    }).pipe(Effect.scoped),
+  ));
+
+test("a clock step backwards within the guard second rolls back before confirmation", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, host, clock, visitor, confirm, recorded } = yield* setup(db);
+      const boundary = (now + 5) * 1000;
+      const samples: number[] = [];
+      const attempt = enrolApprover(host, confirm()).pipe(
+        Effect.provideContext(visitor),
+        atClaimDispatch(clock, now + 5, () => {
+          const sample =
+            boundary + (db.query("SELECT id FROM enrolment").get() ? 125 : 250);
+          samples.push(sample);
+          return sample / 1000;
+        }),
+      );
+      expect((yield* Effect.flip(attempt)).status).toBe(503);
+      expect(samples).toEqual([boundary + 250, boundary + 250, boundary + 125]);
+      using restarted = db.reopen();
+      expect(restarted.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(() => recorded(restarted)).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test.each(["lost", "malformed"])(
+  "independent recovery distinguishes a lost read from contradictory evidence (%s)",
+  (fault) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, recorded } = yield* setup(db);
+        const attempt = run(undefined, {
+          readback() {
+            if (fault === "lost") throw new Error("transport lost");
+            return { action: "EnrolApprover" };
+          },
+        });
+        expect((yield* Effect.flip(attempt)).status).toBe(503);
+        using restarted = db.reopen();
+        expect(restarted.query("SELECT id FROM enrolment").get()).toBeTruthy();
+        if (fault === "lost")
+          expect(recorded(restarted)?.action).toBe("EnrolApprover");
+        else expect(() => recorded(restarted)).toThrow();
+      }).pipe(Effect.scoped),
+    ),
+);
