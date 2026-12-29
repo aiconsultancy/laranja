@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import {
   chmodSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -14,15 +13,16 @@ import { join } from "node:path";
 
 import { Effect, Schema, type Brand } from "effect";
 
-import { image, sha } from "../src/hosts/build.ts";
+import { sha } from "../src/hosts/build.ts";
 import {
   RecoveryApproval,
   checkRecoveryDirectory,
   planRecovery,
   verifyRecovery,
 } from "../src/hosts/recovery-pair.ts";
-import { CoordinatorManifest, SelfManifest } from "../src/hosts/self-build.ts";
+import { CoordinatorManifest } from "../src/hosts/self-build.ts";
 import { Revision } from "../src/preview-plan/index.ts";
+import { archive } from "./recovery-pair-fixture.ts";
 
 type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
 export type RecoveryContract = [
@@ -41,58 +41,7 @@ const fixture = Effect.acquireRelease(
   Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-recovery-"))),
   (root) => Effect.sync(() => rmSync(root, { recursive: true, force: true })),
 );
-const pilotManifest = Schema.fromJsonString(SelfManifest);
 const coordinatorManifest = Schema.fromJsonString(CoordinatorManifest);
-
-function archive(
-  root: string,
-  profile: "pilot" | "coordinator",
-  options: {
-    readonly arch?: typeof SelfManifest.Type.arch;
-    readonly elfArch?: typeof SelfManifest.Type.arch;
-    readonly head?: typeof Revision.Type;
-    readonly worker?: Buffer;
-  } = {},
-) {
-  const arch = options.arch ?? "arm64";
-  const cli = Buffer.alloc(64);
-  cli.writeUInt32BE(0x7f454c46);
-  cli[4] = 2;
-  cli[5] = 1;
-  cli.writeUInt16LE((options.elfArch ?? arch) === "arm64" ? 183 : 62, 18);
-  const worker = options.worker ?? Buffer.from(profile);
-  const manifest = SelfManifest.make({
-    head: options.head ?? head,
-    arch,
-    os: "linux",
-    image,
-    fingerprint: SelfManifest.fields.fingerprint.make(sha(profile)),
-    moduleDigest: SelfManifest.fields.moduleDigest.make(sha(worker)),
-    cliDigest: SelfManifest.fields.cliDigest.make(sha(cli)),
-  });
-  const manifestBytes = Buffer.from(
-    profile === "pilot"
-      ? Schema.encodeSync(pilotManifest)(manifest)
-      : Schema.encodeSync(coordinatorManifest)({ ...manifest, profile }),
-  );
-  const dir = join(root, profile);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const manifestPath = join(dir, manifest.fingerprint + ".json"),
-    workerPath = join(dir, manifest.moduleDigest + ".mjs"),
-    cliPath = join(dir, manifest.cliDigest + ".cli");
-  writeFileSync(manifestPath, manifestBytes, { mode: 0o600 });
-  writeFileSync(workerPath, worker, { mode: 0o600 });
-  writeFileSync(cliPath, cli, { mode: 0o700 });
-  return {
-    manifest,
-    manifestBytes,
-    manifestPath,
-    worker,
-    workerPath,
-    cli,
-    cliPath,
-  };
-}
 
 test("records both exact archived pairs and independently verifies the approved pilot", () =>
   Effect.runPromise(

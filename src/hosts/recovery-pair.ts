@@ -80,7 +80,7 @@ const coordinatorWorker = CoordinatorWorker.make({
     HANDOVER: "plain_text",
   },
 });
-const RecoveryPlan = Schema.Struct({
+export const RecoveryPlan = Schema.Struct({
   version: Schema.Literal(1),
   pilot: Schema.Struct({
     manifest: SelfManifest,

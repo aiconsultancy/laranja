@@ -22,7 +22,7 @@ import {
 import { pin, target } from "./installation-fixture.ts";
 import {
   beginDispatch,
-  initial,
+  initialFor,
   load,
   operator,
   readReady,
@@ -223,21 +223,28 @@ export const handoff = Effect.fnUntraced(function* (
   };
 });
 
-export const install = Effect.fnUntraced(function* (db: InstallationJournal) {
+export const install = Effect.fnUntraced(function* (
+  db: InstallationJournal,
+  release: typeof pin = pin,
+) {
   const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
   const clock = yield* TestClock.make();
   const at = Effect.provideService(Clock.Clock, clock);
   yield* clock.setTime((now - 60) * 1000);
-  const provision = provisionInstallation(target, yield* initial).pipe(at);
+  const provision = provisionInstallation(
+    target,
+    yield* initialFor(release),
+  ).pipe(at);
+  const measured = { release, measure: () => release };
   // Provisioning resumes after seeding. Its final clock is newer than the
   // opening second, so it supplies a meaningful floor for every handoff.
-  const interrupted = operator(db, { stopAfter: "invite" });
+  const interrupted = operator(db, { ...measured, stopAfter: "invite" });
   expect(
     (yield* Effect.flip(provision.pipe(Effect.provide(interrupted.layer))))
       .reason,
   ).toBe("evidence");
   yield* clock.setTime((now - 30) * 1000);
-  yield* provision.pipe(Effect.provide(operator(db).layer));
+  yield* provision.pipe(Effect.provide(operator(db, measured).layer));
   const original = readReady(db);
   const { invitation } = original.control;
   ok(invitation);
@@ -256,7 +263,11 @@ export const install = Effect.fnUntraced(function* (db: InstallationJournal) {
         exp: now + 3600,
       }),
     );
-  const { expected } = observedInstallation(reservation, now * 1000);
+  const { expected } = observedInstallation(
+    reservation,
+    now * 1000,
+    release.cliDigest,
+  );
   const probes = yield* Ref.make(0);
   const verify = (
     { epoch, visitor }: Effect.Success<ReturnType<typeof handoff>>,
@@ -270,7 +281,8 @@ export const install = Effect.fnUntraced(function* (db: InstallationJournal) {
         },
         probe: (_, probeId) =>
           Effect.map(Clock.currentTimeMillis, (time) => ({
-            ...observedInstallation(reservation, time).measurement,
+            ...observedInstallation(reservation, time, release.cliDigest)
+              .measurement,
             probeId,
             epoch: epoch(),
           })).pipe(Effect.tap(() => Ref.update(probes, (n) => n + 1))),
