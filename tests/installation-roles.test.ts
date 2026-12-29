@@ -349,7 +349,7 @@ test("each role proves possession, pin, freshness and exact access independently
         { role: "builder" },
         { iss: "https://other.cloudflareaccess.com" },
         { aud: ["0".repeat(64)] },
-        { iat: now - 1 },
+        { iat: now - 1, exp: now + 29 },
         { exp: now + 31 },
         { exp: now + 121 },
         { exp: now },
@@ -505,7 +505,7 @@ function sampledClock(
   clock: Clock.Clock,
   wall: () => number,
   monotonic = () => clock.monotonicTimeNanosUnsafe(),
-): Clock.Clock {
+) {
   return {
     currentTimeMillis: Effect.sync(wall),
     currentTimeMillisUnsafe: wall,
@@ -514,7 +514,7 @@ function sampledClock(
     monotonicTimeNanos: Effect.sync(monotonic),
     monotonicTimeNanosUnsafe: monotonic,
     sleep: (duration) => clock.sleep(duration),
-  };
+  } satisfies Clock.Clock;
 }
 
 test.each([1, 31_000])(
@@ -608,6 +608,98 @@ test.each(["first", "last"] as const)(
         expect(observed).toBe(true);
         expect(rolledBack).toBe(true);
         expect(calls).toHaveLength(stage === "first" ? 0 : 4);
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each(["effect", "unsafe", "same millisecond", "nanos reversal"] as const)(
+  "a final probe cannot hide an assertion deadline via wall nanos (%s)",
+  (sample) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, now, clock, probe, calls, challenge, prove } =
+          yield* setup(db);
+        const initial = BigInt(now) * 1_000_000_000n;
+        const expected =
+          initial +
+          (sample === "effect" || sample === "unsafe"
+            ? 1_000_000_000n
+            : 999_999n);
+        const short = challenge((role) => role, { exp: now + 1 });
+        let nanos = initial;
+        let observed: bigint | undefined;
+        let restored: number | undefined;
+        const source = {
+          ...sampledClock(clock, () => now * 1000),
+          currentTimeNanos: Effect.sync(() => nanos),
+          currentTimeNanosUnsafe: () => nanos,
+        };
+        const check = run(
+          {
+            challenge: (role, id) =>
+              role === "builder" ? short(role, id) : prove(role, id),
+          },
+          {
+            probe: (target, id) =>
+              Effect.gen(function* () {
+                const result = yield* probe(target, id);
+                if (calls.length !== 4) return result;
+                const current = yield* Clock.Clock;
+                nanos = expected;
+                observed =
+                  sample === "unsafe"
+                    ? current.currentTimeNanosUnsafe()
+                    : yield* Clock.currentTimeNanos;
+                // The next wall reading is back in the original millisecond.
+                restored = yield* Clock.currentTimeMillis;
+                if (sample === "nanos reversal") {
+                  nanos--;
+                  current.currentTimeNanosUnsafe();
+                }
+                return result;
+              }),
+          },
+          source,
+        );
+        if (sample === "same millisecond")
+          expect((yield* check).roles).toEqual(roles);
+        else yield* refused(check);
+        expect(observed).toBe(expected);
+        expect(restored).toBe(now * 1000);
+        expect(calls).toHaveLength(4);
+      }).pipe(Effect.scoped),
+    ),
+);
+
+test.each(["probe", "keys"] as const)(
+  "retain the %s adapter receiver during role verification",
+  (method) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { run, pin, probe, fetchKeys, prove } = yield* setup(db);
+        const current = () => pin;
+        const report = yield* run(
+          method === "keys"
+            ? {
+                fetchKeys(...args) {
+                  expect(this.challenge).toBe(prove);
+                  return fetchKeys(...args);
+                },
+              }
+            : {},
+          method === "probe"
+            ? {
+                current,
+                probe(target, id) {
+                  expect(this.current).toBe(current);
+                  return probe(target, id);
+                },
+              }
+            : {},
+        );
+        expect(report.roles).toEqual(roles);
       }).pipe(Effect.scoped),
     ),
 );

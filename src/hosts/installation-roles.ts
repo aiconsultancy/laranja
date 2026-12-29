@@ -149,12 +149,27 @@ function orderedClock(source: Clock.Clock) {
   // Never throw on a bad reading and strand that transaction without readiness.
   let ordered = true;
   let latest: typeof time.Type | undefined;
+  let latestNanos: bigint | undefined;
   let previous: bigint | undefined;
   const isTime = Schema.is(time);
   function wall(value: number) {
     if (!isTime(value) || (latest !== undefined && value < latest))
       ordered = false;
     else latest = value;
+    return value;
+  }
+  function wallNanos(value: bigint) {
+    // Both wall APIs use Unix time. Keep submillisecond ordering between
+    // precise samples, comparing only whole milliseconds across APIs.
+    if (
+      typeof value !== "bigint" ||
+      (latestNanos !== undefined && value < latestNanos)
+    )
+      ordered = false;
+    else {
+      latestNanos = value;
+      wall(Number(value / 1_000_000n));
+    }
     return value;
   }
   function monotonic(now: bigint) {
@@ -166,8 +181,8 @@ function orderedClock(source: Clock.Clock) {
   const clock: Clock.Clock = {
     currentTimeMillis: Effect.map(source.currentTimeMillis, wall),
     currentTimeMillisUnsafe: () => wall(source.currentTimeMillisUnsafe()),
-    currentTimeNanos: source.currentTimeNanos,
-    currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+    currentTimeNanos: Effect.map(source.currentTimeNanos, wallNanos),
+    currentTimeNanosUnsafe: () => wallNanos(source.currentTimeNanosUnsafe()),
     monotonicTimeNanos: Effect.map(source.monotonicTimeNanos, monotonic),
     monotonicTimeNanosUnsafe: () =>
       monotonic(source.monotonicTimeNanosUnsafe()),
@@ -189,7 +204,10 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
     return yield* unavailable();
   // The host supplies only trusted keys. JOSE must sample the same ordered
   // clock as both installation probes and the other concurrent assertions.
-  const verify = accessVerifier({ [customFetch]: fetchKeys }, "tracked");
+  const verify = accessVerifier(
+    { [customFetch]: fetchKeys.bind(roles) },
+    "tracked",
+  );
   const { target, issuer, audience } = owner.reservation;
   const registry = Option.getOrUndefined(readRegistry(roles.current()));
   if (
@@ -215,7 +233,7 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   const installed = verifyInstallation(target).pipe(
     Effect.provideService(InstallationVerifier, {
       current: () => (pinned() ? pin : undefined),
-      probe: verifier.probe,
+      probe: (target, id) => verifier.probe(target, id),
     }),
   );
   if (!valid(entered) || (yield* installed).claim !== "claimed")
