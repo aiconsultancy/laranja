@@ -200,6 +200,13 @@ test(
       const html = yield* Effect.promise(() => page.text());
       expect(html).toContain(target.plan.release);
       expect(html).toContain("Healthy");
+      expect(html).toContain(
+        `<b>Direct delivery · <bdi>${destination.serviceId}</bdi></b>`,
+      );
+      expect(html).toContain("<span>Tests · Not run</span>");
+      expect(html).toContain(
+        `<dt>Direct delivery plan ID</dt><dd>${target.plan.id}</dd>`,
+      );
       expect(html).not.toContain("<form");
       const tool = Effect.fnUntraced(function* (
         name: string,
@@ -248,7 +255,16 @@ test(
       expect(problem).not.toContain(target.plan.release);
       expect(problem).not.toContain(first.cursor);
       expect(problem).not.toContain("structuredContent");
-      expect(problem).toContain("-32003");
+      const error = yield* Schema.decodeEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            jsonrpc: Schema.Literal("2.0"),
+            id: Schema.Literal(1),
+            error: Schema.Struct({ code: Schema.Literal(-32003) }),
+          }),
+        ),
+      )(problem);
+      expect(error.error.code).toBe(-32003);
       expect(namespace.calls).toHaveLength(8);
       const action = {
         name: "act_environment",
@@ -269,18 +285,38 @@ test(
         (row) => row.principal === "user:owner",
       );
       if (!revoke) return yield* Effect.die("Missing grant");
-      const advance = yield* runtime.request(
-        scope,
-        new Request("https://fixture.invalid/late", {
-          method: "POST",
-          body: String(revoke.expires),
-        }),
-      );
-      expect(advance.status).toBe(200);
+      const reader = yield* keys.token("user:owner", {
+        exp: Math.floor(revoke.expires / 1000) + 60,
+      });
+      const advance = Effect.fnUntraced(function* (at: number) {
+        const response = yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/late", {
+            method: "POST",
+            body: String(at),
+          }),
+        );
+        expect(response.status).toBe(200);
+      });
+      yield* advance(revoke.expires - 1);
+      const late = yield* call(reader, "/p/project", query);
+      expect(late.status).toBe(200);
+      expect(yield* Effect.promise(() => late.json())).toEqual({
+        ...view,
+        health: "unknown",
+        blockers: ["The observation expired. Check the service independently."],
+      });
+      yield* advance(revoke.expires);
       const stopped = yield* snapshot;
-      expect((yield* call(owner, "/p/environment")).status).toBe(403);
-      expect((yield* call(owner, "/p/project", query)).status).toBe(403);
-      expect(namespace.calls).toHaveLength(10);
+      expect((yield* call(reader, "/p/environment")).status).toBe(403);
+      expect((yield* call(reader, "/p/project", query)).status).toBe(403);
+      const expired = yield* call(reader, "/p/mcp", rpc("get_environment"));
+      expect(expired.status).toBe(200);
+      expect(yield* Effect.promise(() => expired.json())).toMatchObject({
+        id: 1,
+        error: { code: -32003 },
+      });
+      expect(namespace.calls).toHaveLength(12);
       expect(yield* snapshot).toBe(stopped);
     }),
   ),
