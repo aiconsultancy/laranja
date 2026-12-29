@@ -530,3 +530,22 @@ test("the TRX byte limit includes the BOM and accepts exactly 256 KiB", () =>
       "evidence",
     );
   }).pipe(Effect.runPromise));
+
+test("whole-second TRX durations omit fractional ticks", () =>
+  Effect.gen(function* () {
+    const xml = pass
+      .toString()
+      .replace("38.2317890", "37.2317890")
+      .replace("38.9890610", "37.9915990")
+      .replace("00.0025710", "01");
+    const report = encode(xml);
+    expect(hash(report)).toBe(yield* checkTRX(report, 0, 2000));
+    for (const duration of ["00", "02", "01.", "01.0", "01.000000"])
+      expect(
+        (yield* checkTRX(
+          encode(xml.replace("00:00:01", "00:00:" + duration)),
+          0,
+          2000,
+        ).pipe(Effect.flip)).phase,
+      ).toBe("evidence");
+  }).pipe(Effect.runPromise));

@@ -56,12 +56,12 @@ function interval(
     start === undefined ||
     end === undefined ||
     end <= start ||
-    !/^00:[0-5]\d:[0-5]\d\.\d{7}$/.test(time)
+    !/^00:[0-5]\d:[0-5]\d(?:\.\d{7})?$/.test(time)
   )
     return;
   const duration =
     (BigInt(time.slice(3, 5)) * 60n + BigInt(time.slice(6, 8))) * 10000000n +
-    BigInt(time.slice(9));
+    (time.length === 8 ? 0n : BigInt(time.slice(9)));
   // NUnit times the test separately from its wall-clock stamps.
   const skew = end - start - duration;
   if (duration === 0n || skew < -driftTicks || skew > driftTicks) return;
