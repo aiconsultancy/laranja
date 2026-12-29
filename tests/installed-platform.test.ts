@@ -17,6 +17,8 @@ import type { JWTPayload } from "jose";
 
 import {
   claimFirstOwner,
+  firstOwnerSession,
+  InvitationTime,
   OwnerControl,
   revokeFirstOwnerInvitation,
 } from "../src/hosts/first-owner.ts";
@@ -105,18 +107,28 @@ const setup = Effect.fnUntraced(function* (
     caller = resource(token),
     query: unknown = { scope },
     changes: Partial<typeof InstallationVerifier.Service> = {},
+    time = instance.time,
+    timer: Clock.Clock = clock,
   ) =>
     readInstalledPlatform(caller, query).pipe(
       Effect.provideService(OwnerControl, owner),
+      Effect.provideService(InvitationTime, time),
       Effect.provideService(InstallationVerifier, {
         current,
         probe,
         ...changes,
       }),
       Effect.provideContext(visitor),
+      Effect.provideService(Clock.Clock, timer),
+    );
+  const check = (input: Request) =>
+    firstOwnerSession(input).pipe(
+      Effect.provideService(OwnerControl, owner),
+      Effect.provideContext(visitor),
       at,
     );
   return {
+    check,
     run,
     token,
     signIn,
@@ -247,6 +259,18 @@ test("uncertain health, stale evidence, project mismatch and changed pins cannot
       const { run, measurement, current, now } = yield* setup(db);
       yield* run();
       const { project, health, serving } = measurement;
+      const withProbe = (patch: object) =>
+        run(undefined, undefined, {
+          probe: (_, probeId) =>
+            Effect.succeed({
+              ...measurement,
+              probeId,
+              epoch: 2,
+              project: { ...project, platform },
+              ...patch,
+            }),
+        });
+      expect((yield* withProbe({})).healthy).toBe(true);
       for (const patch of [
         { startedAt: now * 1000 - 1 },
         { health: { ...health, api: "down" } },
@@ -260,18 +284,7 @@ test("uncertain health, stale evidence, project mismatch and changed pins cannot
         },
         { project: { ...project, platform, protected: false } },
       ])
-        yield* refused(
-          run(undefined, undefined, {
-            probe: (_, probeId) =>
-              Effect.succeed({
-                ...measurement,
-                probeId,
-                epoch: 2,
-                project: { ...project, platform },
-                ...patch,
-              }),
-          }),
-        );
+        yield* refused(withProbe(patch));
       let count = 0;
       yield* refused(
         run(undefined, undefined, {
@@ -365,5 +378,96 @@ test("a fresh owner sign-in still works after the original invitation expires", 
       expect(wire.observedAt).toBe(later * 1000);
       db.run("INSERT INTO quarantine VALUES(1)");
       yield* refused(run(resource(freshToken)));
+    }).pipe(Effect.scoped),
+  ));
+
+test("the owner check refuses a wrong method, a different subject and a stale sign-in directly", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { now, check, token, clock, signIn } = yield* setup(db);
+      expect((yield* check(resource(token))).owner.state).toBe("claimed");
+      for (const input of [
+        request(token),
+        resource(yield* signIn({}, "other")),
+      ]) {
+        expect((yield* Effect.flip(check(input))).reason).toBe("denied");
+      }
+      yield* clock.setTime((now + 299) * 1000);
+      expect((yield* Effect.flip(check(resource(token)))).reason).toBe(
+        "denied",
+      );
+    }).pipe(Effect.scoped),
+  ));
+
+test("recheck the pin, admission and both signed deadlines after the last clock transaction closes", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const change of [
+        "stable",
+        "before-epoch",
+        "before-second",
+        "epoch",
+        "freeze",
+        "second",
+        "assertion",
+        "sign-in",
+      ]) {
+        using db = fresh();
+        const { now, run, current, instance, clock, signIn } = yield* setup(db);
+        const age = change === "sign-in" ? 298 : 0;
+        yield* clock.setTime((now + age) * 1000);
+        const token = yield* signIn({
+          exp: now + age + (change === "assertion" ? 1 : 600),
+        });
+        let pins = 0;
+        let sessions = 0;
+        let offset = 0;
+        let epoch = 0;
+        const gate = InvitationTime.of({
+          exclusive(run) {
+            const final = pins === 2 && ++sessions === 2;
+            if (final && change === "before-epoch") epoch++;
+            if (final && change === "before-second") offset = 1000;
+            const result = instance.time.exclusive(run);
+            if (final) {
+              if (change === "freeze")
+                db.run("INSERT INTO quarantine VALUES(1)");
+              if (change === "epoch") epoch++;
+              if (["second", "assertion", "sign-in"].includes(change))
+                offset = 1000;
+            }
+            return result;
+          },
+        });
+        const timer: Clock.Clock = {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeMillisUnsafe: () =>
+            clock.currentTimeMillisUnsafe() + offset,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          monotonicTimeNanos: clock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+          sleep: (duration) => clock.sleep(duration),
+        };
+        const read = run(
+          resource(token),
+          undefined,
+          {
+            current: () => {
+              pins++;
+              const pin = current();
+              return { ...pin, epoch: pin.epoch + epoch };
+            },
+          },
+          gate,
+          timer,
+        );
+        if (change === "stable") expect((yield* read).healthy).toBe(true);
+        else yield* refused(read);
+        expect(sessions).toBe(2);
+        expect(pins).toBe(change === "before-second" ? 2 : 3);
+        if (offset !== 0) yield* refused(run(resource(token)));
+      }
     }).pipe(Effect.scoped),
   ));

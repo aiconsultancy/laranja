@@ -273,6 +273,7 @@ export const firstOwnerStatus = Effect.map(
   (owner) => owner.state,
 );
 
+// Each caller checks its exact method, URL and origin before authenticating.
 const authenticate = Effect.fnUntraced(function* (
   request: Request,
   reservation: typeof OwnerReservation.Type,

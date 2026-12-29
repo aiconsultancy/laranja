@@ -275,7 +275,13 @@ const inspect = Effect.fn("installation.verify")(
       selfManaged: true,
       claim,
     });
-    return { verification, observedAt: observed.finishedAt };
+    return {
+      verification,
+      observedAt: observed.finishedAt,
+      pin,
+      checkedAt: now,
+      entered,
+    };
   },
   Effect.timeoutOrElse({
     duration: "30 seconds",
@@ -309,11 +315,11 @@ export const readInstalledPlatform = Effect.fn("installation.readPlatform")(
       input,
       strict,
     );
+    const clock = yield* Clock.Clock;
+    const began = clock.monotonicTimeNanosUnsafe();
     const session = yield* firstOwnerSession(request);
-    const { verification, observedAt } = yield* inspect(
-      session.owner.reservation.target,
-      { ...session, scope },
-    );
+    const { verification, observedAt, pin, checkedAt, entered } =
+      yield* inspect(session.owner.reservation.target, { ...session, scope });
     const result = InstalledPlatform.make({
       team: "Platform",
       name: "Laranja",
@@ -324,18 +330,35 @@ export const readInstalledPlatform = Effect.fn("installation.readPlatform")(
       observedAt,
       recovery,
     });
-    const clock = yield* Clock.Clock;
-    const time = yield* InvitationTime;
-    const failure = time.exclusive((advance) =>
+    const host = yield* InstallationVerifier;
+    const journal = yield* InvitationTime;
+    const second = Math.floor(checkedAt / 1000);
+    const failure = journal.exclusive((advance) =>
       invitationSubmissionFailure(clock, advance, {
-        start: Math.max(session.owner.boundAt, Math.floor(observedAt / 1000)),
-        end: Math.min(
-          session.deadline,
-          Math.floor((observedAt + 30000) / 1000),
-        ),
+        start: second,
+        end: second + 1,
       }),
     );
     if (failure) return yield* unavailable();
+    // Closing the clock transaction can itself take time or invalidate
+    // admission. Take one synchronous pin and time check after it closes.
+    const latest = readPin(host.current());
+    const now = clock.currentTimeMillisUnsafe();
+    if (!Schema.is(time)(now)) return yield* unavailable();
+    const deliverySecond = Math.floor(now / 1000);
+    if (deliverySecond > second) {
+      // A refused late delivery must not lose the newer clock observation.
+      journal.exclusive((advance) => advance(deliverySecond));
+      return yield* unavailable();
+    }
+    if (
+      !Option.exists(latest, (value) => samePin(value, pin)) ||
+      now < checkedAt ||
+      now >= session.deadline * 1000 ||
+      now - entered >= 30_000 ||
+      !beforeDeadline(clock.monotonicTimeNanosUnsafe() - began)
+    )
+      return yield* unavailable();
     return result;
   },
   Effect.timeoutOrElse({
