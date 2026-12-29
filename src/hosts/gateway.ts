@@ -984,9 +984,11 @@ export function gatewayHandler(
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
       ),
-      // Sync delivers directly even at the runtime's inline continuation limit.
+      // Sync checks deferred interruption before the next continuation.
       Effect.flatMap((ready) =>
-        Effect.sync(() => (typeof ready === "function" ? ready() : ready)),
+        typeof ready === "function"
+          ? Effect.interruptible(Effect.sync(ready))
+          : Effect.succeed(ready),
       ),
     );
 }

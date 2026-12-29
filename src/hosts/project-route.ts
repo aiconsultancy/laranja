@@ -187,7 +187,6 @@ export function withPipeline(
   };
   const handoff = (response: Response) => {
     if (refused) return error(403);
-    if (!requested) return response;
     try {
       if (!selected) return unchanged() ? response : error(403);
       const current = () =>
@@ -205,6 +204,10 @@ export function withPipeline(
       return error(403);
     }
   };
+  const prepare = (response: Response) => {
+    if (refused) return error(403);
+    return requested ? () => handoff(response) : response;
+  };
   return {
     current: preview && verification ? unchanged : undefined,
     project:
@@ -213,9 +216,9 @@ export function withPipeline(
         : base,
     prepare: <E>(response: Effect.Effect<Response, E>) =>
       Effect.match(response, {
-        onSuccess: (encoded) => () => handoff(encoded),
-        onFailure: (failure) => () =>
-          handoff(failure instanceof Response ? failure : error(503)),
+        onSuccess: prepare,
+        onFailure: (failure) =>
+          prepare(failure instanceof Response ? failure : error(503)),
       }),
   };
 }

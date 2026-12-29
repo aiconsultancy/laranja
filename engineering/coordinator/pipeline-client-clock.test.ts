@@ -1,14 +1,6 @@
 import { expect, test } from "bun:test";
 
-import {
-  Console,
-  Effect,
-  Clock,
-  Duration,
-  Deferred,
-  Scheduler,
-  Schema,
-} from "effect";
+import { Console, Effect, Clock, Duration, Deferred, Schema } from "effect";
 import { customFetch } from "jose";
 
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
@@ -722,7 +714,7 @@ test.each([
             }),
           ),
           Effect.provideService(Clock.Clock, clock),
-          // Observe the actual gateway reply even when the CLI disconnects.
+          // Request cleanup may mask interruption until final delivery.
           Effect.uninterruptible,
         );
       if (route === "cli" || route === "unscoped cli") {
@@ -760,6 +752,15 @@ test.each([
       }
       expect(cleaned).toBe(true);
       expect(users).toHaveLength(route === "cli" || route === "mcp" ? 1 : 0);
+      // A CLI disconnect interrupts the gateway fiber itself. It must
+      // return nothing even to the masked caller. HTTP retains a 403.
+      if (
+        (route === "cli" || route === "unscoped cli") &&
+        reason === "disconnect"
+      ) {
+        expect(responses).toHaveLength(0);
+        return;
+      }
       expect(responses).toHaveLength(1);
       expect(responses[0]?.status).toBe(403);
       expect(responses[0]?.body).toBeNull();
@@ -821,87 +822,4 @@ test.each(["project", "mcp"])(
       expect(Number((yield* config.get({})).revision)).toBe(1);
     }).pipe(Effect.scoped, Effect.runPromise);
   },
-);
-
-test.each(["tools/list", "tools/call"])(
-  "the final %s grant sample and release survive a forced scheduler boundary",
-  (method) =>
-    Effect.gen(function* () {
-      const { db, reader, host, now } = yield* fixture;
-      const env = {
-        ...site().env,
-        ACCESS_POLICY: yield* Schema.encodeEffect(
-          Schema.fromJsonString(Schema.Unknown),
-        )(binding.policy),
-      };
-      const handler = gatewayHandler(
-        trackedAccess,
-        undefined,
-        pipelineReader(db, host),
-      );
-      const request = new Request(origin + "/p/mcp", {
-        method: "POST",
-        headers: {
-          "Cf-Access-Jwt-Assertion": reader,
-          "Content-Type": "application/json",
-        },
-        body: yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(
-          {
-            jsonrpc: "2.0",
-            id: 1,
-            method,
-            ...(method === "tools/call" && {
-              params: { name: "get_pipeline", arguments: {} },
-            }),
-          },
-        ),
-      });
-      const fiber = yield* Effect.fiber;
-      const source = yield* Clock.Clock;
-      let cleaned = false;
-      let sampled = false;
-      let delivered = false;
-      let expired = false;
-      const wall = () => {
-        if (cleaned && !delivered) {
-          sampled = true;
-          // Place just this test fiber at Effect 4.2.1's inline continuation
-          // boundary. A map at this point defers delivery to the run loop.
-          Reflect.set(fiber, "currentOpCount", 31);
-        }
-        return (now + (expired ? 60 : 0)) * 1000;
-      };
-      const clock: Clock.Clock = {
-        currentTimeNanos: source.currentTimeNanos,
-        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
-        currentTimeMillis: Effect.sync(wall),
-        currentTimeMillisUnsafe: wall,
-        monotonicTimeNanos: source.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
-        sleep: (duration) => source.sleep(duration),
-      };
-      const scheduler = new Scheduler.MixedScheduler();
-      scheduler.shouldYield = (running) => {
-        if (running !== fiber || !sampled || delivered || expired) return false;
-        expired = true;
-        return true;
-      };
-      yield* handler(
-        atCleanup(request, () => {
-          cleaned = true;
-        }),
-        env,
-      ).pipe(
-        Effect.flatMap((response) => {
-          delivered = true;
-          expect(response.status).toBe(200);
-          expect(expired).toBe(false);
-          return Effect.void;
-        }),
-        Effect.provideService(Clock.Clock, clock),
-        Effect.provideService(Scheduler.Scheduler, scheduler),
-      );
-      expect(sampled).toBe(true);
-      expect(delivered).toBe(true);
-    }).pipe(Effect.scoped, Effect.runPromise),
 );

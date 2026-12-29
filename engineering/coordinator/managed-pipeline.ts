@@ -288,7 +288,8 @@ const readAttempt = Effect.fn("pipeline.read")(
 
 // A cancelled reader must release its own pending verifier or source work.
 // Keep the final synchronous check too, including for non-yielding lookups.
-export function checkedPipeline(
+function deliverPipeline<A>(
+  project: (response: Response, current: () => boolean) => A,
   db: DatabaseSync,
   host: PipelineHost,
   request: Request,
@@ -303,9 +304,18 @@ export function checkedPipeline(
   return Effect.raceFirst(cancelled, readAttempt(db, host, request)).pipe(
     Effect.ensuring(releaseUnread(request)),
     Effect.flatMap(({ outcome, current }) => {
-      if (!current()) return Effect.fail(denied());
+      // Effect 4.2.1 sync hands off to the next continuation after checking
+      // deferred interruption. Even restoring a local scheduler service
+      // between the grant and the consumer can yield. Map every failed
+      // synchronous guard back to a grant refusal at this boundary.
       if (Exit.isSuccess(outcome))
-        return Effect.succeed({ response: outcome.value, current });
+        return Effect.interruptible(
+          Effect.sync(() => {
+            if (!current()) throw denied();
+            return project(outcome.value, current);
+          }),
+        );
+      if (!current()) return Effect.fail(denied());
       if (Exit.hasInterrupts(outcome) || Exit.hasDies(outcome))
         return Effect.fail(unavailable());
       return Effect.failCause(outcome.cause);
@@ -314,6 +324,19 @@ export function checkedPipeline(
   );
 }
 
+export function checkedPipeline(
+  db: DatabaseSync,
+  host: PipelineHost,
+  request: Request,
+) {
+  return deliverPipeline(
+    (response, current) => ({ response, current }),
+    db,
+    host,
+    request,
+  );
+}
+
 export function readPipeline(...args: Parameters<typeof checkedPipeline>) {
-  return checkedPipeline(...args).pipe(Effect.map(({ response }) => response));
+  return deliverPipeline((response) => response, ...args);
 }
