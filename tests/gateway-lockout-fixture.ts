@@ -163,15 +163,22 @@ const switchInput = Schema.decodeUnknownOption(
   }),
 );
 
+export type Checkpoint = (
+  body: unknown,
+  signal: AbortSignal,
+) => Promise<(activeDeployment: string | undefined) => boolean>;
+
 export function gatewayProvider({
   initialHistory = promotionHistory,
   retainedBundle = retained.bundle,
   promotedBundle = candidate.bundle,
+  beforeCommit,
   afterCommit,
 }: {
   readonly initialHistory?: readonly (typeof promotionHistory)[number][];
   readonly retainedBundle?: typeof retained.bundle;
   readonly promotedBundle?: typeof candidate.bundle;
+  readonly beforeCommit?: Checkpoint;
   readonly afterCommit?: (signal: AbortSignal) => Promise<Response>;
 } = {}) {
   let deployments = initialHistory;
@@ -206,6 +213,14 @@ export function gatewayProvider({
         }
         if (request.url === deploymentsUrl && request.method === "POST") {
           const body: unknown = await request.json();
+          if (beforeCommit) {
+            const permit = await beforeCommit(body, request.signal);
+            if (permit(deployments[0]?.id) !== true)
+              return new Response(null, { status: 403 });
+          }
+          // The checkpoint may finish after the CLI has stopped waiting.
+          if (request.signal.aborted)
+            return new Response(null, { status: 409 });
           mutations.push(body);
           const parsed = switchInput(body);
           if (parsed._tag === "None")

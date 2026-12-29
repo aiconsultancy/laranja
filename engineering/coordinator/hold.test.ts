@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import { customFetch } from "jose";
 
+import { Policy, verifier } from "../../src/hosts/access.ts";
 import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
+import { recoveryClock } from "./hold-clock.ts";
 import { identities } from "./identity-fixture.ts";
+import { authenticatedActor } from "./identity.ts";
 import { withRuntime } from "./runtime.ts";
 import {
   access,
@@ -236,3 +241,102 @@ test.each(["pending", "healthy", "failed", "reserved", "approved"])(
     ),
   30000,
 );
+
+test("recovery requires a monotone clock inside the signed issued-at and not-before window", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      const policy = yield* Schema.decodeEffect(Policy)({
+        issuer: keys.issuer,
+        audience: keys.audience,
+        members: [],
+        grants: [],
+      });
+      const verify = verifier({
+        [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
+      });
+      const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+      const start = (now - 10) * 1000;
+      const end = (now + 3600) * 1000;
+      for (const claims of [
+        { iat: now - 10 },
+        { iat: now - 60, nbf: now - 10 },
+      ]) {
+        const token = yield* keys.token(human, { ...claims, exp: end / 1000 });
+        const { sessionActiveAt } = yield* authenticatedActor(
+          policy,
+          new Request("https://coordinator.test", {
+            headers: { "Cf-Access-Jwt-Assertion": token },
+          }),
+          verify,
+        );
+        const source = yield* TestClock.make();
+        const valid = Effect.fnUntraced(function* (
+          samples: readonly number[],
+          checkedAt: number,
+          recordedAt: number,
+        ) {
+          const check = recoveryClock(source, 0);
+          for (const sample of samples) {
+            yield* source.setTime(sample);
+            yield* check.clock.currentTimeMillis;
+          }
+          return check.validAt(sessionActiveAt, checkedAt, recordedAt);
+        });
+        expect(yield* valid([], start, start)).toBe(false);
+        expect(yield* valid([start], start, start)).toBe(true);
+        expect(yield* valid([start - 1], start, start)).toBe(false);
+        expect(yield* valid([start + 1], start, start)).toBe(false);
+        expect(yield* valid([start + 1, start], start + 1, start + 1)).toBe(
+          false,
+        );
+        expect(yield* valid([start], start + 1, start)).toBe(false);
+        expect(yield* valid([start], start, end - 1)).toBe(true);
+        expect(yield* valid([start], start, end)).toBe(false);
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+test("a fresh assertion cannot hide a rewind during the signing key lookup", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      const policy = yield* Schema.decodeEffect(Policy)({
+        issuer: keys.issuer,
+        audience: keys.audience,
+        members: [],
+        grants: [],
+      });
+      const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+      const token = yield* keys.token(human, { iat: now - 60, exp: now + 600 });
+      for (const rewind of [false, true]) {
+        const source = yield* TestClock.make();
+        yield* source.setTime((now + 90) * 1000);
+        const check = recoveryClock(source, 0);
+        const run = Effect.runPromiseWith(yield* Effect.context<never>());
+        const verify = verifier(
+          {
+            [customFetch]: () =>
+              run(
+                (rewind ? source.setTime(now * 1000) : Effect.void).pipe(
+                  Effect.as(new Response(keys.jwks)),
+                ),
+              ),
+          },
+          "tracked",
+        );
+        const { sessionActiveAt } = yield* authenticatedActor(
+          policy,
+          new Request("https://coordinator.test", {
+            headers: { "Cf-Access-Jwt-Assertion": token },
+          }),
+          verify,
+        ).pipe(Effect.provideService(Clock.Clock, check.clock));
+        expect(sessionActiveAt(now * 1000)).toBe(true);
+        expect(sessionActiveAt((now + 90) * 1000)).toBe(true);
+        const at = yield* source.currentTimeMillis;
+        expect(at).toBe((rewind ? now : now + 90) * 1000);
+        expect(check.validAt(sessionActiveAt, at, at)).toBe(!rewind);
+      }
+    }).pipe(Effect.scoped),
+  ));
