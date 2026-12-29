@@ -9,7 +9,12 @@ import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance, manifestKey, matchesDesired, pointerKey } from "./desired.ts";
 import { identities } from "./identity-fixture.ts";
-import { HistoryRow, rollbackRecoveryKey } from "./journal.ts";
+import {
+  HistoryRow,
+  rollbackRecoveryKey,
+  reconcileKey,
+  RecoveryReceipt,
+} from "./journal.ts";
 import { probeWindow } from "./observation-fixture.ts";
 import { activeCandidateKey } from "./proof.ts";
 import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
@@ -425,7 +430,35 @@ const rehearse = Effect.fnUntraced(function* (
         applied: live,
         pending: restored,
       });
+      const snapshot = inspect.pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Record(Schema.String, Schema.Unknown),
+          ),
+        ),
+      );
+      const load = Effect.fnUntraced(function* (rows: Record<string, unknown>) {
+        expect(
+          (yield* host.request(
+            scope,
+            new Request("https://coordinator.test/fixture-snapshot", {
+              method: "PUT",
+              body: yield* json(rows),
+            }),
+          )).status,
+        ).toBe(200);
+      });
+      const pending = yield* snapshot;
+      for (const applied of [null, live, { ...live, generation: 1 }]) {
+        yield* time(at + 3);
+        yield* load({ ...pending, applied, appliedAt: undefined });
+        expect(
+          (yield* client.recovery(successor, "Reconcile", restored)).status,
+        ).toBe(409);
+        expect((yield* snapshot)["pending"]).toEqual(restored);
+      }
       yield* time(at + 3);
+      yield* load(pending);
       expect(
         (yield* client.recovery(successor, "Reconcile", restored)).status,
       ).toBe(200);
@@ -434,6 +467,22 @@ const rehearse = Effect.fnUntraced(function* (
         appliedAt: at + 3,
         [key]: { recordedAt: at },
       });
+      const settled = yield* snapshot;
+      const record = reconcileKey(restored);
+      const ack = yield* Schema.decodeUnknownEffect(RecoveryReceipt)(
+        settled[record],
+      );
+      for (const invalid of [
+        { ...ack, acknowledgedAt: at + 2 },
+        { ...ack, target: live },
+      ]) {
+        yield* time(at + 4);
+        yield* load({ ...settled, [record]: invalid });
+        expect((yield* recover).status).toBe(409);
+      }
+      yield* time(at + 4);
+      yield* load(settled);
+      expect((yield* recover).status).toBe(200);
       expect(yield* status).toEqual({
         attempts: 3,
         switches: 3,

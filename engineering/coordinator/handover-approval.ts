@@ -63,6 +63,7 @@ export const HandoverApproval = Schema.Struct({
 // A backup Restore can attempt or complete the R2 write without being
 // the order that closed the SQLite gate. Its approval survives here too.
 export const reopeningKey = "handover:reopening";
+export const reopeningHistoryKey = "handover:reopening-history";
 export const reopeningAttemptsKey = "handover:reopening-attempts";
 export const ReopeningAttempts = Schema.Struct({
   fence: Schema.String,
@@ -687,19 +688,20 @@ export const approvedOrder = Effect.fnUntraced(function* (
 
 const decodeAttempts = Schema.decodeUnknownOption(ReopeningAttempts, strict);
 
-function retainedReopenings(kv: ReadStore) {
+export function retainedReopenings(kv: ReadStore) {
   const confirmed = kv.get(reopeningKey);
   const attempts = kv.get(reopeningAttemptsKey);
-  if (confirmed !== undefined) {
-    if (attempts !== undefined) return;
-    const saved = Option.getOrUndefined(decodeApproval(confirmed));
-    return saved && [saved];
-  }
-  if (attempts === undefined) return [];
-  const saved = Option.getOrUndefined(decodeAttempts(attempts));
+  const history = kv.get(reopeningHistoryKey);
+  const winner = Option.getOrUndefined(decodeApproval(confirmed));
+  if (confirmed !== undefined && (!winner || attempts !== undefined)) return;
+  if (!winner && history !== undefined) return;
+  const rows = history === undefined ? attempts : history;
+  if (rows === undefined) return winner ? [winner] : [];
+  const saved = Option.getOrUndefined(decodeAttempts(rows));
   const source = kv.get("migration:source");
   return saved?.fence &&
     saved.approvals.length &&
+    (!winner || saved.approvals.some((row) => sameDecision(row, winner))) &&
     Schema.is(ImportSource)(source) &&
     saved.fence !== source.version
     ? saved.approvals

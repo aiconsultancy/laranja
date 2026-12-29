@@ -481,6 +481,21 @@ test.each(["lose-reopening", "late-reopening"])(
         expect(reopening(yield* snapshot)).toEqual(
           outcome === "late-reopening" ? admitted : newest,
         );
+        const settled = yield* snapshot;
+        expect(settled.storage["handover:reopening-history"]).toEqual(
+          attempts(uncertain),
+        );
+        if (outcome === "late-reopening") {
+          expect(yield* stage(restorePaused, covered)).toBe(other);
+          // The backup lost the race. Its attempt still constrains renewal.
+          yield* site.loadSnapshot({
+            ...settled.storage,
+            [approvalKey(OrderDigest.make(other))]: admitted,
+          });
+          yield* host.restart;
+          expect((yield* approve(other, backup)).status).toBe(409);
+          expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
+        }
         expect(yield* readRelease).toEqual(written);
       }),
     ),

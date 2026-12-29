@@ -529,9 +529,10 @@ proof verification stops staging even when the bytes are identical.
 
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
-its refresh. The writer does not compare every acknowledgement against
-that history. Approval renewals check retained decisions for the same
-order. Keep the clock continuous across different orders too, including
+its refresh. Signed delivery and reconciliation check the preceding
+generation and its evidence. Reconcile a missing or contradictory record
+independently before retrying. Approval renewals check retained decisions
+for the same order. Keep the clock continuous across different orders too, including
 a backup Restore. If the clock moves backwards, suspend writes and
 reconcile stored times before resuming. Signed inspection and frozen
 conversion can refuse a contradictory timeline.
@@ -625,8 +626,9 @@ checks for the observed phase and stop on any disagreement.
   matching signed Pause execution. Check the approvals, policy windows
   and remaining Activate conditions above. Keep Restore available.
 - With the coordinator active, require
-  `importedOperations(frozenStore(rows), scope)` to resolve on the proposed
-  snapshot. Verify every expected reservation and the proposed recovery ID.
+  `importedOperations(frozenStore(rows), scope, { now, policy })` to resolve on the proposed
+  snapshot using current time and the authenticated policy snapshot.
+  Verify every expected reservation and the proposed recovery ID.
   On a frozen copy check `inspectTransfer` in Restore mode and
   `orderedPolicies` against the proposed approval and actual current rules.
   Record whether the current phase allows Restore and what is needed

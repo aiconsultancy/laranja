@@ -816,7 +816,7 @@ function observationTimes(
 // Do not acknowledge a successor before the last retained fact about
 // the predecessor. Imported pilot targets have no signed observation.
 // A refresh can follow a recorded claim, but must precede dispatch.
-export function afterPredecessor(
+export function predecessorWindow(
   kv: Reader,
   through: number,
   claim?: typeof RollbackRecoveryReceipt.Type,

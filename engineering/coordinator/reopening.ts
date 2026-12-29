@@ -8,6 +8,9 @@ import {
   ReopeningAttempts as Attempts,
   reopeningAttemptsKey as attemptsKey,
   reopeningKey as confirmedKey,
+  reopeningHistoryKey,
+  retainedReopenings,
+  sameDecision,
   attemptOrder,
   restoreOrderKey,
   decisionWindow,
@@ -21,6 +24,7 @@ import {
 export const hasReopening = (kv: ReadStore) =>
   kv.get(restoreOrderKey) !== undefined ||
   kv.get(attemptsKey) !== undefined ||
+  kv.get(reopeningHistoryKey) !== undefined ||
   kv.get(confirmedKey) !== undefined;
 
 type Approval = typeof HandoverApproval.Type;
@@ -63,6 +67,8 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   const decisions: Decision[] = [];
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
+  if (saved === undefined && kv.get(reopeningHistoryKey) !== undefined)
+    return yield* Effect.fail(conflict());
   if (!execution) {
     if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
     return { decisions, record: undefined };
@@ -80,7 +86,13 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     const approval = yield* decodeConfirmed(saved).pipe(
       Effect.mapError(conflict),
     );
-    if (attempts || !matches(approval)) return yield* Effect.fail(conflict());
+    const records = retainedReopenings(kv);
+    if (
+      !records ||
+      new Set(records.map(stampOf)).size !== records.length ||
+      !records.every(matches)
+    )
+      return yield* Effect.fail(conflict());
     return {
       decisions,
       record: superseded
@@ -153,7 +165,11 @@ export const confirmReopening = (
   storage.transactionSync(() => {
     const { kv } = storage;
     if (kv.get(confirmedKey) !== undefined) return true;
-    if (!validNow()) return false;
+    const records = retainedReopenings(kv);
+    if (!records?.some((row) => sameDecision(row, approval)) || !validNow())
+      return false;
+    // Keep the entire sequence, including unsuccessful backup orders.
+    if (records.length > 1) kv.put(reopeningHistoryKey, kv.get(attemptsKey));
     kv.put(confirmedKey, approval);
     kv.delete(attemptsKey);
     return true;

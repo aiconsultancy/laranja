@@ -3,7 +3,6 @@ import { Clock, Effect, Schema } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import {
-  afterPredecessor,
   authorityTime,
   authorize,
   checkRelease,
@@ -22,6 +21,7 @@ import { Target } from "./delivery.ts";
 import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { approveOrder } from "./handover-approval.ts";
+import { afterPredecessor } from "./handover.ts";
 import { history } from "./history.ts";
 import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
 import {
@@ -88,7 +88,8 @@ const command = Effect.fnUntraced(function* (
             )
           : yield* checkRelease(kv, control, bindings.STORE, session, writer);
       if (!(checked <= now)) return yield* Effect.fail(deny());
-      if (!afterPredecessor(kv, now)) return yield* Effect.fail(deny(409));
+      if (!afterPredecessor(kv, target.scope, target.generation, now))
+        return yield* Effect.fail(deny(409));
       checked = now;
     });
     return yield* deliver(
@@ -107,7 +108,7 @@ const command = Effect.fnUntraced(function* (
           });
         }),
         acknowledgementTime: () =>
-          afterPredecessor(kv, checked)
+          afterPredecessor(kv, target.scope, target.generation, checked)
             ? authorityTime(session, clock.currentTimeMillisUnsafe(), checked)
             : deny(409),
       },
@@ -125,7 +126,12 @@ const command = Effect.fnUntraced(function* (
       !Schema.is(Schema.NullOr(Target))(applied) ||
       (applied && applied.scope !== target.scope) ||
       !validApplied(kv, state, applied) ||
-      !afterPredecessor(kv, yield* Clock.currentTimeMillis) ||
+      !afterPredecessor(
+        kv,
+        target.scope,
+        target.generation,
+        yield* Clock.currentTimeMillis,
+      ) ||
       !(yield* canPrepareDelivery(bindings.STORE, target, applied)) ||
       !sameTarget((yield* bindings.PROVIDER.read(target.scope)).target, applied)
     )

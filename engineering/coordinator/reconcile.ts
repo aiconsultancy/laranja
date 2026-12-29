@@ -5,7 +5,6 @@ import type {
 import { Clock, Effect, Option, Schema } from "effect";
 
 import {
-  afterPredecessor,
   authorityTime,
   current,
   deny,
@@ -13,7 +12,8 @@ import {
   type Session,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment, inFlight } from "./environment.ts";
+import { Environment, Generation, inFlight } from "./environment.ts";
+import { afterPredecessor } from "./handover.ts";
 import {
   RecoveryReceipt,
   matchesRollbackClaim,
@@ -121,7 +121,14 @@ export const reconcile = Effect.fnUntraced(function* (
       if (
         !latest ||
         latest.applied !== ack.applied ||
-        (!latest.applied && !afterPredecessor(kv, checked, recovery)) ||
+        (!latest.applied &&
+          !afterPredecessor(
+            kv,
+            scope,
+            Generation.make(target.generation - 1),
+            checked,
+            recovery,
+          )) ||
         (latest.applied && latest.since !== ack.since) ||
         !matchesRollbackClaim(
           kv,

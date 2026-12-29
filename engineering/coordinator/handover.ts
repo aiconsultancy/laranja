@@ -1,7 +1,11 @@
 import { Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
-import { journalChronology, unobserved } from "./authority.ts";
+import {
+  journalChronology,
+  predecessorWindow,
+  unobserved,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
   Environment,
@@ -472,6 +476,40 @@ export const legacyKey = "migration:legacy-source";
 export const decodeSource = Schema.decodeUnknownOption(ImportSource, {
   onExcessProperty: "error",
 });
+// Only the first delivery starts empty. A pilot has no coordinator
+// acknowledgement, so require its exact imported target instead.
+const decodeAppliedTarget = Schema.decodeUnknownOption(Schema.NullOr(Target), {
+  onExcessProperty: "error",
+});
+export function afterPredecessor(
+  kv: Parameters<typeof predecessorWindow>[0],
+  scope: typeof Scope.Type,
+  generation: typeof Generation.Type,
+  through: number,
+  claim?: Parameters<typeof predecessorWindow>[2],
+) {
+  const prior = Option.getOrUndefined(decodeAppliedTarget(kv.get("applied")));
+  if (prior === undefined) return false;
+  const raw = kv.get("migration:source");
+  if (prior === null) {
+    if (generation !== 0 || raw !== undefined) return false;
+  } else {
+    if (prior.scope !== scope || prior.generation !== generation) return false;
+    const source = Option.getOrUndefined(decodeSource(raw));
+    if (
+      raw !== undefined &&
+      (!source ||
+        source.target.scope !== scope ||
+        source.target.generation > generation)
+    )
+      return false;
+    if (kv.get("appliedAt") === undefined) {
+      if (!source || !sameTarget(source.target, prior)) return false;
+    } else if (source?.target.generation === generation) return false;
+  }
+  return predecessorWindow(kv, through, claim);
+}
+
 export function matchesTarget(
   pointer: typeof State.Type,
   target: typeof Target.Type,

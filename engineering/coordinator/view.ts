@@ -19,7 +19,6 @@ import {
   policyWindow,
   Report,
   signedObservation,
-  afterPredecessor,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
@@ -34,6 +33,7 @@ import {
   rollbackPlan,
   Scope,
 } from "./environment.ts";
+import { afterPredecessor } from "./handover.ts";
 import { authenticatedActor } from "./identity.ts";
 import {
   Authority,
@@ -399,7 +399,7 @@ const options = Effect.fnUntraced(function* (
     if (promotion) yield* propose("Request", promotion).pipe(Effect.ignore);
     const recovery = rollbackPlan(state);
     const rollback = recovery && next(recovery);
-    if (rollback && observed && afterPredecessor(kv, now)) {
+    if (rollback && observed && afterPredecessor(kv, scope, generation, now)) {
       if (
         !(yield* canPrepareDelivery(bindings.STORE, rollback, observed).pipe(
           Effect.orElseSucceed(() => false),
@@ -421,7 +421,7 @@ const options = Effect.fnUntraced(function* (
     if (
       state.executor === principal &&
       !applied &&
-      afterPredecessor(kv, now) &&
+      afterPredecessor(kv, scope, target.generation, now) &&
       started(kv, execution(state), state.executor) &&
       rollbackRecovery(kv, execution(state)) === undefined
     ) {
