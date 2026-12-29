@@ -179,6 +179,7 @@ type Intent =
       readonly _tag: "Approve";
       readonly host: ApprovalHost;
       readonly expected: typeof Target.Type;
+      readonly signed: boolean;
     };
 
 function guard(
@@ -213,13 +214,30 @@ function guard(
   );
 
   // The host resolves trusted synchronous snapshots at each boundary.
-  // This guards preparation only. Journal admission is a separate step.
-  return () => {
+  // Signed admission calls the same guard inside its journal transaction.
+  return (deadline = expires) => {
     try {
       const before = clock.currentTimeMillisUnsafe();
+      let end = Math.min(deadline, expires);
       if (intent._tag === "Approve") {
         const prior = saved(intent.host.retained(op));
-        if (Option.isNone(prior) || !sameRecord(prior.value, record))
+        if (Option.isNone(prior)) return false;
+        const { authority } = prior.value.entry;
+        if (intent.signed) {
+          if (
+            !authority ||
+            authority.delegation ||
+            authority.policyVersion !== registered.policyVersion
+          )
+            return false;
+          end = Math.min(end, authority.expires);
+        } else if (authority) return false;
+        if (
+          !sameRecord(prior.value, {
+            ...record,
+            entry: { ...record.entry, ...(authority ? { authority } : {}) },
+          })
+        )
           return false;
       }
       const current = read(host.current());
@@ -240,7 +258,7 @@ function guard(
         !actor.sessionActiveAt(before) ||
         !actor.sessionActiveAt(now) ||
         !Number.isSafeInteger(now) ||
-        now >= expires
+        now >= end
       )
         return false;
       last = now;
@@ -353,19 +371,50 @@ const prepare = Effect.fn("coordinator.prepareDirectChange")(function* (
   );
   if (!check()) return yield* Effect.fail(deny());
   if (Result.isFailure(result)) return yield* Effect.fail(result.failure);
-  if (intent._tag === "Request") return input;
-  return Change.make({
-    ...target,
-    actor: actor.principal,
-    allowed: true,
-    action: { _tag: "Approve", fresh: true },
-  });
+  const command =
+    intent._tag === "Request"
+      ? input
+      : Change.make({
+          ...target,
+          actor: actor.principal,
+          allowed: true,
+          action: { _tag: "Approve", fresh: true },
+        });
+  return { command, registered, check, expires: actor.expires };
+});
+
+export const DirectIntent = Schema.Struct({
+  action: Schema.Literals(["Request", "Approve"]),
+  target: Target,
+});
+
+export const prepareDirectAdmission = Effect.fn(
+  "coordinator.prepareDirectAdmission",
+)(function* (
+  host: ApprovalHost,
+  request: Request,
+  { action, target }: typeof DirectIntent.Type,
+) {
+  const prepared = yield* prepare(
+    request,
+    action === "Request"
+      ? { _tag: action, host, operation: target.operation }
+      : { _tag: action, host, expected: target, signed: true },
+  );
+  if (!sameTarget(target, prepared.command)) return yield* Effect.fail(deny());
+  const authority = yield* Schema.decodeEffect(Authority)({
+    policyVersion: prepared.registered.policyVersion,
+    expires: prepared.expires,
+  }).pipe(Effect.mapError(deny));
+  return { ...prepared, authority };
 });
 
 // Only produce inputs to the existing isolated Domain journal.
 export const directReservation = Effect.fn("coordinator.directReservation")(
   (host: DirectHost, request: Request, operation: unknown) =>
-    prepare(request, { _tag: "Request", host, operation }),
+    prepare(request, { _tag: "Request", host, operation }).pipe(
+      Effect.map(({ command }) => command),
+    ),
 );
 
 export const directApproval = Effect.fn("coordinator.directApproval")(
@@ -374,6 +423,11 @@ export const directApproval = Effect.fn("coordinator.directApproval")(
       target,
       strict,
     ).pipe(Effect.mapError(deny));
-    return yield* prepare(request, { _tag: "Approve", host, expected });
+    return (yield* prepare(request, {
+      _tag: "Approve",
+      host,
+      expected,
+      signed: false,
+    })).command;
   },
 );

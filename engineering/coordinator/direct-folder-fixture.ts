@@ -23,12 +23,18 @@ export const request = (token = owner) =>
     method: "POST",
     headers: { "Cf-Access-Jwt-Assertion": token },
   });
-export const setup = Effect.fnUntraced(function* () {
+export const setup = Effect.fnUntraced(function* (
+  identity: { issuer: string; verify: typeof authorize; token: string } = {
+    issuer: policy.issuer,
+    verify: authorize,
+    token: owner,
+  },
+) {
   const { env, values } = fixture();
   const binding = {
     ...destination,
     revision: 1,
-    policy: { ...policy, changeScope },
+    policy: { ...policy, issuer: identity.issuer, changeScope },
     testsRequired: false,
     lockedTestsRequired: false,
   };
@@ -39,7 +45,7 @@ export const setup = Effect.fnUntraced(function* () {
     state: () => Effect.succeed(snapshot),
     archiveStateNow: () => ({ ...snapshot, observationRevision: 1 }),
   };
-  const directory = { current: () => [site], verify: authorize };
+  const directory = { current: () => [site], verify: identity.verify };
   const html = new TextEncoder().encode("<p>Welcome</p>");
   const css = new TextEncoder().encode("p{color:green}");
   const upload = {
@@ -51,8 +57,18 @@ export const setup = Effect.fnUntraced(function* () {
     generation: 0,
     artifactDigest: bundleDigest(html, css),
   };
-  const view = yield* reviewDirectSite(directory, request(), input, upload);
-  const archive = yield* archiveDirectSite(directory, request(), view, upload);
+  const view = yield* reviewDirectSite(
+    directory,
+    request(identity.token),
+    input,
+    upload,
+  );
+  const archive = yield* archiveDirectSite(
+    directory,
+    request(identity.token),
+    view,
+    upload,
+  );
   const now = yield* Clock.currentTimeMillis;
   const reviewer = "user:check";
   const rules = {
@@ -76,11 +92,11 @@ export const setup = Effect.fnUntraced(function* () {
   } satisfies typeof DirectRegistration.Encoded;
   const run = (
     current: () => unknown = () => registration,
-    token = owner,
+    token = identity.token,
     operation: unknown = "ship",
   ) =>
     directReservation(
-      { store: env.STORE, scope, current, verify: authorize },
+      { store: env.STORE, scope, current, verify: identity.verify },
       request(token),
       operation,
     );
