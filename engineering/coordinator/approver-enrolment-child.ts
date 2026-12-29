@@ -17,6 +17,8 @@ export const childFaults = [
 ] as const;
 export type ChildFault = (typeof childFaults)[number];
 
+const maxBuffer = 64 * 1024;
+
 // A single disposable child receives the supervisor's private input.
 // Return diagnostics separately. No caller receives the mutable result.
 export function launchChild(
@@ -38,18 +40,28 @@ export function launchChild(
     {
       cwd: root,
       env: { TMPDIR: root, TMP: root, TEMP: root },
-      timeout: 15_000,
-      maxBuffer: 64 * 1024,
+      timeout: checkpoint === "deadline" ? 3_000 : 15_000,
+      maxBuffer,
       stdin: Buffer.from(input),
       stdout: "pipe",
       stderr: "pipe",
     },
   );
+  // Bun can deliver more than maxBuffer in the last read before killing
+  // the child. Never retain or decode even a valid prefix on a limit exit.
+  const timedOut = child.exitedDueToTimeout === true;
+  const exceeded = child.exitedDueToMaxBuffer === true;
+  const oversized = child.stdout.byteLength > maxBuffer;
+  const rejected = timedOut || exceeded || oversized;
+  if (rejected) child.stdout = Buffer.alloc(0);
+  const limit = { timedOut, exceeded, retainedBytes: child.stdout.byteLength };
   return {
-    signal: child.signalCode,
-    reached: child.stderr.toString() === checkpoint,
-    // Inject only negative faults. The status cases exercise the supervisor's
-    // decision, not Bun's actual enforcement of the limits.
+    diagnostics: {
+      signal: child.signalCode,
+      reached: child.stderr.toString() === checkpoint,
+      ...(rejected ? { limit } : {}),
+    },
+    // Negative injections also exercise refusal with an otherwise valid SIGKILL.
     inspect(fault?: ChildFault) {
       if (fault === "clean exit") {
         delete child.signalCode;
@@ -59,7 +71,8 @@ export function launchChild(
       if (fault === "timeout") child.exitedDueToTimeout = true;
       if (fault === "output exceeded") child.exitedDueToMaxBuffer = true;
       ok(
-        child.signalCode === "SIGKILL" &&
+        !oversized &&
+          child.signalCode === "SIGKILL" &&
           !child.exitedDueToTimeout &&
           !child.exitedDueToMaxBuffer,
       );

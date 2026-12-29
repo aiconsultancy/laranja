@@ -1,5 +1,5 @@
 import { ok, strictEqual } from "node:assert";
-import { readFileSync, realpathSync, writeSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename } from "node:path";
 
@@ -29,10 +29,19 @@ const Phase = Schema.Literals([
   "gap",
   "response",
   "committed",
+  "deadline",
+  "overflow",
 ]);
 
 function interrupt(phase: typeof Phase.Type): never {
   writeSync(2, phase);
+  if (phase === "deadline" || phase === "overflow") {
+    // The full commit frame is already on stdout. Block without polling
+    // or self-signalling so only the supervisor can enforce either limit.
+    if (phase === "overflow") writeFileSync(1, Buffer.alloc(64 * 1024 + 1));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20_000);
+    process.exit(1);
+  }
   process.kill(process.pid, "SIGKILL");
   // Never unwind into the cleanup paths this drill is interrupting.
   process.exit(1);
@@ -145,9 +154,13 @@ if (import.meta.main) {
           },
           insertIfCurrent(receipt) {
             strictEqual(host.insertIfCurrent(receipt), true);
-            strictEqual(phase, "committed");
             strictEqual(db.inTransaction, false);
-            return interrupt("committed");
+            ok(
+              phase === "committed" ||
+                phase === "deadline" ||
+                phase === "overflow",
+            );
+            return interrupt(phase);
           },
         },
         confirm(),
