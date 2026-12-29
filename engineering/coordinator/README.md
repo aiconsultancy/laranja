@@ -494,7 +494,7 @@ Run the model and signed inspection checks here to cover restart and
 recovery after lost replies.
 
 ~~~sh
-bun test handover-snapshot.test.ts handover-history.test.ts handover-timing.test.ts handover-policy.test.ts handover-receipt.test.ts reopening.test.ts
+bun test handover-snapshot.test.ts handover-history.test.ts handover-timing.test.ts handover-policy.test.ts handover-receipt.test.ts handover.test.ts reopening.test.ts hold.test.ts
 ~~~
 
 ## Nominated Admin channel
