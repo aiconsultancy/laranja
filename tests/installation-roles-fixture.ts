@@ -12,8 +12,12 @@ import {
   verifyInstallationRoles,
 } from "../src/hosts/installation-roles.ts";
 import { InstallationError } from "../src/hosts/installation.ts";
-import { InstallationVerifier } from "../src/hosts/verify-installation.ts";
+import {
+  InstallationVerifier,
+  type VerificationPin,
+} from "../src/hosts/verify-installation.ts";
 import { request } from "./first-owner-fixture.ts";
+import { pin as base } from "./installation-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
 import { handoff, install } from "./provision-owner-fixture.ts";
 import { sign, signingKeys } from "./site-fixture.ts";
@@ -27,9 +31,14 @@ export const roles = ["builder", "runner", "updater", "observer"] as const;
 export const setup = Effect.fnUntraced(function* (
   db: ReturnType<typeof fresh>,
   pending = false,
+  artifacts?: Pick<
+    typeof VerificationPin.Encoded.release,
+    "cliDigest" | "moduleDigest" | "coordinatorDigest" | "revision"
+  >,
 ) {
-  const { original, now, login, clock, at } = yield* install(db);
-  const instance = yield* handoff(db, original);
+  const binary = { ...base, cliDigest: artifacts?.cliDigest ?? base.cliDigest };
+  const { original, now, login, clock, at } = yield* install(db, binary);
+  const instance = yield* handoff(db, original, () => binary);
   const visitor = yield* Layer.build(instance.visitor);
   if (!pending)
     expect(
@@ -44,16 +53,25 @@ export const setup = Effect.fnUntraced(function* (
     invitation.reservation,
     now * 1000,
   );
-  const current = () => ({ ...expected, platform, epoch: instance.epoch() });
+  const release = { ...expected.release, ...artifacts };
+  let changes = 0;
+  const epoch = () => instance.epoch() + changes;
+  const current = () => ({
+    ...expected,
+    release,
+    platform,
+    epoch: epoch(),
+  });
   const pin = current();
   const probe: typeof InstallationVerifier.Service.probe = (_, probeId) =>
     Effect.map(Clock.currentTimeMillis, (time) => ({
       ...measurement,
       probeId,
-      epoch: instance.epoch(),
+      epoch: epoch(),
       startedAt: time,
       finishedAt: time,
-      project: { ...measurement.project, platform },
+      serving: release,
+      project: { ...measurement.project, release, platform },
     }));
   const access = (
     role: Role,
@@ -125,7 +143,7 @@ export const setup = Effect.fnUntraced(function* (
               exp: now + 30,
               role,
               probeId: id,
-              pin,
+              pin: current(),
               access: inventory[role],
               ...patch,
             }),
@@ -139,6 +157,16 @@ export const setup = Effect.fnUntraced(function* (
     expect(url).toBe(invitation.reservation.issuer + "/cdn-cgi/access/certs");
     return Response.json(signingKeys);
   };
+  const verifier = InstallationVerifier.of({ current, probe });
+  const roleVerifier = InstallationRoleVerifier.of({
+    current: () => ({
+      ...inventory,
+      pin: current(),
+      greatestSecond: readReady(db).control.invitation?.greatestSecond,
+    }),
+    fetchKeys,
+    challenge: prove,
+  });
   const run = (
     changes: Partial<Verifier> = {},
     installation: Partial<typeof InstallationVerifier.Service> = {},
@@ -146,23 +174,23 @@ export const setup = Effect.fnUntraced(function* (
   ) =>
     verifyInstallationRoles.pipe(
       Effect.provideService(InstallationVerifier, {
-        current,
-        probe,
+        ...verifier,
         ...installation,
       }),
       Effect.provideService(InstallationRoleVerifier, {
-        current: () => ({
-          ...inventory,
-          greatestSecond: readReady(db).control.invitation?.greatestSecond,
-        }),
-        fetchKeys,
-        challenge: prove,
+        ...roleVerifier,
         ...changes,
       }),
       Effect.provideContext(visitor),
       Effect.provideService(Clock.Clock, source),
     );
   return {
+    advanceEpoch: () => {
+      changes++;
+    },
+    visitor,
+    verifier,
+    roleVerifier,
     calls,
     run,
     challenge,

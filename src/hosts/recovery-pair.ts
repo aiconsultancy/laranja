@@ -80,7 +80,7 @@ const coordinatorWorker = CoordinatorWorker.make({
     HANDOVER: "plain_text",
   },
 });
-const RecoveryPlan = Schema.Struct({
+export const RecoveryPlan = Schema.Struct({
   version: Schema.Literal(1),
   pilot: Schema.Struct({
     manifest: SelfManifest,
@@ -182,7 +182,15 @@ const loadRecovery = Effect.fn("recovery.load")(function* (
     },
   });
   if (!compatibilityMatches(plan)) return yield* refused();
-  return { plan, pilotPaths };
+  return {
+    plan,
+    pilotPaths,
+    coordinatorPaths: [
+      coordinator.manifestPath,
+      coordinator.workerPath,
+      coordinator.cliPath,
+    ],
+  };
 });
 
 export const planRecovery = Effect.fn("recovery.plan")(function* (
@@ -207,14 +215,15 @@ export const planRecovery = Effect.fn("recovery.plan")(function* (
   return { approval, plan };
 });
 
-export const verifyRecovery = Effect.fn("recovery.verify")(function* (
+const checkedRecovery = Effect.fn("recovery.verify")(function* (
   dir: string,
   approval: typeof RecoveryApproval.Type,
   mode?: "pilot-only",
 ) {
   const root = yield* checkRecoveryDirectory(dir);
+  const planPath = join(root, approval + ".json");
   const bytes = yield* Effect.try({
-    try: () => read(join(root, approval + ".json")),
+    try: () => read(planPath),
     catch: unavailable,
   });
   if (!bytes || sha(bytes) !== approval) return yield* refused();
@@ -229,6 +238,7 @@ export const verifyRecovery = Effect.fn("recovery.verify")(function* (
           Effect.map(({ pilot, pilotPaths }) => ({
             plan: { ...declared, pilot },
             pilotPaths,
+            coordinatorPaths: [],
           })),
         )
       : yield* loadRecovery(
@@ -243,7 +253,23 @@ export const verifyRecovery = Effect.fn("recovery.verify")(function* (
     approval,
     pilot: { ...loaded.plan.pilot, ...loaded.pilotPaths },
   };
-  return mode === "pilot-only"
-    ? { ...result, pilotOnly: true as const }
-    : result;
+  return {
+    result:
+      mode === "pilot-only" ? { ...result, pilotOnly: true as const } : result,
+    files: [
+      planPath,
+      ...Object.values(loaded.pilotPaths),
+      ...loaded.coordinatorPaths,
+    ],
+  };
 });
+
+export const verifyRecovery = (...args: Parameters<typeof checkedRecovery>) =>
+  Effect.map(checkedRecovery(...args), ({ result }) => result);
+
+// Custody checks need the exact paths read by the full verifier. Keep these
+// details out of the existing recovery command's response.
+export const verifiedRecoveryFiles = (
+  dir: string,
+  approval: typeof RecoveryApproval.Type,
+) => Effect.map(checkedRecovery(dir, approval), ({ files }) => files);

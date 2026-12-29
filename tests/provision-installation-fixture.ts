@@ -24,14 +24,15 @@ import {
 } from "./installation-fixture.ts";
 import { InstallationJournal } from "./provision-journal.ts";
 
-export const initial = Effect.gen(function* () {
+export const initialFor = Effect.fnUntraced(function* (release: typeof pin) {
   const inspected = yield* inspectInstallation(target).pipe(
-    Effect.provide(reader(empty)),
+    Effect.provide(reader(empty, release)),
   );
   if (inspected.state !== "new")
     return yield* Effect.die("expected empty target");
   return inspected.plan;
 });
+export const initial = initialFor(pin);
 export const Snapshot = Schema.Struct({
   inventory: InstallationEvidence,
   control: ProvisioningState,
