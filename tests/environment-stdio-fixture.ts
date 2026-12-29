@@ -92,6 +92,24 @@ const rehearsal = Effect.gen(function* () {
             (await request.text()) !== "{}"
           )
             return new Response(null, { status: 403 });
+          if (mode === "stall-body" || mode === "discard-body") {
+            if (!stalled) {
+              stalled = true;
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    controller.enqueue(new TextEncoder().encode("{"));
+                  },
+                  async cancel() {
+                    await Bun.sleep(10);
+                    cancelled = true;
+                  },
+                }),
+                { status: mode === "stall-body" ? 200 : 409 },
+              );
+            }
+            if (!cancelled) return new Response(null, { status: 403 });
+          }
           if (mode === "stall") {
             if (!stalled) {
               stalled = true;
@@ -172,7 +190,7 @@ const rehearsal = Effect.gen(function* () {
     monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe() + elapsed,
     sleep: (d) =>
       clock.sleep(
-        (mode === "stall" || mode === "no-reader") &&
+        (mode?.startsWith("stall") || mode === "no-reader") &&
           Duration.toMillis(d) === 10000
           ? Duration.millis(350)
           : d,

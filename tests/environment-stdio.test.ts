@@ -618,3 +618,14 @@ test("a timeout interrupts the stalled coordinator before a second read begins",
 test("capacity timeout ends a session without publishing the waiting frame", () => {
   expect(run(bytes(...start, get, events), "no-reader", 1)).toHaveLength(1);
 });
+
+for (const mode of ["stall-body", "discard-body"]) {
+  test(`cancel the coordinator stream before starting another read (${mode})`, () => {
+    const results = run(bytes(...start, get, events), mode);
+    expect(results[1]).toMatchObject({
+      id: get.id,
+      error: { code: mode === "stall-body" ? -32603 : -32009 },
+    });
+    expect(data(results[2])).toMatchObject({ operation, mode: "snapshot" });
+  });
+}
