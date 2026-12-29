@@ -153,5 +153,8 @@ test("recovery points at the matching operation after a stale or lost reply", ()
     expect(projectRecovery("events", phase)).toContain("cursor");
     expect(projectRecovery("promote", phase)).toBeUndefined();
   }
+  expect(projectRecovery("pipeline", "access")).toContain(
+    "in-process operator host",
+  );
   expect(projectRecovery("config", "access")).toBeUndefined();
 });

@@ -159,23 +159,29 @@ export function withPipeline(
       return;
     }
   };
+  const handoff = (response: Response) => {
+    if (!selected) return response;
+    try {
+      const current = () => !!selected?.current() && unchanged() && !failed;
+      if (!current()) return error(403);
+      if (
+        response.status === 200 &&
+        new URL(request.url).pathname === "/p/project"
+      )
+        retainHistoryCheck?.(response, current);
+      return response;
+    } catch {
+      return error(403);
+    }
+  };
   return {
     project: preview ? { ...base, pipeline } : base,
-    deliver: (response: Response) => {
-      if (!selected) return response;
-      try {
-        const current = () => !!selected?.current() && unchanged() && !failed;
-        if (!current()) return error(403);
-        if (
-          response.status === 200 &&
-          new URL(request.url).pathname === "/p/project"
-        )
-          retainHistoryCheck?.(response, current);
-        return response;
-      } catch {
-        return error(403);
-      }
-    },
+    deliver: <E>(response: Effect.Effect<Response, E>) =>
+      Effect.mapBoth(response, {
+        onSuccess: handoff,
+        onFailure: (failure) =>
+          handoff(failure instanceof Response ? failure : error(503)),
+      }),
   };
 }
 

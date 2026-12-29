@@ -420,7 +420,8 @@ export const projectCall = Effect.fn("project.call")(function* (
     strict,
   ).pipe(Effect.mapError(() => reject(400)));
   const op = operations.find((o) => o.name === call.name);
-  if (!op) return yield* Effect.fail(reject(400));
+  if (!op || (op.name === "get_pipeline" && !session.pipeline))
+    return yield* Effect.fail(reject(400));
   return yield* op.run(
     session,
     call.arguments === undefined ? {} : call.arguments,

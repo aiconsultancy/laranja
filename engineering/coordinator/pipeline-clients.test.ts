@@ -119,6 +119,12 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(reader, rpc, gateway(trackedAccess))).toMatchObject({
       error: { code: -32602 },
     });
+    const standalone = gatewayHandler(trackedAccess);
+    const unsupported = yield* standalone(
+      projectRequest('{"name":"get_pipeline","arguments":{}}', reader),
+      env,
+    );
+    expect(unsupported.status).toBe(400);
     const local = gatewayHandler(trackedAccess, undefined, selected);
     let elapsed = 0;
     const source = yield* Clock.Clock;
@@ -349,7 +355,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(lines).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["authorization", "project", "mcp", "unscoped"] as const)(
+test.each(["authorization", "mcp-auth", "project", "mcp", "unscoped"] as const)(
   "abort before dispatch joins %s cleanup",
   (phase) => {
     const controller = new AbortController();
@@ -362,25 +368,30 @@ test.each(["authorization", "project", "mcp", "unscoped"] as const)(
         )(binding.policy),
       };
       if (phase === "unscoped") env.ACCESS_POLICY = site().env.ACCESS_POLICY;
-      let closed = false;
+      const authenticate = phase === "authorization" || phase === "mcp-auth";
+      let verifierClosed = false;
+      let bodyClosed = false;
+      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
       const stalled = Effect.callback<never>(() => {
         controller.abort();
         return Effect.delay(
           Effect.sync(() => {
-            closed = true;
+            verifierClosed = true;
           }),
           "10 millis",
         );
       });
       const handle = gatewayHandler(
-        phase === "authorization" ? () => stalled : trackedAccess,
+        authenticate ? () => stalled : trackedAccess,
         undefined,
         pipelineReader(db, host),
       );
       const input = new Request(
         origin +
           "/p/" +
-          (phase === "mcp" || phase === "unscoped" ? "mcp" : "project"),
+          (phase === "mcp-auth" || phase === "mcp" || phase === "unscoped"
+            ? "mcp"
+            : "project"),
         {
           method: "POST",
           signal: controller.signal,
@@ -396,7 +407,11 @@ test.each(["authorization", "project", "mcp", "unscoped"] as const)(
                 controller.abort();
               },
               cancel() {
-                closed = true;
+                return execute(
+                  Effect.sync(() => {
+                    bodyClosed = true;
+                  }).pipe(Effect.delay("12 millis")),
+                );
               },
             },
             { highWaterMark: 0 },
@@ -407,7 +422,8 @@ test.each(["authorization", "project", "mcp", "unscoped"] as const)(
         Effect.timeout("1 second"),
       );
       expect(response.status).toBe(403);
-      expect(closed).toBe(true);
+      expect(verifierClosed).toBe(authenticate);
+      expect(bodyClosed).toBe(true);
     }).pipe(Effect.scoped, Effect.runPromise);
   },
 );

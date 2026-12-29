@@ -35,7 +35,12 @@ import {
   type ConnectedEnvironment,
   type EnvironmentBindings,
 } from "./environment-binding.ts";
-import { projectAccess, commandBody, form } from "./gateway-input.ts";
+import {
+  projectAccess,
+  commandBody,
+  form,
+  releaseUnread,
+} from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
   gatewayVersionHeader,
@@ -85,8 +90,7 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
-import { PipelineHandoff } from "./project-operations.ts";
-import type { ProjectSession } from "./project-operations.ts";
+import { PipelineHandoff, type ProjectSession } from "./project-operations.ts";
 import {
   type PipelineReader,
   withPipeline,
@@ -866,12 +870,11 @@ export function gatewayHandler(
     env: Bindings,
     path: string,
   ) {
-    const policy = env.ACCESS_POLICY;
-    const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
-    const { actor, verification } = yield* projectAccess(
+    const { actor, access } = yield* projectAccess(
       request,
       scopedInput(path),
-      authorize(policy, request),
+      () => env.ACCESS_POLICY,
+      authorize,
     );
     const { principal, allowed } = actor;
     if (path === "/p/identity" && request.method === "GET") {
@@ -903,25 +906,13 @@ export function gatewayHandler(
         session(env, request, actor, environment),
         preview,
         request,
-        {
-          retainHistoryCheck: yield* PipelineHandoff,
-          currentPolicy: () => env.ACCESS_POLICY,
-          policy,
-          assertion,
-          verification,
-        },
+        { ...access, retainHistoryCheck: yield* PipelineHandoff },
       );
       const response =
         path === "/p/mcp"
           ? mcpRequest(request, env, actor, environment, project)
           : projectRoute(path, request, project);
-      return deliver(
-        yield* response.pipe(
-          Effect.mapError((e) =>
-            deliver(e instanceof Response ? e : error(503)),
-          ),
-        ),
-      );
+      return yield* deliver(response);
     }
     if (path === "/p/" && request.method === "POST")
       return yield* submitSite(request, env, actor, environment);
@@ -965,7 +956,11 @@ export function gatewayHandler(
         "/p/receipts",
       ].includes(path)
     )
-      return yield* workspace(request, env, path);
+      return yield* workspace(request, env, path).pipe(
+        Effect.ensuring(
+          scopedInput(path) ? releaseUnread(request) : Effect.void,
+        ),
+      );
     if (request.method === "GET") {
       const target = route(path);
       if (!target) return error(404);

@@ -90,9 +90,18 @@ export function beforeDispatch<A, E, R>(
 export const projectAccess = Effect.fnUntraced(function* <A>(
   request: Request,
   enabled: boolean,
-  verify: Effect.Effect<A, Response>,
+  currentPolicy: () => string,
+  authorize: (policy: string, request: Request) => Effect.Effect<A, Response>,
 ) {
-  if (!enabled) return { actor: yield* verify, verification: undefined };
+  const policy = currentPolicy();
+  const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
+  const original = { currentPolicy, policy, assertion };
+  const verify = authorize(policy, request);
+  if (!enabled)
+    return {
+      actor: yield* verify,
+      access: { ...original, verification: undefined },
+    };
   const verification = verificationClock(yield* Clock.Clock, 0);
   yield* verification.clock.currentTimeMillis;
   const actor = yield* beforeDispatch(
@@ -100,5 +109,18 @@ export const projectAccess = Effect.fnUntraced(function* <A>(
     true,
     verify.pipe(Effect.provideService(Clock.Clock, verification.clock)),
   );
-  return { actor, verification };
+  return { actor, access: { ...original, verification } };
 });
+
+// Before a reader takes ownership, only the local gateway can release an
+// unread stream. Once consumed, the Effect stream joins its own finalizer.
+export function releaseUnread(request: Request) {
+  return Effect.suspend(() => {
+    const body = request.body;
+    if (!body || request.bodyUsed || body.locked) return Effect.void;
+    return Effect.tryPromise({
+      try: () => body.cancel(),
+      catch: () => error(403),
+    }).pipe(Effect.ignore);
+  });
+}
