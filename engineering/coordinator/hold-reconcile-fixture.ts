@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 
 import { DateTime, Effect, Option, Schema } from "effect";
 
+import { OwnerAfter } from "../../tools/owner-probe-contract.ts";
 import type { Target } from "./delivery.ts";
 import type { Environment } from "./environment.ts";
 import { decisionKey, dispatchKey } from "./hold-contract.ts";
@@ -17,7 +18,7 @@ import {
 } from "./hold-reconcile.ts";
 import { gatewayKeys } from "./lockout-runtime-fixture.ts";
 import { Rules } from "./permissions.ts";
-import type { CoordinatorRuntime } from "./runtime.ts";
+import type { CoordinatorRuntime, HoldFault } from "./runtime.ts";
 import { human, reviewer } from "./signed-fixture.ts";
 
 const strict = { onExcessProperty: "error" } as const;
@@ -54,6 +55,7 @@ export const retainIncident = Effect.fnUntraced(function* (
     recovered: unknown,
     earlier: unknown,
     wrongProbe: unknown,
+    fault: HoldFault | undefined,
   ) {
     const confirmation = yield* Schema.decodeUnknownEffect(Confirmation)(
       recovered,
@@ -198,6 +200,19 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect(result.record.recordedAt).toBeGreaterThan(ownerAfter);
       return result.record;
     });
+    if (fault && fault !== "readback-hold") {
+      const refused = Effect.fnUntraced(function* () {
+        expect((yield* submit(body)).status).toBe(409);
+      });
+      yield* refused();
+      return refused;
+    }
+    if (fault === "readback-hold") {
+      const failed = yield* submit(body);
+      expect(failed.status).toBe(503);
+      expect(failed.headers.get("Cache-Control")).toBe("no-store");
+      expect(yield* Effect.promise(() => failed.text())).toBe("");
+    }
     const first = yield* check("recorded");
     checkTransaction(
       first,
@@ -244,8 +259,27 @@ function checkTransaction(
   saved.set(decisionKey, { ...decision, recordedAt: decision.recordedAt - 1 });
   expect(record(recordedAt)).toBe(409);
   saved.set(decisionKey, decision);
-  saved.set("appliedAt", recordedAt);
+  // Move both sides together to isolate the two upper bounds.
+  const { failure } = command.incident;
+  if (failure.ownerAfter === null)
+    throw new Error("Missing failure checkpoint");
+  const afterFailure = failure.ownerAfter + 1;
+  expect(afterFailure).toBeLessThanOrEqual(decision.hold.recordedAt);
+  saved.set("appliedAt", afterFailure);
+  saved.set(heldApplicationTime, afterFailure);
   expect(record(recordedAt)).toBe(409);
+  const afterHold = OwnerAfter.make(decision.hold.recordedAt + 1);
+  saved.set("appliedAt", afterHold);
+  saved.set(heldApplicationTime, afterHold);
+  const later = {
+    ...command.incident,
+    failure: { ...failure, ownerAfter: afterHold },
+  };
+  expect(
+    recordRecovery(kv, { ...command, incident: later }, session, recordedAt)
+      .status,
+  ).toBe(409);
+  saved.set(heldApplicationTime, appliedAt);
   saved.set("appliedAt", appliedAt - 1);
   expect(record(recordedAt)).toBe(409);
   saved.set("appliedAt", appliedAt);

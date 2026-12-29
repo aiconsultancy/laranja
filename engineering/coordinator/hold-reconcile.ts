@@ -249,7 +249,9 @@ export function recordRecovery(
     Option.isNone(confirmed) ||
     !Schema.toEquivalence(Reconciled)(record, confirmed.value)
   )
-    return deny(503);
+    // Abort the SQLite transaction before returning 503. An unusable
+    // confirmation must not occupy the only slot on an identical retry.
+    throw new Error("Unconfirmed recovery record");
   return Response.json(
     { status: "recorded", record },
     { headers: { "Cache-Control": "no-store" } },

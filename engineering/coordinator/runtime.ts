@@ -105,10 +105,19 @@ const bundle = Effect.fnUntraced(function* (entry: string) {
   return yield* attempt("bundle", () => output.text());
 });
 
+export const holdFaults = [
+  "untimed-hold",
+  "invalid-hold",
+  "future-hold",
+  "stray-hold",
+  "readback-hold",
+] as const;
+export type HoldFault = (typeof holdFaults)[number];
+
 type Profile =
   | "direct"
   | "hold"
-  | "untimed-hold"
+  | HoldFault
   | "late-hold"
   | "rewind-hold"
   | "approval"
@@ -116,12 +125,15 @@ type Profile =
   | "serving"
   | "origin";
 
+export const holdFault = (profile?: string) =>
+  holdFaults.find((fault) => profile === fault);
+
 function hostEntry(trusted: boolean, profile?: Profile) {
   if (profile === "direct") return "./direct-admission-fixture.ts";
   if (profile === "hold") return "./hold-fixture.ts";
-  if (profile === "untimed-hold") return "./untimed-hold-fixture.ts";
   if (profile === "late-hold") return "./late-hold-fixture.ts";
   if (profile === "rewind-hold") return "./rewind-hold-fixture.ts";
+  if (holdFault(profile)) return "./hold-fault-fixture.ts";
   if (profile === "approval") return "./approval-fixture.ts";
   const host =
     profile === "origin"
@@ -153,12 +165,14 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   directory: string,
   jwks: string | undefined,
   handoverScope: typeof Scope.Type | undefined,
-  origin: boolean,
+  profile: Profile | undefined,
   issuer: string,
   relay?: V4WorkerOptions,
 ) {
   // One observer for all objects in the namespace, private to this boot.
   const calls: unknown[] = [];
+  const origin = profile === "origin" || profile === "direct";
+  const fault = holdFault(profile);
   const host: V4WorkerOptions = {
     name: coordinator,
     modules: true,
@@ -166,7 +180,10 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     compatibilityDate,
     compatibilityFlags: ["nodejs_compat"],
     r2Buckets: origin ? ["STORE", "CONTROL", "PROVIDER"] : ["STORE", "CONTROL"],
-    bindings: handoverScope ? { HANDOVER: handoverScope } : {},
+    bindings: {
+      ...(handoverScope ? { HANDOVER: handoverScope } : {}),
+      ...(fault ? { HOLD_FAULT: fault } : {}),
+    },
     serviceBindings:
       relay?.name === "gateway"
         ? {
@@ -232,15 +249,9 @@ export function withRuntime<A, E, R>(
     );
     const script = yield* bundle(hostEntry(jwks !== undefined, profile));
     const open = (relay?: V4WorkerOptions) =>
-      boot(
-        script,
-        directory,
-        jwks,
-        handoverScope,
-        profile === "origin" || profile === "direct",
-        issuer,
-        relay,
-      ).pipe(Effect.asSome);
+      boot(script, directory, jwks, handoverScope, profile, issuer, relay).pipe(
+        Effect.asSome,
+      );
     const active = yield* ScopedRef.fromAcquire(open());
     const restartLock = yield* Semaphore.make(1);
     const restart = (relay?: V4WorkerOptions) =>
@@ -315,7 +326,7 @@ export function withRuntime<A, E, R>(
       request,
       restart: restart(),
       restartWithGateway: Effect.fnUntraced(function* (worker) {
-        if (profile !== "hold" || jwks === undefined)
+        if ((profile !== "hold" && !holdFault(profile)) || jwks === undefined)
           return yield* CoordinatorRuntimeError.make({
             phase: "boot",
             cause: "The gateway needs the signed hold profile",

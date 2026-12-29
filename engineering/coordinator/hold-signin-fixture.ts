@@ -36,7 +36,7 @@ import {
   gatewayProject,
 } from "./lockout-runtime-fixture.ts";
 import type { Rules } from "./permissions.ts";
-import type { CoordinatorRuntime } from "./runtime.ts";
+import type { CoordinatorRuntime, HoldFault } from "./runtime.ts";
 import { access, human } from "./signed-fixture.ts";
 
 const version = Schema.decodeUnknownEffect(Version);
@@ -118,6 +118,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   target: typeof Target.Type,
   rules: typeof Rules.Encoded,
+  fault: HoldFault | undefined,
 ) {
   const { candidate, retained, promotionHistory, expectedReceipt } = pair;
   const broken = yield* activeGateway(provider, candidate, host);
@@ -415,6 +416,7 @@ export const ownerLockout = Effect.fnUntraced(function* (
       },
       stale,
       wrong,
+      fault,
     );
     return Effect.fnUntraced(function* () {
       yield* held(yield* activeGateway(provider, retained, host));

@@ -163,6 +163,7 @@ const handleRecovery = Effect.fnUntraced(function* (
     | "/_reconcile-recovery",
   dispatchDelayMs: number,
   verificationLeadMs: number,
+  reconcile: typeof recordRecovery,
 ) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
@@ -261,7 +262,7 @@ const handleRecovery = Effect.fnUntraced(function* (
     if (latest?.version !== record.version) return deny();
   }
   const checkedAt = yield* current(bindings.CONTROL, session);
-  return storage.transactionSync(() => {
+  const commit = () => {
     const saved = kv.get(recoveryHoldKey);
     const previous = read(saved);
     const applied = Schema.decodeUnknownOption(
@@ -318,7 +319,7 @@ const handleRecovery = Effect.fnUntraced(function* (
           return deny();
         if (path === "/_reconcile-recovery")
           return approved && recovery
-            ? recordRecovery(kv, recovery.command, session, recordedAt)
+            ? reconcile(kv, recovery.command, session, recordedAt)
             : deny(409);
         if (approved)
           return dispatch(host, approved, authority, rules, recordedAt);
@@ -382,10 +383,16 @@ const handleRecovery = Effect.fnUntraced(function* (
     return Response.json(result.value, {
       headers: { "Cache-Control": "no-store" },
     });
+  };
+  if (path !== "/_reconcile-recovery") return storage.transactionSync(commit);
+  return yield* Effect.try({
+    try: () => storage.transactionSync(commit),
+    catch: () => deny(503),
   });
 });
 
 export class TrustedHost extends Host {
+  protected readonly reconcile = recordRecovery;
   protected readonly dispatchDelayMs: number = 0;
   protected readonly verificationLeadMs: number = 0;
   declare readonly bindings: Host["bindings"] & { TRACE?: Fetcher };
@@ -450,6 +457,7 @@ export class TrustedHost extends Host {
           path,
           this.dispatchDelayMs,
           path === "/_dispatch-recovery" ? this.verificationLeadMs : 0,
+          this.reconcile,
         ).pipe(Effect.orElseSucceed((error) => error)),
       ),
     );
