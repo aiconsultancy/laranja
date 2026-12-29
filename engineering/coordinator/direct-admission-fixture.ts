@@ -3,7 +3,7 @@ import { TestClock } from "effect/testing";
 
 import { commandBody } from "../../src/hosts/gateway-input.ts";
 import { initialState } from "../../src/release/index.ts";
-import { controlRecord, deny } from "./authority.ts";
+import { controlRecord, deny, Report } from "./authority.ts";
 import {
   admitDirect,
   directHold,
@@ -13,6 +13,7 @@ import {
   revisionKey,
 } from "./direct-admission.ts";
 import { DirectExecution, executeDirect } from "./direct-execution.ts";
+import { observeDirect } from "./direct-observation.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
 import { Scope } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
@@ -55,7 +56,7 @@ const fixture = Schema.Struct({
 });
 const injection = "fixture:before-admission";
 const codec = Schema.fromJsonString(
-  Schema.Union([DirectIntent, DirectExecution]),
+  Schema.Union([DirectIntent, DirectExecution, Report]),
 );
 const failed = () => deny(400);
 
@@ -195,7 +196,7 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   const url = new URL(request.url);
   if (
-    (url.pathname !== "/_direct" && url.pathname !== "/_direct-run") ||
+    !["/_direct", "/_direct-run", "/_direct-observe"].includes(url.pathname) ||
     url.search
   )
     return deny(404);
@@ -213,8 +214,10 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   )
     return failed();
 
-  if (Schema.is(DirectExecution)(intent)) {
-    if (url.pathname !== "/_direct-run") return failed();
+  if (Schema.is(DirectExecution)(intent) || Schema.is(Report)(intent)) {
+    const observing = Schema.is(Report)(intent);
+    if (url.pathname !== (observing ? "/_direct-observe" : "/_direct-run"))
+      return failed();
     const stop = yield* Schema.decodeUnknownEffect(
       Schema.UndefinedOr(Schema.Literals(["manifest", "pointer", "provider"])),
     )(kv.get("fixture:stop")).pipe(Effect.mapError(failed));
@@ -230,14 +233,12 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
         typeof at === "number" ? at : clock.currentTimeMillisUnsafe(),
       );
     const time = fake ?? clock;
-    const response = yield* executeDirect(
-      ctx,
-      bindings,
-      request,
-      intent,
-      stop,
-      fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void,
-    ).pipe(Effect.provideService(Clock.Clock, time));
+    const beforeCommit =
+      fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void;
+    const run = Schema.is(Report)(intent)
+      ? observeDirect(ctx, bindings, request, intent, beforeCommit)
+      : executeDirect(ctx, bindings, request, intent, stop, beforeCommit);
+    const response = yield* run.pipe(Effect.provideService(Clock.Clock, time));
     response.headers.set("Cache-Control", "no-store");
     return response;
   }

@@ -58,7 +58,7 @@ export const revisionKey = (folder: Folder) =>
 
 // The current marker commits to the entire bounded set of retired keys.
 // Losing even an unrelated retired marker must not free a version for reuse.
-function history(kv: SyncKvStorage) {
+function inventory(kv: SyncKvStorage) {
   const current = registration(kv.get(currentFolder));
   if (Option.isNone(current)) return;
   const key = revisionKey(current.value);
@@ -69,6 +69,13 @@ function history(kv: SyncKvStorage) {
     retired.push(name);
   }
   if (kv.get(key) !== marker(current.value, retired)) return;
+  return { current: current.value, retired };
+}
+
+function history(kv: SyncKvStorage) {
+  const valid = inventory(kv);
+  if (!valid) return;
+  const { current, retired } = valid;
   const saved = kv.get(retainedFolder);
   const snapshot = stateOf(kv.get("state"));
   if (Option.isNone(snapshot)) return;
@@ -104,12 +111,12 @@ function history(kv: SyncKvStorage) {
           !sameTarget(decision.value.input, base)
         );
       }) ||
-      (!sameRegistration(original.value, current.value) &&
+      (!sameRegistration(original.value, current) &&
         !retired.includes(revisionKey(original.value)))
     )
       return;
   }
-  return { current: current.value, retired };
+  return valid;
 }
 
 export function executionRegistration(kv: SyncKvStorage) {
@@ -122,6 +129,30 @@ export function executionRegistration(kv: SyncKvStorage) {
   )
     return installed;
   return undefined;
+}
+
+// Only observation can read the fourth, settled slot. Never reopen the
+// installer or accept new admissions on a settled service.
+export function observationRegistration(
+  kv: SyncKvStorage,
+  target: typeof Target.Type,
+  settled: boolean,
+) {
+  const installed = inventory(kv)?.current;
+  const retained = registration(kv.get(retainedFolder));
+  if (
+    !installed ||
+    Option.isNone(retained) ||
+    !sameRegistration(installed, retained.value)
+  )
+    return;
+  const keys = [
+    journalKey("Request", target.operation),
+    journalKey("Approve", target.operation),
+    journalKey("Start", target.operation),
+  ];
+  if (settled) keys.push(journalKey("Observe", target.operation));
+  return directOwner(kv) && exactJournal(kv, keys) ? installed : undefined;
 }
 
 // Only the trusted installer calls this, inside its SQLite transaction.

@@ -694,7 +694,7 @@ function reconciliation(
   return undefined;
 }
 
-const observationWindowMs = 30_000;
+export const observationWindowMs = 30_000;
 const decodeRetainedReport = Schema.decodeUnknownOption(SignedReport, {
   onExcessProperty: "error",
 });
