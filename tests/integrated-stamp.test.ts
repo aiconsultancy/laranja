@@ -18,9 +18,12 @@ import { sha } from "../src/hosts/build.ts";
 import {
   IntegratedInputs,
   IntegratedMain,
+  MainFailure,
   MainHistory,
+  MainIncident,
   MainPin,
   inspectIntegratedMain,
+  inspectMainIncident,
   integratedCheckDigest,
   integratedInputsDigest,
   mainHistoryDigest,
@@ -91,6 +94,7 @@ const fixture = Effect.gen(function* () {
     head: typeof Revision.Type,
     results: Partial<Record<Check["job"], Check["result"]>>,
     built: "arm64" | "x64" | false = "arm64",
+    changeId: typeof pin.changeId = pin.changeId,
   ) {
     const compile = buildPair(directory, head, built || "arm64", {
       source: "tree-" + head,
@@ -104,7 +108,14 @@ const fixture = Effect.gen(function* () {
       : null;
     const inputs = yield* Schema.decodeEffect(IntegratedInputs)({
       subject: {
-        candidate: { ...pin, root: ".", source: main, base, revision: head },
+        candidate: {
+          ...pin,
+          changeId,
+          root: ".",
+          source: main,
+          base,
+          revision: head,
+        },
         policy: sha("operator policy"),
         diff: sha(base + ".." + head),
       },
@@ -133,26 +144,32 @@ const fixture = Effect.gen(function* () {
     }
     return { inputs, checks };
   });
-  const read = (
+  const operator = Effect.fnUntraced(function* (
     history: typeof MainHistory.Type,
     changes: Partial<Host> = {},
-  ) =>
-    Effect.gen(function* () {
-      const { snapshot, verified } = yield* evidence(history);
-      return yield* inspectIntegratedMain.pipe(
-        Effect.provideService(IntegratedMain, {
-          current: () => snapshot,
-          history: Effect.succeed(history),
-          verifiedReviews: () => Effect.succeed(verified),
-          verifiedBuild: (subject: typeof ReviewSubject.Type) =>
-            Effect.succeed(receipts.get(subject.candidate.revision)),
-          directory,
-          ...changes,
-        }),
-      );
+  ) {
+    const { snapshot, verified } = yield* evidence(history);
+    return IntegratedMain.of({
+      current: () => snapshot,
+      history: Effect.succeed(history),
+      verifiedReviews: () => Effect.succeed(verified),
+      verifiedBuild: (subject: typeof ReviewSubject.Type) =>
+        Effect.succeed(receipts.get(subject.candidate.revision)),
+      directory,
+      ...changes,
     });
-
-  return { directory, compiled, merge, read };
+  });
+  const read = Effect.fnUntraced(function* (
+    history: typeof MainHistory.Type,
+    changes: Partial<Host> = {},
+  ) {
+    return yield* Effect.provideService(
+      inspectIntegratedMain,
+      IntegratedMain,
+      yield* operator(history, changes),
+    );
+  });
+  return { directory, compiled, merge, read, operator };
 });
 const green = { quality: "passed", "release-model": "passed" } as const;
 const first = Revision.make("b".repeat(40));
@@ -182,7 +199,10 @@ const evidence = Effect.fnUntraced(function* (
 });
 
 const refused = Effect.fnUntraced(function* (
-  attempt: ReturnType<Effect.Success<typeof fixture>["read"]>,
+  attempt: Effect.Effect<
+    Effect.Success<typeof inspectIntegratedMain | typeof inspectMainIncident>,
+    PlanError | Schema.SchemaError
+  >,
 ) {
   expect(yield* Effect.flip(attempt)).toMatchObject({ phase: "evidence" });
 });
@@ -637,3 +657,217 @@ test("authority is rechecked after loading the pair under the build lock and on 
       expect(withdrawn).toBe(true);
     }).pipe(Effect.scoped),
   ));
+
+const incidentFixture = Effect.gen(function* () {
+  const { directory, merge, operator } = yield* fixture;
+  const red = yield* merge(baseline, first, { quality: "failed" }, false);
+  const again = yield* merge(first, second, {
+    quality: "failed",
+    "release-model": "passed",
+  });
+  const unrelated = yield* merge(second, third, green, "arm64", "C-25");
+  const fixed = yield* merge(third, final, green, "arm64", "C-26");
+  const original = red.checks[0];
+  ok(original);
+  const opening = yield* Schema.decodeEffect(MainFailure)({
+    source: main,
+    serviceId: "gateway",
+    production: { generation: 7, artifactDigest: sha("healthy release") },
+    owner: "user:oncall",
+    receipt: original.receipt,
+    selectedBy: ["src/hosts/gateway.ts", "bun.lock"],
+  });
+  const history = [red, again, unrelated, fixed] as const;
+  const { snapshot } = yield* evidence(history);
+  const correction = {
+    receipt: opening.receipt,
+    serviceId: opening.serviceId,
+    history: snapshot.history,
+    reviews: snapshot.reviews,
+  };
+  const verified = { opening, correction };
+  const inspect = Effect.fnUntraced(function* (
+    rows: typeof MainHistory.Type,
+    records: Partial<typeof MainIncident.Service> = {},
+    changes: Partial<Host> = {},
+  ) {
+    return yield* inspectMainIncident.pipe(
+      Effect.provideService(IntegratedMain, yield* operator(rows, changes)),
+      Effect.provideService(MainIncident, {
+        current: () => opening,
+        verified: (service, receipt) =>
+          Effect.succeed(
+            service === opening.serviceId && receipt === opening.receipt
+              ? { opening, correction: null }
+              : null,
+          ),
+        ...records,
+      }),
+    );
+  });
+  return { directory, original, history, opening, verified, inspect, snapshot };
+});
+
+test("one main incident retains its first check, work, owner and healthy production until a reviewed fix", () =>
+  Effect.gen(function* () {
+    const { original, history, opening, verified, inspect, snapshot } =
+      yield* incidentFixture;
+    const [red, again, unrelated] = history;
+    const stable = {
+      advisory: true,
+      opening,
+      failure: original,
+      affected: {
+        changeId: pin.changeId,
+        candidateId: pin.candidateId,
+        version: pin.version,
+        generation: pin.generation,
+        revision: first,
+      },
+    };
+    for (const rows of [
+      [red],
+      [red, again],
+      [red, again, unrelated],
+      history,
+    ] as const) {
+      const current = yield* inspect(rows);
+      expect(current).toMatchObject({
+        ...stable,
+        status: "open",
+        requiredBase: rows.at(-1)?.inputs.subject.candidate.revision,
+        ifStale: "update-branch-and-review",
+        retry: { job: "quality", reason: "verify-fix-on-new-reviewed-inputs" },
+      });
+      expect(current).not.toHaveProperty("stamp");
+    }
+    const reviewed = { verified: () => Effect.succeed(verified) };
+    const corrected = yield* inspect(history, reviewed);
+    expect(corrected).toMatchObject({
+      ...stable,
+      status: "corrected",
+      stamp: { ...snapshot, status: "stamped" },
+    });
+    expect(yield* inspect(history, reviewed)).toEqual(corrected);
+    expect(yield* Schema.encodeEffect(MainFailure)(opening)).toEqual(opening);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an incident cannot move to another service, failure, repository, owner or production release", () =>
+  Effect.gen(function* () {
+    const { history, opening, verified, inspect } = yield* incidentFixture;
+    const [red, again] = history;
+    const repeated = again.checks[0];
+    ok(repeated);
+    for (const patch of [
+      { source: { ...main, repositoryId: "foreign" } },
+      { receipt: repeated.receipt },
+      { serviceId: "another" },
+      { owner: "user:another" },
+      {
+        production: {
+          ...opening.production,
+          artifactDigest: sha("other release"),
+        },
+      },
+      { production: { ...opening.production, generation: 8 } },
+      { selectedBy: ["unrelated.ts"] },
+      { selectedBy: ["../outside"] },
+      { selectedBy: [] },
+      { selectedBy: ["bun.lock", "bun.lock"] },
+      { approved: true },
+    ]) {
+      const changed = { ...opening, ...patch };
+      yield* refused(inspect([red, again], { current: () => changed }));
+      yield* refused(
+        inspect(history, {
+          verified: () => Effect.succeed({ ...verified, opening: changed }),
+        }),
+      );
+    }
+    // Even two matching records cannot replace the original failing job.
+    for (const changed of [
+      { ...opening, receipt: repeated.receipt },
+      { ...opening, source: { ...main, repositoryId: "other" } },
+    ])
+      yield* refused(
+        inspect([red, again], {
+          current: () => changed,
+          verified: () =>
+            Effect.succeed({ opening: changed, correction: null }),
+        }),
+      );
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a stale correction, incomplete stamp or authority change cannot resolve the incident", () =>
+  Effect.gen(function* () {
+    const { history, opening, verified, inspect, snapshot } =
+      yield* incidentFixture;
+    const [red, again, unrelated] = history;
+    const previous = (yield* evidence([red, again, unrelated])).snapshot;
+    const proof = { verified: () => Effect.succeed(verified) };
+    for (const patch of [
+      { receipt: sha("another failure") },
+      { serviceId: "other" },
+      { history: previous.history },
+      { reviews: previous.reviews },
+    ]) {
+      const changed = {
+        opening,
+        correction: { ...verified.correction, ...patch },
+      };
+      yield* refused(
+        inspect(history, { verified: () => Effect.succeed(changed) }),
+      );
+    }
+    for (const changes of [
+      { current: () => ({ ...snapshot, reviews: null }) },
+      { verifiedReviews: () => Effect.succeed(null) },
+      { verifiedBuild: () => Effect.succeed(null) },
+      { history: Effect.succeed([red, again, unrelated]) },
+    ])
+      yield* refused(inspect(history, proof, changes));
+    for (const target of ["main", "production"]) {
+      let changed = false;
+      const attempt = inspect(
+        history,
+        {
+          current: () => (changed && target === "production" ? null : opening),
+          verified: () =>
+            Effect.sync(() => {
+              changed = true;
+              return verified;
+            }),
+        },
+        {
+          current: () =>
+            changed && target === "main"
+              ? { ...snapshot, epoch: snapshot.epoch + 1 }
+              : snapshot,
+        },
+      );
+      yield* refused(attempt);
+      expect(changed).toBe(true);
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the archive is checked after the incident evidence lookup", () =>
+  Effect.gen(function* () {
+    const { directory, history, verified, inspect, snapshot } =
+      yield* incidentFixture;
+    const pair = snapshot.inputs.pair;
+    ok(pair);
+    const saved = yield* loadPair(directory, final, pair.fingerprint);
+    let read = false;
+    yield* refused(
+      inspect(history, {
+        verified: () =>
+          Effect.sync(() => {
+            chmodSync(saved.workerPath, 0o600);
+            writeFileSync(saved.workerPath, "changed");
+            read = true;
+            return verified;
+          }),
+      }),
+    );
+    expect(read).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise));
