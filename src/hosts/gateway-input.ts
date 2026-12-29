@@ -60,3 +60,27 @@ export const commandBody = Effect.fn("gateway.commandBody")(function* (
     return yield* Effect.fail(error(415));
   return yield* boundedBody(request, limit);
 });
+
+// Limit cancellation to pre-dispatch work. Joining the losing fiber keeps
+// cleanup inside the request without interrupting an unrelated write.
+export function beforeDispatch<A, E, R>(
+  request: Request,
+  enabled: boolean,
+  pending: Effect.Effect<A, E, R>,
+) {
+  if (!enabled) return pending;
+  const { signal } = request;
+  const refused = Effect.fail(error(403));
+  if (signal.aborted) return refused;
+  const cancelled = Effect.callback<never, Response>((resume) => {
+    const stop = () => resume(refused);
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", stop));
+  });
+  return Effect.raceFirst(cancelled, pending).pipe(
+    Effect.flatMap((value) =>
+      signal.aborted ? refused : Effect.succeed(value),
+    ),
+  );
+}

@@ -1,6 +1,7 @@
 import { Effect, Result, Schema, Stream } from "effect";
 
 import { EventPage, EventQuery, readEvents } from "./change-events.ts";
+import { beforeDispatch } from "./gateway-input.ts";
 import { ImportPreviewInput } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import {
@@ -197,6 +198,8 @@ function validate(request: Request, origin: string) {
   if (requested !== null && requested !== version) return reject(400);
   return undefined;
 }
+const projectInput = (request: Request, project?: ProjectSession) =>
+  beforeDispatch(request, Boolean(project?.pipeline), readBody(request.body));
 const readBody = Effect.fn("mcp.body")(function* (
   body: ReadableStream<Uint8Array> | null,
 ) {
@@ -453,7 +456,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;
-  const body = yield* readBody(request.body);
+  const body = yield* projectInput(request, project);
   const reply = (value: unknown) => Response.json(value, { headers });
   const decoded = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
     body,

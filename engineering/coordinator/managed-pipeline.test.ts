@@ -4,7 +4,7 @@ import { Clock, Effect, Schema, ConfigProvider, Console } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 
-import { gateway } from "../../src/hosts/gateway.ts";
+import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
   ManagedTestHistory,
   ManagedRetry,
@@ -690,6 +690,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     });
     expect(yield* tools()).toContain(name);
     expect(yield* tools(gateway(trackedAccess))).not.toContain(name);
+    let transport = app;
     const endpoint = Object.assign(
       (url: unknown, init?: RequestInit) => {
         const request = new Request(String(url), init);
@@ -703,7 +704,7 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
           .arrayBuffer()
           .then((bytes) => {
             request.headers.set("Content-Length", String(bytes.byteLength));
-            return app.fetch(request, env);
+            return transport.fetch(request, env);
           });
       },
       { preconnect: fetch.preconnect },
@@ -777,6 +778,24 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect(yield* post(reader, rpc, revoked)).toBe(403);
     expect(eligible).toBe(false);
     eligible = true;
+    transport = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      if (!access) return;
+      return {
+        ...access,
+        read: access.read.pipe(
+          Effect.flatMap(() => {
+            eligible = false;
+            return Effect.fail(new Response("private", { status: 503 }));
+          }),
+        ),
+      };
+    });
+    expect((yield* Effect.flip(cli)).phase).toBe("access");
+    expect(eligible).toBe(false);
+    expect(lines).toHaveLength(1);
+    eligible = true;
+    transport = app;
     const other = gateway(
       trackedAccess,
       undefined,
@@ -819,3 +838,63 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
     expect((yield* Effect.flip(cli)).phase).toBe("access");
     expect(lines).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["authorization", "project", "mcp"] as const)(
+  "abort before dispatch joins %s cleanup",
+  (phase) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, host, reader } = yield* fixture;
+      const env = {
+        ...site().env,
+        ACCESS_POLICY: yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(binding.policy),
+      };
+      let closed = false;
+      const stalled = Effect.callback<never>(() => {
+        controller.abort();
+        return Effect.delay(
+          Effect.sync(() => {
+            closed = true;
+          }),
+          "10 millis",
+        );
+      });
+      const handle = gatewayHandler(
+        phase === "authorization" ? () => stalled : trackedAccess,
+        undefined,
+        pipelineReader(db, host),
+      );
+      const input = new Request(
+        origin + "/p/" + (phase === "mcp" ? "mcp" : "project"),
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Cf-Access-Jwt-Assertion": reader,
+            "Content-Length": "1",
+            "Content-Type": "application/json",
+            "X-Laranja-Command": "1",
+          },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                controller.abort();
+              },
+              cancel() {
+                closed = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        },
+      );
+      const response = yield* handle(input, env).pipe(
+        Effect.timeout("1 second"),
+      );
+      expect(response.status).toBe(403);
+      expect(closed).toBe(true);
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);

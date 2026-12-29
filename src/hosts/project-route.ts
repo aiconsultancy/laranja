@@ -9,7 +9,7 @@ import {
   settingsError,
 } from "./dashboard.ts";
 import type { ProductionRelease } from "./environment-contract.ts";
-import { commandBody, form } from "./gateway-input.ts";
+import { beforeDispatch, commandBody, form } from "./gateway-input.ts";
 import { observation } from "./observation.ts";
 import {
   OutcomeDecision,
@@ -334,7 +334,11 @@ export const projectRoute = Effect.fn("project.route")(function* (
       "/p/changes?changeId=" + encodeURIComponent(page.cursor.changeId),
     );
   }
-  const body = yield* commandBody(request, 16384);
+  const body = yield* beforeDispatch(
+    request,
+    Boolean(session.pipeline),
+    commandBody(request, 16384),
+  );
   const params = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
     body,
   );

@@ -35,7 +35,7 @@ import {
   type ConnectedEnvironment,
   type EnvironmentBindings,
 } from "./environment-binding.ts";
-import { commandBody, form } from "./gateway-input.ts";
+import { beforeDispatch, commandBody, form } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
   gatewayVersionHeader,
@@ -857,6 +857,8 @@ export function gatewayHandler(
     );
     return result.status === 303 ? result : releaseError(result.status);
   });
+  const scopedInput = (path: string) =>
+    Boolean(preview) && projectPaths.includes(path);
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
@@ -864,7 +866,11 @@ export function gatewayHandler(
   ) {
     const policy = env.ACCESS_POLICY;
     const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
-    const actor = yield* authorize(policy, request);
+    const actor = yield* beforeDispatch(
+      request,
+      scopedInput(path),
+      authorize(policy, request),
+    );
     const { principal, allowed } = actor;
     if (path === "/p/identity" && request.method === "GET") {
       const response = json({
@@ -905,7 +911,9 @@ export function gatewayHandler(
       const response =
         path === "/p/mcp"
           ? yield* mcpRequest(request, env, actor, environment, project)
-          : yield* projectRoute(path, request, project);
+          : yield* projectRoute(path, request, project).pipe(
+              Effect.mapError(deliver),
+            );
       return deliver(response);
     }
     if (path === "/p/" && request.method === "POST")
