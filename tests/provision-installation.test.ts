@@ -70,11 +70,12 @@ const expected = [
   "record-complete",
 ];
 
-test("every lost reply resumes from a reopened operator journal without repeating a creation", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const plan = yield* initial;
-      for (const stopAfter of expected) {
+test.each(expected)(
+  "resume after a lost %s reply without repeating a creation",
+  (stopAfter) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const plan = yield* initial;
         using db = fresh();
         const first = operator(db, { stopAfter });
         const run = install(plan);
@@ -98,9 +99,9 @@ test("every lost reply resumes from a reopened operator journal without repeatin
         yield* run.pipe(Effect.provide(repeat.layer));
         expect(repeat.writes).toEqual([]);
         expect(load(reopened)).toEqual(installed);
-      }
-    }),
-  ));
+      }),
+    ),
+);
 
 test("pin drift and ownership changes stop before provisioning, even at submission", () =>
   Effect.runPromise(
