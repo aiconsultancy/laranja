@@ -41,6 +41,19 @@ const selections = [
   ["missing", current],
   ["prior version", { ...current, approvedChoices: original }],
   [
+    "other proposal digest",
+    {
+      ...current,
+      approvedChoices: {
+        destination: {
+          ...destination,
+          pin: { ...pin, proposalDigest: "9".repeat(64) },
+        },
+        choices,
+      },
+    },
+  ],
+  [
     "changed choices",
     {
       ...current,

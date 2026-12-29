@@ -28,12 +28,12 @@ import {
 import { pipelineAccess } from "./pipeline-access.ts";
 import { pipelineReader } from "./pipeline-reader.ts";
 
-test.each(["gap", "expiry", "rewind", "construction"])(
+test.each(["gap", "late timer", "expiry", "rewind", "construction"])(
   "the local CLI budgets the POST at dispatch (%s)",
   (mode) =>
     Effect.gen(function* () {
       const source = yield* Clock.Clock;
-      let first = true;
+      let samples = 0;
       const deadline = 1000000000n;
       const dispatched =
         mode === "rewind"
@@ -56,9 +56,10 @@ test.each(["gap", "expiry", "rewind", "construction"])(
         monotonicTimeNanos: source.monotonicTimeNanos,
         monotonicTimeNanosUnsafe: () => {
           if (posted && mode === "construction") return deadline;
-          if (!first) return dispatched;
-          first = false;
-          return 200000000n;
+          samples++;
+          if (samples === 1) return 200000000n;
+          if (samples === 2 && mode === "late timer") return 300000000n;
+          return dispatched;
         },
         sleep: (duration) => {
           budgets.push(Duration.toMillis(duration));
@@ -81,8 +82,10 @@ test.each(["gap", "expiry", "rewind", "construction"])(
           read.pipe(Effect.provideService(Clock.Clock, clock)),
         )).phase,
       ).toBe("access");
-      expect(posted).toBe(mode === "gap" || mode === "construction");
-      expect(ran).toBe(mode === "gap");
+      expect(posted).toBe(
+        mode === "gap" || mode === "late timer" || mode === "construction",
+      );
+      expect(ran).toBe(mode === "gap" || mode === "late timer");
 
       expect(budgets).toEqual(posted ? [12] : []);
     }).pipe(Effect.scoped, Effect.runPromise),
@@ -627,7 +630,18 @@ test.each(["logger", "grant", "control"])(
 
 // releaseUnread inspects bodyUsed after the route has encoded its reply.
 // Keep the real request and body, advancing authority only at that boundary.
-function atCleanup(input: Request, change: () => void) {
+function atCleanup(input: Request, change: () => void, unread = false) {
+  if (unread && input.body) {
+    // Unscoped requests have an unread body at the gateway boundary.
+    const cancel = input.body.cancel.bind(input.body);
+    Object.defineProperty(input.body, "cancel", {
+      value() {
+        change();
+        return cancel();
+      },
+    });
+    return input;
+  }
   Object.defineProperty(input, "bodyUsed", {
     get(): unknown {
       const used: unknown = Reflect.get(Request.prototype, "bodyUsed", input);
@@ -649,6 +663,9 @@ test.each([
   ["discovery", "expiry"],
   ["no selection", "expiry"],
   ["no scope", "expiry"],
+  ["unscoped cli", "expiry"],
+  ["unscoped cli", "deadline"],
+  ["unscoped cli", "disconnect"],
 ] as const)(
   "the %s response is withheld on %s in request cleanup",
   (route, reason) => {
@@ -656,7 +673,7 @@ test.each([
     return Effect.gen(function* () {
       const { db, reader, host, now, users } = yield* fixture;
       const { env } = site();
-      if (route !== "no scope")
+      if (route !== "no scope" && route !== "unscoped cli")
         env.ACCESS_POLICY = yield* Schema.encodeEffect(
           Schema.fromJsonString(Schema.Unknown),
         )(binding.policy);
@@ -690,7 +707,7 @@ test.each([
       );
       const responses: Response[] = [];
       const post = (input: Request) =>
-        handle(atCleanup(input, cleanup), env).pipe(
+        handle(atCleanup(input, cleanup, route === "unscoped cli"), env).pipe(
           Effect.tap((response) =>
             Effect.sync(() => {
               responses.push(response);
@@ -700,7 +717,7 @@ test.each([
           // Observe the actual gateway reply even when the CLI disconnects.
           Effect.uninterruptible,
         );
-      if (route === "cli") {
+      if (route === "cli" || route === "unscoped cli") {
         const cli = projectCommand(["pipeline", "get", "--json"], {
           pipeline: {
             deadline: PipelineDeadline.make(60_000_000_000n),

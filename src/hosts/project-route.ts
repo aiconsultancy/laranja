@@ -115,7 +115,8 @@ export function withPipeline(
   },
 ) {
   let selected: ReturnType<PipelineReader>;
-  let requested = false;
+  // An admitted CLI call belongs to this read even without a selected scope.
+  let requested = Boolean(retainHistoryCheck);
   let failed = false;
   let refused = false;
   const unchanged = (stage?: "discovery") => {

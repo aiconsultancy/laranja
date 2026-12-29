@@ -159,9 +159,11 @@ const readPipeline = Effect.fnUntraced(function* (
     if (!inTime()) return Effect.fail(denied());
     // Start the timer before calling the operator. Construction is
     // synchronous and cannot be interrupted. Check again before execution.
-    const expiry = Effect.sleep(Duration.nanos(deadline - dispatched)).pipe(
-      Effect.andThen(Effect.fail(denied())),
-    );
+    const expiry = Effect.suspend(() => {
+      // The timer fiber may start later than the initial admission check.
+      if (!inTime()) return Effect.fail(denied());
+      return clock.sleep(Duration.nanos(deadline - dispatched));
+    }).pipe(Effect.andThen(Effect.fail(denied())));
     const request = Effect.acquireUseRelease(
       Effect.suspend(() => {
         if (!inTime()) return Effect.fail(denied());
