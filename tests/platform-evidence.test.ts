@@ -45,20 +45,31 @@ import {
   comparePlatformStamp,
   PlatformStampRecord,
 } from "../src/hosts/platform-stamp.ts";
-import { CandidatePin } from "../src/preview-plan/index.ts";
+import { CandidatePin, type SourceAlias } from "../src/preview-plan/index.ts";
 import { EvidenceId } from "../src/release/index.ts";
-import { candidate, comparison } from "./hosted-client-fixture.ts";
 import {
-  fixture as buildMain,
+  compareInstallationSuccessor,
+  InstalledBaseline,
+} from "../tools/compare-installation-successor.ts";
+import { candidate, comparison } from "./hosted-client-fixture.ts";
+import { setup } from "./installation-roles-fixture.ts";
+import {
+  buildFor,
+  main as registered,
   baseline,
   first,
   green,
   evidence as mainEvidence,
 } from "./integrated-stamp-fixture.ts";
+import { fresh, readReady } from "./provision-installation-fixture.ts";
+import { retireProvisioner } from "./provisioning-retirement-fixture.ts";
 import { fixture, owner, policy, sign } from "./site-fixture.ts";
 
 type Has<K extends string, T extends Brand.Brand<K>> = T;
 export type Contract = [
+  Has<"GatewayDeployment", typeof InstalledBaseline.Type.deployment.id>,
+  Has<"InstallationPlan", typeof InstalledBaseline.Type.pin.release.plan>,
+  Has<"SourceRepositoryId", typeof InstalledBaseline.Type.source.repositoryId>,
   Has<"PlatformReleaseId", typeof PlatformRelease.Type.releaseId>,
   Has<"PlatformObservedAt", typeof PlatformRelease.Type.observedAt>,
   Has<"ProductionEnvironment", typeof PlatformTarget.Type.scope>,
@@ -69,13 +80,13 @@ export type Contract = [
 
 const scope = "studio/welcome/production";
 const installation = Schema.decodeSync(PlatformInstallation)({
-  account: "1".repeat(32),
+  account: "a".repeat(32),
   worker: "2".repeat(32),
-  origin: "https://example.com",
+  origin: "https://deploy.example.org",
 });
 const head = sha("integrated guide");
 const next = "12345678-9999-4444-8111-333333333333";
-const before = "12345678-9999-4444-8111-444444444444";
+const before = "12345678-0000-4000-8000-0123456789ab";
 const deployment = (id: string, version: string) =>
   Schema.decodeSync(Deployment)({
     id,
@@ -170,13 +181,13 @@ const capture = Effect.fnUntraced(function* (
     head: headOfPair,
     expires: now + 900_000,
   };
-  const site = fixture();
+  const site = fixture(undefined, installation.origin);
   site.env.ACCESS_POLICY = yield* encode({
     ...policy,
-    runner: "service:controller.access",
+    runner: "service:runner.access",
   });
   const host = yield* Effect.promise(() =>
-    sign("", { common_name: "controller.access" }),
+    sign("", { common_name: "runner.access" }),
   );
   const control = Effect.fnUntraced(function* (
     command: unknown,
@@ -529,9 +540,9 @@ test("the Access observer refuses a session holding deployment credentials", () 
     ),
   ));
 
-test("match the independently verified stamp to the selected site and both platform receipts", () =>
+const captureFor = (source: typeof SourceAlias.Encoded) =>
   Effect.gen(function* () {
-    const { merge, operator } = yield* buildMain;
+    const { merge, operator } = yield* buildFor(source);
     const built = yield* merge(baseline, first, green);
     const { subject, pair } = built.inputs;
     const integrated = subject.candidate;
@@ -568,7 +579,9 @@ test("match the independently verified stamp to the selected site and both platf
       },
     });
     const { data, now, target, update } = yield* capture(
-      "studio/signup/production",
+      [source.scope.organizationId, source.scope.projectId, "production"].join(
+        "/",
+      ),
       evidence,
       pair,
     );
@@ -596,6 +609,26 @@ test("match the independently verified stamp to the selected site and both platf
       record,
     );
     const host = yield* operator([entry]);
+    return { operator, host, record, data, now, update, built, checks };
+  });
+
+test("match the independently verified stamp to the selected site and both platform receipts", () =>
+  Effect.gen(function* () {
+    const { operator, host, record, data, now, update, built, checks } =
+      yield* captureFor(registered);
+    const {
+      main,
+      preview,
+      evidence,
+      issuer,
+      approved: { approval, target },
+    } = record;
+    const { inputs } = main;
+    const {
+      pair,
+      subject: { candidate: integrated },
+    } = inputs;
+    ok(pair && integrated.source);
     const compare = (
       saved: unknown = record,
       reports: unknown = data,
@@ -702,4 +735,155 @@ test("match the independently verified stamp to the selected site and both platf
         yield* operator([pending]),
       ),
     );
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("bind a completed platform stamp to the claimed installation and the predecessor of both updates", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const instance = yield* setup(db, false, {
+      revision: baseline,
+      moduleDigest: sha("previous Worker"),
+      cliDigest: sha("old CLI"),
+      coordinatorDigest: sha("coordinator"),
+    });
+    const retired = yield* retireProvisioner(instance);
+    const retirement = yield* retired.run();
+    const prior = readReady(db);
+    const source = {
+      ...registered,
+      scope: { organizationId: "studio", projectId: "laranja" },
+    };
+    const original = yield* Schema.decodeUnknownEffect(InstalledBaseline)({
+      pin: retired.checkpoint.pin,
+      owner: retired.history.verified.owner,
+      retirement,
+      worker: "2".repeat(32),
+      name: "laranja-welcome",
+      bucket: "welcome-store",
+      deployment: parent,
+      arch: "arm64",
+      source,
+    });
+    expect(yield* Schema.encodeEffect(InstalledBaseline)(original)).toEqual(
+      original,
+    );
+    yield* instance.clock.setTime(retirement.checkedAt + 10_000);
+    const { host, record, data, now } = yield* captureFor(source).pipe(
+      instance.at,
+    );
+    const compare = (
+      base: unknown = original,
+      reports: unknown = data,
+      time = now,
+      operator = host,
+    ) =>
+      compareInstallationSuccessor(
+        base,
+        record,
+        reports,
+        DateTime.makeUnsafe(time),
+      ).pipe(Effect.provideService(IntegratedMain, operator));
+    const matched = yield* compare();
+    expect(matched).toMatchObject({
+      advisory: true,
+      history: record.main.history,
+      reviews: record.main.reviews,
+      release: {
+        target: record.approved.target,
+        approval: record.approved.approval,
+        gateway: { phase: "observed", version: next },
+        runner: { phase: "activated", digest: data.offer.candidate },
+      },
+    });
+    const { pin, owner, source: main } = original;
+    const line = yield* encode(matched);
+    for (const value of [
+      pin.release.plan,
+      pin.release.cliDigest,
+      owner.reservation.ownerPrincipal,
+      owner.reservation.target.owner,
+      original.worker,
+      original.bucket,
+      owner.reservation.audience,
+    ])
+      expect(line).not.toContain(value);
+
+    const denied = Effect.fnUntraced(function* (
+      read: ReturnType<typeof compare>,
+    ) {
+      expect((yield* Effect.flip(read)).phase).toBe("evidence");
+    });
+    for (const patch of [
+      { worker: "7".repeat(32) },
+      { name: "laranja-other" },
+      { bucket: "other-store" },
+      { deployment: deployment(active.id, before) },
+      { arch: "x64" },
+      { owner: { ...owner, state: "pending" } },
+      { retirement: { ...retirement, checkedAt: owner.boundAt * 1000 } },
+      { retirement: { ...retirement, checkedAt: now } },
+      { retirement: { ...retirement, epoch: retirement.epoch + 1 } },
+      {
+        pin: {
+          ...pin,
+          platform: { ...pin.platform, scope: "other/laranja/production" },
+        },
+      },
+      { source: { ...main, repositoryId: "foreign" } },
+      { source: { ...main, connectionId: "other" } },
+      { source: { ...main, ref: "refs/heads/another" } },
+      { unexpected: true },
+      ...[
+        { issuer: "https://other.cloudflareaccess.com" },
+        { audience: "7".repeat(64) },
+        { plan: sha("other") },
+      ].map((fields) => ({
+        owner: { ...owner, reservation: { ...owner.reservation, ...fields } },
+      })),
+      ...[
+        { revision: "c".repeat(40) },
+        { moduleDigest: sha("foreign") },
+        { cliDigest: sha("foreign") },
+        { gatewayVersion: next },
+      ].map((fields) => ({
+        pin: { ...pin, release: { ...pin.release, ...fields } },
+      })),
+    ])
+      yield* denied(compare({ ...original, ...patch }));
+    // The independently approved stamp alone cannot identify the original executable.
+    const current = sha("another installation's CLI");
+    const foreign = {
+      ...data,
+      offer: { ...data.offer, current },
+      report: { ...data.report, current },
+    };
+    expect(
+      (yield* comparePlatformStamp(
+        record,
+        foreign,
+        DateTime.makeUnsafe(now),
+      ).pipe(Effect.provideService(IntegratedMain, host))).advisory,
+    ).toBe(true);
+    yield* denied(compare(original, foreign));
+    const other = yield* captureFor(registered).pipe(instance.at);
+    yield* denied(
+      compareInstallationSuccessor(
+        original,
+        other.record,
+        other.data,
+        DateTime.makeUnsafe(other.now),
+      ).pipe(Effect.provideService(IntegratedMain, other.host)),
+    );
+    yield* denied(compare(original, data, now + 60000));
+    yield* denied(
+      compare(original, data, now, {
+        ...host,
+        verifiedReviews: () => Effect.succeed(null),
+      }),
+    );
+    const cli = join(host.directory, data.offer.candidate + ".cli");
+    rmSync(cli);
+    writeFileSync(cli, "damaged", { flag: "wx", mode: 0o500 });
+    yield* denied(compare());
+    expect(readReady(db)).toEqual(prior);
   }).pipe(Effect.scoped, Effect.runPromise));

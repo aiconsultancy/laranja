@@ -12,6 +12,7 @@ import {
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
+import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Ticket,
   Registered,
@@ -67,7 +68,10 @@ export const authorize = verifier(keyOptions);
 export const trackedKeyOptions = { ...keyOptions, timeoutDuration: 5_000 };
 export const trackedAccess = verifier(trackedKeyOptions, "tracked");
 const worker = gateway(authorize);
-function fixture(releaseClock?: () => Date) {
+function fixture(
+  releaseClock?: () => Date,
+  origin = Origin.make("https://example.com"),
+) {
   const values = new Map<string, string>();
   let releaseUploaded: Date | undefined;
   const STORE: Store = {
@@ -127,7 +131,7 @@ function fixture(releaseClock?: () => Date) {
       headers.set("Content-Length", String(Buffer.byteLength(encoded)));
     return worker.fetch(
       new Request(
-        "https://example.com" + path,
+        origin + path,
         encoded ? { method: "POST", headers, body: encoded } : { headers },
       ),
       env,
