@@ -99,7 +99,10 @@ type Capture = {
   readonly path: typeof ManagedReportPath.Type;
   readonly proof:
     | { readonly digest: typeof PlaywrightReportDigest.Type }
-    | { readonly junitDigest: typeof JUnitReportDigest.Type };
+    | {
+        readonly junitDigest: typeof JUnitReportDigest.Type;
+        readonly junitPath: typeof xmlPath.Type;
+      };
 };
 const Stored = Schema.fromJsonString(
   Schema.Struct({
@@ -107,7 +110,12 @@ const Stored = Schema.fromJsonString(
     result: Schema.NullOr(ManagedTestResult),
     digest: Schema.optionalKey(PlaywrightReportDigest),
     junitDigest: Schema.optionalKey(JUnitReportDigest),
+    junitPath: Schema.optionalKey(xmlPath),
   }).check(
+    Schema.makeFilter(
+      ({ junitDigest, junitPath }) =>
+        (junitDigest === undefined) === (junitPath === undefined),
+    ),
     Schema.makeFilter(({ result, digest, junitDigest }) =>
       result === null ? !digest && !junitDigest : !digest || !junitDigest,
     ),
@@ -177,7 +185,7 @@ function verifyOriginal(
   host: Host,
   setup: typeof ManagedTestSetup.Type,
   path: typeof ManagedReportPath.Type,
-  { run, result, digest, junitDigest }: typeof Stored.Type,
+  { run, result, digest, junitDigest, junitPath }: typeof Stored.Type,
 ) {
   const { execution } = setup;
   if (!result || !execution) return;
@@ -195,11 +203,15 @@ function verifyOriginal(
         ManagedPlaywrightEvidence.make({ exit, path, digest }),
       ) === true
     );
-  if (junitDigest && Schema.is(xmlPath)(path))
+  if (junitDigest && junitPath === path)
     return (
       host.verifiedJUnit?.(
         setup,
-        ManagedJUnitEvidence.make({ exit, path, digest: junitDigest }),
+        ManagedJUnitEvidence.make({
+          exit,
+          path: junitPath,
+          digest: junitDigest,
+        }),
       ) === true
     );
   return;
@@ -325,7 +337,7 @@ export const finishManagedJUnit = Effect.fnUntraced(function* (
     db,
     host,
     exit,
-    { path, proof: { junitDigest: digest } },
+    { path, proof: { junitDigest: digest, junitPath: path } },
     (setup) => host.verifiedJUnit(setup, evidence),
   );
 });

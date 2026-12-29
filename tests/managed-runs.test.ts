@@ -220,6 +220,10 @@ test.each(["$.digest", "$.junitDigest"])(
           column,
           "a".repeat(64),
         );
+        if (column === "$.junitDigest")
+          db.exec(
+            "UPDATE managed_tests SET entry=json_set(entry,'$.junitPath','report.xml')",
+          );
         expect((yield* Effect.flip(reserveManagedTest(db, host))).phase).toBe(
           completed ? "evidence" : "store",
         );

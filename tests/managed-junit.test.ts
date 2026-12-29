@@ -13,6 +13,7 @@ import {
   finishManagedTest,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
+import { common, pin, primary } from "./inputs-fixture.ts";
 import { check, setup, trees } from "./managed-fixture.ts";
 import { database, open } from "./managed-run-fixture.ts";
 
@@ -170,12 +171,72 @@ test.each([0, 1] as const)(
         status: "reused",
         origin: result,
       });
+      const head = "f".repeat(40);
+      const calls: string[] = [];
+      const next: Host = {
+        ...trusted,
+        current: Effect.succeed({
+          ...setup,
+          catalog: { ...setup.catalog, head },
+          discovery: { ...setup.discovery, head },
+          registration: {
+            pin: { ...pin, revision: head, changeId: "C-25" },
+            contributions: [common, { ...primary, revision: head }],
+          },
+        }),
+        eligible: (current, check) => {
+          calls.push(check.action);
+          return (
+            current.registration.pin.revision === head &&
+            check.run.pin.revision === job.run.pin.revision
+          );
+        },
+        verifiedJUnit: (current, actual) => {
+          calls.push("verify");
+          return (
+            current.registration.pin.revision === head &&
+            trusted.verifiedJUnit(current, actual)
+          );
+        },
+      };
+      expect(yield* reserveManagedTest(reopened, next)).toMatchObject({
+        status: "reused",
+        head,
+        origin: result,
+      });
+      expect(calls).toEqual(["reuse", "verify", "reuse"]);
       const stored = reopened
         .prepare("SELECT entry FROM managed_tests")
         .get()?.["entry"];
+      expect(stored).toContain(signed.path);
       expect(stored).toContain(signed.digest);
       expect(stored).not.toContain("runner.test.ts");
       expect(stored).not.toContain("AssertionError");
+      if (typeof stored !== "string")
+        return yield* Effect.die("expected stored receipt");
+      reopened.exec(
+        "UPDATE managed_tests SET entry=json_set(entry,'$.junitPath','reports/other.xml')",
+      );
+      expect(
+        (yield* Effect.flip(reserveManagedTest(reopened, permissive))).phase,
+      ).toBe("evidence");
+      expect(
+        (yield* Effect.flip(finishManagedJUnit(reopened, permissive, input)))
+          .phase,
+      ).toBe("evidence");
+      for (const column of ["$.junitPath", "$.junitDigest"]) {
+        reopened
+          .prepare("UPDATE managed_tests SET entry=json_remove(?,?)")
+          .run(stored, column);
+        expect(
+          (yield* Effect.flip(reserveManagedTest(reopened, trusted))).phase,
+        ).toBe("store");
+        expect(
+          (yield* Effect.flip(finishManagedJUnit(reopened, trusted, input)))
+            .phase,
+        ).toBe("store");
+      }
+      reopened.prepare("UPDATE managed_tests SET entry=?").run(stored);
       reopened
         .prepare(
           "UPDATE managed_tests SET entry=json_set(entry,'$.junitDigest',?)",
@@ -195,7 +256,9 @@ test.each([0, 1] as const)(
       ).toBe("store");
       for (const column of ["$.junitDigest", "$.digest"]) {
         reopened
-          .prepare("UPDATE managed_tests SET entry=json_remove(entry,?)")
+          .prepare(
+            "UPDATE managed_tests SET entry=json_remove(entry,?,'$.junitPath')",
+          )
           .run(column);
         expect(
           (yield* Effect.flip(
@@ -242,7 +305,6 @@ test("JUnit requires a single complete report without XML extensions or referenc
       xml.replace('hostname="runner"', 'hostname="' + "a".repeat(4096) + '"'),
       xml.replace("</testsuite>", "<!--tail-->"),
       xml + xml,
-      xml + " ".repeat(262144),
     ])
       expect((yield* Effect.flip(checkJUnit(encode(text), 0, 100))).phase).toBe(
         "evidence",
@@ -326,4 +388,51 @@ test("JUnit accepts one through 256 named cases", () =>
         );
       else expect(hash(bytes)).toBe(yield* checkJUnit(bytes, 0, 100));
     }
+  }).pipe(Effect.runPromise));
+
+test("a real Bun retry with exit 0 and a flaky failure is not a clean pass", () =>
+  Effect.gen(function* () {
+    const bytes = readFileSync(
+      new URL("./fixtures/junit-retry.xml.raw", import.meta.url),
+    );
+    expect((yield* Effect.flip(checkJUnit(bytes, 0, 100))).phase).toBe(
+      "evidence",
+    );
+  }).pipe(Effect.runPromise));
+
+test("the JUnit byte cap rejects an otherwise valid report one byte over 256 KiB", () =>
+  Effect.gen(function* () {
+    const lines = red.toString().split("\n");
+    const failure = lines
+      .slice(5, 8)
+      .join("\n")
+      .replace("0.000358", "0.000001")
+      .replaceAll("Expected: 2", "Expected: 222222222")
+      .replaceAll("Received: 1", "Received: 111111111");
+    const cases = Array.from({ length: 256 }, (_, i) =>
+      failure
+        .replace('name="fails"', 'name="' + String(i).padEnd(128, "a") + '"')
+        .replace('line="4"', 'line="' + (1000 + i) + '"')
+        .replace(":4:33", ":" + (1000 + i) + ":33"),
+    );
+    lines.splice(3, 5, ...cases);
+    const report = lines
+      .join("\n")
+      .replaceAll("runner.test.ts", "r".repeat(247) + ".test.ts")
+      .replaceAll(
+        'tests="3" assertions="3" failures="1"',
+        'tests="256" assertions="256" failures="256"',
+      );
+    // Trim only one name. Both captures have the same valid cases.
+    const exact = report.replace("a".repeat(report.length - 262144), "");
+    const allowed = encode(exact);
+    const over = encode(
+      exact.replace('hostname="runner"', 'hostname="runner1"'),
+    );
+    expect(allowed.byteLength).toBe(262144);
+    expect(over.byteLength).toBe(262145);
+    expect(hash(allowed)).toBe(yield* checkJUnit(allowed, 1, 100));
+    expect((yield* Effect.flip(checkJUnit(over, 1, 100))).phase).toBe(
+      "evidence",
+    );
   }).pipe(Effect.runPromise));
