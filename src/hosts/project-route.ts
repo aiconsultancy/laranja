@@ -127,6 +127,7 @@ export function withPipeline(
       refused =
         changed ||
         !verification.validAt(base.actor.sessionActiveAt, now, now) ||
+        (retainHistoryCheck !== undefined && !retainHistoryCheck.current()) ||
         request.signal.aborted;
     } catch {
       refused = true;

@@ -7,7 +7,10 @@ import {
   type Principal,
   type verifier,
 } from "../../src/hosts/access.ts";
-import { ManagedTestSetup } from "../../src/hosts/managed-results.ts";
+import {
+  compatibleExecution,
+  ManagedTestSetup,
+} from "../../src/hosts/managed-results.ts";
 import {
   ManagedTestHistory,
   readManagedTestHistory,
@@ -80,14 +83,20 @@ export function consistentPipeline({
   destination,
   policy,
 }: typeof PipelineBinding.Type) {
+  const recipe = managedSelection(
+    setup.discovery,
+    setup.catalog,
+    setup.choices,
+  );
   return (
     validRegistration(setup.registration) &&
+    setup.registration.pin.source !== undefined &&
     setup.discovery.base === destination.pin.base &&
     setup.discovery.head === destination.pin.revision &&
     setup.catalog.head === destination.pin.revision &&
     setup.catalog.root === destination.pin.root &&
-    managedSelection(setup.discovery, setup.catalog, setup.choices) !==
-      undefined &&
+    recipe !== undefined &&
+    compatibleExecution(recipe, setup.execution) &&
     setup.installationId === destination.installationId &&
     setup.serviceId === destination.serviceId &&
     samePin(setup.registration.pin, destination.pin) &&

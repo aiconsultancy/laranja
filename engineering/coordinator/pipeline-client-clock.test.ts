@@ -21,6 +21,7 @@ import {
   origin,
 } from "./managed-pipeline-fixture.ts";
 import { pipelineAccess } from "./pipeline-access.ts";
+import { pipelineReader } from "./pipeline-reader.ts";
 
 test.each(["gap", "expiry", "rewind", "construction"])(
   "the local CLI budgets the POST at dispatch (%s)",
@@ -325,4 +326,51 @@ test("local verification remembers expiry at key completion across a clock rewin
     );
     expect((yield* Effect.flip(checked)).status).toBe(403);
     expect(completed).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("expiry inside a read grant stops the nested verification before key lookup", () =>
+  Effect.gen(function* () {
+    const { reader, host, db, users } = yield* fixture;
+    const source = yield* Clock.Clock;
+    const policy = yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(binding.policy);
+    let grants = 0;
+    let lookups = 0;
+    const selected = pipelineReader(db, {
+      ...host,
+      permitted(...args) {
+        grants++;
+        return host.permitted(...args);
+      },
+      verify: pipelineAccess((url) => {
+        lookups++;
+        return trackedKeyOptions[customFetch](url);
+      }),
+    });
+    const handle = gatewayHandler(trackedAccess, undefined, selected);
+    const env = { ...site().env, ACCESS_POLICY: policy };
+    const read = projectCommand(["pipeline", "get", "--json"], {
+      pipeline: {
+        deadline: PipelineDeadline.make(60_000_000_000n),
+        identity: () => ({ origin, assertion: reader }),
+        post: (input) => handle(input, env),
+      },
+    });
+    const clock: Clock.Clock = {
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      currentTimeMillis: source.currentTimeMillis,
+      currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe(),
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => (grants >= 2 ? 60_000_000_000n : 0n),
+      sleep: (duration) => source.sleep(duration),
+    };
+    expect(
+      (yield* Effect.flip(read.pipe(Effect.provideService(Clock.Clock, clock))))
+        .phase,
+    ).toBe("access");
+    expect(grants).toBeGreaterThanOrEqual(2);
+    expect(lookups).toBe(0);
+    expect(users).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));

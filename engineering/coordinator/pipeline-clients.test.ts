@@ -444,24 +444,30 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       );
       expect(yield* tools(selection)).not.toContain(name);
     }
-    const stale = gateway(
-      trackedAccess,
-      undefined,
-      pipelineReader(db, {
-        ...host,
-        current: () => ({
-          ...binding,
-          setup: {
-            ...binding.setup,
-            choices: {
-              root: binding.setup.catalog.root,
-              head: "f".repeat(40),
-            },
-          },
+    for (const patch of [
+      { choices: { root: binding.setup.catalog.root, head: "f".repeat(40) } },
+      { execution: undefined },
+      { execution: { ...binding.setup.execution, command: "other" } },
+      {
+        execution: {
+          ...binding.setup.execution,
+          image: "registry.example.org/web@sha256:" + "f".repeat(64),
+        },
+      },
+    ]) {
+      const stale = gateway(
+        trackedAccess,
+        undefined,
+        pipelineReader(db, {
+          ...host,
+          current: () => ({
+            ...binding,
+            setup: { ...binding.setup, ...patch },
+          }),
         }),
-      }),
-    );
-    expect(yield* tools(stale)).not.toContain(name);
+      );
+      expect(yield* tools(stale)).not.toContain(name);
+    }
     let inspected = false;
     const unrelated = gateway(trackedAccess, undefined, () => {
       inspected = true;

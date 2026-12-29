@@ -214,7 +214,7 @@ export function managedSelection(
   )
     return;
 
-  return { row, selected };
+  return recipe(row, catalog, selected);
 }
 
 /** The host supplies current service policy independently of discovery and
@@ -236,8 +236,7 @@ export const planManaged = Effect.fn("preview-plan.managed")(function* (
   ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
   const selection = managedSelection(discovery, catalog, choices);
   if (!selection) return yield* mismatch();
-  const { row, selected } = selection;
-  return recipe(row, catalog, selected);
+  return selection;
 });
 
 function discoveryHold(

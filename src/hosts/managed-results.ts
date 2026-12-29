@@ -6,6 +6,7 @@ import {
   InputRegistration,
   ManagedCatalog,
   ManagedChoices,
+  type ManagedRecipe,
   PlanError,
   Revision,
   ServiceRoot,
@@ -117,6 +118,21 @@ export const managedRecipe = Effect.fnUntraced(function* (
   return { recipe, source: pin.source };
 });
 
+// A held or explicitly skipped check has history without an execution.
+export function compatibleExecution(
+  recipe: typeof ManagedRecipe.Type,
+  execution: typeof ManagedExecution.Type | undefined,
+) {
+  if (recipe.status === "review") return true;
+  const { check } = recipe.steps[0];
+  return (
+    check.status === "skipped" ||
+    (execution !== undefined &&
+      execution.command === check.command &&
+      execution.image === recipe.image)
+  );
+}
+
 export const prepareManagedPlan = Effect.fnUntraced(function* (
   host: Pick<typeof ManagedTestHost.Service, "current" | "read">,
 ) {
@@ -131,11 +147,7 @@ export const prepareManagedPlan = Effect.fnUntraced(function* (
   const { check } = recipe.steps[0];
   const target = { advisory: true, root, head } as const;
   if (check.status === "skipped") return { ...target, ...check, setup };
-  if (
-    !execution ||
-    execution.command !== check.command ||
-    execution.image !== recipe.image
-  )
+  if (!execution || !compatibleExecution(recipe, execution))
     return yield* mismatch();
 
   const inputs = yield* planInputs(registration, host.read);

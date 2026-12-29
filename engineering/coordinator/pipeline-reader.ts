@@ -85,7 +85,10 @@ export function pipelineReader(
           {
             current: () => host.current(),
             reader: (who) => host.reader(who),
-            verify: (...args) => host.verify(...args),
+            verify: (...args) =>
+              Effect.suspend(() =>
+                authorized() ? host.verify(...args) : Effect.fail(denied()),
+              ),
             canDiscloseHistory: (who, destination) =>
               host.canDiscloseHistory(who, destination),
             sessionCurrent: () => sessionPermits(host) && authorized(),
