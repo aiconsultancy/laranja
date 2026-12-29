@@ -104,10 +104,10 @@ test.each([
 
 test("compare the running executable with the independent pin and retain skew across failed contact", async () => {
   const activeCli = "d".repeat(64);
-  const skew = { ...available, activeCli, measuredAt: now - 1 };
+  const skew = { ...available, activeCli, measuredAt: now - 2 };
   const lastReliable = {
     activeCli,
-    measuredAt: now - 1,
+    measuredAt: now - 2,
     result: "version-skew",
   };
   expect(await compare(runner, [skew])).toMatchObject({
@@ -120,6 +120,7 @@ test("compare the running executable with the independent pin and retain skew ac
   expect(
     await compare(runner, [
       skew,
+      { watch: runner, measuredAt: now - 1, result: "unreachable" },
       { watch: runner, measuredAt: now, result: "unreachable" },
     ]),
   ).toMatchObject({
@@ -136,6 +137,26 @@ test("compare the running executable with the independent pin and retain skew ac
     progression: "hold",
   });
 });
+
+test.each(["failed", "unreachable"] as const)(
+  "a pass cannot conceal a later %s probe",
+  async (result) => {
+    const earlier = { ...passed, measuredAt: now - 1 };
+    const latest = { measuredAt: now, result };
+    expect(
+      await compare(git, [earlier, { watch: git, ...latest }]),
+    ).toMatchObject({
+      result,
+      latest,
+      lastReliable:
+        result === "failed"
+          ? latest
+          : { measuredAt: now - 1, result: "passed" },
+      progression: "hold",
+      recommendation: "check-dependency",
+    });
+  },
+);
 
 test("heartbeat and measurement expire independently at sixty seconds", async () => {
   const oldest = now - 60000;
