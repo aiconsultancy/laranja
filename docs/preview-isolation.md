@@ -4,13 +4,13 @@ Run `bun test tests/preview-isolation.test.ts` with the pinned dependencies. The
 
 ## Register the fixture
 
-Use a fresh [revocation trial registration](cloud-preview.md#register-the-trial) for two approved candidates of one Change. Both are active. A uses the `retired` fields because it will later be retired. B uses `sibling`. Pin exactly one current Deployment URL for A. Add B’s current Deployment URL, private API origin and distinct API audience. Use separate canonical HTTPS origins and distinct provider IDs even across resource kinds and letter case.
+Use a fresh [revocation trial registration](cloud-preview.md#register-the-trial) for two approved candidates of one Change. Both are active. A uses the `retired` fields because it will later be retired. B uses `sibling`. Pin exactly one current Deployment URL for A. Add B’s current Deployment URL, private API origin and distinct API audience. Keep the token issuer separate from every candidate origin. Use separate canonical HTTPS origins and distinct provider IDs even across resource kinds and letter case.
 
 Seed the same path in two independent stores with different bytes. Register SHA-256 digests of the two seeds and of a third, distinct PUT body. Use a single record per key. A PUT replaces its value and repeating that PUT does no further work. Keep the fixture free of unrelated writes.
 
 ## Compare the observations
 
-Retain the complete registration with the authenticated trace. Compare every field, including the registered aliases outside the current read trial.
+Retain the complete registration with the authenticated trace. Compare every field, including the registered aliases outside the current read trial. Preserve route order for comparison. Before starting, keep a separate complete inventory of both candidates’ hostnames for containment, including older and alternate URLs.
 
 A trusted observer independently authenticates the trace against the operator’s registration. Check the applicable client or control grant at each request. For every Worker request, verify the token signature, issuer, audience, freshness, preview execution and exact Worker subject. Verify the destination from the serving backend and store. A response echoing the expected fields is insufficient. Supply random non-secret actor references and digests only. Never submit credentials or record bodies.
 

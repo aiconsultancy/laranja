@@ -118,6 +118,7 @@ function targets({
       route.generation === trial.retired.generation,
   );
   const origins = [
+    trial.context.issuer,
     trial.apiOrigin,
     trial.sibling.origin,
     siblingApi,
