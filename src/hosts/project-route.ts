@@ -193,7 +193,7 @@ export function withPipeline(
         response.status === 200 &&
         new URL(request.url).pathname === "/p/project" &&
         retainHistoryCheck &&
-        (!retainHistoryCheck.retain(request, response, current) || !unchanged())
+        (!retainHistoryCheck.retain(request, response, current) || !current())
       )
         return error(403);
       return response;

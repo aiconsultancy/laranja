@@ -8,6 +8,7 @@ import {
   PipelineDeadline,
   projectCommand,
 } from "../../src/hosts/project-cli.ts";
+import { PipelineHandoff } from "../../src/hosts/project-operations.ts";
 import { verificationClock } from "../../src/hosts/verification-clock.ts";
 import {
   fixture as site,
@@ -484,3 +485,66 @@ test.each(["wrapped", "sink fault", "last sample", "gateway sample"])(
       );
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("grant withdrawal during retention with a valid JWT withholds the gateway reply", () =>
+  Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    const env = {
+      ...site().env,
+      ACCESS_POLICY: yield* Schema.encodeEffect(
+        Schema.fromJsonString(Schema.Unknown),
+      )(binding.policy),
+    };
+    let retained = false;
+    let refused = false;
+    const selected = pipelineReader(db, {
+      ...host,
+      reader(who) {
+        const original = host.reader(who);
+        return {
+          ...original,
+          eligible(...args) {
+            if (retained) refused = true;
+            return !retained && original.eligible(...args);
+          },
+        };
+      },
+    });
+    let status = 0;
+    let empty = false;
+    const handle = gatewayHandler(trackedAccess, undefined, selected);
+    const command = projectCommand(["pipeline", "get", "--json"], {
+      pipeline: {
+        deadline: PipelineDeadline.make(
+          (yield* Clock.Clock).monotonicTimeNanosUnsafe() + 60_000_000_000n,
+        ),
+        identity: () => ({ origin, assertion: reader }),
+        post: (input) =>
+          handle(input, env).pipe(
+            Effect.updateService(
+              PipelineHandoff,
+              (handoff) =>
+                handoff && {
+                  ...handoff,
+                  retain(...args) {
+                    retained = handoff.retain(...args);
+                    return retained;
+                  },
+                },
+            ),
+            Effect.tap((reply) =>
+              Effect.sync(() => {
+                status = reply.status;
+                empty = reply.body === null;
+              }),
+            ),
+          ),
+      },
+    });
+    const result = yield* Effect.result(command);
+    expect(retained).toBe(true);
+    expect(status).toBe(403);
+    expect(empty).toBe(true);
+    expect(refused).toBe(true);
+    expect(result._tag === "Failure" && result.failure.phase).toBe("access");
+  }).pipe(Effect.scoped, Effect.runPromise));
