@@ -863,13 +863,11 @@ test("the observed Git parent and file must match, with approval already recorde
           expect(incoming.sequenceAtMove).toBeLessThan(
             incoming.approvalSequence,
           );
-          expect(failure.phase).toBe("evidence");
-        } else {
-          expect(failure.phase).toBe("conflict");
         }
+        expect(failure.phase).toBe("conflict");
         const saved = yield* restart(pending);
         expect(saved.rejected.map(String)).toEqual(
-          scenario === "wrong-parent" ? [] : [head],
+          scenario === "wrong-file" ? [head] : [],
         );
         expect(saved.accepted).toBeNull();
         const forged = {

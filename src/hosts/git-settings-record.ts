@@ -54,14 +54,21 @@ export const GitSettingsObservation = Schema.Struct({
   yaml,
   streamId: ChangeStreamId,
   sequenceAtMove: ChangeSequence,
+  // Freeze the independently authenticated proposal, pin and approval event
+  // with the observed move. Later comparisons cannot supply a missing event.
+  proposal: SettingsPatch,
+  pin: CandidatePin,
+  approvalSequence: Schema.NullOr(ChangeSequence),
 });
 const incoming = Schema.Struct({
   ...GitSettingsObservation.fields,
-  // Retain the authenticated proposal independently of the Change reporter.
-  proposal: SettingsPatch,
-  pin: CandidatePin,
   approvalSequence: ChangeSequence,
-  review: Comparison,
+  review: Comparison.check(
+    Schema.makeFilter(
+      ({ streamId, history }) =>
+        streamId !== undefined && history !== undefined,
+    ),
+  ),
 });
 
 // Retain the immutable Change comparison and field locks from acceptance.

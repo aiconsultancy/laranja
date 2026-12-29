@@ -5,6 +5,8 @@ import { Effect, Schema } from "effect";
 import {
   coordinateChange,
   coordinateSettingsChange,
+  releasedProposal,
+  releaseSelection,
 } from "../src/hosts/change-coordinator.ts";
 import {
   acceptedSettings,
@@ -16,6 +18,7 @@ import {
 } from "../src/hosts/git-settings.ts";
 import { configKey, projectConfig } from "../src/hosts/project-config.ts";
 import { Revision } from "../src/preview-plan/index.ts";
+import { Receipt } from "../src/release/index.ts";
 import {
   access,
   firstMove,
@@ -711,6 +714,48 @@ test("same-store settings and release approvals cannot cross journals even for t
           }),
         )).status,
       ).toBe(403);
+      const { changeId, version, proposalDigest, revision, root } =
+        incoming.pin;
+      const receipt = yield* Schema.decodeEffect(Receipt)({
+        changeId,
+        version,
+        proposalDigest,
+        head: revision,
+        root,
+        key: "a".repeat(32),
+        expires: Number.MAX_SAFE_INTEGER,
+        artifactDigest: "b".repeat(64),
+      });
+      const verifier = yield* signed(
+        yield* Effect.promise(() => sign("check")),
+      );
+      expect(verifier.canVerify(verifier.principal)).toBe(true);
+      expect(
+        (yield* Effect.flip(
+          coordinateSettingsChange(env.STORE, verifier, {
+            action: "verify",
+            changeId,
+            candidateId: decision.candidateId,
+            expected: approved.sequence,
+            review: approved.review,
+            receipt,
+          }),
+        )).status,
+      ).toBe(403);
+      if (!released.streamId)
+        return yield* Effect.die("Missing release stream");
+      const lookup = releasedProposal(
+        env.STORE,
+        reporter,
+        receipt,
+        released.streamId,
+      );
+      expect(yield* lookup).toEqual(released.proposal);
+      expect(
+        (yield* Effect.flip(
+          releasedProposal(env.STORE, reporter, receipt, incoming.streamId),
+        )).status,
+      ).toBe(404);
       const keys = [...values.keys()];
       const ordinaryKey = keys.find((key) => key.startsWith("changes/"));
       const settingsKey = keys.find((key) =>
@@ -723,6 +768,11 @@ test("same-store settings and release approvals cannot cross journals even for t
       if (!bytes || !other) return yield* Effect.die("Missing journal bytes");
       values.set(ordinaryKey, other);
       values.set(settingsKey, bytes);
+      expect((yield* Effect.flip(lookup)).status).toBe(503);
+      expect(
+        (yield* Effect.flip(releaseSelection(env.STORE, reporter, receipt)))
+          .reason,
+      ).toBe("unavailable");
       const query = { changeId: decision.changeId };
       expect(
         (yield* Effect.flip(
@@ -734,5 +784,151 @@ test("same-store settings and release approvals cannot cross journals even for t
           coordinateSettingsChange(env.STORE, reporter, query),
         )).status,
       ).toBe(503);
+    }),
+  ));
+
+test("neither refresh nor decision may replace the approval sequence captured at the protected move", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const warningHours of [true, false]) {
+        const { incoming, writer, refresh } = yield* submitted(
+          yaml,
+          state,
+          "alternative-first",
+        );
+        expect(incoming.approvalSequence).toBeLessThan(incoming.sequenceAtMove);
+        const initial = {
+          ...firstMove,
+          incoming: { ...incoming, approvalSequence: incoming.sequenceAtMove },
+          locked: { ...state.locked, warningHours },
+        };
+        const pending = writer(initial);
+        const failure = yield* Effect.flip(refresh(access));
+        if (!("phase" in failure))
+          return yield* Effect.die("Expected a stale snapshot");
+        expect(failure.phase).toBe("conflict");
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+            .phase,
+        ).toBe("conflict");
+        expect(pending.current()).toEqual(initial);
+      }
+    }),
+  ));
+
+test("incomplete comparisons and an impossible rejection history fail before any decision", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { incoming, writer } = yield* submitted();
+      const { streamId, history, ...rest } = incoming.review;
+      const initial = { ...firstMove, incoming };
+      const pending = writer(initial);
+      for (const change of [
+        { incoming: { ...incoming, review: { ...rest, streamId } } },
+        { incoming: { ...incoming, review: { ...rest, history } } },
+        { rejected: ["f".repeat(40)] },
+      ]) {
+        const stale = {
+          ...pending,
+          current: () => ({ ...initial, ...change }),
+        };
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(stale, request())))
+            .phase,
+        ).toBe("store");
+        expect(pending.current()).toEqual(initial);
+      }
+      yield* verifySettingsAcceptance(pending, request());
+    }),
+  ));
+
+test("one fenced project accepts two reviews then recovers forward after rejection and cleanup", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const initial = state;
+      const storage = fixture();
+      const first = yield* submitted(yaml, initial, "normal", undefined, {
+        storage,
+      });
+      const start =
+        yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(initial);
+      const original = first.writer(
+        yield* observeSettingsMove(start, first.incoming.head, first.incoming),
+      );
+      const key = configKey(start.policy, start.source.scope);
+      const marker = storage.values.get(key);
+      expect(marker).toBeDefined();
+      const accepted = yield* verifySettingsAcceptance(original, request());
+      yield* first.cleanup;
+
+      const text = yaml
+        .replace("expected: 0", "expected: 1")
+        .replace("Check navigation.", "Check links.");
+      const second = yield* first.next(text);
+      const actor = request(second.authorToken);
+      const pending = second.writer();
+      expect(original.current()).toEqual(pending.current());
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(original, actor))).phase,
+      ).toBe("conflict");
+      const latest = yield* verifySettingsAcceptance(pending, actor);
+      expect(latest.base).toBe(accepted.head);
+      yield* second.cleanup;
+      expect((yield* acceptedSettings(original, actor)).head).toBe(latest.head);
+
+      const replacement = text.replace("expected: 1", "expected: 2");
+      const stale = yield* first.next(
+        replacement.replace("warningHours: 4", "warningHours: 8"),
+      );
+      yield* stale.locks({ ...state.locked, warningHours: true });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(stale.writer(), actor)))
+          .phase,
+      ).toBe("evidence");
+      yield* stale.cleanup;
+      expect((yield* restart(original)).rejected).toEqual([
+        stale.incoming.head,
+      ]);
+      expect(original.retained()).toEqual(latest);
+      expect(
+        (yield* Effect.flip(acceptedSettings(original, actor))).phase,
+      ).toBe("conflict");
+
+      const repair = yield* first.next(
+        replacement.replace("Check links.", "Check labels."),
+      );
+      const restored = yield* verifySettingsAcceptance(repair.writer(), actor);
+      expect(restored.base).toBe(stale.incoming.head);
+      expect(restored.proposal.afterRejection).toBe(stale.incoming.head);
+      expect(restored.proposal.acceptedHead).toBe(latest.head);
+      yield* repair.cleanup;
+      const saved = yield* restart(original);
+      expect(saved.settled).toEqual([
+        accepted.head,
+        latest.head,
+        stale.incoming.head,
+        restored.head,
+      ]);
+      expect(saved.rejected).toEqual([stale.incoming.head]);
+      expect(saved.accepted).toEqual(original.retained());
+      expect(saved.accepted).toEqual(restored);
+      const effective = (yield* acceptedSettings(original, actor)).effective;
+      expect(Number(effective.revision)).toBe(3);
+      expect(String(effective.guidance)).toBe("Check labels.");
+      expect(Number(effective.warningHours)).toBe(4);
+      expect(
+        [...storage.values.keys()].filter((k) =>
+          k.startsWith("settings-changes/"),
+        ),
+      ).toHaveLength(4);
+      expect(storage.values.get(key)).toBe(marker);
+      storage.values.delete(key);
+      const blocked = yield* Effect.flip(
+        first.next(replacement.replace("expected: 2", "expected: 3")),
+      );
+      if (!("phase" in blocked))
+        return yield* Effect.die("Expected ownership conflict");
+      expect(blocked.phase).toBe("conflict");
+      expect(storage.values.has(key)).toBe(false);
     }),
   ));

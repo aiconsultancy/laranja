@@ -51,9 +51,8 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
-  // Atomically compare settings, intake, protected move and the coordinator
-  // view under current policy. Fence ownership, journal writes and live
-  // changes to the exact incoming pin through either outcome.
+  // Fence ownership, refs and journal. Compare snapshot, archive, observation
+  // and current policy/view atomically. Archive acceptance in the same commit.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,
@@ -282,6 +281,8 @@ function pending(snapshot: Snapshot, tip: Tip) {
 function consistent(snapshot: Snapshot) {
   const { accepted, incoming, head, refGeneration, settled } = snapshot;
   if (snapshot.acceptedHead !== (accepted?.head ?? null)) return false;
+  const closed = new Set(settled);
+  if (snapshot.rejected.some((revision) => !closed.has(revision))) return false;
   if (
     accepted &&
     ((accepted.refGeneration > 1 &&
