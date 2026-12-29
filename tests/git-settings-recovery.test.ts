@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema } from "effect";
+import { Effect, Schema, Struct } from "effect";
 
+import { Policy } from "../src/hosts/access.ts";
 import {
   GitSettingsArchive,
   settingsArchive,
@@ -297,6 +298,12 @@ test("an independently reviewed child overtakes a pending move after its candida
         (yield* Effect.flip(verifySettingsAcceptance(old, request()))).phase,
       ).toBe("conflict");
       const child = yield* project.next(yaml + "\n");
+      const history = project.history();
+      const refused = yield* Effect.flip(first.refresh(access));
+      if (!("phase" in refused))
+        return yield* Effect.die("Expected a stale handle");
+      expect(refused.phase).toBe("conflict");
+      expect(project.history()).toEqual(history);
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(old, request()))).phase,
       ).toBe("conflict");
@@ -442,7 +449,20 @@ test("restoring a pending move or losing a rejection cannot reopen a closed sett
         expect(blocked.phase).toBe("conflict");
         expect(project.storage.values).toEqual(before);
       }
-      project.restoreSnapshot(closed, archive);
+      const entry = project.history().at(-1);
+      if (!entry?.tree) return yield* Effect.die("Missing operator history");
+      const policy = yield* Schema.decodeEffect(Policy)(access);
+      project.restoreSnapshot(
+        {
+          ...Struct.omit(entry.archive, ["version", "issuer", "audience"]),
+          owner: "git",
+          policy,
+          locked: state.locked,
+        },
+        entry.archive,
+        entry.tree,
+      );
+      expect(yield* restart(writer)).toEqual(closed);
       const repair = yield* project.next(text);
       const fixed = yield* verifySettingsAcceptance(repair.writer(), actor);
       expect(fixed.proposal.afterRejection).toBe(second.incoming.head);
@@ -619,5 +639,95 @@ test("a decision must append one closure and retain its matching archive", () =>
       }
       yield* verifySettingsAcceptance(writer, actor);
       expect(project.history()).toHaveLength(before.length + 1);
+    }),
+  ));
+
+test("a fresh comparison beside a stale pending review cannot authorise the stale receipt", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const { review, writer } = yield* first.retireOther;
+      const live = writer();
+      const before = project.history();
+      expect(review.sequence).toBeGreaterThan(first.incoming.review.sequence);
+      const recordIfCurrent: typeof live.recordIfCurrent = (
+        _,
+        expected,
+        next,
+        archive,
+      ) => live.recordIfCurrent(review, expected, next, archive);
+      expect(
+        (yield* Effect.flip(
+          verifySettingsAcceptance({ ...live, recordIfCurrent }, request()),
+        )).phase,
+      ).toBe("conflict");
+      expect(project.history()).toEqual(before);
+      const refreshed = yield* first.refresh(access);
+      const receipt = yield* verifySettingsAcceptance(
+        refreshed.writer(),
+        request(),
+      );
+      expect(receipt.review).toEqual(refreshed.incoming.review);
+    }),
+  ));
+
+test("a missing or altered local tree stops reads even with the current archive", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { project, original, first, accepted } = yield* reviewed();
+      const snapshot = yield* restart(original);
+      const history = project.history();
+      const saved = original.retained();
+      const altered = gitMove(
+        snapshot,
+        accepted.head,
+        yaml + "\n",
+        "normal",
+        first.tree,
+      ).next;
+      expect(altered.entries.size).toBe(first.tree.entries.size);
+      for (const tree of [
+        null,
+        { ...first.tree, revision: accepted.base },
+        altered,
+      ]) {
+        project.restoreSnapshot(snapshot, saved, tree);
+        expect(
+          (yield* Effect.flip(acceptedSettings(original, request()))).phase,
+        ).toBe("store");
+        expect(project.history()).toEqual(history);
+      }
+      project.restoreSnapshot(snapshot, saved, first.tree);
+      expect((yield* acceptedSettings(original, request())).head).toBe(
+        accepted.head,
+      );
+    }),
+  ));
+
+test("restoring the pending backup and tree cannot undo a later acceptance or move", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      for (const outcome of ["accepted", "overtaken", "undecidable"]) {
+        const project = yield* openProject();
+        const first = yield* project.next(yaml);
+        const writer = first.writer();
+        const pending = yield* restart(writer);
+        const backup = writer.retained();
+        if (outcome === "accepted")
+          yield* verifySettingsAcceptance(writer, request());
+        else if (outcome === "overtaken") yield* project.next(yaml + "\n");
+        else
+          yield* first.advanceRef(
+            gitMove(pending, "c".repeat(40), yaml, "addition", first.tree).next,
+          );
+        const history = project.history();
+        project.restoreSnapshot(pending, backup, first.tree);
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(writer, request())))
+            .phase,
+        ).toBe("store");
+        expect(project.history()).toEqual(history);
+      }
     }),
   ));

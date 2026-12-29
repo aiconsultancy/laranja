@@ -887,7 +887,7 @@ test("a newer operator archive prevents commit even if the whole local pair rewi
     }),
   ));
 
-test("a handle bound to another pin cannot close an intact pending move", () =>
+test("a different pin, proposal or approval sequence cannot close an intact pending move", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const project = yield* openProject();
@@ -898,8 +898,16 @@ test("a handle bound to another pin cannot close an intact pending move", () =>
       if (!sibling) return yield* Effect.die("Missing alternative pin");
       const history = project.history();
       for (const other of [
-        sibling,
-        { ...pin, specification: sibling.specification },
+        { ...first.incoming, pin: sibling },
+        {
+          ...first.incoming,
+          pin: { ...pin, specification: sibling.specification },
+        },
+        {
+          ...first.incoming,
+          proposal: { ...first.incoming.proposal, yaml: yaml + "\n" },
+        },
+        { ...first.incoming, approvalSequence: null },
       ]) {
         const stale = first.misboundWriter(other);
         expect(stale.current()).toEqual(writer.current());

@@ -71,12 +71,12 @@ Persist each protected move and its matching Git tree atomically with `observeSe
 
 A signed Admin calls `verifySettingsAcceptance` with that observation and fresh coordinator evidence supplied by the host. The tip must match the authenticated proposal, exact parent, Change stream, candidate pin and approval event. Both author and reviewer must still have Admin grants, and all current locks must hold.
 
-All handles for the scope share one authoritative snapshot. Fence the live protected tip against that snapshot until each read or decision finishes. A successor move must invalidate outstanding decisions. Reads and writes stop if the snapshot’s grants or locks differ from live controls.
+All handles for the scope share one authoritative snapshot. Fence the live protected tip against that snapshot until each read or decision finishes. A successor move must invalidate outstanding decisions. Reads and writes stop if the snapshot’s grants or locks differ from live controls. Verify the local tree revision and every root entry against the operator’s latest tree before either operation.
 
 The host’s synchronous `recordIfCurrent` makes these checks in one transaction.
 
 - Compare the expected snapshot with current storage and the operator’s latest record. Check live policy and locks again.
-- Compare the proposal, pin and approval event with the independently authenticated intake and protected move. Compare the Change view with its authenticated response. Recompute the review digest from the current journal bytes under the same policy.
+- Compare the proposal, pin and approval event with the independently authenticated intake and protected move. Both the submitted Change comparison and the one in the pending snapshot must match the authenticated response. Recompute the review digest from the current journal bytes under the same policy.
 - Check the exact pin against the matching journal entry. Require that candidate’s live repository and ref, existence, commit and generation to match before recording either outcome. A deletion, change or recreation must advance its generation even before the next report. Fence candidate ref changes until the decision commits.
 - Require the supplied snapshot and archive to agree and close exactly the pending move, preserving all earlier decisions.
 
@@ -91,7 +91,7 @@ Use only the latest authenticated archive for freshness. It binds the Access iss
 
 Check the local archive copy against the operator’s latest record before returning it from `retained()`. Compare the snapshot and archive on every load and again in each move, refresh or decision transaction. Commit the operator record, local copy and projection together. If any record is missing or disagrees, stop reads and changes. Restoring a matching local pair from before a rejection must still fail.
 
-Never seed the operator archive from restored data. Restore the local records from independently authenticated history, including the original pending evidence. Keep policy and locks under separate live control throughout recovery. Recheck refs, locks and grants before resuming.
+A `store` error can indicate damaged records or a stale read. Check the operator history and live controls before retrying. Never seed the operator archive from restored data. Restore the local records from independently authenticated history, including the original pending evidence. Keep policy and locks under separate live control throughout recovery. Recheck refs, locks and grants before resuming.
 
 Both outcomes clear `incoming`. Omit it for decided heads. Archive superseded receipts and preserve the original evidence privately before removing a candidate branch. Disable automatic candidate branch deletion until acceptance is recorded. Cleanup before acceptance invalidates the approval and requires forward recovery. Cleanup afterward leaves the receipt intact. Before deleting a candidate, check the current author's permission to report changes and confirm the exact live ref and generation still match the approved pin. Never refresh the frozen approval or locks from a later comparison.
 

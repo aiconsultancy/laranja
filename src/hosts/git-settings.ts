@@ -49,8 +49,9 @@ const { current: values, yaml } = SettingsPatch.fields;
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 interface Host {
+  // Check ownership, the exact protected tree, live policy and locks on every read.
   readonly current: () => unknown;
-  // Read the authenticated tip and history independently of the snapshot.
+  // Require the local archive to match the operator's latest independent record.
   readonly retained: () => unknown;
   readonly verify: ReturnType<typeof verifier>;
 }

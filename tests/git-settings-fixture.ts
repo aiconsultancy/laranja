@@ -347,9 +347,18 @@ function commit(
   history.push(evidence(archive, policy, locked, tree, observed));
   project.ledger = local;
 }
-function currentControls({ ledger: { snapshot }, operator }: Project) {
+function currentControls({ ledger: { snapshot, tree }, operator }: Project) {
+  const retained = operator.history.at(-1)?.tree;
   return (
     Schema.is(GitSettingsSnapshot)(snapshot) &&
+    tree !== undefined &&
+    retained !== undefined &&
+    tree.revision === snapshot.head &&
+    retained.revision === tree.revision &&
+    tree.entries.size === retained.entries.size &&
+    [...retained.entries].every(
+      ([path, entry]) => tree.entries.get(path) === entry,
+    ) &&
     samePolicy(snapshot.policy, operator.policy) &&
     sameLocks(snapshot.locked, operator.locked)
   );
@@ -369,12 +378,7 @@ function load(project: Project) {
     snapshot: project.ledger.snapshot,
     retained: retainedHistory(project),
   });
-  if (
-    Option.isSome(read) &&
-    read.value.snapshot.head === project.ledger.tree?.revision
-  )
-    return read.value.snapshot;
-  return undefined;
+  return Option.getOrUndefined(read)?.snapshot;
 }
 
 // The host cannot select the outcome. It checks that the supplied pair
@@ -710,16 +714,18 @@ const submitPatch = Effect.fnUntraced(function* (
     GitSettingsLoad,
     strict,
   )({ snapshot: current, retained: retainedHistory(project) });
-  const moved = yield* observeSettingsMove(
-    previous,
-    git.next.revision,
+  const authenticated =
     observed.approvalSequence === null
       ? undefined
       : {
-          ...observed,
+          ...structuredClone(observed),
           approvalSequence: observed.approvalSequence,
           review: atMove,
-        },
+        };
+  const moved = yield* observeSettingsMove(
+    previous,
+    git.next.revision,
+    authenticated,
   );
   const loseArchive = () => {
     project.ledger = { ...project.ledger, archived: null };
@@ -778,6 +784,7 @@ const submitPatch = Effect.fnUntraced(function* (
             !sameObservation(expected.incoming, observation) ||
             !closesTip(expected, next, archive) ||
             !sameReview(review, view) ||
+            !sameReview(expected.incoming.review, view) ||
             !candidateMatches(view, expected.incoming.pin) ||
             !journalMatches(view)
           )
@@ -828,6 +835,7 @@ const submitPatch = Effect.fnUntraced(function* (
     );
   return {
     incoming,
+    authenticated,
     authorToken,
     changeCandidate,
     decision,
@@ -838,8 +846,8 @@ const submitPatch = Effect.fnUntraced(function* (
     cleanup: report("all"),
     retireOther: report("alternative"),
     writer: bind(atMove),
-    misboundWriter: (pin: typeof CandidatePin.Type) =>
-      bind(atMove, originPolicy, { ...observed, pin })(),
+    misboundWriter: (other: typeof GitSettingsObservation.Type) =>
+      bind(atMove, originPolicy, structuredClone(other))(),
     refresh,
     tree: structuredClone(git.next),
   };
@@ -899,26 +907,27 @@ const openProject = Effect.fnUntraced(function* (
     const snapshot = load(project);
     if (!project.owns() || !snapshot || !prior.tree)
       return yield* PlanError.make({ phase: "conflict" });
-    const patch = yield* submitPatch(
+    const { authenticated, ...patch } = yield* submitPatch(
       project,
       text,
       snapshot,
       scenario,
       prior.tree,
     );
-    yield* observeTree(project, prior, patch.tree, patch.incoming);
+    yield* observeTree(project, prior, patch.tree, authenticated);
     return patch;
   });
   // Simulate loss of the local projection or of its whole backup pair.
   const restoreSnapshot = (
     snapshot: Snapshot,
     archived = project.ledger.archived,
+    tree: GitTree | null = project.ledger.tree ?? null,
   ) => {
-    project.ledger = {
-      ...project.ledger,
-      snapshot: structuredClone(snapshot),
-      archived: structuredClone(archived),
-    };
+    project.ledger = structuredClone({
+      snapshot,
+      archived,
+      tree: tree ?? undefined,
+    });
   };
   return {
     ...projectReader(project),
