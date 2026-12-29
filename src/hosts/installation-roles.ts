@@ -191,7 +191,19 @@ function orderedClock(source: Clock.Clock) {
   return { clock, ordered: () => ordered };
 }
 
-const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
+const claimedOwner = Effect.fnUntraced(function* (
+  expected?: typeof OwnerRecord.Type,
+) {
+  const owner = yield* verifiedFirstOwner;
+  if (owner.state !== "claimed" || (expected && !sameOwner(expected, owner)))
+    return yield* unavailable();
+  return owner;
+});
+
+const checkRoles = Effect.fnUntraced(function* (
+  ordered: () => boolean,
+  expectedOwner?: typeof OwnerRecord.Type,
+) {
   const clock = yield* Clock.Clock;
   const sample = () => time.make(clock.currentTimeMillisUnsafe());
   const began = clock.monotonicTimeNanosUnsafe();
@@ -199,10 +211,9 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   // A rollback must not erase a deadline observed before the journal read.
   const roles = yield* InstallationRoleVerifier;
   const verifier = yield* InstallationVerifier;
-  const owner = yield* verifiedFirstOwner;
+  const owner = yield* claimedOwner(expectedOwner);
   const { fetchKeys } = roles;
-  if (owner.state !== "claimed" || typeof fetchKeys !== "function")
-    return yield* unavailable();
+  if (typeof fetchKeys !== "function") return yield* unavailable();
   const enteredNanos = clock.currentTimeNanosUnsafe();
   const entered = time.make(Number(enteredNanos / 1_000_000n));
   // The host supplies only trusted keys. JOSE must sample the same ordered
@@ -328,14 +339,24 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
   });
 });
 
-export const verifyInstallationRoles = Effect.flatMap(Clock.Clock, (source) => {
-  const { clock, ordered } = orderedClock(source);
-  return Effect.provideService(checkRoles(ordered), Clock.Clock, clock);
-}).pipe(
-  Effect.timeoutOrElse({
-    duration: "30 seconds",
-    orElse: () => Effect.fail(unavailable()),
-  }),
-  Effect.mapError(unavailable),
-  Effect.catchDefect(() => Effect.fail(unavailable())),
-);
+// Retained evidence can only narrow the existing live owner check.
+export const verifyInstallationRolesFor = (
+  expectedOwner?: typeof OwnerRecord.Type,
+) =>
+  Effect.flatMap(Clock.Clock, (source) => {
+    const { clock, ordered } = orderedClock(source);
+    return Effect.provideService(
+      checkRoles(ordered, expectedOwner),
+      Clock.Clock,
+      clock,
+    );
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: "30 seconds",
+      orElse: () => Effect.fail(unavailable()),
+    }),
+    Effect.mapError(unavailable),
+    Effect.catchDefect(() => Effect.fail(unavailable())),
+  );
+
+export const verifyInstallationRoles = verifyInstallationRolesFor();
