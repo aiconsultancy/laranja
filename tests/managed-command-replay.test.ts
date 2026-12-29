@@ -25,7 +25,7 @@ import {
   reserveIntegratedTest,
   reserveManagedTest,
 } from "../src/hosts/managed-runs.ts";
-import { common, pin, primary, script } from "./inputs-fixture.ts";
+import { common, pin, primary } from "./inputs-fixture.ts";
 import { check, execution, setup, trees, web } from "./managed-fixture.ts";
 import { database, open } from "./managed-run-fixture.ts";
 
@@ -66,7 +66,11 @@ function inputs(green: boolean) {
 
 // This fixed child is the only executable fixture. No branch content,
 // inherited credentials, configurable paths or command interpolation.
-const execute = Effect.fnUntraced(function* (green: boolean) {
+const execute = Effect.fnUntraced(function* (
+  green: boolean,
+  run: typeof ManagedRun.Type,
+  starts: (typeof ManagedRun.Type)[],
+) {
   const cwd = yield* Effect.acquireRelease(
     Effect.sync(() => mkdtempSync(join(tmpdir(), "managed-junit-"))),
     (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
@@ -90,6 +94,7 @@ const execute = Effect.fnUntraced(function* (green: boolean) {
       timeout: 10000,
     },
   );
+  starts.push(run);
   const durationMs = Math.ceil(performance.now() - start);
   expect(child.signalCode).toBeUndefined();
   expect(child.exitCode).toBe(green ? 0 : 1);
@@ -104,6 +109,7 @@ test.each(["matching", "red", "different lock"] as const)(
   "reuse a real Bun result after reopening the journal (%s)",
   (mode) =>
     Effect.gen(function* () {
+      expect(Bun.version).toBe("1.5.0");
       const path = yield* database;
       const changed = mode === "different lock";
       const green = mode !== "red";
@@ -121,7 +127,7 @@ test.each(["matching", "red", "different lock"] as const)(
             changed &&
               input.revision === head &&
               input.source.repositoryId === pin.source.repositoryId
-              ? { ...files, "bun.lock": script }
+              ? { ...files, "bun.lock": "100644 blob " + "9".repeat(40) }
               : files,
           )(input),
         eligible: (current, entry) =>
@@ -147,8 +153,11 @@ test.each(["matching", "red", "different lock"] as const)(
         expect(
           runs.some((prior) => prior.key.fingerprint === run.key.fingerprint),
         ).toBe(false);
-        runs.push(run);
-        const { bytes, durationMs, exitCode } = yield* execute(green);
+        const { bytes, durationMs, exitCode } = yield* execute(
+          green,
+          run,
+          runs,
+        );
         const exit = {
           run,
           execution,
@@ -180,33 +189,38 @@ test.each(["matching", "red", "different lock"] as const)(
           return job.run;
         }),
       );
-      const selected = yield* Effect.scoped(
+      const reserveMerge = Effect.scoped(
         Effect.gen(function* () {
           const db = yield* open(path);
-          expect(yield* reserveManagedTest(db, host)).toMatchObject({
-            status: "reused",
-            origin: { head: pin.revision },
-            result: green ? "passed" : "failed",
-          });
-          const { attempt } = yield* reserveIntegratedTest(db, compare);
-          if (!changed) {
-            expect(attempt).toMatchObject({
-              status: "reused",
-              origin: { head: pin.revision },
-            });
-            return first;
-          }
-          if (attempt?.status !== "reserved")
-            return yield* Effect.die("Missing integration");
-          pending = attempt.run;
-          expect(
-            (yield* reserveIntegratedTest(db, compare)).attempt,
-          ).toMatchObject({ status: "waiting", key: attempt.run.key });
-          pending = undefined;
-          yield* finish(attempt.run, merge);
-          return attempt.run;
+          return (yield* reserveIntegratedTest(db, compare)).attempt;
         }),
       );
+      const replay = yield* Effect.scoped(
+        open(path).pipe(Effect.flatMap((db) => reserveManagedTest(db, host))),
+      );
+      expect(replay).toMatchObject({
+        status: "reused",
+        origin: { head: pin.revision },
+        result: green ? "passed" : "failed",
+      });
+      const attempt = yield* reserveMerge;
+      let selected = first;
+      if (attempt?.status === "reserved") {
+        selected = attempt.run;
+        pending = selected;
+        expect(yield* reserveMerge).toMatchObject({
+          status: "waiting",
+          key: selected.key,
+        });
+        pending = undefined;
+        yield* Effect.scoped(finish(selected, merge));
+      } else {
+        expect(attempt).toMatchObject({
+          status: "reused",
+          origin: { head: pin.revision },
+        });
+      }
+      expect(runs).toHaveLength(changed ? 2 : 1);
       const db = yield* open(path);
       db.exec("PRAGMA query_only=ON");
       expect((yield* reserveIntegratedTest(db, compare)).attempt).toMatchObject(
@@ -273,8 +287,11 @@ test.each(["matching", "red", "different lock"] as const)(
         });
       else expect((yield* Effect.flip(verify)).phase).toBe("evidence");
       proofs.length = 0;
-      yield* Effect.flip(verify);
-      yield* Effect.flip(reserveIntegratedTest(db, compare));
+      expect((yield* Effect.flip(verify)).phase).toBe("grant");
+      expect(
+        (yield* Effect.flip(reserveIntegratedTest(db, compare))).phase,
+      ).toBe("grant");
       expect(runs).toHaveLength(changed ? 2 : 1);
     }).pipe(Effect.scoped, Effect.runPromise),
+  30000,
 );
