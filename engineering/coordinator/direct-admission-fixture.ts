@@ -3,7 +3,7 @@ import { TestClock } from "effect/testing";
 
 import { commandBody } from "../../src/hosts/gateway-input.ts";
 import { initialState } from "../../src/release/index.ts";
-import { controlRecord, deny } from "./authority.ts";
+import { controlRecord, deny, Report } from "./authority.ts";
 import {
   admitDirect,
   directHold,
@@ -13,9 +13,11 @@ import {
   revisionKey,
 } from "./direct-admission.ts";
 import { DirectExecution, executeDirect } from "./direct-execution.ts";
+import { observeDirect } from "./direct-observation.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
 import { Scope } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
+import { journalKey } from "./journal.ts";
 import { TrustedHost as Host } from "./trusted.ts";
 import { seed } from "./worker.ts";
 
@@ -55,7 +57,7 @@ const fixture = Schema.Struct({
 });
 const injection = "fixture:before-admission";
 const codec = Schema.fromJsonString(
-  Schema.Union([DirectIntent, DirectExecution]),
+  Schema.Union([DirectIntent, DirectExecution, Report]),
 );
 const failed = () => deny(400);
 
@@ -180,6 +182,9 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   if (
     request.url === "https://fixture.invalid/late" ||
+    request.url === "https://fixture.invalid/late-auth" ||
+    request.url === "https://fixture.invalid/late-return" ||
+    request.url === "https://fixture.invalid/late-staged" ||
     request.url === "https://fixture.invalid/late-commit"
   ) {
     const at = yield* Schema.decodeEffect(
@@ -188,14 +193,22 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       yield* Effect.tryPromise({ try: () => request.text(), catch: failed }),
     ).pipe(Effect.mapError(failed));
     kv.put(
-      request.url.endsWith("-commit") ? "fixture:commit" : "fixture:at",
+      request.url.endsWith("-return")
+        ? "fixture:return"
+        : request.url.endsWith("-staged")
+          ? "fixture:staged"
+          : request.url.endsWith("-commit")
+            ? "fixture:commit"
+            : request.url.endsWith("-auth")
+              ? "fixture:auth"
+              : "fixture:at",
       at,
     );
     return new Response(null);
   }
   const url = new URL(request.url);
   if (
-    (url.pathname !== "/_direct" && url.pathname !== "/_direct-run") ||
+    !["/_direct", "/_direct-run", "/_direct-observe"].includes(url.pathname) ||
     url.search
   )
     return deny(404);
@@ -213,8 +226,10 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   )
     return failed();
 
-  if (Schema.is(DirectExecution)(intent)) {
-    if (url.pathname !== "/_direct-run") return failed();
+  if (Schema.is(DirectExecution)(intent) || Schema.is(Report)(intent)) {
+    const observing = Schema.is(Report)(intent);
+    if (url.pathname !== (observing ? "/_direct-observe" : "/_direct-run"))
+      return failed();
     const stop = yield* Schema.decodeUnknownEffect(
       Schema.UndefinedOr(Schema.Literals(["manifest", "pointer", "provider"])),
     )(kv.get("fixture:stop")).pipe(Effect.mapError(failed));
@@ -229,15 +244,50 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       yield* fake.setTime(
         typeof at === "number" ? at : clock.currentTimeMillisUnsafe(),
       );
-    const time = fake ?? clock;
-    const response = yield* executeDirect(
-      ctx,
-      bindings,
-      request,
-      intent,
-      stop,
-      fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void,
-    ).pipe(Effect.provideService(Clock.Clock, time));
+    const source = fake ?? clock;
+    const auth = kv.get("fixture:auth");
+    const staged = kv.get("fixture:staged");
+    const returned = kv.get("fixture:return");
+    let stagedOnce = false;
+    // The test can cross a deadline while staging or after the SQLite
+    // callback. Neither fault affects the original authorization sample.
+    const time: Clock.Clock =
+      (typeof auth === "number" ||
+        typeof staged === "number" ||
+        typeof returned === "number") &&
+      observing
+        ? {
+            currentTimeMillis:
+              typeof auth === "number"
+                ? Effect.succeed(auth)
+                : source.currentTimeMillis,
+            currentTimeMillisUnsafe: () => {
+              if (
+                kv.get(journalKey("Observe", intent.target.operation)) ===
+                undefined
+              )
+                return source.currentTimeMillisUnsafe();
+              if (stagedOnce && typeof returned === "number") return returned;
+              stagedOnce = true;
+              return typeof staged === "number"
+                ? staged
+                : source.currentTimeMillisUnsafe();
+            },
+            currentTimeNanos: source.currentTimeNanos,
+            currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+            monotonicTimeNanos: source.monotonicTimeNanos,
+            monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+            sleep: (duration) => source.sleep(duration),
+          }
+        : source;
+    const beforeCommit =
+      fake && typeof commit === "number" ? fake.setTime(commit) : Effect.void;
+    const operation = Schema.is(Report)(intent)
+      ? observeDirect(ctx, bindings, request, intent, beforeCommit)
+      : executeDirect(ctx, bindings, request, intent, stop, beforeCommit);
+    const response = yield* operation.pipe(
+      Effect.provideService(Clock.Clock, time),
+    );
     response.headers.set("Cache-Control", "no-store");
     return response;
   }

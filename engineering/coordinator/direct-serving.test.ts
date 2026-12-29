@@ -8,6 +8,7 @@ import {
 } from "../../src/hosts/direct-site.ts";
 import gateway from "../../src/hosts/gateway.ts";
 import { inspectGeneration } from "../../src/hosts/site-probe.ts";
+import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { DirectExecution } from "./direct-execution.ts";
 import { scope } from "./direct-folder-fixture.ts";
@@ -20,7 +21,7 @@ const encode = Schema.encodeEffect(Schema.fromJsonString(DirectExecution));
 const denied = () => Promise.reject(new Error("unexpected storage operation"));
 
 test(
-  "the observer measures a directly delivered folder through the real gateway without settling the release",
+  "only a signed observer can settle the direct folder measured through the real gateway",
   rehearsal((runtime, keys) =>
     Effect.gen(function* () {
       const { registration, owner, reviewer, send, reserve, approve, target } =
@@ -104,6 +105,9 @@ test(
         "/",
         "/_status",
         "/_observation",
+        "/_platform",
+        "/_handover",
+        "/_import-status",
         "/_environment",
         "/_serving?rev=1",
         "/_recovery",
@@ -123,6 +127,12 @@ test(
           new Request("https://coordinator.invalid/_serving"),
         )).status,
       ).toBe(405);
+      expect(
+        (yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/_serving", { method: "POST" }),
+        )).status,
+      ).toBe(404);
       const files = yield* Effect.promise(() => store.list());
       const file = files.objects.find((obj) =>
         obj.key.endsWith("/assets/" + target.plan.release),
@@ -147,13 +157,15 @@ test(
         };
       });
       const observer = registration.rules.observer;
+      const identity = yield* keys.token(observer);
       const began = yield* Clock.currentTimeMillis;
-      const measured = yield* measureApplied(
+      const measure = measureApplied(
         [origin, scope, observer],
         input,
         (site, generation, digest, mismatch) =>
           inspectGeneration({ get }, site, generation, digest, mismatch),
       );
+      const measured = yield* measure;
       expect(measured).toMatchObject({
         healthy: true,
         observer,
@@ -187,6 +199,53 @@ test(
       expect(
         yield* Effect.promise(() => control.head(scope + "/observation")),
       ).toBeNull();
+
+      // Measure again after the fault. Only this authenticated POST can
+      // settle the operation. Neither acknowledgement nor a GET can do so.
+      const current = yield* measure;
+      const submit = Schema.encodeEffect(Schema.fromJsonString(Report));
+      const body = yield* submit(current);
+      const callback = "/_direct-observe";
+      for (const token of [
+        owner,
+        reviewer,
+        runner,
+        yield* keys.token("service:other.access"),
+      ])
+        expect((yield* send(token, body, callback)).status).toBe(403);
+      expect(yield* inspect).toBe(before);
+      // Drop the reply without reading it. Recover the exact decision
+      // twice across independent restarts, including its wire bytes.
+      yield* send(identity, body, callback);
+      const settled = yield* inspect;
+      expect(settled).not.toBe(before);
+      const responseBody = Effect.gen(function* () {
+        yield* runtime.restart;
+        const accepted = yield* send(identity, body, callback);
+        expect(accepted.status).toBe(200);
+        expect(accepted.headers.get("Cache-Control")).toBe("no-store");
+        return yield* Effect.promise(() => accepted.text());
+      });
+      const receipt = yield* responseBody;
+      expect(receipt).toBe(
+        yield* json({
+          result: "verified",
+          generation: 1,
+          operation: target.operation,
+        }),
+      );
+      expect(yield* responseBody).toBe(receipt);
+      expect(
+        (yield* send(
+          identity,
+          yield* submit({ ...current, healthy: false }),
+          callback,
+        )).status,
+      ).toBe(409);
+      expect((yield* send(owner, reserve)).status).toBe(409);
+      expect((yield* send(runner, deliver, path)).status).toBe(403);
+      expect(yield* inspect).toBe(settled);
+      expect((yield* fetchSite(origin + "/")).status).toBe(200);
     }),
   ),
   60000,
