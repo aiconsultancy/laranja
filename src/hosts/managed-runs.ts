@@ -5,6 +5,7 @@ import { Effect, Option, Schema } from "effect";
 
 import { CandidatePin, PlanError } from "../preview-plan/index.ts";
 import {
+  ManagedExecution,
   type ManagedTestHost,
   ManagedTestResult,
   type ManagedTestSetup,
@@ -20,6 +21,16 @@ const Report = Schema.Struct({
   run: ManagedRun,
   result: ManagedTestResult,
 });
+// Only for trusted jobs where zero means success and one means a verified
+// test failure. A shell status alone cannot establish normal termination.
+export const ManagedCommandExit = Schema.Struct({
+  run: ManagedRun,
+  execution: ManagedExecution,
+  termination: Schema.Literal("exited"),
+  exitCode: Schema.Literals([0, 1]),
+  durationMs: ManagedTestResult.fields.durationMs,
+});
+type CommandExit = typeof ManagedCommandExit.Type;
 type Run = typeof ManagedRun.Type;
 type Result = typeof ManagedTestResult.Type;
 type Check =
@@ -38,6 +49,13 @@ type Host = Pick<typeof ManagedTestHost.Service, "current" | "read"> & {
   ) => boolean;
 };
 
+type CommandHost = Host & {
+  readonly verified: (
+    setup: typeof ManagedTestSetup.Type,
+    exit: CommandExit,
+  ) => boolean;
+};
+const sameExecution = Schema.toEquivalence(ManagedExecution);
 const strict = { onExcessProperty: "error" } as const;
 const sameKey = Schema.toEquivalence(ManagedRun.fields.key);
 const samePin = Schema.toEquivalence(CandidatePin);
@@ -112,7 +130,7 @@ export const reserveManagedTest = Effect.fnUntraced(function* (
 ) {
   const planned = yield* prepareManagedTest(host);
   if (planned.status !== "needed") return planned;
-  const { setup, ...target } = planned;
+  const { setup, report: _report, ...target } = planned;
   const { key } = target;
   const state = yield* store(db, () => {
     let existing = read(db, key);
@@ -156,13 +174,53 @@ export const finishManagedTest = Effect.fnUntraced(function* (
   host: Host,
   report: unknown,
 ) {
-  const { run, result } = yield* Schema.decodeUnknownEffect(Report)(
+  const decoded = yield* Schema.decodeUnknownEffect(Report)(
     report,
     strict,
   ).pipe(Effect.mapError(invalid));
+  return yield* record(db, host, decoded);
+});
+
+export const finishManagedCommand = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: CommandHost,
+  input: unknown,
+) {
+  const exit = yield* Schema.decodeUnknownEffect(ManagedCommandExit)(
+    input,
+    strict,
+  ).pipe(Effect.mapError(invalid));
+  const { run, exitCode, durationMs } = exit;
+  const result = ManagedTestResult.make({
+    key: run.key,
+    head: run.pin.revision,
+    result: exitCode === 0 ? "passed" : "failed",
+    durationMs,
+  });
+  return yield* record(
+    db,
+    host,
+    { run, result },
+    { exit, verified: (setup, value) => host.verified(setup, value) },
+  );
+});
+
+const record = Effect.fnUntraced(function* (
+  db: DatabaseSync,
+  host: Host,
+  { run, result }: typeof Report.Type,
+  command?: {
+    readonly exit: CommandExit;
+    readonly verified: CommandHost["verified"];
+  },
+) {
   const planned = yield* prepareManagedTest(host);
   if (
     planned.status !== "needed" ||
+    (command &&
+      (planned.report !== null ||
+        !planned.setup.execution ||
+        !sameExecution(planned.setup.execution, command.exit.execution))) ||
     !samePin(run.pin, planned.setup.registration.pin) ||
     !sameKey(run.key, planned.key) ||
     !sameKey(run.key, result.key) ||
@@ -176,6 +234,7 @@ export const finishManagedTest = Effect.fnUntraced(function* (
     const before = encode({ run, result: null });
     const after = encode({ run, result });
     if (
+      (command && command.verified(planned.setup, command.exit) !== true) ||
       host.eligible(planned.setup, { action: "finish", run, result }) !== true
     )
       return "denied";

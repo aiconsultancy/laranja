@@ -9,6 +9,8 @@ import { type Brand, Effect, Option, Schema } from "effect";
 import { ManagedTestResult } from "../src/hosts/managed-results.ts";
 import {
   ManagedRun,
+  ManagedCommandExit,
+  finishManagedCommand,
   finishManagedTest,
   initializeManagedRuns,
   reserveManagedTest,
@@ -275,4 +277,154 @@ test("an insert loser must qualify independently to read the winner", () =>
     );
     expect(calls).toEqual(["reserve", "wait"]);
     expect((yield* reserveManagedTest(other, host)).status).toBe("waiting");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+const commandSetup = {
+  ...setup,
+  catalog: {
+    ...setup.catalog,
+    test: { required: true, approved: [{ command: "unit", report: null }] },
+  },
+};
+type CommandHost = Parameters<typeof finishManagedCommand>[1];
+const commands: CommandHost = {
+  ...host,
+  current: Effect.succeed(commandSetup),
+  verified: () => false,
+};
+
+test.each([0, 1] as const)(
+  "a verified exit %i completes only the matching command job",
+  (exitCode) =>
+    Effect.gen(function* () {
+      const path = yield* database;
+      const db = yield* open(path);
+      const job = yield* reserveManagedTest(db, commands);
+      if (job.status !== "reserved") return yield* Effect.die("expected job");
+      const child = Bun.spawnSync(
+        [process.execPath, "-e", "process.exit(" + exitCode + ")"],
+        {
+          env: {},
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        },
+      );
+      expect(child.signalCode).toBeUndefined();
+      expect(child.exitCode).toBe(exitCode);
+      const raw = {
+        run: job.run,
+        execution: setup.execution,
+        termination: "exited",
+        exitCode: child.exitCode,
+        durationMs: 507,
+      };
+      const exit = yield* Schema.decodeUnknownEffect(ManagedCommandExit)(raw);
+      expect<unknown>(
+        yield* Schema.encodeEffect(ManagedCommandExit)(exit),
+      ).toEqual(raw);
+      const trusted: CommandHost = {
+        ...commands,
+        verified: (snapshot, actual) =>
+          snapshot.serviceId === setup.serviceId &&
+          Schema.toEquivalence(ManagedCommandExit)(actual, exit),
+      };
+      for (const bad of [
+        { ...raw, termination: "timeout" },
+        { ...raw, termination: "signal" },
+        { ...raw, termination: "cancelled" },
+        { ...raw, termination: undefined },
+        { ...raw, exitCode: 2 },
+        { ...raw, exitCode: -1 },
+        { ...raw, exitCode: "0" },
+        { ...raw, signal: "SIGKILL" },
+        { ...raw, result: "passed" },
+        { ...raw, durationMs: -1 },
+        { ...raw, durationMs: 0.1 },
+        {
+          ...raw,
+          execution: { ...raw.execution, runnerDigest: "b".repeat(64) },
+        },
+        { ...raw, execution: { ...raw.execution, command: "other" } },
+        {
+          ...raw,
+          run: { ...raw.run, id: "70000000-0000-4000-8000-000000000001" },
+        },
+      ])
+        expect(
+          (yield* Effect.flip(
+            finishManagedCommand(db, { ...trusted, verified: () => true }, bad),
+          )).phase,
+        ).toBe("evidence");
+      for (const source of [commands, { ...trusted, eligible: () => false }])
+        expect(
+          (yield* Effect.flip(finishManagedCommand(db, source, raw))).phase,
+        ).toBe("grant");
+      expect((yield* reserveManagedTest(db, commands)).status).toBe("waiting");
+      const expected = reportFor(
+        job.run,
+        exitCode === 0 ? "passed" : "failed",
+      ).result;
+      expect(yield* finishManagedCommand(db, trusted, raw)).toEqual(expected);
+      const reopened = yield* open(path);
+      expect(yield* finishManagedCommand(reopened, trusted, raw)).toEqual(
+        expected,
+      );
+      expect(
+        (yield* Effect.flip(
+          finishManagedCommand(
+            reopened,
+            { ...trusted, verified: () => true },
+            { ...raw, exitCode: 1 - exitCode },
+          ),
+        )).phase,
+      ).toBe("evidence");
+      expect(yield* reserveManagedTest(reopened, commands)).toMatchObject({
+        status: "reused",
+        origin: expected,
+      });
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test("an exit cannot stand in for a selected report, even when the default is command-only", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const configured = {
+      ...setup,
+      catalog: {
+        ...setup.catalog,
+        test: {
+          required: true,
+          approved: [
+            ...commandSetup.catalog.test.approved,
+            ...setup.catalog.test.approved,
+          ],
+        },
+      },
+      choices: {
+        head: pin.revision,
+        root: pin.root,
+        test: setup.catalog.test.approved[0],
+      },
+    };
+    const source = {
+      ...commands,
+      current: Effect.succeed(configured),
+      verified: () => true,
+    };
+    const job = yield* reserveManagedTest(db, source);
+    if (job.status !== "reserved") return yield* Effect.die("expected job");
+    for (const exitCode of [0, 1])
+      expect(
+        (yield* Effect.flip(
+          finishManagedCommand(db, source, {
+            run: job.run,
+            execution: setup.execution,
+            termination: "exited",
+            exitCode,
+            durationMs: 0,
+          }),
+        )).phase,
+      ).toBe("evidence");
+    expect((yield* reserveManagedTest(db, source)).status).toBe("waiting");
   }).pipe(Effect.scoped, Effect.runPromise));

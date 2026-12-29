@@ -38,7 +38,7 @@ const Key = Schema.Struct({
 
 // The immutable execution inputs are resolved by the trusted host. A command
 // ID alone does not pin the job body, arguments or invocation environment.
-const Execution = Schema.Struct({
+export const ManagedExecution = Schema.Struct({
   command: ManagedCatalog.fields.test.fields.approved.value.fields.command,
   image: ManagedCatalog.fields.images.value,
   commandDigest: digest.pipe(Schema.brand("ManagedCommandDigest")),
@@ -53,7 +53,7 @@ export const ManagedTestSetup = Schema.Struct({
   discovery: DetectedPlan,
   catalog: ManagedCatalog,
   choices: Schema.optionalKey(ManagedChoices),
-  execution: Schema.optionalKey(Execution),
+  execution: Schema.optionalKey(ManagedExecution),
 });
 
 export const ManagedTestResult = Schema.Struct({
@@ -176,6 +176,7 @@ export const prepareManagedTest = Effect.fnUntraced(function* (
   return {
     ...target,
     key,
+    report: check.report,
     required: check.required,
     status: "needed",
     setup,
@@ -186,7 +187,7 @@ export const selectManagedTest = Effect.gen(function* () {
   const host = yield* ManagedTestHost;
   const planned = yield* prepareManagedTest(host);
   if (planned.status !== "needed") return planned;
-  const { setup, ...target } = planned;
+  const { setup, report: _report, ...target } = planned;
   const { key } = target;
   const result = yield* Schema.decodeUnknownEffect(
     Schema.NullOr(ManagedTestResult),
