@@ -72,8 +72,9 @@ test(
       expect(
         yield* Schema.decodeEffect(Schema.fromJsonString(Target))(input),
       ).toEqual(first);
-      yield* runtime.restart;
       const before = yield* inspect;
+      yield* runtime.restart;
+      expect(yield* inspect).toBe(before);
       // Do not open the general host to direct commands or other reads.
       for (const route of [
         "/",
@@ -144,6 +145,12 @@ test(
       );
       for (const url of [origin + "/", origin + "/styles.css"])
         expect((yield* fetchSite(url)).status).toBe(503);
+      yield* Effect.promise(() => store.delete(file.key));
+      for (const url of [origin + "/", origin + "/styles.css"])
+        expect((yield* fetchSite(url)).status).toBe(503);
+      yield* Effect.promise(() => store.put(file.key, original));
+      for (const url of [origin + "/", origin + "/styles.css"])
+        expect((yield* fetchSite(url)).status).toBe(200);
       expect(yield* inspect).toBe(before);
     }),
   ),
