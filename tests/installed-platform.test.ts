@@ -430,20 +430,21 @@ test("the owner clock sample refuses the exact assertion and sign-in cutoffs ind
     }).pipe(Effect.scoped),
   ));
 
-test("delivery requires the same pin, readiness and a nondecreasing clock within the checked second", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      for (const change of [
-        "stable",
-        "before-epoch",
-        "before-second",
-        "epoch",
-        "freeze",
-        "rollback",
-        "second",
-        "assertion",
-        "sign-in",
-      ]) {
+test.each([
+  "stable",
+  "before-epoch",
+  "before-second",
+  "epoch",
+  "freeze",
+  "rollback",
+  "second",
+  "assertion",
+  "sign-in",
+] as const)(
+  "delivery requires the same pin, readiness and a nondecreasing clock within the checked second (%s)",
+  (change) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
         using db = fresh();
         const { now, run, current, instance, clock, signIn } = yield* setup(db);
         const age = change === "sign-in" ? 298 : 0;
@@ -500,9 +501,9 @@ test("delivery requires the same pin, readiness and a nondecreasing clock within
         expect(sessions).toBe(2);
         expect(pins).toBe(change === "before-second" ? 2 : 3);
         if (offset > 0) yield* refused(run(resource(token)));
-      }
-    }).pipe(Effect.scoped),
-  ));
+      }).pipe(Effect.scoped),
+    ),
+);
 
 test("an interrupted clock transaction during the owner read blocks a restarted journal", () =>
   Effect.runPromise(
