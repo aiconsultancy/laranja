@@ -1,7 +1,16 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 
-import { Effect, Layer, Redacted, Schema } from "effect";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Redacted,
+  Schema,
+} from "effect";
 
 import { GithubApp } from "../src/hosts/github-app.ts";
 import {
@@ -62,6 +71,7 @@ const plan = Schema.decodeSync(GithubPlan)({
   ],
 });
 const candidate = plan.candidates[0];
+const redeliveryId = "12345678-9abc-4def-89ab-000000000002";
 const secret = "synthetic webhook fixture";
 const moved = Revision.make("e".repeat(40));
 
@@ -115,6 +125,7 @@ const fixture = Effect.gen(function* () {
     epoch: number;
     reads: number;
     trees: number;
+    duringRead?: Effect.Effect<never>;
   } = {
     base: plan.base,
     head: Revision.make(pin.revision),
@@ -137,7 +148,7 @@ const fixture = Effect.gen(function* () {
           base: refs.base,
           candidates: new Map([[candidate.branch, refs.head]]),
         };
-      }),
+      }).pipe(Effect.tap(() => refs.duringRead ?? Effect.void)),
   });
   const workspace = yield* connectGithub(binding, proposal, plan).pipe(
     Effect.provide(layer),
@@ -161,6 +172,7 @@ const fixture = Effect.gen(function* () {
   });
   const operator = {
     current: yield* Schema.decodeEffect(ManagedTestSetup)(approved),
+    latest: workspace.change,
   };
   const epoch = refs.epoch;
   let closed = false;
@@ -204,11 +216,13 @@ const fixture = Effect.gen(function* () {
       closed = false;
       return { status: observed.lastDelivery };
     }
+    operator.latest = observed.change;
     options.afterHint?.();
     if (!held()) return yield* stale();
     const current = yield* refreshGithub(binding, observed).pipe(
       Effect.provide(layer),
     );
+    operator.latest = current.change;
     const active = currentCandidatePin(current.change, candidate.candidateId);
     const requested = yield* Schema.decodeUnknownEffect(ManagedTestSetup)(
       {
@@ -280,10 +294,7 @@ test("signed pushes hint at a fresh lookup and one reservation survives lost rep
     if (first.status !== "reserved") return yield* stale();
     expect(first.run.pin).toEqual(approved.registration.pin);
     expect(refs.reads).toBe(3);
-    for (const deliveryId of [
-      event.deliveryId,
-      "12345678-9abc-4def-89ab-000000000002",
-    ])
+    for (const deliveryId of [event.deliveryId, redeliveryId])
       expect((yield* admit({ ...event, deliveryId })).status).toBe("duplicate");
     expect(yield* Effect.flip(admit(push()))).toMatchObject({
       _tag: "GithubPushError",
@@ -293,7 +304,7 @@ test("signed pushes hint at a fresh lookup and one reservation survives lost rep
     expect(yield* rows).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test("lost reservation reply before saving delivery history reopens the existing pending job", () =>
+test("losing the reply after a confirmed reservation reopens the same pending job", () =>
   Effect.gen(function* () {
     const { admit, rows } = yield* fixture;
     const event = push();
@@ -320,6 +331,40 @@ test("an invalid signature, foreign connection or unrelated branch cannot trigge
       "ignored",
     );
     expect(refs.reads).toBe(1);
+    expect(refs.trees).toBe(0);
+    expect(yield* rows).toEqual([]);
+    expect((yield* admit(push())).status).toBe("reserved");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("interrupting the provider refresh retires the request across both delivery IDs", () =>
+  Effect.gen(function* () {
+    const { admit, refs, operator, rows } = yield* fixture;
+    const started = yield* Deferred.make<void>();
+    refs.head = moved;
+    const event = push(moved);
+    const worker = yield* admit(event, {
+      afterHint: () => {
+        refs.duringRead = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+        );
+      },
+    }).pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* Fiber.interrupt(worker);
+    const exit = yield* Fiber.await(worker);
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(
+      true,
+    );
+    delete refs.duringRead;
+    refs.head = Revision.make(pin.revision);
+    for (const deliveryId of [event.deliveryId, redeliveryId])
+      expect(yield* Effect.flip(admit({ ...event, deliveryId }))).toMatchObject(
+        { phase: "changed" },
+      );
+    expect(
+      currentCandidatePin(operator.latest, candidate.candidateId)?.revision,
+    ).toBe(moved);
+    expect(refs.reads).toBe(3);
     expect(refs.trees).toBe(0);
     expect(yield* rows).toEqual([]);
   }).pipe(Effect.scoped, Effect.runPromise));
@@ -366,7 +411,7 @@ test("a refusal survives the original delivery, a changed delivery ID and a fres
     refs.head = Revision.make(pin.revision);
     for (const replay of [
       event,
-      { ...event, deliveryId: "12345678-9abc-4def-89ab-000000000002" },
+      { ...event, deliveryId: redeliveryId },
       { ...push(), deliveryId: "12345678-9abc-4def-89ab-000000000003" },
     ]) {
       expect(yield* Effect.flip(admit(replay))).toMatchObject({
