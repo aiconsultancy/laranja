@@ -79,6 +79,8 @@ export function pipelineReader(
           db,
           {
             ...host,
+            sessionCurrent: () =>
+              (host.sessionCurrent?.() ?? true) && authorized(),
             permitted: (who, destination) =>
               who === actor.principal &&
               permitted() &&

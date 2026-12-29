@@ -127,6 +127,7 @@ export function withPipeline(
         unchanged,
       );
       return selected?.read.pipe(
+        Effect.catchDefect(() => Effect.fail(error(403))),
         Effect.tapError(() =>
           Effect.sync(() => {
             failed = true;

@@ -799,6 +799,11 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
       );
     });
     expect(yield* post(reader, rpc, unavailable)).toBe(403);
+    const defective = gateway(trackedAccess, undefined, (...args) => {
+      const access = selected(...args);
+      return access && { ...access, read: Effect.die("private") };
+    });
+    expect(yield* post(reader, rpc, defective)).toBe(403);
     let checked = false;
     transport = gateway(trackedAccess, undefined, (...args) => {
       const access = selected(...args);
@@ -950,14 +955,17 @@ const localEnv = Effect.gen(function* () {
   };
 });
 
-test.each(["discovery", "read"] as const)(
+test.each(["discovery", "read", "nested"] as const)(
   "Pipeline %s refuses a clock rewind after signed key verification",
   (phase) =>
     Effect.gen(function* () {
       const { db, reader, host, now, users } = yield* fixture;
       const env = yield* localEnv;
       let at = now * 1000;
+      let verifications = 0;
+      let permits = 0;
       const access = pipelineAccess((url) => {
+        verifications++;
         at += 1000;
         return trackedKeyOptions[customFetch](url);
       });
@@ -981,20 +989,30 @@ test.each(["discovery", "read"] as const)(
           source.sleep(duration),
       };
       const handle = gatewayHandler(check, undefined, (...args) => {
-        const selected = pipelineReader(db, { ...host, verify: access })(
-          ...args,
-        );
+        const selected = pipelineReader(db, {
+          ...host,
+          verify: access,
+          permitted(...params) {
+            if (phase === "nested" && verifications === 2 && ++permits === 1)
+              at += 1000;
+            return host.permitted(...params);
+          },
+          canDiscloseHistory(...params) {
+            if (phase === "nested" && permits === 2) at -= 500;
+            return host.canDiscloseHistory(...params);
+          },
+        })(...args);
         if (!selected) return;
         return {
           ...selected,
           read: Effect.suspend(() => {
-            at -= 500;
+            if (phase === "read") at -= 500;
             return selected.read;
           }),
         };
       });
       const response = yield* handle(
-        discovery(reader, undefined, phase === "read"),
+        discovery(reader, undefined, phase !== "discovery"),
         env,
       ).pipe(Effect.provideService(Clock.Clock, clock));
       const text = yield* Effect.promise(() => response.text());

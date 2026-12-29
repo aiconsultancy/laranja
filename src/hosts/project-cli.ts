@@ -17,7 +17,12 @@ export function projectRecovery(
   name: string | undefined,
   phase: PlanError["phase"],
 ) {
-  if (phase !== "release" && phase !== "conflict") return;
+  if (
+    phase !== "release" &&
+    phase !== "conflict" &&
+    !(name === "pipeline" && phase === "access")
+  )
+    return;
   switch (name ?? "") {
     case "config":
       return "Cannot confirm the settings. Run laranja config get and check the project. For YAML, run laranja config export again. Review a fresh plan before applying.";
@@ -26,7 +31,7 @@ export function projectRecovery(
     case "outcome":
       return "Outcome evidence unconfirmed. Run laranja outcome get with the exact release pin and review the evidence before retrying.";
     case "pipeline":
-      return "Cannot read test history. Check the selected preview and history permission before retrying.";
+      return "Cannot read test history. Check the local operator connection, selected preview and history permission before retrying.";
     case "environment":
       return "Release state unconfirmed. Run laranja environment get and check the operation history before retrying.";
     case "events":

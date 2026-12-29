@@ -40,6 +40,9 @@ interface PipelineHost {
   // Trusted private installation. Never resolve a destination, source or
   // supervisor from request data. The operator fences the binding throughout.
   readonly current: () => unknown;
+  // Nested readers must still satisfy the outer verification window
+  // after all local clock samples, including those taken by grant checks.
+  readonly sessionCurrent?: () => boolean;
   // Supply the tracked verifier so key lookup shares the sampled request clock.
   readonly verify: ReturnType<typeof verifier>;
   readonly permitted: (
@@ -164,7 +167,9 @@ const readAttempt = Effect.fn("pipeline.read")(
       const now = verification.clock.currentTimeMillisUnsafe();
       return (
         !request.signal.aborted &&
-        verification.validAt(actor.sessionActiveAt, now, now)
+        verification.validAt(actor.sessionActiveAt, now, now) &&
+        (host.sessionCurrent?.() ?? true) &&
+        !request.signal.aborted
       );
     };
     if (!current()) return yield* denied();
