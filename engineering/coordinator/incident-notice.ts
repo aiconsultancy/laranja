@@ -10,6 +10,7 @@ import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { commandBody } from "../../src/hosts/gateway-input.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import type { Scope } from "./environment.ts";
+import { recoveryClock } from "./hold-clock.ts";
 import {
   IncidentId,
   maxSamples,
@@ -70,7 +71,12 @@ export const withNotice = Effect.fnUntraced(function* <A>(
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     policy,
   ).pipe(Effect.mapError(withheld));
-  const actor = yield* verify(raw, request).pipe(Effect.mapError(withheld));
+  const clock = yield* Clock.Clock;
+  const verification = recoveryClock(clock, 0);
+  const actor = yield* verify(raw, request).pipe(
+    Effect.provideService(Clock.Clock, verification.clock),
+    Effect.mapError(withheld),
+  );
   if (
     actor.principal !== recipient ||
     !actor.allowed("status") ||
@@ -79,17 +85,16 @@ export const withNotice = Effect.fnUntraced(function* <A>(
     )
   )
     return yield* Effect.fail(withheld());
-  const clock = yield* Clock.Clock;
   const notice = yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
         const summary = visibleSummary(storage, owner, registration, clock);
         if (!summary || summary.id !== id) return;
-        // Preserve the first authenticated time across preparation and
-        // replay, without adding it to the recipient's notice.
+        // Keep the Access samples and summary clock ordered through the
+        // final grant check, without adding times to the recipient's notice.
         const { checkedAt, ...visible } = summary;
         if (
-          !actor.sessionActiveAt(checkedAt) ||
+          !verification.validAt(actor.sessionActiveAt, checkedAt, checkedAt) ||
           !active(rules, recipient, checkedAt)
         )
           return;
@@ -104,8 +109,7 @@ export const withNotice = Effect.fnUntraced(function* <A>(
           Option.isNone(latest) ||
           !same(initial.value, latest.value) ||
           !Schema.is(Timestamp)(now) ||
-          now < checkedAt ||
-          !actor.sessionActiveAt(now) ||
+          !verification.validAt(actor.sessionActiveAt, checkedAt, now) ||
           !active(rules, recipient, now) ||
           !grant(rules, rules.observer, "Observe", registration.target, now)
         )

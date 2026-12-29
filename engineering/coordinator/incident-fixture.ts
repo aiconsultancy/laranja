@@ -106,6 +106,7 @@ export function storage(db: Database) {
 export const signed = Effect.fnUntraced(function* (
   db: Database,
   mode?: "rollback",
+  time: "system" | "tracked" = "system",
 ) {
   const keys = yield* identities();
   const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 3600;
@@ -132,14 +133,19 @@ export const signed = Effect.fnUntraced(function* (
     yield* keys.token(runner),
     transfers[1].token,
   ];
-  const verify = verifier({
-    [customFetch]: (url) =>
-      Promise.resolve(
-        new Response(
-          url === issuer + "/cdn-cgi/access/certs" ? impostor.jwks : keys.jwks,
+  const verify = verifier(
+    {
+      [customFetch]: (url) =>
+        Promise.resolve(
+          new Response(
+            url === issuer + "/cdn-cgi/access/certs"
+              ? impostor.jwks
+              : keys.jwks,
+          ),
         ),
-      ),
-  });
+    },
+    time,
+  );
   const now = yield* Clock.currentTimeMillis;
   const clock = yield* TestClock.make();
   yield* clock.setTime(now);

@@ -39,7 +39,7 @@ export const trial = Effect.fnUntraced(function* (
     rules,
     report,
     submit,
-  } = yield* setup(db, undefined, mode);
+  } = yield* setup(db, undefined, mode, "tracked");
   const request = Effect.fnUntraced(function* (principal: string) {
     const token = yield* recipientToken(principal, {
       iat: Math.floor(now / 1000),

@@ -116,6 +116,19 @@ export const ApprovalReminder = Schema.Struct({
   until: Expiry,
 });
 
+// Only this synchronous reminder rehearsal has a total replay budget.
+// Check raw array lengths before decoding any of the historical rules.
+const replayLimit = 256;
+const inBudget = Schema.is(
+  Schema.Natural.check(Schema.isLessThanOrEqualTo(replayLimit)),
+);
+const bounded = Schema.declare<readonly unknown[]>(
+  (input): input is readonly unknown[] =>
+    Array.isArray(input) && inBudget(input.length),
+);
+const withinBudget = Schema.is(
+  Schema.Struct({ history: bounded, candidates: bounded }),
+);
 const strict = { onExcessProperty: "error" } as const;
 const decode = Schema.decodeUnknownOption(Escalation, strict);
 const controls = Schema.decodeUnknownOption(Controls);
@@ -414,7 +427,10 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
       // replay. Check the full record under the same fence as delivery.
       if (!eligible(initial.value, notice.firstAt, checkedAt))
         return () => undefined;
-      const checked = decode(current());
+      const assignment = current();
+      if (!inBudget(storage.kv.get("count")) || !withinBudget(assignment))
+        return () => undefined;
+      const checked = decode(assignment);
       if (
         Option.isNone(checked) ||
         !sameControls(initial.value, checked.value) ||
