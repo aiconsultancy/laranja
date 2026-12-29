@@ -1,9 +1,12 @@
 // Synthetic subset of a 1.59.1 JSON file, including a nested describe block.
 // Attachment paths and error output are opaque, even when hostile.
 const startTime = "2026-01-02T03:04:05.000Z";
-const project = { id: "", name: "", repeatEach: 1, retries: 0 };
+const metadata = { actualWorkers: 1 };
+const project = { id: "", name: "", repeatEach: 1, retries: 0, metadata };
 const config = {
   version: "1.59.1",
+  workers: 1,
+  metadata,
   reporter: [["json"]],
   shard: null,
   projects: [project],
@@ -48,6 +51,7 @@ const spec = {
   tests: [item],
 };
 const error = { message: "private error" };
+const secondStart = "2026-01-02T03:04:05.005Z";
 const failed = {
   ...spec,
   id: "a".repeat(20) + "-" + "c".repeat(20),
@@ -62,6 +66,7 @@ const failed = {
         {
           ...attempt,
           status: "failed",
+          startTime: secondStart,
           error,
           errors: [error],
           attachments: [
@@ -91,6 +96,7 @@ export {
   item,
   passed,
   spec,
+  secondStart,
   stats,
   suite,
 };

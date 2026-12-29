@@ -356,11 +356,26 @@ test.each([0, 1] as const)(
         job.run,
         exitCode === 0 ? "passed" : "failed",
       ).result;
-      expect(yield* finishManagedCommand(db, trusted, raw)).toEqual(expected);
+      const calls: string[] = [];
+      const audited: CommandHost = {
+        ...trusted,
+        eligible(snapshot, check) {
+          calls.push(check.action);
+          return trusted.eligible(snapshot, check);
+        },
+        verified(snapshot, exit) {
+          calls.push("verified");
+          return trusted.verified(snapshot, exit);
+        },
+      };
+      expect(yield* finishManagedCommand(db, audited, raw)).toEqual(expected);
+      expect(calls).toEqual(["finish", "verified", "finish"]);
+      calls.length = 0;
       const reopened = yield* open(path);
-      expect(yield* finishManagedCommand(reopened, trusted, raw)).toEqual(
+      expect(yield* finishManagedCommand(reopened, audited, raw)).toEqual(
         expected,
       );
+      expect(calls).toEqual(["finish", "verified", "finish"]);
       expect(
         (yield* Effect.flip(
           finishManagedCommand(

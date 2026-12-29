@@ -23,6 +23,7 @@ import {
   item,
   passed,
   spec,
+  secondStart,
   stats,
   suite,
 } from "./managed-playwright-fixture.ts";
@@ -99,7 +100,7 @@ test.each([0, 1] as const)(
       };
       const otherBytes = yield* bytes({
         ...report,
-        config: { ...config, metadata: { changed: true } },
+        config: { ...config, metadata: { ...config.metadata, changed: true } },
       });
       for (const forged of [
         { ...input, bytes: otherBytes },
@@ -359,6 +360,15 @@ test("ambiguous, incomplete and unsupported reports never complete a reservation
       { ...passed, stats: { ...stats, skipped: 1 } },
       { ...passed, stats: { ...stats, flaky: 1 } },
       { ...passed, config: { ...config, version: "other" } },
+      { ...passed, config: { ...config, workers: 2 } },
+      { ...passed, config: { ...config, metadata: { actualWorkers: 2 } } },
+      {
+        ...passed,
+        config: {
+          ...config,
+          projects: [{ ...config.projects[0], metadata: { actualWorkers: 2 } }],
+        },
+      },
       { ...passed, config: { ...config, shard: { current: 1, total: 2 } } },
       {
         ...passed,
@@ -459,7 +469,15 @@ test("authenticated failures require matching errors, stack frames and locations
       const test = {
         ...item,
         status: "unexpected",
-        results: [{ ...attempt, status: "failed", ...details, ...changes }],
+        results: [
+          {
+            ...attempt,
+            status: "failed",
+            startTime: secondStart,
+            ...details,
+            ...changes,
+          },
+        ],
       };
       const report = {
         ...failure,
@@ -477,6 +495,9 @@ test("authenticated failures require matching errors, stack frames and locations
       errors: [{ ...formatted, message: raw.message + "\n\nline" + frames }],
     });
     for (const invalid of [
+      { startTime: attempt.startTime },
+      { parallelIndex: 1 },
+      { workerIndex: 3 },
       withStack("\n    at helper (site.spec.ts:4:1)"),
       withStack("\n    at helper (site.spec.ts:3:1"),
       ...[
@@ -526,8 +547,60 @@ test("authenticated failures require matching errors, stack frames and locations
       });
     }
     expect((yield* reserveManagedTest(db, trusted)).status).toBe("waiting");
-    expect((yield* submit({})).result).toBe("failed");
+    const named = withStack(
+      frame + "\n    at async checkValue (C:\\work\\site.spec.ts:1:2)",
+    );
+    expect((yield* submit(named)).result).toBe("failed");
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("worker replacement and rounding require one consistent timeline across suites", () =>
+  Effect.gen(function* () {
+    const build = (
+      firstFails: boolean,
+      workerIndex: number,
+      ...offsets: number[]
+    ) => {
+      const first = firstFails ? failed : spec;
+      const specs = offsets.map((offset, index) => {
+        const ms = String(offset).padStart(3, "0");
+        const startTime = "2026-01-02T03:04:05." + ms + "Z";
+        return {
+          ...spec,
+          title: String(index),
+          id: "a".repeat(20) + "-" + String(index).padStart(20, "0"),
+          tests: [
+            { ...item, results: [{ ...attempt, workerIndex, startTime }] },
+          ],
+        };
+      });
+      return bytes({
+        ...passed,
+        stats: {
+          ...stats,
+          expected: specs.length + Number(!firstFails),
+          unexpected: Number(firstFails),
+        },
+        suites: [{ ...suite, specs, suites: [{ ...suite, specs: [first] }] }],
+      }).pipe(
+        Effect.flatMap((data) =>
+          checkPlaywright(data, firstFails ? 1 : 0, 507),
+        ),
+      );
+    };
+    // First pass occupies [0,5), first failure [5,10).
+    yield* build(false, 0, 5);
+    yield* build(false, 0, 4);
+    yield* build(true, 1, 10);
+    for (const invalid of [
+      build(false, 0, 3),
+      build(false, 0, 4, 8),
+      build(false, 1, 5),
+      build(true, 0, 10),
+      build(true, 1, 8),
+      build(true, 2, 10),
+    ])
+      expect(yield* Effect.flip(invalid)).toMatchObject({ phase: "evidence" });
+  }).pipe(Effect.runPromise));
 
 test("otherwise valid metadata respects the exact byte and depth bounds", () =>
   Effect.gen(function* () {
@@ -549,7 +622,10 @@ test("otherwise valid metadata respects the exact byte and depth bounds", () =>
 
 test("the spec limit is independent of the file size limit", () =>
   Effect.gen(function* () {
-    const compact = { ...item, results: [{ ...attempt, stdout: [] }] };
+    const compact = {
+      ...item,
+      results: [{ ...attempt, duration: 0, stdout: [] }],
+    };
     const build = (count: number) =>
       bytes({
         ...passed,

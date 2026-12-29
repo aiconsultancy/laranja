@@ -4,14 +4,19 @@ import { PlanError } from "../preview-plan/index.ts";
 import { hash } from "./import-site.ts";
 
 // File output of the Playwright 1.59.1 JSON reporter. Only a single,
-// unsharded project and one ordinary attempt per spec are supported.
+// unsharded project, one worker slot and one ordinary attempt per spec.
 const metadata = [Schema.Record(Schema.String, Schema.Unknown)] as const;
+const workerMetadata = Schema.StructWithRest(
+  Schema.Struct({ actualWorkers: Schema.Literal(1) }),
+  metadata,
+);
 const Project = Schema.StructWithRest(
   Schema.Struct({
     id: Schema.String,
     name: Schema.String,
     repeatEach: Schema.Literal(1),
     retries: Schema.Literal(0),
+    metadata: workerMetadata,
   }),
   metadata,
 );
@@ -25,6 +30,8 @@ const Report = Schema.Struct({
   config: Schema.StructWithRest(
     Schema.Struct({
       version: Schema.Literal("1.59.1"),
+      workers: Schema.Literal(1),
+      metadata: workerMetadata,
       reporter: Schema.Tuple([Schema.Tuple([Schema.Literal("json")])]),
       shard: Schema.Null,
       projects: Schema.Tuple([Project]),
@@ -68,7 +75,7 @@ const rawError = Schema.Union([
 const opaque = Schema.Array(Schema.Unknown);
 const Attempt = Schema.Struct({
   workerIndex: Schema.Natural,
-  parallelIndex: Schema.Natural,
+  parallelIndex: Schema.Literal(0),
   status: Schema.Literals(["passed", "failed"]),
   duration: Schema.Natural,
   error: Schema.optionalKey(rawError),
@@ -189,26 +196,45 @@ function matchesStack(raw: typeof locatedError.Type, formatted: string) {
   );
 }
 
-function agrees(
-  spec: typeof Spec.Type,
-  project: typeof Project.Type,
-  stats: typeof Report.Type.stats,
-) {
+function agrees(spec: typeof Spec.Type, project: typeof Project.Type) {
   const [test] = spec.tests;
   const [attempt] = test.results;
   const passed = attempt.status === "passed";
-  const offset =
-    DateTime.toEpochMillis(attempt.startTime) -
-    DateTime.toEpochMillis(stats.startTime);
   return (
     test.projectId === project.id &&
     test.projectName === project.name &&
     passed === spec.ok &&
     passed === (test.status === "expected") &&
-    consistentErrors(attempt) &&
-    offset >= 0 &&
-    offset <= Math.ceil(stats.duration) - attempt.duration
+    consistentErrors(attempt)
   );
+}
+
+// Suite traversal need not follow execution order. Within a millisecond
+// put short attempts first and a worker's terminal failure last.
+function serial(
+  attempts: (typeof Attempt.Type)[],
+  stats: typeof Report.Type.stats,
+) {
+  const start = DateTime.toEpochMillis(stats.startTime);
+  const offset = (attempt: typeof Attempt.Type) =>
+    DateTime.toEpochMillis(attempt.startTime) - start;
+  attempts.sort(
+    (a, b) =>
+      offset(a) - offset(b) ||
+      a.workerIndex - b.workerIndex ||
+      Number(a.status === "failed") - Number(b.status === "failed") ||
+      a.duration - b.duration,
+  );
+  let worker = 0;
+  let end = 0;
+  for (const attempt of attempts) {
+    const at = offset(attempt);
+    if (attempt.workerIndex !== worker || at < 0 || end > at + 1) return false;
+    // Never accumulate a fresh millisecond of slack for each attempt.
+    end = Math.max(at, end) + attempt.duration;
+    if (attempt.status === "failed") worker++;
+  }
+  return end <= Math.ceil(stats.duration);
 }
 
 function corroborates(
@@ -217,7 +243,7 @@ function corroborates(
   durationMs: number,
 ) {
   const [project] = config.projects;
-  const seen = new Set<string>();
+  const seen = new Map<string, typeof Attempt.Type>();
   const pending = [...suites];
   let failures = 0;
   while (pending.length) {
@@ -226,13 +252,9 @@ function corroborates(
     const { specs, suites: nested } = next.value;
     if (nested) pending.push(...nested);
     for (const spec of specs) {
-      if (
-        seen.size >= 256 ||
-        seen.has(spec.id) ||
-        !agrees(spec, project, stats)
-      )
+      if (seen.size >= 256 || seen.has(spec.id) || !agrees(spec, project))
         return false;
-      seen.add(spec.id);
+      seen.set(spec.id, spec.tests[0].results[0]);
       if (!spec.ok) failures++;
     }
   }
@@ -241,7 +263,8 @@ function corroborates(
     stats.duration <= durationMs &&
     stats.expected === seen.size - failures &&
     stats.unexpected === failures &&
-    code === (failures ? 1 : 0)
+    code === (failures ? 1 : 0) &&
+    serial([...seen.values()], stats)
   );
 }
 
