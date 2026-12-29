@@ -30,7 +30,7 @@ if (import.meta.main) {
       const { original, now, clock, login } = yield* install(seed);
       const installed = seed.serialize();
       using operator = takeCustody(seed, original);
-      // The parent retains the original receipt before permitting a claim.
+      // Send the original receipt to the parent pipe before the claim.
       writeSync(1, yield* Schema.encodeEffect(receipt)({ original, now }));
       using db = operator.resume(installed);
       const { visitor } = yield* handoff(db, original);
