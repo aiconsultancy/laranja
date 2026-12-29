@@ -5,12 +5,14 @@ import { TestClock } from "effect/testing";
 
 import {
   ManagedTestHistory,
+  ManagedRetry,
+  retryManagedTest,
   finishManagedTest,
   reserveManagedTest,
 } from "../../src/hosts/managed-runs.ts";
 import { PlanError } from "../../src/preview-plan/index.ts";
 import { common, pin, primary } from "../../tests/inputs-fixture.ts";
-import { setup, trees } from "../../tests/managed-fixture.ts";
+import { execution, setup, trees } from "../../tests/managed-fixture.ts";
 import { database, open } from "../../tests/managed-run-fixture.ts";
 import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
 import { PipelineBinding, readPipeline } from "./managed-pipeline.ts";
@@ -358,6 +360,8 @@ test.each([
   "store",
   "defect",
   "interruption",
+  "construction",
+  "selected error",
   "HTML attempt",
   "JSON attempt",
   "HTML origin",
@@ -371,7 +375,10 @@ test.each([
         reader,
         mode.startsWith("HTML") ? url + "/view" : url,
       );
-      const specific = mode.endsWith("attempt") || mode.endsWith("origin");
+      const specific =
+        mode.endsWith("attempt") ||
+        mode.endsWith("origin") ||
+        mode === "selected error";
       let disclose = true;
       let entered = false;
       const signal = input.signal;
@@ -388,11 +395,20 @@ test.each([
         canDiscloseHistory: (who, destination) =>
           (specific || disclose) && host.canDiscloseHistory(who, destination),
         reader(who) {
+          if (mode === "construction") {
+            entered = true;
+            throw new Error("private");
+          }
           const source = host.reader(who);
           return {
             ...source,
+            confirmedHistory(...args) {
+              if (mode === "selected error") throw new Error("private");
+              return source.confirmedHistory(...args);
+            },
             eligible: (setup, entry) =>
-              (disclose || !mode.endsWith("attempt")) &&
+              (disclose ||
+                (!mode.endsWith("attempt") && mode !== "selected error")) &&
               source.eligible(setup, entry),
             authorizedHistory: (setup, key) =>
               (disclose || !mode.endsWith("origin")) &&
@@ -495,4 +511,77 @@ test("the private Pipeline page shows the signed result only while both grants h
       (yield* Effect.flip(readPipeline(empty, host, request(reader, view))))
         .phase,
     ).toBe("grant");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("the earlier timeout needs an independent disclosure grant through delivery", () =>
+  Effect.gen(function* () {
+    const { host, reader } = yield* fixture;
+    const db = yield* open(yield* database);
+    const writer = {
+      current: Effect.succeed(selected),
+      read: trees(),
+      eligible: () => true,
+    };
+    const first = yield* reserveManagedTest(db, writer);
+    if (first.status !== "reserved")
+      return yield* Effect.die("Missing first job");
+    const timeout = yield* Schema.decodeEffect(ManagedRetry)({
+      run: first.run,
+      execution,
+      operator: "user:private",
+      reason: "timeout",
+      worker: "stopped",
+      durationMs: 30000,
+      digest: "d".repeat(64),
+    });
+    const verifiedTimeout = (_: unknown, receipt: typeof ManagedRetry.Type) =>
+      Schema.toEquivalence(ManagedRetry)(timeout, receipt);
+    const { run } = yield* retryManagedTest(
+      db,
+      { ...writer, authorizedRetry: () => true, verifiedTimeout },
+      timeout,
+    );
+    db.exec("PRAGMA query_only=ON");
+    let visible = false;
+    const selectedHost: Host = {
+      ...host,
+      reader(who) {
+        const source = host.reader(who);
+        return {
+          ...source,
+          verifiedTimeout,
+          eligible: (_, entry) =>
+            entry.action === "wait" && entry.run.id === run.id,
+          canDiscloseTimeout: (_: unknown, receipt: typeof ManagedRetry.Type) =>
+            visible && receipt.run.id === first.run.id,
+          confirmedHistory: (_setup, _key, history) =>
+            history.previous?.id === first.run.id && history.run?.id === run.id,
+        };
+      },
+    };
+    for (const address of [url, url + "/view"]) {
+      const read = () =>
+        readPipeline(db, selectedHost, request(reader, address));
+      visible = false;
+      expect((yield* Effect.flip(read())).phase).toBe("grant");
+      visible = true;
+      const response = yield* read();
+      const text = yield* Effect.promise(() => response.text());
+      expect(text).toContain(first.run.id);
+      expect(text).toContain(run.id);
+      expect(text).not.toContain("user:private");
+      const input = request(reader, address);
+      const signal = input.signal;
+      const remove = signal.removeEventListener.bind(signal);
+      signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        remove(...args);
+        if (args[0] === "abort") visible = false;
+      };
+      expect(
+        (yield* Effect.flip(readPipeline(db, selectedHost, input))).phase,
+      ).toBe("grant");
+      expect(visible).toBe(false);
+    }
   }).pipe(Effect.scoped, Effect.runPromise));

@@ -52,9 +52,13 @@ interface PipelineHost {
     actor: typeof Principal.Type,
     destination: typeof Destination.Type,
   ) => boolean;
-  readonly reader: (
-    actor: typeof Principal.Type,
-  ) => Omit<HistoryReader, "current">;
+  readonly reader: (actor: typeof Principal.Type) => Omit<
+    HistoryReader,
+    "current"
+  > & {
+    // Proof of a timeout does not confer permission to reveal its details.
+    readonly canDiscloseTimeout?: HistoryReader["verifiedTimeout"];
+  };
 }
 
 const strict = { onExcessProperty: "error" } as const;
@@ -166,33 +170,51 @@ const readAttempt = Effect.fn("pipeline.read")(
     if (!current()) return yield* denied();
     // Hold both data and history-dependent errors until the cancellation
     // listener has been released and the same grant is checked again.
-    const reader = host.reader(actor.principal);
-    // A read selects at most one history key and one attempt. Recheck
+    // A read selects one key, one attempt and at most one timeout. Recheck
     // their grants after rendering and listener cleanup, even on failure.
     let originAllowed = () => true;
     let attemptAllowed = () => true;
-    const outcome = yield* attempt(
-      db,
-      {
-        ...reader,
-        eligible(candidate, entry) {
-          attemptAllowed = () => reader.eligible(candidate, entry) === true;
-          return attemptAllowed();
+    let timeoutAllowed = () => true;
+    const outcome = yield* Effect.suspend(() => {
+      const reader = host.reader(actor.principal);
+      return attempt(
+        db,
+        {
+          ...reader,
+          verifiedTimeout(candidate, timeout) {
+            timeoutAllowed = () =>
+              reader.canDiscloseTimeout?.(candidate, timeout) === true;
+            return (
+              current() &&
+              timeoutAllowed() &&
+              reader.verifiedTimeout?.(candidate, timeout) === true &&
+              timeoutAllowed() &&
+              current()
+            );
+          },
+          eligible(candidate, entry) {
+            attemptAllowed = () => reader.eligible(candidate, entry) === true;
+            return attemptAllowed();
+          },
+          authorizedHistory(candidate, key) {
+            originAllowed = () =>
+              reader.authorizedHistory(candidate, key) === true;
+            return originAllowed();
+          },
         },
-        authorizedHistory(candidate, key) {
-          originAllowed = () =>
-            reader.authorizedHistory(candidate, key) === true;
-          return originAllowed();
-        },
-      },
-      setup,
-      current,
-      page,
-    ).pipe(Effect.exit);
+        setup,
+        current,
+        page,
+      );
+    }).pipe(Effect.exit);
     return {
       outcome,
       current: () =>
-        current() && originAllowed() && attemptAllowed() && current(),
+        current() &&
+        originAllowed() &&
+        attemptAllowed() &&
+        timeoutAllowed() &&
+        current(),
     };
   },
   Effect.catchDefect(() => Effect.fail(unavailable())),
