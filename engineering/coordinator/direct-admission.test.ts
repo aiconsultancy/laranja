@@ -1,0 +1,364 @@
+import { expect, test } from "bun:test";
+
+import { Clock, Effect, Schema } from "effect";
+import { customFetch } from "jose";
+
+import { verifier } from "../../src/hosts/access.ts";
+import { destination, scope, setup } from "./direct-folder-fixture.ts";
+import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
+import { Environment } from "./environment.ts";
+import { identities } from "./identity-fixture.ts";
+import { JournalEntry } from "./journal.ts";
+import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
+
+const inspection = Schema.fromJsonString(
+  Schema.Struct({
+    current: DirectRegistration,
+    retained: Schema.optionalKey(DirectRegistration),
+    state: Environment.definition.state,
+    count: Schema.Natural,
+    request: Schema.optionalKey(JournalEntry),
+    approval: Schema.optionalKey(JournalEntry),
+    dispatch: Schema.Literal(false),
+    applied: Schema.Null,
+    held: Schema.Boolean,
+  }),
+);
+const json = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const fixture = Effect.fnUntraced(function* (
+  runtime: CoordinatorRuntime,
+  keys: Effect.Success<ReturnType<typeof identities>>,
+  reviewerOffset: number = 10,
+) {
+  const expiry = Math.floor((yield* Clock.currentTimeMillis) / 1000) + 35;
+  const owner = yield* keys.token("user:owner", { exp: expiry });
+  const reviewer = yield* keys.token("user:check", {
+    exp: expiry + reviewerOffset,
+  });
+  const { values, registration, run } = yield* setup({
+    issuer: keys.issuer,
+    token: owner,
+    verify: verifier({
+      [customFetch]: () => Promise.resolve(new Response(keys.jwks)),
+    }),
+  });
+  const input = yield* run();
+  const { operation, generation, plan } = input;
+  const target = { scope, operation, generation, plan };
+  const bucket = yield* runtime.bucket;
+  for (const [key, value] of values)
+    yield* Effect.promise(() => bucket.put(key, value));
+  const install = Effect.fnUntraced(function* (
+    current: typeof DirectRegistration.Encoded = registration,
+    beforeAdmission?: unknown,
+  ) {
+    const control = yield* runtime.control;
+    const staged = yield* json({ registration: current, beforeAdmission });
+    yield* Effect.promise(() => control.put(scope + "/fixture", staged));
+    const reply = yield* runtime.request(
+      scope,
+      new Request("https://fixture.invalid/install", { method: "POST" }),
+    );
+    expect([200, 201]).toContain(reply.status);
+  });
+  yield* install();
+  const inspect = Effect.gen(function* () {
+    const reply = yield* runtime.request(
+      scope,
+      new Request("https://fixture.invalid/inspect"),
+    );
+    return yield* Schema.decodeEffect(inspection)(
+      yield* Effect.promise(() => reply.text()),
+      { onExcessProperty: "error" },
+    );
+  });
+  const send = Effect.fnUntraced(function* (token: string, body: string) {
+    return yield* runtime.request(
+      scope,
+      new Request(destination.origin + "/_direct", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          "X-Laranja-Command": "1",
+          "Content-Type": "application/json",
+          "Content-Length": String(new TextEncoder().encode(body).length),
+        },
+        body,
+      }),
+    );
+  });
+  const encode = Schema.encodeEffect(Schema.fromJsonString(DirectIntent));
+  const reserve = yield* encode({ action: "Request", target });
+  const approve = yield* encode({ action: "Approve", target });
+  return {
+    owner,
+    reviewer,
+    expiry,
+    reserve,
+    approve,
+    target,
+    input,
+    registration,
+    send,
+    install,
+    inspect,
+  };
+});
+
+function rehearsal<E>(
+  run: (
+    runtime: CoordinatorRuntime,
+    keys: Effect.Success<ReturnType<typeof identities>>,
+  ) => Effect.Effect<void, E>,
+) {
+  return () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const keys = yield* identities();
+        yield* withRuntime(
+          (runtime) => run(runtime, keys),
+          keys.jwks,
+          undefined,
+          "direct",
+        );
+      }),
+    );
+}
+
+test(
+  "signed folder decisions keep the first Access authority and exact registration across lost replies and cold restarts",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const {
+        owner,
+        reviewer,
+        expiry,
+        reserve,
+        approve,
+        input,
+        registration,
+        send,
+        inspect,
+        install,
+      } = yield* fixture(runtime, keys, -5);
+      expect((yield* send(owner, reserve)).status).toBe(200);
+      yield* runtime.restart;
+      const reserved = yield* inspect;
+      expect(reserved).toMatchObject({
+        count: 1,
+        held: false,
+        state: { _tag: "reserved", live: null },
+        retained: registration,
+        request: {
+          input,
+          receipt: { result: "reserved" },
+          authority: { expires: expiry * 1000, policyVersion: "v1" },
+        },
+      });
+      const renewed = yield* keys.token("user:owner");
+      expect((yield* send(renewed, reserve)).status).toBe(200);
+      expect(yield* inspect).toEqual(reserved);
+      expect((yield* send(reviewer, approve)).status).toBe(200);
+      yield* runtime.restart;
+      const approved = yield* inspect;
+      expect(approved).toMatchObject({
+        count: 2,
+        state: {
+          _tag: "approved",
+          live: null,
+          requester: input.actor,
+          approver: registration.reviewer,
+        },
+        retained: registration,
+        request: reserved.request,
+        approval: {
+          input: { actor: registration.reviewer, plan: input.plan },
+          receipt: { result: "approved" },
+          authority: {
+            expires: (expiry - 5) * 1000,
+            policyVersion: "v1",
+          },
+        },
+      });
+      expect(
+        (yield* send(yield* keys.token("user:check"), approve)).status,
+      ).toBe(200);
+      expect(yield* inspect).toEqual(approved);
+      const delayed = yield* send(owner, reserve);
+      expect(delayed.status).toBe(200);
+      expect(yield* Effect.promise(() => delayed.json())).toEqual(
+        reserved.request?.receipt,
+      );
+      expect(yield* inspect).toEqual(approved);
+      yield* install(registration, {
+        _tag: "Advance",
+        until: (expiry - 5) * 1000,
+      });
+      expect(
+        (yield* send(yield* keys.token("user:check"), approve)).status,
+      ).toBe(403);
+      expect(yield* inspect).toEqual(approved);
+    }),
+  ),
+  30000,
+);
+
+test(
+  "only signed, exact direct targets enter the fresh environment, without a dispatch or command escape",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const { owner, reviewer, reserve, approve, target, send, inspect } =
+        yield* fixture(runtime, keys);
+      const initial = yield* inspect;
+      for (const token of [
+        "",
+        reviewer,
+        yield* keys.token("user:owner", { aud: "other" }),
+        yield* keys.token("user:owner", {
+          iss: "https://other.invalid",
+        }),
+      ])
+        expect((yield* send(token, reserve)).status).toBe(403);
+      for (const body of [
+        "\ufeff" + reserve,
+        reserve + " ",
+        yield* json({ action: "Start", target }),
+        yield* json({ action: "Request", target, allowed: true }),
+      ])
+        expect((yield* send(owner, body)).status).toBe(400);
+      expect(
+        (yield* send(
+          owner,
+          reserve.replace(target.plan.release, "a".repeat(64)),
+        )).status,
+      ).toBe(403);
+      expect(
+        (yield* runtime.request(
+          scope,
+          new Request(destination.origin + "/_environment", {
+            method: "POST",
+            body: reserve,
+          }),
+        )).status,
+      ).toBe(404);
+      const bucket = yield* runtime.bucket;
+      yield* Effect.promise(() => bucket.put("release", "existing pilot"));
+      expect((yield* send(owner, reserve)).status).toBe(409);
+      expect(yield* inspect).toEqual(initial);
+      yield* Effect.promise(() => bucket.delete("release"));
+      expect((yield* send(owner, reserve)).status).toBe(200);
+      const reserved = yield* inspect;
+      expect((yield* send(owner, approve)).status).toBe(403);
+      expect(
+        (yield* send(reviewer, approve.replace(target.operation, "other")))
+          .status,
+      ).toBe(403);
+      const listed = yield* Effect.promise(() =>
+        bucket.list({ prefix: "direct/" }),
+      );
+      expect(listed.objects).toHaveLength(1);
+      const [asset] = listed.objects;
+      if (!asset) return yield* Effect.die("Missing archive");
+      yield* Effect.promise(() => bucket.put(asset.key, "changed"));
+      expect((yield* send(reviewer, approve)).status).toBe(403);
+      expect(yield* inspect).toEqual(reserved);
+    }),
+  ),
+  30000,
+);
+
+test(
+  "recheck the exact registration, grants, original Access expiry and hold in the decision transaction",
+  rehearsal((runtime, keys) =>
+    Effect.gen(function* () {
+      const {
+        owner,
+        reviewer,
+        reserve,
+        approve,
+        input,
+        expiry,
+        registration,
+        send,
+        inspect,
+        install,
+      } = yield* fixture(runtime, keys);
+      const { binding, rules } = registration;
+      const revoked = {
+        ...registration,
+        rules: { ...rules, revoked: [input.actor] },
+      };
+      const changed = {
+        ...registration,
+        binding: { ...binding, revision: 2 },
+      };
+      const updated = {
+        ...registration,
+        rules: { ...rules, observer: "service:other.access" },
+      };
+      for (const replacement of [revoked, changed, updated]) {
+        yield* install(registration, {
+          _tag: "Replace",
+          registration: replacement,
+        });
+        expect((yield* send(owner, reserve)).status).toBe(403);
+        expect(yield* inspect).toMatchObject({
+          count: 0,
+          current: replacement,
+          state: { _tag: "idle" },
+        });
+      }
+      yield* install(registration, {
+        _tag: "Advance",
+        until: expiry * 1000,
+      });
+      expect((yield* send(owner, reserve)).status).toBe(403);
+      expect((yield* inspect).count).toBe(0);
+      yield* install();
+      expect((yield* send(owner, reserve)).status).toBe(200);
+      const reserved = yield* inspect;
+      for (const replacement of [
+        revoked,
+        changed,
+        updated,
+        {
+          ...registration,
+          rules: { ...rules, revoked: [registration.reviewer] },
+        },
+      ]) {
+        yield* install(registration, {
+          _tag: "Replace",
+          registration: replacement,
+        });
+        expect((yield* send(reviewer, approve)).ok).toBe(false);
+        expect(yield* inspect).toEqual({
+          ...reserved,
+          current: yield* Schema.decodeEffect(DirectRegistration)(replacement),
+        });
+      }
+      yield* install(updated);
+      expect((yield* send(reviewer, approve)).status).toBe(403);
+      expect((yield* send(owner, reserve)).status).toBe(409);
+      yield* install(registration, {
+        _tag: "Advance",
+        until: expiry * 1000,
+      });
+      expect((yield* send(reviewer, approve)).status).toBe(403);
+      expect(
+        (yield* send(yield* keys.token("user:owner"), reserve)).status,
+      ).toBe(403);
+      expect(yield* inspect).toEqual(reserved);
+      yield* install(registration, { _tag: "Hold" });
+      expect((yield* send(reviewer, approve)).status).toBe(409);
+      expect(yield* inspect).toEqual({ ...reserved, held: true });
+      yield* runtime.restart;
+      for (const [actor, body] of [
+        [owner, reserve],
+        [reviewer, approve],
+      ] as const)
+        expect((yield* send(actor, body)).status).toBe(409);
+      expect(yield* inspect).toEqual({ ...reserved, held: true });
+    }),
+  ),
+  30000,
+);
