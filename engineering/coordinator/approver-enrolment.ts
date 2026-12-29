@@ -10,10 +10,10 @@ import {
   OwnerRecord,
   OwnerReservation,
 } from "../../src/hosts/first-owner.ts";
+import { hash } from "../../src/hosts/import-site.ts";
 import { InstallationPlan } from "../../src/hosts/installation.ts";
 import { deny } from "./authority.ts";
 import { Scope } from "./environment.ts";
-import { authenticatedActor } from "./identity.ts";
 import { Authority } from "./journal.ts";
 import { active, Expiry, Rules } from "./permissions.ts";
 
@@ -42,7 +42,9 @@ export const ApproverNomination = Schema.Struct({
 );
 
 const signed = Schema.Struct({
-  laranja_enrolment: ApproverNomination.fields.id,
+  laranja_enrolment: Schema.String.check(
+    Schema.isPattern(/^[a-f0-9]{64}$/),
+  ).pipe(Schema.brand("ApproverNominationDigest")),
   auth_time: seconds.pipe(Schema.brand("ApproverSignIn")),
   iat: seconds,
   exp: seconds,
@@ -53,6 +55,14 @@ const signed = Schema.Struct({
   email: Schema.String.check(Schema.isPattern(/^[^@\s]+@[^@\s]+$/)),
   common_name: Schema.optionalKey(Schema.Never),
   service_token_status: Schema.optionalKey(Schema.Never),
+});
+export const nominationDigest = Effect.fnUntraced(function* (
+  nomination: typeof ApproverNomination.Type,
+) {
+  const json = yield* Schema.encodeEffect(
+    Schema.fromJsonString(ApproverNomination),
+  )(nomination);
+  return signed.fields.laranja_enrolment.make(hash("EnrolApprover\n" + json));
 });
 export const EnrolmentReceipt = Schema.Struct({
   action: Schema.Literal("EnrolApprover"),
@@ -65,7 +75,7 @@ export const EnrolmentReceipt = Schema.Struct({
       nomination.openedAt < authenticatedAt &&
       authenticatedAt <= recordedAt &&
       recordedAt < authenticatedAt + 300 &&
-      recordedAt * 1000 < nomination.expires,
+      (recordedAt + 1) * 1000 <= nomination.expires,
   ),
 );
 
@@ -78,10 +88,13 @@ export const EnrolmentRegistration = Schema.Struct({
 type Registration = typeof EnrolmentRegistration.Type;
 type Receipt = typeof EnrolmentReceipt.Type;
 
-// Trusted operator only. Fence the registration, actual installation and
+// The operator resolves project, policy and version independently of the
+// nomination. Fence the registration, actual installation and
 // terminal owner record under the installation lock. Compare them and the
 // empty enrolment slot before calling guard once at synchronous insertion.
-// A missing acknowledgement requires independent operator readback.
+// Commit together with dispatch readiness. False means definitely not
+// inserted. Throw on uncertainty. Only read back from an admitted, ready
+// installation with the same retained claim and intact clock.
 interface EnrolmentHost {
   readonly current: () => unknown;
   readonly insertIfCurrent: (
@@ -117,6 +130,7 @@ function bound({ project, rules, nomination, policyVersion }: Registration) {
     policy.audience === reservation.audience &&
     policy.runner !== nominee &&
     rules.observer !== nominee &&
+    rules.rollbackRecovery?.successor !== nominee &&
     !rules.delegations.some(
       ({ agent, delegator }) => agent === nominee || delegator === nominee,
     )
@@ -141,6 +155,7 @@ const confirmation = Effect.fnUntraced(function* (
     !bound(expected) ||
     !sameOwner(reservation, owner.reservation) ||
     !token ||
+    token.includes(",") ||
     request.method !== "POST" ||
     request.body !== null ||
     request.url !== origin + "/_enrol-approver" ||
@@ -149,10 +164,14 @@ const confirmation = Effect.fnUntraced(function* (
     request.headers.get("X-Laranja-Nomination") !== nomination.id
   )
     return yield* Effect.fail(refused());
-  const actor = yield* authenticatedActor(
+  // As in the owner claim, verify the signature before touching the durable
+  // clock. The first operator-time expiry check must run under that lock.
+  const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     rules.policy,
+  ).pipe(Effect.mapError(unavailable));
+  const actor = yield* control.verify(
+    raw,
     new Request(request.url, { headers: { [header]: token } }),
-    control.verify,
   );
   // The coordinator's verifier grant excludes production Admins. There
   // is no release target yet and this operation cannot decide a Change.
@@ -165,8 +184,11 @@ const confirmation = Effect.fnUntraced(function* (
   const proof = yield* Schema.decodeUnknownEffect(signed)(payload).pipe(
     Effect.mapError(refused),
   );
+  const digest = yield* nominationDigest(nomination).pipe(
+    Effect.mapError(unavailable),
+  );
   if (
-    proof.laranja_enrolment !== nomination.id ||
+    proof.laranja_enrolment !== digest ||
     proof.identity_provider_id !== reservation.provider ||
     proof.email.toLowerCase() === reservation.target.owner ||
     proof.auth_time > proof.iat
@@ -217,24 +239,30 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
       if (
         Option.isNone(decoded) ||
         !actor.sessionActiveAt(recordedAt * 1000) ||
-        !active(rules, nomination.nominee, last) ||
-        last >= nomination.expires
+        !active(rules, nomination.nominee, last)
       )
         return;
       let open = true;
       let passed = false;
+      let repeated = false;
       try {
         const applied = host.insertIfCurrent(expected, decoded.value, () => {
-          if (!open) return false;
+          if (!open) {
+            repeated = true;
+            return false;
+          }
           open = false;
           passed = current();
           return passed;
         });
-        return applied === true && passed ? decoded.value : undefined;
+        if (repeated) return null;
+        if (applied === false) return;
+        return applied === true && passed ? decoded.value : null;
       } finally {
         open = false;
       }
     });
+    if (receipt === null) return yield* Effect.fail(unavailable());
     if (!receipt) return yield* Effect.fail(conflict());
     const saved = readReceipt(host.recorded());
     if (!Option.exists(saved, (value) => sameReceipt(value, receipt)))

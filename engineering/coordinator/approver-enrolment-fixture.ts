@@ -1,0 +1,179 @@
+import { expect } from "bun:test";
+import { ok, strictEqual } from "node:assert";
+import { isDeepStrictEqual } from "node:util";
+
+import { Effect, Layer, Option, Schema } from "effect";
+import type { JWTPayload } from "jose";
+
+import { claimFirstOwner } from "../../src/hosts/first-owner.ts";
+import { request } from "../../tests/first-owner-fixture.ts";
+import {
+  type fresh,
+  load,
+  readReady,
+} from "../../tests/provision-installation-fixture.ts";
+import {
+  handoff,
+  install,
+  retained,
+} from "../../tests/provision-owner-fixture.ts";
+import { policy, sign } from "../../tests/site-fixture.ts";
+import {
+  ApproverNomination,
+  enrolApprover,
+  EnrolmentReceipt,
+  type EnrolmentRegistration,
+  nominationDigest,
+} from "./approver-enrolment.ts";
+
+type Registration = typeof EnrolmentRegistration.Encoded;
+type Database = ReturnType<typeof fresh>;
+type Host = Parameters<typeof enrolApprover>[0];
+const codec = Schema.fromJsonString(EnrolmentReceipt);
+const encode = Schema.encodeOption(codec);
+const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
+export const setup = Effect.fnUntraced(function* (db: Database) {
+  const { original, now, clock, login, at } = yield* install(db);
+  const {
+    visitor: services,
+    reader,
+    commitReceipt,
+  } = yield* handoff(db, original);
+  const visitor = yield* Layer.build(services);
+  expect(
+    yield* claimFirstOwner(request(yield* login(1))).pipe(
+      Effect.provideContext(visitor),
+      at,
+    ),
+  ).toBe("claimed");
+  const owner = readReady(db).control.invitation?.record;
+  const plan = original.inventory.resources.project;
+  ok(owner?.state === "claimed" && plan);
+  db.run(
+    "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
+  );
+  const nominee = "user:check";
+  const scope = "studio/laranja/production";
+  const policyVersion = "policy-1";
+  const id = "a".repeat(32);
+  const changeScope = { organizationId: "studio", projectId: "laranja" };
+  const registration: Registration = {
+    nomination: {
+      id,
+      owner,
+      scope,
+      nominee,
+      openedAt: now + 1,
+      expires: (now + 120) * 1000,
+      policyVersion,
+    },
+    project: { plan, scope },
+    rules: {
+      scope,
+      policy: { ...policy, changeScope },
+      observer: "service:observer.access",
+      revoked: [],
+      expiries: [{ principal: nominee, expires: (now + 90) * 1000 }],
+      delegations: [],
+    },
+    policyVersion,
+  };
+  const recorded = (db: Database) => {
+    const snapshot = readReady(db, (current) => retained(current, original));
+    const row = db
+      .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
+      .get();
+    if (!row) return null;
+    const receipt = Option.getOrThrow(decode(row.data));
+    const { invitation } = snapshot.control;
+    ok(invitation && invitation.greatestSecond >= receipt.recordedAt);
+    ok(isDeepStrictEqual(invitation.record, receipt.nomination.owner));
+    strictEqual(row.data, Option.getOrThrow(encode(receipt)));
+    return receipt;
+  };
+  const hostFor = (
+    db: Database,
+    current = registration,
+    commit = commitReceipt,
+  ): Host => ({
+    current: () => structuredClone(current),
+    insertIfCurrent(expected, receipt, guard) {
+      const live = load(db);
+      if (
+        !isDeepStrictEqual(current, expected) ||
+        !isDeepStrictEqual(live.inventory, original.inventory) ||
+        !isDeepStrictEqual(
+          live.control.invitation?.record,
+          expected.nomination.owner,
+        ) ||
+        db.query("SELECT id FROM enrolment WHERE id=1").get()
+      )
+        return false;
+      const data = Option.getOrThrow(encode(receipt));
+      const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
+      return commit(guard, () => strictEqual(insert.run(data).changes, 1));
+    },
+    recorded: () => {
+      const receipt = recorded(db);
+      if (receipt)
+        ok(isDeepStrictEqual(receipt.nomination, current.nomination));
+      return receipt;
+    },
+  });
+  const signIn = Effect.fnUntraced(function* (
+    claims: JWTPayload = {},
+    subject: string = "check",
+    nomination: Registration["nomination"] = registration.nomination,
+  ) {
+    const digest = yield* nominationDigest(
+      yield* Schema.decodeEffect(ApproverNomination)(nomination),
+    );
+    return yield* Effect.promise(() =>
+      sign(subject, {
+        email: "reviewer@example.org",
+        email_verified: true,
+        laranja_enrolment: digest,
+        identity_provider_id: owner.reservation.provider,
+        auth_time: now + 2,
+        iat: now + 3,
+        exp: now + 600,
+        ...claims,
+      }),
+    );
+  });
+  const token = yield* signIn();
+  const origin = "https://" + owner.reservation.target.host;
+  const confirm = (jwt = token, headers: Record<string, string> = {}) =>
+    new Request(origin + "/_enrol-approver", {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        "Sec-Fetch-Site": "same-origin",
+        "Cf-Access-Jwt-Assertion": jwt,
+        "X-Laranja-Nomination": id,
+        ...headers,
+      },
+    });
+  yield* clock.setTime((now + 5) * 1000);
+  const host = hostFor(db);
+  const run = (input = confirm(), changes: Partial<Host> = {}) =>
+    enrolApprover({ ...host, ...changes }, input).pipe(
+      Effect.provideContext(visitor),
+      at,
+    );
+  return {
+    recorded,
+    now,
+    original,
+    reader,
+    visitor,
+    clock,
+    at,
+    host,
+    hostFor,
+    registration,
+    signIn,
+    confirm,
+    run,
+  };
+});

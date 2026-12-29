@@ -38,7 +38,7 @@ const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 
 // Keep the original installer receipt independent of the mutable owner record.
 // Only the decision and the watermark can change after handoff.
-function retained(snapshot: Snapshot, original: Snapshot) {
+export function retained(snapshot: Snapshot, original: Snapshot) {
   ok(original.control.invitation);
   const { invitation } = snapshot.control;
   ok(invitation);
@@ -200,6 +200,16 @@ export const handoff = Effect.fnUntraced(function* (
     Layer.succeed(InstallationReader, reader),
   );
   return {
+    // A trusted operator receipt shares the active dispatch transaction
+    // and its final readiness checks. Never expose this to a visitor.
+    commitReceipt: (guard: () => boolean, submit: () => void) => {
+      ok(active);
+      const { snapshot, commit } = active;
+      if (!guard()) return false;
+      active = undefined;
+      commit({ submit, expected: snapshot });
+      return true;
+    },
     // All other probe inputs are fixed. Both pin checks and the probe
     // require admission and readiness even if the owner state is unchanged.
     epoch: () => (read().invitation.record.state === "pending" ? 1 : 2),

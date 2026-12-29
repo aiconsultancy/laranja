@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
-import { isDeepStrictEqual } from "node:util";
 
 import {
   type Brand,
@@ -11,32 +10,34 @@ import {
   Ref,
   Schema,
 } from "effect";
-import type { JWTPayload } from "jose";
 
-import {
-  claimFirstOwner,
-  InvitationWatermark,
-} from "../../src/hosts/first-owner.ts";
+import { InvitationWatermark } from "../../src/hosts/first-owner.ts";
 import { InstallationReader } from "../../src/hosts/installation.ts";
-import { atClaimDispatch, request } from "../../tests/first-owner-fixture.ts";
+import { atClaimDispatch } from "../../tests/first-owner-fixture.ts";
 import {
   fresh,
-  load,
   readReady,
   save,
 } from "../../tests/provision-installation-fixture.ts";
-import { handoff, install } from "../../tests/provision-owner-fixture.ts";
+import { handoff } from "../../tests/provision-owner-fixture.ts";
 import { policy, sign } from "../../tests/site-fixture.ts";
+import { setup } from "./approver-enrolment-fixture.ts";
 import {
   enrolApprover,
+  nominationDigest,
   EnrolmentReceipt,
   type EnrolmentRegistration,
 } from "./approver-enrolment.ts";
+import { request } from "./fixture.ts";
 
 type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
 type Receipt = typeof EnrolmentReceipt.Type;
 type Registration = typeof EnrolmentRegistration.Encoded;
 export type EnrolmentContract = [
+  Has<
+    "ApproverNominationDigest",
+    Effect.Success<ReturnType<typeof nominationDigest>>
+  >,
   Has<"ApproverNominationId", Receipt["nomination"]["id"]>,
   Has<"ApproverNominationTime", Receipt["nomination"]["openedAt"]>,
   Has<"ApproverSignIn", Receipt["authenticatedAt"]>,
@@ -46,133 +47,12 @@ export type EnrolmentContract = [
   Has<"TrialPolicyVersion", Receipt["nomination"]["policyVersion"]>,
 ];
 
-type Database = ReturnType<typeof fresh>;
-type Host = Parameters<typeof enrolApprover>[0];
-const codec = Schema.fromJsonString(EnrolmentReceipt);
-const encode = Schema.encodeOption(codec);
-const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
-const recorded = (db: Database) => {
-  const row = db
-    .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
-    .get();
-  return row && Option.getOrThrow(decode(row.data));
-};
-const setup = Effect.fnUntraced(function* (db: Database) {
-  const { original, now, clock, login, at } = yield* install(db);
-  const { visitor: services, reader } = yield* handoff(db, original);
-  const visitor = yield* Layer.build(services);
-  expect(
-    yield* claimFirstOwner(request(yield* login(1))).pipe(
-      Effect.provideContext(visitor),
-      at,
-    ),
-  ).toBe("claimed");
-  const owner = readReady(db).control.invitation?.record;
-  const plan = original.inventory.resources.project;
-  ok(owner?.state === "claimed" && plan);
-  db.run(
-    "CREATE TABLE enrolment (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)",
-  );
-  const nominee = "user:check";
-  const scope = "studio/laranja/production";
-  const policyVersion = "policy-1";
-  const id = "a".repeat(32);
-  const changeScope = { organizationId: "studio", projectId: "laranja" };
-  const registration: Registration = {
-    nomination: {
-      id,
-      owner,
-      scope,
-      nominee,
-      openedAt: now + 1,
-      expires: (now + 120) * 1000,
-      policyVersion,
-    },
-    project: { plan, scope },
-    rules: {
-      scope,
-      policy: { ...policy, changeScope },
-      observer: "service:observer.access",
-      revoked: [],
-      expiries: [{ principal: nominee, expires: (now + 90) * 1000 }],
-      delegations: [],
-    },
-    policyVersion,
-  };
-  const hostFor = (db: Database, current = registration): Host => ({
-    current: () => structuredClone(current),
-    insertIfCurrent(expected, receipt, guard) {
-      const live = load(db);
-      if (
-        !isDeepStrictEqual(current, expected) ||
-        !isDeepStrictEqual(live.inventory, original.inventory) ||
-        !isDeepStrictEqual(
-          live.control.invitation?.record,
-          expected.nomination.owner,
-        ) ||
-        recorded(db)
-      )
-        return false;
-      const data = Option.getOrThrow(encode(receipt));
-      const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
-      return guard() && insert.run(data).changes === 1;
-    },
-    recorded: () => recorded(db),
-  });
-  const signIn = (claims: JWTPayload = {}, subject = "check") =>
-    Effect.promise(() =>
-      sign(subject, {
-        email: "reviewer@example.org",
-        email_verified: true,
-        laranja_enrolment: id,
-        identity_provider_id: owner.reservation.provider,
-        auth_time: now + 2,
-        iat: now + 3,
-        exp: now + 600,
-        ...claims,
-      }),
-    );
-  const token = yield* signIn();
-  const origin = "https://" + owner.reservation.target.host;
-  const confirm = (jwt = token, headers: Record<string, string> = {}) =>
-    new Request(origin + "/_enrol-approver", {
-      method: "POST",
-      headers: {
-        Origin: origin,
-        "Sec-Fetch-Site": "same-origin",
-        "Cf-Access-Jwt-Assertion": jwt,
-        "X-Laranja-Nomination": id,
-        ...headers,
-      },
-    });
-  yield* clock.setTime((now + 5) * 1000);
-  const host = hostFor(db);
-  const run = (input = confirm(), changes: Partial<Host> = {}) =>
-    enrolApprover({ ...host, ...changes }, input).pipe(
-      Effect.provideContext(visitor),
-      at,
-    );
-  return {
-    now,
-    original,
-    reader,
-    visitor,
-    clock,
-    at,
-    host,
-    hostFor,
-    registration,
-    signIn,
-    confirm,
-    run,
-  };
-});
-
 test("only one signed enrolment wins and a restarted operator cannot replay or replace it", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
       const {
+        recorded,
         now,
         original,
         reader,
@@ -222,18 +102,19 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
       expect(outcomes).toContainEqual(receipt);
       expect(outcomes).toContain(409);
       using restarted = db.reopen();
-      const resumed = yield* Layer.build(
-        (yield* handoff(restarted, original)).visitor,
-      );
+      const restart = yield* handoff(restarted, original);
+      const resumed = yield* Layer.build(restart.visitor);
 
       for (const id of [registration.nomination.id, "b".repeat(32)]) {
-        const current = hostFor(restarted, {
-          ...registration,
-          nomination: { ...registration.nomination, id },
-        });
+        const nomination = { ...registration.nomination, id };
+        const current = hostFor(
+          restarted,
+          { ...registration, nomination },
+          restart.commitReceipt,
+        );
         const replay = enrolApprover(
           current,
-          confirm(yield* signIn({ laranja_enrolment: id }), {
+          confirm(yield* signIn({}, "check", nomination), {
             "X-Laranja-Nomination": id,
           }),
         );
@@ -246,6 +127,12 @@ test("only one signed enrolment wins and a restarted operator cannot replay or r
       expect(readReady(restarted).control.invitation?.record).toEqual(
         receipt.nomination.owner,
       );
+      const saved = readReady(restarted);
+      save(restarted, {
+        ...saved,
+        control: { ...saved.control, application: null },
+      });
+      expect(() => recorded(restarted)).toThrow();
     }).pipe(Effect.scoped),
   ));
 
@@ -253,8 +140,16 @@ test("a fresh human must explicitly confirm this nomination on this installation
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { run, signIn, confirm, now, original, registration, hostFor } =
-        yield* setup(db);
+      const {
+        recorded,
+        run,
+        signIn,
+        confirm,
+        now,
+        original,
+        registration,
+        hostFor,
+      } = yield* setup(db);
       const { rules } = registration;
       const anotherVerifier = hostFor(db, {
         ...registration,
@@ -279,13 +174,17 @@ test("a fresh human must explicitly confirm this nomination on this installation
         yield* signIn({ email_verified: false }),
         yield* signIn({ laranja_enrolment: "b".repeat(32) }),
         yield* signIn({ identity_provider_id: "other" }),
-        yield* signIn({ auth_time: now + 1 }),
         yield* signIn({ auth_time: now + 4 }),
         yield* signIn({ aud: [policy.audience, "extra"] }),
         yield* signIn({ service_token_status: "active" }),
         "unverified",
       ])
-        yield* Effect.flip(run(confirm(token)));
+        expect((yield* Effect.flip(run(confirm(token)))).status).toBe(403);
+      expect(
+        (yield* Effect.flip(
+          run(confirm(yield* signIn({ auth_time: now + 1 }))),
+        )).status,
+      ).toBe(409);
       for (const headers of [
         { "X-Laranja-Nomination": "b".repeat(32) },
         { "Sec-Fetch-Site": "cross-site" },
@@ -304,19 +203,29 @@ test("the operator must retain the exact claim, project, nomination and active i
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { registration, run, hostFor, now } = yield* setup(db);
+      const { recorded, registration, run, hostFor, now } = yield* setup(db);
       const { rules, nomination, project } = registration;
-      const change = (patch: Partial<Registration>) =>
-        Effect.flip(run(undefined, hostFor(db, { ...registration, ...patch })));
+      const change = (patch: Partial<Registration>, status = 403) =>
+        Effect.flip(
+          run(undefined, hostFor(db, { ...registration, ...patch })),
+        ).pipe(Effect.map((error) => expect(error.status).toBe(status)));
       for (const patch of [
         { nominee: "user:owner" },
         { nominee: "service:bot.access" },
         { id: "bad" },
         { openedAt: now },
-        { expires: (now + 5) * 1000 },
-        { owner: { ...nomination.owner, boundAt: now - 1 } },
       ])
-        yield* change({ nomination: { ...nomination, ...patch } });
+        yield* change({ nomination: { ...nomination, ...patch } }, 409);
+      // The signed digest binds the contents even if the ID is wrongly reused.
+      yield* change({
+        nomination: { ...nomination, expires: (now + 250) * 1000 },
+      });
+      yield* change({
+        nomination: {
+          ...nomination,
+          owner: { ...nomination.owner, boundAt: now - 1 },
+        },
+      });
       yield* change({ project: { ...project, plan: "b".repeat(64) } });
       yield* change({
         project: { ...project, scope: "studio/other/production" },
@@ -326,7 +235,26 @@ test("the operator must retain the exact claim, project, nomination and active i
         { revoked: [nomination.nominee] },
         { expiries: [] },
         { expiries: [...rules.expiries, ...rules.expiries] },
+      ])
+        yield* change({ rules: { ...rules, ...patch } }, 409);
+      const { operation, generation, plan } = request;
+      for (const patch of [
         { observer: nomination.nominee },
+        { policy: { ...rules.policy, runner: nomination.nominee } },
+        {
+          delegations: [
+            {
+              operation,
+              generation,
+              plan,
+              id: "test",
+              team: "review",
+              agent: "service:bot.access",
+              delegator: nomination.nominee,
+              expires: (now + 90) * 1000,
+            },
+          ],
+        },
         { policy: { ...rules.policy, verifiers: [] } },
         {
           policy: {
@@ -348,8 +276,16 @@ test("revocation and expiry during submission survive retry and time reversal", 
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { run, host, registration, confirm, now, clock, visitor } =
-        yield* setup(db);
+      const {
+        recorded,
+        run,
+        host,
+        registration,
+        confirm,
+        now,
+        clock,
+        visitor,
+      } = yield* setup(db);
       const moved = structuredClone(registration);
       expect(
         (yield* Effect.flip(
@@ -392,8 +328,17 @@ test("the original signed session must still be valid after inspecting the insta
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { now, host, reader, visitor, at, clock, signIn, confirm } =
-        yield* setup(db);
+      const {
+        recorded,
+        now,
+        host,
+        reader,
+        visitor,
+        at,
+        clock,
+        signIn,
+        confirm,
+      } = yield* setup(db);
       const delayed = InstallationReader.of({
         ...reader,
         read: (input) =>
@@ -421,7 +366,16 @@ test("grant and nomination expiry are exclusive and authentication ages out inde
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { now, registration, hostFor, run, clock } = yield* setup(db);
+      const {
+        recorded,
+        now,
+        registration,
+        hostFor,
+        run,
+        clock,
+        signIn,
+        confirm,
+      } = yield* setup(db);
       const { rules, nomination } = registration;
       const renewed = {
         ...rules,
@@ -438,12 +392,17 @@ test("grant and nomination expiry are exclusive and authentication ages out inde
         )).status,
       ).toBe(409);
       yield* clock.setTime((now + 302) * 1000);
+      const extended = { ...nomination, expires: (now + 600) * 1000 };
       const longer = hostFor(db, {
         ...registration,
         rules: renewed,
-        nomination: { ...nomination, expires: (now + 600) * 1000 },
+        nomination: extended,
       });
-      expect((yield* Effect.flip(run(undefined, longer))).status).toBe(409);
+      expect(
+        (yield* Effect.flip(
+          run(confirm(yield* signIn({}, "check", extended)), longer),
+        )).status,
+      ).toBe(409);
       expect(recorded(db)).toBeNull();
     }).pipe(Effect.scoped),
   ));
@@ -452,7 +411,7 @@ test("a missing acknowledgement needs independent operator readback", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       using db = fresh();
-      const { run, now } = yield* setup(db);
+      const { recorded, run, now } = yield* setup(db);
       expect(
         (yield* Effect.flip(run(undefined, { recorded: () => null }))).status,
       ).toBe(503);
@@ -468,5 +427,115 @@ test("a missing acknowledgement needs independent operator readback", () =>
           }),
         ),
       ).toBe(true);
+    }).pipe(Effect.scoped),
+  ));
+
+test("the first verified expiry advances operator time before a clock reversal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { recorded, now, clock, run, confirm, signIn } = yield* setup(db);
+      const token = yield* signIn({ exp: now + 60 });
+      yield* clock.setTime((now + 60) * 1000);
+      expect((yield* Effect.flip(run(confirm("unverified")))).status).toBe(403);
+      expect(readReady(db).control.invitation?.greatestSecond).toBe(
+        InvitationWatermark.make(now),
+      );
+      expect((yield* Effect.flip(run(confirm(token)))).status).toBe(409);
+      expect(readReady(db).control.invitation?.greatestSecond).toBe(
+        InvitationWatermark.make(now + 60),
+      );
+      yield* clock.setTime((now + 5) * 1000);
+      expect((yield* Effect.flip(run(confirm(token)))).status).toBe(409);
+      expect(recorded(db)).toBeNull();
+    }).pipe(Effect.scoped),
+  ));
+
+test("quarantine during the final guard rolls back the insert and blocks recovery", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { recorded, host, run } = yield* setup(db);
+      const attempted = run(undefined, {
+        insertIfCurrent(expected, receipt, guard) {
+          return host.insertIfCurrent(expected, receipt, () => {
+            db.run("INSERT INTO quarantine VALUES(1)");
+            return guard();
+          });
+        },
+      });
+      expect((yield* Effect.flip(attempted)).status).toBe(503);
+      expect(db.query("SELECT id FROM enrolment").get()).toBeNull();
+      expect(host.recorded).toThrow();
+      using restart = db.reopen();
+      expect(() => recorded(restart)).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test("uncertain guard use or a lost commit reply cannot confirm enrolment", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { recorded, host, run } = yield* setup(db);
+      expect(
+        (yield* Effect.flip(run(undefined, { insertIfCurrent: () => true })))
+          .status,
+      ).toBe(503);
+      const guards: boolean[] = [];
+      const repeated = run(undefined, {
+        insertIfCurrent(_, __, guard) {
+          guards.push(guard(), guard());
+          return true;
+        },
+      });
+      expect((yield* Effect.flip(repeated)).status).toBe(503);
+      expect(guards).toEqual([true, false]);
+      expect(recorded(db)).toBeNull();
+      const lost = run(undefined, {
+        insertIfCurrent(...args) {
+          ok(host.insertIfCurrent(...args));
+          throw new Error("lost reply");
+        },
+      });
+      expect((yield* Effect.flip(lost)).status).toBe(503);
+      ok(host.recorded());
+      expect((yield* Effect.flip(run())).status).toBe(409);
+      db.run("UPDATE dispatch_ready SET ready=0");
+      expect(host.recorded).toThrow();
+    }).pipe(Effect.scoped),
+  ));
+
+test("receipt recovery requires the entire last eligible second and a retained clock", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const {
+        recorded,
+        now,
+        clock,
+        run,
+        registration,
+        hostFor,
+        confirm,
+        signIn,
+      } = yield* setup(db);
+      const expires = (now + 90) * 1000;
+      const nomination = { ...registration.nomination, expires };
+      yield* clock.setTime((now + 89) * 1000);
+      const receipt = yield* run(
+        confirm(yield* signIn({}, "check", nomination)),
+        hostFor(db, { ...registration, nomination }),
+      );
+      expect(recorded(db)).toEqual(receipt);
+      expect(
+        Option.isNone(
+          Schema.decodeOption(EnrolmentReceipt)({
+            ...receipt,
+            nomination: { ...nomination, expires: expires - 1 },
+          }),
+        ),
+      ).toBe(true);
+      db.run("UPDATE installation SET greatest = ?", [now + 88]);
+      expect(() => recorded(db)).toThrow();
     }).pipe(Effect.scoped),
   ));
