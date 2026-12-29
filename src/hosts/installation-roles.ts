@@ -287,26 +287,31 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
       }),
     { concurrency: 4 },
   );
-  if (
-    (yield* installed).claim !== "claimed" ||
-    !sameOwner(owner, yield* verifiedFirstOwner) ||
-    !current()
-  )
+  if ((yield* installed).claim !== "claimed") return yield* unavailable();
+  // Observe before rechecking the complete owner, inventory and epoch.
+  // The result speaks only for that instant.
+  const checkedAt = sample();
+  if (!sameOwner(owner, yield* verifiedFirstOwner) || !current())
     return yield* unavailable();
-  // Bracket the advisory's wall sample. The entire interval must fit
+  // Bracket the separate delivery sample. The entire interval must fit
   // inside the elapsed deadline, even when a synchronous read stalls.
   const before = clock.monotonicTimeNanosUnsafe();
-  const now = sample();
+  const delivery = sample();
   const after = clock.monotonicTimeNanosUnsafe();
-  if (after - began >= 30_000_000_000n) return yield* unavailable();
+  const elapsed = after - began;
+  if (elapsed >= 30_000_000_000n) return yield* unavailable();
   // Conservatively allow for the entire sampling gap at millisecond
   // precision when checking absolute credential and token expiry.
+  // A slow wall clock cannot erase whole milliseconds already elapsed.
   const latest = time.make(
-    now + Number((after - before + 999_999n) / 1_000_000n),
+    Math.max(
+      delivery + Number((after - before + 999_999n) / 1_000_000n),
+      entered + Number(elapsed / 1_000_000n),
+    ),
   );
   if (
     !valid(latest) ||
-    sessions.some((active) => !active(now) || !active(latest))
+    sessions.some((active) => !active(checkedAt) || !active(latest))
   )
     return yield* unavailable();
   return InstallationRoleReport.make({
@@ -314,7 +319,7 @@ const checkRoles = Effect.fnUntraced(function* (ordered: () => boolean) {
     scope: platform.scope,
     version: pin.release.version,
     epoch: pin.epoch,
-    checkedAt: now,
+    checkedAt,
     roles: Role.literals,
   });
 });

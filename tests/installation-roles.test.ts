@@ -506,11 +506,12 @@ function sampledClock(
   wall: () => number,
   monotonic = () => clock.monotonicTimeNanosUnsafe(),
 ) {
+  const nanos = () => BigInt(wall()) * 1_000_000n;
   return {
     currentTimeMillis: Effect.sync(wall),
     currentTimeMillisUnsafe: wall,
-    currentTimeNanos: clock.currentTimeNanos,
-    currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+    currentTimeNanos: Effect.sync(nanos),
+    currentTimeNanosUnsafe: nanos,
     monotonicTimeNanos: Effect.sync(monotonic),
     monotonicTimeNanosUnsafe: monotonic,
     sleep: (duration) => clock.sleep(duration),
@@ -922,3 +923,64 @@ test("the delivery wall sample must finish inside the monotonic window", () =>
       expect(calls).toHaveLength(4);
     }).pipe(Effect.scoped),
   ));
+
+test.each(["revoked", "epoch", "stable", "drift", "gap"] as const)(
+  "the complete epoch must cover checkedAt before the delivery sample (%s)",
+  (change) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        using db = fresh();
+        const { clock, now, run, calls, inventory, pin, probe, challenge } =
+          yield* setup(db);
+        let final = false;
+        let samples = 0;
+        const changed = change === "revoked" || change === "epoch";
+        // Deliver 1 ms before expiry. Isolate a 1 ms hidden loss of wall
+        // time and a 1 ns sampling gap that rounds up to 1 ms.
+        const wall = () => now * 1000 + (samples >= 2 ? 999 : 0);
+        const elapsed = () => {
+          if (!samples) return 0n;
+          if (change === "drift") return 1_000_000_000n;
+          return change === "gap" && samples === 2
+            ? 999_000_001n
+            : 999_000_000n;
+        };
+        const source = {
+          ...sampledClock(clock, wall, elapsed),
+          currentTimeMillisUnsafe: () => {
+            if (final) samples++;
+            return wall();
+          },
+        };
+        const attempt = run(
+          {
+            challenge: challenge((role) => role, { exp: now + 1 }),
+            current: () =>
+              change === "revoked" && samples > 0
+                ? {
+                    ...inventory,
+                    observer: { ...inventory.observer, state: "revoked" },
+                  }
+                : inventory,
+          },
+          {
+            current: () =>
+              changed && samples > 0 ? { ...pin, epoch: pin.epoch + 1 } : pin,
+            probe: (target, id) =>
+              probe(target, id).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    final = calls.length === 4;
+                  }),
+                ),
+              ),
+          },
+          source,
+        );
+        if (change === "stable")
+          expect(Number((yield* attempt).checkedAt)).toBe(now * 1000);
+        else yield* refused(attempt);
+        expect(samples).toBe(changed ? 1 : 2);
+      }).pipe(Effect.scoped),
+    ),
+);
