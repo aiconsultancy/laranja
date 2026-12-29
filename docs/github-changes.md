@@ -66,6 +66,16 @@ The signature covers the raw body. Matching pushes trigger a fresh read of the c
 
 No webhook dispatches a build or a release. Use `refresh` after a gap, when a receiver restarts, or when polling without webhooks. A move away and back between reads can go unobserved.
 
+### Rehearse a managed reservation offline
+
+Run `bun test tests/managed-start.test.ts`. The rehearsal uses a synthetic signed push, a simulated App read and a private [managed test database](local-plan.md#coordinate-matching-test-jobs-offline). One service already has an approved job request for one connected candidate. A matching push prompts a lookup. It supplies neither the job request nor the revision.
+
+Before reservation, refresh the connected workspace again under the operator’s exclusive control. Check availability and the full candidate pin, including its generation, against the queued request. Match every approved repository, ref, base, head and selected file or directory before reading any trees. If main advanced, update the branch and review a new comparison. If the branch moved or disappeared, stop and check its latest state before queuing new work.
+
+Keep grants, refs, registration and execution inputs stable through the final eligibility check and SQLite insertion. Advance the fence epoch on every change, including loss and reacquisition or branch recreation at the same commit. Repeated reads alone cannot establish that guarantee. Retain the latest successful Change observation even on refusal. For this queued job, a failed or interrupted observation or admission retires the request. Even a fresh signed delivery for the original commit cannot revive it.
+
+Mark the delivery complete only after SQLite confirms the reservation or an existing match. The rehearsal loses a confirmed result before saving delivery history. Retrying against the same database with fresh evidence returns `waiting`. An ambiguous database failure requires independent reconciliation before resuming. A host must durably retain observations and refusals. This test simulates that control in memory. It stops at reservation and provides no hosted receiver, provider fence or dispatch.
+
 ## Select and export
 
 When reviewing, save the full commit SHA from the candidate’s `revision` in the receipt you inspected. Set `REVIEWED_SHA` to that value. Supply it even if a newer receipt arrived. If it differs, inspect the replacement commit before giving it fresh evidence. Record the reviewer, reason and actual outcome evidence.
