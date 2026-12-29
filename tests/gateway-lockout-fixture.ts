@@ -38,123 +38,150 @@ const recoveryModule =
 const candidateModule =
   'export default { fetch: () => new Response("promoted") };';
 const fingerprint = sha("synthetic build inputs");
-const moduleDigest = sha(candidateModule);
-const head = "d".repeat(40);
-const traffic = (
-  version: string,
-): readonly { version_id: string; percentage: number }[] => [
-  { version_id: version, percentage: 100 },
-];
-const previous = { id: priorDeployment, versions: traffic(priorVersion) };
-const plan = Schema.decodeUnknownSync(Update)({
-  account,
-  worker,
-  name,
-  bucket,
-  previous,
-  recoveryDigest: sha(recoveryModule),
-  next: candidateVersion,
-  manifest: {
-    image,
-    head,
-    arch: "arm64",
-    os: "linux",
-    fingerprint,
-    moduleDigest,
-    cliDigest: sha("synthetic CLI"),
-  },
-  lease: {
+export function gatewayPair(recoveryModule: string, candidateModule: string) {
+  const moduleDigest = sha(candidateModule);
+  const head = "d".repeat(40);
+  const traffic = (
+    version: string,
+  ): readonly { version_id: string; percentage: number }[] => [
+    { version_id: version, percentage: 100 },
+  ];
+  const previous = { id: priorDeployment, versions: traffic(priorVersion) };
+  const plan = Schema.decodeUnknownSync(Update)({
     account,
-    head,
-    fingerprint,
-    digest: moduleDigest,
-    branch: "main",
-    phase: "ready",
-    nonce: "e".repeat(32),
-    zone: "example.test",
-    expires: 1,
-    resources: { domain: "domain", token: "token", application: "application" },
-  },
-});
-const planBytes = Buffer.from(JSON.stringify(plan));
-const approval = sha(planBytes);
-const promoteMessage = { "workers/message": `Laranja promote ${approval}` };
-const rollbackMessage = { "workers/message": `Laranja rollback ${approval}` };
-const promoted = {
-  id: originalPromotion,
-  versions: traffic(candidateVersion),
-  annotations: promoteMessage,
-};
-const rollback = {
-  id: recoveryDeployment,
-  versions: traffic(priorVersion),
-  annotations: rollbackMessage,
-};
-export const promotionHistory = [promoted, previous];
-export const rollbackHistory = [rollback, ...promotionHistory];
-export const expectedReceipt = {
-  approval,
-  deployment: recoveryDeployment,
-  version: priorVersion,
-  action: "rolled-back",
-};
-export const expectedMutation = {
-  strategy: "percentage",
-  versions: rollback.versions,
-  annotations: rollbackMessage,
-};
-const bundle = (id: string, source: string) => ({
-  id,
-  usage_model: "standard",
-  main_module: "gateway.mjs",
-  compatibility_date: "2026-01-01",
-  compatibility_flags: ["nodejs_compat"],
-  modules: [
-    {
-      name: "gateway.mjs",
-      content_type: "application/javascript+module",
-      content_base64: Buffer.from(source).toString("base64"),
+    worker,
+    name,
+    bucket,
+    previous,
+    recoveryDigest: sha(recoveryModule),
+    next: candidateVersion,
+    manifest: {
+      image,
+      head,
+      arch: "arm64",
+      os: "linux",
+      fingerprint,
+      moduleDigest,
+      cliDigest: sha("synthetic CLI"),
     },
-  ],
-  bindings: [
-    { name: "STORE", type: "r2_bucket", bucket_name: bucket },
-    { name: "ACCESS_POLICY", type: "secret_text" },
-    { name: gatewayVersionBinding, type: "version_metadata" },
-    {
-      name: "ENVIRONMENTS",
-      type: "durable_object_namespace",
-      class_name: "TrustedHost",
-      script_name: "synthetic-coordinator",
+    lease: {
+      account,
+      head,
+      fingerprint,
+      digest: moduleDigest,
+      branch: "main",
+      phase: "ready",
+      nonce: "e".repeat(32),
+      zone: "example.test",
+      expires: 1,
+      resources: {
+        domain: "domain",
+        token: "token",
+        application: "application",
+      },
     },
-    {
-      name: "ENVIRONMENT_SCOPE",
-      type: "plain_text",
-      text: "studio/welcome/production",
-    },
-  ],
-});
-export const retained = {
-  version: plan.previous.versions[0].version_id,
-  digest: plan.recoveryDigest,
-  bundle: bundle(priorVersion, recoveryModule),
-};
-export const candidate = {
-  version: plan.next,
-  digest: plan.manifest.moduleDigest,
-  bundle: bundle(candidateVersion, candidateModule),
-};
-export const changedBundle = bundle(priorVersion, "export default {};");
+  });
+  const planBytes = Buffer.from(JSON.stringify(plan));
+  const approval = sha(planBytes);
+  const promoteMessage = { "workers/message": `Laranja promote ${approval}` };
+  const rollbackMessage = { "workers/message": `Laranja rollback ${approval}` };
+  const promoted = {
+    id: originalPromotion,
+    versions: traffic(candidateVersion),
+    annotations: promoteMessage,
+  };
+  const rollback = {
+    id: recoveryDeployment,
+    versions: traffic(priorVersion),
+    annotations: rollbackMessage,
+  };
+  const promotionHistory = [promoted, previous];
+  const rollbackHistory = [rollback, ...promotionHistory];
+  const expectedReceipt = {
+    approval,
+    deployment: recoveryDeployment,
+    version: priorVersion,
+    action: "rolled-back",
+  };
+  const expectedMutation = {
+    strategy: "percentage",
+    versions: rollback.versions,
+    annotations: rollbackMessage,
+  };
+  const bundle = (id: string, source: string) => ({
+    id,
+    usage_model: "standard",
+    main_module: "gateway.mjs",
+    compatibility_date: "2026-01-01",
+    compatibility_flags: ["nodejs_compat"],
+    modules: [
+      {
+        name: "gateway.mjs",
+        content_type: "application/javascript+module",
+        content_base64: Buffer.from(source).toString("base64"),
+      },
+    ],
+    bindings: [
+      { name: "STORE", type: "r2_bucket", bucket_name: bucket },
+      { name: "ACCESS_POLICY", type: "secret_text" },
+      { name: gatewayVersionBinding, type: "version_metadata" },
+      {
+        name: "ENVIRONMENTS",
+        type: "durable_object_namespace",
+        class_name: "TrustedHost",
+        script_name: "synthetic-coordinator",
+      },
+      {
+        name: "ENVIRONMENT_SCOPE",
+        type: "plain_text",
+        text: "studio/welcome/production",
+      },
+    ],
+  });
+  const retained = {
+    version: plan.previous.versions[0].version_id,
+    digest: plan.recoveryDigest,
+    bundle: bundle(priorVersion, recoveryModule),
+  };
+  const candidate = {
+    version: plan.next,
+    digest: plan.manifest.moduleDigest,
+    bundle: bundle(candidateVersion, candidateModule),
+  };
+  function approve(directory: string, trailingWhitespace = "") {
+    const file = join(directory, approval + ".json");
+    publish(file, Buffer.concat([planBytes, Buffer.from(trailingWhitespace)]));
+    return file;
+  }
+
+  return {
+    promotionHistory,
+    rollbackHistory,
+    expectedReceipt,
+    expectedMutation,
+    retained,
+    candidate,
+    approve,
+  };
+}
+
+export const standardPair = gatewayPair(recoveryModule, candidateModule);
+export const {
+  promotionHistory,
+  rollbackHistory,
+  expectedReceipt,
+  expectedMutation,
+  retained,
+  candidate,
+  approve,
+} = standardPair;
+export const changedBundle = gatewayPair("export default {};", candidateModule)
+  .retained.bundle;
 
 export const operatorDirectory = Effect.acquireRelease(
   Effect.sync(() => mkdtempSync(join(tmpdir(), "laranja-lockout-"))),
   (directory) => Effect.sync(() => rmSync(directory, { recursive: true })),
 );
-
-export function approve(directory: string, trailingWhitespace = "") {
-  const file = join(directory, approval + ".json");
-  publish(file, Buffer.concat([planBytes, Buffer.from(trailingWhitespace)]));
-  return file;
-}
 
 const config = ConfigProvider.layer(
   ConfigProvider.fromUnknown({
@@ -251,11 +278,20 @@ export function gatewayProvider({
     mutations,
     unexpected,
     activeVersion: () => deployments[0]?.versions[0]?.version_id,
+    activeBundle: () => {
+      const current = deployments[0]?.versions;
+      if (current?.length !== 1 || current[0]?.percentage !== 100)
+        return undefined;
+      const active = current[0].version_id;
+      if (active === retainedBundle.id) return retainedBundle;
+      if (active === promotedBundle.id) return promotedBundle;
+      return undefined;
+    },
     run: (
       command: "rollback-self" | "reconcile-rollback-self" | "promote-self",
       directory: string,
       promotedDeploymentId = originalPromotion,
-      planApproval = approval,
+      planApproval = expectedReceipt.approval,
     ) =>
       selfUpdate(
         command === "promote-self"
