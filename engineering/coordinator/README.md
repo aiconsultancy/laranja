@@ -390,7 +390,10 @@ version. A staged generation cannot exceed the final Import generation.
 Each generation must name one manifest target and one pilot pointer across
 stagings. Evidence IDs must agree on release and proof. Among retained
 coordinator proofs, a promotion command digest must name one evidence ID.
-Import does not verify the pilot manifest’s plan ID against that digest.
+Every rollback to coordinator-promoted evidence needs the exact Request
+proof, including the verifier and base generation. An imported target
+can predate the journal. Its proof must agree with the staged release and
+predate every staging that used it. Import does not verify the pilot manifest’s plan ID against that digest.
 The reply does not verify the current serving target or R2 state.
 
 After a coordinator delivery, inspection needs `appliedAt` and the matching
@@ -409,9 +412,9 @@ Activate and any Restore. The Admin may have cancelled under a replacement
 policy. Structural replay does not recheck every older grant, authenticate
 archived bytes or detect a wholesale replacement with consistent history.
 
-Work grows linearly with retained rows. Inspection reads keys in fixed pages
-and tracks cancelled operation IDs until the generation advances. The
-64-row projection limit does not truncate inspection. Measure the longest
+Work grows linearly with retained rows. Inspection reads keys in fixed pages,
+retains one binding per distinct proof and tracks cancelled operation IDs
+until the generation advances. The 64-row projection limit does not truncate inspection. Measure the longest
 history and maximum cancellations per generation against the host budget
 before using this synchronous check on a live coordinator.
 

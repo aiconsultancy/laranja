@@ -46,11 +46,10 @@ const sameProof = Schema.toEquivalence(
 // One content-addressed evidence object names one release. Import
 // checked that object's proof predated the pointer. The promotion
 // command digest also pins the evidence ID, even on a later rollback.
-export function consistentEvidence(
+export function proofBindings(
   original: typeof State.Type,
   stages: Iterable<typeof State.Type>,
   retained: Model,
-  proofs: readonly Proof[],
 ) {
   const imported = new Map<
     Proof["id"],
@@ -63,7 +62,7 @@ export function consistentEvidence(
     ] as const) {
       if (!id) continue;
       const prior = imported.get(id);
-      if (!release || (prior && prior.release !== release)) return false;
+      if (!release || (prior && prior.release !== release)) return;
       if (!prior || stage.generation < prior.before)
         imported.set(id, { release, before: stage.generation });
     }
@@ -83,16 +82,23 @@ export function consistentEvidence(
       release !== ReleaseId.make(prior.release) ||
       (id !== original.currentEvidence && id !== original.previousEvidence)
     )
-      return false;
+      return;
   }
 
   const evidence = new Map<Proof["id"], Proof>();
   const commands = new Map<Proof["promotionId"], Proof["id"]>();
-  for (const proof of proofs) {
+  // Only an imported target can predate the signed journal. All other
+  // rollback proofs must match the complete proof from a prior Request.
+  return (
+    action: Extract<Change["action"], { _tag: "Request" | "Rollback" }>,
+  ) => {
+    const { proof } = action;
+    if (!proof || !isDigest(proof.promotionId)) return false;
     const prior = imported.get(proof.id);
     const known = evidence.get(proof.id);
     const command = commands.get(proof.promotionId);
     if (
+      (action._tag === "Rollback" && !prior && !known) ||
       (prior &&
         (prior.release !== proof.release ||
           proof.generation >= prior.before)) ||
@@ -102,8 +108,8 @@ export function consistentEvidence(
       return false;
     evidence.set(proof.id, proof);
     commands.set(proof.promotionId, proof.id);
-  }
-  return true;
+    return true;
+  };
 }
 
 // A verified site can first be live at Import, after one switch, or

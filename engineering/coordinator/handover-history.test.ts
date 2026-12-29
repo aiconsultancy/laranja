@@ -775,7 +775,13 @@ test.each([false, true])(
   30_000,
 );
 
-test.each(["healthy", "failed", "imported slot", "consumed slot"])(
+test.each([
+  "healthy",
+  "failed",
+  "imported slot",
+  "consumed slot",
+  "two failures",
+])(
   "rollback proof generations agree with the retained slots after a switch (%s)",
   (scenario) =>
     drill((site, host, keys) =>
@@ -783,6 +789,7 @@ test.each(["healthy", "failed", "imported slot", "consumed slot"])(
         const failed = scenario === "failed" || scenario === "imported slot";
         const imported = scenario === "imported slot";
         const consumed = scenario === "consumed slot";
+        const twice = scenario === "two failures";
         const { active, live, send } = yield* imported
           ? activateSite(site, host)
           : deliverAfterActivate(site, host);
@@ -883,12 +890,14 @@ test.each(["healthy", "failed", "imported slot", "consumed slot"])(
               true,
             )
           : live;
-        const second = yield* advance(first, "second", true);
+        const second = yield* advance(first, "second", !twice);
         const base = consumed
           ? yield* deliver(yield* recover(second, first, "return"), true)
           : second;
         const applied =
-          failed || consumed ? yield* advance(base, "third", false) : base;
+          failed || consumed || twice
+            ? yield* advance(base, "third", false)
+            : base;
         if (failed) {
           const { storage } = yield* site.snapshot;
           const state = yield* Schema.decodeUnknownEffect(
@@ -912,43 +921,54 @@ test.each(["healthy", "failed", "imported slot", "consumed slot"])(
         );
         const { storage } = yield* site.snapshot;
         const key = "admit:" + reserved.operation;
-        const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
-          storage[key],
-        );
-        const { input } = row;
-        const { action } = input;
+        const decode = Schema.decodeUnknownEffect(JournalEntry);
+        const action = (yield* decode(storage[key])).input.action;
         if (action._tag !== "Rollback")
           return yield* Effect.die("Missing rollback");
-        expect(action.proof.generation + (consumed ? 4 : 2)).toBe(
-          reserved.generation,
-        );
+        const distance = consumed ? 4 : twice ? 3 : 2;
+        expect(action.proof.generation + distance).toBe(reserved.generation);
+        const altered = Effect.fnUntraced(function* (
+          saved: typeof storage,
+          patch: object,
+          slot: string = key,
+        ) {
+          const row = yield* decode(saved[slot]);
+          const { input } = row;
+          if (input.action._tag !== "Rollback")
+            return yield* Effect.die("Missing rollback");
+          const proof = { ...input.action.proof, ...patch };
+          const changed = { ...input, action: { ...input.action, proof } };
+          yield* site.loadSnapshot({
+            ...saved,
+            [slot]: { ...row, input: changed },
+          });
+          yield* reject;
+        });
+        // After two failed promotions, the next generation is in range
+        // for rollback but belongs to a different Request.
         for (const generation of [
           site.state.generation - 1,
           ...(failed ? [site.state.generation] : []),
           ...(consumed
             ? [reserved.generation - 3, reserved.generation - 2]
             : []),
+          ...(twice ? [action.proof.generation + 1] : []),
           reserved.generation - 1,
-        ]) {
-          const proof = { ...action.proof, generation };
-          yield* site.loadSnapshot({
-            ...storage,
-            [key]: {
-              ...row,
-              input: { ...input, action: { ...action, proof } },
-            },
-          });
-          yield* reject;
-        }
+        ])
+          yield* altered(storage, { generation });
+        const digest = { promotionId: "e".repeat(64) };
+        yield* altered(storage, digest);
         yield* site.loadSnapshot(storage);
-        const attempted = yield* deliver(reserved, false);
+        const attempted = yield* deliver(reserved, twice);
+        const settled = (yield* site.snapshot).storage;
+        yield* altered(settled, digest);
+        yield* altered(settled, { verifier: "user:other" });
+        if (twice) return;
+        yield* site.loadSnapshot(settled);
         const retry = yield* recover(attempted, base, "retry");
         const repeated = (yield* site.snapshot).storage;
         const name = "admit:" + retry.operation;
-        const latest = yield* Schema.decodeUnknownEffect(JournalEntry)(
-          repeated[name],
-        );
-        const again = latest.input.action;
+        const again = (yield* decode(repeated[name])).input.action;
         if (again._tag !== "Rollback")
           return yield* Effect.die("Missing second rollback");
         // A retry needs identical evidence. Different rollback targets
@@ -957,23 +977,12 @@ test.each(["healthy", "failed", "imported slot", "consumed slot"])(
           again.proof.id === action.proof.id
             ? "e".repeat(64)
             : action.proof.promotionId;
-        for (const change of [
+        yield* altered(
+          repeated,
           { generation: again.proof.generation - 1 },
-          { promotionId: conflict },
-        ]) {
-          const proof = { ...again.proof, ...change };
-          yield* site.loadSnapshot({
-            ...repeated,
-            [name]: {
-              ...latest,
-              input: {
-                ...latest.input,
-                action: { ...again, proof },
-              },
-            },
-          });
-          yield* reject;
-        }
+          name,
+        );
+        yield* altered(repeated, { promotionId: conflict }, name);
       }),
     ),
   30_000,

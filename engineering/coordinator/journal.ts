@@ -11,7 +11,7 @@ import {
   isRollback,
 } from "./environment.ts";
 import { Delegation, Expiry } from "./permissions.ts";
-import { snapshot } from "./snapshot.ts";
+import { proofBindings, snapshot } from "./snapshot.ts";
 
 export const Authority = Schema.Struct({
   policyVersion: Schema.NonEmptyString.pipe(Schema.brand("TrialPolicyVersion")),
@@ -232,6 +232,7 @@ export function inspectJournal(
   source: typeof Target.Type,
   retained: typeof Environment.definition.state.Type,
   applied: typeof Target.Type,
+  stages: Iterable<typeof State.Type>,
 ) {
   const count = kv.get("count");
   if (!Schema.is(counter)(count)) return;
@@ -239,7 +240,8 @@ export function inspectJournal(
     snapshot(source.scope, original),
     strict,
   );
-  if (Option.isNone(seed)) return;
+  const bind = proofBindings(original, stages, retained);
+  if (!bind || Option.isNone(seed)) return;
   let state = seed.value;
   let served = source;
   let position = 0;
@@ -265,7 +267,9 @@ export function inspectJournal(
       scope !== source.scope ||
       commandKey(input) !== key ||
       operation !== receipt.operation ||
-      cancelled.has(operation)
+      cancelled.has(operation) ||
+      ((action._tag === "Request" || action._tag === "Rollback") &&
+        !bind(action))
     )
       return;
     const outcome = Environment.predict(state, input, { now, commandId: key });

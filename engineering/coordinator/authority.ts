@@ -359,7 +359,6 @@ export function policyUse(
 }
 type Admission = {
   readonly steps: PolicyUse[];
-  readonly proof: typeof Change.fields.action.cases.Rollback.fields.proof.Type;
 };
 type Phase =
   | State
@@ -447,7 +446,7 @@ function promotionWindow(
   // optional in that case, but a retained one must still match.
   if (phase._tag === "reserved" || phase._tag === "idle") {
     if (kv.get(journalKey("Approve", base.operation)) === undefined)
-      return { through, policyVersion, grants, proof };
+      return { through, policyVersion, grants };
     if (phase._tag === "reserved") return;
   }
   const approval = participant(kv, base, "Approve");
@@ -466,7 +465,6 @@ function promotionWindow(
     through: Math.min(through, approval.authority.expires - 1),
     policyVersion,
     grants,
-    proof,
   };
 }
 
@@ -544,7 +542,7 @@ function rollbackWindow(
         },
       ]),
     );
-  return { steps, proof };
+  return { steps };
 }
 
 // The applied operation and any open successor share these admission
@@ -576,8 +574,7 @@ function admissionWindow(
       return;
     const window = promotionWindow(kv, target, phase, original);
     if (!window) return;
-    const { proof, ...step } = window;
-    return { steps: [{ ...step, from: 0 }], proof };
+    return { steps: [{ ...window, from: 0 }] };
   }
   const entry = executionEntry(kv, target);
   if (!entry || entry.authority.delegation) return;
@@ -611,7 +608,6 @@ function admissionWindow(
   );
   if (!window || window.policyVersion !== entry.authority.policyVersion) return;
   return {
-    proof: window.proof,
     steps: [
       policyUse(
         entry.authority,
@@ -662,7 +658,7 @@ export function openWindow(
   through: number,
   original: typeof Pilot.Type,
 ) {
-  if (state._tag === "idle") return { steps: [], proof: undefined };
+  if (state._tag === "idle") return { steps: [] };
   if (!unobserved(kv, state)) return;
   return admissionWindow(kv, state, state, through, original);
 }
@@ -746,7 +742,6 @@ export function inspectedObservation(
     );
   return {
     steps: [...admission.steps, ...reconciled.steps, observation(first)],
-    proof: admission.proof,
     refresh: first === latest ? undefined : observation(latest),
     restoreAfter: Math.max(settledAfter, latest.observedAt),
     healthy: first.healthy,

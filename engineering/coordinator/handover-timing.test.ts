@@ -637,6 +637,8 @@ test(
             };
             storage["order:" + ++count] = key;
           }
+          if (count === projectionLimit * 2)
+            yield* inspect(site, active, { ...storage, count }, 200);
         }
         storage["count"] = count;
         yield* inspect(site, active, storage, 200);

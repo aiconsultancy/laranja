@@ -47,7 +47,6 @@ import {
   reopenPilot,
   reopeningRecord,
 } from "./reopening.ts";
-import { consistentEvidence } from "./snapshot.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -260,6 +259,7 @@ function switchTimes(
   kv: Pick<SyncKvStorage, "get" | "list">,
   original: typeof Target.Type,
   history: NonNullable<ReturnType<typeof transitionReceipts>>,
+  stages: Iterable<typeof State.Type>,
   now: number,
   policyVersion: PolicyUse["policyVersion"],
 ) {
@@ -284,6 +284,7 @@ function switchTimes(
     original,
     state,
     applied,
+    stages,
   );
   if (
     !journal ||
@@ -309,20 +310,19 @@ function switchTimes(
         );
   if (!admission) return undefined;
   const open = admission.steps;
-  const proofs = admission.proof ? [admission.proof] : [];
   if (applied.generation === original.generation) {
     return since === undefined &&
       exact(applied, original) &&
       kv.get(reconcileKey(applied)) === undefined &&
       unobserved(kv, applied)
-      ? { restoreAfter: 0, paths: [open], proofs }
+      ? { restoreAfter: 0, paths: [open] }
       : undefined;
   }
   if (!Schema.is(Schema.Natural)(since) || since > now) return undefined;
   const reconciled = reconciliation(kv, applied, since, now);
   if (reconciled === undefined) return undefined;
   if (acknowledged)
-    return { restoreAfter: 0, paths: [[...open, ...reconciled.steps]], proofs };
+    return { restoreAfter: 0, paths: [[...open, ...reconciled.steps]] };
   const report = inspectedObservation(
     kv,
     applied,
@@ -358,7 +358,7 @@ function switchTimes(
           through: now,
           grants: dispatcher.grants,
         });
-  return { restoreAfter, paths, proofs: [report.proof, ...proofs] };
+  return { restoreAfter, paths };
 }
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -411,19 +411,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     kv,
     source.target,
     history,
+    staging,
     now,
     checked.session.authority.policyVersion,
   );
-  if (
-    !times?.paths.length ||
-    !consistentEvidence(
-      history.instruction.original,
-      staging,
-      history.state,
-      times.proofs,
-    )
-  )
-    return conflict();
+  if (!times?.paths.length) return conflict();
   const gates: Decision[] = [];
   for (const step of receipts) {
     // Restore captures the last applied target. Earlier transitions used
