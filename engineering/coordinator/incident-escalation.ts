@@ -5,12 +5,14 @@ import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import type { Scope } from "./environment.ts";
+import { Environment, inFlight, type Scope } from "./environment.ts";
 import { Consent, HoldRecord, Order } from "./hold-contract.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { IncidentId, Subject, type Storage } from "./incident-journal.ts";
 import { Inbox, withNotice } from "./incident-notice.ts";
+import { started } from "./journal.ts";
 import { Expiry, grant } from "./permissions.ts";
+import { execution } from "./worker.ts";
 
 // The trusted operator retains this nomination with the original pending
 // consent. A missed deadline cannot create or change an approval request.
@@ -52,10 +54,32 @@ const decode = Schema.decodeUnknownOption(Escalation, strict);
 const same = Schema.toEquivalence(Escalation);
 const readHold = Schema.decodeUnknownOption(HoldRecord, strict);
 const sameHold = Schema.toEquivalence(HoldRecord);
+const readState = Schema.decodeUnknownOption(
+  Environment.definition.state,
+  strict,
+);
 const readTarget = Schema.decodeUnknownOption(Target, strict);
 const sameTarget = Schema.toEquivalence(Target);
 const orderText = Schema.encodeEffect(Schema.fromJsonString(Order));
 const consentText = Schema.encodeEffect(Schema.fromJsonString(Consent));
+
+// Match the hold approval's aggregate and journal checks. Only in-flight
+// phases name an execution. A failed release may retain the prior live bytes.
+function appliedExecution(kv: Storage["kv"], target: typeof Target.Type) {
+  const state = readState(kv.get("state"));
+  const applied = readTarget(kv.get("applied"));
+  return (
+    Option.isSome(state) &&
+    Option.isSome(applied) &&
+    sameTarget(applied.value, target) &&
+    state.value.staticScope === target.scope &&
+    state.value.generation === target.generation &&
+    (!inFlight(state.value) || sameTarget(execution(state.value), target)) &&
+    kv.get("dispatch") === true &&
+    kv.get("pending") === undefined &&
+    started(kv, target)
+  );
+}
 
 function pending({ kv }: Storage, snapshot: Escalation) {
   const { nomination, inbox, policyVersion } = snapshot;
@@ -63,15 +87,11 @@ function pending({ kv }: Storage, snapshot: Escalation) {
   const { hold } = primary;
   const { target, appliedAt } = inbox.registration;
   const saved = readHold(kv.get(recoveryHoldKey));
-  const applied = readTarget(kv.get("applied"));
   return (
     Option.isSome(saved) &&
     sameHold(saved.value, hold) &&
-    Option.isSome(applied) &&
-    sameTarget(applied.value, target) &&
+    appliedExecution(kv, target) &&
     kv.get("appliedAt") === appliedAt &&
-    kv.get("dispatch") === true &&
-    kv.get("pending") === undefined &&
     kv.get("recovery:gateway-approval") === undefined &&
     kv.get("recovery:gateway-dispatch") === undefined &&
     sameTarget(hold.order.target, target) &&
@@ -108,7 +128,7 @@ function eligible(
     operator !== approver &&
     backup !== operator &&
     backup !== approver &&
-    grant(rules, approver, "Rollback", target, requestedAt) &&
+    grant(rules, approver, "Rollback", target, now) &&
     grant(rules, operator, "Rollback", target, now) &&
     grant(rules, backup, "Rollback", target, now) &&
     grantsFor(rules.policy, backup).some(
@@ -160,6 +180,7 @@ export const missedApproval = Effect.fn("incident.missedApproval")(function* (
     (inbox, notice) => {
       // Separate from the ordinary incident acknowledgement. New observations
       // and repeated reads leave the same held consent in one destination slot.
+      // The nomination, including its deadlines, is immutable for that slot.
       const { issuer, audience } = inbox.registration.rules.policy;
       const id = ApprovalReminder.fields.id.make(
         hash(

@@ -5,6 +5,7 @@ import { type Brand, Clock, Effect, Schema } from "effect";
 
 import { Policy, Principal } from "../../src/hosts/access.ts";
 import { hash } from "../../src/hosts/import-site.ts";
+import { Change, Environment, Generation } from "./environment.ts";
 import {
   Consent,
   GatewayDecision,
@@ -21,7 +22,8 @@ import {
 import { owner, storage } from "./incident-fixture.ts";
 import { setup } from "./incident-notice-fixture.ts";
 import { deliverIncidentNotice } from "./incident-notice.ts";
-import { agent, human } from "./signed-fixture.ts";
+import { JournalEntry, journalKey } from "./journal.ts";
+import { agent, human, runner } from "./signed-fixture.ts";
 
 export type ReminderContract<
   T extends Brand.Brand<"ApprovalReminderId"> = typeof ApprovalReminder.Type.id,
@@ -119,9 +121,44 @@ const trial = Effect.fnUntraced(function* (db: Database) {
     order: yield* Schema.encodeEffect(Schema.fromJsonString(Order))(hold.order),
     consent: yield* canonical(replacement),
     policyVersion,
-    stagedAt: now + 1000,
+    stagedAt: now + 2000,
   });
+  const { target } = hold.order;
+  const state = yield* Schema.decodeEffect(Environment.definition.state)({
+    ...target,
+    _tag: "executing",
+    staticScope: owner,
+    live: null,
+    requester: human,
+    verifier: primary,
+    approver: primary,
+    executor: runner,
+  });
+  const start = yield* Schema.encodeEffect(JournalEntry)({
+    input: Change.make({
+      ...target,
+      actor: Principal.make(runner),
+      generation: Generation.make(target.generation - 1),
+      allowed: true,
+      action: {
+        _tag: "Start",
+        fresh: true,
+        compatible: true,
+        requesterGranted: true,
+        approverGranted: true,
+      },
+    }),
+    receipt: {
+      operation: target.operation,
+      generation: target.generation,
+      result: "executing",
+    },
+    authority: hold.authority,
+  });
+  const startKey = journalKey("Start", target.operation);
   store.transactionSync(() => {
+    store.kv.put("state", state);
+    store.kv.put(startKey, start);
     store.kv.put("dispatch", true);
     store.kv.put(recoveryHoldKey, hold);
   });
@@ -162,6 +199,9 @@ const trial = Effect.fnUntraced(function* (db: Database) {
     staged,
     store,
     replacement,
+    state,
+    start,
+    startKey,
     request,
     report,
     submit,
@@ -178,7 +218,9 @@ test("one scoped reminder survives ordinary acknowledgement, repeated polls, new
       yield* refuse(() => staged);
       const ordinary = yield* incident({ action: "poll" });
       yield* incident({ action: "acknowledge", delivery: ordinary.delivery });
-      yield* clock.setTime(nomination.due);
+      yield* clock.setTime(staged.stagedAt - 1);
+      yield* refuse(() => staged);
+      yield* clock.setTime(staged.stagedAt);
       // A missed deadline by itself leaves the original nomination alone.
       const original = yield* canonical(nomination.primary);
       yield* refuse(() => ({ ...staged, consent: original }));
@@ -240,12 +282,13 @@ test("only the exact held order and eligible nominated human can receive an esca
       const { nomination, inbox } = staged;
       const { registration } = inbox;
       const { rules } = registration;
-      yield* clock.setTime(nomination.due);
+      yield* clock.setTime(staged.stagedAt);
       for (const other of [primary, human, agent])
         yield* refuse(() => staged, yield* request(other));
       for (const row of [
         undefined,
         { ...staged, order: staged.order + " " },
+        { ...staged, consent: "\ufeff" + staged.consent },
         { ...staged, consent: staged.consent + " " },
         { ...staged, policyVersion: "v2" },
         { ...staged, stagedAt: nomination.due - 1 },
@@ -278,23 +321,27 @@ test("only the exact held order and eligible nominated human can receive an esca
         ...staged,
         inbox: { ...inbox, registration: { ...registration, rules: next } },
       });
-      for (const withdrawn of [human, backup, rules.observer]) {
+      for (const withdrawn of [human, primary, backup, rules.observer]) {
         const revoked = changed({ ...rules, revoked: [withdrawn] });
         yield* refuse(() => revoked);
         yield* refuse(() => (db.inTransaction ? revoked : staged));
       }
       yield* refuse(() => (db.inTransaction ? undefined : staged));
       yield* refuse(() => changed({ ...rules, scope: "studio/shop/staging" }));
-      yield* refuse(() =>
-        changed({
-          ...rules,
-          expiries: rules.expiries.map((row) =>
-            row.principal === backup
-              ? { ...row, expires: nomination.due }
-              : row,
-          ),
-        }),
-      );
+      for (const [principal, expires] of [
+        [backup, staged.stagedAt],
+        [primary, nomination.due - 1],
+        [primary, nomination.due],
+        [primary, staged.stagedAt],
+      ] as const)
+        yield* refuse(() =>
+          changed({
+            ...rules,
+            expiries: rules.expiries.map((row) =>
+              row.principal === principal ? { ...row, expires } : row,
+            ),
+          }),
+        );
       // A Viewer assignment cannot borrow the same person's unrelated Admin role.
       const support = changed({
         ...rules,
@@ -336,16 +383,77 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
   Effect.runPromise(
     Effect.gen(function* () {
       using db = new Database();
-      const { staged, refuse, clock, store, replacement, poll } =
-        yield* trial(db);
+      const {
+        staged,
+        refuse,
+        clock,
+        store,
+        replacement,
+        poll,
+        state,
+        start,
+        startKey,
+      } = yield* trial(db);
       yield* clock.setTime(staged.stagedAt);
       const saved = yield* poll();
+      // Keep the stored hold and both consent requests consistent to isolate
+      // operator authority from the byte and journal checks.
+      const { nomination } = staged;
+      const { hold } = replacement;
+      const { operation, generation, plan } = hold.order.target;
+      for (const authority of [
+        { ...hold.authority, expires: nomination.until - 1 },
+        {
+          ...hold.authority,
+          delegation: {
+            id: "delegated",
+            delegator: human,
+            agent,
+            team,
+            operation,
+            generation,
+            plan,
+            expires: nomination.until,
+          },
+        },
+      ]) {
+        const revised = yield* Schema.decodeEffect(HoldRecord)({
+          ...hold,
+          authority,
+        });
+        const consent = yield* canonical({ ...replacement, hold: revised });
+        const primary = { ...nomination.primary, hold: revised };
+        store.transactionSync(() => store.kv.put(recoveryHoldKey, revised));
+        yield* refuse(() => ({
+          ...staged,
+          nomination: { ...nomination, primary },
+          consent,
+        }));
+      }
+      store.transactionSync(() => store.kv.put(recoveryHoldKey, hold));
       const decision = GatewayDecision.make({
         ...replacement,
         authority: replacement.hold.authority,
         recordedAt: staged.stagedAt,
       });
+      const before = store.writes();
       for (const [key, value] of [
+        ["state", undefined],
+        ["state", { ...state, generation: state.generation + 1 }],
+        ["state", { ...state, staticScope: "studio/other/production" }],
+        ["state", { ...state, operation: "other" }],
+        [startKey, undefined],
+        [startKey, { ...start, authority: undefined }],
+        [
+          startKey,
+          {
+            ...start,
+            receipt: { ...start.receipt, generation: state.generation + 1 },
+          },
+        ],
+        ["pending", replacement.hold.order.target],
+        ["recovery:gateway-dispatch", {}],
+        ["recovery:gateway-approval", null],
         ["appliedAt", staged.inbox.registration.appliedAt + 1],
         [
           "applied",
@@ -354,11 +462,18 @@ test("a decided or inconsistent recovery stops delivery without changing its jou
         ["dispatch", false],
         [recoveryHoldKey, { ...replacement.hold, recordedAt: staged.stagedAt }],
       ] as const) {
-        const previous = store.kv.get(key);
-        store.transactionSync(() => store.kv.put(key, value));
-        yield* refuse(() => staged);
-        store.transactionSync(() => store.kv.put(key, previous));
+        // The first read is sound. Only the transaction sees the inconsistency.
+        const source = {
+          ...store,
+          kv: {
+            ...store.kv,
+            get: (slot: string) =>
+              db.inTransaction && slot === key ? value : store.kv.get(slot),
+          },
+        };
+        expect((yield* Effect.flip(poll(undefined, source))).status).toBe(403);
       }
+      expect(store.writes()).toBe(before);
       expect(yield* poll()).toEqual(saved);
       // The decision wins between the initial read and delivery.
       const source = {

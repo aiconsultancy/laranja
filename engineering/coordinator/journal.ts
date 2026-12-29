@@ -111,8 +111,10 @@ export function journalKey(
   );
 }
 
+type ExecutionReader = { get(key: string): unknown };
+
 export function executionEntry(
-  kv: Pick<SyncKvStorage, "get">,
+  kv: ExecutionReader,
   target: typeof Target.Type,
 ) {
   const action = isRollback(target.plan) ? "Rollback" : "Start";
@@ -136,7 +138,7 @@ export function executionEntry(
   return undefined;
 }
 
-export function started(kv: SyncKvStorage, target: typeof Target.Type) {
+export function started(kv: ExecutionReader, target: typeof Target.Type) {
   return executionEntry(kv, target) !== undefined;
 }
 
