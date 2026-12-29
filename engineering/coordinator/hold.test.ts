@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect } from "effect";
 
+import { Generation } from "../../src/release/index.ts";
+import { Target } from "./delivery.ts";
 import { identities } from "./identity-fixture.ts";
 import { withRuntime } from "./runtime.ts";
 import {
@@ -14,7 +16,7 @@ import {
   scope,
 } from "./signed-fixture.ts";
 
-test.each(["pending", "observed"])(
+test.each(["pending", "healthy", "failed", "reserved", "approved"])(
   "the signed environment retains a write hold without the gateway (observation %s)",
   (phase) =>
     Effect.runPromise(
@@ -33,6 +35,24 @@ test.each(["pending", "observed"])(
                 rules,
                 configure,
               } = yield* access(host, keys);
+              const other = "user:backup";
+              yield* configure({
+                ...rules,
+                policy: {
+                  ...rules.policy,
+                  members: [
+                    ...rules.policy.members,
+                    { principal: other, team: "ops" },
+                  ],
+                },
+                expiries: [
+                  ...rules.expiries,
+                  {
+                    principal: other,
+                    expires: (yield* Clock.currentTimeMillis) + 600000,
+                  },
+                ],
+              });
               yield* approve;
               yield* accepted(runner, "Start", "executing");
               const live = { ...target, generation: 1 };
@@ -57,11 +77,11 @@ test.each(["pending", "observed"])(
               yield* stage(order);
               expect((yield* hold()).status).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(200);
-              if (phase === "observed") {
+              if (phase !== "pending") {
                 yield* put(scope + "/observation", {
                   target: live,
                   observer,
-                  healthy: true,
+                  healthy: phase !== "failed",
                   observedAt: yield* Clock.currentTimeMillis,
                 });
                 expect(
@@ -69,7 +89,7 @@ test.each(["pending", "observed"])(
                     .status,
                 ).toBe(200);
               }
-              for (const who of [agent, reviewer, observer, runner])
+              for (const who of [agent, reviewer, observer, runner, other])
                 expect((yield* hold(order, who)).status).toBe(403);
               expect(
                 (yield* hold({ ...order, operator: reviewer })).status,
@@ -83,6 +103,22 @@ test.each(["pending", "observed"])(
               ] as const) {
                 yield* stage(invalid);
                 expect((yield* hold(invalid)).status).toBe(code);
+              }
+              if (phase === "reserved" || phase === "approved") {
+                const successor = yield* access(
+                  host,
+                  keys,
+                  Generation.make(1),
+                  Target.fields.operation.make("successor"),
+                );
+                if (phase === "approved") yield* successor.approve;
+                else yield* successor.accepted(agent, "Request", "reserved");
+                const latest = yield* Effect.promise(() =>
+                  control.head(scope + "/rules"),
+                );
+                if (!latest)
+                  return yield* Effect.die("missing successor policy");
+                order.policyVersion = latest.version;
               }
               yield* stage(order);
               const first = yield* hold();
@@ -128,6 +164,8 @@ test.each(["pending", "observed"])(
               }
               for (const path of [
                 "/_environment",
+                "/_status",
+                "/_import-status",
                 "/_recovery",
                 "/_handover",
                 "/_handover-approval",
@@ -145,9 +183,21 @@ test.each(["pending", "observed"])(
                   )).status,
                 ).toBe(409);
               }
+              const serving = yield* post(
+                agent,
+                {},
+                scope,
+                undefined,
+                "/_serving",
+              );
+              expect(serving.status).toBe(200);
               expect(
-                (yield* post(agent, {}, scope, undefined, "/_serving")).status,
-              ).toBe(200);
+                yield* Effect.promise<unknown>(() => serving.json()),
+              ).toMatchObject({
+                generation: live.generation,
+                current: live.plan.release,
+                currentEvidence: live.plan.evidence,
+              });
             }),
           keys.jwks,
           undefined,

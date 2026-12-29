@@ -42,13 +42,19 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
   if (!scope || request.method !== "POST") return deny();
   const key = scope + "/recovery-hold";
   const staged = yield* controlRecord(bindings.CONTROL, key);
-  const bytes = yield* Effect.tryPromise({
-    try: () => request.text(),
+  const raw = yield* Effect.tryPromise({
+    try: () => request.arrayBuffer(),
     catch: () => deny(),
   });
-  if (bytes !== staged.text) return deny();
+  const expected = new TextEncoder().encode(staged.text);
+  const bytes = new Uint8Array(raw);
+  if (
+    bytes.length !== expected.length ||
+    !expected.every((byte, i) => bytes[i] === byte)
+  )
+    return deny();
   const order = yield* Schema.decodeEffect(Schema.fromJsonString(Order))(
-    bytes,
+    staged.text,
     strict,
   ).pipe(Effect.mapError(() => deny()));
   const { target, operator, policyVersion } = order;
@@ -83,11 +89,9 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
       !same(target, applied.value) ||
       state.value.staticScope !== scope ||
       state.value.generation !== target.generation ||
-      (inFlight(state.value)
-        ? !same(target, execution(state.value))
-        : state.value._tag !== "idle" ||
-          state.value.live !== target.plan.release ||
-          state.value.liveEvidence !== target.plan.evidence) ||
+      // A failure retains the older healthy release. An undispatched
+      // successor also leaves this applied target in place.
+      (inFlight(state.value) && !same(target, execution(state.value))) ||
       kv.get("dispatch") !== true ||
       kv.get("pending") !== undefined ||
       !started(kv, target)
@@ -138,7 +142,7 @@ export class TrustedHost extends Host {
     if (new URL(request.url).pathname !== "/_hold") return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
       Effect.runPromise(
-        stop(this, request).pipe(Effect.orElseSucceed(() => deny())),
+        stop(this, request).pipe(Effect.orElseSucceed((error) => error)),
       ),
     );
   }
