@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Schema, Struct } from "effect";
+import { Clock, Effect, Schema, Struct } from "effect";
 
 import { Policy } from "../src/hosts/access.ts";
 import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
@@ -227,6 +227,210 @@ const report = Effect.fnUntraced(function* (
     }),
   );
 });
+
+test.each([
+  ["decision", "preview-config/"],
+  ["decision", "settings-changes/"],
+  ["refresh", "preview-config/"],
+  ["refresh", "settings-changes/"],
+  ["cleanup", "preview-config/"],
+  ["cleanup", "settings-changes/"],
+] as const)(
+  "a restore during the final %s lookup of %s cannot replace operator history",
+  (action, prefix) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const writer = first.writer();
+      const pending = yield* restart(writer);
+      const archive = project.retained();
+      const before = project.history();
+      const { env, values } = project.storage;
+      const previous = new Map(values);
+      let armed = false;
+      let restored = false;
+      // Arm after the coordinator read or just as the decision starts.
+      const get = env.STORE.get.bind(env.STORE);
+      env.STORE.get = (key) =>
+        get(key).then((value) => {
+          armed = true;
+          return value;
+        });
+      const read = values.get.bind(values);
+      values.get = (key) => {
+        if (armed && !restored && key.startsWith(prefix)) {
+          restored = true;
+          project.restoreSnapshot(pending, null);
+        }
+        return read(key);
+      };
+      const recordIfCurrent: typeof writer.recordIfCurrent = (...args) => {
+        armed = true;
+        return writer.recordIfCurrent(...args);
+      };
+      const result =
+        action === "decision"
+          ? yield* Effect.result(
+              verifySettingsAcceptance(
+                { ...writer, recordIfCurrent },
+                request(),
+              ),
+            )
+          : action === "refresh"
+            ? yield* Effect.result(first.refresh(access))
+            : yield* Effect.result(first.cleanup);
+      expect(restored).toBe(true);
+      expect(result._tag).toBe("Failure");
+      expect(result).toMatchObject({ failure: { phase: "conflict" } });
+      expect(project.history()).toEqual(before);
+      expect(project.retained()).toBeNull();
+      expect(new Map(values)).toEqual(previous);
+      project.restoreSnapshot(pending, archive);
+      const receipt = yield* verifySettingsAcceptance(writer, request());
+      expect(receipt.head).toBe(pending.head);
+    }).pipe(Effect.runPromise),
+);
+
+test("restoring the archive during the move's custody lookup cannot commit the earlier observation", () =>
+  Effect.gen(function* () {
+    const storage = fixture();
+    const project = yield* openProject({
+      ...storage,
+      currentJournal(key) {
+        project.restoreSnapshot(initial, null);
+        return storage.currentJournal(key);
+      },
+    });
+    const initial = yield* restart(project);
+    const before = project.history();
+    const result = yield* Effect.result(project.next(yaml));
+    expect(result._tag).toBe("Failure");
+    expect(result).toMatchObject({ failure: { phase: "conflict" } });
+    expect(project.history()).toEqual(before);
+    expect(project.retained()).toBeNull();
+  }).pipe(Effect.runPromise));
+
+test.each(["advanced generation", "recreation", "different revision"])(
+  "cleanup preserves the live primary after an alternative changes (%s)",
+  (change) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const { env, values } = project.storage;
+      const { sync } = first;
+      const alternate =
+        change === "different revision"
+          ? yield* Schema.decodeEffect(SyncChange)({
+              ...sync,
+              change: {
+                ...sync.change,
+                candidates: sync.change.candidates.map((row, i) =>
+                  i === 1 ? { ...row, revision: "f".repeat(40) } : row,
+                ),
+              },
+            })
+          : sync;
+      yield* report(
+        env.STORE,
+        alternate,
+        first.incoming.review.sequence,
+        change === "advanced generation" ? 3 : 2,
+        change !== "different revision",
+      );
+      const fresh = yield* first.refresh(access);
+      const previous = new Map(values);
+      const before = project.history();
+      const refused = yield* Effect.flip(first.cleanup);
+      expect(project.history()).toEqual(before);
+      expect(values).toEqual(previous);
+      const receipt = yield* verifySettingsAcceptance(
+        fresh.writer(),
+        request(),
+      );
+      expect(receipt.head).toBe(first.incoming.head);
+      expect(refused).toMatchObject({ phase: "conflict" });
+    }).pipe(Effect.runPromise),
+);
+
+test.each(["cleanup", "refresh"])(
+  "session expiry during the journal read stops %s without changing the source",
+  (action) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const { env, values } = project.storage;
+      const before = project.history();
+      const previous = new Map(values);
+      const get = env.STORE.get.bind(env.STORE);
+      const source = yield* Clock.Clock;
+      let expired = false;
+      env.STORE.get = (key) =>
+        get(key).then((value) => {
+          expired = true;
+          return value;
+        });
+      const now = () =>
+        source.currentTimeMillisUnsafe() + (expired ? 7_200_000 : 0);
+      const clock: Clock.Clock = {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        sleep: (duration) => source.sleep(duration),
+        currentTimeMillis: Effect.sync(now),
+        currentTimeMillisUnsafe: now,
+      };
+      const failure =
+        action === "cleanup"
+          ? yield* Effect.flip(
+              first.cleanup.pipe(Effect.provideService(Clock.Clock, clock)),
+            )
+          : yield* Effect.flip(
+              first
+                .refresh(access)
+                .pipe(Effect.provideService(Clock.Clock, clock)),
+            );
+      expect(expired).toBe(true);
+      expect(failure).toMatchObject(
+        action === "cleanup" ? { status: 403 } : { phase: "conflict" },
+      );
+      expect(project.history()).toEqual(before);
+      expect(values).toEqual(previous);
+      const receipt = yield* verifySettingsAcceptance(
+        first.writer(),
+        request(),
+      );
+      expect(receipt.head).toBe(first.incoming.head);
+    }).pipe(Effect.runPromise),
+);
+
+test.each(["restore", "recreation"])(
+  "cleanup refuses a %s before the coordinator reply",
+  (change) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const pending = yield* restart(project);
+      const { env } = project.storage;
+      const before = project.history();
+      const put = env.STORE.put.bind(env.STORE);
+      let written = false;
+      env.STORE.put = (...args) =>
+        put(...args).then((response) => {
+          if (response) {
+            written = true;
+            if (change === "restore") project.restoreSnapshot(pending, null);
+            else first.changeCandidate(pending.head);
+          }
+          return response;
+        });
+      const result = yield* Effect.result(first.cleanup);
+      expect(written).toBe(true);
+      expect(result._tag).toBe("Failure");
+      expect(result).toMatchObject({ failure: { phase: "conflict" } });
+      expect(project.history()).toEqual(before);
+    }).pipe(Effect.runPromise),
+);
 
 test("converging source reports cannot restore custody or advance it through later writes", () =>
   Effect.gen(function* () {

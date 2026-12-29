@@ -417,8 +417,8 @@ const observeTree = Effect.fnUntraced(function* (
   );
   if (
     !project.owns() ||
-    project.ledger !== prior ||
-    (evidence && !evidence.journalMatches(evidence.comparison))
+    (evidence && !evidence.journalMatches(evidence.comparison)) ||
+    project.ledger !== prior
   )
     return yield* PlanError.make({ phase: "conflict" });
   commit(
@@ -556,6 +556,12 @@ const submitPatch = Effect.fnUntraced(function* (
       changeReviewDigest(originPolicy, bytes) === view.review
     );
   };
+  // Either store lookup can observe a concurrent restore. Compare the
+  // ledger identity last, before relying on any precomputed transition.
+  const currentReview = (
+    ledger: Project["ledger"],
+    view: typeof Comparison.Type,
+  ) => owns() && journalMatches(view) && project.ledger === ledger;
   const move = Effect.fnUntraced(function* (view: typeof Comparison.Type) {
     const { parents, previous, next, file } = git;
     if (
@@ -652,6 +658,19 @@ const submitPatch = Effect.fnUntraced(function* (
       sameSource(requested.source, live.source)
     );
   }
+  // This fixture can remove only the original alternative. Full cleanup
+  // also accepts its exact, already reported deletion.
+  function originalAlternative(view: typeof Comparison.Type) {
+    const original = approved.candidates[1]?.pin;
+    const other = view.candidates[1];
+    if (!original || !other) return false;
+    return samePin(other.pin, {
+      ...original,
+      generation: other.available
+        ? original.generation
+        : CandidatePin.fields.generation.make(original.generation + 1),
+    });
+  }
   const retire = (which: "all" | "alternative") =>
     Effect.gen(function* () {
       const ledger = project.ledger;
@@ -662,8 +681,19 @@ const submitPatch = Effect.fnUntraced(function* (
       const view = yield* coordinateSettingsChange(env.STORE, actor, {
         changeId: pin.changeId,
       });
+      const deleted = yield* Schema.decodeEffect(SyncChange)({
+        ...sync,
+        expected: view.sequence,
+        change: {
+          ...sync.change,
+          candidates: sync.change.candidates.map((c) =>
+            c.candidateId === pin.candidateId && which === "alternative"
+              ? c
+              : { ...c, available: false, generation: c.generation + 1 },
+          ),
+        },
+      });
       const now = yield* Clock.currentTimeMillis;
-      // Journal access alone does not permit a source update.
       if (
         !view.settings?.canReport ||
         actor.principal !== intake.author ||
@@ -671,32 +701,17 @@ const submitPatch = Effect.fnUntraced(function* (
       )
         return yield* Effect.fail(new Response(null, { status: 403 }));
       if (
-        !owns() ||
-        project.ledger !== ledger ||
-        !journalMatches(view) ||
-        !candidateMatches(view, pin)
+        !currentReview(ledger, view) ||
+        !candidateMatches(view, pin) ||
+        !originalAlternative(view)
       )
         return yield* PlanError.make({ phase: "conflict" });
-      // Removal can occur before the coordinator sees it.
-      if (which === "all" && live.available) changeCandidate(null);
-      const deleted = yield* Schema.decodeEffect(SyncChange)({
-        ...sync,
-        expected: view.sequence,
-        change: {
-          ...sync.change,
-          candidates: sync.change.candidates.map((c) =>
-            c.candidateId === pin.candidateId
-              ? { ...c, ...live }
-              : {
-                  ...c,
-                  available: false,
-                  generation: c.generation + 1,
-                },
-          ),
-        },
-      });
+      // Only a fully checked transition may delete the source. A lost
+      // report after removal requires independent source reconciliation.
+      if (which === "all") changeCandidate(null);
+      const reported = live;
       const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
-      if (!journalMatches(latest))
+      if (!currentReview(ledger, latest) || live !== reported)
         return yield* PlanError.make({ phase: "conflict" });
       expect(latest.candidates[0].available).toBe(which === "alternative");
       if (which === "all" || samePolicy(originPolicy, policy))
@@ -760,9 +775,9 @@ const submitPatch = Effect.fnUntraced(function* (
           next: Snapshot,
           archive: typeof GitSettingsArchive.Type,
         ) => {
+          if (!currentReview(project.ledger, view)) return false;
           const snapshot = load(project);
           if (
-            !owns() ||
             configKey(expected.policy, expected.source.scope) !== scopeKey ||
             !snapshot ||
             !sameSnapshot(expected, snapshot) ||
@@ -772,8 +787,7 @@ const submitPatch = Effect.fnUntraced(function* (
             !closesTip(expected, next, archive) ||
             !sameReview(review, view) ||
             !sameReview(expected.incoming.review, view) ||
-            !candidateMatches(view, expected.incoming.pin) ||
-            !journalMatches(view)
+            !candidateMatches(view, expected.incoming.pin)
           )
             return false;
           commit(project, next, archive);
@@ -799,9 +813,7 @@ const submitPatch = Effect.fnUntraced(function* (
     const snapshot = load(project);
     if (
       !actor.sessionActiveAt(now) ||
-      project.ledger !== prior ||
-      !owns() ||
-      !journalMatches(review) ||
+      !currentReview(prior, review) ||
       !snapshot?.incoming ||
       !sameObservation(snapshot.incoming, observed) ||
       !samePolicy(snapshot.policy, live) ||
@@ -886,7 +898,7 @@ const openProject = Effect.fnUntraced(function* (
   ) {
     const prior = project.ledger;
     const snapshot = load(project);
-    if (!project.owns() || !snapshot || !prior.tree)
+    if (!project.owns() || project.ledger !== prior || !snapshot || !prior.tree)
       return yield* PlanError.make({ phase: "conflict" });
     return yield* submitPatch(project, text, snapshot, scenario, "shared");
   });
