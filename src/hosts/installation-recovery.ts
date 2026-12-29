@@ -14,7 +14,7 @@ import { InstallationError } from "./installation.ts";
 import {
   RecoveryApproval,
   RecoveryPlan,
-  verifyRecovery,
+  verifiedRecoveryFiles,
 } from "./recovery-pair.ts";
 import {
   InstallationVerifier,
@@ -111,24 +111,16 @@ export const verifyInstallationRecovery = Effect.gen(function* () {
     )(approved),
   );
   const receipt = join(directory, "installation.json");
-  const files = [
-    receipt,
-    join(directory, approval + ".json"),
-    ...(["pilot", "coordinator"] as const).flatMap((profile) => {
-      const { fingerprint, moduleDigest, cliDigest } = plan[profile].manifest;
-      const root = join(directory, profile);
-      return [
-        join(root, fingerprint + ".json"),
-        join(root, moduleDigest + ".mjs"),
-        join(root, cliDigest + ".cli"),
-      ];
-    }),
-  ];
   const checkArchive = Effect.gen(function* () {
-    yield* verifyRecovery(directory, approval);
+    const canonical = yield* Effect.try({
+      try: () => realpathSync(directory) === directory,
+      catch: unavailable,
+    });
+    if (!canonical) return yield* unavailable();
+    const files = yield* verifiedRecoveryFiles(directory, approval);
     const held = yield* Effect.try({
       try: () =>
-        realpathSync(directory) === directory &&
+        heldFile(receipt) &&
         files.every(heldFile) &&
         read(receipt, expected.length)?.equals(expected),
       catch: unavailable,

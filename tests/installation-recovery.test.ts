@@ -6,10 +6,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 
 import { type Brand, Effect, Schema } from "effect";
 
@@ -78,10 +81,14 @@ const fixture = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
     installedSchema: schema,
     holders: ["updater"],
   };
-  const run = (authority: () => unknown = () => review, challenge = prove) =>
+  const run = (
+    authority: () => unknown = () => review,
+    challenge = prove,
+    path = directory,
+  ) =>
     verifyInstallationRecovery.pipe(
       Effect.provideService(InstallationRecovery, {
-        directory,
+        directory: path,
         current: authority,
       }),
       Effect.provideService(InstallationRoleVerifier, {
@@ -136,7 +143,8 @@ test("verify the approved first pair and receipt against a claimed installation 
 test("current approval, schema compatibility and updater custody are independent of stored bytes", () =>
   Effect.gen(function* () {
     using db = fresh();
-    const { run, review, approved, calls, inventory } = yield* fixture(db);
+    const { run, review, approved, calls, inventory, receipt } =
+      yield* fixture(db);
     const { updater, pin } = approved;
     for (const patch of [
       { compatible: false },
@@ -145,11 +153,11 @@ test("current approval, schema compatibility and updater custody are independent
       { holders: ["updater", "workload"] },
       { holders: ["provisioner"] },
       { approved: null },
+      { approved: { ...approved, schema: "invalid" } },
     ])
       yield* refuse(run(() => ({ ...review, ...patch })));
     for (const patch of [
       { approval: sha("stale") },
-      { schema: "invalid" },
       { updater: { ...updater, credential: inventory.workload.credential } },
       { updater: { ...updater, principal: inventory.builder.principal } },
       { pin: { ...pin, epoch: pin.epoch + 1 } },
@@ -173,27 +181,77 @@ test("current approval, schema compatibility and updater custody are independent
       ].map((field) => ({
         pin: { ...pin, release: { ...pin.release, ...field } },
       })),
-    ])
-      yield* refuse(
-        run(() => ({ ...review, approved: { ...approved, ...patch } })),
-      );
+    ]) {
+      // A matching receipt isolates the independent approval and live checks.
+      const mixed = yield* Schema.decodeUnknownEffect(
+        InstallationRecoveryReceipt,
+      )({
+        ...approved,
+        ...patch,
+      });
+      writeFileSync(receipt, yield* Schema.encodeEffect(codec)(mixed));
+      yield* refuse(run(() => ({ ...review, approved: mixed })));
+    }
     expect(calls).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("refuse a noncanonical or nonprivate directory before opening the plan or issuing challenges", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const { run, directory, calls, approved } = yield* fixture(db);
+    const plan = join(directory, approved.approval + ".json");
+    const parent = join(directory, "parent");
+    symlinkSync(dirname(directory), parent, "dir");
+    // Make a plan read visible on filesystems tracking access time.
+    utimesSync(plan, 1, 2);
+    const previous = statSync(plan).atimeMs;
+    for (const path of [
+      join(parent, basename(directory)),
+      directory + "/.",
+      relative(process.cwd(), directory),
+      join(directory, "absent"),
+      directory + "\0",
+    ])
+      yield* refuse(run(undefined, undefined, path));
+    chmodSync(directory, 0o750);
+    yield* refuse(run());
+    chmodSync(directory, 0o700);
+    expect(statSync(plan).atimeMs).toBe(previous);
+    expect(calls).toHaveLength(0);
+    yield* run();
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("restoring exact bytes cannot revive a receipt after the custody epoch advances", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const { run, review, approved, receipt, calls, coordinator, advanceEpoch } =
+      yield* fixture(db);
+    const { epoch } = yield* run();
+    calls.length = 0;
+    advanceEpoch();
+    const bytes = readFileSync(coordinator.workerPath);
+    rmSync(coordinator.workerPath);
+    writeFileSync(coordinator.workerPath, bytes, { mode: 0o600 });
+    yield* refuse(run());
+    expect(calls).toHaveLength(0);
+    const renewed = yield* Schema.decodeEffect(InstallationRecoveryReceipt)({
+      ...approved,
+      pin: { ...approved.pin, epoch: epoch + 1 },
+    });
+    writeFileSync(receipt, yield* Schema.encodeEffect(codec)(renewed));
+    expect((yield* run(() => ({ ...review, approved: renewed }))).epoch).toBe(
+      renewed.pin.epoch,
+    );
+    expect(calls).toHaveLength(4);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("changed or missing receipt, modules, CLIs, manifests or plan withhold the advisory", () =>
   Effect.gen(function* () {
     using db = fresh();
-    const { run, directory, receipt, pilot, coordinator, approved } =
+    const { run, directory, receipt, pilot, coordinator, approved, calls } =
       yield* fixture(db);
     const { approval } = approved;
-    chmodSync(join(directory, approval + ".json"), 0o600);
     const alias = join(directory, "workload-copy");
-    linkSync(pilot.workerPath, alias);
-    yield* refuse(run());
-    rmSync(alias);
-    chmodSync(receipt, 0o644);
-    yield* refuse(run());
-    chmodSync(receipt, 0o600);
     for (const path of [
       receipt,
       pilot.workerPath,
@@ -205,21 +263,32 @@ test("changed or missing receipt, modules, CLIs, manifests or plan withhold the 
       join(directory, approval + ".json"),
     ]) {
       const bytes = readFileSync(path);
+      const mode = statSync(path).mode & 0o777;
+      linkSync(path, alias);
+      yield* refuse(run());
+      rmSync(alias);
+      chmodSync(path, mode | 0o040);
+      yield* refuse(run());
+      chmodSync(path, mode | 0o200);
       writeFileSync(path, Buffer.concat([bytes, Buffer.from(" ")]));
       yield* refuse(run());
       writeFileSync(path, bytes);
+      chmodSync(path, mode);
     }
-    yield* run();
     rmSync(receipt);
     yield* refuse(run());
     writeFileSync(receipt, yield* Schema.encodeEffect(codec)(approved), {
       mode: 0o600,
     });
+    expect(calls).toHaveLength(0);
+    yield* run();
+    calls.length = 0;
     rmSync(coordinator.workerPath);
     expect(
       yield* verifyRecovery(directory, approval, "pilot-only"),
     ).toMatchObject({ pilotOnly: true });
     yield* refuse(run());
+    expect(calls).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 test("withdrawal or archive damage during signed role checks invalidates the run", () =>
@@ -253,12 +322,18 @@ test("withdrawal or archive damage during signed role checks invalidates the run
     expect(removed).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise));
 
-test.each(["gateway", "coordinator", "coordinator CLI", "revision"])(
+test.each([
+  "gateway",
+  "gateway CLI",
+  "coordinator",
+  "coordinator CLI",
+  "revision",
+])(
   "a valid full archive for another %s cannot cover the installed release",
   (change) =>
     Effect.gen(function* () {
       using db = fresh();
-      const { run, directory, receipt, pilot, approved, review } =
+      const { run, directory, receipt, pilot, approved, review, calls } =
         yield* fixture(db);
       const head =
         change === "revision"
@@ -269,6 +344,7 @@ test.each(["gateway", "coordinator", "coordinator CLI", "revision"])(
         ...(change === "gateway"
           ? { worker: Buffer.from("other gateway") }
           : {}),
+        ...(change === "gateway CLI" ? { cli: Buffer.alloc(64, 1) } : {}),
       });
       const coordinator = archive(directory, "coordinator", {
         head,
@@ -288,5 +364,6 @@ test.each(["gateway", "coordinator", "coordinator CLI", "revision"])(
       const mixed = { ...approved, ...other };
       writeFileSync(receipt, yield* Schema.encodeEffect(codec)(mixed));
       yield* refuse(run(() => ({ ...review, approved: mixed })));
+      expect(calls).toHaveLength(0);
     }).pipe(Effect.scoped, Effect.runPromise),
 );

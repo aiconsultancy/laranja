@@ -54,18 +54,20 @@ export const setup = Effect.fnUntraced(function* (
     now * 1000,
   );
   const release = { ...expected.release, ...artifacts };
+  let changes = 0;
+  const epoch = () => instance.epoch() + changes;
   const current = () => ({
     ...expected,
     release,
     platform,
-    epoch: instance.epoch(),
+    epoch: epoch(),
   });
   const pin = current();
   const probe: typeof InstallationVerifier.Service.probe = (_, probeId) =>
     Effect.map(Clock.currentTimeMillis, (time) => ({
       ...measurement,
       probeId,
-      epoch: instance.epoch(),
+      epoch: epoch(),
       startedAt: time,
       finishedAt: time,
       serving: release,
@@ -141,7 +143,7 @@ export const setup = Effect.fnUntraced(function* (
               exp: now + 30,
               role,
               probeId: id,
-              pin,
+              pin: current(),
               access: inventory[role],
               ...patch,
             }),
@@ -159,6 +161,7 @@ export const setup = Effect.fnUntraced(function* (
   const roleVerifier = InstallationRoleVerifier.of({
     current: () => ({
       ...inventory,
+      pin: current(),
       greatestSecond: readReady(db).control.invitation?.greatestSecond,
     }),
     fetchKeys,
@@ -182,6 +185,9 @@ export const setup = Effect.fnUntraced(function* (
       Effect.provideService(Clock.Clock, source),
     );
   return {
+    advanceEpoch: () => {
+      changes++;
+    },
     visitor,
     verifier,
     roleVerifier,

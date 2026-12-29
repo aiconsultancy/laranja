@@ -87,12 +87,14 @@ test("records both exact archived pairs and independently verifies the approved 
         "JWKS",
       );
       const restored = yield* verifyRecovery(root, approval);
-      expect(restored.approval).toBe(approval);
-      expect(restored.pilot).toEqual({
-        ...plan.pilot,
-        manifestPath: pilot.manifestPath,
-        workerPath: pilot.workerPath,
-        cliPath: pilot.cliPath,
+      expect(restored).toEqual({
+        approval,
+        pilot: {
+          ...plan.pilot,
+          manifestPath: pilot.manifestPath,
+          workerPath: pilot.workerPath,
+          cliPath: pilot.cliPath,
+        },
       });
       expect(readFileSync(restored.pilot.workerPath).equals(pilot.worker)).toBe(
         true,
