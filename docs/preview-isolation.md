@@ -10,6 +10,8 @@ Seed the same path in two independent stores with different bytes. Register SHA-
 
 ## Compare the observations
 
+Retain the complete registration with the authenticated trace. Compare every field, including the registered aliases outside the current read trial.
+
 A trusted observer independently authenticates the trace against the operator’s registration. Check the applicable client or control grant at each request. For every Worker request, verify the token signature, issuer, audience, freshness, preview execution and exact Worker subject. Verify the destination from the serving backend and store. A response echoing the expected fields is insufficient. Supply random non-secret actor references and digests only. Never submit credentials or record bodies.
 
 1. With one authorised client session, GET the seed through each candidate’s moving Preview URL and current Deployment URL. Independently read each private API as the authorised service control. Check one row at the path and count rows matching the PUT digest across the entire store. Begin with zero matches in both stores.
@@ -21,6 +23,6 @@ Use a common trusted clock in Unix milliseconds. The audit must enclose all requ
 
 ## Limits and recovery
 
-The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The test uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. Denial at other backends, alternate and older URLs, namespace isolation and provider cleanup need separate evidence.
+The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The test uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. Writes from B and denial at other backends, alternate and older URLs, namespace isolation and provider cleanup need separate evidence.
 
-After a refusal or interruption, stop the trial and reconcile outstanding effects. Follow the [revocation recovery steps](cloud-preview.md#recover-and-verify) if access is uncertain. Before retrying or starting the separate revocation rehearsal, drain writes, independently restore and verify both seeds or use fresh stores, and register a new run. Never use this result as an access or lifecycle decision.
+After a refusal or interruption, stop the trial and reconcile outstanding effects. An identity or evidence mismatch can indicate a write to the wrong store. If either candidate is affected, contain its private API and every Preview, Deployment and alternate URL. Apply the [revocation recovery steps](cloud-preview.md#recover-and-verify) to each affected candidate and verify denial with an independent healthy control before retrying. Before retrying or starting the separate revocation rehearsal, drain writes, independently restore and verify both seeds or use fresh stores, and register a new run. Never use this result as an access or lifecycle decision.

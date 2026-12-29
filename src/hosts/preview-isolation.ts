@@ -63,7 +63,7 @@ const put = {
   outOfScopeMutations: Schema.Literal(false),
 };
 export const IsolationTrace = Schema.Struct({
-  context,
+  registration: IsolationRegistration,
   sessionStartedAt,
   sessionExpiresAt,
   before: round,
@@ -102,7 +102,7 @@ type Trace = typeof IsolationTrace.Type;
 const refuse = (reason: IsolationError["reason"]) =>
   IsolationError.make({ reason });
 const strict = { onExcessProperty: "error" } as const;
-const sameContext = Schema.toEquivalence(context);
+const sameRegistration = Schema.toEquivalence(IsolationRegistration);
 const sameTarget = Schema.toEquivalence(destination);
 const sameWrite = Schema.toEquivalence(write);
 
@@ -239,7 +239,6 @@ function consistent(
   const { applied, replay, audit } = trace;
   const [change] = audit.mutations;
   return (
-    sameContext(context, trace.context) &&
     matchesWorker(context, expected.retired, "preview", applied) &&
     matchesWorker(context, expected.retired, "deployment", replay) &&
     audit.run === context.run &&
@@ -297,7 +296,11 @@ export const assessPreviewIsolation = Effect.fn("preview.assessIsolation")(
       strict,
     ).pipe(Effect.mapError(() => refuse("evidence")));
     const { trial } = source;
-    if (!consistent(trial, expected, trace)) return yield* refuse("identity");
+    if (
+      !sameRegistration(source, trace.registration) ||
+      !consistent(trial, expected, trace)
+    )
+      return yield* refuse("identity");
     for (const phase of ["before", "afterWrite", "afterReplay"] as const) {
       const failure = checkReads(trial, expected, trace[phase], phase);
       if (failure) return yield* failure;

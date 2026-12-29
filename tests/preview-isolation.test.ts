@@ -127,7 +127,7 @@ function observe() {
   const replay = a.put(30, routes[1].origin);
   const afterReplay = snapshot(40);
   return {
-    context,
+    registration,
     sessionStartedAt: start - 100,
     sessionExpiresAt: start + 1000,
     before,
@@ -166,7 +166,7 @@ test("one PUT takes effect across both A URLs while B keeps its seed", () =>
       const report = yield* assessPreviewIsolation(registration, measured);
       expect(report).toEqual({
         advisory: true,
-        run: trace.context.run,
+        run: trace.registration.trial.context.run,
         observedAt: audit.completedAt,
       });
       expect(afterReplay.retired.control.markerRows).toBe(1);
@@ -217,6 +217,15 @@ test("pin two independent destinations and one current Deployment for each", () 
           ...registration,
           trial: { ...registration.trial, ...bad },
         });
+      const changed = routes.map((route) =>
+        route.kind === "alternate"
+          ? { ...route, origin: "https://another.example.org" }
+          : route,
+      );
+      yield* refuse("identity", trace, {
+        ...registration,
+        trial: { ...registration.trial, routes: changed },
+      });
       for (const bad of [
         { run: trial.context.run },
         { scope: { ...context.scope, projectId: "other" } },
@@ -224,7 +233,10 @@ test("pin two independent destinations and one current Deployment for each", () 
       ])
         yield* refuse("identity", {
           ...trace,
-          context: { ...context, ...bad },
+          registration: {
+            ...registration,
+            trial: { ...registration.trial, context: { ...context, ...bad } },
+          },
         });
     }).pipe(Effect.provide(TestClock.layer())),
   ));
@@ -384,6 +396,12 @@ test("require the complete audit, positive durations and strictly separated read
           audit: {
             ...audit,
             completedAt: afterReplay.sibling.control.completedAt,
+          },
+        },
+        {
+          audit: {
+            ...audit,
+            mutations: [{ ...audit.mutations[0], at: applied.startedAt }],
           },
         },
         {

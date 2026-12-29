@@ -49,7 +49,7 @@ The cache persists until the operator removes it. Stop builds before cache maint
 
 ## Check two active private previews offline
 
-Run the [isolation rehearsal](preview-isolation.md) before the separate revocation trial. It compares seeded reads and an idempotent write across both candidates’ current Preview and Deployment URLs.
+Run the [isolation rehearsal](preview-isolation.md) before the separate revocation trial. It compares seeded reads on both candidates and an idempotent write through A’s current Preview and Deployment URLs.
 
 ## Rehearse private preview revocation offline
 
