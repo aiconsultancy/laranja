@@ -271,7 +271,9 @@ function serial({ start, created, finish }: Header, tests: Test[]) {
     previous = test.end;
     // Carry any excess forward so measurement drift cannot accumulate.
     occupied = (occupied > test.start ? occupied : test.start) + test.duration;
-    if (occupied > test.end + driftTicks || occupied > finish) return false;
+    // The recorded end must fit the run. Only the independent elapsed
+    // estimate can cross that boundary by the same drift allowance.
+    if (occupied > test.end + driftTicks) return false;
   }
   return true;
 }

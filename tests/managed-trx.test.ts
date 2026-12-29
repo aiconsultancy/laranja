@@ -440,3 +440,71 @@ test("VSTest may collect results while the run is active and enumerate each sect
       expect(hash(bytes)).toBe(yield* checkTRX(bytes, 0, 1200));
     }
   }).pipe(Effect.runPromise));
+
+test("the final TRX test retains the same drift allowance at run finish", () =>
+  Effect.gen(function* () {
+    const xml = pass
+      .toString()
+      .replaceAll("39.1404980", "39.0005380")
+      .replace("39.1439720", "39.0006540");
+    // The 106 us interval ends 10 us before finish. Its elapsed timer
+    // can still report 50 or 100 us more than the timestamp difference.
+    for (const elapsed of ["00.0001560", "00.0002060"]) {
+      const report = encode(xml.replace("00.0001050", elapsed));
+      expect(hash(report)).toBe(yield* checkTRX(report, 0, 1200));
+    }
+    for (const changed of [
+      xml.replace("00.0001050", "00.0002061"),
+      xml.replace("39.0006540", "39.0006439"),
+    ])
+      expect(
+        (yield* checkTRX(encode(changed), 0, 1200).pipe(Effect.flip)).phase,
+      ).toBe("evidence");
+  }).pipe(Effect.runPromise));
+
+// Expand one real passing result, definition and entry together. Keep
+// each duration below a millisecond and independently identify every case.
+function passing(count: number) {
+  const lines = pass.toString().split("\n");
+  const repeat = (from: number, until: number) =>
+    Array.from({ length: count }, (_, i) => {
+      const prefix = i.toString(16).padStart(6, "0");
+      const tick = (ms: number) => "39." + String(ms).padStart(3, "0") + "0000";
+      return lines
+        .slice(from, until)
+        .join("\n")
+        .replaceAll("8cdc7bc0", "ab" + prefix)
+        .replaceAll("8e0eeebb", "cd" + prefix)
+        .replaceAll("One", "Case" + i)
+        .replace("38.9890610", tick(i))
+        .replace("38.9915990", tick(i + 1))
+        .replace("00.0025710", "00.0010000");
+    });
+  return encode(
+    [
+      ...lines.slice(0, 7),
+      ...repeat(7, 8),
+      ...lines.slice(9, 11),
+      ...repeat(11, 15),
+      ...lines.slice(19, 21),
+      ...repeat(21, 22),
+      ...lines.slice(23),
+    ]
+      .join("\n")
+      .replaceAll('="2"', '="' + count + '"')
+      .replace("2 of 2", count + " of " + count),
+  );
+}
+
+test("TRX accepts one through 128 tests and refuses 129 even below the byte limit", () =>
+  Effect.gen(function* () {
+    for (const n of [1, 128]) {
+      const report = passing(n);
+      expect(hash(report)).toBe(yield* checkTRX(report, 0, 1200));
+    }
+    const extra = passing(129);
+    expect(extra.length).toBeLessThan(262144);
+    expect((yield* checkTRX(extra, 0, 1200).pipe(Effect.flip)).phase).toBe(
+      "evidence",
+    );
+  }).pipe(Effect.runPromise));
