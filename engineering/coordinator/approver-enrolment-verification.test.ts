@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Layer, Option } from "effect";
+import { Clock, Effect, Layer, Option, Schema } from "effect";
 
+import { Policy } from "../../src/hosts/access.ts";
 import { fresh } from "../../tests/provision-installation-fixture.ts";
 import { handoff } from "../../tests/provision-owner-fixture.ts";
 import { setup } from "./approver-enrolment-fixture.ts";
@@ -155,3 +156,113 @@ test("span timing cannot access a clock member outside the durable stop", () =>
       expect(receipt.action).toBe("EnrolApprover");
     }).pipe(Effect.scoped),
   ));
+
+test("tracked Access attests exactly its two millisecond reads on signed acceptance and refusal", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { registration, host, now, clock, confirm, signIn } =
+        yield* setup(db);
+      const policy = yield* Schema.decodeEffect(Policy)(
+        registration.rules.policy,
+      );
+      const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
+        policy,
+      );
+      const unexpected = (): never => {
+        throw new Error("unexpected wall read");
+      };
+      for (const claims of [{}, { exp: now + 5 }, { nbf: now + 7 }]) {
+        const input = confirm(yield* signIn(claims));
+        let reads = 0;
+        const pairs: number[][] = [];
+        const decision = yield* host
+          .verify(raw, input, (before, after) => {
+            pairs.push([before, after]);
+          })
+          .pipe(
+            Effect.withTracerTiming(false),
+            Effect.provideService(Clock.Clock, {
+              currentTimeMillis: Effect.sync(() => (now + 5 + reads++) * 1000),
+              currentTimeMillisUnsafe: unexpected,
+              currentTimeNanos: Effect.sync(unexpected),
+              currentTimeNanosUnsafe: unexpected,
+              monotonicTimeNanos: clock.monotonicTimeNanos,
+              monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+              sleep: (duration) => clock.sleep(duration),
+            }),
+            Effect.result,
+          );
+        expect(decision._tag).toBe(
+          "exp" in claims || "nbf" in claims ? "Failure" : "Success",
+        );
+        expect(reads).toBe(2);
+        expect(pairs).toEqual([[(now + 5) * 1000, (now + 6) * 1000]]);
+      }
+    }).pipe(Effect.scoped),
+  ));
+
+const extraReads: Record<string, Effect.Effect<unknown>> = {
+  currentTimeMillisUnsafe: Clock.clockWith((clock) =>
+    Effect.sync(() => clock.currentTimeMillisUnsafe()),
+  ),
+  currentTimeNanosUnsafe: Clock.clockWith((clock) =>
+    Effect.sync(() => clock.currentTimeNanosUnsafe()),
+  ),
+  currentTimeNanos: Clock.currentTimeNanos,
+  currentTimeMillis: Clock.currentTimeMillis,
+};
+
+for (const [name, read] of Object.entries(extraReads))
+  test(
+    "an unattested wall read cannot conceal expiry on rollback (" + name + ")",
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          using db = fresh();
+          const fixture = yield* setup(db);
+          const { now, host, clock, confirm, visitor } = fixture;
+          let expired = false;
+          let refused = false;
+          const samples: number[] = [];
+          const millis = () => {
+            const value = (now + (expired ? 95 : 5)) * 1000;
+            samples.push(value);
+            return value;
+          };
+          const nanos = () => BigInt(millis()) * 1_000_000n;
+          const source: Clock.Clock = {
+            currentTimeMillis: Effect.sync(millis),
+            currentTimeMillisUnsafe: millis,
+            currentTimeNanos: Effect.sync(nanos),
+            currentTimeNanosUnsafe: nanos,
+            monotonicTimeNanos: clock.monotonicTimeNanos,
+            monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+            sleep: (duration) => clock.sleep(duration),
+          };
+          // A forwarding adapter swallows the clock refusal and returns
+          // the valid actor. Only the operator can keep admission closed.
+          const afterAttestation = Effect.gen(function* () {
+            expired = true;
+            refused = (yield* Effect.exit(read))._tag === "Failure";
+            expired = false;
+          });
+          const attempt = enrolApprover(
+            {
+              ...host,
+              verify: (...args) =>
+                host.verify(...args).pipe(Effect.tap(() => afterAttestation)),
+            },
+            confirm(),
+          ).pipe(
+            Effect.provideContext(visitor),
+            Effect.provideService(Clock.Clock, source),
+            Effect.withTracerTiming(true),
+          );
+          expect((yield* Effect.flip(attempt)).status).toBe(503);
+          expect(refused).toBe(true);
+          expect(samples).toEqual([(now + 5) * 1000, (now + 5) * 1000]);
+          yield* stopped(db, fixture);
+        }).pipe(Effect.scoped),
+      ),
+  );

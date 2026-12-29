@@ -476,3 +476,24 @@ test.each([
       }).pipe(Effect.scoped),
     ),
 );
+
+test("a guard retained past the synchronous writer refuses without changing a committed decision", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      using db = fresh();
+      const { host, run, recorded } = yield* setup(db);
+      let retainedGuard: () => boolean = () => {
+        throw new Error("writer was not called");
+      };
+      const receipt = yield* run(undefined, {
+        insertIfCurrent(expected, proposed, guard) {
+          retainedGuard = guard;
+          return host.insertIfCurrent(expected, proposed, guard);
+        },
+      });
+      const before = readReady(db);
+      expect(retainedGuard()).toBe(false);
+      expect(readReady(db)).toEqual(before);
+      expect(recorded(db)).toEqual(receipt);
+    }).pipe(Effect.scoped),
+  ));

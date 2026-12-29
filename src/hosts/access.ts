@@ -178,6 +178,8 @@ export const verifier = (
     const sampled =
       time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
     // Attest both samples in memory, including on a verified refusal.
+    // Enrolment permits exactly these two effectful millisecond reads
+    // for a signed decision. Extra wall reads stop its operator.
     // Only the operator can persist them after verification returns.
     const verifiedTimes = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;

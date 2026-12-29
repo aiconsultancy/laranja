@@ -110,7 +110,8 @@ type Advance = Parameters<typeof observeInvitationTime>[0];
 // with the independently retained claim must leave dispatch durably
 // stopped, including under the write lock. Acquire the write
 // transaction before comparing them and the empty slot. Run guard once,
-// immediately before synchronous insertion.
+// immediately before synchronous insertion. Never retain the guard beyond
+// insertIfCurrent. A late call returns false and cannot reopen the journal.
 // Commit together with dispatch readiness. False means definitely not
 // inserted. Throw on uncertainty. Only read back from an admitted, ready
 // installation with the same retained claim and intact clock.
@@ -241,31 +242,38 @@ const verifyAccess = Effect.fnUntraced(function* (
   const fault = () => {
     faulted = true;
   };
-  const clock: Clock.Clock = {
-    currentTimeNanos: source.currentTimeNanos,
-    currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+  // Access can attest only its two effectful millisecond reads. Refuse
+  // every other wall read before it can observe an unretained expiry.
+  // Span timing stays disabled throughout enrolment.
+  let open = true;
+  let reading = false;
+  const unexpected = (): never => {
+    fault();
+    throw unavailable();
+  };
+  const verificationClock = {
+    currentTimeNanos: Effect.sync(unexpected),
+    currentTimeNanosUnsafe: unexpected,
+    currentTimeMillisUnsafe: unexpected,
     monotonicTimeNanos: source.monotonicTimeNanos,
     monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
     sleep: (duration) => source.sleep(duration),
-    // Dispatch samples are retained separately. Only the verifier uses
-    // recoveryClock. Reject raw wall values before its offset arithmetic.
-    currentTimeMillisUnsafe: () => {
-      try {
-        return milliseconds(source.currentTimeMillisUnsafe());
-      } catch (error) {
-        fault();
-        throw error;
-      }
-    },
-    currentTimeMillis: Effect.map(source.currentTimeMillis, (sample) => {
-      samples.push(milliseconds(sample));
-      return sample;
-    }).pipe(Effect.onError(() => Effect.sync(fault))),
-  };
-  const tracked = recoveryClock(clock, 0);
+    currentTimeMillis: Effect.suspend(() => {
+      if (!open || reading || samples.length >= 2) return unexpected();
+      reading = true;
+      return source.currentTimeMillis;
+    }).pipe(
+      Effect.map((sample) => {
+        samples.push(milliseconds(sample));
+        reading = false;
+        return sample;
+      }),
+      Effect.onError(() => Effect.sync(fault)),
+    ),
+  } satisfies Clock.Clock;
+  const tracked = recoveryClock(verificationClock, 0);
   const deadline = deadlines(source);
   const verification = deadline(10_000_000_000n);
-  let open = true;
   let verified = false;
   // The verifier may finish after a timeout. Its callback can attest
   // only this in-memory pair and never has access to the journal.
@@ -297,6 +305,7 @@ const verifyAccess = Effect.fnUntraced(function* (
   // A successful verification or a second sample requires the exact pair.
   if (
     faulted ||
+    reading ||
     verification.expired() ||
     (Result.isFailure(auth) && auth.failure.status !== 403)
   )
@@ -316,6 +325,12 @@ const verifyAccess = Effect.fnUntraced(function* (
   }
   session.commit();
   if (Result.isFailure(auth)) return yield* Effect.fail(auth.failure);
+  // Only dispatch may sample synchronously, inside its journal guard.
+  const clock: Clock.Clock = {
+    ...verificationClock,
+    currentTimeMillisUnsafe: () =>
+      milliseconds(source.currentTimeMillisUnsafe()),
+  };
   return { actor: auth.success, tracked: { ...tracked, clock, deadline } };
 });
 
