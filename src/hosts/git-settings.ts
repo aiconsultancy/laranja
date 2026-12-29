@@ -46,13 +46,13 @@ const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 interface Host {
   readonly current: () => unknown;
-  // Read the latest decision independently from the authenticated archive.
+  // Read the authenticated tip and history independently of the snapshot.
   readonly retained: () => unknown;
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
   // Fence ownership, refs and journal. Compare snapshot, archive, observation
-  // and current policy/view atomically. Archive acceptance in the same commit.
+  // and current policy/view atomically. Archive either outcome in the same commit.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,

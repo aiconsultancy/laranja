@@ -2,8 +2,10 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
+import { GitSettingsArchive } from "../src/hosts/git-settings-record.ts";
 import {
   acceptedSettings,
+  proposeSettings,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { SyncChange } from "../src/hosts/hosted-change.ts";
@@ -11,6 +13,7 @@ import { configKey, projectConfig } from "../src/hosts/project-config.ts";
 import {
   access,
   gitMove,
+  loseReply,
   openProject,
   request,
   restart,
@@ -65,7 +68,7 @@ test("one fenced project accepts two reviews then recovers forward after rejecti
       expect((yield* restart(original)).rejected).toEqual([
         stale.incoming.head,
       ]);
-      expect(original.retained()).toEqual(latest);
+      expect(original.retained()?.accepted).toEqual(latest);
       expect(
         (yield* Effect.flip(acceptedSettings(original, actor))).phase,
       ).toBe("conflict");
@@ -86,7 +89,7 @@ test("one fenced project accepts two reviews then recovers forward after rejecti
         restored.head,
       ]);
       expect(saved.rejected).toEqual([stale.incoming.head]);
-      expect(saved.accepted).toEqual(original.retained());
+      expect(original.retained()?.accepted).toEqual(saved.accepted);
       expect(saved.accepted).toEqual(restored);
       const effective = (yield* acceptedSettings(original, actor)).effective;
       expect(Number(effective.revision)).toBe(3);
@@ -364,5 +367,102 @@ test("cleanup refuses a recreated candidate even at the original commit", () =>
         return yield* Effect.die("Expected a candidate conflict");
       expect(refused.phase).toBe("conflict");
       expect(project.storage.values).toEqual(before);
+    }),
+  ));
+
+test("restoring a pending move or losing a rejection cannot reopen a closed settings decision", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { project, accepted } = yield* reviewed();
+      const text = yaml.replace("expected: 0", "expected: 1");
+      const second = yield* project.next(
+        text.replace("warningHours: 4", "warningHours: 8"),
+      );
+      const actor = request(second.authorToken);
+      const writer = second.writer();
+      const pending = yield* restart(writer);
+      yield* second.locks({ ...state.locked, warningHours: true });
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(loseReply(writer), actor)))
+          .phase,
+      ).toBe("store");
+      yield* second.locks(state.locked);
+      const closed = yield* restart(writer);
+      expect(closed.rejected).toEqual([second.incoming.head]);
+      expect(closed.accepted).toEqual(accepted);
+      for (const restored of [pending, { ...closed, rejected: [] }]) {
+        project.restoreSnapshot(restored);
+        expect(
+          (yield* Effect.flip(verifySettingsAcceptance(writer, actor))).phase,
+        ).toBe("store");
+        expect(
+          (yield* Effect.flip(acceptedSettings(writer, actor))).phase,
+        ).toBe("store");
+        expect(
+          (yield* Effect.flip(proposeSettings(writer, actor, text))).phase,
+        ).toBe("store");
+        expect(yield* restart(writer)).toEqual(restored);
+        const before = new Map(project.storage.values);
+        const blocked = yield* Effect.flip(project.next(text));
+        if (!("phase" in blocked))
+          return yield* Effect.die("Expected a closed project");
+        expect(blocked.phase).toBe("conflict");
+        expect(project.storage.values).toEqual(before);
+      }
+      project.restoreSnapshot(closed);
+      const repair = yield* project.next(text);
+      const fixed = yield* verifySettingsAcceptance(repair.writer(), actor);
+      expect(fixed.proposal.afterRejection).toBe(second.incoming.head);
+      expect((yield* acceptedSettings(writer, actor)).head).toBe(fixed.head);
+      const latest = yield* restart(writer);
+      expect(latest.rejected).toEqual(closed.rejected);
+      project.restoreSnapshot({ ...latest, rejected: [] });
+      expect((yield* Effect.flip(acceptedSettings(writer, actor))).phase).toBe(
+        "store",
+      );
+    }),
+  ));
+
+test("the archive is scoped to the Access application, project and latest protected tip", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const { project, accepted, original } = yield* reviewed();
+      const saved = original.retained();
+      if (!saved) return yield* Effect.die("Missing settings archive");
+      const codec = Schema.fromJsonString(GitSettingsArchive);
+      const restored = yield* Schema.decodeEffect(codec)(
+        yield* Schema.encodeEffect(codec)(saved),
+      );
+      const { source } = restored;
+      const scope = { ...source.scope, projectId: "other" };
+      for (const archive of [
+        accepted,
+        { ...restored, version: 2 },
+        { ...restored, issuer: "https://other.cloudflareaccess.com" },
+        { ...restored, audience: "f".repeat(64) },
+        { ...restored, source: { ...source, scope } },
+        { ...restored, source: { ...source, ref: "refs/heads/other" } },
+        { ...restored, refGeneration: 2 },
+      ]) {
+        const reader = { ...original, retained: () => archive };
+        expect(
+          (yield* Effect.flip(acceptedSettings(reader, request()))).phase,
+        ).toBe("store");
+      }
+      const reader = { ...original, retained: () => restored };
+      expect((yield* acceptedSettings(reader, request())).head).toBe(
+        accepted.head,
+      );
+      const text = yaml.replace("expected: 0", "expected: 1") + "\n";
+      const move = yield* project.next(text);
+      const latest = move.writer();
+      expect(latest.retained()?.accepted).toEqual(accepted);
+      expect(latest.retained()?.settled).toEqual(restored.settled);
+      expect(
+        (yield* Effect.flip(proposeSettings(reader, request(), text))).phase,
+      ).toBe("store");
+      expect((yield* proposeSettings(latest, request(), text)).base).toBe(
+        move.incoming.head,
+      );
     }),
   ));

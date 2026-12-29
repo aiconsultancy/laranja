@@ -27,6 +27,7 @@ import {
   initialized,
   request,
   restart,
+  retain,
   reviewed,
   signed,
   submitted,
@@ -69,7 +70,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       })).writer({ ...undecidable, incoming });
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(backfill, actor))).phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect((yield* restart(backfill)).accepted).toEqual(accepted);
       for (const history of [undecidable, saved]) {
         const rewind = yield* observeSettingsMove(
@@ -82,7 +83,8 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
           settled: rewind.settled,
           rejected: rewind.rejected,
         };
-        const read = host(yield* restart(host(restored, retained)), retained);
+        const closed = retain(rewind);
+        const read = host(yield* restart(host(restored, closed)), closed);
         expect((yield* Effect.flip(acceptedSettings(read, actor))).phase).toBe(
           "conflict",
         );
@@ -101,7 +103,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
           restored,
           "repeat-tip",
           undefined,
-          { retained },
+          { retained: closed },
         );
         expect(repeat.incoming.head).toBe(incoming.head);
         expect(repeat.incoming.proposal).toEqual(patch);
@@ -129,7 +131,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
         ).toBe("conflict");
         // In a separate trial a reviewed replacement child does restore reads.
         const child = yield* submitted(text, restored, "normal", undefined, {
-          retained,
+          retained: closed,
         });
         const pending = child.writer(
           yield* observeSettingsMove(
@@ -206,7 +208,14 @@ test("a restored observation and receipt must follow the actual settled parent",
       const first = yield* submitted();
       const previous = { ...firstMove, settled: [firstMove.head] };
       const text = yaml + "\n";
-      const second = yield* submitted(text, previous, "normal", first.tree);
+      const archive = { retained: retain(previous) };
+      const second = yield* submitted(
+        text,
+        previous,
+        "normal",
+        first.tree,
+        archive,
+      );
       const next = {
         ...previous,
         refGeneration: 2,
@@ -219,7 +228,7 @@ test("a restored observation and receipt must follow the actual settled parent",
       expect(
         (yield* Effect.flip(verifySettingsAcceptance(blocked, request())))
           .phase,
-      ).toBe("conflict");
+      ).toBe("store");
       expect(blocked.current()).toEqual(bad);
       expect(
         (yield* Effect.flip(proposeSettings(blocked, request(), text))).phase,
@@ -229,6 +238,7 @@ test("a restored observation and receipt must follow the actual settled parent",
         previous,
         "normal",
         first.tree,
+        archive,
       )).writer(next);
       yield* verifySettingsAcceptance(valid, request());
       const saved = yield* restart(valid);
@@ -344,15 +354,18 @@ test("an overtaken pending move is settled before processing its successor", () 
       );
       const text = yaml + "\n";
       const current = { ...firstMove, incoming: first.incoming };
-      const second = yield* submitted(text, current, "normal", first.tree);
+      const second = yield* submitted(text, current, "normal", first.tree, {
+        retained: retain(pending),
+      });
       const closed = yield* observeSettingsMove(pending, second.incoming.head);
       expect(closed.settled).toEqual([
         first.incoming.head,
         second.incoming.head,
       ]);
-      expect((yield* proposeSettings(host(closed), request(), text)).base).toBe(
-        second.incoming.head,
-      );
+      expect(
+        (yield* proposeSettings(host(closed, retain(closed)), request(), text))
+          .base,
+      ).toBe(second.incoming.head);
       const next = yield* observeSettingsMove(
         pending,
         second.incoming.head,
@@ -431,7 +444,7 @@ test("the first decision across handles survives a concurrent change of locks", 
         expect(saved.acceptedHead).toBe(warningHours ? incoming.head : null);
         expect(saved.rejected).toEqual(warningHours ? [] : [incoming.head]);
         expect(saved.settled).toEqual([incoming.head]);
-        expect(first.retained()).toEqual(saved.accepted);
+        expect(first.retained()?.accepted).toEqual(saved.accepted);
       }
     }),
   ));

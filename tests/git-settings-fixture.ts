@@ -1,13 +1,16 @@
 import { expect } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { Policy } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
   coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
-import { GitSettingsLoad } from "../src/hosts/git-settings-record.ts";
+import {
+  GitSettingsLoad,
+  settingsArchive,
+} from "../src/hosts/git-settings-record.ts";
 import {
   GitSettingsObservation,
   GitSettingsReceipt,
@@ -105,8 +108,15 @@ const sameReview = Schema.toEquivalence(Comparison);
 const samePin = Schema.toEquivalence(CandidatePin);
 const sameSource = Schema.toEquivalence(CandidatePin.fields.source);
 type Snapshot = typeof GitSettingsSnapshot.Type;
-type Archive = () => Snapshot["accepted"];
-const empty: Archive = () => null;
+type Archive = () => ReturnType<typeof settingsArchive> | null;
+// Seed independent synthetic histories only at setup or at a verified transition.
+function retain(snapshot: unknown) {
+  if (!Schema.is(GitSettingsSnapshot)(snapshot))
+    throw new Error("Missing Git history");
+  const saved = settingsArchive(snapshot);
+  return () => structuredClone(saved);
+}
+const empty = retain(state);
 const host = (snapshot: unknown, retained: Archive = empty) => ({
   current: () => snapshot,
   retained,
@@ -277,7 +287,7 @@ const reserve = Effect.fnUntraced(function* (
   if (!reserved) return yield* PlanError.make({ phase: "conflict" });
   const ledger: {
     snapshot: unknown;
-    archived: Snapshot["accepted"];
+    archived: ReturnType<Archive>;
     tree?: GitTree;
   } = {
     snapshot: undefined,
@@ -292,14 +302,16 @@ const projectReader = (project: Project) => ({
   retained: () => structuredClone(project.ledger.archived),
   verify: authorize,
 });
+const strict = { onExcessProperty: "error" } as const;
+const decodeLoad = Schema.decodeUnknownOption(GitSettingsLoad, strict);
 function load(project: Project) {
   const { snapshot, archived } = project.ledger;
-  const value = { snapshot, retained: archived };
+  const read = decodeLoad({ snapshot, retained: archived });
   if (
-    Schema.is(GitSettingsLoad)(value) &&
-    value.snapshot.head === project.ledger.tree?.revision
+    Option.isSome(read) &&
+    read.value.snapshot.head === project.ledger.tree?.revision
   )
-    return value.snapshot;
+    return read.value.snapshot;
   return undefined;
 }
 
@@ -325,6 +337,7 @@ const observeTree = Effect.fnUntraced(function* (
     ...prior,
     tree: observed,
     snapshot: structuredClone(moved),
+    archived: settingsArchive(moved),
   };
   if (incoming && !moved.incoming)
     return yield* PlanError.make({ phase: "conflict" });
@@ -602,6 +615,17 @@ const submitPatch = Effect.fnUntraced(function* (
     pin,
     review: atMove,
   };
+  // Standalone test writers can seed a damaged projection. Derive their
+  // archive from the previous history and move, never the supplied projection.
+  const { snapshot: previous } = yield* Schema.decodeUnknownEffect(
+    GitSettingsLoad,
+    strict,
+  )({ snapshot: current, retained: prior.archived });
+  const moved = yield* observeSettingsMove(
+    previous,
+    git.next.revision,
+    incoming,
+  );
   const loseArchive = () => {
     project.ledger = { ...project.ledger, archived: null };
   };
@@ -620,9 +644,12 @@ const submitPatch = Effect.fnUntraced(function* (
       if (initial !== undefined) {
         if (project.ledger.snapshot !== undefined)
           throw new Error("Settings snapshot already initialized");
+        if (project.ledger !== prior || !owns())
+          throw new Error("Settings history changed");
         project.ledger = {
           ...project.ledger,
           snapshot: structuredClone(initial),
+          archived: settingsArchive(moved),
           tree: structuredClone(git.next),
         };
       }
@@ -650,10 +677,7 @@ const submitPatch = Effect.fnUntraced(function* (
           project.ledger = {
             ...project.ledger,
             snapshot: structuredClone(next),
-            archived:
-              next.acceptedHead === expected.acceptedHead
-                ? project.ledger.archived
-                : structuredClone(next.accepted),
+            archived: settingsArchive(next),
           };
           return true;
         },
@@ -737,6 +761,7 @@ const openProject = Effect.fnUntraced(function* (
 ) {
   const { snapshot, retained: archived } = yield* Schema.decodeUnknownEffect(
     GitSettingsLoad,
+    strict,
   )({
     snapshot: current,
     retained: retained(),
@@ -779,7 +804,18 @@ const openProject = Effect.fnUntraced(function* (
     yield* observeTree(project, prior, patch.tree, patch.incoming);
     return patch;
   });
-  return { ...projectReader(project), next, setPolicy, storage };
+  // Simulate restoring just the projection, leaving the trusted archive,
+  // protected tree and journal at their actual latest versions.
+  const restoreSnapshot = (snapshot: Snapshot) => {
+    project.ledger = { ...project.ledger, snapshot: structuredClone(snapshot) };
+  };
+  return {
+    ...projectReader(project),
+    next,
+    setPolicy,
+    storage,
+    restoreSnapshot,
+  };
 });
 
 const reviewed = Effect.fnUntraced(function* (
@@ -806,6 +842,7 @@ const reviewed = Effect.fnUntraced(function* (
 export {
   access,
   recoveryPolicy,
+  retain,
   advance,
   firstMove,
   gitMove,

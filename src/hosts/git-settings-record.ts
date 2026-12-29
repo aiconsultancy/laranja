@@ -102,14 +102,46 @@ export const GitSettingsSnapshot = Schema.Struct({
   ),
 );
 
-// Do not accept a projection as proof of the decision that produced it.
-const sameReceipt = Schema.toEquivalence(GitSettingsSnapshot.fields.accepted);
+// Keep the authenticated tip and every closure, including undecidable
+// moves. Rejecting a patch does not change the last accepted receipt.
+const history = [
+  "source",
+  "base",
+  "prior",
+  "acceptedHead",
+  "head",
+  "refGeneration",
+  "settled",
+  "rejected",
+  "accepted",
+] as const;
+export const GitSettingsArchive = Schema.Struct({
+  version: Schema.Literal(1),
+  issuer: Policy.fields.issuer,
+  audience: Policy.fields.audience,
+  ...Struct.pick(GitSettingsSnapshot.fields, history),
+});
+const archiveFields = (
+  snapshot: typeof GitSettingsSnapshot.Type,
+): typeof GitSettingsArchive.Type => ({
+  version: 1,
+  issuer: snapshot.policy.issuer,
+  audience: snapshot.policy.audience,
+  ...Struct.pick(snapshot, history),
+});
+
+// Capture only at reservation and inside a verified transition. Never
+// share mutable history with the projection or reseed from a restore.
+export const settingsArchive = (snapshot: typeof GitSettingsSnapshot.Type) =>
+  structuredClone(archiveFields(snapshot));
+
+const sameArchive = Schema.toEquivalence(GitSettingsArchive);
 export const GitSettingsLoad = Schema.Struct({
   snapshot: GitSettingsSnapshot,
-  retained: GitSettingsSnapshot.fields.accepted,
+  retained: GitSettingsArchive,
 }).check(
   Schema.makeFilter(({ snapshot, retained }) =>
-    sameReceipt(snapshot.accepted, retained),
+    sameArchive(archiveFields(snapshot), retained),
   ),
 );
 
