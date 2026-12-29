@@ -98,6 +98,25 @@ function committed(inputs: Effect.Success<ReturnType<typeof planInputs>>) {
   ]);
 }
 
+// The preview setup advisory shares these checks without reading source
+// trees, preparing a test or changing its reuse key.
+export const managedRecipe = Effect.fnUntraced(function* (
+  setup: typeof ManagedTestSetup.Type,
+) {
+  const { registration, discovery, catalog, choices } = setup;
+  const recipe = yield* planManaged(discovery, catalog, choices);
+  const { pin } = registration;
+  if (
+    !validRegistration(registration) ||
+    !pin.source ||
+    pin.base !== discovery.base ||
+    pin.revision !== recipe.head ||
+    pin.root !== recipe.root
+  )
+    return yield* mismatch();
+  return { recipe, source: pin.source };
+});
+
 export const prepareManagedTest = Effect.fnUntraced(function* (
   host: Pick<typeof ManagedTestHost.Service, "current" | "read">,
 ) {
@@ -105,26 +124,9 @@ export const prepareManagedTest = Effect.fnUntraced(function* (
     yield* host.current,
     strict,
   ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
-  const {
-    registration,
-    discovery,
-    catalog,
-    choices,
-    execution,
-    installationId,
-    serviceId,
-  } = setup;
-  const recipe = yield* planManaged(discovery, catalog, choices);
+  const { recipe, source } = yield* managedRecipe(setup);
+  const { registration, execution, installationId, serviceId } = setup;
   const { root, head } = recipe;
-  const { pin } = registration;
-  if (
-    !validRegistration(registration) ||
-    !pin.source ||
-    pin.base !== discovery.base ||
-    pin.revision !== head ||
-    pin.root !== root
-  )
-    return yield* mismatch();
   if (recipe.status === "review") return recipe;
   const { check } = recipe.steps[0];
   const target = { advisory: true, root, head } as const;
@@ -137,7 +139,7 @@ export const prepareManagedTest = Effect.fnUntraced(function* (
     return yield* mismatch();
 
   const inputs = yield* planInputs(registration, host.read);
-  const { provider, connectionId, repositoryId, scope } = pin.source;
+  const { provider, connectionId, repositoryId, scope } = source;
   // Versioned tuple order is independent of property insertion order.
   const bytes = yield* Schema.encodeEffect(
     Schema.fromJsonString(Schema.Unknown),
