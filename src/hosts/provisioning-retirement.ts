@@ -1,12 +1,12 @@
 import { Clock, Context, Effect, Option, Schema } from "effect";
 
-import { OwnerControl, OwnerReservation } from "./first-owner.ts";
+import { OwnerRecord } from "./first-owner.ts";
 import { hash } from "./import-site.ts";
 import {
   InstallationIdentities,
   InstallationRoleReport,
   InstallationRoleVerifier,
-  verifyInstallationRoles,
+  verifyInstallationRolesFor,
 } from "./installation-roles.ts";
 import { InstallationError, InstallationTarget } from "./installation.ts";
 import {
@@ -24,12 +24,21 @@ const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
   Schema.brand("ProvisioningHistoryDigest"),
 );
 
+const custody = {
+  account: InstallationTarget.fields.account,
+  principal,
+  credential,
+  holders,
+  workloadReadable: Schema.Literal(false),
+};
+
 // A span attests every instant in [from, until), including indirect access.
 // No samples of the current inventory can supply missing history.
 export const ProvisioningHistory = Schema.Struct({
   verified: Schema.Struct({
     pin: VerificationPin,
     installation: InstallationVerification,
+    owner: OwnerRecord,
     checkedAt: time,
   }),
   spans: Schema.NonEmptyArray(
@@ -37,13 +46,10 @@ export const ProvisioningHistory = Schema.Struct({
       position,
       from: time,
       until: time,
-      account: InstallationTarget.fields.account,
-      principal,
-      credential,
-      holders,
-      workloadReadable: Schema.Literal(false),
+      ...custody,
     }),
   ).check(Schema.isMaxLength(256)),
+  terminal: Schema.Struct({ at: time, ...custody }),
 });
 
 // Retained independently of the export. Revocation is terminal and must
@@ -54,6 +60,7 @@ export const ProvisioningCheckpoint = Schema.Struct({
   credential,
   issuedAt: time,
   verifiedEpoch: VerificationPin.fields.epoch,
+  transition: Schema.Literal("retirement-only"),
   revokedAt: time,
   confirmedAt: time,
   state: Schema.Literal("revoked"),
@@ -73,7 +80,9 @@ export class ProvisioningAudit extends Context.Service<
 
 const strict = { onExcessProperty: "error" } as const;
 const unavailable = () => InstallationError.make({ reason: "evidence" });
-const wire = Schema.fromJsonString(ProvisioningHistory);
+export const ProvisioningHistoryJson = Schema.String.check(
+  Schema.isMaxLength(128 * 1024),
+).pipe(Schema.decodeTo(Schema.fromJsonString(ProvisioningHistory)));
 const read = Schema.decodeUnknownOption(ProvisioningCheckpoint, strict);
 const registry = Schema.decodeUnknownOption(InstallationIdentities, strict);
 const sameTarget = Schema.toEquivalence(InstallationTarget);
@@ -82,20 +91,29 @@ const sameCheckpoint = Schema.toEquivalence(ProvisioningCheckpoint);
 
 function complete(
   checkpoint: typeof ProvisioningCheckpoint.Type,
-  spans: typeof ProvisioningHistory.Type.spans,
+  { spans, terminal }: typeof ProvisioningHistory.Type,
 ) {
   const { pin, principal, credential, issuedAt, confirmedAt, through } =
     checkpoint;
-  if (spans.length !== through) return false;
+  const matches = (
+    entry: Pick<typeof terminal, "account" | "principal" | "credential">,
+  ) =>
+    entry.account === pin.release.account &&
+    entry.principal === principal &&
+    entry.credential === credential;
+  if (
+    spans.length !== through ||
+    terminal.at !== confirmedAt ||
+    !matches(terminal)
+  )
+    return false;
   let next = issuedAt;
   for (const [index, span] of spans.entries()) {
     if (
       span.position !== index + 1 ||
       span.from !== next ||
       span.until <= span.from ||
-      span.account !== pin.release.account ||
-      span.principal !== principal ||
-      span.credential !== credential
+      !matches(span)
     )
       return false;
     next = span.until;
@@ -105,23 +123,23 @@ function complete(
 
 function consistent(
   checkpoint: typeof ProvisioningCheckpoint.Type,
-  { verified, spans }: typeof ProvisioningHistory.Type,
-  owner: typeof OwnerReservation.Type,
+  history: typeof ProvisioningHistory.Type,
 ) {
   const { pin, issuedAt, revokedAt, confirmedAt } = checkpoint;
-  const { checkedAt, installation } = verified;
+  const { checkedAt, installation, owner, pin: prior } = history.verified;
   return (
     !!pin.platform &&
-    verified.pin.epoch === checkpoint.verifiedEpoch &&
-    verified.pin.epoch < pin.epoch &&
-    samePin({ ...verified.pin, epoch: pin.epoch }, pin) &&
-    sameTarget(installation, owner.target) &&
+    prior.epoch === checkpoint.verifiedEpoch &&
+    prior.epoch + 1 === pin.epoch &&
+    samePin({ ...prior, epoch: pin.epoch }, pin) &&
+    sameTarget(installation, owner.reservation.target) &&
     installation.claim === "claimed" &&
-    issuedAt <= owner.openedAt * 1000 &&
-    issuedAt < checkedAt &&
+    owner.state === "claimed" &&
+    issuedAt <= owner.reservation.openedAt * 1000 &&
+    owner.boundAt * 1000 <= checkedAt &&
     checkedAt < revokedAt &&
     revokedAt <= confirmedAt &&
-    complete(checkpoint, spans)
+    complete(checkpoint, history)
   );
 }
 
@@ -136,27 +154,21 @@ export const ProvisioningRetirement = Schema.Struct({
 export const verifyProvisioningRetirement = Effect.gen(function* () {
   const audit = yield* ProvisioningAudit;
   const roles = yield* InstallationRoleVerifier;
-  const owner = yield* Schema.decodeEffect(OwnerReservation)(
-    (yield* OwnerControl).reservation,
-    strict,
-  );
   const checkpoint = Option.getOrUndefined(read(audit.current()));
   const bytes = audit.history();
+  if (!checkpoint || typeof bytes !== "string") return yield* unavailable();
+  const history = yield* Schema.decodeEffect(ProvisioningHistoryJson)(
+    bytes,
+    strict,
+  );
   if (
-    !checkpoint ||
-    typeof bytes !== "string" ||
-    bytes.length > 128 * 1024 ||
-    provisioningHistoryDigest(bytes) !== checkpoint.historyDigest
-  )
-    return yield* unavailable();
-  const history = yield* Schema.decodeEffect(wire)(bytes, strict);
-  if (
-    (yield* Schema.encodeEffect(wire)(history)) !== bytes ||
-    !consistent(checkpoint, history, owner)
+    provisioningHistoryDigest(bytes) !== checkpoint.historyDigest ||
+    (yield* Schema.encodeEffect(ProvisioningHistoryJson)(history)) !== bytes ||
+    !consistent(checkpoint, history)
   )
     return yield* unavailable();
 
-  const report = yield* verifyInstallationRoles.pipe(
+  const report = yield* verifyInstallationRolesFor(history.verified.owner).pipe(
     Effect.provideService(InstallationRoleVerifier, {
       challenge: (role, id) =>
         Effect.flatMap(Clock.currentTimeMillis, (now) =>
@@ -172,7 +184,6 @@ export const verifyProvisioningRetirement = Effect.gen(function* () {
           !samePin(current.pin, checkpoint.pin) ||
           current.provisioner.principal !== checkpoint.principal ||
           current.provisioner.credential !== checkpoint.credential ||
-          current.greatestSecond * 1000 > history.verified.checkedAt ||
           audit.history() !== bytes ||
           !Option.exists(read(audit.current()), (latest) =>
             sameCheckpoint(checkpoint, latest),

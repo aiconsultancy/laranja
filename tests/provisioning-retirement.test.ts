@@ -1,26 +1,29 @@
 import { expect, test } from "bun:test";
+import { ok } from "node:assert";
 
-import { type Brand, Clock, Effect, Layer, Schema } from "effect";
+import { type Brand, Clock, Context, Effect, Schema } from "effect";
 
+import { OwnerControl, verifiedFirstOwner } from "../src/hosts/first-owner.ts";
 import { InstallationRoleVerifier } from "../src/hosts/installation-roles.ts";
 import {
   ProvisioningAudit,
   ProvisioningCheckpoint,
   ProvisioningHistory,
+  ProvisioningHistoryJson,
   provisioningHistoryDigest,
   ProvisioningRetirement,
   verifyProvisioningRetirement,
 } from "../src/hosts/provisioning-retirement.ts";
 import {
-  InstallationMeasurement,
+  readInstalledPlatform,
   InstallationVerifier,
   VerificationPin,
   verifyInstallation,
 } from "../src/hosts/verify-installation.ts";
 import { target } from "./installation-fixture.ts";
 import { roles, scope, setup } from "./installation-roles-fixture.ts";
-import { fresh, readReady } from "./provision-installation-fixture.ts";
-import { handoff } from "./provision-owner-fixture.ts";
+import { fresh, readReady, save } from "./provision-installation-fixture.ts";
+import { trackedAccess } from "./site-fixture.ts";
 
 type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
 type Checkpoint = typeof ProvisioningCheckpoint.Type;
@@ -31,22 +34,29 @@ export type Contract = [
   Has<"InstallationVerificationEpoch", Checkpoint["pin"]["epoch"]>,
 ];
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const rehearsal = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
+const rehearsal = Effect.fnUntraced(function* (
+  db: ReturnType<typeof fresh>,
+  steps = 1,
+) {
   const {
     pin,
     inventory,
     clock,
     now,
-    original,
+    advanceEpoch,
     challenge,
-    fetchKeys,
+    roleVerifier,
     calls,
-    probe,
+    verifier: verification,
+    visitor,
+    login,
   } = yield* setup(db);
-  const instance = yield* handoff(db, original);
-  const visitor = yield* Layer.build(instance.visitor);
   const installation = yield* verifyInstallation(target).pipe(
-    Effect.provideService(InstallationVerifier, { current: () => pin, probe }),
+    Effect.provideService(InstallationVerifier, verification),
+    Effect.provideContext(visitor),
+    Effect.provideService(Clock.Clock, clock),
+  );
+  const owner = yield* verifiedFirstOwner.pipe(
     Effect.provideContext(visitor),
     Effect.provideService(Clock.Clock, clock),
   );
@@ -58,6 +68,7 @@ const rehearsal = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
   const verified = {
     pin: yield* Schema.decodeEffect(VerificationPin)(pin),
     installation,
+    owner,
     checkedAt,
   };
   const span = {
@@ -76,9 +87,13 @@ const rehearsal = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
   const history = {
     verified,
     spans,
+    terminal: { at: confirmedAt, ...span },
   } satisfies typeof ProvisioningHistory.Encoded;
   const bytes = encode(history);
-  const retired = { ...pin, epoch: pin.epoch + 1 };
+  for (let i = 0; i < steps; i++) advanceEpoch();
+  const retired = yield* Schema.decodeUnknownEffect(VerificationPin)(
+    verification.current(),
+  );
   const checkpoint = {
     pin: retired,
     principal,
@@ -86,6 +101,7 @@ const rehearsal = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
     issuedAt,
     revokedAt,
     verifiedEpoch: pin.epoch,
+    transition: "retirement-only",
     confirmedAt,
     state: "revoked",
     through: spans.length,
@@ -93,26 +109,24 @@ const rehearsal = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
   } as const satisfies typeof ProvisioningCheckpoint.Encoded;
   yield* clock.setTime((now + 1) * 1000);
   const service: typeof InstallationRoleVerifier.Service = {
-    fetchKeys,
-    challenge: challenge((role) => role, {
-      pin: retired,
-      iat: now + 1,
-      exp: now + 31,
-    }),
-    current: () => ({
-      ...inventory,
-      pin: retired,
-      greatestSecond: readReady(db).control.invitation?.greatestSecond,
-    }),
+    ...roleVerifier,
+    challenge: challenge((role) => role, { iat: now + 1, exp: now + 31 }),
   };
-  const verification: typeof InstallationVerifier.Service = {
-    current: () => ({ ...retired, epoch: instance.epoch() + 1 }),
-    probe: (target, probeId) =>
-      Effect.map(probe(target, probeId), (observed) => ({
-        ...Schema.decodeUnknownSync(InstallationMeasurement)(observed),
-        epoch: instance.epoch() + 1,
-      })),
-  };
+  const readOwner = Effect.gen(function* () {
+    const origin = "https://" + target.host;
+    const visitorRequest = new Request(origin, {
+      headers: { Origin: origin, "Cf-Access-Jwt-Assertion": yield* login(1) },
+    });
+    return yield* readInstalledPlatform(visitorRequest, { scope }).pipe(
+      Effect.provideService(OwnerControl, {
+        ...Context.get(visitor, OwnerControl),
+        verify: trackedAccess,
+      }),
+      Effect.provideService(InstallationVerifier, verification),
+      Effect.provideContext(visitor),
+      Effect.provideService(Clock.Clock, clock),
+    );
+  });
   const run = (
     audit: Partial<typeof ProvisioningAudit.Service> = {},
     changes: Partial<typeof InstallationRoleVerifier.Service> = {},
@@ -142,11 +156,26 @@ const rehearsal = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
     service,
     verification,
     now,
+    readOwner,
   };
 });
+function pinned(
+  checkpoint: typeof ProvisioningCheckpoint.Encoded,
+  raw: string,
+) {
+  return {
+    history: () => raw,
+    current: () => ({
+      ...checkpoint,
+      historyDigest: provisioningHistoryDigest(raw),
+    }),
+  };
+}
 type Fixture = Effect.Success<ReturnType<typeof rehearsal>>;
 const refused = Effect.fnUntraced(function* (run: ReturnType<Fixture["run"]>) {
-  expect(yield* Effect.flip(run)).toMatchObject({ reason: "evidence" });
+  const error = yield* Effect.flip(run);
+  expect(error.reason).toBe("evidence");
+  expect(encode(error)).not.toContain("private-sentinel");
 });
 
 test("operator verifies a claimed installation before and after independent revocation without changing it", () =>
@@ -154,7 +183,7 @@ test("operator verifies a claimed installation before and after independent revo
     using db = fresh();
     const { run, calls, checkpoint, bytes, now } = yield* rehearsal(db);
     const before = readReady(db);
-    const codec = Schema.fromJsonString(ProvisioningHistory);
+    const codec = ProvisioningHistoryJson;
     expect(
       yield* Schema.encodeEffect(codec)(
         yield* Schema.decodeEffect(codec)(bytes),
@@ -190,8 +219,27 @@ test("current holders cannot establish continuous exclusive access or repair a p
       spans: [first, { ...middle, ...change }, last],
     });
     for (const invalid of [
-      inventory.provisioner,
-      {},
+      { terminal: { ...history.terminal, workloadReadable: true } },
+      { terminal: { ...history.terminal, at: checkpoint.confirmedAt - 1 } },
+      {
+        terminal: {
+          ...history.terminal,
+          credential: inventory.updater.credential,
+        },
+      },
+      { terminal: { ...history.terminal, holders: ["workload"] } },
+      {
+        verified: {
+          ...verified,
+          owner: {
+            ...verified.owner,
+            reservation: {
+              ...verified.owner.reservation,
+              audience: "f".repeat(64),
+            },
+          },
+        },
+      },
       { verified, spans: [first, last] },
       { verified, spans: [first, last, middle] },
       { verified, spans: [first, middle, middle, last] },
@@ -245,32 +293,17 @@ test("current holders cannot establish continuous exclusive access or repair a p
         spans: history.spans,
       },
     ]) {
-      const raw = encode(invalid);
+      const raw = encode({ ...history, ...invalid });
       // Even a pinned export cannot excuse a contradiction in the history.
-      yield* refused(
-        run({
-          history: () => raw,
-          current: () => ({
-            ...checkpoint,
-            historyDigest: provisioningHistoryDigest(raw),
-          }),
-        }),
-      );
+      yield* refused(run(pinned(checkpoint, raw)));
     }
     const duplicate = bytes.replace(
       '"workloadReadable":false',
       '"workloadReadable":true,"workloadReadable":false',
     );
-    yield* refused(
-      run({
-        history: () => duplicate,
-        current: () => ({
-          ...checkpoint,
-          historyDigest: provisioningHistoryDigest(duplicate),
-        }),
-      }),
-    );
+    yield* refused(run(pinned(checkpoint, duplicate)));
     yield* refused(run({ history: () => undefined }));
+    yield* refused(run(pinned(checkpoint, encode(inventory.provisioner))));
     yield* refused(
       run({
         history: () => {
@@ -278,31 +311,40 @@ test("current holders cannot establish continuous exclusive access or repair a p
         },
       }),
     );
-    const excessive = " ".repeat(128 * 1024) + bytes;
-    yield* refused(
-      run({
-        history: () => excessive,
-        current: () => ({
-          ...checkpoint,
-          historyDigest: provisioningHistoryDigest(excessive),
-        }),
-      }),
-    );
+    const excessive = encode({
+      ...history,
+      verified: {
+        ...verified,
+        pin: {
+          ...verified.pin,
+          release: {
+            ...verified.pin.release,
+            version: "v1.2." + "0".repeat(128 * 1024),
+          },
+        },
+      },
+    });
+    const unbounded = Schema.fromJsonString(ProvisioningHistory);
+    expect(
+      yield* Schema.encodeEffect(unbounded)(
+        yield* Schema.decodeEffect(unbounded)(excessive),
+      ),
+    ).toBe(excessive);
+    yield* Effect.flip(Schema.decodeEffect(ProvisioningHistoryJson)(excessive));
+    yield* refused(run(pinned(checkpoint, excessive)));
     const confirmedAt = checkpoint.confirmedAt + 1000;
     const future = encode({
       ...history,
       spans: [first, middle, { ...last, until: confirmedAt }],
+      terminal: { ...history.terminal, at: confirmedAt },
     });
-    yield* refused(
-      run({
-        history: () => future,
-        current: () => ({
-          ...checkpoint,
-          confirmedAt,
-          historyDigest: provisioningHistoryDigest(future),
-        }),
-      }),
-    );
+    yield* refused(run(pinned({ ...checkpoint, confirmedAt }, future)));
+    const issuedAt = verified.owner.reservation.openedAt * 1000 + 1;
+    const late = encode({
+      ...history,
+      spans: [{ ...first, from: issuedAt }, middle, last],
+    });
+    yield* refused(run(pinned({ ...checkpoint, issuedAt }, late)));
     expect(calls).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.runPromise));
 
@@ -321,6 +363,8 @@ test("a missing or stale checkpoint, mixed identity and drift at service challen
       { through: 2 },
       { through: 257 },
       { verifiedEpoch: 1 },
+      { transition: "other-change" },
+      { transition: undefined },
       { state: "expired" },
       { state: "requested" },
       { historyDigest: "0".repeat(64) },
@@ -387,4 +431,57 @@ test("a missing or stale checkpoint, mixed identity and drift at service challen
     expect(readReady(db)).toEqual(before);
     db.run("INSERT INTO quarantine VALUES(1)");
     yield* refused(run());
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("intervals ending just before issuer confirmation cannot establish custody at confirmation", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const { run, checkpoint, history } = yield* rehearsal(db);
+    const bytes = encode({ verified: history.verified, spans: history.spans });
+    yield* refused(run(pinned(checkpoint, bytes)));
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([0, 3])(
+  "only one verified retirement transition may separate matching pins (%i epoch changes)",
+  (steps) =>
+    Effect.gen(function* () {
+      using db = fresh();
+      const { run, calls } = yield* rehearsal(db, steps);
+      yield* refused(run());
+      expect(calls).toHaveLength(0);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test("an equally fresh but different durable claim cannot reuse earlier verification", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const { run, calls } = yield* rehearsal(db);
+    const snapshot = readReady(db);
+    const invitation = snapshot.control.invitation;
+    ok(invitation?.record.state === "claimed");
+    const { record } = invitation;
+    save(db, {
+      ...snapshot,
+      control: {
+        ...snapshot.control,
+        invitation: {
+          ...invitation,
+          record: { ...record, authenticatedAt: record.authenticatedAt - 1 },
+        },
+      },
+    });
+    yield* refused(run());
+    expect(calls).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a later protected owner read advances time without invalidating the exact claim", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const { run, readOwner, now } = yield* rehearsal(db);
+    const before = yield* run();
+    expect((yield* readOwner).healthy).toBe(true);
+    expect(Number(readReady(db).control.invitation?.greatestSecond)).toBe(
+      now + 1,
+    );
+    expect(yield* run()).toEqual(before);
   }).pipe(Effect.scoped, Effect.runPromise));
