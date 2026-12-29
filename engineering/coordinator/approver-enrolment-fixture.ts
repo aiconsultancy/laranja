@@ -257,7 +257,7 @@ export function superviseChild(
         phase = "compared";
         throw error;
       }
-      return { signal: child.signal, reached: child.reached };
+      return child.diagnostics;
     },
     reconcile(fault?: ChildFault) {
       const current = child;
