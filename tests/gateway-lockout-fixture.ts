@@ -231,11 +231,12 @@ export function gatewayProvider({
       command: "rollback-self" | "reconcile-rollback-self" | "promote-self",
       directory: string,
       promotedDeploymentId = originalPromotion,
+      planApproval = approval,
     ) =>
       selfUpdate(
         command === "promote-self"
-          ? [command, directory, approval]
-          : [command, directory, approval, promotedDeploymentId],
+          ? [command, directory, planApproval]
+          : [command, directory, planApproval, promotedDeploymentId],
       ).pipe(
         Effect.provide(config),
         Effect.provideService(FetchHttpClient.Fetch, transport),

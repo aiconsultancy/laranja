@@ -21,7 +21,8 @@ export const agent = "service:bot.access";
 export const reviewer = "user:check";
 export const runner = "service:runner.access";
 export const observer = "service:observer.access";
-export const scope = Scope.make("example/app/production");
+const defaultScope = Scope.make("example/app/production");
+export const scope = defaultScope;
 export const access = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
@@ -29,6 +30,7 @@ export const access = Effect.fnUntraced(function* (
   operation: typeof Target.Type.operation = Target.fields.operation.make(
     "promotion",
   ),
+  scope: typeof Scope.Type = defaultScope,
 ) {
   const expires = (yield* Clock.currentTimeMillis) + 600_000;
   const candidate = yield* site("signed-candidate-" + base, base);

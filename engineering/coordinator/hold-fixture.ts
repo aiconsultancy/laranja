@@ -1,38 +1,27 @@
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Principal } from "../../src/hosts/access.ts";
-import { Deployment, approval } from "../../src/hosts/platform-receipts.ts";
 import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
+import {
+  Consent,
+  HoldRecord,
+  Order,
+  GatewayDecision,
+} from "./hold-contract.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { Authority, started } from "./journal.ts";
+import { started } from "./journal.ts";
 import { checkWriter } from "./migration.ts";
-import { Expiry, grant } from "./permissions.ts";
+import { grant } from "./permissions.ts";
 import { TrustedHost as Host } from "./trusted-fixture.ts";
 import { execution } from "./worker.ts";
 export { TrialProvider } from "./trusted-fixture.ts";
 
-// The independent operator stages the exact affected deployment and release.
-// No caller-supplied incident facts, no recovery execution or release command.
-const Order = Schema.Struct({
-  target: Target,
-  deployment: Deployment.fields.id,
-  approval,
-  operator: Principal,
-  policyVersion: Authority.fields.policyVersion,
-  expires: Expiry,
-});
-const Record = Schema.Struct({
-  order: Order,
-  actor: Principal,
-  authority: Authority,
-  recordedAt: Schema.Natural,
-});
+const decisionKey = "recovery:gateway-approval";
 const strict = { onExcessProperty: "error" } as const;
 const same = Schema.toEquivalence(Target);
 const sameOrder = Schema.toEquivalence(Order);
-const read = Schema.decodeUnknownOption(Record, strict);
+const read = Schema.decodeUnknownOption(HoldRecord, strict);
 
 // Bound the stream and comparison. A stalled request cannot hold the
 // environment indefinitely. Reject extra bytes without buffering them.
@@ -64,26 +53,39 @@ function exactBody(body: ReadableStream<Uint8Array>, expected: Uint8Array) {
   );
 }
 
-const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
+const stagedBytes = Effect.fnUntraced(function* (
+  bindings: Host["bindings"],
+  key: string,
+) {
+  const staged = yield* Effect.tryPromise({
+    try: () => bindings.CONTROL.get(key),
+    catch: () => deny(),
+  });
+  if (!staged || staged.size < 1 || staged.size > 65536)
+    return yield* Effect.fail(deny());
+  const raw = yield* Effect.tryPromise({
+    try: () => staged.arrayBuffer(),
+    catch: () => deny(),
+  });
+  const bytes = new Uint8Array(raw);
+  if (bytes.length !== staged.size) return yield* Effect.fail(deny());
+  return { bytes, version: staged.version, key };
+});
+
+const handleRecovery = Effect.fnUntraced(function* (
+  host: Host,
+  request: Request,
+  approve: boolean,
+) {
   const { ctx, bindings } = host;
   const { storage, id } = ctx;
   const { kv } = storage;
   const scope = id.name;
   if (!scope || request.method !== "POST") return deny();
   const key = scope + "/recovery-hold";
-  const staged = yield* Effect.tryPromise({
-    try: () => bindings.CONTROL.get(key),
-    catch: () => deny(),
-  });
-  if (!staged || !request.body || staged.size < 1 || staged.size > 65536)
-    return deny();
-  const raw = yield* Effect.tryPromise({
-    try: () => staged.arrayBuffer(),
-    catch: () => deny(),
-  });
-  const bytes = new Uint8Array(raw);
-  if (bytes.length !== staged.size || !(yield* exactBody(request.body, bytes)))
-    return deny();
+  if (!request.body) return deny();
+  const staged = yield* stagedBytes(bindings, key);
+  const { bytes } = staged;
   const text = yield* Effect.try({
     try: () =>
       new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
@@ -108,15 +110,41 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
     target,
   });
   const { principal: actor, authority, rules } = session;
-  if (actor !== operator || authority.policyVersion !== policyVersion)
+  if (
+    (approve ? actor === operator : actor !== operator) ||
+    authority.policyVersion !== policyVersion
+  )
     return deny();
+  const consent = approve
+    ? yield* stagedBytes(bindings, scope + "/recovery-consent")
+    : undefined;
+  if (!(yield* exactBody(request.body, consent?.bytes ?? bytes))) return deny();
+  const savedHold = read(kv.get(recoveryHoldKey));
+  if (consent) {
+    if (Option.isNone(savedHold)) return deny(409);
+    const expected = yield* Schema.encodeEffect(Schema.fromJsonString(Consent))(
+      {
+        action: "ApproveGatewayRollback",
+        hold: savedHold.value,
+        approver: actor,
+      },
+    ).pipe(Effect.mapError(() => deny()));
+    const canonical = new TextEncoder().encode(expected);
+    if (
+      canonical.length !== consent.bytes.length ||
+      !canonical.every((byte, i) => consent.bytes[i] === byte)
+    )
+      return deny();
+  }
   yield* checkWriter(kv, bindings, request, target.scope);
   const clock = yield* Clock.Clock;
-  const latest = yield* Effect.tryPromise({
-    try: () => bindings.CONTROL.head(key),
-    catch: () => deny(),
-  });
-  if (latest?.version !== staged.version) return deny();
+  for (const record of consent ? [staged, consent] : [staged]) {
+    const latest = yield* Effect.tryPromise({
+      try: () => bindings.CONTROL.head(record.key),
+      catch: () => deny(),
+    });
+    if (latest?.version !== record.version) return deny();
+  }
   const checkedAt = yield* current(bindings.CONTROL, session);
   return storage.transactionSync(() => {
     const saved = kv.get(recoveryHoldKey);
@@ -157,7 +185,7 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
       if (
         Option.isNone(previous) ||
         !sameOrder(previous.value.order, order) ||
-        previous.value.actor !== actor ||
+        previous.value.actor !== operator ||
         previous.value.authority.policyVersion !== policyVersion ||
         previous.value.authority.delegation !== undefined ||
         previous.value.recordedAt >= previous.value.authority.expires ||
@@ -165,16 +193,49 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
         previous.value.recordedAt > recordedAt
       )
         return deny(409);
+      if (consent) {
+        if (
+          Option.isNone(savedHold) ||
+          !Schema.toEquivalence(HoldRecord)(savedHold.value, previous.value) ||
+          recordedAt >= previous.value.authority.expires ||
+          !grant(rules, operator, "Rollback", target, recordedAt)
+        )
+          return deny();
+        // Only the first successful approval returns a decision. A lost
+        // reply requires independent reconciliation, never another dispatch.
+        if (kv.get(decisionKey) !== undefined) return deny(409);
+        const decision = GatewayDecision.make({
+          action: "ApproveGatewayRollback",
+          hold: previous.value,
+          approver: actor,
+          authority,
+          recordedAt,
+        });
+        kv.put(decisionKey, decision);
+        const stored = Schema.decodeUnknownOption(
+          GatewayDecision,
+          strict,
+        )(kv.get(decisionKey));
+        if (
+          Option.isNone(stored) ||
+          !Schema.toEquivalence(GatewayDecision)(decision, stored.value)
+        )
+          return deny(503);
+        return Response.json(decision, {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
       return Response.json(previous.value, {
         headers: { "Cache-Control": "no-store" },
       });
     }
-    const record = Record.make({ order, actor, authority, recordedAt });
+    if (consent || kv.get(decisionKey) !== undefined) return deny(409);
+    const record = HoldRecord.make({ order, actor, authority, recordedAt });
     kv.put(recoveryHoldKey, record);
     const result = read(kv.get(recoveryHoldKey));
     if (
       Option.isNone(result) ||
-      !Schema.toEquivalence(Record)(record, result.value)
+      !Schema.toEquivalence(HoldRecord)(record, result.value)
     )
       return deny(503);
     return Response.json(result.value, {
@@ -185,10 +246,14 @@ const stop = Effect.fnUntraced(function* (host: Host, request: Request) {
 
 export class TrustedHost extends Host {
   override fetch(request: Request) {
-    if (new URL(request.url).pathname !== "/_hold") return super.fetch(request);
+    const path = new URL(request.url).pathname;
+    const approve = path === "/_approve-recovery";
+    if (path !== "/_hold" && !approve) return super.fetch(request);
     return this.ctx.blockConcurrencyWhile(() =>
       Effect.runPromise(
-        stop(this, request).pipe(Effect.orElseSucceed((error) => error)),
+        handleRecovery(this, request, approve).pipe(
+          Effect.orElseSucceed((error) => error),
+        ),
       ),
     );
   }
