@@ -1,15 +1,8 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
-import {
-  mkdirSync,
-  copyFileSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import {
   type Brand,
@@ -53,7 +46,6 @@ import {
   PlatformStampRecord,
 } from "../src/hosts/platform-stamp.ts";
 import { planRecovery, verifyRecovery } from "../src/hosts/recovery-pair.ts";
-import { loadPair } from "../src/hosts/self-build.ts";
 import { CandidatePin, type SourceAlias } from "../src/preview-plan/index.ts";
 import { EvidenceId } from "../src/release/index.ts";
 import {
@@ -76,7 +68,7 @@ import {
 } from "./integrated-stamp-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
 import { retireProvisioner } from "./provisioning-retirement-fixture.ts";
-import { archive } from "./recovery-pair-fixture.ts";
+import { archive, platformArchive } from "./recovery-pair-fixture.ts";
 import { fixture, owner, policy, sign } from "./site-fixture.ts";
 
 type Has<K extends string, T extends Brand.Brand<K>> = T;
@@ -926,27 +918,8 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
     const { host, record, data, now } = yield* captureFor(registered);
     const { pair } = record.main.inputs;
     ok(pair);
-    const directory = yield* Effect.acquireRelease(
-      Effect.sync(() => mkdtempSync(join(tmpdir(), "platform-recovery-"))),
-      (path) =>
-        Effect.sync(() => rmSync(path, { recursive: true, force: true })),
-    );
-    const pilot = join(directory, "pilot");
-    mkdirSync(pilot, { mode: 0o700 });
-    const { manifestPath, cliPath, workerPath } = yield* loadPair(
-      host.directory,
-      pair.head,
-      pair.fingerprint,
-    );
-    for (const path of [manifestPath, cliPath, workerPath])
-      copyFileSync(path, join(pilot, basename(path)));
-    const coordinator = archive(directory, "coordinator", { head: pair.head });
-    const recovery = yield* planRecovery(
-      directory,
-      pair.head,
-      pair.fingerprint,
-      coordinator.manifest.fingerprint,
-    );
+    const { directory, coordinator, recovery, alternate } =
+      yield* platformArchive(host.directory, pair);
     const platform = record.approved;
     const retained = PlatformRecoveryRecord.make({ platform, ...recovery });
     expect(
@@ -967,7 +940,16 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
     });
     expect(yield* encode(result)).not.toContain(directory);
     expect(yield* encode(result)).not.toContain(platform.installation.account);
+    const { plan } = recovery;
+    const manifest = {
+      ...plan.coordinator.manifest,
+      moduleDigest: sha("different"),
+    };
+    const target = { ...platform.target, scope: "studio/other/production" };
     for (const patch of [
+      alternate,
+      { plan: { ...plan, coordinator: { ...plan.coordinator, manifest } } },
+      { platform: { ...platform, target } },
       { platform: { ...platform, approval: sha("other") } },
       { approval: sha("other") },
       { plan: { ...retained.plan, version: 2 } },
@@ -979,6 +961,19 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
     expect(
       (yield* Effect.flip(compare(retained, { ...data, report: null }))).phase,
     ).toBe("evidence");
+    const missing = join(directory, "missing");
+    yield* Effect.flip(
+      comparePlatformRecovery(
+        directory,
+        retained,
+        record,
+        data,
+        DateTime.makeUnsafe(now),
+      ).pipe(
+        Effect.provideService(IntegratedMain, { ...host, directory: missing }),
+      ),
+    );
+    expect(readdirSync(directory)).not.toContain("missing");
     // A valid but different CLI can pass the generic recovery verifier.
     const other = archive(directory, "coordinator", {
       head: pair.head,

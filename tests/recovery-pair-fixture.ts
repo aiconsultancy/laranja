@@ -1,10 +1,22 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { image, sha } from "../src/hosts/build.ts";
-import { CoordinatorManifest, SelfManifest } from "../src/hosts/self-build.ts";
+import { planRecovery, verifyRecovery } from "../src/hosts/recovery-pair.ts";
+import {
+  CoordinatorManifest,
+  SelfManifest,
+  loadPair,
+} from "../src/hosts/self-build.ts";
 import { Revision } from "../src/preview-plan/index.ts";
 
 const head = Revision.make("a".repeat(40));
@@ -61,3 +73,40 @@ export function archive(
     cliPath,
   };
 }
+
+export const platformArchive = Effect.fnUntraced(function* (
+  integrated: string,
+  pair: typeof SelfManifest.Type,
+) {
+  const directory = yield* Effect.acquireRelease(
+    Effect.sync(() => mkdtempSync(join(tmpdir(), "platform-recovery-"))),
+    (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+  );
+  const pilot = join(directory, "pilot");
+  mkdirSync(pilot, { mode: 0o700 });
+  const other = archive(directory, "pilot", { head: pair.head });
+  const { manifestPath, cliPath, workerPath } = yield* loadPair(
+    integrated,
+    pair.head,
+    pair.fingerprint,
+  );
+  for (const path of [manifestPath, cliPath, workerPath])
+    copyFileSync(path, join(pilot, basename(path)));
+  const coordinator = archive(directory, "coordinator", { head: pair.head });
+  const recovery = yield* planRecovery(
+    directory,
+    pair.head,
+    pair.fingerprint,
+    coordinator.manifest.fingerprint,
+  );
+
+  // Both archives are valid. Only the original has the stamped gateway.
+  const alternate = yield* planRecovery(
+    directory,
+    pair.head,
+    other.manifest.fingerprint,
+    coordinator.manifest.fingerprint,
+  );
+  yield* verifyRecovery(directory, alternate.approval);
+  return { directory, coordinator, recovery, alternate };
+});

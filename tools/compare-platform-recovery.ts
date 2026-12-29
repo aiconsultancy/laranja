@@ -1,6 +1,7 @@
 import { type DateTime, Effect, Schema } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
+import { IntegratedMain } from "../src/hosts/integrated-stamp.ts";
 import { PlatformApproval } from "../src/hosts/platform-evidence.ts";
 import { SelfManifest } from "../src/hosts/platform-receipts.ts";
 import {
@@ -8,6 +9,7 @@ import {
   PlatformStampRecord,
 } from "../src/hosts/platform-stamp.ts";
 import {
+  checkRecoveryDirectory,
   RecoveryApproval,
   RecoveryPlan,
   verifyRecovery,
@@ -54,10 +56,12 @@ export const comparePlatformRecovery = Effect.fn("platform.compareRecovery")(
     )
       return yield* unavailable();
 
-    const stamp = yield* comparePlatformStamp(saved, reports, capturedAt);
     // Full verification re-encodes the same plan from the retained files.
     // A pilot-only recovery cannot confirm a coordinator handover.
     yield* verifyRecovery(directory, approval);
+    // Keep the existing build-index lock. Never initialise a missing archive.
+    yield* checkRecoveryDirectory((yield* IntegratedMain).directory);
+    const stamp = yield* comparePlatformStamp(saved, reports, capturedAt);
     return {
       ...stamp,
       recovery: {
