@@ -148,7 +148,7 @@ export const handoff = Effect.fnUntraced(function* (
   type Prepared = {
     readonly prior: string | undefined;
     readonly data: string;
-    readonly confirmTime: () => void;
+    readonly confirmInsert: () => void;
     passed: boolean;
   };
   type Session = ReturnType<typeof enter> & { receipt?: Prepared };
@@ -165,9 +165,12 @@ export const handoff = Effect.fnUntraced(function* (
           active = session;
           return greatest;
         });
+        // A writer that swallowed a pre-guard failure consumed the session
+        // without inserting. Never report that uncertainty as a conflict.
+        const { receipt } = session;
+        if (receipt && !active) ok(receipt.passed);
         // Time-only checks and a refused guard still preserve advances.
         if (active) {
-          const { receipt } = session;
           if (!receipt) session.commit();
           else
             db.transaction(() => {
@@ -261,14 +264,14 @@ export const handoff = Effect.fnUntraced(function* (
       prepareReceipt(
         journal: InstallationJournal,
         data: string,
-        confirmTime: () => void,
+        confirmInsert: () => void,
       ) {
         ok(db === journal && claimed && active && !active.receipt);
         const session = active;
         const receipt: Prepared = {
           prior: enrolmentSlot(db),
           data,
-          confirmTime,
+          confirmInsert,
           passed: false,
         };
         session.receipt = receipt;
@@ -308,7 +311,7 @@ export const handoff = Effect.fnUntraced(function* (
               // read between the time guard and the insert.
               active = undefined;
               strictEqual(insert.run(receipt.data).changes, 1);
-              receipt.confirmTime();
+              receipt.confirmInsert();
               session.commit();
               // The insert and readiness are still uncommitted.
               ok(enrolmentSlot(db) === receipt.data);

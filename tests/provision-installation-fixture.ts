@@ -78,6 +78,10 @@ export function save(
 // A committed seed mismatch requires reconciliation even if an apparently
 // valid pair reappears. Never clear this separate marker during provisioning.
 export function quarantine(db: InstallationJournal) {
+  // A read on this connection cannot confirm that either stop will survive
+  // an ambient rollback. Withdraw admission outside SQLite instead.
+  const ambient = Option.liftThrowable(() => db.inTransaction)();
+  if (!Option.contains(ambient, false)) return db.retire();
   // A local failure on one statement must not skip the other. Read both
   // stops back after both attempts, including silently ignored updates.
   const attempt = Option.liftThrowable((sql: string) => db.run(sql));

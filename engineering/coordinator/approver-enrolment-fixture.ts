@@ -171,11 +171,11 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       writer.assertJournal(db, original);
       quarantine(db);
     },
-    prepareReceipt(receipt, confirmTime) {
+    prepareReceipt(receipt, confirmInsert) {
       return writer.prepareReceipt(
         db,
         Option.getOrThrow(encode(receipt)),
-        confirmTime,
+        confirmInsert,
       );
     },
     insertIfCurrent(receipt, guard) {

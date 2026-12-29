@@ -144,10 +144,11 @@ interface EnrolmentHost {
   // Independently stop the admitted journal, even after a writer commits.
   readonly stop: () => void;
   // Pin the exact receipt independently of the writer. After inserting,
-  // run confirmTime inside the transaction before restoring readiness.
+  // run confirmInsert inside the transaction before restoring readiness.
+  // Only trusted journal operations may follow it until commit.
   readonly prepareReceipt: (
     expected: Receipt,
-    confirmTime: () => void,
+    confirmInsert: () => void,
   ) => () => void;
   readonly insertIfCurrent: (receipt: Receipt, guard: () => boolean) => boolean;
   readonly recorded: () => unknown;
@@ -160,7 +161,11 @@ const sameOwner = Schema.toEquivalence(OwnerReservation);
 const sameClaim = Schema.toEquivalence(ClaimedOwnerRecord);
 const samePin = Schema.toEquivalence(VerificationPin);
 const registrationJson = Schema.fromJsonString(EnrolmentRegistration);
-const encodeRegistration = Schema.encodeUnknownOption(registrationJson, strict);
+const decodeRegistration = Schema.decodeUnknownOption(
+  EnrolmentRegistration,
+  strict,
+);
+const encodeRegistration = Schema.encodeOption(registrationJson);
 const readPin = Schema.decodeUnknownOption(VerificationPin, strict);
 const sameReceipt = Schema.toEquivalence(EnrolmentReceipt);
 const makeReceipt = Schema.decodeOption(EnrolmentReceipt, strict);
@@ -475,7 +480,10 @@ export const enrolApprover = Effect.fnUntraced(
           Option.exists(readPin(host.platformPin()), (live) =>
             samePin(live, pin),
           ) &&
-          Option.contains(encodeRegistration(readRegistration()), reviewed),
+          decodeRegistration(readRegistration()).pipe(
+            Option.flatMap(encodeRegistration),
+            Option.contains(reviewed),
+          ),
       );
       const decoded = makeReceipt({
         action: "EnrolApprover",
@@ -491,44 +499,61 @@ export const enrolApprover = Effect.fnUntraced(
         !active(rules, nomination.nominee, last)
       )
         return;
-      const requireInsert = host.prepareReceipt(decoded.value, () => {
-        // The guard covers the whole second. If even the uncommitted
-        // insert crossed that boundary, roll it back and keep stopped.
-        const written = clock.currentTimeMillisUnsafe();
-        if (written < sampled || Math.floor(written / 1000) !== recordedAt)
-          throw unavailable();
-      });
-      let open = true;
-      let uncertain = false;
+      let guard: "unused" | "checking" | "checked" | "confirmed" | "closed" =
+        "unused";
       let passed: boolean | null = false;
       let contradiction = false;
+      const uncertain = () => contradiction || guard === "checking";
+      const closeGuard = () => {
+        if (guard === "closed") return;
+        const stop = uncertain();
+        guard = "closed";
+        if (stop) host.stop();
+      };
+      const requireInsert = host.prepareReceipt(decoded.value, () => {
+        // The writer has returned from its guard wrapper. Confirm custody
+        // and time before the journal can commit, even if cleanup never runs.
+        const matches = stillCurrent();
+        const written = clock.currentTimeMillisUnsafe();
+        if (
+          guard !== "checked" ||
+          contradiction ||
+          !passed ||
+          !Option.contains(matches, true) ||
+          written < sampled ||
+          Math.floor(written / 1000) !== recordedAt
+        )
+          throw unavailable();
+        guard = "confirmed";
+      });
       try {
         const applied = host.insertIfCurrent(decoded.value, () => {
-          if (!open) {
+          if (guard === "closed") return false;
+          if (guard !== "unused") {
             contradiction = true;
+            // A committed write is already visible. Stop before returning
+            // control to a writer that may never reach the outer cleanup.
+            if (guard === "confirmed") closeGuard();
             return false;
           }
-          open = false;
-          uncertain = true;
+          guard = "checking";
           // Even a changed or unavailable pin must retain an observed expiry.
           const matches = stillCurrent();
           const error = invitationSubmissionFailure(clock, advance, window);
           if (error?.reason === "unavailable") throw error;
           passed = Option.isNone(matches) ? null : !error && matches.value;
           if (passed) requireInsert();
-          uncertain = false;
+          guard = "checked";
           return passed === true;
         });
         if (typeof applied !== "boolean" || applied !== Boolean(passed))
           contradiction = true;
-        if (contradiction || uncertain) throw unavailable();
+        if (uncertain()) throw unavailable();
         if (passed === null) return null;
         return applied ? decoded.value : undefined;
       } finally {
-        open = false;
-        // A writer can repeat the guard after committing and then throw.
         // A lost reply alone still permits independent journal readback.
-        if (contradiction || uncertain) host.stop();
+        closeGuard();
       }
     };
     // An ordinary inventory refusal or timeout still reaches dispatch to
