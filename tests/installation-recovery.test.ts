@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   chmodSync,
+  mkdirSync,
   linkSync,
   mkdtempSync,
   readFileSync,
@@ -25,10 +26,15 @@ import {
 } from "../src/hosts/installation-recovery.ts";
 import { InstallationRoleVerifier } from "../src/hosts/installation-roles.ts";
 import { SelfManifest } from "../src/hosts/platform-receipts.ts";
-import { planRecovery, verifyRecovery } from "../src/hosts/recovery-pair.ts";
+import {
+  planRecovery,
+  verifyRecovery,
+  verifiedRecoveryFiles,
+} from "../src/hosts/recovery-pair.ts";
 import { InstallationVerifier } from "../src/hosts/verify-installation.ts";
 import { roles, scope, setup } from "./installation-roles-fixture.ts";
 import { fresh, readReady } from "./provision-installation-fixture.ts";
+import { retireProvisioner } from "./provisioning-retirement-fixture.ts";
 import { archive } from "./recovery-pair-fixture.ts";
 
 type Has<K extends string, T extends Brand.Brand<K>> = T;
@@ -101,6 +107,7 @@ const fixture = Effect.fnUntraced(function* (db: ReturnType<typeof fresh>) {
     );
   return {
     ...instance,
+    instance,
     run,
     directory,
     pilot,
@@ -367,3 +374,80 @@ test.each([
       expect(calls).toHaveLength(0);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("retiring the provisioner separates the first recovery receipt from a later independent operator approval", () =>
+  Effect.gen(function* () {
+    using db = fresh();
+    const {
+      instance,
+      run,
+      approved,
+      receipt,
+      bytes,
+      review,
+      directory,
+      calls,
+    } = yield* fixture(db);
+    const original = yield* run();
+    const installation = readReady(db);
+    const retirement = yield* retireProvisioner(instance);
+    const advisory = yield* retirement.run();
+    expect(advisory.epoch - original.epoch).toBe(1);
+    expect(advisory.provisioning).toBe("revoked");
+    const previousIds = new Set(calls.map((c) => c.id));
+    expect(previousIds.size).toBe(8);
+    const prove = retirement.service.challenge;
+    calls.length = 0;
+    yield* refuse(run(() => review, prove));
+    expect(calls).toHaveLength(0);
+
+    // Independent operator decision. Keep the first archive intact and
+    // use a separate updater-only directory for the replacement receipt.
+    instance.advanceEpoch();
+    const renewed = yield* Schema.decodeEffect(InstallationRecoveryReceipt)({
+      ...approved,
+      pin: { ...approved.pin, epoch: advisory.epoch + 1 },
+    });
+    const updated = { ...review, approved: renewed };
+    const next = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        realpathSync(mkdtempSync(join(tmpdir(), "laranja-renewed-"))),
+      ),
+      (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+    );
+    for (const file of yield* verifiedRecoveryFiles(
+      directory,
+      approved.approval,
+    )) {
+      const copy = join(next, relative(directory, file));
+      mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
+      writeFileSync(copy, readFileSync(file), {
+        mode: statSync(file).mode & 0o700,
+        flag: "wx",
+      });
+    }
+    yield* refuse(run(() => updated, prove, next));
+    const replacement = join(next, "installation.json");
+    writeFileSync(replacement, yield* Schema.encodeEffect(codec)(renewed), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    yield* refuse(run(() => updated, prove, directory));
+    yield* refuse(run(() => undefined, prove, next));
+    expect(calls).toHaveLength(0);
+    yield* verifyRecovery(next, approved.approval);
+    expect(instance.verifier.current()).toEqual(renewed.pin);
+
+    const report = yield* run(() => updated, prove, next);
+    expect(yield* instance.clock.currentTimeMillis).toBe(report.checkedAt);
+    expect(report.checkedAt).toBeGreaterThanOrEqual(advisory.checkedAt);
+    expect(new Set(calls.map((c) => c.id)).size).toBe(4);
+    expect(calls.every((c) => !previousIds.has(c.id))).toBe(true);
+    yield* verifyRecovery(directory, approved.approval);
+    expect(report.approval).toBe(original.approval);
+    expect(report.epoch - advisory.epoch).toBe(1);
+    expect(calls.map((c) => c.role).sort()).toEqual([...roles].sort());
+    expect((yield* Effect.flip(retirement.run())).reason).toBe("evidence");
+    expect(readFileSync(receipt, "utf8")).toBe(bytes);
+    expect(readReady(db)).toEqual(installation);
+  }).pipe(Effect.scoped, Effect.runPromise));
