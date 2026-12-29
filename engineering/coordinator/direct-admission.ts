@@ -42,26 +42,52 @@ const samePointer = Schema.toEquivalence(Pointer);
 // version identifies one registration for the lifetime of the journal.
 // Hash opaque versions to give every marker a bounded storage key.
 type Folder = typeof DirectRegistration.Type;
-const revisionKey = (folder: Folder) =>
-  "direct:revision:" + hash(folder.policyVersion);
+const prefix = "direct:revision:";
+const maxVersions = 256;
+export const revisionKey = (folder: Folder) =>
+  prefix + hash(folder.policyVersion);
 
-function installed(kv: SyncKvStorage) {
+// The current marker commits to the entire bounded set of retired keys.
+// Losing even an unrelated retired marker must not free a version for reuse.
+function history(kv: SyncKvStorage) {
   const current = registration(kv.get(currentFolder));
-  if (Option.isSome(current) && kv.get(revisionKey(current.value)) === true)
-    return current.value;
-  return undefined;
+  if (Option.isNone(current)) return;
+  const key = revisionKey(current.value);
+  const retired: string[] = [];
+  for (const [name, value] of kv.list({ prefix, limit: maxVersions + 1 })) {
+    if (name === key) continue;
+    if (value !== false || retired.length >= maxVersions - 1) return;
+    retired.push(name);
+  }
+  if (kv.get(key) !== hash(retired.sort().join("\n"))) return;
+  const saved = kv.get(retainedFolder);
+  if (saved !== undefined) {
+    const original = registration(saved);
+    if (
+      Option.isNone(original) ||
+      (!sameRegistration(original.value, current.value) &&
+        !retired.includes(revisionKey(original.value)))
+    )
+      return;
+  }
+  return { current: current.value, retired };
 }
 
 // Only the trusted installer calls this, inside its SQLite transaction.
 export function installFolder(kv: SyncKvStorage, next: Folder, first: boolean) {
-  const current = first ? undefined : installed(kv);
-  if (!first && !current) return false;
-  if (current && sameRegistration(current, next)) return true;
   const key = revisionKey(next);
-  if (kv.get(key) !== undefined) return false;
-  // Retire the old version permanently, even if its grants return.
-  if (current) kv.put(revisionKey(current), false);
-  kv.put(key, true);
+  const retired: string[] = [];
+  if (!first) {
+    const prior = history(kv);
+    if (!prior) return false;
+    if (sameRegistration(prior.current, next)) return true;
+    if (kv.get(key) !== undefined || prior.retired.length >= maxVersions - 1)
+      return false;
+    const previous = revisionKey(prior.current);
+    retired.push(...prior.retired, previous);
+    kv.put(previous, false);
+  }
+  kv.put(key, hash(retired.sort().join("\n")));
   kv.put(currentFolder, next);
   return true;
 }
@@ -250,7 +276,7 @@ export const admitDirect = Effect.fn("coordinator.admitDirect")(function* (
     return deny(409);
   const prepared = yield* prepareDirectAdmission(
     {
-      current: () => installed(kv),
+      current: () => history(kv)?.current,
       retained: (operation) => ({
         registration: kv.get(retainedFolder),
         entry: kv.get(journalKey("Request", operation)),

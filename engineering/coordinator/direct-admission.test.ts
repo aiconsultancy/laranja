@@ -600,3 +600,47 @@ test(
   ),
   30000,
 );
+
+for (const missing of ["current", "retired"])
+  test(
+    "a missing " +
+      missing +
+      " policy marker freezes the surviving reservation after restart",
+    rehearsal((runtime, keys) =>
+      Effect.gen(function* () {
+        const {
+          registration,
+          install,
+          inspect,
+          send,
+          owner,
+          reviewer,
+          reserve,
+          approve,
+        } = yield* fixture(runtime, keys);
+        expect((yield* send(owner, reserve)).status).toBe(200);
+        const next = { ...registration, policyVersion: "v2" };
+        if (missing === "retired") yield* install(next);
+        const saved = yield* inspect;
+        const loss = yield* runtime.request(
+          scope,
+          new Request("https://fixture.invalid/lose-" + missing, {
+            method: "POST",
+          }),
+        );
+        expect(loss.status).toBe(200);
+        yield* runtime.restart;
+        yield* install(registration, undefined, 409);
+        yield* install(next, undefined, 409);
+        yield* install(
+          { ...registration, policyVersion: "v3" },
+          undefined,
+          409,
+        );
+        expect((yield* send(owner, reserve)).status).toBe(403);
+        expect((yield* send(reviewer, approve)).status).toBe(403);
+        expect(yield* inspect).toEqual(saved);
+      }),
+    ),
+    30000,
+  );

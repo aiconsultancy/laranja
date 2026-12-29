@@ -9,6 +9,7 @@ import {
   currentFolder,
   installFolder,
   retainedFolder,
+  revisionKey,
 } from "./direct-admission.ts";
 import { DirectIntent, DirectRegistration } from "./direct-reservation.ts";
 import { Scope } from "./environment.ts";
@@ -83,6 +84,16 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   }
   if (request.method !== "POST") return deny(405);
   const occupied = () => Array.from(kv.list({ limit: 1 })).length !== 0;
+  if (
+    request.url === "https://fixture.invalid/lose-current" ||
+    request.url === "https://fixture.invalid/lose-retired"
+  ) {
+    const folder = yield* Schema.decodeUnknownEffect(DirectRegistration)(
+      kv.get(request.url.endsWith("current") ? currentFolder : retainedFolder),
+      strict,
+    ).pipe(Effect.mapError(failed));
+    return kv.delete(revisionKey(folder)) ? new Response(null) : deny(409);
+  }
   if (request.url === "https://fixture.invalid/orphans")
     return storage.transactionSync(() => {
       if (occupied()) return deny(409);
