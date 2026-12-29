@@ -97,6 +97,18 @@ The observer must authenticate each complete snapshot, bind it to this fresh run
 
 The assessment only compares reported facts. It makes no provider calls and authorises no deletion or reuse. A passing result covers the registered backend footprint at the observed times. Separately verify continuous health, deployment and URL retirement, Access, DNS and other grants, workspace export and retirement, and expiry handling.
 
+### Check Deployment IDs and URL bindings offline
+
+Run `bun test tests/preview-deployment-retirement.test.ts` for the [additional inventory comparison](../src/hosts/preview-deployment-retirement.ts). It requires the complete backend trial above, including the denial trace and final sibling read. Independently register one provider Deployment ID and Deployment URL per retiring generation. Map the moving Preview URL and each alternate to their generation’s deployment. Keep the same order as the registered routes, with at most 64 retiring origins. Pin the sibling and replacement’s current deployment, Deployment URL and stable Preview URL as well. Use distinct canonical IDs and distinct origins apart from the one stable name reused by the replacement.
+
+Obtain three authenticated snapshots for the same account, Worker, Change and run. Use the existing clock and 60-second trial window.
+
+1. After the first denial round and before requesting removal, confirm every retiring binding and the sibling’s current bindings by recorded identity.
+2. After independently confirming preview absence and before reusing the name, look up the retired Preview ID, every old Deployment ID and every registered origin. Require verified absence of the IDs and vacancy of all retiring bindings. Vacancy means the provider maps that origin to no deployment. An outer access gate still denies requests.
+3. After the last backend inventory check and before the fresh sibling read, repeat those lookups. Only the moving Preview URL can be rebound. Require it to point to the exact registered replacement. Reconcile the replacement’s Deployment URL and both original sibling bindings.
+
+The independent operator authenticates complete snapshots, verifies actual targets and rules out concurrent changes. A deletion receipt, failed lookup, or HTTP status cannot prove removal. Keep access revoked and investigate any gap manually. This synthetic comparison makes no requests and grants no permission to delete or reuse resources. It cannot verify DNS or Access cleanup, continuous isolation between snapshots, or live denial on new URLs. Prove these separately before automation.
+
 ## Persistent previews and releases
 
 Use [team access](team-access.md) for private previews and a public live site. Only promote content approved for public access. Both paths share a dedicated origin. Continue to restrict inputs to trusted static content.
