@@ -13,7 +13,6 @@ import {
 import { request } from "../../tests/first-owner-fixture.ts";
 import {
   type fresh,
-  load,
   readReady,
 } from "../../tests/provision-installation-fixture.ts";
 import {
@@ -39,7 +38,19 @@ const codec = Schema.fromJsonString(EnrolmentReceipt);
 const encode = Schema.encodeOption(codec);
 const decode = Schema.decodeOption(codec, { onExcessProperty: "error" });
 export const setup = Effect.fnUntraced(function* (db: Database) {
-  const { original, now, clock, login, at } = yield* install(db);
+  const { original: pending, now, clock, login, at } = yield* install(db);
+  const initial = yield* handoff(db, pending);
+  const ownerToken = yield* login(1);
+  expect(
+    yield* claimFirstOwner(request(ownerToken)).pipe(
+      Effect.provideContext(yield* Layer.build(initial.visitor)),
+      at,
+    ),
+  ).toBe("claimed");
+  // Retain the terminal claim independently. The pending installation
+  // snapshot alone permits any valid decision on the original reservation.
+  const original = readReady(db, (current) => retained(current, pending));
+  const owner = original.control.invitation?.record;
   const {
     visitor: services,
     reader,
@@ -47,14 +58,6 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     epoch,
   } = yield* handoff(db, original);
   const visitor = yield* Layer.build(services);
-  const ownerToken = yield* login(1);
-  expect(
-    yield* claimFirstOwner(request(ownerToken)).pipe(
-      Effect.provideContext(visitor),
-      at,
-    ),
-  ).toBe("claimed");
-  const owner = readReady(db).control.invitation?.record;
   const plan = original.inventory.resources.project;
   ok(owner?.state === "claimed" && plan);
   db.run(
@@ -131,7 +134,6 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     let found: typeof EnrolmentReceipt.Type | null = null;
     readReady(db, (snapshot) => {
       retained(snapshot, original);
-      ok(isDeepStrictEqual(snapshot.control.invitation?.record, owner));
       const row = db
         .query<{ data: string }, []>("SELECT data FROM enrolment WHERE id=1")
         .get();
@@ -154,7 +156,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     verify: trackedAccess,
     platformPin: () => structuredClone(pin),
     current: (time, control) => {
-      writer.assertBound(db, time, control.store);
+      writer.assertBound(db, time, control.store, original);
       recorded(db);
       return structuredClone(current);
     },
@@ -163,19 +165,13 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
       const insert = db.prepare("INSERT OR IGNORE INTO enrolment VALUES(1,?)");
       return writer.commit(
         db,
-        () => {
-          const live = load(db);
-          return (
-            isDeepStrictEqual(current, expected) &&
-            expected.nomination.scope === scope &&
-            isDeepStrictEqual(receipt.nomination, expected.nomination) &&
-            isDeepStrictEqual(owner, expected.nomination.owner) &&
-            isDeepStrictEqual(live.inventory, original.inventory) &&
-            isDeepStrictEqual(live.control.invitation?.record, owner) &&
-            !db.query("SELECT id FROM enrolment WHERE id=1").get() &&
-            guard()
-          );
-        },
+        () =>
+          isDeepStrictEqual(current, expected) &&
+          expected.nomination.scope === scope &&
+          isDeepStrictEqual(receipt.nomination, expected.nomination) &&
+          isDeepStrictEqual(owner, expected.nomination.owner) &&
+          !db.query("SELECT id FROM enrolment WHERE id=1").get() &&
+          guard(),
         () => strictEqual(insert.run(data).changes, 1),
       );
     },
@@ -230,6 +226,7 @@ export const setup = Effect.fnUntraced(function* (db: Database) {
     recorded,
     now,
     original,
+    pending,
     reader,
     visitor,
     clock,

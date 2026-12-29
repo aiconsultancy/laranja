@@ -77,7 +77,7 @@ export function save(
 }
 // A committed seed mismatch requires reconciliation even if an apparently
 // valid pair reappears. Never clear this separate marker during provisioning.
-function quarantine(db: InstallationJournal) {
+export function quarantine(db: InstallationJournal) {
   // A local failure on one statement must not skip the other. Read both
   // stops back after both attempts, including silently ignored updates.
   const attempt = Option.liftThrowable((sql: string) => db.run(sql));

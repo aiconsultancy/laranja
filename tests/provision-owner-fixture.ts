@@ -25,6 +25,7 @@ import {
   initialFor,
   load,
   operator,
+  quarantine,
   readReady,
 } from "./provision-installation-fixture.ts";
 import type { InstallationJournal } from "./provision-journal.ts";
@@ -207,7 +208,9 @@ export const handoff = Effect.fnUntraced(function* (
         journal: InstallationJournal,
         clock: typeof time,
         binding: typeof store,
+        expected: Snapshot,
       ) {
+        deepStrictEqual(original, expected);
         ok(journal === db && clock === time && binding === store);
       },
       commit: (
@@ -223,15 +226,24 @@ export const handoff = Effect.fnUntraced(function* (
         // commit. A failure can lose that sample but leaves readiness off.
         // On refusal, commit any later second before restoring readiness
         // separately. A pass cannot advance the second.
-        return db
-          .transaction(() => {
-            if (!guard()) return false;
-            active = undefined;
-            submit();
-            session.commit();
-            return true;
-          })
-          .immediate();
+        try {
+          return db
+            .transaction(() => {
+              validateRead(load(db));
+              if (!guard()) return false;
+              active = undefined;
+              submit();
+              session.commit();
+              return true;
+            })
+            .immediate();
+        } catch (error) {
+          // A contradiction or uncertain write must not become a time-only
+          // commit. Persist the stop outside the failed transaction.
+          active = undefined;
+          quarantine(db);
+          throw error;
+        }
       },
     },
     // All other probe inputs are fixed. Both pin checks and the probe

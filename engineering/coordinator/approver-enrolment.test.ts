@@ -199,7 +199,7 @@ test("a fresh human must explicitly confirm this nomination on this installation
         signIn,
         confirm,
         now,
-        original,
+        pending,
         registration,
         hostFor,
       } = yield* setup(db);
@@ -260,7 +260,7 @@ test("a fresh human must explicitly confirm this nomination on this installation
         expect(
           (yield* Effect.flip(run(invalid, { verify: unexpected }))).status,
         ).toBe(403);
-      save(db, original);
+      save(db, pending);
       expect((yield* Effect.flip(run())).status).toBe(503);
       expect(() => recorded(db)).toThrow();
       expect(db.query("SELECT id FROM enrolment").get()).toBeNull();

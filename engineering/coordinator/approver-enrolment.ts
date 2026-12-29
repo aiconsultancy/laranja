@@ -102,7 +102,9 @@ type Receipt = typeof EnrolmentReceipt.Type;
 // take both samples before journal I/O, even on a time-based denial.
 // The operator resolves project, policy and version independently of the
 // nomination. Fence the registration, actual installation and
-// terminal owner record under the installation lock. Acquire the write
+// terminal owner record under the installation lock. Every owner and
+// inventory read must quarantine a contradiction with the independently
+// retained claim, including under the write lock. Acquire the write
 // transaction before comparing them and the empty slot. Run guard once,
 // immediately before synchronous insertion.
 // Commit together with dispatch readiness. False means definitely not
@@ -116,6 +118,8 @@ interface EnrolmentHost {
   ) => unknown;
   // Independently retained after the protected Platform read. The pin
   // is local to this operator and fenced through the synchronous insert.
+  // Read synchronously, including inside the open transaction. Do not
+  // use a journal reader that requires readiness or starts another lock.
   readonly platformPin: () => unknown;
   readonly insertIfCurrent: (
     expected: Registration,
@@ -300,12 +304,11 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
         end: recordedAt + 1,
       };
       let uncertain = false;
-      const current = () => {
-        uncertain = true;
-        const error = invitationSubmissionFailure(clock, advance, window);
-        uncertain = error?.reason === "unavailable";
-        return !error;
-      };
+      const pinMatches = Option.liftThrowable(() =>
+        Option.exists(readPin(host.platformPin()), (live) =>
+          samePin(live, pin),
+        ),
+      );
       const decoded = makeReceipt({
         action: "EnrolApprover",
         nomination,
@@ -330,10 +333,12 @@ export const enrolApprover = Effect.fn("installation.enrolApprover")(
             return false;
           }
           open = false;
-          passed =
-            Option.exists(readPin(host.platformPin()), (live) =>
-              samePin(live, pin),
-            ) && current();
+          uncertain = true;
+          // Even a changed or unavailable pin must retain an observed expiry.
+          const matches = pinMatches();
+          const error = invitationSubmissionFailure(clock, advance, window);
+          uncertain = Option.isNone(matches) || error?.reason === "unavailable";
+          passed = !error && Option.contains(matches, true);
           return passed;
         });
         if (repeated || uncertain) return null;
