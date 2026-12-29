@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -46,6 +47,12 @@ const prepare = Effect.fnUntraced(function* (root: string) {
     symlinkSync(path, join(bin, name));
   }
   symlinkSync(process.execPath, join(bin, "bun"));
+  const observer = join(bin, "observe.ts");
+  copyFileSync(
+    join(import.meta.dir, "installation-signal-fixture.ts"),
+    observer,
+  );
+  chmodSync(observer, 0o700);
   const platform = process.platform + "-" + process.arch;
   const url =
     "https://github.com/aiconsultancy/laranja/releases/download/" +
@@ -70,7 +77,7 @@ const prepare = Effect.fnUntraced(function* (root: string) {
     Bun.build({
       entrypoints: [join(import.meta.dir, "installation-launcher-fixture.ts")],
       target: "bun",
-      banner: "#!/usr/bin/env bun",
+      banner: "#!/usr/bin/env observe.ts",
     }),
   );
   const [executable] = built.outputs;
@@ -90,7 +97,7 @@ test(
   "the verified launcher resumes the same journal and reports only a verified owner state across processes",
   () =>
     Effect.gen(function* () {
-      using seed = fresh();
+      const seed = yield* Effect.acquireDisposable(Effect.sync(() => fresh()));
       const root = dirname(seed.filename);
       seed.close();
       const bin = yield* prepare(root);
@@ -113,6 +120,7 @@ test(
           String((scenario === "interrupt" ? now - 60 : now) * 1000),
         );
         writeFileSync(join(root, "calls"), "");
+        writeFileSync(join(root, "signals"), "");
         const result = Bun.spawnSync(
           [
             "/bin/bash",
@@ -137,12 +145,17 @@ test(
             },
             stdout: "pipe",
             stderr: "pipe",
-            timeout: 15_000,
+            timeout: 40_000,
+            killSignal: "SIGKILL",
           },
+        );
+        expect(readFileSync(join(root, "signals"), "utf8")).toBe(
+          scenario === "interrupt" ? "install SIGKILL\n" : "",
         );
         const calls = readFileSync(join(root, "calls"), "utf8")
           .trim()
           .split("\n")
+          .filter(Boolean)
           .map((line) => line.split(" "));
         expect(new Set(calls.map(([, pid]) => pid)).size).toBe(calls.length);
         const output = result.stdout.toString() + result.stderr.toString();
@@ -159,6 +172,14 @@ test(
         return readReady(db);
       };
       const receipt = join(root, "original");
+      const release = join(root, "release");
+      const bytesOnDisk = readFileSync(release);
+      writeFileSync(release, Buffer.concat([bytesOnDisk, Buffer.from("\n")]));
+      const bad = run("normal");
+      expect(bad.exit).toBe(1);
+      expect(bad.output).toContain("release checksum mismatch");
+      expect(bad.calls).toEqual([]);
+      writeFileSync(release, bytesOnDisk);
       const interrupted = run("interrupt");
       expect(interrupted.output).toContain("install failed");
       expect(interrupted.exit).toBe(1);
