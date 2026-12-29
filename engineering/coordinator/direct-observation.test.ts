@@ -234,7 +234,16 @@ test.each([
               path,
             )).status,
           ).toBe(409);
+          yield* command("journal-fault");
+          expect((yield* view).status).toBe(503);
+          yield* command("late-return", String(observedAt + 60000));
+          expect((yield* view).status).toBe(403);
+          yield* command("journal-fault");
+          yield* command("late-return", String(observedAt + 30001));
           const bucket = yield* runtime.bucket;
+          yield* Effect.promise(() => bucket.put("release", "{}"));
+          expect((yield* view).status).toBe(409);
+          yield* Effect.promise(() => bucket.delete("release"));
           yield* Effect.promise(() => bucket.delete(manifestKey(first)));
           expect((yield* view).status).toBe(503);
           yield* command("late-return", String(observedAt + 60000));

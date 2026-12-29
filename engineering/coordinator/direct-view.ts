@@ -1,5 +1,5 @@
 import type { DurableObjectState } from "@cloudflare/workers-types";
-import { Clock, Effect, Option, Schema } from "effect";
+import { Cause, Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
 import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
@@ -29,6 +29,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
   bindings: TrustedBindings,
   request: Request,
   beforeReturn: Effect.Effect<void> = Effect.void,
+  beforeJournal: Effect.Effect<void> = Effect.void,
 ) {
   const { kv } = ctx.storage;
   const live = applied(kv.get("applied"));
@@ -93,6 +94,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
     )
       return unavailable();
 
+    yield* beforeJournal;
     const entry = decision(kv.get(journalKey("Observe", operation)));
     if (Option.isNone(entry)) return unavailable();
     const { input } = entry.value;
@@ -156,7 +158,13 @@ export const directView = Effect.fn("coordinator.directView")(function* (
       ],
     });
     return { observedAt, measured, stale };
-  }).pipe(Effect.orElseSucceed((error) => error));
+  }).pipe(
+    Effect.orElseSucceed((error) => error),
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterrupts(cause),
+      () => Effect.succeed(unavailable()),
+    ),
+  );
 
   // Failed backing reads disclose state too. Check the same grant and
   // signed session at delivery regardless of the outcome.

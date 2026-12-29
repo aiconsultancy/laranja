@@ -18,6 +18,7 @@ import { fixture, json, rehearsal } from "./direct-test-fixture.ts";
 import { Environment } from "./environment.ts";
 import { measureApplied } from "./observe.ts";
 import { namespace } from "./selected-fixture.ts";
+import { originKey } from "./static-origin.ts";
 
 const encode = Schema.encodeEffect(Schema.fromJsonString(DirectExecution));
 const denied = () => Promise.reject(new Error("unexpected storage operation"));
@@ -288,6 +289,16 @@ test(
       expect((yield* read(owner, reserve)).status).toBe(400);
       expect(yield* inspect).toBe(settled);
       expect((yield* fetchSite(origin + "/")).status).toBe(200);
+      const provider = yield* runtime.origin;
+      const key = originKey(scope);
+      const pointer = yield* Effect.promise(() => provider.get(key));
+      if (!pointer)
+        return yield* Effect.die("Missing provider acknowledgement");
+      const pointerBytes = yield* Effect.promise(() => pointer.arrayBuffer());
+      yield* Effect.promise(() => provider.delete(key));
+      expect((yield* read(owner)).status).toBe(503);
+      yield* Effect.promise(() => provider.put(key, pointerBytes));
+      expect((yield* read(owner)).status).toBe(200);
       const restored = yield* runtime.bucket;
       yield* Effect.promise(() => restored.delete(manifestKey(first)));
       expect((yield* read(owner)).status).toBe(503);

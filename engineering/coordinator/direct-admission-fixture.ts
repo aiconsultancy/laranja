@@ -98,6 +98,10 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
   )
     return Response.json(Array.from(kv.list({})));
   if (request.method !== "POST") return deny(405);
+  if (request.url === "https://fixture.invalid/journal-fault") {
+    kv.put("fixture:journal-fault", kv.get("fixture:journal-fault") !== true);
+    return new Response(null);
+  }
   const missing = [
     "applied",
     "count",
@@ -232,6 +236,9 @@ const run = Effect.fnUntraced(function* (host: Host, request: Request) {
       bindings,
       request,
       typeof returned === "number" ? fake.setTime(returned) : Effect.void,
+      kv.get("fixture:journal-fault") === true
+        ? Effect.die("journal read failed")
+        : Effect.void,
     ).pipe(Effect.provideService(Clock.Clock, fake));
   }
   const intent = yield* Schema.decodeEffect(codec)(raw, strict).pipe(
