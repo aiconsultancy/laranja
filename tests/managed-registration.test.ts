@@ -488,11 +488,16 @@ test("command-only proof is needed on the original run even when the test key ma
           read: unchanged,
           authorizedHistory: () => true,
           confirmedHistory: () => true,
-          eligible: (_, attempt) =>
+          eligible: (selection, attempt) =>
             attempt.action === "reuse" &&
-            sameRun(attempt.run, retained.run) &&
-            attempt.result.result === "passed" &&
-            attempt.result.durationMs === retained.durationMs,
+            !!selection.execution &&
+            exact(retained, {
+              run: attempt.run,
+              execution: selection.execution,
+              termination: "exited",
+              exitCode: attempt.result.result === "passed" ? 0 : 1,
+              durationMs: attempt.result.durationMs,
+            }),
         },
       });
     expect((yield* check(reader)).history.test).toMatchObject({
@@ -502,11 +507,18 @@ test("command-only proof is needed on the original run even when the test key ma
     const empty = yield* open(yield* database);
     empty.exec("PRAGMA query_only=ON");
     expect((yield* Effect.flip(check(empty))).phase).toBe("grant");
-    retained = ManagedCommandExit.make({
-      ...exit,
-      durationMs: ManagedCommandExit.fields.durationMs.make(508),
-    });
-    expect((yield* Effect.flip(check(reader))).phase).toBe("grant");
+    for (const patch of [
+      { durationMs: 508 },
+      { exitCode: 1 },
+      { execution: { ...exit.execution, commandDigest: "c".repeat(64) } },
+      { run: { ...run, id: "12345678-1234-4123-a123-123456789012" } },
+    ]) {
+      retained = yield* Schema.decodeUnknownEffect(ManagedCommandExit)({
+        ...exit,
+        ...patch,
+      });
+      expect((yield* Effect.flip(check(reader))).phase).toBe("grant");
+    }
   }).pipe(Effect.scoped, Effect.runPromise));
 
 // The public example stands in for independently approved integrated
@@ -758,6 +770,12 @@ test.each(["passed", "failed", "changed HTML", "changed CSS"] as const)(
         offerPath(receipt, registration.generation),
       ]);
       writes.length = 0;
+      const altered = {
+        ...registration,
+        receipt: { ...receipt, expires: receipt.expires - 1 },
+      };
+      expect((yield* send(altered, checker)).status).toBe(412);
+      expect(writes).toEqual([]);
       for (const token of [publisher, reviewer, owner, unrelated])
         expect((yield* send(registration, token)).status).toBe(403);
       expect(writes).toEqual([]);
@@ -783,12 +801,11 @@ test.each(["passed", "failed", "changed HTML", "changed CSS"] as const)(
       expect(writes).toEqual(["release", "release"]);
       expect(yield* served(preview, verifier)).toBe(expected);
       const status = yield* send({ action: "status" }, owner);
-      expect(yield* Effect.promise<unknown>(() => status.json())).toMatchObject(
-        {
-          generation: 3,
-          current: prior.artifactDigest,
-          currentEvidence: prior.promote.evidence,
-        },
-      );
+      expect(yield* Effect.promise<unknown>(() => status.json())).toEqual({
+        generation: 3,
+        previous: null,
+        current: prior.artifactDigest,
+        currentEvidence: prior.promote.evidence,
+      });
     }).pipe(Effect.scoped, Effect.runPromise),
 );
