@@ -4,6 +4,7 @@ import {
   CandidatePin,
   ChangeScope,
   PlanError,
+  type Revision,
   SourceAlias,
 } from "../preview-plan/index.ts";
 import { Policy, Principal, type verifier } from "./access.ts";
@@ -47,8 +48,9 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 interface AcceptanceHost extends Host {
-  // Atomically compare settings, the signed intake and protected move, and
-  // this comparison under the snapshot policy against current journal bytes.
+  // Atomically compare settings, intake, protected move and the coordinator
+  // view under current policy. Fence both journal writes and candidate ref
+  // changes, including deletion and recreation, through either outcome.
   readonly recordIfCurrent: (
     review: typeof Comparison.Type,
     expected: Snapshot,
@@ -258,18 +260,65 @@ const verifyDecision = Effect.fnUntraced(function* (
   return { current, by };
 });
 
-const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
-  const tip = snapshot.accepted;
+function pending(snapshot: Snapshot, tip: Tip) {
+  return (
+    tip.head === snapshot.head &&
+    tip.refGeneration === snapshot.refGeneration &&
+    tip.refGeneration === snapshot.settled.length + 1 &&
+    !snapshot.settled.includes(tip.head) &&
+    !snapshot.rejected.includes(tip.head)
+  );
+}
+
+function consistent(snapshot: Snapshot) {
+  const { accepted, incoming, head, refGeneration, settled } = snapshot;
+  if (snapshot.acceptedHead !== (accepted?.head ?? null)) return false;
   if (
-    snapshot.acceptedHead !== (tip?.head ?? null) ||
-    snapshot.settledThrough > snapshot.refGeneration ||
-    (!snapshot.incoming &&
-      snapshot.settledThrough !== snapshot.refGeneration) ||
-    (tip &&
-      (tip.refGeneration > snapshot.settledThrough ||
-        snapshot.rejected.includes(tip.head)))
+    accepted &&
+    (settled[accepted.refGeneration - 1] !== accepted.head ||
+      snapshot.rejected.includes(accepted.head))
+  )
+    return false;
+  if (incoming) return pending(snapshot, incoming);
+  return (
+    settled.length === refGeneration &&
+    (!refGeneration || settled.at(-1) === head)
+  );
+}
+
+// Pure transition for the trusted host to persist with the ref observation.
+// Settle an overtaken move first. No later approval can revive a closed SHA.
+export const observeSettingsMove = Effect.fnUntraced(function* (
+  snapshot: Snapshot,
+  head: typeof Revision.Type,
+  incoming?: Tip,
+) {
+  if (
+    !consistent(snapshot) ||
+    snapshot.refGeneration === Number.MAX_SAFE_INTEGER
   )
     return yield* unavailable();
+  if (head === snapshot.head) return snapshot;
+  const { incoming: previous, ...current } = snapshot;
+  const settled = previous
+    ? [...snapshot.settled, previous.head]
+    : snapshot.settled;
+  const moved = {
+    ...current,
+    head,
+    settled,
+    refGeneration: GitSettingsSnapshot.fields.refGeneration.make(
+      snapshot.refGeneration + 1,
+    ),
+  };
+  if (incoming && pending(moved, incoming) && incoming.base === snapshot.head)
+    return { ...moved, incoming };
+  return { ...moved, settled: [...settled, head] };
+});
+
+const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
+  const tip = snapshot.accepted;
+  if (!consistent(snapshot)) return yield* unavailable();
   // Git supplies the actual parent of the next patch. Only an accepted
   // receipt supplies effective preferences, even after an unapproved move.
   const prior = tip
@@ -325,16 +374,6 @@ const assess = Effect.fnUntraced(function* (
   });
 });
 
-function pending(snapshot: Snapshot, tip: Tip) {
-  return (
-    tip.head === snapshot.head &&
-    tip.refGeneration === snapshot.refGeneration &&
-    tip.refGeneration === snapshot.settledThrough + 1 &&
-    tip.head !== snapshot.acceptedHead &&
-    !snapshot.rejected.includes(tip.head)
-  );
-}
-
 // An authorised decision on an observed protected tip is final. A stale
 // snapshot, expired caller or unavailable store cannot decide that tip.
 export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
@@ -353,7 +392,7 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     )
       return yield* result.failure;
 
-    const settled = { ...previous, settledThrough: tip.refGeneration };
+    const settled = { ...previous, settled: [...previous.settled, tip.head] };
     const next = Result.isFailure(result)
       ? { ...settled, rejected: [...snapshot.rejected, tip.head] }
       : {

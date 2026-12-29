@@ -23,10 +23,12 @@ import {
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
 import {
+  CandidatePin,
   EntryIdentity,
   PlanError,
   RepositoryPath,
   Revision,
+  SourceAlias,
 } from "../src/preview-plan/index.ts";
 import { candidate } from "./hosted-client-fixture.ts";
 import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
@@ -48,6 +50,15 @@ const access = {
     { principal: "user:reporter", team: "ops" },
   ],
 };
+const recoveryPolicy = {
+  ...access,
+  members: [
+    ...access.members,
+    { principal: "user:new-owner", team: "ops" },
+    { principal: "user:new-reviewer", team: "ops" },
+  ],
+};
+
 const base = "a".repeat(40);
 const head = "b".repeat(40);
 const prior = {
@@ -63,7 +74,7 @@ const state = {
   base,
   head: base,
   refGeneration: 0,
-  settledThrough: 0,
+  settled: [],
   policy: access,
   prior,
   locked: { guidance: false, warningHours: false },
@@ -79,7 +90,7 @@ const firstMove = { ...state, ...advance(state, head) };
 const initialized = {
   ...firstMove,
   acceptedHead: head,
-  settledThrough: firstMove.refGeneration,
+  settled: [head],
 };
 const request = (jwt = owner) =>
   new Request("https://example.com", {
@@ -90,6 +101,7 @@ const sameProposal = Schema.toEquivalence(SettingsPatch);
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 const sameReview = Schema.toEquivalence(Comparison);
+const sameSource = Schema.toEquivalence(CandidatePin.fields.source);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 const host = (snapshot: unknown) => ({
   current: () => snapshot,
@@ -122,7 +134,11 @@ warningHours: 4`;
 
 const signed = (jwt: string, policy: typeof access = access) =>
   authorize(JSON.stringify(policy), request(jwt));
-type Fixture = Omit<typeof state, "accepted" | "acceptedHead" | "rejected"> & {
+type Fixture = Omit<
+  typeof state,
+  "accepted" | "acceptedHead" | "rejected" | "settled"
+> & {
+  settled: readonly string[];
   acceptedHead: string | null;
   rejected: readonly string[];
   accepted: typeof GitSettingsReceipt.Type | null;
@@ -150,6 +166,8 @@ type Scenario =
   | "empty-remove"
   | "mode"
   | "unchanged"
+  | "alternative-first"
+  | "repeat-tip"
   | "other-intake";
 const config = RepositoryPath.make("laranja.yaml");
 const readme = RepositoryPath.make("README.md");
@@ -225,7 +243,10 @@ const submitted = Effect.fnUntraced(function* (
   priorTree?: GitTree,
 ) {
   const second = current.accepted !== null;
-  const { changeId, revision } = target(current);
+  const { changeId, revision } =
+    scenario === "repeat-tip"
+      ? { changeId: "repeat", revision: "c".repeat(40) }
+      : target(current);
   const git = gitMove(current, revision, text, scenario, priorTree);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
   const authorToken = second
@@ -269,6 +290,16 @@ const submitted = Effect.fnUntraced(function* (
   const proposalDigest = hash(
     yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(proposal),
   );
+  // Authoritative branch state exists independently of coordinator reports.
+  let live = {
+    source: yield* Schema.decodeUnknownEffect(SourceAlias)({
+      ...current.source,
+      ref: "refs/heads/" + proposal.changeId,
+    }),
+    revision: git.next.revision,
+    generation: CandidatePin.fields.generation.make(1),
+    available: true,
+  };
   const sync = yield* Schema.decodeUnknownEffect(SyncChange)({
     action: "sync",
     expected: 0,
@@ -280,8 +311,7 @@ const submitted = Effect.fnUntraced(function* (
         {
           ...candidate,
           base: patch.base,
-          revision,
-          source: { ...source, ref: "refs/heads/" + proposal.changeId },
+          ...live,
           specification: patch.digest,
         },
         {
@@ -298,6 +328,28 @@ const submitted = Effect.fnUntraced(function* (
       selections: [],
     },
   });
+  // This ref can move independently of reports to the coordinator. A
+  // delete/recreate at the same SHA must still advance the live generation.
+  const changeCandidate = (revision: typeof Revision.Type | null) => {
+    live = {
+      ...live,
+      available: revision !== null,
+      revision: revision ?? live.revision,
+      generation: CandidatePin.fields.generation.make(live.generation + 1),
+    };
+  };
+  const candidateMatches = (view: typeof Comparison.Type) => {
+    const row = view.candidates.find(
+      (row) => row.pin.candidateId === candidate.candidateId,
+    );
+    return (
+      row &&
+      row.available === live.available &&
+      row.pin.generation === live.generation &&
+      row.pin.revision === live.revision &&
+      sameSource(row.pin.source, live.source)
+    );
+  };
   const { env, values } = fixture();
   const validate = () => Effect.die("No preview receipt");
   // The source operator can report a patch proposed by another Admin.
@@ -363,13 +415,52 @@ const submitted = Effect.fnUntraced(function* (
     pin.specification !== patch.digest
   )
     return yield* Effect.die("Missing signed approval for the patch");
-  const observed = early ?? (yield* move(approved));
+  const retire = (
+    which: "all" | "alternative",
+    expected: typeof approved.sequence,
+  ) =>
+    Effect.gen(function* () {
+      // Removal can occur before the coordinator sees it.
+      if (which === "all" && live.available) changeCandidate(null);
+      const deleted = yield* Schema.decodeEffect(SyncChange)({
+        ...sync,
+        expected,
+        change: {
+          ...sync.change,
+          candidates: sync.change.candidates.map((c) =>
+            c.candidateId === pin.candidateId
+              ? { ...c, ...live }
+              : {
+                  ...c,
+                  available: false,
+                  generation: c.generation + 1,
+                },
+          ),
+        },
+      });
+      const latest = yield* coordinateChange(
+        env.STORE,
+        author,
+        deleted,
+        validate,
+      );
+      expect(latest.candidates[0].available).toBe(which === "alternative");
+      expect(latest.candidates[0].approvalStatus).toBe(
+        which === "all" ? "stale" : "current",
+      );
+      return latest;
+    });
+  const atMove =
+    scenario === "alternative-first"
+      ? yield* retire("alternative", approved.sequence)
+      : approved;
+  const observed = early ?? (yield* move(atMove));
   const incoming = {
     ...structuredClone(observed),
     proposal: proposed,
     approvalSequence: approved.sequence,
     pin,
-    review: approved,
+    review: atMove,
   };
   // Capture an authenticated comparison, never a later version of its bytes.
   // At commit compare its digest directly to the live coordinator store.
@@ -391,6 +482,7 @@ const submitted = Effect.fnUntraced(function* (
           !sameProposal(expected.incoming.proposal, intake) ||
           !sameObservation(expected.incoming, observed) ||
           !sameReview(review, view) ||
+          !candidateMatches(view) ||
           !journalMatches(view)
         )
           return false;
@@ -416,43 +508,17 @@ const submitted = Effect.fnUntraced(function* (
       writer: bind(review, currentPolicy),
     };
   });
-  const retire = (which: "all" | "alternative") =>
-    Effect.gen(function* () {
-      // Report candidate removal through the same authoritative coordinator.
-      const deleted = yield* Schema.decodeEffect(SyncChange)({
-        ...sync,
-        expected: approved.sequence,
-        change: {
-          ...sync.change,
-          candidates: sync.change.candidates.map((c) =>
-            which === "alternative" && c.candidateId === pin.candidateId
-              ? c
-              : {
-                  ...c,
-                  available: false,
-                  generation: c.generation + 1,
-                },
-          ),
-        },
-      });
-      const latest = yield* coordinateChange(
-        env.STORE,
-        author,
-        deleted,
-        validate,
-      );
-      expect(latest.candidates[0].available).toBe(which === "alternative");
-      expect(latest.candidates[0].approvalStatus).toBe(
-        which === "all" ? "stale" : "current",
-      );
-      return { review: latest, writer: bind(latest) };
-    });
+  const report = (which: "all" | "alternative") =>
+    retire(which, atMove.sequence).pipe(
+      Effect.map((review) => ({ review, writer: bind(review) })),
+    );
   return {
     incoming,
     authorToken,
-    cleanup: retire("all"),
-    retireOther: retire("alternative"),
-    writer: bind(approved),
+    changeCandidate,
+    cleanup: report("all"),
+    retireOther: report("alternative"),
+    writer: bind(atMove),
     refresh,
     tree: git.next,
   };
@@ -479,6 +545,7 @@ const reviewed = Effect.fnUntraced(function* (
 
 export {
   access,
+  recoveryPolicy,
   advance,
   firstMove,
   head,

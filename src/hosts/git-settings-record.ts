@@ -83,7 +83,8 @@ export const GitSettingsSnapshot = Schema.Struct({
   locked: locks,
   head: Revision,
   refGeneration,
-  settledThrough: refGeneration,
+  // One SHA per closed generation, including undecidable and overtaken moves.
+  settled: Schema.Array(Revision),
   acceptedHead: Schema.NullOr(Revision),
   accepted: Schema.NullOr(GitSettingsReceipt),
   rejected: Schema.Array(Revision),

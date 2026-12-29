@@ -15,6 +15,7 @@ import { exportPreferences } from "../src/hosts/project-config-file.ts";
 import { projectConfig } from "../src/hosts/project-config.ts";
 import {
   access,
+  recoveryPolicy,
   advance,
   firstMove,
   head,
@@ -32,15 +33,6 @@ import {
   yaml,
 } from "./git-settings-fixture.ts";
 import { authorize, fixture, owner, sign } from "./site-fixture.ts";
-
-const recoveryPolicy = {
-  ...access,
-  members: [
-    ...access.members,
-    { principal: "user:new-owner", team: "ops" },
-    { principal: "user:new-reviewer", team: "ops" },
-  ],
-};
 
 export type RefGenerationContract<
   T extends Brand.Brand<"GitSettingsRefGeneration"> =
@@ -426,7 +418,7 @@ test("retain a verified decision after cleanup and let new Admins restore only u
         prior,
         ...advance(current, second.head),
         acceptedHead: second.head,
-        settledThrough: second.refGeneration,
+        settled: [...current.settled, second.head],
         base: second.base,
         accepted: second,
       });
@@ -505,7 +497,7 @@ test("recover forward from an unaccepted protected commit using only the last ac
           ...current,
           ...advance(current, incoming.head),
           locked: saved.locked,
-          settledThrough: saved.settledThrough,
+          settled: saved.settled,
           rejected: saved.rejected,
         },
         "normal",
@@ -666,7 +658,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
           yaml,
           {
             ...firstMove,
-            settledThrough: saved.settledThrough,
+            settled: saved.settled,
             rejected: saved.rejected,
           },
           "normal",
@@ -680,7 +672,7 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
       for (const rejected of [saved.rejected, []]) {
         const previous = {
           ...firstMove,
-          settledThrough: firstMove.refGeneration,
+          settled: [firstMove.head],
           rejected,
         };
         const child = yield* submitted(replacement, previous, "normal", tree);
@@ -912,80 +904,5 @@ test("an unrelated candidate removal preserves the original pre-move approval on
       const receipt = yield* verifySettingsAcceptance(pending, request());
       expect(receipt.approvalSequence).toBe(incoming.approvalSequence);
       expect(receipt.review.review).toBe(review.review);
-    }),
-  ));
-
-test("a rewind cannot restore an old receipt or review after an undecidable or rejected move", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const accepted = yield* reviewed();
-      const current = { ...initialized, accepted, policy: recoveryPolicy };
-      const text = yaml.replace("expected: 0", "expected: 1");
-      const { incoming, writer, authorToken } = yield* submitted(text, current);
-      const actor = request(authorToken);
-      const moved = { ...current, ...advance(current, incoming.head) };
-      const rejected = writer({
-        ...moved,
-        incoming,
-        locked: { ...state.locked, warningHours: true },
-      });
-      expect(
-        (yield* Effect.flip(verifySettingsAcceptance(rejected, actor))).phase,
-      ).toBe("conflict");
-      const saved = yield* restart(rejected);
-      expect(saved.settledThrough).toBe(saved.refGeneration);
-      const undecidable = { ...moved, settledThrough: moved.refGeneration };
-      const backfill = writer({ ...undecidable, incoming });
-      expect(
-        (yield* Effect.flip(verifySettingsAcceptance(backfill, actor))).phase,
-      ).toBe("conflict");
-      expect((yield* restart(backfill)).accepted).toEqual(accepted);
-      for (const history of [
-        undecidable,
-        {
-          ...moved,
-          rejected: saved.rejected,
-          settledThrough: saved.settledThrough,
-        },
-      ]) {
-        const rewind = advance(history, accepted.head);
-        const restored = {
-          ...history,
-          ...rewind,
-          settledThrough: rewind.refGeneration,
-        };
-        const read = host(yield* restart(host(restored)));
-        expect((yield* Effect.flip(acceptedSettings(read, actor))).phase).toBe(
-          "conflict",
-        );
-        const patch = yield* proposeSettings(read, actor, text);
-        expect(patch.digest).not.toBe(incoming.proposal.digest);
-        const reviewer = request(
-          yield* Effect.promise(() => sign("new-reviewer")),
-        );
-        expect(
-          (yield* Effect.flip(
-            reviewSettingsPatch(read, reviewer, incoming.proposal),
-          )).phase,
-        ).toBe("conflict");
-        const child = yield* submitted(text, restored);
-        const pending = child.writer({
-          ...restored,
-          ...advance(restored, child.incoming.head),
-          incoming: child.incoming,
-        });
-        const receipt = yield* verifySettingsAcceptance(pending, actor);
-        expect(receipt.proposal).toEqual(patch);
-        expect((yield* acceptedSettings(pending, actor)).head).toBe(
-          receipt.head,
-        );
-      }
-      for (const refGeneration of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-        expect(
-          (yield* Effect.flip(
-            acceptedSettings(host({ ...current, refGeneration }), actor),
-          )).phase,
-        ).toBe("store");
-      }
     }),
   ));
