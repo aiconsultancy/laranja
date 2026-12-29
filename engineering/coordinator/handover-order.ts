@@ -2,6 +2,10 @@ import { Schema } from "effect";
 
 import { Principal } from "../../src/release/index.ts";
 
+export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+  Schema.brand("TrialWriterEpoch"),
+);
+
 // The SHA-256 of the exact CONTROL text. It binds the step, scope, epoch,
 // target and every named person.
 export const OrderDigest = Schema.String.check(

@@ -24,9 +24,24 @@ type Route =
       readonly path: "/p/coordinator-import-status";
       readonly target: "/_import-status";
     };
-export type Operation = Route & {
-  readonly decode: (body: string) => Effect.Effect<unknown, Schema.SchemaError>;
+type ReceiptRoute = {
+  readonly path: "/p/coordinator-receipt";
+  readonly target: "/_handover-receipt";
+  readonly inspect: (
+    body: string,
+    scope: typeof ProductionEnvironment.Type,
+    order: typeof OrderDigest.Type,
+    status: 200 | 409,
+  ) => object | undefined;
 };
+export type Operation =
+  | ReceiptRoute
+  | (Route & {
+      readonly inspect?: never;
+      readonly decode: (
+        body: string,
+      ) => Effect.Effect<unknown, Schema.SchemaError>;
+    });
 
 const assertion = "Cf-Access-Jwt-Assertion";
 const orderHeader = "X-Laranja-Order";
@@ -47,6 +62,7 @@ const dispatch = Effect.fn("operator.dispatch")(function* (
   env: Bindings,
   scope: typeof ProductionEnvironment.Type,
   operation: Operation,
+  order: typeof OrderDigest.Type,
   headers: Record<string, string>,
 ) {
   const response = yield* Effect.tryPromise({
@@ -60,13 +76,20 @@ const dispatch = Effect.fn("operator.dispatch")(function* (
       ),
     catch: outcomeUnknown,
   });
-  if (response.status !== 200) return outcomeUnknown();
-  const answer = yield* operation.decode(
-    yield* Effect.tryPromise({
-      try: () => response.text(),
-      catch: outcomeUnknown,
-    }),
-  );
+  const { status } = response;
+  if (status !== 200 && !(status === 409 && operation.inspect !== undefined))
+    return outcomeUnknown();
+  const body = yield* Effect.tryPromise({
+    try: () => response.text(),
+    catch: outcomeUnknown,
+  });
+  if (operation.inspect !== undefined) {
+    const saved = operation.inspect(body, scope, order, status);
+    return saved === undefined
+      ? outcomeUnknown()
+      : Response.json(saved, { status, headers: noStore });
+  }
+  const answer = yield* operation.decode(body);
   return Response.json(answer, { headers: noStore });
 });
 
@@ -94,7 +117,7 @@ const relayOrder = Effect.fn("operator.relay")(function* (
   // Workers may expose an explicitly empty POST body as a non-null stream.
   if (request.body !== null && request.headers.get("Content-Length") !== "0")
     return reply(400);
-  return yield* dispatch(env, scope, operation, {
+  return yield* dispatch(env, scope, operation, order, {
     [assertion]: token,
     [orderHeader]: order,
   }).pipe(Effect.timeout("5 seconds"), Effect.orElseSucceed(outcomeUnknown));

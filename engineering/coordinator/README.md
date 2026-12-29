@@ -376,9 +376,26 @@ The original nominated operator needs a current direct production Admin grant
 and their own Access login. Through the private TrustedHost binding for that
 scope, send an empty `POST /_handover-receipt` with the signed
 `Cf-Access-Jwt-Assertion` and the original digest in `X-Laranja-Order`.
-This build provides no public route or relay for that request. Keep the
-assertion out of logs. Inspection checks the current order copy and rules
-again before returning. It neither needs nor renews an approval.
+Inspection checks the current order copy and rules again before returning.
+It neither needs nor renews an approval. Keep the assertion out of logs.
+
+For an isolated rehearsal, run `bun test ./receipt-channel.test.ts ./admin-channel.test.ts`
+in this directory. The [temporary reader](receipt-channel.ts) takes the same
+two headers on an empty non-browser `POST /p/coordinator-receipt`. Use a
+separate bundle with one pinned `SITE_ORIGIN`, `ENVIRONMENT_SCOPE` and
+`ORDER_DIGEST`, and the private `ENVIRONMENTS` binding to that TrustedHost.
+Keep the normal Access application in front of it. The caller cannot select
+another operation. The reader sends only the assertion and order header.
+It preserves the checked 200 or the explicit 409 warnings below. Denials
+by the coordinator, empty conflicts, timeouts and unexpected replies return
+an empty 503. They give no evidence of what happened.
+
+This test uses synthetic sign-ins and local storage. It installs no route.
+Before live use, independently verify the deployment and bindings, measure
+the history scan under the five-second relay timeout and rehearse denial
+and removal. Keep the reader private, temporary and exclusive to the
+approved inspection. Close it and verify denial before releasing the
+inspection key. Keep execution and approval closed throughout.
 
 Compare the returned order digest, approval time, instruction, epoch, phase
 and pointer with your records. Pause and Activate receipts may be historical.
