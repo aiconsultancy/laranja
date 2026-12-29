@@ -131,8 +131,7 @@ const readPipeline = Effect.fnUntraced(function* (
     catch: denied,
   });
   if (typeof started !== "bigint") return yield* denied();
-  const remaining = deadline - started;
-  if (remaining <= 0n) return yield* denied();
+  if (deadline <= started) return yield* denied();
   let captured:
     | { readonly response: Response; readonly current: () => boolean }
     | undefined;
@@ -145,13 +144,14 @@ const readPipeline = Effect.fnUntraced(function* (
       dispatched >= deadline
     )
       return Effect.fail(denied());
-    return operator.pipeline.post(body);
+    return operator.pipeline.post(body).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.nanos(deadline - dispatched),
+        orElse: () => Effect.fail(denied()),
+      }),
+    );
   }).pipe(
     Effect.catchDefect(() => Effect.fail(denied())),
-    Effect.timeoutOrElse({
-      duration: Duration.nanos(remaining),
-      orElse: () => Effect.fail(denied()),
-    }),
     Effect.provideService(PipelineHandoff, (response, current) => {
       captured = { response, current };
     }),

@@ -64,6 +64,10 @@ interface PipelineHost {
   };
 }
 
+export function sessionPermits(host: PipelineHost) {
+  return host.sessionCurrent === undefined || host.sessionCurrent() === true;
+}
+
 const strict = { onExcessProperty: "error" } as const;
 const binding = Schema.decodeUnknownOption(PipelineBinding, strict);
 const sameBinding = Schema.toEquivalence(PipelineBinding);
@@ -168,7 +172,7 @@ const readAttempt = Effect.fn("pipeline.read")(
       return (
         !request.signal.aborted &&
         verification.validAt(actor.sessionActiveAt, now, now) &&
-        (host.sessionCurrent?.() ?? true) &&
+        sessionPermits(host) &&
         !request.signal.aborted
       );
     };

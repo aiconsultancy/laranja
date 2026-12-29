@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Deferred, Fiber, Effect, Schema, Console } from "effect";
+import {
+  Clock,
+  Deferred,
+  Duration,
+  Fiber,
+  Effect,
+  Schema,
+  Console,
+} from "effect";
 import { customFetch } from "jose";
 
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
@@ -9,6 +17,7 @@ import {
   PipelineDeadline,
   projectCommand,
 } from "../../src/hosts/project-cli.ts";
+import { verificationClock } from "../../src/hosts/verification-clock.ts";
 import {
   fixture as site,
   trackedKeyOptions,
@@ -609,8 +618,10 @@ test.each(["request", "interrupt", "nested", "body"] as const)(
                     signal.addEventListener(
                       "abort",
                       () => {
-                        closed = true;
-                        controller.error(new Error("cancelled"));
+                        void Effect.sync(() => {
+                          closed = true;
+                          controller.error(new Error("cancelled"));
+                        }).pipe(Effect.delay("15 millis"), execute);
                       },
                       { once: true },
                     );
@@ -845,3 +856,103 @@ test("local verification remembers expiry at key completion across a clock rewin
     expect((yield* Effect.flip(checked)).status).toBe(403);
     expect(completed).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an indeterminate installed host check refuses both discovery and signed history", () =>
+  Effect.gen(function* () {
+    const { db, reader, host } = yield* fixture;
+    const env = yield* localEnv;
+    for (const result of [undefined, null, 1]) {
+      const invalid = Object.defineProperty({ ...host }, "sessionCurrent", {
+        value: () => result,
+      });
+      const handle = gatewayHandler(
+        trackedAccess,
+        undefined,
+        pipelineReader(db, invalid),
+      );
+      const reply = yield* handle(discovery(reader), env);
+      expect(yield* Effect.promise(() => reply.text())).not.toContain(
+        "get_pipeline",
+      );
+      expect(
+        (yield* Effect.flip(readPipeline(db, invalid, request(reader)))).phase,
+      ).toBe("grant");
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["gap", "expiry", "rewind"])(
+  "the local CLI budgets the POST at dispatch (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const source = yield* Clock.Clock;
+      let first = true;
+      const deadline = 1000000000n;
+      const dispatched =
+        mode === "rewind"
+          ? 1n
+          : mode === "expiry"
+            ? deadline
+            : deadline - 12000000n;
+      const budgets: number[] = [];
+      let posted = false;
+      const clock: Clock.Clock = {
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        currentTimeMillis: source.currentTimeMillis,
+        currentTimeMillisUnsafe: () => source.currentTimeMillisUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => {
+          if (!first) return dispatched;
+          first = false;
+          return 200000000n;
+        },
+        sleep: (duration) => {
+          budgets.push(Duration.toMillis(duration));
+          return Effect.yieldNow;
+        },
+      };
+      const read = projectCommand(["pipeline", "get", "--json"], {
+        pipeline: {
+          deadline: PipelineDeadline.make(deadline),
+          post: () => {
+            posted = true;
+            return Effect.never;
+          },
+        },
+      });
+      expect(
+        (yield* Effect.flip(
+          read.pipe(Effect.provideService(Clock.Clock, clock)),
+        )).phase,
+      ).toBe("access");
+      expect(posted).toBe(mode === "gap");
+      expect(budgets).toEqual(mode === "gap" ? [12] : []);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test("an effectful clock failure cannot be hidden by a later successful sample", () =>
+  Effect.gen(function* () {
+    const source = yield* Clock.Clock;
+    let fault = true;
+    const sampled = verificationClock(
+      {
+        currentTimeMillis: Effect.sync(() => {
+          if (fault) throw new Error("offline clock unavailable");
+          return 10;
+        }),
+        currentTimeMillisUnsafe: () => 10,
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        sleep: (duration) => source.sleep(duration),
+      },
+      0,
+    );
+    expect((yield* Effect.exit(sampled.clock.currentTimeMillis))._tag).toBe(
+      "Failure",
+    );
+    fault = false;
+    expect(yield* sampled.clock.currentTimeMillis).toBe(10);
+    expect(sampled.validAt(() => true, 10, 10)).toBe(false);
+  }).pipe(Effect.runPromise));

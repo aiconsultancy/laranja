@@ -6,7 +6,11 @@ import { Policy } from "../../src/hosts/access.ts";
 import { ManagedTestHistory } from "../../src/hosts/managed-run-contract.ts";
 import type { PipelineReader } from "../../src/hosts/project-route.ts";
 import { ChangeScope } from "../../src/preview-plan/index.ts";
-import { PipelineBinding, checkedPipeline } from "./managed-pipeline.ts";
+import {
+  PipelineBinding,
+  checkedPipeline,
+  sessionPermits,
+} from "./managed-pipeline.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const binding = Schema.decodeUnknownOption(PipelineBinding, strict);
@@ -50,7 +54,7 @@ export function pipelineReader(
     let allowed = () => true;
     const permitted = () =>
       authorized() &&
-      (host.sessionCurrent?.() ?? true) &&
+      sessionPermits(host) &&
       request.headers.get("Cf-Access-Jwt-Assertion") === token &&
       !request.signal.aborted &&
       Option.exists(policy(currentPolicy()), (live) =>
@@ -83,8 +87,7 @@ export function pipelineReader(
             verify: (...args) => host.verify(...args),
             canDiscloseHistory: (who, destination) =>
               host.canDiscloseHistory(who, destination),
-            sessionCurrent: () =>
-              (host.sessionCurrent?.() ?? true) && authorized(),
+            sessionCurrent: () => sessionPermits(host) && authorized(),
             permitted: (who, destination) =>
               who === actor.principal &&
               permitted() &&
