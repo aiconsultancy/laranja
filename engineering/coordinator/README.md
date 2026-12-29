@@ -400,14 +400,20 @@ one executing promotion, even when it reuses the pilot operation label.
 A refresh cannot replace a missing or invalid original report. After Restore,
 an advanced target needs a healthy result. Inspection checks the signed
 decisions for the last applied operation and any open reservation or switch.
-It checks whether the retained releases fit the number of completed switches
-and the generations in the retained rollback proofs. It reads admission rows
-by operation, checks the positions of the last operation’s decisions and
-compares the final decision to the current phase.
-If that decision is Cancel, the signed Request, any retained approval and
-the Admin cancellation must fit between Activate and any Restore. The
-Admin may have cancelled under a replacement policy. Inspection does not
-audit earlier operations’ index positions, reconstruct older releases or check archived bytes.
+Inspection replays the signed journal from the imported pointer through
+the same release model, comparing each position and reply, the count, the
+applied target and the final snapshot. Missing, duplicate or unindexed
+decisions prevent a successful read. If the last decision is Cancel, the
+signed Request, any approval and the Admin cancellation must fit between
+Activate and any Restore. The Admin may have cancelled under a replacement
+policy. Structural replay does not recheck every older grant, authenticate
+archived bytes or detect a wholesale replacement with consistent history.
+
+Work grows linearly with retained rows. Inspection reads keys in fixed pages
+and tracks cancelled operation IDs until the generation advances. The
+64-row projection limit does not truncate inspection. Measure the longest
+history and maximum cancellations per generation against the host budget
+before using this synchronous check on a live coordinator.
 
 Use fresh coordinator operation IDs. A provider can reserve every operation
 label staged by Import, even though a static origin compares generations.

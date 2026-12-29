@@ -1,10 +1,17 @@
 import type { SyncKvStorage } from "@cloudflare/workers-types";
-import { Option, Schema, type SchemaAST } from "effect";
+import { DateTime, Option, Schema, type SchemaAST } from "effect";
 
-import { Principal } from "../../src/release/index.ts";
+import { Principal, type State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { Change, Generation, isRollback } from "./environment.ts";
+import {
+  Change,
+  Environment,
+  Generation,
+  inFlight,
+  isRollback,
+} from "./environment.ts";
 import { Delegation, Expiry } from "./permissions.ts";
+import { snapshot } from "./snapshot.ts";
 
 export const Authority = Schema.Struct({
   policyVersion: Schema.NonEmptyString.pipe(Schema.brand("TrialPolicyVersion")),
@@ -193,4 +200,97 @@ export function records(
     );
   }
   return rows;
+}
+
+type JournalReader = Pick<SyncKvStorage, "get" | "list">;
+const sameState = Schema.toEquivalence(Environment.definition.state);
+
+// KV order is lexical (1, 10, 11, 2). Count real slots in fixed pages,
+// then fetch by numeric position. Never iterate up to a stored count.
+function* slots(kv: JournalReader, prefix: string) {
+  let startAfter: string | undefined;
+  for (;;) {
+    let size = 0;
+    for (const [key] of kv.list({
+      prefix,
+      limit: projectionLimit,
+      ...(startAfter ? { startAfter } : {}),
+    })) {
+      startAfter = key;
+      size++;
+      yield key;
+    }
+    if (size < projectionLimit) return;
+  }
+}
+
+// Reuse the aggregate's pure prediction and reply. This checks structural
+// agreement only. Historical authority is checked separately by the reader.
+export function inspectJournal(
+  kv: JournalReader,
+  original: typeof State.Type,
+  source: typeof Target.Type,
+  retained: typeof Environment.definition.state.Type,
+  applied: typeof Target.Type,
+) {
+  const count = kv.get("count");
+  if (!Schema.is(counter)(count)) return;
+  const seed = Schema.decodeOption(Environment.definition.state)(
+    snapshot(source.scope, original),
+    strict,
+  );
+  if (Option.isNone(seed)) return;
+  let state = seed.value;
+  let served = source;
+  let position = 0;
+  let latest: { input: Change; authority: typeof Authority.Type } | undefined;
+  // Only a cancelled reservation can repeat an admission at the same
+  // generation without violating the model. The writer never reuses a key.
+  const cancelled = new Set<Change["operation"]>();
+  const now = DateTime.makeUnsafe(0); // Decisions use recorded facts, never the replay clock.
+  for (const _ of slots(kv, "order:")) {
+    if (++position > count) return;
+    const key = kv.get("order:" + position);
+    if (
+      typeof key !== "string" ||
+      !/^(?:Start|Approve|admit|Observe|Cancel):[a-z][a-z0-9-]{0,62}$/.test(key)
+    )
+      return;
+    const row = decodeEntry(kv.get(key));
+    if (Option.isNone(row)) return;
+    const { input, authority, receipt } = row.value;
+    const { scope, operation, plan, generation, action } = input;
+    if (
+      !authority ||
+      scope !== source.scope ||
+      commandKey(input) !== key ||
+      operation !== receipt.operation ||
+      cancelled.has(operation)
+    )
+      return;
+    const outcome = Environment.predict(state, input, { now, commandId: key });
+    if (
+      outcome._tag !== "Accepted" ||
+      outcome.state.generation !== receipt.generation ||
+      Environment.definition.reply?.Change(outcome.state, outcome.events)
+        ?.result !== receipt.result
+    )
+      return;
+    if (action._tag === "Cancel") cancelled.add(operation);
+    if (action._tag === "Observe")
+      served = { scope, operation, plan, generation };
+    if (state.generation !== outcome.state.generation) cancelled.clear();
+    state = outcome.state;
+    latest = { input, authority };
+  }
+  if (position !== count || !sameState(state, retained)) return;
+  if (inFlight(state) && state.generation === applied.generation)
+    served = state;
+  if (!sameTarget(served, applied)) return;
+
+  // Every indexed row above is distinct. Equal cardinality rules out
+  // orphan commands, including a completely unindexed cancellation.
+  for (const prefix of ["admit:", "Approve:", "Start:", "Observe:", "Cancel:"])
+    for (const _ of slots(kv, prefix)) if (--position < 0) return;
+  return position === 0 ? { latest } : undefined;
 }

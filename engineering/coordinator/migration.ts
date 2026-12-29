@@ -18,14 +18,7 @@ import {
   unobserved,
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import {
-  type Change,
-  Generation,
-  inFlight,
-  isRollback,
-  ReleaseId,
-  Scope,
-} from "./environment.ts";
+import { Generation, inFlight, ReleaseId, Scope } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
@@ -46,12 +39,7 @@ import {
   savedHandover,
   transitionReceipts,
 } from "./handover.ts";
-import {
-  commandKey,
-  JournalEntry,
-  journalKey,
-  reconcileKey,
-} from "./journal.ts";
+import { inspectJournal, reconcileKey } from "./journal.ts";
 import { verifyPilot } from "./proof.ts";
 import {
   confirmReopening,
@@ -265,131 +253,6 @@ function matchesImport(
   return found || !imports.length ? pointers.values() : undefined;
 }
 
-// A reservation excludes competing operations. The latest operation's
-// decisions must therefore occupy consecutive positions at the journal tail.
-// Earlier completed switches each needed at least admission and observation.
-function indexedTail(
-  kv: Pick<SyncKvStorage, "get">,
-  input: Change,
-  count: number,
-  switches: number,
-  applied: typeof Target.Type,
-) {
-  const { action, operation, plan } = input;
-  const tag = action._tag;
-  const tail: Change["action"]["_tag"][] = ["Request"];
-  if (tag === "Cancel") {
-    if (kv.get(journalKey("Approve", operation)) !== undefined)
-      tail.push("Approve");
-    tail.push("Cancel");
-  } else if (tag === "Rollback" || (tag === "Observe" && isRollback(plan))) {
-    tail[0] = "Rollback";
-    if (tag === "Observe") tail.push(tag);
-  } else if (tag !== "Request") {
-    tail.push("Approve");
-    if (tag !== "Approve") tail.push("Start");
-    if (tag === "Observe") tail.push(tag);
-  }
-  const advanced = tag === "Start" || tag === "Rollback" || tag === "Observe";
-  const earlier = switches - (advanced ? 1 : 0);
-  // A known earlier promotion also required Approve and Start.
-  const priorPromotion =
-    earlier > 0 &&
-    !isRollback(applied.plan) &&
-    (advanced
-      ? applied.generation === input.generation && tag !== "Observe"
-      : true);
-  const remaining = count - tail.length;
-  const extra = remaining - (earlier * 2 + (priorPromotion ? 2 : 0));
-  // Completing a promotion instead of a rollback costs two extra rows.
-  // Any prior cancellation consumes two or three. One spare row is impossible.
-  return (
-    earlier >= 0 &&
-    extra >= 0 &&
-    extra !== 1 &&
-    tail.every(
-      (step, i) =>
-        kv.get("order:" + (remaining + i + 1)) === journalKey(step, operation),
-    )
-  );
-}
-
-function latestWindow(
-  kv: Pick<SyncKvStorage, "get">,
-  original: typeof Target.Type,
-  {
-    state,
-    applied,
-    instruction,
-    receipts,
-  }: NonNullable<ReturnType<typeof transitionReceipts>>,
-  through: number,
-) {
-  const open = () => openWindow(kv, state, through, instruction.original);
-  const count = kv.get("count");
-  if (
-    !Schema.is(Schema.Natural)(count) ||
-    !Number.isSafeInteger(count) ||
-    kv.get("order:" + (count + 1)) !== undefined
-  )
-    return;
-  if (count === 0)
-    return state._tag === "idle" && applied.generation === original.generation
-      ? open()
-      : undefined;
-  const key = kv.get("order:" + count);
-  if (
-    typeof key !== "string" ||
-    !/^(?:Start|Approve|admit|Observe|Cancel):[a-z][a-z0-9-]{0,62}$/.test(key)
-  )
-    return;
-  const entry = Schema.decodeUnknownOption(JournalEntry, {
-    onExcessProperty: "error",
-  })(kv.get(key));
-  if (Option.isNone(entry)) return;
-  const { input, authority, receipt } = entry.value;
-  if (
-    !authority ||
-    !input.allowed ||
-    commandKey(input) !== key ||
-    input.scope !== original.scope ||
-    input.operation !== receipt.operation ||
-    receipt.generation !== state.generation ||
-    !indexedTail(
-      kv,
-      input,
-      count,
-      state.generation - original.generation,
-      applied,
-    )
-  )
-    return;
-  if (state._tag === "idle") {
-    if (input.action._tag === "Cancel")
-      return receipt.result === "cancelled" &&
-        input.generation === state.generation &&
-        receipts.some((step) => step.instruction._tag === "Activate")
-        ? cancelledWindow(kv, state, input, authority, instruction.original)
-        : undefined;
-    return input.action._tag === "Observe" &&
-      input.operation === applied.operation &&
-      receipt.result === (state.failed ? "failed" : "verified")
-      ? open()
-      : undefined;
-  }
-  const action = {
-    reserved: "Request",
-    approved: "Approve",
-    executing: "Start",
-    recovering: "Rollback",
-  } as const;
-  return input.operation === state.operation &&
-    input.action._tag === action[state._tag] &&
-    receipt.result === (state._tag === "recovering" ? "executing" : state._tag)
-    ? open()
-    : undefined;
-}
-
 // Pause clears the acknowledgement time. A later applied generation
 // requires an acknowledgement after Activate. Observe settles that switch
 // atomically, even when a later operation has already been reserved.
@@ -415,26 +278,39 @@ function switchTimes(
     kv.get(reconcileKey(state)) !== undefined
   )
     return undefined;
-  const admission = latestWindow(
+  const journal = inspectJournal(
     kv,
+    instruction.original,
     original,
-    history,
-    acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
+    state,
+    applied,
   );
+  if (
+    !journal ||
+    (journal.latest &&
+      !history.receipts.some((step) => step.instruction._tag === "Activate"))
+  )
+    return;
+  const { latest } = journal;
+  const admission =
+    state._tag === "idle" && latest?.input.action._tag === "Cancel"
+      ? cancelledWindow(
+          kv,
+          state,
+          latest.input,
+          latest.authority,
+          instruction.original,
+        )
+      : openWindow(
+          kv,
+          state,
+          acknowledged && Schema.is(Schema.Natural)(since) ? since : now,
+          instruction.original,
+        );
   if (!admission) return undefined;
   const open = admission.steps;
   const proofs = admission.proof ? [admission.proof] : [];
   if (applied.generation === original.generation) {
-    // Start cannot be cancelled. While the imported pointer is still
-    // applied, only the first promotion can have started, under any label.
-    const starts = new Map(kv.list({ prefix: "Start:", limit: 2 }));
-    if (state._tag === "executing") {
-      if (
-        starts.size !== 1 ||
-        !starts.has(journalKey("Start", state.operation))
-      )
-        return;
-    } else if (starts.size !== 0) return;
     return since === undefined &&
       exact(applied, original) &&
       kv.get(reconcileKey(applied)) === undefined &&

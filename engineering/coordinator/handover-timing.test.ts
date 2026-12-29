@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
+import { Generation, State } from "../../src/release/index.ts";
 import {
   activate,
   activateSite,
@@ -16,8 +17,10 @@ import {
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
-import { JournalEntry } from "./journal.ts";
+import { Target } from "./delivery.ts";
+import { JournalEntry, projectionLimit } from "./journal.ts";
 import {
+  access,
   agent,
   human as operator,
   reviewer,
@@ -352,6 +355,14 @@ test(
           },
           409,
         );
+        for (const patch of [
+          { count: 0, "order:1": undefined },
+          { count: 0, "order:1": undefined, "order:2": undefined },
+          { count: Number.MAX_SAFE_INTEGER },
+          { "order:12345": storage["order:2"] },
+          { "recovery:hold": {} },
+        ])
+          yield* inspect(site, active, { ...storage, ...patch }, 409);
         yield* inspect(site, active, storage, 200);
 
         // Graft only the accepted rows and index into each real snapshot.
@@ -502,6 +513,149 @@ test(
             409,
           );
         }
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "an archived promotion cannot lose positions before a rollback and cancellation",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const { generation, current, currentEvidence } = site.state;
+        if (!currentEvidence)
+          return yield* Effect.die("Missing imported evidence");
+        const initial = yield* Schema.decodeEffect(State)({
+          generation,
+          current,
+          currentEvidence,
+          previous: null,
+        });
+        const { active, live, send } = yield* deliverAfterActivate(
+          site,
+          host,
+          initial,
+        );
+        const observe = Effect.fnUntraced(function* (
+          target: typeof Target.Type,
+        ) {
+          yield* site.put(scope + "/observation", {
+            observer,
+            target,
+            healthy: true,
+            observedAt: yield* Clock.currentTimeMillis,
+          });
+          yield* send(observer, "Observe", target);
+        });
+        yield* observe(live);
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...site.applied,
+          operation: "recover",
+          generation: live.generation,
+          plan: { ...site.applied.plan, id: currentEvidence },
+        });
+        yield* send(operator, "Rollback", rollback);
+        yield* send(operator, "Deliver", rollback);
+        const restored = yield* Schema.decodeEffect(Target)({
+          ...rollback,
+          generation: live.generation + 1,
+        });
+        yield* observe(restored);
+        const { target } = yield* access(
+          host,
+          keys,
+          Generation.make(restored.generation),
+          Target.fields.operation.make("other"),
+        );
+        yield* send(operator, "Request", target);
+        yield* send(operator, "Cancel", target);
+        const { storage } = yield* site.snapshot;
+        expect(storage["count"]).toBe(8);
+        const shifted: Record<string, unknown> = {
+          ...storage,
+          count: 6,
+          "order:7": undefined,
+          "order:8": undefined,
+        };
+        for (let i = 2; i <= 6; i++)
+          shifted["order:" + i] = storage["order:" + (i + 2)];
+        yield* inspect(site, active, shifted, 409);
+        yield* inspect(
+          site,
+          active,
+          {
+            ...shifted,
+            ["Approve:" + live.operation]: undefined,
+            ["Start:" + live.operation]: undefined,
+          },
+          409,
+        );
+        const key = "admit:" + rollback.operation;
+        const row = yield* Schema.decodeUnknownEffect(JournalEntry)(
+          storage[key],
+        );
+        yield* inspect(
+          site,
+          active,
+          { ...storage, [key]: { ...row, authority: undefined } },
+          409,
+        );
+        yield* inspect(site, active, storage, 200);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "inspection walks more than one page and rejects duplicated cancelled operations",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { active, send } = yield* activateSite(site, host);
+        yield* send(operator, "Request");
+        yield* send(operator, "Cancel");
+        const storage: Record<string, unknown> = {
+          ...(yield* site.snapshot).storage,
+        };
+        // Repeat the same signed facts for distinct disposable operation IDs.
+        const actions = ["admit:", "Cancel:"];
+        const rows = yield* Effect.forEach(actions, (prefix) =>
+          Schema.decodeUnknownEffect(JournalEntry)(
+            storage[prefix + site.candidate.target.operation],
+          ),
+        );
+        let count = 2;
+        for (let i = 1; i <= projectionLimit; i++) {
+          const operation = "op-" + i;
+          for (const [index, row] of rows.entries()) {
+            const key = actions[index] + operation;
+            storage[key] = {
+              ...row,
+              input: { ...row.input, operation },
+              receipt: { ...row.receipt, operation },
+            };
+            storage["order:" + ++count] = key;
+          }
+        }
+        storage["count"] = count;
+        yield* inspect(site, active, storage, 200);
+        yield* inspect(
+          site,
+          active,
+          {
+            ...storage,
+            "order:1": storage["order:3"],
+            "order:2": storage["order:4"],
+          },
+          409,
+        );
+        yield* inspect(
+          site,
+          active,
+          { ...storage, "order:999": storage["order:1"] },
+          409,
+        );
       }),
     ),
   30_000,
