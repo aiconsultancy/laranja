@@ -16,7 +16,7 @@ export const Order = Schema.Struct({
   policyVersion: Authority.fields.policyVersion,
   expires: Expiry,
 });
-export const Record = Schema.Struct({
+export const HoldRecord = Schema.Struct({
   order: Order,
   actor: Principal,
   authority: Authority,
@@ -24,7 +24,7 @@ export const Record = Schema.Struct({
 });
 export const Consent = Schema.Struct({
   action: Schema.Literal("ApproveGatewayRollback"),
-  hold: Record,
+  hold: HoldRecord,
   approver: Principal,
 });
 export const GatewayDecision = Schema.Struct({

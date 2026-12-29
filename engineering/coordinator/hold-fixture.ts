@@ -3,7 +3,12 @@ import { Clock, Effect, Option, Schema } from "effect";
 import { authorize, current, deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
-import { Consent, Record, Order, GatewayDecision } from "./hold-contract.ts";
+import {
+  Consent,
+  HoldRecord,
+  Order,
+  GatewayDecision,
+} from "./hold-contract.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { started } from "./journal.ts";
 import { checkWriter } from "./migration.ts";
@@ -16,7 +21,7 @@ const decisionKey = "recovery:gateway-approval";
 const strict = { onExcessProperty: "error" } as const;
 const same = Schema.toEquivalence(Target);
 const sameOrder = Schema.toEquivalence(Order);
-const read = Schema.decodeUnknownOption(Record, strict);
+const read = Schema.decodeUnknownOption(HoldRecord, strict);
 
 // Bound the stream and comparison. A stalled request cannot hold the
 // environment indefinitely. Reject extra bytes without buffering them.
@@ -191,7 +196,7 @@ const handleRecovery = Effect.fnUntraced(function* (
       if (consent) {
         if (
           Option.isNone(savedHold) ||
-          !Schema.toEquivalence(Record)(savedHold.value, previous.value) ||
+          !Schema.toEquivalence(HoldRecord)(savedHold.value, previous.value) ||
           recordedAt >= previous.value.authority.expires ||
           !grant(rules, operator, "Rollback", target, recordedAt)
         )
@@ -225,12 +230,12 @@ const handleRecovery = Effect.fnUntraced(function* (
       });
     }
     if (consent || kv.get(decisionKey) !== undefined) return deny(409);
-    const record = Record.make({ order, actor, authority, recordedAt });
+    const record = HoldRecord.make({ order, actor, authority, recordedAt });
     kv.put(recoveryHoldKey, record);
     const result = read(kv.get(recoveryHoldKey));
     if (
       Option.isNone(result) ||
-      !Schema.toEquivalence(Record)(record, result.value)
+      !Schema.toEquivalence(HoldRecord)(record, result.value)
     )
       return deny(503);
     return Response.json(result.value, {
