@@ -984,7 +984,10 @@ export function gatewayHandler(
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
       ),
-      Effect.map((ready) => (typeof ready === "function" ? ready() : ready)),
+      // Sync delivers directly even at the runtime's inline continuation limit.
+      Effect.flatMap((ready) =>
+        Effect.sync(() => (typeof ready === "function" ? ready() : ready)),
+      ),
     );
 }
 
