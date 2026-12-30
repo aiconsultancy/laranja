@@ -49,6 +49,7 @@ const integrated = {
 };
 const sameSetup = Schema.toEquivalence(ManagedTestSetup);
 const sameRun = Schema.toEquivalence(ManagedRun);
+const sameExecution = Schema.toEquivalence(ManagedExecution);
 const sameProof = Schema.toEquivalence(ManagedJUnitEvidence);
 
 const program = (green: boolean) =>
@@ -221,7 +222,11 @@ test.each(["matching", "red", "different lock"] as const)(
       };
       const active = { id: "preview", enabled: true, event: "candidate" };
       const proposed = { ...active, id: "integration" };
-      const advice = (trigger = proposed, sample = measurement) =>
+      const advice = (
+        trigger = proposed,
+        sample = measurement,
+        existing = active,
+      ) =>
         checkManagedDuplicate.pipe(
           Effect.provideService(ManagedTriggerHost, {
             current: Effect.succeed({
@@ -234,18 +239,17 @@ test.each(["matching", "red", "different lock"] as const)(
               sameSetup(pair.active, preview) &&
               sameSetup(pair.proposed, merge),
             confirmed: (pair) =>
-              active.enabled &&
+              existing.id === active.id &&
+              trigger.id === proposed.id &&
+              existing.enabled &&
               trigger.enabled &&
-              active.id !== trigger.id &&
-              active.event === trigger.event &&
+              existing.id !== trigger.id &&
+              existing.event === trigger.event &&
               sameSetup(pair.active, preview) &&
               sameSetup(pair.proposed, merge),
             verifiedRun: ({ run, execution: actual, result }) =>
               sameRun(run, proofOfFirst.exit.run) &&
-              Schema.toEquivalence(ManagedExecution)(
-                actual,
-                proofOfFirst.exit.execution,
-              ) &&
+              sameExecution(actual, proofOfFirst.exit.execution) &&
               result.durationMs === proofOfFirst.exit.durationMs &&
               result.result ===
                 (proofOfFirst.exit.exitCode === 0 ? "passed" : "failed") &&
@@ -254,10 +258,19 @@ test.each(["matching", "red", "different lock"] as const)(
         );
       for (const other of [
         active,
+        { ...proposed, id: "replacement" },
         { ...proposed, enabled: false },
         { ...proposed, event: "push" },
       ]) {
         expect((yield* Effect.flip(advice(other))).phase).toBe("grant");
+      }
+      for (const other of [
+        { ...active, id: "other-preview" },
+        { ...active, enabled: false },
+      ]) {
+        expect(
+          (yield* Effect.flip(advice(proposed, measurement, other))).phase,
+        ).toBe("grant");
       }
       if (changed)
         expect(yield* advice()).toEqual({
@@ -287,6 +300,7 @@ test.each(["matching", "red", "different lock"] as const)(
       }
       expect(runs).toHaveLength(1);
       const attempt = yield* reserveMerge;
+      expect(attempt?.status).toBe(changed ? "reserved" : "reused");
       let selected = first;
       if (attempt?.status === "reserved") {
         selected = attempt.run;
@@ -371,6 +385,13 @@ test.each(["matching", "red", "different lock"] as const)(
       else expect((yield* Effect.flip(verify)).phase).toBe("evidence");
       proofs.splice(proofs.indexOf(proof), 1);
       expect(proofs).toHaveLength(changed ? 1 : 0);
+      if (!changed)
+        expect(yield* advice()).toEqual({
+          advisory: true,
+          status: "duplicate",
+          reason: "matching-inputs",
+          cost: { status: "unknown" },
+        });
       expect((yield* Effect.flip(verify)).phase).toBe("grant");
       expect(
         (yield* Effect.flip(reserveIntegratedTest(db, compare))).phase,
