@@ -64,6 +64,12 @@ Keep local Git available. Store provider identifiers as scoped aliases. Migrate 
 
 ### One contract for people and agents
 
+An authorised agent can complete its task unattended under its own identity.
+People and agents in the same role use the same permissions and checks.
+An independent authorised agent can verify another agent’s work.
+Test the full workflow through recovery and cleanup without human approval,
+interactive sign-in or a manual command on the agent’s behalf.
+
 Authenticate through Cloudflare Access first. Resolve the individual human or service principal and any delegation server-side. An organisation owns connections and destinations. A team owns a project grouping services, possibly across repositories. Roles and collaboration grants apply to a project and environment. Bind each target to an allowed account, cluster or namespace. A path filter selects work and confers no rights.
 
 Use one Effect Schema contract for Effect UI, CLI JSON and MCP. Decode identifiers into domain types. Return the Change, proposal version, candidate, target, operation, evidence, observed health with time, blockers and permitted next actions. Recheck permissions on every write. Redact secrets and separate the actor from any delegator. Configuration files and client commands share validation, planning, approval and revision checks. Git-owned settings change through a reviewed patch. Authorise resumable MCP events at delivery too. Reload current state after gaps.
@@ -72,7 +78,7 @@ Use one Effect Schema contract for Effect UI, CLI JSON and MCP. Decode identifie
 
 For an uncertain pilot Import, the installation owner may delegate the
 [staged status check](../engineering/coordinator/README.md#check-an-uncertain-import)
-to one authenticated service for one environment and exact order for up to
+to one authenticated person or agent for one environment and exact order for up to
 ten minutes. This lets automation reconcile a lost reply without a human
 session. The original operator remains on the order. The temporary window
 grants no command or approval rights. Close it after inspection and retire

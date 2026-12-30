@@ -1086,28 +1086,39 @@ nominated Admin checks the order and uses their own Access login.
 cloudflared access curl "$site/p/coordinator-import-status" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
 ~~~
 
-For unattended inspection the installation owner can instead nominate a
-dedicated Access service with no other grants. Use a reviewed coordinator
-that supports [service inspection](import-inspection.ts). An older installation
+For a scoped check, grant the same [inspection permission](import-inspection.ts)
+to a person or agent using their own Access identity. An authorised agent
+can set up, run and close the check unattended. Use a reviewed coordinator
+with this capability. An older installation
 needs its own compatibility and rollback checks first. Reserve both CONTROL
-keys exclusively, starting empty. Stage the original unchanged order at
+keys exclusively. Create each only if absent. Stage the original unchanged order at
 `<scope>/handover` and the compact JSON below at `<scope>/rules` in the
-shown field order. Substitute the production scope, SHA-256 of the original
-order bytes, service principal, verified Access issuer and application
+shown field order without a trailing newline. Substitute the production scope, SHA-256 of the original
+order bytes, principal, verified Access issuer and application
 audience, and a fresh interval in Unix milliseconds of at most ten minutes.
 
 ~~~json
-{"kind":"InspectImport","scope":"example/app/production","order":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","service":"service:inspect.access","issuer":"https://example.cloudflareaccess.com","audience":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","starts":1900000000000,"expires":1900000600000}
+{"kind":"InspectImport","scope":"example/app/production","order":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","principal":"service:inspect.access","issuer":"https://example.cloudflareaccess.com","audience":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","starts":1900000000000,"expires":1900000600000}
 ~~~
 
-Use the service's own Access credentials from the secret manager for the
-same empty POST. Keep credentials and assertions out of logs. Only the
+Use the same empty POST for either identity. An agent uses its own service
+credentials from the secret manager and must already have Access to the
+route. A person uses their own Access session. Keep credentials and assertions out of logs. Only the
 status handler accepts this window. It checks both storage versions and
 the session and window deadlines before returning. Freeze control changes
 through the read since separate storage reads cannot lock both records.
 Arrange automatic cleanup even on error. Remove the route and relay,
 verify and remove only the two owned versions and confirm closure.
-Never mix this window with normal rules or replace a live policy.
+Retire any temporary Access admission and credentials. Never mix this window
+with normal rules or replace a live policy. Reinstalling rules changes their
+version and requires fresh approval for any subsequent command.
+
+For a signed order the scoped check requires the matching execution and
+approval history before reporting presence. Different orders with identical
+content cannot substitute for one another. Orders from before signed
+approvals can only establish the presence or absence of a matching source
+comparison. They cannot establish which request stored it. Conflicting
+signed records leave the check inconclusive.
 
 A `200` with `{"staged":true}` confirms the exact Import comparison is in the
 coordinator and matches the current verified pilot pointer, R2 version and

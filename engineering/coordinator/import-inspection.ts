@@ -18,7 +18,7 @@ const InspectionWindow = Schema.Struct({
   kind: Schema.Literal("InspectImport"),
   scope: Scope,
   order: OrderDigest,
-  service: Principal,
+  principal: Principal,
   issuer: Policy.fields.issuer,
   audience: Policy.fields.audience,
   starts: Expiry,
@@ -27,7 +27,6 @@ const InspectionWindow = Schema.Struct({
   Schema.makeFilter(
     (w) =>
       Schema.is(ProductionEnvironment)(w.scope) &&
-      w.service.startsWith("service:") &&
       w.starts < w.expires &&
       w.expires - w.starts <= 600_000,
   ),
@@ -42,7 +41,7 @@ const orderFrom = Schema.decodeEffect(Schema.fromJsonString(Order), strict);
 const refused = () => deny();
 
 // Only the status handler consumes this result. In particular no command
-// session or approval can be constructed from the service's Access token.
+// session or approval can be constructed from the inspector's Access token.
 export const inspectionOrder = Effect.fnUntraced(function* (
   ctx: Pick<DurableObjectState, "id">,
   bindings: Parameters<typeof checkedOrder>[1],
@@ -64,7 +63,11 @@ export const inspectionOrder = Effect.fnUntraced(function* (
       request,
       "operator",
     );
-    return { order, recheck: Effect.asVoid(recheck) };
+    return {
+      order,
+      inspectionDigest: undefined,
+      recheck: Effect.asVoid(recheck),
+    };
   }
   const window = decoded.value;
   if (
@@ -87,7 +90,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     },
     request,
   );
-  if (caller.principal !== window.service || !caller.sessionActiveAt(started))
+  if (caller.principal !== window.principal || !caller.sessionActiveAt(started))
     return yield* Effect.fail(deny());
   const handover = scope + "/handover";
   const record = yield* controlRecord(bucket, handover);
@@ -116,5 +119,5 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     )
       return yield* Effect.fail(deny());
   });
-  return { order, recheck };
+  return { order, inspectionDigest: window.order, recheck };
 });

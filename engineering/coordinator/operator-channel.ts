@@ -93,7 +93,7 @@ const dispatch = Effect.fn("operator.dispatch")(function* (
   return Response.json(answer, { headers: noStore });
 });
 
-// The coordinator authenticates the nominated human and checks the order
+// The coordinator authenticates the nominated principal and checks the order
 // against its current control record. This only narrows what can reach it.
 const relayOrder = Effect.fn("operator.relay")(function* (
   request: Request,

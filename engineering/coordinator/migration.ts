@@ -23,6 +23,7 @@ import {
   hasExecutions,
   receiptExecutionLimit,
   sameDecision,
+  sameOrder,
   recordExecution,
   reopeningSequence,
   orderedPolicies,
@@ -698,10 +699,12 @@ export const importStatus = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const {
-    order: { instruction, target },
-    recheck,
-  } = yield* inspectionOrder(ctx, bindings, request);
+  const { order, inspectionDigest, recheck } = yield* inspectionOrder(
+    ctx,
+    bindings,
+    request,
+  );
+  const { instruction, target } = order;
   if (instruction._tag !== "Import") return conflict();
   if (!(yield* emptyInspection(request))) return deny(400);
   const { kv } = ctx.storage;
@@ -719,6 +722,37 @@ export const importStatus = Effect.fnUntraced(function* (
     const staged = decodeSource(saved);
     if (Option.isNone(staged) || !sameSource(source, staged.value))
       return conflict();
+  }
+  if (inspectionDigest !== undefined) {
+    // No dispatch can be attributed to an unsigned pilot comparison.
+    // Never use that compatibility case for a signed history or order.
+    if (hasReservations(kv)) return conflict();
+    if (saved === undefined || !order.approval) {
+      if (
+        hasExecutions(kv) ||
+        kv.get(importIndexKey) !== undefined ||
+        kv.get(legacyKey) !== undefined
+      )
+        return conflict();
+    } else {
+      const history = executionWindows(
+        kv,
+        instruction.scope,
+        yield* Clock.currentTimeMillis,
+        receiptExecutionLimit,
+      );
+      if (
+        !history ||
+        history.transitions.size ||
+        !matchesImports(kv, history.imports) ||
+        !history.imports.some(
+          ({ approval }) =>
+            approval.digest === inspectionDigest &&
+            sameOrder(approval.order, order),
+        )
+      )
+        return conflict();
+    }
   }
   yield* checkPilot(bindings.STORE, pilot);
   yield* recheck;
