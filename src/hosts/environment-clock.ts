@@ -147,6 +147,8 @@ export function refuseOperator(host: {
 
 // Keep a separate observer alive through uninterruptible cleanup. On
 // cancellation it can refuse immediately while raceFirst still joins work.
+// Cleanup belongs to interruption of the watcher. An alarm that wins the
+// race must perform its own refusal, as operatorTimeout does.
 // When upgrading Effect, rerun the blocked-finalizer tests to verify that
 // raceFirst still interrupts the watcher before waiting for its sibling.
 export const operatorGuard =

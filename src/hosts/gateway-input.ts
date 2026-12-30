@@ -29,6 +29,26 @@ export const releaseUnread = Effect.fnUntraced(function* (
     }).pipe(Effect.ignore, Effect.uninterruptible);
 });
 
+// A recovery Request subclass may throw from body or bodyUsed. Use the
+// native slots only for cleanup, never to continue processing a failed read.
+export function releaseRecoveryInput(request: Request) {
+  return releaseUnread(request).pipe(
+    Effect.catchDefect(() =>
+      Effect.suspend(() => {
+        const body: unknown = Reflect.get(Request.prototype, "body", request);
+        const used: unknown = Reflect.get(
+          Request.prototype,
+          "bodyUsed",
+          request,
+        );
+        return body instanceof ReadableStream && used === false
+          ? releaseUnread({ body, bodyUsed: false })
+          : Effect.void;
+      }),
+    ),
+  );
+}
+
 // Read only intrinsic slots. A producer may shadow getters or supply a
 // different prototype, including a proxy with side effects.
 const bufferPrototype: unknown =
@@ -328,9 +348,9 @@ export function admitPipeline<A, E>(
       const abandon = recovery && exit._tag === "Failure";
       if (abandon) profile.closeRecovery();
       if (!accepted && handoff) return handoff.release(request);
-      return !accepted || (!recovery && profile.scoped) || abandon
-        ? releaseUnread(request)
-        : Effect.void;
+      if (recovery)
+        return abandon ? releaseRecoveryInput(request) : Effect.void;
+      return !accepted || profile.scoped ? releaseUnread(request) : Effect.void;
     },
   );
 }

@@ -13,12 +13,19 @@ import {
   type V4WorkerOptions,
 } from "miniflare";
 
-import { heldBody, heldBytes } from "../../src/hosts/environment-binding.ts";
+import {
+  recoveryDisconnect,
+  heldBody,
+  heldBytes,
+} from "../../src/hosts/environment-binding.ts";
 import {
   operatorGuard,
   type RecoveryWindow,
 } from "../../src/hosts/environment-clock.ts";
-import { releaseUnread, requestBody } from "../../src/hosts/gateway-input.ts";
+import {
+  releaseRecoveryInput,
+  requestBody,
+} from "../../src/hosts/gateway-input.ts";
 import { error } from "../../src/hosts/preview-receipt.ts";
 import type { Scope } from "./environment.ts";
 import { fixtureIssuer } from "./identity-fixture.ts";
@@ -114,35 +121,72 @@ type Dispatch = (
   },
 ) => Promise<MiniflareResponse>;
 
+const standalone = { close: () => {}, active: () => true };
+const deniedInput = () =>
+  CoordinatorRuntimeError.make({
+    phase: "request",
+    cause: "Recovery input unavailable",
+  });
+
 // The query carries the target from a staged order of at most 64 KiB.
-// Only the transport needs an interruption mask. A stalled producer must
-// receive cancellation and finish cleanup before the signed lease returns.
+// Only the transport needs an interruption mask. Abort must release input
+// even while an outstanding transport lookup is finishing.
 const recoveryInput = Effect.fnUntraced(function* (
+  transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
   request: Request,
   window: Pick<RecoveryWindow, "close" | "active">,
 ) {
-  const denied = () =>
-    CoordinatorRuntimeError.make({
-      phase: "request",
-      cause: "Recovery input unavailable",
-    });
+  const { method, signal } = request;
   const body = requestBody(request, window.close);
-  if (!body || request.signal.aborted || !window.active())
-    return yield* denied();
-  const bytes = yield* heldBytes(
-    body,
-    65536,
-    window.close,
-    request.signal,
-  ).pipe(
-    operatorGuard(window.close),
-    Effect.interruptible,
-    Effect.mapError(denied),
-  );
-  return bytes.slice().buffer;
+  if (method !== "POST" || !body || signal.aborted || !window.active())
+    return yield* deniedInput();
+  const headers = Array.from(request.headers.entries());
+  const prepare = Effect.gen(function* () {
+    const dispatch = yield* transport;
+    const bytes = yield* heldBytes(body, 65536, window.close);
+    return { dispatch, body: bytes.slice().buffer, signal, method, headers };
+  });
+  return yield* Effect.raceFirst(
+    recoveryDisconnect(signal, window.close),
+    prepare.pipe(
+      operatorGuard(window.close, Effect.never, releaseRecoveryInput(request)),
+    ),
+  ).pipe(Effect.interruptible, Effect.mapError(deniedInput));
 });
 
-const standalone = { close: () => {}, active: () => true };
+const statusRequest = Effect.fnUntraced(function* (
+  transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
+  scope: typeof Scope.Type,
+  request: Request,
+  url: string,
+  window: Admission | undefined,
+) {
+  const guard = window
+    ? { close: window.close, active: () => window.current() && window.active() }
+    : standalone;
+  const { dispatch, body, method, headers, signal } = yield* recoveryInput(
+    transport,
+    request,
+    guard,
+  );
+  const response = yield* attempt("request", (interrupted) => {
+    const abort = AbortSignal.any([signal, interrupted]);
+    // Never replay the signed assertion. Recheck admission after buffering
+    // and immediately before releasing the request to Workerd.
+    if (!guard.active() || abort.aborted) {
+      guard.close();
+      throw new Error("Recovery read no longer active");
+    }
+    return dispatch(scope, url, {
+      method,
+      headers,
+      body,
+      signal: abort,
+      redirect: "manual",
+    });
+  }).pipe(Effect.mapError(deniedInput));
+  return yield* recoveryResponse(response, guard, signal);
+});
 
 export const coordinatorRequest = (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
@@ -152,60 +196,46 @@ export const coordinatorRequest = (
     request: Request,
     window?: Admission,
   ) {
-    const url = request.url;
-    const status = new URL(url).pathname === "/_recovery-status";
-    const guard = window
-      ? {
-          close: window.close,
-          active: () => window.current() && window.active(),
-        }
-      : status
-        ? standalone
-        : undefined;
-    const send = Effect.gen(function* () {
-      const dispatch = yield* transport;
-      const body = guard
-        ? yield* recoveryInput(request, guard)
-        : request.body
-          ? yield* attempt("request", () => request.arrayBuffer())
-          : null;
-      const response = yield* attempt("request", (signal) => {
-        const init = {
-          method: request.method,
-          // Inspect the first status response. Never replay a signed request.
-          ...(status && { redirect: "manual" as const }),
-          headers: Array.from(request.headers.entries()),
-          body,
-          // The signed reader masks interruption while joining this Promise.
-          signal: status ? AbortSignal.any([request.signal, signal]) : signal,
-        };
-        // The window can close while preparing the body. Check immediately
-        // before releasing the signed assertion to Workerd.
-        if (guard && (!status || !guard.active() || init.signal.aborted)) {
-          guard.close();
-          throw new Error("Recovery read no longer active");
-        }
-        return dispatch(scope, url, init);
-      });
-      if (status)
-        return yield* recoveryResponse(response, guard, request.signal);
-      const responseBody = response.body
-        ? yield* attempt("request", () => response.arrayBuffer())
-        : null;
-      return new Response(responseBody, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: Array.from(response.headers.entries()),
-      });
+    const abandon = () => {
+      window?.close();
+      return releaseRecoveryInput(request);
+    };
+    const { url, status } = yield* Effect.try({
+      try: () => {
+        const url = request.url;
+        return { url, status: new URL(url).pathname === "/_recovery-status" };
+      },
+      catch: deniedInput,
+    }).pipe(Effect.onError(abandon));
+    if (status || window)
+      return yield* (
+        status
+          ? statusRequest(transport, scope, request, url, window)
+          : Effect.fail(deniedInput())
+      ).pipe(
+        Effect.catchDefect(() => Effect.fail(deniedInput())),
+        Effect.onError(abandon),
+      );
+    const dispatch = yield* transport;
+    const body = request.body
+      ? yield* attempt("request", () => request.arrayBuffer())
+      : null;
+    const response = yield* attempt("request", (signal) =>
+      dispatch(scope, url, {
+        method: request.method,
+        headers: Array.from(request.headers.entries()),
+        body,
+        signal,
+      }),
+    );
+    const responseBody = response.body
+      ? yield* attempt("request", () => response.arrayBuffer())
+      : null;
+    return new Response(responseBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: Array.from(response.headers.entries()),
     });
-    return yield* guard
-      ? send.pipe(
-          Effect.onError(() => {
-            guard.close();
-            return releaseUnread(request);
-          }),
-        )
-      : send;
   });
 
 // Inspect the original Workerd metadata and stream before constructing a

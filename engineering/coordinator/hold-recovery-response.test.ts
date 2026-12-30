@@ -498,11 +498,18 @@ test.each(["lookup", "buffer", "dispatch"])(
     }).pipe(Effect.runPromise),
 );
 
-test.each(["abort", "first pull", "interrupt", "standalone"])(
+test.each([
+  "abort",
+  "first pull",
+  "interrupt",
+  "standalone",
+  "standalone interrupt",
+])(
   "a masked signed request cancels and joins its stalled input (%s)",
   (fault) => {
     const caller = new AbortController();
-    const standalone = fault === "standalone";
+    const standalone = fault.startsWith("standalone");
+    const interrupted = fault.endsWith("interrupt");
     return Effect.gen(function* () {
       const window = heldWindow(yield* Clock.Clock);
       const waiting = yield* Latch.make();
@@ -552,8 +559,7 @@ test.each(["abort", "first pull", "interrupt", "standalone"])(
         Effect.forkChild,
       );
       yield* waiting.await;
-      if (fault === "interrupt")
-        yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
+      if (interrupted) yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
       else if (fault !== "first pull") caller.abort();
       const immediate = !window.active();
       const seen = yield* cancelling.await.pipe(
@@ -565,10 +571,10 @@ test.each(["abort", "first pull", "interrupt", "standalone"])(
       finish.resolve();
       const outcome = yield* Fiber.await(pending);
       expect(seen._tag).toBe("Some");
-      if (fault !== "interrupt" && !standalone) expect(immediate).toBe(true);
+      if (!interrupted && !standalone) expect(immediate).toBe(true);
       expect(closed).toBe(true);
       expect(blocked).toBe(true);
-      if (fault === "interrupt") {
+      if (interrupted) {
         expect(
           outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
         ).toBe(true);

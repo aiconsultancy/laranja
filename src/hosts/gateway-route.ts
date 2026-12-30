@@ -51,11 +51,12 @@ export function gatewayRoute<B extends EnvironmentBindings, E>(
   const recovery = Effect.fn("gateway.recovery")(function* (
     request: Request,
     env: B,
-    path: string,
   ) {
-    const dashboard = path === "/p/environment" && request.method === "GET";
+    const path = new URL(request.url).pathname;
+    const method = request.method;
+    const dashboard = path === "/p/environment" && method === "GET";
     const api =
-      request.method === "POST" && (path === "/p/mcp" || path === "/p/project");
+      method === "POST" && (path === "/p/mcp" || path === "/p/project");
     if (!dashboard && !api) return error(403);
     const actor = yield* authorize(env.ACCESS_POLICY, request);
     if (!actor.changeScope || !actor.allowed("read")) return error(403);
@@ -71,11 +72,10 @@ export function gatewayRoute<B extends EnvironmentBindings, E>(
 
   return (request: Request, env: B) =>
     Effect.gen(function* () {
-      const path = new URL(request.url).pathname;
       if (!(recoveryReader in env))
         return yield* admitPipeline(
           request,
-          { installed, scoped: scopedInput(path) },
+          { installed, scoped: scopedInput(new URL(request.url).pathname) },
           handle(request, env),
         );
       const window = env[recoveryReader];
@@ -86,13 +86,16 @@ export function gatewayRoute<B extends EnvironmentBindings, E>(
             if (typeof window?.close === "function") window.close();
           },
         },
-        guardRecovery(
-          request,
-          window,
-          recovery(request, env, path).pipe(
-            Effect.provideService(JoinAccessVerification, true),
+        // Install admission cleanup before touching fallible request metadata.
+        Effect.suspend(() =>
+          guardRecovery(
+            request,
+            window,
+            recovery(request, env).pipe(
+              Effect.provideService(JoinAccessVerification, true),
+            ),
           ),
-        ),
+        ).pipe(Effect.catchDefect(() => Effect.fail(error(503)))),
       );
     }).pipe(
       Effect.catch((e) =>

@@ -12,7 +12,11 @@ import {
   releaseServingByHeader,
   recoveryReader,
 } from "./environment-contract.ts";
-import { releaseUnread, readBytes } from "./gateway-input.ts";
+import {
+  releaseRecoveryInput,
+  releaseUnread,
+  readBytes,
+} from "./gateway-input.ts";
 import { GatewayPreflight } from "./platform-evidence.ts";
 import { error } from "./preview-receipt.ts";
 import { Origin } from "./release-origin.ts";
@@ -58,7 +62,7 @@ export function guardRecovery<E>(
   // Abort must interrupt stalled authorization and input as well as a
   // namespace read. Join the interrupted work before returning a refusal.
   return Effect.raceFirst(
-    disconnected(signal, close),
+    recoveryDisconnect(signal, close),
     Effect.suspend((): Effect.Effect<Response, E | Response> =>
       !signal.aborted && window.active() ? work : Effect.fail(unavailable()),
     ).pipe(
@@ -69,7 +73,7 @@ export function guardRecovery<E>(
       ),
       // The deadline or disconnect can interrupt a masked signing-key
       // lookup. Cancel any untouched input in parallel with that join.
-      operatorGuard(close, Effect.never, releaseUnread(request)),
+      operatorGuard(close, Effect.never, releaseRecoveryInput(request)),
       window.timeout(close),
     ),
   ).pipe(
@@ -84,7 +88,7 @@ export function guardRecovery<E>(
 // A local recovery namespace returns one compact held record. Do not let
 // Fetch strip a BOM or turn a partial or redirected reply into a new 200.
 const heldWire = Schema.fromJsonString(HeldGateway);
-function disconnected(signal: AbortSignal, close: () => void) {
+export function recoveryDisconnect(signal: AbortSignal, close: () => void) {
   return Effect.callback<never, Response>((resume) => {
     const stop = () => {
       close();
@@ -102,7 +106,9 @@ export function heldBytes(
   signal?: AbortSignal,
 ) {
   const read = readBytes(body, limit, close, unavailable);
-  return signal ? Effect.raceFirst(disconnected(signal, close), read) : read;
+  return signal
+    ? Effect.raceFirst(recoveryDisconnect(signal, close), read)
+    : read;
 }
 export const heldBody = Effect.fnUntraced(function* (
   reply: Pick<Response, "body" | "bodyUsed" | "status" | "redirected"> & {
