@@ -36,6 +36,12 @@ Require no protected data in the response headers or body, no store access by an
 
 For each API supply a separate interval of continuous successful GETs by the registered service control. Both intervals must start after replay and before every denial, and end after every denial and before any final read. Set `verifiedThroughout` only with independent monitoring covering the entire interval. Confirm A’s single marker and B’s original seed throughout and again in the final reads. A single slow GET cannot establish availability.
 
+## Replay the update across a restart
+
+Run `bun test tests/preview-store-replay.test.ts` for the [offline storage check](../tests/preview-store-replay.test.ts). It seeds two temporary SQLite files with the fixture digests, updates A, closes both databases and repeats the conditional update after reopening. The repeat changes zero rows. The test compares each read round with the synthetic trace and checks the update history from SQLite triggers. A redundant update of A or a temporary overwrite and restoration of B fails assessment even though the final rows match.
+
+This test covers UPDATE statements in its own fixture. Only the store association, path and digest come from the databases. Caller, route and time are synthetic. It cannot establish independent auditing, provider isolation or access control.
+
 ## Limits and recovery
 
 The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The test uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. The sibling comparison covers denials at the two registered APIs only. Successful writes by B to its own API, denial at other backends, alternate and older URLs, direct database and namespace isolation, revocation and provider cleanup need separate evidence.
