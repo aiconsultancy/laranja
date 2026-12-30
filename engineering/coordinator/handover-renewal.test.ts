@@ -25,10 +25,10 @@ import {
   Confirmation,
   reopeningAttemptsKey,
   reopeningKey,
-  restoreOrderKey,
 } from "./handover-approval.ts";
 import { Authority, JournalEntry, reconcileKey } from "./journal.ts";
 import { reopenPilot } from "./reopening.ts";
+import { restoreOrderKey } from "./restore-close.ts";
 import {
   human as operator,
   scope,
@@ -117,6 +117,7 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
 test.each([
   "wrong fence",
   "replaced fence",
+  "replaced before attempt",
   "foreign stamp",
   "foreign bytes",
   "malformed pointer",
@@ -130,21 +131,34 @@ test.each([
         const pin = yield* site.stage(restorePaused);
         expect((yield* site.approve(pin)).status).toBe(200);
         const key = scope + "/approval-fault";
-        yield* site.put(key, "fail-reopening");
-        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        const closing = fault === "replaced before attempt";
+        if (closing)
+          yield* site.put(scope + "/fixture-time", {
+            phase: "second",
+            at: site.candidate.active.receipt.expires,
+          });
+        else yield* site.put(key, "fail-reopening");
+        expect((yield* site.submit(operator, pin)).status).toBe(
+          closing ? 403 : 409,
+        );
         const control = yield* host.control;
         yield* Effect.promise(() => control.delete(key));
         yield* site.pinReceipt(restorePaused);
         const storage = { ...(yield* site.snapshot).storage };
+        if (closing) expect(storage[reopeningAttemptsKey]).toBeUndefined();
         yield* inspect(site, pin, storage, 200);
         const fence = yield* site.readRelease;
+        expect(storage[restoreOrderKey]).toEqual({
+          digest: pin,
+          fence: fence.version,
+        });
         const store = yield* host.bucket;
         if (fault === "wrong fence") {
           storage[reopeningAttemptsKey] = {
             fence: "different-version",
             approvals: [storage["handover:execution:" + pin]],
           };
-        } else if (fault === "replaced fence")
+        } else if (closing || fault === "replaced fence")
           yield* Effect.promise(() => store.put("release", fence.text));
         else if (fault === "malformed pointer")
           yield* Effect.promise(() => store.put("release", "{}"));
@@ -160,6 +174,7 @@ test.each([
           );
         yield* host.restart;
         const before = yield* site.readRelease;
+        if (closing) expect(before.version).not.toBe(fence.version);
         yield* inspect(site, pin, storage, 409);
         expect((yield* site.submit(operator, pin)).status).toBe(409);
         expect((yield* site.approve(pin)).status).toBe(409);
@@ -231,6 +246,7 @@ test.each([
   "source version",
   "closing decision",
   "legacy closing decision",
+  "legacy digest",
   "missing legacy execution",
 ])(
   "Restore keeps unresolved evidence after an interrupted close (%s)",
@@ -279,6 +295,7 @@ test.each([
             fault === "missing legacy execution"
           )
             delete damaged["handover:restore-order"];
+          if (fault === "legacy digest") damaged[restoreOrderKey] = pin;
           if (fault === "missing legacy execution")
             delete damaged["handover:execution:" + pin];
         }
@@ -295,6 +312,7 @@ test.each([
         ).toBe(409);
         expect(yield* site.snapshot).toEqual(before);
         const intact = { ...storage };
+        if (fault === "legacy digest") intact[restoreOrderKey] = pin;
         if (fault === "legacy closing decision")
           delete intact["handover:restore-order"];
         yield* site.loadSnapshot(intact);
@@ -911,6 +929,79 @@ test.each([true, false])(
         expect(rows.has(reopeningKey)).toBe(false);
         expect(separateWinners).toEqual(largerFirst ? [true] : [true, true]);
         expect(result).toMatchObject({ status: 409 });
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "Pause and Activate retries require a consistent transition chain",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* activateSite(site, host);
+        const { storage } = yield* site.snapshot;
+        yield* site.loadSnapshot({
+          ...storage,
+          "handover:receipt:2": {
+            instruction: activate,
+            fence: { scope, epoch: 3, phase: "restored", pointer: site.state },
+          },
+        });
+        yield* host.restart;
+        for (const step of [activate, pause]) {
+          const pin = yield* site.stage(step, parties, site.applied);
+          const before = yield* site.snapshot;
+          expect((yield* site.submit(operator, pin)).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
+        yield* site.loadSnapshot(storage);
+        for (const step of [activate, pause]) {
+          const pin = yield* site.stage(step, parties, site.applied);
+          expect((yield* site.submit(operator, pin)).status).toBe(200);
+        }
+        const other = yield* site.stage(activate, covered, site.applied);
+        expect((yield* site.approve(other, backup)).status).toBe(200);
+        const approved = yield* site.snapshot;
+        yield* site.put(scope + "/approval-fault", "publish-pilot");
+        expect((yield* site.submit(operator, other)).status).toBe(409);
+        expect((yield* site.snapshot).storage).toEqual(approved.storage);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "confirmed Restore refuses a damaged closing record before renewing or replaying",
+  () =>
+    drill((site) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const pin = yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
+        yield* site.pinReceipt(restorePaused);
+        const { storage } = yield* site.snapshot;
+        for (const close of [
+          { digest: pin },
+          { digest: pin, fence: site.firstVersion },
+          { digest: pin, fence: (yield* site.readRelease).version },
+        ]) {
+          yield* inspect(
+            site,
+            pin,
+            { ...storage, [restoreOrderKey]: close },
+            409,
+          );
+          const before = yield* site.snapshot;
+          expect((yield* site.approve(pin)).status).toBe(409);
+          expect((yield* site.submit(operator, pin)).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
+        yield* inspect(site, pin, storage, 200);
       }),
     ),
   30_000,

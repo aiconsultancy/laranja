@@ -27,6 +27,7 @@ import {
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import { Rules } from "./permissions.ts";
 import { expectStaged } from "./pilot-fixture.ts";
+import { type StoredClose } from "./restore-close.ts";
 import {
   agent,
   human as operator,
@@ -40,6 +41,10 @@ type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
 export type ApprovalContract = [
   Has<"HandoverOrderDigest", typeof HandoverApproval.Type.digest>,
   Has<"HandoverOrderDigest", typeof ApprovalReceipt.Type.order>,
+  Has<
+    "HandoverOrderDigest",
+    Exclude<typeof StoredClose.Type, string>["digest"]
+  >,
 ];
 
 test("order digests are validated once and shared by the coordinator and relays", () =>
@@ -412,6 +417,17 @@ test.each(["attempted", "renewed attempt", "confirmed"])(
         ).toMatchObject({
           reopeningEvidence: "unverified",
         });
+        const bucket = yield* host.bucket;
+        const pilot = yield* site.readRelease;
+        yield* Effect.promise(() =>
+          bucket.put("release", pilot.text, {
+            customMetadata: { approval: "foreign" },
+          }),
+        );
+        yield* site.time(at + 4);
+        const conflict = yield* site.readReceipt(operator, original);
+        expect(conflict.status).toBe(409);
+        expect(yield* Effect.promise(() => conflict.text())).toBe("");
       }),
     ),
   30_000,

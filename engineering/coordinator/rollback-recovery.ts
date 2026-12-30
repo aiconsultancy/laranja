@@ -207,18 +207,20 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       state,
       { _tag: "Deliver", target },
       {
-        beforeWrite: Effect.gen(function* () {
-          yield* recheck(writer);
-          const at = commitTime();
-          if (at === undefined) return yield* Effect.fail(deny());
-          checked = at;
-        }),
-        beforeAcknowledge: Effect.gen(function* () {
-          const pending = kv.get("pending");
-          if (!Schema.is(Target)(pending) || !sameTarget(pending, target))
-            return yield* Effect.fail(deny(409));
-          yield* recheck(writer);
-        }),
+        beforeWrite: (inspect) =>
+          Effect.gen(function* () {
+            yield* inspect.pipe(Effect.andThen(writer), recheck);
+            const at = commitTime();
+            if (at === undefined) return yield* Effect.fail(deny());
+            checked = at;
+          }),
+        beforeAcknowledge: (inspect) =>
+          Effect.gen(function* () {
+            const pending = kv.get("pending");
+            if (!Schema.is(Target)(pending) || !sameTarget(pending, target))
+              return yield* Effect.fail(deny(409));
+            yield* inspect.pipe(Effect.andThen(writer), recheck);
+          }),
         acknowledgementTime: () =>
           afterPredecessor(kv, scope, generation, checked, session, receipt) &&
           matchesRollbackClaim(kv, target, receipt, checked)

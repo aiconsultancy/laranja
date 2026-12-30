@@ -376,7 +376,19 @@ export class TrustedHost extends Host {
           for (const [key] of Array.from(kv.list())) kv.delete(key);
           for (const [key, row] of Object.entries(value)) kv.put(key, row);
         });
-        return new Response(null);
+        // A restart may follow immediately. Wait for persistence and
+        // reject an incomplete fixture before testing any signed command.
+        return this.ctx.storage.sync().then(() => {
+          const loaded = new Map(kv.list());
+          const keys = Object.keys(value);
+          return new Response(null, {
+            status:
+              loaded.size === keys.length &&
+              keys.every((key) => loaded.has(key))
+                ? 200
+                : 500,
+          });
+        });
       });
     if (request.method !== "GET") return super.fetch(request);
     return Promise.resolve(Response.json(Object.fromEntries(kv.list())));

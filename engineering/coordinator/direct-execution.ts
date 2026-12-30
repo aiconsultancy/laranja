@@ -184,13 +184,16 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
       previous = now;
       return true;
     };
-    const recheck = Effect.gen(function* () {
+    const recheck = Effect.fnUntraced(function* (
+      inspect: Effect.Effect<void, Response> = Effect.void,
+    ) {
       if (!authorized()) return yield* Effect.fail(deny());
       yield* confirmDirect(bindings.STORE, folder, authorized);
+      yield* inspect;
       yield* checkWriter(kv, bindings, request, scope);
       if (!authorized()) return yield* Effect.fail(deny());
     });
-    yield* recheck;
+    yield* recheck();
     if (action === "Start") {
       if (state._tag === "approved") {
         const first = Target.make({
@@ -209,7 +212,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
           }))
         )
           return deny(409);
-        yield* recheck;
+        yield* recheck();
       }
       return yield* Effect.try({
         try: () =>
@@ -236,7 +239,8 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
       },
       {
         beforeWrite: recheck,
-        beforeAcknowledge: Effect.andThen(recheck, beforeCommit),
+        beforeAcknowledge: (inspect) =>
+          Effect.andThen(recheck(inspect), beforeCommit),
         acknowledgementTime: () => (authorized() ? previous : undefined),
       },
     );

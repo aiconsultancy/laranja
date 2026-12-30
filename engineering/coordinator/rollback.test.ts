@@ -32,6 +32,7 @@ import {
   scope,
 } from "./signed-fixture.ts";
 
+const encodeTarget = Schema.encodeEffect(Schema.fromJsonString(Target));
 const json = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const result = Effect.fnUntraced(function* (response: Response) {
   expect(response.status).toBe(200);
@@ -129,6 +130,9 @@ const rehearse = Effect.fnUntraced(function* (
     action: string,
     target: typeof Target.Encoded = rollback,
   ) => post(who, { action, target });
+  const inspect = host
+    .request(scope, new Request("https://coordinator.test/"))
+    .pipe(Effect.flatMap(result));
   const start = run(human, "Rollback");
   const deliver = run(human, "Deliver");
   const status = Effect.gen(function* () {
@@ -177,9 +181,6 @@ const rehearse = Effect.fnUntraced(function* (
       ({ action }) => action === "Rollback",
     );
     if (!offered) return yield* Effect.die("Missing Rollback");
-    const inspect = host
-      .request(scope, new Request("https://coordinator.test/"))
-      .pipe(Effect.flatMap(result));
     const before = yield* inspect;
     const manifest = manifestKey(restored);
     yield* client.put(scope + "/approval-fault", "occupy-during-proof");
@@ -203,9 +204,7 @@ const rehearse = Effect.fnUntraced(function* (
       operation: Target.fields.operation.make(offered.operation),
     });
     const restarted = yield* host.bucket;
-    const bytes = yield* Schema.encodeEffect(Schema.fromJsonString(Target))(
-      exact,
-    );
+    const bytes = yield* encodeTarget(exact);
     yield* Effect.promise(() => restarted.put(manifest, bytes));
     expect((yield* environment).actions).toEqual([offered]);
     expect((yield* start).status).toBe(409);
@@ -222,6 +221,11 @@ const rehearse = Effect.fnUntraced(function* (
     expect((yield* run(human, "Deliver", target)).status).toBe(409);
     expect(yield* inspect).toEqual(accepted);
     expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
+    yield* Effect.promise(() => restarted.put(manifest, bytes));
+    yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+    expect((yield* run(human, "Deliver", target)).status).toBe(409);
+    expect(yield* matchesDesired(restarted, live)).toBe(true);
+    expect(yield* inspect).toEqual(accepted);
     yield* Effect.promise(() => restarted.put(manifest, bytes));
     expect((yield* run(human, "Deliver", target)).status).toBe(200);
     yield* observe(client, exact);
@@ -286,9 +290,6 @@ const rehearse = Effect.fnUntraced(function* (
     expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
   }
   if (scenario === "late pilot") {
-    const inspect = host
-      .request(scope, new Request("https://coordinator.test/"))
-      .pipe(Effect.flatMap(result));
     const before = yield* inspect;
     yield* client.put(scope + "/approval-fault", "publish-pilot");
     const refused = yield* start;
@@ -396,9 +397,6 @@ const rehearse = Effect.fnUntraced(function* (
       yield* Effect.promise(() => store.head(manifestKey(restored))),
     ).toBeNull();
     yield* archive;
-    const inspect = host
-      .request(scope, new Request("https://coordinator.test/"))
-      .pipe(Effect.flatMap(result));
     if (late) {
       // A legacy reservation can predate the next-manifest check.
       const before = yield* inspect;
@@ -790,10 +788,7 @@ const rehearse = Effect.fnUntraced(function* (
     expect(blocked.blockers.join(" ")).toContain("manifest");
     expect((yield* deliver).status).toBe(409);
     expect(yield* matchesDesired(store, live)).toBe(true);
-    yield* put(
-      manifest,
-      yield* Schema.encodeEffect(Schema.fromJsonString(Target))(restored),
-    );
+    yield* put(manifest, yield* encodeTarget(restored));
     expect((yield* environment).actions.map(({ action }) => action)).toEqual([
       "Deliver",
     ]);
@@ -805,11 +800,7 @@ const rehearse = Effect.fnUntraced(function* (
     );
     const rows = yield* Schema.decodeUnknownEffect(
       Schema.Record(Schema.String, Schema.Unknown),
-    )(
-      yield* result(
-        yield* host.request(scope, new Request("https://coordinator.test/")),
-      ),
-    );
+    )(yield* inspect);
     expect(
       (yield* host.request(
         scope,
@@ -824,6 +815,7 @@ const rehearse = Effect.fnUntraced(function* (
     const reopened = yield* host.bucket;
     const intact = yield* environment;
     expect(intact.actions.map(({ action }) => action)).toEqual(["Deliver"]);
+    const bytes = yield* encodeTarget(restored);
     for (const key of [manifestKey(restored), pointerKey(scope)]) {
       yield* Effect.promise(() => reopened.delete(key));
       const damaged = yield* environment;
@@ -832,11 +824,14 @@ const rehearse = Effect.fnUntraced(function* (
       expect(damaged.blockers.join(" ")).toContain("desired");
       expect((yield* deliver).status).toBe(409);
       expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
-      const bytes = yield* Schema.encodeEffect(Schema.fromJsonString(Target))(
-        restored,
-      );
       yield* Effect.promise(() => reopened.put(key, bytes));
     }
+    yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+    expect((yield* deliver).status).toBe(409);
+    expect(yield* matchesDesired(reopened, restored)).toBe(false);
+    expect(yield* inspect).toEqual({ ...rows, pending: restored });
+    expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
+    yield* Effect.promise(() => reopened.put(manifestKey(restored), bytes));
   }
   if (scenario === "lost pointer reply") {
     // Reconstruct a crash after the conditional R2 write and before dispatch.
@@ -854,9 +849,7 @@ const rehearse = Effect.fnUntraced(function* (
     yield* Effect.promise(() => reopened.delete(manifestKey(restored)));
     expect((yield* environment).actions).toEqual([]);
     expect((yield* deliver).status).toBe(409);
-    const bytes = yield* Schema.encodeEffect(Schema.fromJsonString(Target))(
-      restored,
-    );
+    const bytes = yield* encodeTarget(restored);
     yield* Effect.promise(() => reopened.put(manifestKey(restored), bytes));
     yield* Effect.promise(() => reopened.delete(evidence));
     const after = yield* environment;

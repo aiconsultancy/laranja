@@ -305,6 +305,7 @@ test(
           writer: "coordinator",
           pointer: site.first,
         });
+        const fence = (yield* site.readRelease).version;
         const pin = yield* site.run(restore, {
           epoch: 4,
           writer: "pilot",
@@ -330,7 +331,7 @@ test(
           records.set(confirm, borrowed);
           yield* refused;
           records.delete(confirm);
-          records.set(attempts, { fence: "v", approvals: [borrowed] });
+          records.set(attempts, { fence, approvals: [borrowed] });
           yield* refused;
           records.delete(attempts);
         }
@@ -384,7 +385,7 @@ test(
           records.set(confirm, invalid);
           yield* refused;
           records.delete(confirm);
-          records.set(attempts, { fence: "v", approvals: [invalid] });
+          records.set(attempts, { fence, approvals: [invalid] });
           yield* refused;
           records.delete(attempts);
         }
@@ -403,7 +404,7 @@ test(
           records.set(confirm, invalid);
           yield* refused;
           records.delete(confirm);
-          records.set(attempts, { fence: "v", approvals: [invalid] });
+          records.set(attempts, { fence, approvals: [invalid] });
           yield* refused;
           records.delete(attempts);
         }
@@ -414,14 +415,14 @@ test(
           )).status,
         ).toBe(409);
         records.delete(confirm);
-        records.set(attempts, { fence: "v", approvals: [committed] });
+        records.set(attempts, { fence, approvals: [committed] });
         expect(
           (yield* Effect.flip(
             reopeningRecord(records, undefined, site.firstVersion, now),
           )).status,
         ).toBe(409);
         records.delete(attempts);
-        records.set(attempts, { fence: "v", approvals: [winning, winning] });
+        records.set(attempts, { fence, approvals: [winning, winning] });
         yield* refused;
       }),
     ),
@@ -465,6 +466,7 @@ test(
       Effect.gen(function* () {
         const imported = yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
+        const version = (yield* site.readRelease).version;
         const pin = yield* site.run(restorePaused, {
           epoch: 3,
           writer: "pilot",
@@ -523,6 +525,7 @@ test(
         });
         const legacyAttempts = yield* read(
           {
+            "handover:restore-order": pin,
             [importKey]: undefined,
             [confirm]: undefined,
             "handover:reopening-attempts": {
@@ -642,7 +645,11 @@ test(
             },
           },
         });
-        const noAttempt = yield* read({ [confirm]: undefined }, 200);
+        yield* refused({ [confirm]: undefined });
+        const noAttempt = yield* read(
+          { [confirm]: undefined, "handover:restore-order": pin },
+          200,
+        );
         expect(
           yield* Effect.promise<unknown>(() => noAttempt.json()),
         ).toMatchObject({
@@ -674,7 +681,10 @@ test(
           { [confirm]: unused },
           {
             [confirm]: undefined,
-            "handover:reopening-attempts": { fence: "v", approvals: [unused] },
+            "handover:reopening-attempts": {
+              fence: version,
+              approvals: [unused],
+            },
           },
           { [latestKey]: undefined, [confirm]: renewed },
           { [importKey]: undefined, [confirm]: unused },
@@ -714,7 +724,7 @@ test(
             [latestKey]: renewed,
             [confirm]: undefined,
             "handover:reopening-attempts": {
-              fence: "v",
+              fence: version,
               approvals: [contradictory],
             },
           },

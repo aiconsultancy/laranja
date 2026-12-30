@@ -55,6 +55,7 @@ test(
           writer: "coordinator",
           pointer: site.first,
         });
+        const fence = (yield* site.readRelease).version;
         const pin = yield* site.run(restore, {
           epoch: 4,
           writer: "pilot",
@@ -115,7 +116,7 @@ test(
             [confirm]: undefined,
             [other]: at(replaced(alternate), 70, 80),
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [
                 at(closed, 70, 80),
                 at(replaced(alternate), 70, 80),
@@ -153,7 +154,7 @@ test(
             [other]: at(alternate, 92, 99),
             [original]: at(closed, 84, 95),
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [
                 at(alternate, 62, 90),
                 at(closed, 84, 95),
@@ -181,7 +182,7 @@ test(
             [confirm]: undefined,
             [other]: at(alternate, 90, 99),
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [at(alternate, 62, 99), at(alternate, 68, 99)],
             },
           },
@@ -200,7 +201,7 @@ test(
             [other]: at(alternate, 81, 90),
             [confirm]: undefined,
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [at(alternate, 81, 90), at(closed, 70, 80)],
             },
           },
@@ -217,7 +218,7 @@ test(
             { [confirm]: displaced },
             {
               [confirm]: undefined,
-              [attempts]: { fence: "v", approvals: [displaced] },
+              [attempts]: { fence, approvals: [displaced] },
             },
           ]) {
             const response = yield* read(

@@ -71,6 +71,7 @@ import {
   reopenPilot,
   reopeningRecord,
 } from "./reopening.ts";
+import { recordClose } from "./restore-close.ts";
 import { type Bindings, confirmed } from "./worker.ts";
 
 export interface TrustedBindings extends Bindings {
@@ -679,7 +680,11 @@ export const approveOrder = Effect.fnUntraced(function* (
     checked.order.instruction._tag === "Restore"
       ? reopeningEvidence(kv)
       : undefined;
-  if (evidence?.confirmed || evidence?.attempts) {
+  if (
+    evidence?.confirmed ||
+    evidence?.attempts ||
+    typeof evidence?.close === "object"
+  ) {
     const gate = currentHandover(kv);
     if (!gate) return conflict();
     yield* checkReopening(kv, bindings.STORE, gate.pointer);
@@ -748,12 +753,10 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const superseded = result?._tag === "Superseded";
   const reopening =
     !superseded && instruction._tag === "Restore" ? result : undefined;
-  if (reopening?._tag === "Confirmed" || reopening?._tag === "Unconfirmed")
+  if (instruction._tag === "Restore" && result)
     yield* checkReopening(kv, bindings.STORE, receipt.fence.pointer);
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.
-  // Keep the independently checked later receipt available without claiming
-  // a complete history.
   const unverified = imports.length === 0;
   return Response.json(
     {
@@ -870,7 +873,9 @@ export const migrate = Effect.fnUntraced(function* (
   // A completed order returns its receipt even after a newer release. Pause and
   // Activate need the intact fence.
   if (instruction._tag !== "Restore" && paused && executedBy(kv, digest)) {
-    yield* recheck;
+    const { validNow } = yield* recheck;
+    yield* checkFence(bindings.STORE, expectedMarker, pilot.version);
+    if (!validNow()) return deny();
     return savedHandover(kv, instruction) ?? conflict();
   }
   // Restore needs proof that this order reopened a pilot that is still open.
@@ -973,7 +978,7 @@ export const migrate = Effect.fnUntraced(function* (
   const { approval, validNow } = yield* recheck;
   if (advancing && !sameDecision(proposed, approval)) return conflict();
   // Proof and approval checks can outlive even a byte-identical fence.
-  if (before.epoch === instruction.epoch)
+  if (instruction._tag !== "Restore" || before.epoch === instruction.epoch)
     yield* checkFence(bindings.STORE, expectedMarker, pilot.version);
   const now = yield* Clock.currentTimeMillis;
   const response = storage.transactionSync(() => {
@@ -995,8 +1000,11 @@ export const migrate = Effect.fnUntraced(function* (
     if (!validNow()) return deny();
     const result = handover(kv, instruction);
     // A repeat that only reads the receipt has executed nothing.
-    if (result.ok && currentHandover(kv)?.epoch !== before.epoch)
+    if (result.ok && currentHandover(kv)?.epoch !== before.epoch) {
       recordExecution(kv, approval);
+      if (instruction._tag === "Restore")
+        recordClose(kv, approval.digest, pilot.version);
+    }
     return result;
   });
   if (!response.ok || instruction._tag !== "Restore") return response;

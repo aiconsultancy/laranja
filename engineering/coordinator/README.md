@@ -176,7 +176,7 @@ The [identity adapter](identity.ts) uses the gateway’s Access verifier and iss
 
 Accepted commands record actor, optional delegation, assertion expiry and policy version. Tokens stay out of storage. History distinguishes actor and delegator. A retry needs current authority and the same actor and delegation to read a receipt. It cannot renew approval. Replacing the policy, even with identical contents, invalidates pending promotion approvals. A currently authorised runner may still read back a completed switch without writing again.
 
-Before each desired write, Deliver checks that the provider still serves the recorded predecessor, including the empty origin for a first deployment. An unexplained switch seen at that check stops delivery. Hold the external provider fence through proof verification and the write. A switch after the check can otherwise leave desired evidence for an unacknowledged target. Before an ordinary Deliver writes desired state or dispatches, it checks ownership again after reading proof. After provider readback, the host rechecks writer ownership between policy version checks. At the SQLite acknowledgement it samples time again and checks the signed session and current grant. A refusal leaves the pending switch intact. A fresh authorised retry can confirm the exact desired pointer, manifest and serving target without the original archive. Reconcile retains its independent Admin path. A replacement rollback operator still needs a current nomination and the original operator must remain ineligible.
+Before each desired write, Deliver checks that the provider still serves the recorded predecessor, including the empty origin for a first deployment. An unexplained switch seen at that check stops delivery. Hold the external provider fence through proof verification and the write. A switch after the check can otherwise leave desired evidence for an unacknowledged target. After reading proof, Deliver checks the next manifest before moving the desired pointer. It checks both records before dispatch and again before acknowledging the provider. The signed writer and grant checks follow these reads. After provider readback, the host rechecks writer ownership between policy version checks. At the SQLite acknowledgement it samples time again and checks the signed session and current grant. A refusal leaves the pending switch intact. A fresh authorised retry can confirm the exact desired pointer, manifest and serving target without the original archive. Reconcile retains its independent Admin path. A replacement rollback operator still needs a current nomination and the original operator must remain ineligible.
 
 Before a new Start or Rollback, the host checks the applied record against the provider, desired pointer and current manifest. For a first Start the origin and pointer must be empty. The next manifest must be absent or match the exact execution bytes, including the operation ID. A conflict leaves a promotion cancellable and a rollback unreserved. The environment view checks the same records and the recovery archive before offering Rollback. An unavailable offer does not hide recorded history.
 
@@ -285,10 +285,19 @@ text is compact JSON with no trailing newline.
 
 A later approval cannot resolve contradictory records. Before a renewal
 or transition, Restore checks each order named by the retained attempts or
-confirmation. Once a Restore attempt exists, the coordinator compares it
-with R2 before approving any order for that Restore, even a new backup.
-A replaced fence or contradictory stamp therefore blocks approval as well
-as submission. Preserve the records and reconcile them independently.
+confirmation. Restore saves the closing order and checked R2 fence version
+in the SQLite transaction that closes the coordinator. Even before the
+first reopening attempt, a replacement version with identical bytes
+blocks approval, inspection and submission, including a new backup order.
+Preserve the records and reconcile them independently.
+
+Earlier writers saved just the closing order digest or only the unique
+Restore execution. Their first recorded attempt supplies the fence
+version. Before that attempt, the coordinator cannot detect an identical
+replacement across restarts. Verify custody and the original fence version
+from independent records before resuming an older Restore. Earlier writers
+cannot read the new closing record. Keep the compatible recovery build
+available throughout handover.
 Before closing the coordinator or reopening the pilot, Restore replays
 the application journal with the same timing checks as receipt inspection.
 An earlier writer can lack signed Pause or Activate approvals.
@@ -318,7 +327,9 @@ Import stages at most one R2 version of the pilot. Staging another version
 under the same order requires a strictly later approval, even if the pilot
 published identical bytes. After the latest completed Pause, Activate or
 Restore, the same order returns its original receipt, even once a newer
-release has started. A completed Pause or Activate also needs the fence intact.
+release has started. A saved receipt must match the complete transition
+chain and current SQLite gate. A completed Pause or Activate also needs
+the R2 fence intact, including on a retry under a replacement order.
 
 **Do not publish a pilot release until Restore returns 200 and SQLite
 confirms the reopening.** An open R2 pointer alone is insufficient. Restore

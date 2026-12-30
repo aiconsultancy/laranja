@@ -350,13 +350,13 @@ export function transitionReceipts(
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.
 export function savedHandover(
-  kv: Pick<Store, "get">,
+  kv: InspectionStore,
   instruction: typeof HandoverInstruction.Type,
 ) {
   const saved = kv.get(receiptSlot(instruction));
   if (saved === undefined) return undefined;
   const receipt = decodeReceipt(saved);
-  return readFence(kv) &&
+  return transitionChain(kv, instruction.scope) &&
     Option.isSome(receipt) &&
     sameInstruction(instruction, receipt.value.instruction)
     ? reply(receipt.value.fence)
@@ -367,7 +367,7 @@ export function savedHandover(
 // concurrency gate. Accepted receipts have one slot per source epoch and stay
 // available for retries. Replaying a receipt never changes the current fence.
 export function handover(
-  kv: Store,
+  kv: Store & InspectionStore,
   instruction: typeof HandoverInstruction.Type,
 ) {
   const before = readFence(kv);

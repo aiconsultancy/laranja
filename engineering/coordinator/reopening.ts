@@ -12,11 +12,11 @@ import {
   retainedReopenings,
   sameDecision,
   attemptOrder,
-  restoreOrderKey,
   decisionWindow,
   type ReadStore,
   type Decision,
 } from "./handover-approval.ts";
+import { readClose, restoreOrderKey } from "./restore-close.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
@@ -66,8 +66,12 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   now: number,
   earliest: number = execution?.approvedAt ?? 0,
 ) {
-  const closing = kv.get(restoreOrderKey);
-  if (closing !== undefined && closing !== execution?.digest)
+  const close = readClose(kv);
+  if (
+    close === null ||
+    (close &&
+      (close.digest !== execution?.digest || close.fence === sourceVersion))
+  )
     return yield* Effect.fail(conflict());
   const decisions: Decision[] = [];
   const attempts = yield* readAttempts(kv);
@@ -113,6 +117,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   if (
     !fence ||
     fence === sourceVersion ||
+    (close?.fence && fence !== close.fence) ||
     !approvals.length ||
     !approvals.every(matches)
   )
@@ -142,6 +147,8 @@ export const findReopening = Effect.fnUntraced(function* (
   restored: Pointer,
   marker: string,
 ) {
+  const close = readClose(kv);
+  if (close === null) return yield* Effect.fail(conflict());
   const unchanged = pilot.text === (yield* reopenedText(restored));
   if (pilot.stamp !== undefined && !unchanged)
     return yield* Effect.fail(conflict());
@@ -155,18 +162,29 @@ export const findReopening = Effect.fnUntraced(function* (
       Effect.mapError(conflict),
     );
     const approval = confirmedWinner(confirmed);
-    if ("winner" in confirmed && confirmed.history.fence === pilot.version)
+    if (
+      close?.fence === pilot.version ||
+      ("winner" in confirmed && confirmed.history.fence === pilot.version)
+    )
       return yield* Effect.fail(conflict());
     if (pilot.stamp !== undefined && pilot.stamp !== stampOf(approval))
       return yield* Effect.fail(conflict());
     return { approval, unchanged, published };
   }
   const attempts = yield* readAttempts(kv);
-  if (!attempts) return;
+  if (!attempts) {
+    if (
+      close?.fence &&
+      (pilot.text !== marker || close.fence !== pilot.version)
+    )
+      return yield* Effect.fail(conflict());
+    return;
+  }
   // The original marker, exact reopened bytes or a later pilot generation
   // are the only readable outcomes. Only an exact stamp can name a winner.
   const paused = pilot.text === marker;
   if (
+    (close?.fence && attempts.fence !== close.fence) ||
     paused !== (attempts.fence === pilot.version) ||
     (!paused && !unchanged && !published)
   )
@@ -225,7 +243,12 @@ export const reopenPilot = Effect.fnUntraced(function* (
   const attempts = yield* readAttempts(kv);
   // A new version of the fence means that somebody closed the pilot again after
   // an attempt whose outcome is unknown.
-  if (attempts && attempts.fence !== fence.version)
+  const close = readClose(kv);
+  if (
+    close === null ||
+    (close?.fence && close.fence !== fence.version) ||
+    (attempts && attempts.fence !== fence.version)
+  )
     return yield* Effect.fail(conflict());
   const approvals = attempts?.approvals ?? [];
   const stamp = stampOf(approval);

@@ -119,10 +119,17 @@ export const matchesDesired = Effect.fn("coordinator.matchesDesired")(
       maxPointerBytes,
     );
     if (!matches(target, current?.target)) return false;
-    const bytes = yield* encodeBytes(target);
-    return (yield* readManifest(bucket, manifestKey(target), bytes)) === true;
+    return yield* matchesManifest(bucket, target);
   },
 );
+
+export const matchesManifest = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  target: typeof Target.Type,
+) {
+  const bytes = yield* encodeBytes(target);
+  return (yield* readManifest(bucket, manifestKey(target), bytes)) === true;
+});
 
 const manifestAvailable = Effect.fnUntraced(function* (
   bucket: DesiredBucket,
@@ -173,7 +180,8 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   previous: typeof Target.Type | null,
   target: typeof Target.Type,
   stopAfterManifest: boolean,
-  beforeWrite: Effect.Effect<void, Response>,
+  beforeManifest: Effect.Effect<void, Response>,
+  beforePointer = beforeManifest,
 ): Effect.fn.Return<
   "ready" | "conflict" | "interrupted",
   DesiredUnavailable | Response
@@ -198,7 +206,7 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   if (existing === false) return "conflict";
   if (existing === null) {
     if (alreadyReady) return "conflict";
-    yield* beforeWrite;
+    yield* beforeManifest;
     const saved = yield* attempt("write-manifest", () =>
       bucket.put(manifest, bytes, { onlyIf: createOnly }),
     );
@@ -208,7 +216,7 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   if (alreadyReady) return "ready";
   if (stopAfterManifest) return "interrupted";
 
-  yield* beforeWrite;
+  yield* beforePointer;
   const written = yield* attempt("write-pointer", () =>
     bucket.put(key, bytes, {
       onlyIf: current ? { etagMatches: current.etag } : createOnly,

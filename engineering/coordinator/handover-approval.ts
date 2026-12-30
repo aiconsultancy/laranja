@@ -40,6 +40,7 @@ import {
   type Rules,
 } from "./permissions.ts";
 import { sha256 } from "./proof.ts";
+import { readClose, restoreOrderKey, StoredClose } from "./restore-close.ts";
 
 const ApprovedOrder = Schema.Struct({
   operator: Principal,
@@ -107,7 +108,6 @@ const canonical = (text: string) =>
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
   "handover:approval:" + digest;
-export const restoreOrderKey = "handover:restore-order";
 const executionPrefix = "handover:execution:";
 const executionKey = (digest: typeof OrderDigest.Type) =>
   executionPrefix + digest;
@@ -117,11 +117,7 @@ const executionKey = (digest: typeof OrderDigest.Type) =>
 export const recordExecution = (
   kv: Pick<SyncKvStorage, "put">,
   approval: typeof HandoverApproval.Type,
-) => {
-  kv.put(executionKey(approval.digest), approval);
-  if (approval.order.instruction._tag === "Restore")
-    kv.put(restoreOrderKey, approval.digest);
-};
+) => kv.put(executionKey(approval.digest), approval);
 export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
   Option.getOrUndefined(decodeApproval(kv.get(executionKey(digest))));
 
@@ -702,6 +698,8 @@ const decodeAttempts = Schema.decodeUnknownOption(ReopeningAttempts, strict);
 
 const decodeConfirmation = Schema.decodeUnknownOption(Confirmation, strict);
 export function retainedReopenings(kv: ReadStore) {
+  const close = readClose(kv);
+  if (close === null) return;
   const confirmed = kv.get(reopeningKey);
   const attempts = kv.get(reopeningAttemptsKey);
   let winner: Approval | undefined;
@@ -718,6 +716,7 @@ export function retainedReopenings(kv: ReadStore) {
   const saved = Option.getOrUndefined(decodeAttempts(rows));
   const source = kv.get("migration:source");
   return saved?.fence &&
+    (!close?.fence || saved.fence === close.fence) &&
     saved.approvals.length &&
     (!winner || saved.approvals.some((row) => sameDecision(row, winner))) &&
     Schema.is(ImportSource)(source) &&
@@ -739,11 +738,11 @@ const follows = (prior: Approval, next: Approval) =>
 // Only restored journals from earlier writers need the bounded fallback.
 // Include the final Restore slot of a legacy 64-execution active history.
 function closingOrder(kv: InspectionStore, scope: typeof Scope.Type) {
-  const saved = kv.get(restoreOrderKey);
-  if (saved !== undefined) {
-    if (!Schema.is(OrderDigest)(saved)) return;
-    const step = executedBy(kv, saved);
-    return step?.digest === saved ? step : undefined;
+  const close = readClose(kv);
+  if (close === null) return;
+  if (close) {
+    const step = executedBy(kv, close.digest);
+    return step?.digest === close.digest ? step : undefined;
   }
   let found: Approval | undefined;
   for (const step of handoverExecutions(kv, scope, receiptExecutionLimit + 1)) {
@@ -962,6 +961,7 @@ function retainedDecisions(
 }
 
 const ReopeningEvidence = Schema.Struct({
+  close: Schema.UndefinedOr(StoredClose),
   confirmed: Schema.UndefinedOr(Confirmation),
   attempts: Schema.UndefinedOr(ReopeningAttempts),
 });
@@ -970,6 +970,7 @@ const sameReopening = Schema.toEquivalence(ReopeningEvidence);
 export const reopeningEvidence = (kv: ReadStore) =>
   Option.getOrUndefined(
     decodeReopening({
+      close: kv.get(restoreOrderKey),
       confirmed: kv.get(reopeningKey),
       attempts: kv.get(reopeningAttemptsKey),
     }),
@@ -1001,7 +1002,7 @@ export const recordApproval = Effect.fnUntraced(function* (
   const refused = storage.transactionSync(() => {
     const { kv } = storage;
     if (order.instruction._tag === "Restore") {
-      // Compare both keys again after the R2 and authority checks.
+      // Compare the retained records again after the R2 and authority checks.
       const saved = reopeningEvidence(kv);
       if (!saved || !evidence || !sameReopening(evidence, saved))
         return conflict();

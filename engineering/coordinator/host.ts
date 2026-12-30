@@ -77,8 +77,9 @@ const command = Effect.fnUntraced(function* (
     const clock = yield* Clock.Clock;
     let checked = yield* current(control, session);
     if (!switchJournal(kv, target.scope, checked, session)) return deny(409);
-    const recheck = Effect.gen(function* () {
+    const recheck = Effect.fnUntraced(function* (inspect: typeof writer) {
       yield* writer;
+      const admission = Effect.andThen(inspect, writer);
       const proof: { now: number; validAt?: (at: number) => boolean } =
         state._tag === "recovering"
           ? yield* checkRollback(
@@ -86,9 +87,15 @@ const command = Effect.fnUntraced(function* (
               bindings.STORE,
               session,
               target.generation,
-              writer,
+              admission,
             )
-          : yield* checkRelease(kv, control, bindings.STORE, session, writer);
+          : yield* checkRelease(
+              kv,
+              control,
+              bindings.STORE,
+              session,
+              admission,
+            );
       if (!(checked <= proof.now)) return yield* Effect.fail(deny());
       if (
         !afterPredecessor(
@@ -119,12 +126,13 @@ const command = Effect.fnUntraced(function* (
         beforeWrite: recheck,
         // The provider may already serve the exact pending target. No
         // new dispatch means no dependency on the original archive.
-        beforeAcknowledge: Effect.gen(function* () {
-          checked = yield* current(control, session, {
-            writer,
-            started: checked,
-          });
-        }),
+        beforeAcknowledge: (inspect) =>
+          Effect.gen(function* () {
+            checked = yield* current(control, session, {
+              writer: Effect.andThen(inspect, writer),
+              started: checked,
+            });
+          }),
         acknowledgementTime: () =>
           afterPredecessor(
             kv,
