@@ -162,6 +162,8 @@ const attempt = Effect.fnUntraced(function* (
 // registration, source, lookup key or run ID. It never schedules a job.
 const readAttempt = Effect.fn("pipeline.read")(
   function* (db: DatabaseSync, host: PipelineHost, request: Request) {
+    const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!assertion) return yield* denied();
     const snapshot = yield* Effect.try({
       try: () => Option.getOrThrow(binding(host.current())),
       catch: unavailable,
@@ -202,6 +204,7 @@ const readAttempt = Effect.fn("pipeline.read")(
     const current = () => {
       if (
         request.signal.aborted ||
+        request.headers.get("Cf-Access-Jwt-Assertion") !== assertion ||
         host.permitted(actor.principal, destination) !== true ||
         host.canDiscloseHistory(actor.principal, destination) !== true ||
         !Option.exists(binding(host.current()), (live) =>
@@ -219,7 +222,8 @@ const readAttempt = Effect.fn("pipeline.read")(
       const after = verification.clock.currentTimeMillisUnsafe();
       return (
         verification.validAt(actor.sessionActiveAt, after, after) &&
-        !request.signal.aborted
+        !request.signal.aborted &&
+        request.headers.get("Cf-Access-Jwt-Assertion") === assertion
       );
     };
     if (!current()) return yield* denied();

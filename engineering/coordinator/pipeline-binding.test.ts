@@ -290,3 +290,61 @@ test("a valid key set at the byte limit still verifies", () =>
     );
     expect((yield* access(policy, request(reader))).allowed("read")).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a replacement selection must not start nested key retrieval", () =>
+  Effect.gen(function* () {
+    const { db, reader, host, users } = yield* fixture;
+    const policy = yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )(binding.policy);
+    const input = new Request(origin + "/p/project", {
+      method: "POST",
+      headers: request(reader).headers,
+    });
+    const actor = yield* trackedAccess(policy, input);
+    let samples = 0;
+    let loads = 0;
+    const selectedReader = pipelineReader(db, {
+      ...host,
+      current: () =>
+        ++samples < 4 ? binding : { ...current, approvedChoices: approved },
+      verify: pipelineAccess(() => {
+        loads++;
+        return Promise.resolve(Response.json(signingKeys));
+      }),
+    })(
+      actor,
+      input,
+      () => policy,
+      yield* Clock.Clock,
+      () => true,
+    );
+    if (!selectedReader) return yield* Effect.die("Missing selection");
+    expect((yield* Effect.flip(selectedReader.read)).status).toBe(403);
+    expect(samples).toBeGreaterThanOrEqual(4);
+    expect(loads).toBe(0);
+    expect(users).toHaveLength(0);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["/pipeline", "/pipeline/view"])(
+  "assertion replacement during cleanup withholds %s",
+  (path) =>
+    Effect.gen(function* () {
+      const { db, reader, host, users } = yield* fixture;
+      const input = request(reader, origin + path);
+      const signal = input.signal;
+      const remove = signal.removeEventListener.bind(signal);
+      signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        remove(...args);
+        if (args[0] === "abort")
+          input.headers.delete("Cf-Access-Jwt-Assertion");
+      };
+      expect((yield* Effect.flip(readPipeline(db, host, input))).phase).toBe(
+        "grant",
+      );
+      expect(users).toHaveLength(1);
+      expect(input.headers.has("Cf-Access-Jwt-Assertion")).toBe(false);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);

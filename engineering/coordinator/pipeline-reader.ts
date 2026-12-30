@@ -83,11 +83,16 @@ export function pipelineReader(
         checkedPipeline(
           db,
           {
-            current: () => host.current(),
+            current: () =>
+              Option.exists(binding(host.current()), (live) =>
+                sameBinding(saved.value, live),
+              )
+                ? saved.value
+                : undefined,
             reader: (who) => host.reader(who),
             verify: (...args) =>
               Effect.suspend(() =>
-                authorized() ? host.verify(...args) : Effect.fail(denied()),
+                current() ? host.verify(...args) : Effect.fail(denied()),
               ),
             canDiscloseHistory: (who, destination) =>
               host.canDiscloseHistory(who, destination),
