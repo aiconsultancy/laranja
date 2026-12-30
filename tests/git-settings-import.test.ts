@@ -5,6 +5,7 @@ import { Effect, Schema } from "effect";
 import {
   GitSettingsSnapshot,
   observeSettingsMove,
+  proposeSettings,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { Revision, GitRef } from "../src/preview-plan/index.ts";
@@ -840,14 +841,18 @@ test("the last settings revision can still record external protected moves", () 
     yield* verifySettingsAcceptance(patch.writer(), request());
     const before = yield* localSnapshot(project);
     const history = project.history();
+    const values = new Map(project.storage.values);
     expect(
       yield* Effect.flip(
-        project.next(
+        proposeSettings(
+          project,
+          request(),
           yaml.replace("expected: 0", "expected: " + Number.MAX_SAFE_INTEGER),
         ),
       ),
     ).toMatchObject({ phase: "conflict" });
     expect(project.history()).toEqual(history);
+    expect(project.storage.values).toEqual(values);
     const raw = gitMove(
       before,
       undefined,

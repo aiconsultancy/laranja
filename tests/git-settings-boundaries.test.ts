@@ -596,36 +596,6 @@ test("an incoming seed binds the parent history and all project scopes before re
     }
   }).pipe(Effect.runPromise));
 
-test("a pending seed requires the observed settings blob even before acceptance", () =>
-  Effect.gen(function* () {
-    const project = yield* openProject();
-    const { incoming } = yield* project.next(yaml);
-    const pending = yield* localSnapshot(project);
-    const storage = fixture();
-    const restore = (proof = project.recovery()) =>
-      openProject(storage, pending, project.retained, proof);
-    for (const tree of [
-      initialTree(pending),
-      gitMove(state, incoming.head, yaml + "\n\n", "normal").next,
-    ]) {
-      const damaged = project.recovery();
-      const last = damaged.history.at(-1);
-      if (!last) return yield* Effect.die("Missing protected move");
-      Object.assign(last, { tree });
-      expect(yield* Effect.flip(restore(damaged))).toMatchObject({
-        phase: "tree",
-      });
-      expect(storage.values.size).toBe(0);
-    }
-    const restored = yield* restore();
-    expect(restored.storage).toBe(storage);
-    expect(restored.history()).toEqual(project.history());
-    expect(restored.current()).toEqual(pending);
-    expect((yield* localSnapshot(restored)).incoming).toEqual(incoming);
-    const next = yield* restored.next(yaml + "\n");
-    expect(next.incoming.base).toBe(incoming.head);
-  }).pipe(Effect.runPromise));
-
 test("the observed intake survives a restart even when another Admin's patch was approved", () =>
   Effect.gen(function* () {
     const trial = yield* submitted(yaml, state, "other-intake");

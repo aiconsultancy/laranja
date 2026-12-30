@@ -11,7 +11,11 @@ import {
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { SyncChange } from "../src/hosts/hosted-change.ts";
-import { configKey, projectConfig } from "../src/hosts/project-config.ts";
+import {
+  configKey,
+  GitConfigFence,
+  projectConfig,
+} from "../src/hosts/project-config.ts";
 import {
   access,
   gitMove,
@@ -27,6 +31,7 @@ import {
   state,
   yaml,
 } from "./git-settings-fixture.ts";
+import { initialTree } from "./git-settings-tree.ts";
 import { authorize, fixture, owner } from "./site-fixture.ts";
 
 test("one fenced project accepts two reviews then recovers forward after rejection and cleanup", () =>
@@ -892,4 +897,49 @@ test("a shared project preserves undecidable evidence before a late approval", (
     expect(original?.comparison?.candidates[0].approval).toBeNull();
     expect(original?.archive.incoming).toBeUndefined();
     expect((yield* localSnapshot(patch.writer())).incoming).toBeUndefined();
+  }).pipe(Effect.runPromise));
+
+test("a pending seed requires the observed settings blob even before acceptance", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const { incoming } = yield* project.next(yaml);
+    const pending = yield* localSnapshot(project);
+    const storage = fixture();
+    const restore = (proof = project.recovery()) =>
+      openProject(storage, pending, project.retained, proof);
+    for (const tree of [
+      initialTree(pending),
+      gitMove(state, incoming.head, yaml + "\n\n", "normal").next,
+    ]) {
+      expect(
+        yield* Effect.flip(
+          submitted(yaml + "\n", pending, "normal", tree, {
+            retained: project.retained,
+          }),
+        ),
+      ).toMatchObject({ phase: "tree" });
+      const damaged = project.recovery();
+      const last = damaged.history.at(-1);
+      if (!last) return yield* Effect.die("Missing protected move");
+      Object.assign(last, { tree });
+      expect(yield* Effect.flip(restore(damaged))).toMatchObject({
+        phase: "tree",
+      });
+      expect(storage.values.size).toBe(0);
+    }
+    const restored = yield* restore();
+    const key = configKey(yield* signed(owner), pending.source.scope);
+    const marker = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(GitConfigFence),
+    )(storage.values.get(key));
+    expect(marker).toEqual({ key, owner: "git" });
+    expect(restored.history()).toEqual(project.history());
+    expect(restored.current()).toEqual(pending);
+    expect((yield* localSnapshot(restored)).incoming).toEqual(incoming);
+    const next = yield* restored.next(yaml + "\n");
+    expect(next.incoming.base).toBe(incoming.head);
+    expect((yield* localSnapshot(restored)).incoming).toEqual(next.incoming);
+    expect(
+      (yield* verifySettingsAcceptance(next.writer(), request())).head,
+    ).toBe(next.incoming.head);
   }).pipe(Effect.runPromise));
