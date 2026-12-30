@@ -33,6 +33,7 @@ import {
   runner,
   scope,
 } from "./signed-fixture.ts";
+import { applyOrigin, readOrigin } from "./static-origin.ts";
 
 const stored = (values: Map<string, unknown>): InspectionStore => ({
   get: (key) => values.get(key),
@@ -919,18 +920,19 @@ test(
         expect((yield* site.readReceipt(operator, active)).status).toBe(409);
         yield* site.loadSnapshot(storage);
         yield* send(runner, "Start", target);
-        const delivery = yield* post(runner, "Deliver");
-        expect(delivery.status).toBe(409);
         const pending = yield* site.snapshot;
-        expect(pending.storage["pending"]).toEqual({
-          ...live,
-          operation: target.operation,
-        });
-        expect(pending.provider).toMatchObject({
-          attempts: 3,
-          switches: 2,
-          target: site.applied,
-        });
+        expect((yield* post(runner, "Deliver")).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(pending);
+        // The production origin checks generations, not operation reuse.
+        // Reopen the same Start under that binding and verify no write.
+        yield* host.restartWithOrigin;
+        const origin = yield* host.origin;
+        expect(
+          yield* applyOrigin(origin, null, site.applied, Effect.void),
+        ).toBe("applied");
+        expect((yield* post(runner, "Deliver")).status).toBe(409);
+        expect(yield* readOrigin(origin, scope)).toEqual(site.applied);
+        yield* host.restart;
         expect(
           (yield* site.candidate.recovery(
             operator,
@@ -981,7 +983,7 @@ test(
 );
 
 test(
-  "a legacy Rollback keeps its dispatch evidence when ResumeRollback hits the pilot label",
+  "ResumeRollback cannot claim or dispatch a legacy Rollback under an imported label",
   () =>
     drill((site, host) =>
       Effect.gen(function* () {
@@ -1013,14 +1015,18 @@ test(
           target,
           "3",
         );
-        expect((yield* resume).status).toBe(409);
-        const pending = yield* site.snapshot;
-        expect(pending.storage["pending"]).toEqual(target);
-        expect(pending.provider).toMatchObject({
-          attempts: 3,
-          switches: 2,
-          target: site.applied,
+        const waiting = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...waiting,
+          "migration:executed-imports": undefined,
         });
+        const damaged = yield* site.snapshot;
+        expect((yield* resume).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(damaged);
+        yield* site.loadSnapshot(waiting);
+        const pending = yield* site.snapshot;
+        expect((yield* resume).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(pending);
         yield* host.restart;
         expect((yield* resume).status).toBe(409);
         expect(

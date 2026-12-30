@@ -88,7 +88,14 @@ export function matchesImports(
   current?: typeof OrderDigest.Type,
 ) {
   const raw = kv.get(importIndexKey);
-  if (raw === undefined) return current === undefined && imports.length === 0;
+  // Signed staging writes the pin and index atomically. Even if every
+  // execution is lost, the pin rules out a pre-approval source.
+  if (raw === undefined)
+    return (
+      current === undefined &&
+      imports.length === 0 &&
+      kv.get(stagingKey) === undefined
+    );
   const index = Option.getOrUndefined(decode(raw));
   const legacy = legacySource(kv);
   if (

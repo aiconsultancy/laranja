@@ -23,6 +23,7 @@ import {
 } from "./journal.ts";
 import {
   afterPredecessor,
+  importedOperations,
   switchJournal,
   checkWriter,
   type TrustedBindings,
@@ -145,6 +146,9 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       return reply(saved);
     }
     if (
+      importedOperations(kv, scope, { now: checked, policy: session })?.has(
+        target.operation,
+      ) !== false ||
       kv.get(reconcileKey(target)) !== undefined ||
       !afterPredecessor(kv, scope, generation, checked, session, saved)
     )

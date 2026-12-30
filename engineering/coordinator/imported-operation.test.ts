@@ -261,7 +261,44 @@ test.each([false, true])(
         yield* send(operator, "Request");
         yield* send(reviewer, "Approve");
         yield* send(runner, "Start");
-        yield* send(runner, "Deliver");
+        if (!legacy) {
+          const started = (yield* site.snapshot).storage;
+          const damaged = { ...started };
+          delete damaged["migration:executed-imports"];
+          for (const key of Object.keys(damaged))
+            if (key.startsWith("handover:execution:")) delete damaged[key];
+          yield* site.loadSnapshot(damaged);
+          const before = yield* site.snapshot;
+          expect(
+            (yield* post(runner, { action: "Deliver", target }, scope, "3"))
+              .status,
+          ).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+          yield* site.loadSnapshot(started);
+          // A lost reply after a real switch needs only an acknowledgement.
+          yield* site.put(scope + "/approval-fault", "replace-after-provider");
+          const deliver = post(
+            runner,
+            { action: "Deliver", target },
+            scope,
+            "3",
+          );
+          expect((yield* deliver).status).toBe(403);
+          const landed = yield* site.snapshot;
+          expect(landed.storage["pending"]).toBeDefined();
+          yield* site.loadSnapshot({
+            ...landed.storage,
+            "migration:executed-imports": undefined,
+          });
+          expect((yield* deliver).status).toBe(200);
+          const acknowledged = yield* site.snapshot;
+          expect(acknowledged.storage["pending"]).toBeUndefined();
+          expect(acknowledged.storage["applied"]).toEqual(
+            landed.storage["pending"],
+          );
+          expect(acknowledged.store).toEqual(landed.store);
+          expect(acknowledged.provider).toEqual(landed.provider);
+        } else yield* send(runner, "Deliver");
         expect((yield* site.snapshot).provider).toMatchObject({
           attempts: 3,
           switches: 3,
@@ -461,6 +498,15 @@ test(
           if (!key.startsWith("handover:execution:")) rows[key] = value;
         }
         delete rows["migration:executed-imports"];
+        // A surviving comparison proves this is a damaged signed history.
+        const damaged = { ...rows };
+        expect(damaged["migration:current-import"]).toBeDefined();
+        yield* site.loadSnapshot(damaged);
+        const incomplete = yield* site.snapshot;
+        expect((yield* request()).status).toBe(409);
+        expect((yield* request(site.earlier.operation)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(incomplete);
+        delete rows["migration:current-import"];
         // Legacy switches still reserve labels. Unused approvals do not.
         const unused = "f".repeat(64);
         rows["handover:approval:" + unused] = {
@@ -518,6 +564,16 @@ test(
           expect((yield* request()).status).toBe(409);
           expect(yield* site.snapshot).toEqual(before);
         }
+        yield* site.loadSnapshot(damaged);
+        yield* site.run(
+          restore,
+          { epoch: 4, writer: "pilot", pointer: site.state },
+          parties,
+          site.applied,
+        );
+        expect((yield* site.readRelease).text).toBe(
+          (yield* json(site.state)) + "\n",
+        );
       }),
     ),
   30_000,
@@ -985,8 +1041,13 @@ test.each(["Import", "Request", "offer"])(
           approvedAt: earlier.approvedAt - 2,
           authority: { ...later.authority, expires: earlier.approvedAt },
         };
+        // Change both copies so only the conflicting windows block Import.
+        const comparison = snapshot.storage["migration:current-import"];
+        if (!comparison || typeof comparison !== "object")
+          return yield* Effect.die("Missing Import comparison");
         yield* site.loadSnapshot({
           ...snapshot.storage,
+          "migration:current-import": { ...comparison, execution: changed },
           ["handover:execution:" + second]: changed,
           ["handover:approval:" + second]: changed,
         });

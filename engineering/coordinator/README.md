@@ -692,8 +692,12 @@ snapshot. A successful receipt alone cannot establish compatibility.
 An installation without a usable index may lose Rollback after a failed
 observation when Restore is also unavailable. The running writer never
 fills in a missing index from local rows. Arrange a separately reviewed adoption or
-keep a compatible writer under exclusive custody. Losing both this key
-and the entire execution history can resemble a pre-approval source.
+keep a compatible writer under exclusive custody. If the index and all executions are lost,
+a surviving `migration:current-import` still blocks new releases and Rollback.
+Deliver and ResumeRollback require readable Import reservations before
+new writes, even after Start. Acknowledging an already confirmed switch
+and Restore retain their independent checks. Losing all three records can
+resemble a pre-approval source.
 Never infer such a source from uncertain custody. The separately pinned
 conversion for oversized histories below has its own reservation format.
 
@@ -945,11 +949,12 @@ No projection, approval or new writer can populate this prefix at runtime.
 A substituted snapshot or lost custody requires independent reconciliation.
 
 Exact retries and Cancel retain their checks. Cancel a colliding reservation
-before Start. If an old Start or Rollback already committed, an operation-keyed
-provider may refuse Deliver or ResumeRollback after desired state advances.
-Before either command, verify that the provider can still execute this
-exact operation. Reconcile cannot accept the old switch. Preserve pending evidence for
-independent repair.
+before Start. Before upgrading, reconcile any in-flight Start or Rollback
+against the imported labels. Deliver and ResumeRollback require proof
+that the operation is free before writing, including on a retry. If a
+collision or damaged history blocks progress, preserve the pending record
+and reconcile with the independent recovery copy. A provider-confirmed
+pending target can still be acknowledged without another dispatch.
 An unreadable index after activation can also block Rollback while a failed
 observation prevents Restore. Keep the independent recovery route available.
 Run `bun test ./writer-admission.test.ts ./import-custody.test.ts ./imported-operation.test.ts ./legacy-import.test.ts ./handover-receipt.test.ts ./rollback.test.ts` here.

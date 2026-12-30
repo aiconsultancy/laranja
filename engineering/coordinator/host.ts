@@ -78,6 +78,15 @@ const command = Effect.fnUntraced(function* (
     let checked = yield* current(control, session);
     if (!switchJournal(kv, target.scope, checked, session)) return deny(409);
     const recheck = Effect.fnUntraced(function* (inspect: typeof writer) {
+      // Start may predate a loss of Import custody. Recheck before any
+      // external write, but allow readback of an already landed switch.
+      if (
+        importedOperations(kv, target.scope, {
+          now: checked,
+          policy: session,
+        })?.has(target.operation) !== false
+      )
+        return yield* Effect.fail(deny(409));
       yield* writer;
       const admission = Effect.andThen(inspect, writer);
       const proof: { now: number; validAt?: (at: number) => boolean } =
