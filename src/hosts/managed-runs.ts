@@ -793,7 +793,8 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     host.authorizedHistory(setup, key) === true &&
     (!timeout ||
       !host.canDiscloseTimeout ||
-      host.canDiscloseTimeout(setup, timeout) === true);
+      (host.canDiscloseTimeout(setup, timeout) === true &&
+        host.authorizedHistory(setup, key) === true));
   const sample = <A>(query: () => A) =>
     Effect.interruptible(
       Effect.try({

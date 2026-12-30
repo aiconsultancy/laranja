@@ -234,13 +234,14 @@ const readAttempt = Effect.fn("pipeline.read")(
     // A read selects one key, one attempt and at most one timeout. Recheck
     // their grants after rendering and cleanup. All failed lookups are withheld.
     let originAllowed = () => true;
-    let attemptAllowed = () => true;
+    let attemptAllowed: (() => boolean) | undefined;
     let timeoutAllowed = () => true;
     const proofAllowed = () =>
       current() &&
       originAllowed() &&
-      attemptAllowed() &&
+      (!attemptAllowed || attemptAllowed()) &&
       timeoutAllowed() &&
+      originAllowed() &&
       current();
     const open = Effect.interruptible(Effect.sync(current)).pipe(
       Effect.map((granted) =>
@@ -281,7 +282,13 @@ const readAttempt = Effect.fn("pipeline.read")(
             authorizedHistory(candidate, key) {
               originAllowed = () =>
                 reader.authorizedHistory(candidate, key) === true;
-              return originAllowed() && timeoutAllowed() && attemptAllowed();
+              if (!attemptAllowed) return originAllowed();
+              return (
+                originAllowed() &&
+                timeoutAllowed() &&
+                attemptAllowed() &&
+                originAllowed()
+              );
             },
           },
           setup,
