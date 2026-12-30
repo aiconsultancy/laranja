@@ -85,7 +85,6 @@ test("rejection ancestry uses first settlements and stops at an undecided parent
       "normal",
     ).next;
     const patch = yield* submitted(yaml, valid, "normal", tree, {
-      storage,
       retained: retain(valid),
     });
     const receipt = yield* verifySettingsAcceptance(patch.writer(), request());
@@ -143,12 +142,7 @@ test("a reviewed reverse move cannot seed or decide a cycle, but the original pa
       })).snapshot.rejected,
     ).toEqual([origin]);
     expect(
-      yield* Effect.flip(
-        submitted(text + "\n", bad, "normal", reverse.tree, {
-          storage,
-          retained: retain(bad),
-        }),
-      ),
+      yield* Effect.flip(openProject(storage, bad, retain(bad))),
     ).toMatchObject({ phase: "store" });
     expect(storage.values.size).toBe(0);
     let writes = 0;
@@ -173,7 +167,6 @@ test("a reviewed reverse move cannot seed or decide a cycle, but the original pa
     yield* first.advanceRef(parentTree);
     const rewind = yield* localSnapshot(writer);
     const repaired = yield* submitted(text, rewind, "repeat-tip", parentTree, {
-      storage,
       retained: writer.retained,
     });
     const next = repaired.writer();
@@ -210,16 +203,11 @@ test("a pending parent still supplies ancestry when a second move overtakes it",
       retained: writer.retained,
     });
     expect(reverse.incoming.head).toBe(origin);
-    const closed = yield* observeSettingsMove(
-      pending,
-      origin,
-      reverse.incoming,
-      {
-        live: { policy: start.policy, locked: start.locked },
-        reservation: retain(start)(),
-        history: first.history(),
-      },
-    );
+    const closed = yield* observeSettingsMove(pending, origin, reverse.proof, {
+      live: { policy: start.policy, locked: start.locked },
+      reservation: retain(start)(),
+      history: first.history(),
+    });
     expect(closed).not.toHaveProperty("incoming");
     expect(closed.settled).toEqual([first.incoming.head, origin]);
   }).pipe(Effect.runPromise));
@@ -256,7 +244,7 @@ test.each(["pending", "rejected", "accepted"])(
       const history = project.history();
       const claimed = forged.incoming;
       expect(claimed.head).toBe(origin);
-      const closed = yield* observeSettingsMove(current, origin, claimed, {
+      const closed = yield* observeSettingsMove(current, origin, forged.proof, {
         live: project.recovery().live,
         reservation,
         history,
@@ -277,7 +265,7 @@ test.each(["pending", "rejected", "accepted"])(
       ]) {
         expect(
           yield* Effect.flip(
-            observeSettingsMove(current, origin, claimed, {
+            observeSettingsMove(current, origin, forged.proof, {
               live: project.recovery().live,
               reservation,
               history: broken,
@@ -371,7 +359,7 @@ test("late approval preserves the verified parent through no-op observations and
     const closed = yield* observeSettingsMove(
       current,
       origin,
-      incoming,
+      forged.proof,
       operator,
     );
     expect(closed).not.toHaveProperty("incoming");
@@ -401,4 +389,44 @@ test("late approval preserves the verified parent through no-op observations and
         ),
       ),
     ).toMatchObject({ phase: "store" });
+  }).pipe(Effect.runPromise));
+
+test("an accepted return through the original parent survives a shared import and successor", () =>
+  Effect.gen(function* () {
+    const seed = yield* openProject(fixture(), start, retain(start));
+    const recovery = seed.recovery();
+    const reservation = recovery.history[0];
+    if (!reservation) return yield* Effect.die("Missing reservation");
+    const parentTree = initialTree({ ...state, head: parent });
+    const original = gitMove(
+      { ...state, head: parent },
+      origin,
+      yaml,
+      "normal",
+      parentTree,
+    ).next;
+    Object.assign(reservation, { tree: original });
+    const project = yield* openProject(
+      fixture(),
+      start,
+      seed.retained,
+      recovery,
+    );
+    yield* project.advanceRef(parentTree);
+    const patch = yield* project.next(yaml, "repeat-tip");
+    const receipt = yield* verifySettingsAcceptance(patch.writer(), request());
+    expect(receipt.head).toBe(origin);
+    expect(receipt.base).toBe(parent);
+    const restored = yield* openProject(
+      fixture(),
+      yield* localSnapshot(project),
+      project.retained,
+      project.recovery(),
+    );
+    const child = yield* restored.next(
+      yaml.replace("expected: 0", "expected: 1"),
+    );
+    expect(
+      (yield* verifySettingsAcceptance(child.writer(), request())).base,
+    ).toBe(origin);
   }).pipe(Effect.runPromise));

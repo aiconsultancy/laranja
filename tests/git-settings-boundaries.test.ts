@@ -615,6 +615,8 @@ test("a pending seed requires the observed settings blob even before acceptance"
     expect(archive.storage.values.size).toBe(0);
     const next = yield* submitted(text, pending, "normal", tree, archive);
     expect(next.incoming.base).toBe(incoming.head);
+    expect(archive.storage.values.size).toBe(0);
+    expect((yield* openProject(archive.storage)).current()).toEqual(state);
   }).pipe(Effect.runPromise));
 
 test("the observed intake survives a restart even when another Admin's patch was approved", () =>
@@ -717,12 +719,7 @@ test("an inconsistent pending approval cannot reserve the store or survive obser
         incoming: { ...incoming, ...change },
       });
       expect(
-        yield* Effect.flip(
-          submitted(text, bad, "normal", trial.tree, {
-            storage,
-            retained: retain(bad),
-          }),
-        ),
+        yield* Effect.flip(openProject(storage, bad, retain(bad))),
       ).toMatchObject({ phase: "store" });
       expect(storage.values.size).toBe(0);
       const closed = yield* observeFromCheckpoint(
@@ -734,7 +731,6 @@ test("an inconsistent pending approval cannot reserve the store or survive obser
       expect(closed.settled).toEqual([snapshot.head]);
     }
     const next = yield* submitted(text, snapshot, "normal", trial.tree, {
-      storage,
       retained: writer.retained,
     });
     const receipt = yield* verifySettingsAcceptance(next.writer(), request());

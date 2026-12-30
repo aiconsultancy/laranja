@@ -230,7 +230,7 @@ test.each(["accept", "reject"])(
       const current = yield* observeSettingsMove(
         prior,
         child.incoming.head,
-        child.incoming,
+        child.proof,
         { live: project.recovery().live, reservation, history },
       );
       expect(current).not.toHaveProperty("incoming");
@@ -245,7 +245,7 @@ test.each(["accept", "reject"])(
       const closed = yield* observeSettingsMove(
         current,
         origin,
-        reverse.incoming,
+        reverse.proof,
         {
           live: project.recovery().live,
           reservation,
@@ -560,23 +560,44 @@ test("an eligible observation cannot be silently closed instead of pending", () 
     expect(storage.values.size).toBe(0);
   }).pipe(Effect.runPromise));
 
-test.each(["deletion", "generation change"])(
-  "a candidate %s before the protected move leaves a usable recovery history",
+test.each([
+  "deleted-first",
+  "replaced-first",
+  "unreported-deletion",
+  "unreported-recreation",
+] as const)(
+  "a candidate change before the protected move leaves a usable recovery history (%s)",
   (fault) =>
     Effect.gen(function* () {
       const project = yield* openProject(fixture(), start, retain(start));
-      if (fault === "deletion") yield* project.next(yaml, "deleted-first");
+      if (fault === "deleted-first") yield* project.next(yaml, fault);
       else
-        expect(
-          yield* Effect.flip(project.next(yaml, "replaced-first")),
-        ).toMatchObject({ phase: "conflict" });
+        expect(yield* Effect.flip(project.next(yaml, fault))).toMatchObject({
+          phase: "conflict",
+        });
       const recovery = project.recovery();
       const entry = recovery.history.at(-1);
-      if (!entry?.observed || !entry.comparison || !entry.tree)
+      if (
+        !entry?.observed ||
+        !entry.comparison ||
+        !entry.tree ||
+        !entry.candidateAtMove
+      )
         return yield* Effect.die("Missing comparison");
       const candidate = entry.comparison.candidates[0];
-      expect(candidate.available).toBe(fault !== "deletion");
-      expect(Number(candidate.pin.generation)).toBe(2);
+      const live = entry.candidateAtMove;
+      expect(live.available).toBe(
+        fault === "replaced-first" || fault === "unreported-recreation",
+      );
+      expect(Number(live.pin.generation)).toBe(
+        fault === "unreported-recreation" ? 3 : 2,
+      );
+      if (fault.startsWith("unreported")) {
+        expect(candidate.available).toBe(true);
+        expect(candidate.approvalStatus).toBe("current");
+        expect(candidate.pin).toEqual(entry.observed.pin);
+        expect(live.pin.revision).toBe(entry.observed.head);
+      } else expect(live.pin).toEqual(candidate.pin);
       const closed = yield* localSnapshot(project);
       expect(closed).not.toHaveProperty("incoming");
       expect(closed.settled).toEqual([entry.observed.head]);
@@ -597,7 +618,7 @@ test.each(["deletion", "generation change"])(
         { retained },
       );
       expect(
-        (yield* observeSettingsMove(closed, origin, reverse.incoming, recovery))
+        (yield* observeSettingsMove(closed, origin, reverse.proof, recovery))
           .incoming,
       ).toEqual(reverse.incoming);
       const child = yield* restored.next(yaml + "\n");
@@ -643,7 +664,7 @@ test("an observation on a repeated revision proves its previously unknown parent
     const closed = yield* observeSettingsMove(
       current,
       origin,
-      forged.incoming,
+      forged.proof,
       restored.recovery(),
     );
     expect(closed).not.toHaveProperty("incoming");
@@ -758,6 +779,8 @@ test("live moves and imports both require the complete original evidence for eve
       [2, { refresh: { ...refresh, bytes: refresh.bytes + "\n" } }],
       [3, { decision: { ...decision, bytes: decision.bytes + "\n" } }],
       [1, { journalAtMove: undefined }],
+      [1, { candidateAtMove: undefined }],
+      [2, { candidateAtMove: decision.candidate }],
       [2, { refresh: { ...refresh, readBy: "user:missing" } }],
       [3, { decision: { ...decision, by: "user:missing" } }],
       [2, { refresh: undefined }],
@@ -796,4 +819,139 @@ test("live moves and imports both require the complete original evidence for eve
         restored.recovery(),
       )).head,
     ).toBe(move);
+  }).pipe(Effect.runPromise));
+
+test("the last settings revision can still record external protected moves", () =>
+  Effect.gen(function* () {
+    const initial = {
+      ...state,
+      prior: {
+        ...state.prior,
+        origin: "project",
+        revision: Number.MAX_SAFE_INTEGER - 1,
+      },
+    };
+    const project = yield* openProject(fixture(), initial, retain(initial));
+    const text = yaml.replace(
+      "expected: 0",
+      "expected: " + initial.prior.revision,
+    );
+    const patch = yield* project.next(text);
+    yield* verifySettingsAcceptance(patch.writer(), request());
+    const before = yield* localSnapshot(project);
+    const raw = gitMove(
+      before,
+      undefined,
+      text + "\n",
+      "normal",
+      patch.tree,
+    ).next;
+    const moved = yield* project.advanceRef(raw);
+    expect(moved.head).toBe(raw.revision);
+    expect(moved.accepted).toEqual(before.accepted);
+    expect((yield* project.advanceRef(patch.tree)).head).toBe(before.head);
+    expect(
+      yield* Effect.flip(
+        openProject(
+          fixture(),
+          yield* localSnapshot(project),
+          project.retained,
+          project.recovery(),
+        ),
+      ),
+    ).toMatchObject({ phase: "conflict" });
+  }).pipe(Effect.runPromise));
+
+test("live observations require consistent evidence before accepting a new move", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject(fixture(), start, retain(start));
+    const { proof } = yield* submitted(yaml, start, "normal", undefined, {
+      retained: project.retained,
+    });
+    const { candidateAtMove, observed } = proof;
+    const { pin } = candidateAtMove;
+    const alternative = proof.comparison.candidates[1];
+    if (!alternative) return yield* Effect.die("Missing alternative");
+    for (const change of [
+      { journalAtMove: proof.journalAtMove + "\n" },
+      { candidateAtMove: { ...candidateAtMove, available: false } },
+      {
+        candidateAtMove: {
+          ...candidateAtMove,
+          pin: { ...pin, revision: origin },
+        },
+      },
+      {
+        candidateAtMove: {
+          ...candidateAtMove,
+          pin: { ...alternative.pin, generation: pin.generation + 1 },
+        },
+      },
+      { candidateAtMove: undefined },
+      { observed: { ...observed, base: observed.head } },
+      { observed: { ...observed, head: Revision.make("e".repeat(40)) } },
+      { observed: { ...observed, approvalSequence: null } },
+    ]) {
+      const supplied = structuredClone(proof);
+      Object.assign(supplied, change);
+      expect(
+        yield* Effect.flip(
+          observeSettingsMove(
+            start,
+            observed.head,
+            supplied,
+            project.recovery(),
+          ),
+        ),
+      ).toMatchObject({ phase: "store" });
+    }
+    const accepted = yield* observeSettingsMove(
+      start,
+      observed.head,
+      proof,
+      project.recovery(),
+    );
+    expect(accepted.incoming?.pin).toEqual(pin);
+  }).pipe(Effect.runPromise));
+
+test("an external move settles an imported pending review before a reviewed child restores eligibility", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const pending = yield* project.next(yaml);
+    const snapshot = yield* localSnapshot(project);
+    const restored = yield* openProject(
+      fixture(),
+      snapshot,
+      project.retained,
+      project.recovery(),
+    );
+    const raw = gitMove(
+      snapshot,
+      undefined,
+      yaml + "\n",
+      "normal",
+      pending.tree,
+    ).next;
+    const moved = yield* restored.advanceRef(raw);
+    expect(moved).not.toHaveProperty("incoming");
+    expect(moved.settled).toEqual([pending.incoming.head, raw.revision]);
+    const child = yield* restored.next(yaml + "\n\n");
+    expect(
+      (yield* verifySettingsAcceptance(child.writer(), request())).base,
+    ).toBe(raw.revision);
+  }).pipe(Effect.runPromise));
+
+test("an intervening ref change invalidates a sampled move before commit", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const before = project.history();
+    expect(
+      yield* Effect.flip(project.next(yaml, "changed-after-sample")),
+    ).toMatchObject({ phase: "conflict" });
+    expect(project.history()).toEqual(before);
+    expect(project.current()).toEqual(state);
+    const fresh = yield* project.next(yaml);
+    expect(
+      (yield* verifySettingsAcceptance(fresh.writer(), request())).base,
+    ).toBe(fresh.incoming.base);
   }).pipe(Effect.runPromise));

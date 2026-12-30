@@ -6,6 +6,7 @@ import { settingsJournalMatches } from "./change-coordinator.ts";
 import {
   approvalAtMove,
   continuesSettingsReview,
+  followsSource,
   validParent,
   GitSettingsArchive,
   type GitSettingsSnapshot,
@@ -30,10 +31,20 @@ export const SettingsRead = Schema.Struct({
   bytes: Schema.String,
   readBy: Principal,
 });
+export const SettingsCandidate = Schema.Struct({
+  pin: CandidatePin,
+  available: Schema.Boolean,
+});
+export const SettingsMoveEvidence = Schema.Struct({
+  observed: GitSettingsObservation,
+  comparison: Comparison,
+  journalAtMove: Schema.String,
+  candidateAtMove: SettingsCandidate,
+});
 export const SettingsDecisionEvidence = Schema.Struct({
   ...SettingsRead.fields,
   by: Principal,
-  candidate: Schema.Struct({ pin: CandidatePin, available: Schema.Boolean }),
+  candidate: SettingsCandidate,
 });
 
 // The host supplies the independently retained reservation and every
@@ -44,6 +55,7 @@ export interface GitSettingsHistory {
     readonly archive: Archive;
     readonly observed: typeof GitSettingsObservation.Type | undefined;
     readonly comparison: Review | undefined;
+    readonly candidateAtMove: typeof SettingsCandidate.Type | undefined;
     readonly reports: readonly SourceReport[];
     readonly refresh: typeof SettingsRead.Type | undefined;
     readonly decision: typeof SettingsDecisionEvidence.Type | undefined;
@@ -72,9 +84,22 @@ export function activeCandidate(review: Review, pin: typeof CandidatePin.Type) {
 export function matchesCandidate(
   view: Review,
   pin: typeof CandidatePin.Type,
-  live: typeof SettingsDecisionEvidence.Type.candidate,
+  live: typeof SettingsCandidate.Type,
 ) {
   return live.available && samePin(live.pin, pin) && activeCandidate(view, pin);
+}
+
+// A source event can overtake its report. The live ref is either the
+// exact reported ref or a newer generation of that same candidate.
+export function followsReport({
+  observed,
+  comparison,
+  candidateAtMove: live,
+}: typeof SettingsMoveEvidence.Type) {
+  const row = comparison.candidates.find(
+    (r) => r.pin.candidateId === observed.pin.candidateId,
+  );
+  return row !== undefined && followsSource(row, live, true);
 }
 
 // A verified forward move may close before approval or when another
@@ -108,16 +133,7 @@ function matchesObservedPin(
   );
   // A deletion or recreation before the protected move is diagnostic
   // evidence only. Preserve it without establishing a parent edge.
-  if (
-    !row ||
-    row.pin.generation < pin.generation ||
-    !samePin(row.pin, {
-      ...pin,
-      generation: row.pin.generation,
-      revision:
-        row.pin.generation > pin.generation ? row.pin.revision : pin.revision,
-    })
-  )
+  if (!row || !followsSource({ pin, available: row.available }, row, true))
     return false;
   if (observed.approvalSequence === null && !activeCandidate(comparison, pin))
     return true;
@@ -284,13 +300,14 @@ export function checkpointParents(initial: Archive) {
 export function rememberParent(
   parents: Map<Snapshot["head"], Snapshot["head"]>,
   prior: Pick<Archive, "head">,
-  { archive, observed, comparison }: Entry,
+  { archive, observed, comparison, candidateAtMove }: Entry,
 ) {
   if (
     !observed ||
     !comparison ||
     observed.base !== prior.head ||
-    !activeCandidate(comparison, observed.pin)
+    !candidateAtMove ||
+    !matchesCandidate(comparison, observed.pin, candidateAtMove)
   )
     return !archive.incoming;
   if (!validParent(parents, observed.head, observed.base))

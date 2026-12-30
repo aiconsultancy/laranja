@@ -13,6 +13,9 @@ import {
 } from "./change-coordinator.ts";
 import {
   operatorParents,
+  checkpointParents,
+  followsReport,
+  SettingsMoveEvidence,
   rememberParent,
   matchesObservation,
   activeCandidate,
@@ -22,7 +25,6 @@ import {
 } from "./git-settings-history.ts";
 import {
   type SettingsParents,
-  type GitSettingsObservation,
   approvalAtMove,
   consistentSettingsHistory,
   pendingSettingsMove,
@@ -294,25 +296,43 @@ const verifyDecision = Effect.fnUntraced(function* (
   return { current, by: approval.by };
 });
 
-// Pure transition for the trusted host to persist with the ref observation.
-// Settle an overtaken move first. No later approval can revive a closed SHA.
+// A raw move has no authenticated observation and closes immediately.
+// Otherwise validate the new proof under the same rules as history.
 export const observeSettingsMove = Effect.fnUntraced(function* (
   snapshot: Snapshot,
   head: typeof Revision.Type,
-  incoming: Tip | undefined,
+  evidence: typeof SettingsMoveEvidence.Type | undefined,
   operator: GitSettingsRecovery,
 ) {
   const retained = yield* Effect.try({
     try: () => operator.history.at(-1)?.archive,
     catch: unavailable,
   });
-  const { parents } = yield* verifiedHistory({ snapshot, retained }, operator);
-  return yield* simulateSettingsMove(snapshot, head, incoming, parents);
+  const { loaded, parents } = yield* verifiedHistory(
+    { snapshot, retained },
+    operator,
+    "observe",
+  );
+  return yield* applyMove(loaded.snapshot, head, evidence, parents);
 });
 
-// Only computes a possible transition from a checkpoint. This does not
-// verify custody or permit a host to record a move.
+// No operator verification. The result is deliberately distinct from
+// the trusted transition and is only suitable for a disposable trial.
 export const simulateSettingsMove = Effect.fnUntraced(function* (
+  snapshot: Snapshot,
+  head: typeof Revision.Type,
+  incoming: Tip | undefined,
+) {
+  const simulated = yield* advanceMove(
+    snapshot,
+    head,
+    incoming,
+    checkpointParents(settingsArchive(snapshot)),
+  );
+  return { simulated };
+});
+
+const advanceMove = Effect.fnUntraced(function* (
   snapshot: Snapshot,
   head: typeof Revision.Type,
   incoming: Tip | undefined,
@@ -399,8 +419,9 @@ function matchesPending(tip: Tip, current: ReviewBase) {
 // A matching snapshot and archive can still name an unusable source or
 // decision history. Check the same evidence needed for the next proposal
 // before the host claims ownership. This cannot authenticate either input.
-export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
+const validateSnapshot = Effect.fnUntraced(function* (
   input: unknown,
+  purpose: "reserve" | "observe",
 ) {
   const loaded = yield* decodeLoad(input).pipe(Effect.mapError(unavailable));
   const { snapshot } = loaded;
@@ -409,10 +430,16 @@ export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
   const current = yield* proposalBase(loaded);
   if (snapshot.incoming && !matchesPending(snapshot.incoming, current))
     return yield* unavailable();
-  if (current.prior.revision === Number.MAX_SAFE_INTEGER)
+  if (
+    purpose === "reserve" &&
+    current.prior.revision === Number.MAX_SAFE_INTEGER
+  )
     return yield* conflict();
   return loaded;
 });
+export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(
+  (input: unknown) => validateSnapshot(input, "reserve"),
+);
 
 interface DecisionContext {
   readonly actor: Pick<Session["actor"], "canApproveChange">;
@@ -505,54 +532,54 @@ export function matchesDecisionEvidence(
   );
 }
 
-export function matchesMoveEvidence(
+const decodeMove = Schema.decodeUnknownEffect(SettingsMoveEvidence, strict);
+const applyMove = Effect.fnUntraced(function* (
   snapshot: Snapshot,
-  moved: Pick<Snapshot, "source" | "head" | "refGeneration">,
-  observed: typeof GitSettingsObservation.Type,
-  comparison: typeof Comparison.Type,
-  bytes: string,
+  head: Snapshot["head"],
+  evidence: unknown,
+  parents: SettingsParents,
 ) {
-  return (
-    observed.base === snapshot.head &&
-    matchesObservation(moved, observed, comparison) &&
-    matchesChange({ ...observed, review: comparison }, snapshot) &&
-    settingsJournalMatches(snapshot.policy, bytes, comparison)
-  );
-}
-
-const replayMove = Effect.fnUntraced(function* (
-  previous: Snapshot,
-  entry: RecoveryEntry,
-  parents: Map<Snapshot["head"], Snapshot["head"]>,
-) {
-  const { observed, comparison, journalAtMove, archive } = entry;
+  if (evidence === undefined)
+    return yield* advanceMove(snapshot, head, undefined, parents);
+  const proof = yield* decodeMove(evidence).pipe(Effect.mapError(unavailable));
+  const { observed, comparison, journalAtMove, candidateAtMove } = proof;
   if (
-    observed &&
-    (!comparison ||
-      !journalAtMove ||
-      !matchesMoveEvidence(
-        previous,
-        archive,
-        observed,
-        comparison,
-        journalAtMove,
-      ))
+    !followsReport(proof) ||
+    !matchesChange({ ...observed, review: comparison }, snapshot) ||
+    !settingsJournalMatches(snapshot.policy, journalAtMove, comparison)
   )
     return yield* unavailable();
   const incoming =
-    observed && comparison && observed.approvalSequence !== null
+    observed.approvalSequence !== null &&
+    matchesCandidate(comparison, observed.pin, candidateAtMove)
       ? {
           ...observed,
           approvalSequence: observed.approvalSequence,
           review: comparison,
         }
       : undefined;
-  const expected = yield* simulateSettingsMove(
-    previous,
-    archive.head,
-    incoming,
-    parents,
-  );
+  const moved = yield* advanceMove(snapshot, head, incoming, parents);
+  if (
+    observed.base !== snapshot.head ||
+    head === snapshot.head ||
+    !matchesObservation(moved, observed, comparison)
+  )
+    return yield* unavailable();
+  return moved;
+});
+
+const replayMove = Effect.fnUntraced(function* (
+  previous: Snapshot,
+  entry: RecoveryEntry,
+  parents: Map<Snapshot["head"], Snapshot["head"]>,
+) {
+  const { observed, comparison, journalAtMove, candidateAtMove, archive } =
+    entry;
+  const proof =
+    observed === undefined
+      ? undefined
+      : { observed, comparison, journalAtMove, candidateAtMove };
+  const expected = yield* applyMove(previous, archive.head, proof, parents);
   if (
     !sameArchive(settingsArchive(expected), archive) ||
     !rememberParent(parents, previous, entry)
@@ -599,11 +626,18 @@ const replay = Effect.fnUntraced(function* ({ history }: GitSettingsRecovery) {
   for (const entry of history) {
     const { archive, policy, locked, observed, journalAtMove } = entry;
     const facts = Struct.omit(archive, ["version", "issuer", "audience"]);
-    const { snapshot } = yield* checkSettingsSeed({
-      snapshot: { owner: "git", ...facts, policy, locked },
-      retained: archive,
-    });
-    if (!observed && journalAtMove !== undefined) return yield* unavailable();
+    const { snapshot } = yield* validateSnapshot(
+      {
+        snapshot: { owner: "git", ...facts, policy, locked },
+        retained: archive,
+      },
+      "observe",
+    );
+    if (
+      !observed &&
+      (journalAtMove !== undefined || entry.candidateAtMove !== undefined)
+    )
+      return yield* unavailable();
     if (prior) {
       const current = {
         ...prior,
@@ -623,8 +657,9 @@ const replay = Effect.fnUntraced(function* ({ history }: GitSettingsRecovery) {
 const verifiedHistory = Effect.fnUntraced(function* (
   input: unknown,
   operator: GitSettingsRecovery,
+  purpose: "reserve" | "observe",
 ) {
-  const loaded = yield* checkSettingsSeed(input);
+  const loaded = yield* validateSnapshot(input, purpose);
   const parents = yield* Effect.try({
     try: () => operatorParents(loaded.snapshot, operator),
     catch: unavailable,
@@ -646,7 +681,7 @@ const verifiedHistory = Effect.fnUntraced(function* (
 
 export const reconcileSettingsSeed = Effect.fn("config.reconcileGitSeed")(
   function* (input: unknown, operator: GitSettingsRecovery) {
-    return (yield* verifiedHistory(input, operator)).loaded;
+    return (yield* verifiedHistory(input, operator, "reserve")).loaded;
   },
 );
 

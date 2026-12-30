@@ -8,7 +8,8 @@ import {
 } from "../src/hosts/change-coordinator.ts";
 import {
   approvalSequenceAtMove,
-  checkpointParents,
+  SettingsCandidate,
+  type SettingsMoveEvidence,
   reportComparisons,
 } from "../src/hosts/git-settings-history.ts";
 import {
@@ -17,7 +18,6 @@ import {
   continuesSettingsReview as continuesReview,
   type GitSettingsDecision,
   matchesDecisionEvidence,
-  matchesMoveEvidence,
   settingsArchive,
   GitSettingsObservation,
   GitSettingsReceipt,
@@ -119,6 +119,7 @@ const initialized = {
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 
 const sameReview = Schema.toEquivalence(Comparison);
+const sameCandidate = Schema.toEquivalence(SettingsCandidate);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 type Archive = () => ReturnType<typeof settingsArchive> | null;
 // Seed independent synthetic histories only at setup or at a verified transition.
@@ -201,11 +202,8 @@ function observeFromCheckpoint(
   head: Snapshot["head"],
   incoming?: Snapshot["incoming"],
 ) {
-  return simulateSettingsMove(
-    snapshot,
-    head,
-    incoming,
-    checkpointParents(settingsArchive(snapshot)),
+  return simulateSettingsMove(snapshot, head, incoming).pipe(
+    Effect.map(({ simulated }) => simulated),
   );
 }
 
@@ -217,9 +215,8 @@ const observeTree = Effect.fnUntraced(function* (
   kind: "standalone" | "shared",
   incoming?: Snapshot["incoming"],
   evidence?: {
-    observed: typeof GitSettingsObservation.Type;
-    comparison: typeof Comparison.Type;
-    current: () => string | undefined;
+    proof: typeof SettingsMoveEvidence.Type;
+    current: () => boolean;
   },
 ) {
   const observed = yield* trustedTree(tree);
@@ -236,45 +233,26 @@ const observeTree = Effect.fnUntraced(function* (
     snapshot.head === observed.revision
   )
     return yield* PlanError.make({ phase: "conflict" });
+  // Wrong-parent fault injection simulates a raw move only.
+  const proof =
+    evidence?.proof.observed.base === snapshot.head
+      ? evidence.proof
+      : undefined;
   const moved =
     kind === "shared" || project.operator.reservation.refGeneration === 0
       ? yield* observeSettingsMove(
           snapshot,
           observed.revision,
-          incoming,
+          proof,
           project.operator,
         )
       : yield* observeFromCheckpoint(snapshot, observed.revision, incoming);
-  const journalAtMove = evidence?.current();
-  if (!(evidence ? journalAtMove : project.owns()) || project.ledger !== prior)
-    return yield* PlanError.make({ phase: "conflict" });
-  // An unrelated parent is a raw ref move only. Do not retain it as
-  // a verified observation, even in a disposable fault-injection trial.
-  const trusted =
-    evidence?.observed.base === snapshot.head ? evidence : undefined;
   if (
-    trusted &&
-    (!journalAtMove ||
-      !matchesMoveEvidence(
-        snapshot,
-        moved,
-        trusted.observed,
-        trusted.comparison,
-        journalAtMove,
-      ))
+    !(evidence ? evidence.current() : project.owns()) ||
+    project.ledger !== prior
   )
     return yield* PlanError.make({ phase: "conflict" });
-  commit(
-    project,
-    moved,
-    settingsArchive(moved),
-    trusted && {
-      observed: trusted.observed,
-      comparison: trusted.comparison,
-      journalAtMove,
-    },
-    observed,
-  );
+  commit(project, moved, settingsArchive(moved), proof, observed);
   return moved;
 });
 
@@ -439,6 +417,17 @@ const submitPatch = Effect.fnUntraced(function* (
     // Persist the observation at the move. No later approval, lost reply
     // or standalone projection setup can supply or alter this evidence.
     const clock = yield* Clock.Clock;
+    const confirm = prepareReview(prior, view);
+    const journalAtMove = confirm?.();
+    if (!journalAtMove) return yield* PlanError.make({ phase: "conflict" });
+    const candidateAtMove = primary.current();
+    const proof = {
+      observed,
+      comparison: view,
+      journalAtMove,
+      candidateAtMove,
+    };
+    if (scenario === "changed-after-sample") primary.remove();
     const moved = yield* observeTree(
       project,
       prior,
@@ -446,19 +435,16 @@ const submitPatch = Effect.fnUntraced(function* (
       kind,
       authenticated,
       {
-        observed,
-        comparison: view,
-        current: () => {
-          const confirm = prepareReview(prior, view);
-          return author.sessionActiveAt(clock.currentTimeMillisUnsafe())
-            ? confirm?.()
-            : undefined;
-        },
+        proof,
+        current: () =>
+          author.sessionActiveAt(clock.currentTimeMillisUnsafe()) &&
+          confirm?.() === journalAtMove &&
+          sameCandidate(candidateAtMove, primary.current()),
       },
     );
     if (kind === "shared" && authenticated && !moved.incoming)
       return yield* PlanError.make({ phase: "conflict" });
-    return observed;
+    return proof;
   });
   const early = scenario === "late-approval" ? yield* move(pending) : undefined;
   const beforeApproval = early ? project.ledger : prior;
@@ -539,6 +525,14 @@ const submitPatch = Effect.fnUntraced(function* (
   const comparisonAtMove = Effect.fnUntraced(function* () {
     if (scenario === "alternative-first")
       return (yield* retire("alternative")).review;
+    if (
+      scenario === "unreported-deletion" ||
+      scenario === "unreported-recreation"
+    ) {
+      primary.remove();
+      if (scenario === "unreported-recreation") primary.change(pin.revision);
+      return approved;
+    }
     if (scenario === "deleted-first") return (yield* retire("all")).review;
     if (scenario !== "replaced-first") return approved;
     // A replacement may reach the source journal between approval and
@@ -560,7 +554,8 @@ const submitPatch = Effect.fnUntraced(function* (
     return yield* coordinateSettingsChange(settings, author, changed);
   });
   const atMove = yield* comparisonAtMove();
-  const observed = early ?? (yield* move(atMove));
+  const proof = early ?? (yield* move(atMove));
+  const { observed } = proof;
   // Build the submitted claim separately. A later approval or another
   // author cannot change the observation retained at the protected move.
   const incoming = {
@@ -689,6 +684,7 @@ const submitPatch = Effect.fnUntraced(function* (
     );
   return {
     incoming: structuredClone(incoming),
+    proof: structuredClone(proof),
     authorToken,
     changeCandidate: primary.change,
     changeAlternative: alternative.change,
@@ -709,26 +705,19 @@ const submitPatch = Effect.fnUntraced(function* (
 });
 
 // Disposable trials can replace the local snapshot once for fault injection.
-// A trial may reuse its store after a refused seed. Shared stores always
-// use the resumable project handle below.
+// Always create an isolated store, even when given a pre-existing archive.
 const submitted = Effect.fnUntraced(function* (
   text: string = yaml,
   current: Fixture = state,
   scenario: Scenario = "normal",
   priorTree?: GitTree,
-  {
-    retained = empty,
-    storage,
-  }: {
-    readonly retained?: Archive;
-    readonly storage?: ReturnType<typeof fixture>;
-  } = {},
+  { retained = empty }: { readonly retained?: Archive } = {},
 ) {
   const initial = yield* checkSettingsSeed({
     snapshot: current,
     retained: retained(),
   });
-  const project = yield* reserve(initial, storage ?? fixture(), priorTree);
+  const project = yield* reserve(initial, fixture(), priorTree);
   const patch = yield* submitPatch(
     project,
     text,
@@ -763,6 +752,9 @@ const openProject = Effect.fnUntraced(function* (
       | "repeat-tip"
       | "addition"
       | "late-approval"
+      | "changed-after-sample"
+      | "unreported-deletion"
+      | "unreported-recreation"
       | "deleted-first"
       | "replaced-first" = "normal",
   ) {

@@ -147,7 +147,7 @@ const sameDecision = Schema.toEquivalence(DecisionRecord);
 
 // A report can cover several source generations. Between reports the
 // whole pin and availability must stay fixed, even on a policy refresh.
-function followsSource(
+export function followsSource(
   prior: Pick<Row, "pin" | "available">,
   row: Pick<Row, "pin" | "available">,
   reported: boolean,

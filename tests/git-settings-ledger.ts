@@ -5,6 +5,7 @@ import type {
   GitSettingsRecovery,
   SourceReport,
   SettingsDecisionEvidence,
+  SettingsCandidate,
   SettingsRead,
 } from "../src/hosts/git-settings-history.ts";
 import {
@@ -42,6 +43,7 @@ function evidence(
     observed,
     comparison,
     journalAtMove,
+    candidateAtMove,
     refresh,
     decision,
     reports = [],
@@ -49,6 +51,7 @@ function evidence(
     observed?: typeof GitSettingsObservation.Type | undefined;
     comparison?: typeof Comparison.Type | undefined;
     journalAtMove?: string | undefined;
+    candidateAtMove?: typeof SettingsCandidate.Type;
     refresh?: typeof SettingsRead.Type;
     decision?: typeof SettingsDecisionEvidence.Type;
     reports?: readonly SourceReport[];
@@ -62,6 +65,7 @@ function evidence(
     observed,
     comparison,
     journalAtMove,
+    candidateAtMove,
     refresh,
     decision,
     reports,
