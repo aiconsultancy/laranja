@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Fiber, Schema } from "effect";
 
 import { Principal } from "../src/hosts/access.ts";
-import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
+import {
+  coordinateChange,
+  coordinateSettingsChange,
+} from "../src/hosts/change-coordinator.ts";
 import {
   acceptedSettings,
   proposeSettings,
@@ -15,10 +18,14 @@ import {
   access,
   localSnapshot,
   openProject,
+  recoveryPolicy,
+  initialized,
+  host,
+  retain,
   request,
   reviewed,
-  signed,
   state,
+  submitted,
   yaml,
 } from "./git-settings-fixture.ts";
 import { sign } from "./site-fixture.ts";
@@ -233,7 +240,7 @@ test.each(["refused", "failed", "expired"])(
       });
       const latest = yield* coordinateSettingsChange(
         store,
-        yield* signed(first.authorToken),
+        yield* project.signed(first.authorToken),
         removed,
       );
       const fresh = yield* first.refresh(access);
@@ -383,4 +390,224 @@ test("expiry after a cleanup commit requires readback without another removal", 
     });
     expect(writes).toBe(1);
     expect(project.retained()?.accepted).toBeNull();
+  }).pipe(Effect.runPromise));
+
+test.each([
+  ["report", "user:reporter"],
+  ["approval", "user:reviewer"],
+  ["cleanup", "user:owner"],
+] as const)(
+  "revoking the %s actor during the journal read stops dispatch",
+  (stage, principal) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = stage === "cleanup" ? yield* project.next(yaml) : undefined;
+      const before = project.history();
+      const { env, values } = project.storage;
+      const store = env.STORE;
+      const reading = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const get = store.get.bind(store);
+      const put = store.put.bind(store);
+      let reads = 0;
+      let writes = 0;
+      store.get = (key) =>
+        get(key).then((value) => {
+          if (++reads !== (stage === "report" ? 1 : 2)) return value;
+          reading.resolve();
+          return resume.promise.then(() => value);
+        });
+      store.put = (...args) => {
+        writes++;
+        return put(...args);
+      };
+      const operation = first
+        ? first.cleanup.pipe(Effect.asVoid)
+        : project.next(yaml).pipe(Effect.asVoid);
+      const worker = yield* operation.pipe(Effect.result, Effect.forkChild);
+      yield* Effect.promise(() => reading.promise);
+      const previous = new Map(values);
+      yield* project.setPolicy({
+        ...access,
+        members: access.members.filter(
+          (member) => member.principal !== principal,
+        ),
+      });
+      resume.resolve();
+      const result = yield* Fiber.join(worker);
+      expect(writes).toBe(stage === "approval" ? 1 : 0);
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { status: 403 },
+      });
+      expect(values).toEqual(previous);
+      expect(project.history()).toEqual(before);
+      yield* project.setPolicy(access);
+      if (first) {
+        // The authorised deletion preceded the refused report. Never repeat it.
+        expect(yield* Effect.flip(first.cleanup)).toMatchObject({
+          phase: "conflict",
+        });
+      } else {
+        const child = yield* project.next(yaml);
+        const accepted = yield* verifySettingsAcceptance(
+          child.writer(),
+          request(),
+        );
+        expect(accepted.head).toBe(child.incoming.head);
+      }
+    }).pipe(Effect.runPromise),
+);
+
+test("retiring the alternative preserves a revoked replacement approval", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const temporary = {
+      ...recoveryPolicy,
+      members: recoveryPolicy.members.filter(
+        (m) => m.principal !== "user:reviewer",
+      ),
+    };
+    yield* project.setPolicy(temporary);
+    const replacement = yield* project.signed(
+      yield* Effect.promise(() => sign("new-reviewer")),
+    );
+    const current = first.incoming.review;
+    const amended = yield* coordinateSettingsChange(
+      project.storage.env.STORE,
+      replacement,
+      { ...first.decision, expected: current.sequence, review: current.review },
+    );
+    expect(amended.candidates[0].approval?.by).toBe(replacement.principal);
+    yield* project.setPolicy(access);
+    const before = project.history();
+    const { review } = yield* first.retireOther;
+    expect(review.candidates[0].approvalStatus).toBe("revoked");
+    expect(review.candidates[0].approval).toEqual(
+      amended.candidates[0].approval,
+    );
+    expect(review.candidates[1]?.available).toBe(false);
+    expect(review.history).toEqual(amended.history);
+    expect(project.history()).toEqual(before);
+    expect(yield* Effect.flip(first.refresh(access))).toMatchObject({
+      phase: "conflict",
+    });
+    expect(
+      yield* Effect.flip(verifySettingsAcceptance(first.writer(), request())),
+    ).toMatchObject({ phase: "conflict" });
+  }).pipe(Effect.runPromise));
+
+test.each(["accept", "reject"])(
+  "a recorder cannot report %s success after ignoring an expired session",
+  (action) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      if (action === "reject")
+        yield* first.locks({ guidance: false, warningHours: true });
+      const before = project.history();
+      const writer = first.writer();
+      let expired = false;
+      const clock = sessionClock(yield* Clock.Clock, () => expired);
+      let active: boolean | undefined;
+      const recordIfCurrent: typeof writer.recordIfCurrent = (
+        _,
+        __,
+        decision,
+      ) => {
+        expired = true;
+        active = decision.sessionActive();
+        return true;
+      };
+      const failure = yield* Effect.flip(
+        verifySettingsAcceptance(
+          { ...writer, recordIfCurrent },
+          request(),
+        ).pipe(Effect.provideService(Clock.Clock, clock)),
+      );
+      expect(active).toBe(false);
+      expect(failure.phase).toBe("store");
+      expect(project.history()).toEqual(before);
+    }).pipe(Effect.runPromise),
+);
+
+test("the accepted settings reader requires a distinct canonical candidate even with matching retained evidence", () =>
+  Effect.gen(function* () {
+    const { accepted } = yield* reviewed();
+    const { pin, review } = accepted;
+    if (!pin.source) return yield* Effect.die("Missing source");
+    const original = { ...initialized, accepted };
+    const read = (snapshot: unknown) =>
+      acceptedSettings(host(snapshot, retain(snapshot)), request());
+    expect((yield* read(original)).head).toBe(accepted.head);
+    for (const ref of [
+      "HEAD",
+      "main",
+      "refs/tags/main",
+      "refs/heads/../main",
+      "refs/heads/settings.lock",
+      "refs/heads/x//y",
+      accepted.source.ref,
+    ]) {
+      const updated = { ...pin, source: { ...pin.source, ref } };
+      const candidates = review.candidates.map((row) =>
+        row.pin.candidateId === pin.candidateId
+          ? { ...row, pin: updated }
+          : row,
+      );
+      const snapshot = {
+        ...initialized,
+        accepted: {
+          ...accepted,
+          pin: updated,
+          review: { ...review, candidates },
+        },
+      };
+      expect((yield* Effect.flip(read(snapshot))).phase).toBe("conflict");
+    }
+  }).pipe(Effect.runPromise));
+
+test("cleanup marks only removed pins stale", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const { review } = yield* first.retireOther;
+    expect(review.candidates[0].approvalStatus).toBe("current");
+    expect(review.candidates[0].available).toBe(true);
+    expect(review.candidates[1]?.available).toBe(false);
+    const removed = yield* first.cleanup;
+    expect(removed.review.candidates[0].available).toBe(false);
+    expect(removed.review.candidates[0].approvalStatus).toBe("stale");
+  }).pipe(Effect.runPromise));
+
+test("a lost marker at the session sample blocks only the settings journal", () =>
+  Effect.gen(function* () {
+    const { sync, authorToken, decision } = yield* submitted();
+    const project = yield* openProject();
+    const actor = yield* project.signed(authorToken);
+    const { env, values } = project.storage;
+    const marker = [...values.keys()].find((key) =>
+      key.startsWith("preview-config/"),
+    );
+    if (!marker) return yield* Effect.die("Missing marker");
+    const clock = sessionClock(yield* Clock.Clock, () => {
+      values.delete(marker);
+      return false;
+    });
+    const refused = yield* Effect.flip(
+      coordinateSettingsChange(env.STORE, actor, sync).pipe(
+        Effect.provideService(Clock.Clock, clock),
+      ),
+    );
+    expect(refused.status).toBe(403);
+    expect(values.size).toBe(0);
+    const ordinary = yield* coordinateChange(env.STORE, actor, sync, () =>
+      Effect.die("No preview receipt"),
+    );
+    expect(ordinary.sequence).toBe(decision.expected);
+    expect(values.size).toBe(1);
+    expect([...values.keys()].every((key) => key.startsWith("changes/"))).toBe(
+      true,
+    );
   }).pipe(Effect.runPromise));

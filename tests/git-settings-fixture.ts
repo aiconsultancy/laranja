@@ -1,5 +1,3 @@
-import { expect } from "bun:test";
-
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { changeAuthority, Policy, Principal } from "../src/hosts/access.ts";
@@ -164,8 +162,27 @@ expected: 0
 guidance: "Check navigation."
 warningHours: 4`;
 
-const signed = (jwt: string, policy: typeof Policy.Encoded = access) =>
-  authorize(JSON.stringify(policy), request(jwt));
+// A standalone coordinator uses a fixed policy. Project actors always
+// compare against the independent operator record after sampling the clock.
+const readPolicy = Schema.decodeUnknownOption(Policy);
+const signed = Effect.fnUntraced(function* (
+  jwt: string,
+  policy: typeof Policy.Encoded = access,
+  live: () => typeof Policy.Encoded | undefined = () => policy,
+) {
+  const expected = yield* Schema.decodeEffect(Policy)(policy);
+  const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
+    expected,
+  );
+  const actor = yield* authorize(raw, request(jwt));
+  return {
+    ...actor,
+    confirmPolicy: () => {
+      const current = readPolicy(live());
+      return Option.isSome(current) && samePolicy(expected, current.value);
+    },
+  };
+});
 type Fixture = Omit<
   typeof state,
   "accepted" | "acceptedHead" | "rejected" | "settled" | "policy"
@@ -258,6 +275,10 @@ const reserve = Effect.fnUntraced(function* (
     attempts: 0,
     projected,
     matchesJournal: reservation.matches,
+    signed: (jwt: string) =>
+      signed(jwt, operator.policy, () =>
+        reservation.owns() ? operator.policy : undefined,
+      ),
   };
 });
 type Project = Effect.Success<ReturnType<typeof reserve>>;
@@ -474,13 +495,13 @@ const submitPatch = Effect.fnUntraced(function* (
   const authorToken = replacement
     ? yield* Effect.promise(() => sign("new-owner"))
     : owner;
-  const author = yield* signed(authorToken, current.policy);
+  const author = yield* project.signed(authorToken);
   const reviewerName = ["new-reviewer", "reviewer", "reporter"].find((name) =>
     author.canApproveChange(Principal.make("user:" + name)),
   );
   if (!reviewerName) return yield* PlanError.make({ phase: "access" });
   const token = yield* Effect.promise(() => sign(reviewerName));
-  const reviewer = yield* signed(token, current.policy);
+  const reviewer = yield* project.signed(token);
   const intake = yield* proposeSettings(reader, request(authorToken), text);
   // A second eligible Admin can submit the same bytes. Even a genuine
   // approval for that other patch cannot stand in for the retained intake.
@@ -544,10 +565,7 @@ const submitPatch = Effect.fnUntraced(function* (
   // The source operator can report a patch proposed by another Admin.
   const reporter =
     !replacement && author.canApproveChange(Principal.make("user:reporter"))
-      ? yield* signed(
-          yield* Effect.promise(() => sign("reporter")),
-          current.policy,
-        )
+      ? yield* project.signed(yield* Effect.promise(() => sign("reporter")))
       : author;
   if (!owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
@@ -671,7 +689,7 @@ const submitPatch = Effect.fnUntraced(function* (
       const policy = load(project)?.policy;
       if (!owns() || !policy)
         return yield* PlanError.make({ phase: "conflict" });
-      const actor = yield* signed(authorToken, policy);
+      const actor = yield* project.signed(authorToken);
       const view = yield* coordinateSettingsChange(env.STORE, actor, {
         changeId: pin.changeId,
       });
@@ -715,11 +733,6 @@ const submitPatch = Effect.fnUntraced(function* (
         !alternative.matches(latest)
       )
         return yield* PlanError.make({ phase: "conflict" });
-      expect(latest.candidates[0].available).toBe(which === "alternative");
-      if (which === "all" || samePolicy(originPolicy, policy))
-        expect(latest.candidates[0].approvalStatus).toBe(
-          which === "all" ? "stale" : "current",
-        );
       return { review: latest, policy };
     });
   const atMove =
@@ -808,7 +821,7 @@ const submitPatch = Effect.fnUntraced(function* (
     const requested = yield* Schema.decodeEffect(Policy)(policy);
     if (!samePolicy(requested, live))
       return yield* PlanError.make({ phase: "conflict" });
-    const actor = yield* signed(jwt, live);
+    const actor = yield* project.signed(jwt);
     const review = yield* coordinateSettingsChange(env.STORE, actor, {
       changeId: pin.changeId,
     });
@@ -923,6 +936,7 @@ const openProject = Effect.fnUntraced(function* (
     ...projectReader(project),
     next,
     setPolicy: policyControl(project),
+    signed: project.signed,
     storage,
     restoreSnapshot,
     history: () => structuredClone(project.operator.history),

@@ -32,6 +32,9 @@ import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
+// Only the trusted settings host can compare the policy used to authenticate
+// this actor with the operator's live policy, synchronously at dispatch.
+type SettingsFence = { readonly confirmPolicy: () => boolean };
 type ChangeAuthority = ReturnType<typeof changeAuthority>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
@@ -599,14 +602,15 @@ const coordinate = Effect.fn("change.coordinate")(function* (
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
-  purpose?: Journal["purpose"],
+  settings?: SettingsFence,
 ) {
+  const purpose = settings && "git-settings";
   const location = yield* keyFor(actor, input, purpose);
   const { key } = location;
   const { state, bytes, etag } = yield* load(store, location);
   if (!matchesExpected(input, state)) return yield* Effect.fail(reject(409));
   const commit = (next: Journal) =>
-    persist(store, { key, etag }, next, actor, validate);
+    persist(store, { key, etag, settings }, next, actor, validate);
   const read = (current: Journal) =>
     compare(current, actor, bytes).pipe(
       Effect.flatMap((view) => projectPreviews(view, current, actor, validate)),
@@ -636,7 +640,11 @@ const coordinate = Effect.fn("change.coordinate")(function* (
 });
 const persist = Effect.fn("change.persist")(function* (
   store: Store,
-  target: { readonly key: string; readonly etag: string | undefined },
+  target: {
+    readonly key: string;
+    readonly etag: string | undefined;
+    readonly settings: SettingsFence | undefined;
+  },
   next: Journal,
   actor: Actor,
   validate: ValidateReceipt,
@@ -654,11 +662,15 @@ const persist = Effect.fn("change.persist")(function* (
   const view = yield* compare(next, actor, encoded);
   const clock =
     next.purpose === "git-settings" ? yield* Clock.Clock : undefined;
-  const expired = Symbol();
+  const denied = Symbol();
   const saved = yield* Effect.tryPromise({
     try: () => {
-      if (clock && !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
-        throw expired;
+      if (
+        clock &&
+        (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
+          target.settings?.confirmPolicy() !== true)
+      )
+        throw denied;
       return store.put(key, encoded, {
         onlyIf:
           etag !== undefined
@@ -666,7 +678,7 @@ const persist = Effect.fn("change.persist")(function* (
             : { etagDoesNotMatch: "*" },
       });
     },
-    catch: (error) => (error === expired ? reject(403) : unavailable()),
+    catch: (error) => (error === denied ? reject(403) : unavailable()),
   });
   if (!saved) return yield* Effect.fail(reject(409));
   return yield* projectPreviews(view, next, actor, validate);
@@ -682,7 +694,7 @@ export const coordinateChange = (
 
 export const coordinateSettingsChange = (
   store: Store,
-  actor: Actor,
+  actor: Actor & SettingsFence,
   input: Request,
 ) =>
   coordinate(
@@ -690,5 +702,5 @@ export const coordinateSettingsChange = (
     { ...actor, canSelectChange: () => false, canVerify: () => false },
     input,
     () => Effect.fail(reject(403)),
-    "git-settings",
+    { confirmPolicy: actor.confirmPolicy },
   );
