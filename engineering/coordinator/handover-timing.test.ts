@@ -65,6 +65,15 @@ test(
             action
           ];
           const timed = { ...approval, approvedAt };
+          // Retime the supplemental copy of this exact execution too.
+          const pin = waiting["migration:current-import"];
+          if (
+            pin &&
+            typeof pin === "object" &&
+            "rawOrder" in pin &&
+            pin.rawOrder === approval.digest
+          )
+            gate["migration:current-import"] = { ...pin, execution: timed };
           decisions.push(timed);
           gate[key] = timed;
           gate["handover:approval:" + approval.digest] = timed;
