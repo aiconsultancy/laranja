@@ -16,13 +16,28 @@ A trusted observer independently authenticates the trace against the operator’
 
 1. With one authorised client session, GET the seed through each candidate’s moving Preview URL and current Deployment URL. Independently read each private API as the authorised service control. Check one row at the path and count rows matching the PUT digest across the entire store. Begin with zero matches in both stores.
 2. PUT the fixed bytes through A’s Preview URL. Repeat all six reads. A must return the new bytes and have exactly one match. B must still return its seed and have no matches.
-3. Replay the same PUT through A’s Deployment URL. Repeat all six reads and require the same results. Every request must succeed with HTTP 200 on the exact registered path and method.
+3. Replay the same PUT through A’s Deployment URL. Repeat all six reads and require the same results. Each authorised read and write above must succeed with HTTP 200 on the exact registered path and method.
 4. Check an independent mutation history for both stores. Require exactly one mutation, inside the first PUT, at the registered key in A. Exclude all other effects including transient and delayed writes. Withhold the trace if any effect is unresolved or if either candidate’s binding or availability is uncertain at any point in the audit.
 
 Use a common trusted clock in Unix milliseconds. The audit must enclose all requests within the client session. Reads within a round can overlap. Require positive durations and strictly separate each round from the writes. Compare within one minute of the audit start.
 
+## Compare authenticated sibling denials
+
+Run `bun test tests/preview-sibling.test.ts` for the [additional offline comparison](../src/hosts/preview-sibling.ts). Supply the original registration and the complete isolation trace above. Include a denial round **after A’s replay and before the final six reads**, inside the same audit. Both candidates stay active. The observer supplies eight authenticated backend decisions.
+
+| Source Worker | Source URLs | Destination API | Required denials |
+| --- | --- | --- | --- |
+| A (`retired`) | Preview and current Deployment | B with B’s audience | GET and PUT on each URL |
+| B (`sibling`) | Preview and current Deployment | A with A’s audience | GET and PUT on each URL |
+
+Use the same authorised client session and registered operations. Verify each Worker token independently, including its signature, allowed algorithm, issuer, validity interval, preview execution, exact subject, Preview ID and single **destination** audience. Check the source candidate and generation and authenticate the serving API and store binding independently. Require an HTTP 403 from that API because the authenticated subject lacks a grant. A rejection at the edge, a wrong audience or an unavailable backend cannot establish this.
+
+Require no protected data in the response headers or body, no store access by any denied request and no additional mutation anywhere in either store. Even an identical PUT could conceal a successful attempt. Check each decision against the independent audit, including any delayed effects.
+
+For each API supply a separate interval of continuous successful GETs by the registered service control. Both intervals must start after replay and before every denial, and end after every denial and before any final read. Set `verifiedThroughout` only with independent monitoring covering the entire interval. Confirm A’s single marker and B’s original seed throughout and again in the final reads. A single slow GET cannot establish availability.
+
 ## Limits and recovery
 
-The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The test uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. Writes from B and denial at other backends, alternate and older URLs, namespace isolation and provider cleanup need separate evidence.
+The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The test uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. The sibling comparison covers denials at the two registered APIs only. Successful writes by B to its own API, denial at other backends, alternate and older URLs, direct database and namespace isolation, revocation and provider cleanup need separate evidence.
 
 After a refusal or interruption, stop the trial. A failure at any stage, including malformed evidence, can hide a write to the wrong store. Immediately contain each potentially affected private API and every Preview, Deployment and alternate URL. If the affected bindings are unclear, contain both candidates until reconciliation. Apply the [revocation recovery steps](cloud-preview.md#recover-and-verify) to each affected candidate and verify denial with an independent healthy control. Reconcile outstanding effects. Before retrying or starting the separate revocation rehearsal, drain writes, independently restore and verify both seeds or use fresh stores, and register a new run. Never use this result as an access or lifecycle decision.
