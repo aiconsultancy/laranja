@@ -139,6 +139,7 @@ test(
         const saved = yield* site.snapshot;
         for (const storage of [
           unsignedImport(saved.storage, signed),
+          { ...saved.storage, "migration:executed-imports": undefined },
           { ...saved.storage, "migration:current-import": undefined },
           {
             ...saved.storage,
@@ -193,6 +194,14 @@ test(
           true,
           signed,
         );
+        expect((yield* site.approve(signed, parties.approver)).status).toBe(
+          200,
+        );
+        yield* expectStaged(
+          yield* site.readImport(human, signed),
+          true,
+          signed,
+        );
         // The same bytes can be staged again under a new version and order.
         const store = yield* host.bucket;
         const rewritten = yield* Effect.promise(() =>
@@ -231,6 +240,42 @@ test(
         yield* install(signedWindow);
         for (const who of [service, human])
           expect((yield* site.readReceipt(who, paused)).status).toBe(403);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "both inspection paths refuse malformed UTF-8 and a prefixed byte order mark",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.stage(site.importOrder, null);
+        const control = yield* host.control;
+        const key = scope + "/handover";
+        const record = yield* Effect.promise(() => control.get(key));
+        if (!record) return yield* Effect.die("Missing staged order");
+        const bytes = yield* Effect.promise(() => record.arrayBuffer());
+        const starts = yield* Clock.currentTimeMillis;
+        for (const prefix of [[0xef, 0xbb, 0xbf], [0xff]]) {
+          const changed = new Uint8Array(prefix.length + bytes.byteLength);
+          changed.set(prefix);
+          changed.set(new Uint8Array(bytes), prefix.length);
+          yield* Effect.promise(() => control.put(key, changed));
+          yield* site.configure(site.staffed);
+          expect((yield* site.readImport(human, order)).status).toBe(409);
+          yield* site.put(scope + "/rules", {
+            kind: "InspectImport",
+            scope,
+            order,
+            principal: service,
+            issuer: keys.issuer,
+            audience: keys.audience,
+            starts,
+            expires: starts + 600_000,
+          });
+          expect((yield* site.readImport(service, order)).status).toBe(409);
+        }
       }),
     ),
   30000,

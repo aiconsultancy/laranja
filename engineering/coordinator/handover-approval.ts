@@ -9,7 +9,7 @@ import { Principal } from "../../src/release/index.ts";
 import {
   authorityTime,
   authorize,
-  controlRecord,
+  pinnedControl,
   current,
   deny,
   type JournalWindow,
@@ -557,7 +557,7 @@ export const checkedOrder = Effect.fnUntraced(function* (
   const digest = request.headers.get("X-Laranja-Order");
   if (!Schema.is(OrderDigest)(digest)) return yield* Effect.fail(deny());
   const orderKey = scope + channels[party].key;
-  const record = yield* controlRecord(bindings.CONTROL, orderKey);
+  const record = yield* pinnedControl(bindings.CONTROL, orderKey);
   const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
   const { operator, instruction, target, approval } = order;
   if (instruction.scope !== scope || target.scope !== scope || !human(operator))
@@ -570,7 +570,7 @@ export const checkedOrder = Effect.fnUntraced(function* (
   });
   const nominee = party === "approver" ? approval?.approver : operator;
   if (session.principal !== nominee) return yield* Effect.fail(deny());
-  if (digest !== (yield* sha256(record.text).pipe(Effect.mapError(conflict))))
+  if (digest !== (yield* sha256(record.bytes).pipe(Effect.mapError(conflict))))
     return yield* Effect.fail(conflict());
   // An inspection copy must have been eligible for the original approval.
   // Import status still accepts orders from before approvals existed.
@@ -578,7 +578,7 @@ export const checkedOrder = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
   const recheck = Effect.gen(function* () {
     if (
-      (yield* controlRecord(bindings.CONTROL, orderKey)).version !==
+      (yield* pinnedControl(bindings.CONTROL, orderKey)).version !==
       record.version
     )
       return yield* Effect.fail(conflict());

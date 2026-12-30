@@ -65,6 +65,30 @@ interface ControlReader {
   head(key: string): Promise<Pick<R2ObjectBody, "version"> | null>;
 }
 
+// Pinned records must retain every original byte. R2's text() can
+// discard a BOM or replace malformed UTF-8 before digest verification.
+export const pinnedControl = Effect.fnUntraced(function* (
+  bucket: R2Bucket,
+  key: string,
+) {
+  const item = yield* Effect.tryPromise({
+    try: () => bucket.get(key),
+    catch: refused,
+  });
+  if (!item || item.size > 65536) return yield* Effect.fail(deny());
+  const bytes = yield* Effect.tryPromise({
+    try: () => item.arrayBuffer(),
+    catch: refused,
+  });
+  if (bytes.byteLength !== item.size) return yield* Effect.fail(deny());
+  const text = yield* Effect.try({
+    try: () =>
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    catch: () => deny(409),
+  });
+  return { bytes, text, version: item.version };
+});
+
 export const controlRecord = Effect.fnUntraced(function* (
   bucket: ControlReader,
   key: string,

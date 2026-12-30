@@ -3,7 +3,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { Policy, Principal } from "../../src/hosts/access.ts";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
-import { controlRecord, deny } from "./authority.ts";
+import { pinnedControl, deny } from "./authority.ts";
 import { Scope } from "./environment.ts";
 import { checkedOrder } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
@@ -52,7 +52,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     return yield* Effect.fail(deny());
   const started = yield* Clock.currentTimeMillis;
   const key = scope + "/rules";
-  const rules = yield* controlRecord(bucket, key);
+  const rules = yield* pinnedControl(bucket, key);
   const decoded = windowFrom(rules.text);
   // Existing rules still require the nominated human and the original
   // direct Admin grant. A service token cannot use that path.
@@ -93,9 +93,10 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   if (caller.principal !== window.principal || !caller.sessionActiveAt(started))
     return yield* Effect.fail(deny());
   const handover = scope + "/handover";
-  const record = yield* controlRecord(bucket, handover);
+  const record = yield* pinnedControl(bucket, handover);
   if (
-    (yield* sha256(record.text).pipe(Effect.mapError(refused))) !== window.order
+    (yield* sha256(record.bytes).pipe(Effect.mapError(refused))) !==
+    window.order
   )
     return yield* Effect.fail(deny(409));
   const order = yield* orderFrom(record.text).pipe(Effect.mapError(refused));
@@ -107,8 +108,8 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   )
     return yield* Effect.fail(deny());
   const recheck = Effect.gen(function* () {
-    const saved = yield* controlRecord(bucket, handover);
-    const current = yield* controlRecord(bucket, key);
+    const saved = yield* pinnedControl(bucket, handover);
+    const current = yield* pinnedControl(bucket, key);
     const now = yield* Clock.currentTimeMillis;
     if (
       saved.version !== record.version ||
