@@ -681,3 +681,83 @@ test.each([url, url + "/view"])(
       expect(error.phase).toBe("grant");
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test.each([url, url + "/view"])(
+  "withdrawal before SQLite prevents the private lookup at %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      let armed = false;
+      let withdrawn = false;
+      let selected = false;
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql) => {
+        if (sql.startsWith("SELECT entry")) selected = true;
+        return prepare(sql);
+      };
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (!armed || withdrawn || selected) return false;
+        withdrawn = true;
+        return true;
+      };
+      const error = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            reader: (who) => {
+              const source = host.reader(who);
+              return {
+                ...source,
+                authorizedHistory: (...args) => {
+                  armed = true;
+                  return !withdrawn && source.authorizedHistory(...args);
+                },
+              };
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
+      expect(withdrawn).toBe(true);
+      expect(selected).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each([url, url + "/view"])(
+  "fiber cancellation at the opening grant prevents reader construction at %s",
+  (address) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      let checks = 0;
+      let opened = false;
+      const input = request(reader, address);
+      const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+      const read = readPipeline(
+        db,
+        {
+          ...host,
+          canDiscloseHistory(...args) {
+            if (++checks === 2) controller.abort();
+            return host.canDiscloseHistory(...args);
+          },
+          reader(who) {
+            opened = true;
+            return host.reader(who);
+          },
+        },
+        input,
+      );
+      const exit = yield* Effect.promise(() =>
+        run(read, { signal: controller.signal }),
+      );
+      expect(controller.signal.aborted).toBe(true);
+      expect(input.signal.aborted).toBe(false);
+      expect(opened).toBe(false);
+      expect(exit._tag).toBe("Failure");
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);

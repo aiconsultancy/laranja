@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import { Clock, Effect, Exit, Option, Schema } from "effect";
+import { Clock, Effect, Exit, Option, Scheduler, Schema } from "effect";
 
 import {
   Policy,
@@ -140,11 +140,7 @@ const attempt = Effect.fnUntraced(function* (
       current() &&
       reader.authorizedHistory(candidate, key) === true &&
       current(),
-  }).pipe(
-    Effect.mapError((error) =>
-      error.phase === "grant" || !current() ? denied() : unavailable(),
-    ),
-  );
+  });
   if (page) return yield* renderPipeline(history);
   const bytes = yield* Schema.encodeEffect(
     Schema.fromJsonString(ManagedTestHistory),
@@ -231,49 +227,57 @@ const readAttempt = Effect.fn("pipeline.read")(
     let originAllowed = () => true;
     let attemptAllowed = () => true;
     let timeoutAllowed = () => true;
-    const outcome = yield* Effect.suspend(() => {
-      if (!current()) return Effect.fail(denied());
-      const reader = host.reader(actor.principal);
-      return attempt(
-        db,
-        {
-          read: (input) => reader.read(input),
-          confirmedHistory: (...args) => reader.confirmedHistory(...args),
-          ...(reader.verifiedReport && {
-            verifiedReport: reader.verifiedReport.bind(reader),
-          }),
-          ...(reader.verifiedJUnit && {
-            verifiedJUnit: reader.verifiedJUnit.bind(reader),
-          }),
-          ...(reader.verifiedTRX && {
-            verifiedTRX: reader.verifiedTRX.bind(reader),
-          }),
-          verifiedTimeout(candidate, timeout) {
-            timeoutAllowed = () =>
-              reader.canDiscloseTimeout?.(candidate, timeout) === true;
-            return (
-              current() &&
-              timeoutAllowed() &&
-              reader.verifiedTimeout?.(candidate, timeout) === true &&
-              timeoutAllowed() &&
-              current()
-            );
+    const open = Effect.interruptible(Effect.sync(current)).pipe(
+      Effect.map((granted) =>
+        granted ? host.reader(actor.principal) : undefined,
+      ),
+      Effect.provideService(Scheduler.PreventSchedulerYield, true),
+    );
+    const outcome = yield* open.pipe(
+      Effect.flatMap((reader) => {
+        if (!reader) return Effect.fail(denied());
+        return attempt(
+          db,
+          {
+            read: (input) => reader.read(input),
+            confirmedHistory: (...args) => reader.confirmedHistory(...args),
+            ...(reader.verifiedReport && {
+              verifiedReport: reader.verifiedReport.bind(reader),
+            }),
+            ...(reader.verifiedJUnit && {
+              verifiedJUnit: reader.verifiedJUnit.bind(reader),
+            }),
+            ...(reader.verifiedTRX && {
+              verifiedTRX: reader.verifiedTRX.bind(reader),
+            }),
+            verifiedTimeout(candidate, timeout) {
+              timeoutAllowed = () =>
+                reader.canDiscloseTimeout?.(candidate, timeout) === true;
+              return (
+                current() &&
+                timeoutAllowed() &&
+                reader.verifiedTimeout?.(candidate, timeout) === true &&
+                timeoutAllowed() &&
+                current()
+              );
+            },
+            eligible(candidate, entry) {
+              attemptAllowed = () => reader.eligible(candidate, entry) === true;
+              return attemptAllowed();
+            },
+            authorizedHistory(candidate, key) {
+              originAllowed = () =>
+                reader.authorizedHistory(candidate, key) === true;
+              return originAllowed();
+            },
           },
-          eligible(candidate, entry) {
-            attemptAllowed = () => reader.eligible(candidate, entry) === true;
-            return attemptAllowed();
-          },
-          authorizedHistory(candidate, key) {
-            originAllowed = () =>
-              reader.authorizedHistory(candidate, key) === true;
-            return originAllowed();
-          },
-        },
-        setup,
-        current,
-        page,
-      );
-    }).pipe(Effect.exit);
+          setup,
+          current,
+          page,
+        );
+      }),
+      Effect.exit,
+    );
     return {
       outcome,
       current: () =>

@@ -781,6 +781,7 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     (!attempt || host.eligible(setup, attempt) === true) &&
     host.authorizedHistory(setup, key) === true;
   const result = yield* store(db, () => {
+    if (!permitted()) return null;
     const row = read(db, key);
     if (row) attempt = permission(row);
     const snapshot = (entry: typeof Stored.Type | undefined) =>
