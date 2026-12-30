@@ -14,10 +14,18 @@ import { Clock, Effect, Schema } from "effect";
 
 import { hash } from "../src/hosts/import-site.ts";
 import {
+  checkManagedDuplicate,
+  ManagedTriggerHost,
+} from "../src/hosts/managed-duplicate.ts";
+import {
   checkManagedRegistration,
   ManagedRegistrationCheck,
 } from "../src/hosts/managed-registration.ts";
-import { ManagedTestSetup } from "../src/hosts/managed-results.ts";
+import {
+  ManagedTestResult,
+  ManagedExecution,
+  ManagedTestSetup,
+} from "../src/hosts/managed-results.ts";
 import {
   ManagedJUnitEvidence,
   ManagedRun,
@@ -42,6 +50,7 @@ const integrated = {
 };
 const sameSetup = Schema.toEquivalence(ManagedTestSetup);
 const sameRun = Schema.toEquivalence(ManagedRun);
+const sameExecution = Schema.toEquivalence(ManagedExecution);
 const sameProof = Schema.toEquivalence(ManagedJUnitEvidence);
 
 const program = (green: boolean) =>
@@ -203,7 +212,100 @@ test.each(["matching", "red", "different lock"] as const)(
         origin: { head: pin.revision },
         result: green ? "passed" : "failed",
       });
+      if (replay.status !== "reused")
+        return yield* Effect.die("Missing replay");
+      const proofOfFirst = proofs.find((item) => sameRun(item.exit.run, first));
+      if (!proofOfFirst) return yield* Effect.die("Missing first report");
+      const measurement = {
+        run: first,
+        execution: proofOfFirst.exit.execution,
+        result: replay.origin,
+      };
+      const active = { id: "preview", enabled: true, event: "candidate" };
+      const proposed = { ...active, id: "integration" };
+      const advice = (
+        trigger = proposed,
+        sample = measurement,
+        existing = active,
+      ) =>
+        checkManagedDuplicate.pipe(
+          Effect.provideService(ManagedTriggerHost, {
+            current: Effect.succeed({
+              active: preview,
+              proposed: merge,
+              measurement: sample,
+            }),
+            read: host.read,
+            authorized: (pair) =>
+              sameSetup(pair.active, preview) &&
+              sameSetup(pair.proposed, merge),
+            confirmed: (pair) =>
+              existing.id === active.id &&
+              trigger.id === proposed.id &&
+              existing.enabled &&
+              trigger.enabled &&
+              existing.event === trigger.event &&
+              sameSetup(pair.active, preview) &&
+              sameSetup(pair.proposed, merge),
+            verifiedRun: ({ run, execution: actual, result }) =>
+              sameRun(run, proofOfFirst.exit.run) &&
+              sameExecution(actual, proofOfFirst.exit.execution) &&
+              result.durationMs === proofOfFirst.exit.durationMs &&
+              result.result ===
+                (proofOfFirst.exit.exitCode === 0 ? "passed" : "failed") &&
+              host.verifiedJUnit(preview, proofOfFirst),
+          }),
+        );
+      for (const other of [
+        active,
+        { ...proposed, id: "replacement" },
+        { ...proposed, enabled: false },
+        { ...proposed, event: "push" },
+      ]) {
+        expect((yield* Effect.flip(advice(other))).phase).toBe("grant");
+      }
+      for (const other of [
+        { ...active, id: "other-preview" },
+        { ...active, enabled: false },
+      ]) {
+        expect(
+          (yield* Effect.flip(advice(proposed, measurement, other))).phase,
+        ).toBe("grant");
+      }
+      if (changed)
+        expect(yield* advice()).toEqual({
+          advisory: true,
+          status: "different",
+          reason: "changed-inputs",
+        });
+      else {
+        const warning = {
+          advisory: true,
+          status: "duplicate",
+          reason: "matching-inputs",
+        } as const;
+        expect(yield* advice()).toEqual({
+          ...warning,
+          cost: {
+            status: "measured",
+            durationMs: proofOfFirst.exit.durationMs,
+          },
+        });
+        const altered = ManagedTestResult.fields.durationMs.make(
+          replay.origin.durationMs + 1,
+        );
+        for (const result of [
+          { ...replay.origin, result: green ? "failed" : "passed" } as const,
+          { ...replay.origin, durationMs: altered },
+        ])
+          expect(yield* advice(proposed, { ...measurement, result })).toEqual({
+            ...warning,
+            cost: { status: "unknown" },
+          });
+      }
+      expect(runs).toHaveLength(1);
       const attempt = yield* reserveMerge;
+      expect(attempt?.status).toBe(changed ? "reserved" : "reused");
       let selected = first;
       if (attempt?.status === "reserved") {
         selected = attempt.run;
@@ -288,6 +390,13 @@ test.each(["matching", "red", "different lock"] as const)(
       else expect((yield* Effect.flip(verify)).phase).toBe("evidence");
       proofs.splice(proofs.indexOf(proof), 1);
       expect(proofs).toHaveLength(changed ? 1 : 0);
+      if (!changed)
+        expect(yield* advice()).toEqual({
+          advisory: true,
+          status: "duplicate",
+          reason: "matching-inputs",
+          cost: { status: "unknown" },
+        });
       expect((yield* Effect.flip(verify)).phase).toBe("grant");
       expect(
         (yield* Effect.flip(reserveIntegratedTest(db, compare))).phase,
