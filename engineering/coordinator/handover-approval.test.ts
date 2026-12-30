@@ -848,6 +848,12 @@ test(
         yield* expectStaged(yield* readImport(operator, pin), true);
         const renewed = yield* decodeRecord(execution(yield* snapshot, pin));
         expect(renewed.approvedAt).toBeGreaterThan(used.approvedAt);
+        // Same digest, different execution. Recovery may have kept the older row.
+        yield* site.loadSnapshot({
+          ...(yield* snapshot).storage,
+          ["handover:execution:" + pin]: used,
+        });
+        expect((yield* readImport(operator, pin)).status).toBe(409);
       }),
     ),
   30_000,

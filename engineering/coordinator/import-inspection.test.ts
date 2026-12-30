@@ -54,6 +54,27 @@ test(
           expect((yield* read).status).toBe(403);
           yield* expectStaged(yield* read, false);
         }
+        for (const at of [window.expires - 1, window.expires]) {
+          yield* site.put(scope + "/fixture-time", {
+            phase: "after-provider",
+            at,
+          });
+          expect((yield* read).status).toBe(at === window.expires ? 403 : 200);
+        }
+        const exp = Math.floor((starts + 120_000) / 1000);
+        const short = new Request("https://coordinator.test/_import-status", {
+          method: "POST",
+          headers: {
+            "X-Laranja-Order": pin,
+            "Cf-Access-Jwt-Assertion": yield* keys.token(service, { exp }),
+          },
+        });
+        expect((yield* host.request(scope, short.clone())).status).toBe(200);
+        yield* site.put(scope + "/fixture-time", {
+          phase: "after-provider",
+          at: exp * 1000,
+        });
+        expect((yield* host.request(scope, short)).status).toBe(403);
         yield* site.time(window.expires);
         expect((yield* read).status).toBe(403);
         for (const change of [
@@ -116,7 +137,10 @@ test(
           { ...saved.storage, "migration:current-import": undefined },
           {
             ...saved.storage,
-            "migration:current-import": { digest: signed, version: "earlier" },
+            "migration:current-import": {
+              execution: saved.storage["handover:execution:" + signed],
+              version: "earlier",
+            },
           },
           { ...saved.storage, ["handover:approval:" + signed]: undefined },
           {
@@ -181,6 +205,9 @@ test(
           },
         });
         expect((yield* site.readImport(human, signed)).status).toBe(409);
+        expect(yield* site.stage(site.importOrder, covered)).toBe(otherSigned);
+        expect((yield* site.readImport(human, otherSigned)).status).toBe(409);
+        expect(yield* site.stage(site.importOrder)).toBe(signed);
         yield* install(signedWindow);
         expect((yield* inspect(service)).status).toBe(503);
         yield* site.configure(site.staffed);

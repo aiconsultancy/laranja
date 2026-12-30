@@ -749,12 +749,12 @@ export const importStatus = Effect.fnUntraced(function* (
     if (
       !history ||
       history.transitions.size ||
-      !currentStaging(kv, inspectionDigest, source) ||
       !matchesImports(kv, history.imports, inspectionDigest) ||
       !history.imports.some(
         ({ approval }) =>
           approval.digest === inspectionDigest &&
-          sameOrder(approval.order, order),
+          sameOrder(approval.order, order) &&
+          currentStaging(kv, approval, source),
       )
     )
       return conflict();
@@ -813,7 +813,7 @@ export const migrate = Effect.fnUntraced(function* (
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;
         if (preserve) kv.put(legacyKey, preserve);
-        kv.put(stagingKey, { digest, version: source.version });
+        kv.put(stagingKey, { execution: approval, version: source.version });
         kv.put(importIndexKey, index);
         kv.put(importSourceKey, source);
         recordExecution(kv, approval);

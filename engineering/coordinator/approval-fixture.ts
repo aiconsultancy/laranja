@@ -98,6 +98,7 @@ function damage(
 // GET returns the object's whole storage so a test can prove what a command
 // left unchanged.
 export class TrustedHost extends Host {
+  private providerReads = 0;
   constructor(
     ctx: DurableObjectState,
     bindings: Omit<TrustedBindings, "PROVIDER"> & {
@@ -344,6 +345,7 @@ export class TrustedHost extends Host {
                   }),
                 ),
                 Effect.map((name) => {
+                  this.providerReads++;
                   checks = 0;
                   disturb(name, target);
                   if (Schema.is(Damage)(name)) damage(kv, name);
@@ -360,6 +362,7 @@ export class TrustedHost extends Host {
   // check, or only once dispatch intent has been persisted.
   protected override signedResponse(request: Request) {
     const response = super.signedResponse(request);
+    const reads = () => this.providerReads;
     const { CONTROL } = this.bindings;
     const { kv } = this.ctx.storage;
     const key = this.ctx.id.name + "/fixture-time";
@@ -369,17 +372,30 @@ export class TrustedHost extends Host {
       const { at, phase } = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
           at: Schema.Natural,
-          phase: Schema.Literals(["command", "commit", "second", "pending"]),
+          phase: Schema.Literals([
+            "command",
+            "commit",
+            "second",
+            "pending",
+            "after-provider",
+          ]),
         }),
       )(yield* Effect.promise(() => row.json())).pipe(Effect.orDie);
       yield* Effect.promise(() => CONTROL.delete(key));
       const clock = yield* Clock.Clock;
       let first = phase === "second";
+      const initial = reads();
       return yield* response.pipe(
         Effect.provideService(Clock.Clock, {
-          currentTimeMillis:
-            phase === "command" ? Effect.succeed(at) : clock.currentTimeMillis,
+          currentTimeMillis: Effect.suspend(() =>
+            phase === "command" ||
+            (phase === "after-provider" && reads() !== initial)
+              ? Effect.succeed(at)
+              : clock.currentTimeMillis,
+          ),
           currentTimeMillisUnsafe: () => {
+            if (phase === "after-provider")
+              return reads() === initial ? clock.currentTimeMillisUnsafe() : at;
             if (phase === "pending" && kv.get("pending") === undefined)
               return clock.currentTimeMillisUnsafe();
             if (!first) return at;

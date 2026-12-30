@@ -10,10 +10,11 @@ import {
   executionWindows,
   receiptExecutionLimit,
   sameOrder,
+  sameDecision,
   orderedPolicies,
   decisionUse,
   type Decision,
-  type HandoverApproval,
+  HandoverApproval,
   type PolicySnapshot,
 } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
@@ -34,7 +35,7 @@ export const readSource = (kv: Pick<InspectionStore, "get">) =>
 // index shapes readable by older coordinators during rollback.
 export const stagingKey = "migration:current-import";
 const CurrentImport = Schema.Struct({
-  digest: OrderDigest,
+  execution: HandoverApproval,
   version: Source.fields.version,
 });
 const decodeCurrent = Schema.decodeUnknownOption(CurrentImport, {
@@ -42,13 +43,13 @@ const decodeCurrent = Schema.decodeUnknownOption(CurrentImport, {
 });
 export function currentStaging(
   kv: InspectionStore,
-  digest: typeof OrderDigest.Type,
+  execution: typeof HandoverApproval.Type,
   source: typeof Source.Type,
 ) {
   const stored = decodeCurrent(kv.get(stagingKey));
   return (
     Option.isSome(stored) &&
-    stored.value.digest === digest &&
+    sameDecision(stored.value.execution, execution) &&
     stored.value.version === source.version
   );
 }
