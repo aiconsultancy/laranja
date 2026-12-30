@@ -14,6 +14,7 @@ const testType = "13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b";
 const maxTests = 128;
 const failureLines = 14;
 const driftTicks = 1000n;
+const maxQueueDelayTicks = 10n;
 const guid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const root =
   /^<TestRun id="([a-f0-9-]+)" name="@([A-Za-z0-9._-]+) ([\d :-]{19})" xmlns="http:\/\/microsoft\.com\/schemas\/VisualStudio\/TeamTest\/2010">$/;
@@ -102,7 +103,7 @@ function windowForRun(raw: string, stamp: string, durationMs: number) {
     queued === undefined ||
     // The pinned logger can sample queuing one microsecond later.
     queued < created ||
-    queued - created > 10n ||
+    queued - created > maxQueueDelayTicks ||
     queued > finish ||
     finish - start > BigInt(durationMs) * 10000n
   )

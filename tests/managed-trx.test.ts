@@ -50,9 +50,21 @@ const otherFormats = {
 };
 const host: Host = { ...otherFormats, verifiedTRX: () => false };
 
-test.each([0, 1] as const)(
-  "TRX exit %i is bound to the exact approved execution and original evidence",
-  (exitCode) =>
+const queuedPass = (value: string) =>
+  pass
+    .toString()
+    .replace(
+      'queuing="2026-12-29T03:11:39.1404980+00:00"',
+      'queuing="' + value + '"',
+    );
+const delayed = queuedPass("2026-12-29T03:11:39.1404990+00:00");
+test.each([
+  [0, "pass"],
+  [1, "fail"],
+  [0, "delayed"],
+] as const)(
+  "TRX exit %i (%s) is bound to the exact approved execution and original evidence",
+  (exitCode, profile) =>
     Effect.gen(function* () {
       const file = yield* database;
       const db = yield* open(file);
@@ -71,7 +83,8 @@ test.each([0, 1] as const)(
         exitCode,
         durationMs: 1200,
       };
-      const bytes = exitCode ? fail : pass;
+      const bytes =
+        profile === "delayed" ? Buffer.from(delayed) : exitCode ? fail : pass;
       const input = { exit, path, bytes };
       const expected = { exit, path, digest: hash(bytes) };
       const signed =
@@ -388,24 +401,25 @@ test("TRX requires complete matching NUnit failure details", () =>
 test("VSTest may queue up to one microsecond after creating the report", () =>
   Effect.gen(function* () {
     const xml = pass.toString();
-    const queued = (value: string) =>
-      xml.replace(
-        'queuing="2026-12-29T03:11:39.1404980+00:00"',
-        'queuing="' + value + '"',
-      );
-    for (const fraction of ["1404981", "1404990"]) {
-      const updated = queued("2026-12-29T03:11:39." + fraction + "+00:00");
+    for (const updated of [
+      queuedPass("2026-12-29T03:11:39.1404981+00:00"),
+      delayed,
+      delayed.replace("39.1439720", "39.1404990"),
+      queuedPass("2026-12-29T03:11:40.0000000+00:00")
+        .replace("39.1404980", "39.9999990")
+        .replace("39.1439720", "40.0000000"),
+    ]) {
       expect(updated).not.toBe(xml);
       const bytes = encode(updated);
-      expect(hash(bytes)).toBe(yield* checkTRX(bytes, 0, 913));
+      expect(hash(bytes)).toBe(yield* checkTRX(bytes, 0, 1800));
     }
     for (const bad of [
-      queued("2026-12-29T03:11:39.1404979+00:00"),
-      queued("2026-12-29T03:11:39.1404991+00:00"),
-      queued("2026-12-29T03:11:39.140499+00:00"),
-      queued("2026-12-29T03:11:39.1404990+00:01"),
-      queued("2026-02-30T03:11:39.1404990+00:00"),
-      queued("2026-12-29T03:11:39.1404990+00:00").replace(
+      queuedPass("2026-12-29T03:11:39.1404979+00:00"),
+      queuedPass("2026-12-29T03:11:39.1404991+00:00"),
+      queuedPass("2026-12-29T03:11:39.140499+00:00"),
+      queuedPass("2026-12-29T03:11:39.1404990+00:01"),
+      queuedPass("2026-02-30T03:11:39.1404990+00:00"),
+      queuedPass("2026-12-29T03:11:39.1404990+00:00").replace(
         "39.1439720",
         "39.1404989",
       ),
