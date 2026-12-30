@@ -103,12 +103,20 @@ function fixture(
   // fence cannot call an instrumented reader or suspend between samples.
   const stored = values.get.bind(values);
   const write = values.set.bind(values);
+  const keys = values.keys.bind(values);
   const reserveKey = (
     key: string,
     marker: string,
     policy: () => typeof Policy.Type,
   ) => {
     if (stored(key) !== undefined || reservations.has(key)) return undefined;
+    for (const journal of keys()) {
+      if (
+        journal.startsWith("settings-changes/") &&
+        settingsScope(journal) === key
+      )
+        return undefined;
+    }
     reservations.set(key, { marker, policy });
     write(key, marker);
     const owns = () => stored(key) === marker;
@@ -162,21 +170,20 @@ function fixture(
       // used to derive this write before touching either copy or the latch.
       if ((old ?? null) !== predecessor || !matchesEtag(old, onlyIf))
         return null;
-      if (!forked.has(key)) {
-        // A detached coordinator can have its own policy. Only the exact
-        // live grant snapshot and reservation may advance operator custody.
-        const scope = settingsScope(key);
-        const reserved = reservations.get(scope);
-        if (journals.get(key) !== old) forked.add(key);
-        else if (reserved) {
-          if (
-            stored(scope) !== reserved.marker ||
-            !samePolicy(reserved.policy(), settingsPolicy)
-          )
-            return null;
-          journals.set(key, value);
-        }
-      }
+      // Check live authority before even marking a fork. A stale write
+      // must not force operator reconciliation after a projection restore.
+      const scope = settingsScope(key);
+      const reserved = reservations.get(scope);
+      if (
+        !reserved ||
+        stored(scope) !== reserved.marker ||
+        !samePolicy(reserved.policy(), settingsPolicy)
+      )
+        return null;
+      // Only this rehearsal permits authorised writes to a shadow. These
+      // test recovery after divergence and can never advance custody.
+      if (journals.get(key) !== old) forked.add(key);
+      else if (!forked.has(key)) journals.set(key, value);
       write(key, value);
       return {};
     },

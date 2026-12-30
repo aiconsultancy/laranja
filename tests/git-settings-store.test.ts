@@ -10,7 +10,7 @@ import {
 import { SyncChange } from "../src/hosts/hosted-change.ts";
 import type { Store } from "../src/hosts/store.ts";
 import { access, openProject, signed, yaml } from "./git-settings-fixture.ts";
-import { sign } from "./site-fixture.ts";
+import { fixture, sign } from "./site-fixture.ts";
 
 type MustBeFalse<T extends false> = T;
 export type StoreContract = MustBeFalse<
@@ -167,4 +167,153 @@ test("the predecessor comparison uses exact bytes even at a matching sequence", 
     expect((yield* first.refresh(access)).incoming.review.review).toBe(
       first.incoming.review.review,
     );
+  }).pipe(Effect.runPromise));
+
+test.each([
+  ["revoked", false],
+  ["marker lost", false],
+  ["revoked", true],
+  ["marker lost", true],
+] as const)(
+  "a detached writer cannot create or advance a shadow (%s, existing fork %s)",
+  (fault, forked) =>
+    Effect.gen(function* () {
+      const { project, first, store, key, bytes } = yield* pending();
+      const { values, reconcileJournal } = project.storage;
+      const marker = [...values].find(([name]) =>
+        name.startsWith("preview-config/"),
+      );
+      if (!marker) return yield* Effect.die("Missing reservation");
+      const reporter = yield* signed(
+        yield* Effect.promise(() => sign("reporter")),
+      );
+      values.delete(key);
+      if (forked) yield* coordinateSettingsChange(store, reporter, first.sync);
+      const policy =
+        fault === "revoked"
+          ? {
+              ...access,
+              members: access.members.filter(
+                (member) => member.principal !== reporter.principal,
+              ),
+            }
+          : access;
+      if (fault === "revoked") yield* project.setPolicy(policy);
+      else values.delete(marker[0]);
+      const previous = new Map(values);
+      const before = project.history();
+      const attempt = yield* Effect.result(
+        coordinateSettingsChange(
+          store,
+          reporter,
+          forked ? first.decision : first.sync,
+        ),
+      );
+      expect(attempt).toMatchObject({
+        _tag: "Failure",
+        failure: { status: 409 },
+      });
+      expect(values).toEqual(previous);
+      expect(project.history()).toEqual(before);
+      values.set(...marker);
+      values.set(key, bytes);
+      // A refused write cannot latch a new fork or clear an existing one.
+      expect(reconcileJournal(key)).toBe(forked);
+      const fresh = yield* first.refresh(policy);
+      expect(fresh.incoming.review.history).toEqual(
+        first.incoming.review.history,
+      );
+    }).pipe(Effect.runPromise),
+);
+
+test("a mistaken confirmation cannot supersede an approval under a different review policy", () =>
+  Effect.gen(function* () {
+    const { project, first, store } = yield* pending();
+    const stale = {
+      ...access,
+      members: access.members.filter((m) => m.principal !== "user:reviewer"),
+    };
+    const actor = yield* signed(
+      yield* Effect.promise(() => sign("reporter")),
+      stale,
+    );
+    const live = yield* Schema.decodeEffect(Policy)(access);
+    const previous = new Map(project.storage.values);
+    const current = first.incoming.review;
+    const result = yield* Effect.result(
+      coordinateSettingsChange(
+        store,
+        { ...actor, confirmPolicy: () => live },
+        {
+          ...first.decision,
+          expected: current.sequence,
+          review: current.review,
+        },
+      ),
+    );
+    expect(result).toMatchObject({ _tag: "Failure", failure: { status: 403 } });
+    expect(project.storage.values).toEqual(previous);
+    expect((yield* first.refresh(access)).incoming.review.history).toEqual(
+      current.history,
+    );
+  }).pipe(Effect.runPromise));
+
+test("an unreserved settings store cannot accept a journal write", () =>
+  Effect.gen(function* () {
+    const { first } = yield* pending();
+    const storage = fixture();
+    const reporter = yield* signed(
+      yield* Effect.promise(() => sign("reporter")),
+    );
+    const result = yield* Effect.result(
+      coordinateSettingsChange(storage.settings, reporter, first.sync),
+    );
+    expect(result).toMatchObject({ _tag: "Failure", failure: { status: 409 } });
+    expect(storage.values.size).toBe(0);
+  }).pipe(Effect.runPromise));
+
+test("a pre-existing settings journal prevents a new reservation in that scope", () =>
+  Effect.gen(function* () {
+    const { key, bytes } = yield* pending();
+    const storage = fixture();
+    storage.values.set(key, bytes);
+    const result = yield* Effect.result(openProject(storage));
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { phase: "conflict" },
+    });
+    expect(storage.values.size).toBe(1);
+    expect(storage.values.get(key)).toBe(bytes);
+  }).pipe(Effect.runPromise));
+
+test("the coordinator checks the confirmed application and project independently", () =>
+  Effect.gen(function* () {
+    const { project, store, decision } = yield* pending();
+    const actor = yield* project.signed(
+      yield* Effect.promise(() => sign("reporter")),
+    );
+    const previous = new Map(project.storage.values);
+    for (const [field, patch] of [
+      ["issuer", { issuer: "https://other.cloudflareaccess.com" }],
+      ["audience", { audience: "b".repeat(64) }],
+      [
+        "project",
+        { changeScope: { ...access.changeScope, projectId: "other" } },
+      ],
+    ] as const) {
+      const wrong = yield* Schema.decodeEffect(Policy)({ ...access, ...patch });
+      const refused = yield* Effect.flip(
+        coordinateSettingsChange(
+          store,
+          {
+            ...actor,
+            confirmPolicy: () => wrong,
+            authenticatedWith: () => true,
+          },
+          decision,
+        ),
+      );
+      expect({ field, status: refused.status }).toEqual({ field, status: 403 });
+      expect(project.storage.values).toEqual(previous);
+    }
   }).pipe(Effect.runPromise));

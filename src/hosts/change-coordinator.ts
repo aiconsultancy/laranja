@@ -32,13 +32,15 @@ import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
-// Return the authenticated policy only after synchronously checking the
-// operator's current policy and project reservation at dispatch.
+// Bind authenticatedWith to the exact policy used during authentication.
+// Independently read the current policy under the live reservation.
 type SettingsFence = {
+  readonly authenticatedWith: (policy: typeof Policy.Type) => boolean;
   readonly confirmPolicy: () => typeof Policy.Type | undefined;
 };
-// A settings store independently checks the condition at commit. This
-// private, in-memory input never belongs in the journal or a provider call.
+// Atomically compare the ETag, exact predecessor (null on creation), live
+// policy, reservation and independent custody before advancing both copies.
+// Hosted stores must refuse forked writes. Never persist these conditions.
 export interface SettingsStore extends Pick<Store, "get"> {
   putSettings(
     key: string,
@@ -710,7 +712,11 @@ const persist = Effect.fn("change.persist")(function* (
       if (!clock || !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
         throw denied;
       const settingsPolicy = writer.confirmPolicy();
-      if (!settingsPolicy || !confirmsActor(settingsPolicy, actor))
+      if (
+        !settingsPolicy ||
+        !confirmsActor(settingsPolicy, actor) ||
+        writer.authenticatedWith(settingsPolicy) !== true
+      )
         throw denied;
       return writer.store.putSettings(key, encoded, {
         ...condition,
@@ -738,7 +744,12 @@ export const coordinateSettingsChange = (
   input: Request,
 ) =>
   coordinate(
-    { kind: "git-settings", store, confirmPolicy: actor.confirmPolicy },
+    {
+      kind: "git-settings",
+      store,
+      authenticatedWith: actor.authenticatedWith,
+      confirmPolicy: actor.confirmPolicy,
+    },
     { ...actor, canSelectChange: () => false, canVerify: () => false },
     input,
     () => Effect.fail(reject(403)),

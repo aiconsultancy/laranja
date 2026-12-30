@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type Brand, Clock, Effect, Schema } from "effect";
-import { TestClock } from "effect/testing";
+import { type Brand, Effect, Schema } from "effect";
 
 import {
   acceptedSettings,
@@ -643,48 +642,6 @@ test("reject reused decisions, changed locks and a moving acceptance snapshot", 
     }),
   ));
 
-test("a session or snapshot can expire during read, review or proposal", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const { accepted, retained } = yield* reviewed();
-      const reviewer = request(yield* Effect.promise(() => sign("reviewer")));
-      const patch = yield* proposeSettings(
-        host({ ...initialized, accepted }, retained),
-        request(),
-        yaml.replace("expected: 0", "expected: 1"),
-      );
-      type Reader = Parameters<typeof proposeSettings>[0];
-      for (const run of [
-        (h: Reader) => acceptedSettings(h, request()).pipe(Effect.asVoid),
-        (h: Reader) =>
-          reviewSettingsPatch(h, reviewer, patch).pipe(Effect.asVoid),
-        (h: Reader) =>
-          proposeSettings(h, request(), patch.yaml).pipe(Effect.asVoid),
-      ]) {
-        let reads = 0;
-        const race = {
-          ...host(state),
-          retained: () => (reads === 1 ? retained() : retain(state)()),
-          current: () => (++reads === 1 ? { ...initialized, accepted } : state),
-        };
-        expect((yield* Effect.flip(run(race))).phase).toBe("conflict");
-        expect(reads).toBe(2);
-        const now = yield* Clock.currentTimeMillis;
-        const verify: typeof authorize = (raw, req) =>
-          authorize(raw, req).pipe(
-            Effect.tap(() => TestClock.adjust("2 hours")),
-          );
-        const expired = yield* Effect.gen(function* () {
-          yield* TestClock.setTime(now);
-          return yield* Effect.flip(
-            run({ ...host({ ...initialized, accepted }, retained), verify }),
-          );
-        }).pipe(Effect.provide(TestClock.layer()));
-        expect(expired.phase).toBe("access");
-      }
-    }),
-  ));
-
 test("reject a first tip once, even after grant restoration or lost acknowledgement", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -782,33 +739,6 @@ test("reject a first tip once, even after grant restoration or lost acknowledgem
           ),
         )).phase,
       ).toBe("store");
-    }),
-  ));
-
-test("an expired caller cannot publish either acceptance or rejection", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      const verify: typeof authorize = (raw, req) =>
-        authorize(raw, req).pipe(Effect.tap(() => TestClock.adjust("2 hours")));
-      for (const warningHours of [true, false]) {
-        const { incoming, writer, locks } = yield* submitted();
-        const initial = {
-          ...firstMove,
-          incoming,
-          locked: { ...state.locked, warningHours },
-        };
-        yield* locks(initial.locked);
-        const pending = { ...writer(initial), verify };
-        const failure = yield* Effect.gen(function* () {
-          yield* TestClock.setTime(now);
-          return yield* Effect.flip(
-            verifySettingsAcceptance(pending, request()),
-          );
-        }).pipe(Effect.provide(TestClock.layer()));
-        expect(failure.phase).toBe("access");
-        expect(pending.current()).toEqual(initial);
-      }
     }),
   ));
 

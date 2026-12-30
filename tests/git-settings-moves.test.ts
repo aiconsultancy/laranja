@@ -665,7 +665,8 @@ test("same-store settings and release approvals cannot cross journals even for t
   Effect.runPromise(
     Effect.gen(function* () {
       const { sync, decision, incoming } = yield* submitted();
-      const { env, values, settings: journal } = fixture();
+      const storage = fixture();
+      const { env, values, settings: journal } = storage;
       const reporter = yield* signed(
         yield* Effect.promise(() => sign("reporter")),
       );
@@ -687,8 +688,10 @@ test("same-store settings and release approvals cannot cross journals even for t
           decisions: [],
         }),
       ]);
-      const settings = yield* coordinateSettingsChange(journal, reporter, sync);
+      yield* openProject(storage);
       expect(values.size).toBe(2);
+      const settings = yield* coordinateSettingsChange(journal, reporter, sync);
+      expect(values.size).toBe(3);
       expect(ordinary.candidates[0].pin).toEqual(settings.candidates[0].pin);
       expect(settings.streamId).toBe(incoming.streamId);
       expect(settings.review).toBe(decision.review);

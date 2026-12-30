@@ -43,10 +43,12 @@ const signed = Effect.fnUntraced(function* (
   const actor = yield* authorize(raw, request(jwt));
   return {
     ...actor,
+    authenticatedWith: (current: typeof Policy.Type) =>
+      samePolicy(expected, current),
     confirmPolicy: () => {
       const current = readPolicy(live());
-      return Option.isSome(current) && samePolicy(expected, current.value)
-        ? structuredClone(expected)
+      return Option.isSome(current)
+        ? structuredClone(current.value)
         : undefined;
     },
   };

@@ -211,8 +211,12 @@ const report = Effect.fnUntraced(function* (
   expected: typeof SyncChange.Type.expected,
   generation: number,
   available: boolean = true,
+  policy: typeof Policy.Encoded = access,
 ) {
-  const reporter = yield* signed(yield* Effect.promise(() => sign("reporter")));
+  const reporter = yield* signed(
+    yield* Effect.promise(() => sign("reporter")),
+    policy,
+  );
   return yield* coordinateSettingsChange(
     store,
     reporter,
@@ -723,6 +727,7 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
       replacement.sequence,
       2,
       false,
+      revoked,
     );
     expect((yield* Effect.result(first.retireOther))._tag).toBe("Failure");
     expect(review.sequence).toBeGreaterThan(first.incoming.sequenceAtMove);
