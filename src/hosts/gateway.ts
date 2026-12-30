@@ -35,7 +35,14 @@ import {
   type ConnectedEnvironment,
   type EnvironmentBindings,
 } from "./environment-binding.ts";
-import { commandBody, form } from "./gateway-input.ts";
+import {
+  projectAccess,
+  admitPipeline,
+  commandBody,
+  form,
+  deliverResponse,
+  PipelineHandoff,
+} from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
   gatewayVersionHeader,
@@ -85,7 +92,13 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
-import { projectPaths, projectRoute, projectSession } from "./project-route.ts";
+import {
+  type PipelineReader,
+  withPipeline,
+  projectPaths,
+  projectRoute,
+  projectSession,
+} from "./project-route.ts";
 import {
   evidenceCodec,
   offerPath,
@@ -584,6 +597,7 @@ const sources = Effect.fn("gateway.sources")(function* (
 export function gatewayHandler(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = makeGithubSource(),
+  preview?: PipelineReader,
 ) {
   const importPreview = Effect.fn("gateway.importPreview")(function* (
     env: Bindings,
@@ -674,8 +688,8 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
     actor: Actor,
-    canImport: boolean,
     environment: ConnectedEnvironment,
+    { project, current }: ReturnType<typeof withPipeline>,
   ) =>
     mcp(
       request,
@@ -689,7 +703,7 @@ export function gatewayHandler(
               environment?.runner,
             )
         : undefined,
-      canImport
+      canPublish(actor)
         ? (input) =>
             importPreview(env, input).pipe(
               Effect.map(({ receipt }) => receipt),
@@ -709,7 +723,8 @@ export function gatewayHandler(
       environment
         ? undefined
         : { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
-      actor.changeScope ? session(env, request, actor, environment) : undefined,
+      actor.changeScope ? project : undefined,
+      current,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -849,12 +864,19 @@ export function gatewayHandler(
     );
     return result.status === 303 ? result : releaseError(result.status);
   });
+  const scopedInput = (path: string) =>
+    Boolean(preview) && (path === "/p/project" || path === "/p/mcp");
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
     path: string,
   ) {
-    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    const { actor, access } = yield* projectAccess(
+      request,
+      scopedInput(path),
+      () => env.ACCESS_POLICY,
+      authorize,
+    );
     const { principal, allowed } = actor;
     if (path === "/p/identity" && request.method === "GET") {
       const response = json({
@@ -878,17 +900,21 @@ export function gatewayHandler(
     const environment = yield* environmentBinding(env, request);
     if (path === "/p/environment")
       return yield* environmentDashboard(request, actor, environment);
-    if (projectPaths.includes(path))
-      return yield* projectRoute(
-        path,
-        request,
-        session(env, request, actor, environment),
-      );
-    const canImport = canPublish(actor);
     if (path === "/p/import")
-      return yield* importRequest(request, env, canImport);
-    if (path === "/p/mcp")
-      return yield* mcpRequest(request, env, actor, canImport, environment);
+      return yield* importRequest(request, env, canPublish(actor));
+    if (projectPaths.includes(path)) {
+      const local = withPipeline(
+        session(env, request, actor, environment),
+        preview,
+        request,
+        { ...access, retainHistoryCheck: yield* PipelineHandoff },
+      );
+      const response =
+        path === "/p/mcp"
+          ? mcpRequest(request, env, actor, environment, local)
+          : projectRoute(path, request, local.project, local.current);
+      return yield* local.prepare(response);
+    }
     if (path === "/p/" && request.method === "POST")
       return yield* submitSite(request, env, actor, environment);
     if (request.method !== "GET") return error(405);
@@ -927,12 +953,12 @@ export function gatewayHandler(
         "/p/import",
         "/p/runner",
         "/p/",
-        "/p/mcp",
         "/p/identity",
         "/p/receipts",
       ].includes(path)
-    )
+    ) {
       return yield* workspace(request, env, path);
+    }
     if (request.method === "GET") {
       const target = route(path);
       if (!target) return error(404);
@@ -952,10 +978,16 @@ export function gatewayHandler(
   });
   // Keep the request inside the caller's lifetime for in-process clients.
   return (request: Request, env: Bindings) =>
-    handle(request, env).pipe(
+    admitPipeline(
+      request,
+      Boolean(preview),
+      scopedInput(new URL(request.url).pathname),
+      handle(request, env),
+    ).pipe(
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
       ),
+      Effect.flatMap(deliverResponse),
     );
 }
 

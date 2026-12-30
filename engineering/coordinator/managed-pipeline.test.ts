@@ -1,111 +1,36 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Scheduler, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
+import { hash } from "../../src/hosts/import-site.ts";
 import {
   ManagedTestHistory,
+  ManagedJUnitEvidence,
+  finishManagedJUnit,
   ManagedRetry,
   retryManagedTest,
-  finishManagedTest,
   reserveManagedTest,
 } from "../../src/hosts/managed-runs.ts";
 import { PlanError } from "../../src/preview-plan/index.ts";
 import { common, pin, primary } from "../../tests/inputs-fixture.ts";
-import { execution, setup, trees } from "../../tests/managed-fixture.ts";
+import { check, execution, setup, trees } from "../../tests/managed-fixture.ts";
 import { database, open } from "../../tests/managed-run-fixture.ts";
-import { policy, sign, trackedAccess } from "../../tests/site-fixture.ts";
+import { sign } from "../../tests/site-fixture.ts";
+import {
+  url,
+  selected,
+  trackedAccess,
+  binding,
+  request,
+  fixture,
+  type Host,
+} from "./managed-pipeline-fixture.ts";
 import { PipelineBinding, readPipeline } from "./managed-pipeline.ts";
 
-const origin = "https://preview.example.org";
-const url = origin + "/pipeline";
-const selected = {
-  ...setup,
-  catalog: {
-    ...setup.catalog,
-    test: { required: true, approved: [{ command: "unit", report: null }] },
-  },
-};
-const binding = {
-  destination: {
-    origin,
-    installationId: setup.installationId,
-    serviceId: setup.serviceId,
-    environment: "preview",
-    pin,
-  },
-  policy: { ...policy, changeScope: pin.scope },
-  setup: selected,
-} satisfies typeof PipelineBinding.Encoded;
-type Host = Parameters<typeof readPipeline>[1];
-const request = (token: string, address = url) =>
-  new Request(address, { headers: { "Cf-Access-Jwt-Assertion": token } });
 const decode = Schema.decodeUnknownEffect(ManagedTestHistory, {
   onExcessProperty: "error",
-});
-
-const fixture = Effect.gen(function* () {
-  const file = yield* database;
-  const run = yield* Effect.scoped(
-    Effect.gen(function* () {
-      const writer = yield* open(file);
-      const host = {
-        current: Effect.succeed(selected),
-        read: trees(),
-        eligible: () => true,
-      };
-      const first = yield* reserveManagedTest(writer, host);
-      if (first.status !== "reserved")
-        return yield* Effect.die("Missing reservation");
-      const { run } = first;
-      yield* finishManagedTest(writer, host, {
-        run,
-        result: {
-          key: run.key,
-          head: run.pin.revision,
-          result: "failed",
-          durationMs: 412,
-        },
-      });
-      return run;
-    }),
-  );
-  const db = yield* open(file);
-  db.exec("PRAGMA query_only=ON");
-  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-  const claims = { iat: now, exp: now + 60 };
-  const signed = (id: string) => Effect.promise(() => sign(id, claims));
-  const reader = yield* signed("reader");
-  const users: string[] = [];
-  const host: Host = {
-    current: () => binding,
-    verify: trackedAccess,
-    permitted: (who, target) =>
-      (who === "user:reader" || who === "service:bot.access") &&
-      target.serviceId === binding.destination.serviceId &&
-      target.installationId === binding.destination.installationId,
-    canDiscloseHistory: (who, target) =>
-      (who === "user:reader" || who === "service:bot.access") &&
-      target.installationId === binding.destination.installationId &&
-      target.serviceId === binding.destination.serviceId,
-    reader: (who) => {
-      users.push(who);
-      return {
-        read: trees(),
-        eligible: (_, entry) =>
-          entry.action === "reuse" &&
-          entry.run.id === run.id &&
-          entry.result.durationMs === 412 &&
-          entry.result.result === "failed",
-        authorizedHistory: (_, key) => key?.fingerprint === run.key.fingerprint,
-        confirmedHistory: (_, _key, chain) =>
-          chain.run?.id === run.id &&
-          chain.previous === null &&
-          chain.result?.result === "failed",
-      };
-    },
-  };
-  return { db, now, signed, reader, users, host, run };
 });
 
 test("signed preview reader and service see the same redacted failed attempt after restart", () =>
@@ -143,6 +68,40 @@ test("signed preview reader and service see the same redacted failed attempt aft
     }
     expect(users).toEqual(["user:reader", "service:bot.access"]);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([url, url + "/view"])(
+  "refusal joins cancellation of an unread body at %s",
+  (path) =>
+    Effect.gen(function* () {
+      const { db, reader, host, users } = yield* fixture;
+      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+      for (const aborted of [false, true]) {
+        let closed = 0;
+        const input = new Request(path, {
+          method: "POST",
+          headers: request(reader).headers,
+          ...(aborted && { signal: AbortSignal.abort() }),
+          body: new ReadableStream<Uint8Array>(
+            {
+              cancel() {
+                return execute(
+                  Effect.sync(() => {
+                    closed++;
+                  }).pipe(Effect.delay("5 millis")),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        });
+        expect((yield* Effect.flip(readPipeline(db, host, input))).phase).toBe(
+          "grant",
+        );
+        expect(closed).toBe(1);
+        expect(users).toEqual([]);
+      }
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
 
 test("an invalid assertion, wrong service, crossed scope or stale candidate cannot open the history reader", () =>
   Effect.gen(function* () {
@@ -406,10 +365,10 @@ test.each([
               if (mode === "selected error") throw new Error("private");
               return source.confirmedHistory(...args);
             },
-            eligible: (setup, entry) =>
+            canDiscloseAttempt: (setup, entry) =>
               (disclose ||
                 (!mode.endsWith("attempt") && mode !== "selected error")) &&
-              source.eligible(setup, entry),
+              source.canDiscloseAttempt(setup, entry),
             authorizedHistory: (setup, key) =>
               (disclose || !mode.endsWith("origin")) &&
               source.authorizedHistory(setup, key),
@@ -431,7 +390,7 @@ test.each([
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
-test("a reader interruption with continuing authority withholds the result as unavailable", () =>
+test("a reader interruption with continuing authority reveals no history-specific error", () =>
   Effect.gen(function* () {
     const { db, reader, host } = yield* fixture;
     const halted: Host = {
@@ -440,7 +399,7 @@ test("a reader interruption with continuing authority withholds the result as un
     };
     expect(
       (yield* Effect.flip(readPipeline(db, halted, request(reader)))).phase,
-    ).toBe("store");
+    ).toBe("grant");
   }).pipe(Effect.scoped, Effect.runPromise));
 test("the private Pipeline page shows the signed result only while both grants hold", () =>
   Effect.gen(function* () {
@@ -543,6 +502,8 @@ test("the earlier timeout needs an independent disclosure grant through delivery
     );
     db.exec("PRAGMA query_only=ON");
     let visible = false;
+    let attemptVisible = true;
+    let withdrawAtDelivery = false;
     const selectedHost: Host = {
       ...host,
       reader(who) {
@@ -550,10 +511,17 @@ test("the earlier timeout needs an independent disclosure grant through delivery
         return {
           ...source,
           verifiedTimeout,
+          canDiscloseAttempt: (_, entry) =>
+            attemptVisible && entry.run.id === run.id,
           eligible: (_, entry) =>
             entry.action === "wait" && entry.run.id === run.id,
-          canDiscloseTimeout: (_: unknown, receipt: typeof ManagedRetry.Type) =>
-            visible && receipt.run.id === first.run.id,
+          canDiscloseTimeout: (
+            _: unknown,
+            receipt: typeof ManagedRetry.Type,
+          ) => {
+            if (withdrawAtDelivery) attemptVisible = false;
+            return visible && receipt.run.id === first.run.id;
+          },
           confirmedHistory: (_setup, _key, history) =>
             history.previous?.id === first.run.id && history.run?.id === run.id,
         };
@@ -593,6 +561,20 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       expect(text).toContain(first.run.id);
       expect(text).toContain(run.id);
       expect(text).not.toContain("user:private");
+      const delivery = request(reader, address);
+      const detach = delivery.signal.removeEventListener.bind(delivery.signal);
+      delivery.signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        detach(...args);
+        if (args[0] === "abort") withdrawAtDelivery = true;
+      };
+      expect(
+        (yield* Effect.flip(readPipeline(db, selectedHost, delivery))).phase,
+      ).toBe("grant");
+      expect(attemptVisible).toBe(false);
+      withdrawAtDelivery = false;
+      attemptVisible = true;
       const input = request(reader, address);
       const signal = input.signal;
       const remove = signal.removeEventListener.bind(signal);
@@ -608,3 +590,386 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       expect(visible).toBe(false);
     }
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test("a signed history read stops on expiry inside the final session check", () =>
+  Effect.gen(function* () {
+    const { db, now, reader, host } = yield* fixture;
+    const source = yield* Clock.Clock;
+    let at = now * 1000 + 500;
+    const clock: Clock.Clock = {
+      currentTimeMillis: Effect.sync(() => at),
+      currentTimeMillisUnsafe: () => at,
+      currentTimeNanos: source.currentTimeNanos,
+      currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+      monotonicTimeNanos: source.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+      sleep: (duration) => source.sleep(duration),
+    };
+    let calls = 0;
+    let expire = 0;
+    const check = () =>
+      readPipeline(
+        db,
+        {
+          ...host,
+          sessionCurrent: () => {
+            if (++calls === expire) at = (now + 60) * 1000;
+            return true;
+          },
+        },
+        request(reader),
+      ).pipe(Effect.provideService(Clock.Clock, clock));
+    expect((yield* check()).status).toBe(200);
+    expire = calls;
+    expect(expire).toBeGreaterThan(0);
+    calls = 0;
+    expect((yield* Effect.flip(check())).phase).toBe("grant");
+    expect(calls).toBe(expire);
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([url, url + "/view"])(
+  "clock failure on the first signed grant sample denies %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const source = yield* Clock.Clock;
+      let checking = false;
+      let samples = 0;
+      let opened = false;
+      const clock: Clock.Clock = {
+        currentTimeMillis: source.currentTimeMillis,
+        currentTimeMillisUnsafe: () => {
+          if (checking) {
+            samples++;
+            throw new Error("clock unavailable");
+          }
+          return source.currentTimeMillisUnsafe();
+        },
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        sleep: (duration) => source.sleep(duration),
+      };
+      const error = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            permitted: (who, destination) => {
+              checking = true;
+              return host.permitted(who, destination);
+            },
+            reader: (who) => {
+              opened = true;
+              return host.reader(who);
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Clock.Clock, clock));
+      expect(samples).toBe(1);
+      expect(opened).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each([url, url + "/view"])(
+  "withdrawal between selection and opening the reader denies %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      let armed = false;
+      let withdrawn = false;
+      let opened = false;
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (!armed || withdrawn || opened) return false;
+        withdrawn = true;
+        return true;
+      };
+      const error = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            canDiscloseHistory: (who, destination) => {
+              armed = true;
+              return !withdrawn && host.canDiscloseHistory(who, destination);
+            },
+            reader: (who) => {
+              opened = true;
+              return host.reader(who);
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
+      expect(withdrawn).toBe(true);
+      expect(opened).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each([url, url + "/view"])(
+  "withdrawal before SQLite prevents the private lookup at %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      let armed = false;
+      let withdrawn = false;
+      let selected = false;
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql) => {
+        if (sql.startsWith("SELECT entry")) selected = true;
+        return prepare(sql);
+      };
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (!armed || withdrawn || selected) return false;
+        withdrawn = true;
+        return true;
+      };
+      const error = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            reader: (who) => {
+              const source = host.reader(who);
+              return {
+                ...source,
+                authorizedHistory: (...args) => {
+                  armed = true;
+                  return !withdrawn && source.authorizedHistory(...args);
+                },
+              };
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
+      expect(withdrawn).toBe(true);
+      expect(selected).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each([url, url + "/view"])(
+  "fiber cancellation at the opening grant prevents reader construction at %s",
+  (address) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      let checks = 0;
+      let opened = false;
+      const input = request(reader, address);
+      const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+      const read = readPipeline(
+        db,
+        {
+          ...host,
+          canDiscloseHistory(...args) {
+            if (++checks === 2) controller.abort();
+            return host.canDiscloseHistory(...args);
+          },
+          reader(who) {
+            opened = true;
+            return host.reader(who);
+          },
+        },
+        input,
+      );
+      const exit = yield* Effect.promise(() =>
+        run(read, { signal: controller.signal }),
+      );
+      expect(controller.signal.aborted).toBe(true);
+      expect(input.signal.aborted).toBe(false);
+      expect(opened).toBe(false);
+      expect(exit._tag).toBe("Failure");
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);
+
+for (const address of [url, url + "/view"]) {
+  test.each([0, 1])(
+    "fiber cancellation before SQL lookup with %i previous reads at " + address,
+    (prior) => {
+      const controller = new AbortController();
+      return Effect.gen(function* () {
+        const { db, reader, host } = yield* fixture;
+        const input = request(reader, address);
+        const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+        let samples = 0;
+        let queries = 0;
+        const prepare = db.prepare.bind(db);
+        db.prepare = (sql) => {
+          if (sql.startsWith("SELECT entry")) queries++;
+          return prepare(sql);
+        };
+        const read = readPipeline(
+          db,
+          {
+            ...host,
+            reader(who) {
+              const source = host.reader(who);
+              return {
+                ...source,
+                authorizedHistory(...args) {
+                  if (++samples === (prior === 0 ? 2 : 4)) controller.abort();
+                  return source.authorizedHistory(...args);
+                },
+              };
+            },
+          },
+          input,
+        );
+        const exit = yield* Effect.promise(() =>
+          run(read, { signal: controller.signal }),
+        );
+        expect(controller.signal.aborted).toBe(true);
+        expect(input.signal.aborted).toBe(false);
+        expect(queries).toBe(prior);
+        expect(exit._tag).toBe("Failure");
+      }).pipe(Effect.scoped, Effect.runPromise);
+    },
+  );
+}
+
+test("signed history retains the JUnit verifier receiver and withholds a withdrawn proof", () => {
+  const controller = new AbortController();
+  return Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const writer = {
+      current: Effect.succeed(setup),
+      read: trees(),
+      eligible: () => true,
+      verifiedJUnit: () => false,
+    };
+    const first = yield* reserveManagedTest(db, writer);
+    if (first.status !== "reserved") return yield* Effect.die("Missing job");
+    const { run } = first;
+    const bytes = readFileSync(
+      new URL("../../tests/fixtures/junit-red.xml.raw", import.meta.url),
+    );
+    const exit = {
+      run,
+      execution,
+      termination: "exited",
+      exitCode: 1,
+      durationMs: 507,
+    };
+    const proof = yield* Schema.decodeUnknownEffect(ManagedJUnitEvidence)({
+      exit,
+      path: check.report,
+      digest: hash(bytes),
+    });
+    let live = true;
+    let permitted = true;
+    let eligibility = 0;
+    let proofs = 0;
+    const source: ReturnType<Host["reader"]> = {
+      read: trees(),
+      canDiscloseAttempt: (_, entry) => entry.run.id === run.id,
+      eligible: (_, entry) => {
+        eligibility++;
+        return entry.action === "reuse" && entry.run.id === run.id;
+      },
+      authorizedHistory: (_, key) =>
+        permitted && key?.fingerprint === run.key.fingerprint,
+      confirmedHistory: (_, _key, chain) => chain.run?.id === run.id,
+      verifiedJUnit(_, evidence) {
+        proofs++;
+        return (
+          this === source &&
+          live &&
+          Schema.toEquivalence(ManagedJUnitEvidence)(proof, evidence)
+        );
+      },
+    };
+    yield* finishManagedJUnit(
+      db,
+      {
+        ...writer,
+        verifiedJUnit: (_, evidence) =>
+          Schema.toEquivalence(ManagedJUnitEvidence)(proof, evidence),
+      },
+      { exit, path: check.report, bytes },
+    );
+    db.exec("PRAGMA query_only=ON");
+    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const token = yield* Effect.promise(() =>
+      sign("reader", { iat: now, exp: now + 60 }),
+    );
+    const read = () =>
+      readPipeline(
+        db,
+        {
+          current: () => ({ ...binding, setup }),
+          verify: trackedAccess,
+          permitted: (who) => who === "user:reader",
+          canDiscloseHistory: (who) => who === "user:reader",
+          reader: () => source,
+        },
+        request(token),
+      );
+    const response = yield* read();
+    const history = yield* decode(
+      yield* Effect.promise<unknown>(() => response.json()),
+    );
+    expect(history.test).toMatchObject({
+      status: "failed",
+      durationMs: 507,
+      runId: run.id,
+    });
+    live = false;
+    expect((yield* Effect.flip(read())).phase).toBe("grant");
+    live = true;
+    const verified = proofs;
+    expect(verified).toBeGreaterThan(0);
+    let at = now * 1000 + 500;
+    const base = yield* Clock.Clock;
+    const clock: Clock.Clock = {
+      currentTimeMillis: Effect.sync(() => at),
+      currentTimeMillisUnsafe: () => at,
+      currentTimeNanos: base.currentTimeNanos,
+      currentTimeNanosUnsafe: () => base.currentTimeNanosUnsafe(),
+      monotonicTimeNanos: base.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => base.monotonicTimeNanosUnsafe(),
+      sleep: (duration) => base.sleep(duration),
+    };
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql) => {
+      if (sql.startsWith("SELECT entry")) at = (now + 60) * 1000;
+      return prepare(sql);
+    };
+    expect(
+      (yield* Effect.flip(
+        read().pipe(Effect.provideService(Clock.Clock, clock)),
+      )).phase,
+    ).toBe("grant");
+    expect(at).toBe((now + 60) * 1000);
+    expect(proofs).toBe(verified);
+    const previous = eligibility;
+    const execute = Effect.runPromiseExitWith(yield* Effect.context<never>());
+    db.prepare = (sql) => {
+      if (sql.startsWith("SELECT entry")) controller.abort();
+      return prepare(sql);
+    };
+    const cancelled = yield* Effect.promise(() =>
+      execute(read(), { signal: controller.signal }),
+    );
+    expect(cancelled._tag).toBe("Failure");
+    expect(controller.signal.aborted).toBe(true);
+    expect(proofs).toBe(verified);
+    expect(eligibility).toBe(previous);
+    db.prepare = (sql) => {
+      if (sql.startsWith("SELECT entry")) permitted = false;
+      return prepare(sql);
+    };
+    expect((yield* Effect.flip(read())).phase).toBe("grant");
+    expect(permitted).toBe(false);
+    expect(eligibility).toBe(previous);
+    expect(proofs).toBe(verified);
+  }).pipe(Effect.scoped, Effect.runPromise);
+});

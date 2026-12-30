@@ -1,6 +1,7 @@
 import { Effect, Result, Schema, Stream } from "effect";
 
 import { EventPage, EventQuery, readEvents } from "./change-events.ts";
+import { checkedInput } from "./gateway-input.ts";
 import { ImportPreviewInput } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import {
@@ -17,6 +18,7 @@ import {
   type ApplicationRelease,
 } from "./mcp-release.ts";
 import {
+  atDispatch,
   operations,
   projectCall,
   ProjectCall,
@@ -336,9 +338,10 @@ const dispatchImport = Effect.fn("mcp.importPreview")(function* (
   }
   return yield* structured(previewList([imported.success], endpoint));
 });
-function isProjectCall(params: unknown) {
+function isProjectCall(project: ProjectSession, params: unknown) {
   return (
     Schema.is(ProjectCall)(params) &&
+    (params.name !== "get_pipeline" || !!project.pipeline) &&
     operations.some((op) => op.name === params.name)
   );
 }
@@ -383,11 +386,22 @@ const dispatchRunner = Effect.fn("mcp.runner")(function* (
     return toolError(-32603, "Check runner_status before retrying");
   return yield* structured({ runner: row.value });
 });
+function decodeTool(params: unknown) {
+  const strict = { onExcessProperty: "error" } as const;
+  const hosted = Schema.decodeUnknownOption(changeToolCall)(params, strict);
+  if (hosted._tag === "Some")
+    return { kind: "change", value: hosted.value } as const;
+  const parsed = Schema.decodeUnknownOption(toolCall)(params, strict);
+  if (parsed._tag === "Some")
+    return { kind: "gateway", value: parsed.value } as const;
+  return undefined;
+}
 const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
   params: unknown,
   endpoint: URL,
   {
     active,
+    local,
     runner,
     publish,
     handover,
@@ -395,6 +409,7 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release,
     project,
   }: {
+    local: (() => boolean) | undefined;
     active: Effect.Effect<typeof Recent.Type, E>;
     runner: Runner | undefined;
     publish: Publisher | undefined;
@@ -404,56 +419,61 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release: ApplicationRelease | undefined;
   },
 ) {
-  if (project && isProjectCall(params))
+  if (project && isProjectCall(project, params))
     return yield* dispatchProject(project, params);
-  const hosted = Schema.decodeUnknownOption(changeToolCall)(params, {
-    onExcessProperty: "error",
-  });
-  if (hosted._tag === "Some")
-    return yield* dispatchChange(hosted.value, change);
-  const parsed = Schema.decodeUnknownOption(toolCall)(params, {
-    onExcessProperty: "error",
-  });
-  if (parsed._tag === "None") return invalidTool;
-  const op = parsed.value;
-  switch (op.name) {
-    case "promote_preview":
-    case "rollback_release": {
-      const result = yield* Effect.result(dispatchRelease(op, release));
-      if (Result.isFailure(result)) return { error: result.failure };
-      return yield* structured(result.success);
+  const parsed = decodeTool(params);
+  if (!parsed) return invalidTool;
+  const run = Effect.fnUntraced(function* () {
+    if (parsed.kind === "change")
+      return yield* dispatchChange(parsed.value, change);
+    const op = parsed.value;
+    switch (op.name) {
+      case "promote_preview":
+      case "rollback_release": {
+        const result = yield* Effect.result(dispatchRelease(op, release));
+        if (Result.isFailure(result)) return { error: result.failure };
+        return yield* structured(result.success);
+      }
+      case "release_handover":
+        return yield* readHandover(handover);
+      case "import_preview":
+        return yield* dispatchImport(op.arguments, endpoint, publish);
+      case "runner_status":
+      case "request_runner_update":
+        return yield* dispatchRunner(runner, op);
+      case "list_previews": {
+        const rows = yield* Effect.option(active);
+        if (rows._tag === "None")
+          return toolError(-32603, "Preview records unavailable");
+        return yield* structured(previewList(rows.value, endpoint));
+      }
     }
-    case "release_handover":
-      return yield* readHandover(handover);
-    case "import_preview":
-      return yield* dispatchImport(op.arguments, endpoint, publish);
-    case "runner_status":
-    case "request_runner_update":
-      return yield* dispatchRunner(runner, op);
-    case "list_previews": {
-      const rows = yield* Effect.option(active);
-      if (rows._tag === "None")
-        return toolError(-32603, "Preview records unavailable");
-      return yield* structured(previewList(rows.value, endpoint));
-    }
-  }
+  });
+  return yield* atDispatch(local, run, () =>
+    Effect.succeed(toolError(-32003, "Access denied")),
+  );
 });
+
+type SessionCheck = (stage?: "discovery") => boolean;
+const finishDiscovery = (response: Response, current?: SessionCheck) =>
+  current && !current("discovery") ? reject(403) : response;
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
   runner?: Runner,
   publish?: Publisher,
-  ...[handover, change, release, project]: [
+  ...[handover, change, release, project, local]: [
     handover?: Effect.Effect<typeof Handover.Type, F>,
     change?: ChangeCall,
     release?: ApplicationRelease,
     project?: ProjectSession,
+    local?: SessionCheck | undefined,
   ]
 ) {
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;
-  const body = yield* readBody(request.body);
+  const body = yield* checkedInput(request, local, readBody(request.body));
   const reply = (value: unknown) => Response.json(value, { headers });
   const decoded = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
     body,
@@ -483,8 +503,8 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
       });
     case "ping":
       return result({});
-    case "tools/list":
-      return result({
+    case "tools/list": {
+      const discovery = result({
         tools: [
           tool,
           ...(runner ? runnerTools : []),
@@ -499,12 +519,15 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
             : []),
         ],
       });
+      return finishDiscovery(discovery, local);
+    }
     case "tools/call":
       return reply({
         jsonrpc: "2.0",
         id,
         ...(yield* dispatch(params, endpoint, {
           active,
+          local,
           runner,
           publish,
           handover,

@@ -1,4 +1,4 @@
-import { Effect, Equal, Schema, Struct } from "effect";
+import { Effect, Equal, Scheduler, Schema, Struct } from "effect";
 
 import { RecordedOutcomeAcceptance } from "../release/index.ts";
 import type { verifier } from "./access.ts";
@@ -10,6 +10,8 @@ import {
   type EnvironmentSession,
 } from "./environment-contract.ts";
 import { PhaseQuery, PhasePage, phasePage } from "./environment-events.ts";
+import { PipelineHandoff } from "./gateway-input.ts";
+import { ManagedTestHistory } from "./managed-run-contract.ts";
 import {
   ObservationQuery,
   ObservationInput,
@@ -42,7 +44,13 @@ import { WatchQuery, type watchEvents } from "./watch-events.ts";
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
 export interface ProjectSession {
   readonly actor: Actor;
+  readonly dispatchCurrent?: () => boolean;
   readonly environment?: EnvironmentSession;
+  // A single trusted preview, already scoped to this request. The operator
+  // checks destination and history permissions again at delivery.
+  readonly pipeline?: () =>
+    | Effect.Effect<typeof ManagedTestHistory.Type, Response>
+    | undefined;
   readonly config: ReturnType<typeof projectConfig>;
   readonly evidence: ReturnType<typeof observation>;
   readonly outcomes: ReturnType<typeof outcomeRecords>;
@@ -133,6 +141,24 @@ const describeConfig = Effect.fnUntraced(function* (
   }).pipe(Effect.mapError(() => reject(503)));
 });
 
+// A lazy handler may start in a later scheduler turn. On the local host,
+// sample again at entry and keep that check and the first synchronous work
+// together. Explicit suspension and interruption are still available.
+export function atDispatch<A, E, D, F>(
+  current: (() => boolean) | undefined,
+  run: () => Effect.Effect<A, E>,
+  refused: () => Effect.Effect<D, F>,
+) {
+  if (!current) return run();
+  if (!current()) return refused();
+  return Effect.gen(function* () {
+    // Observe cancellation at entry without unmasking a caller's write.
+    if (!(yield* Effect.interruptible(Effect.sync(current))))
+      return yield* refused();
+    return yield* Effect.suspend(run);
+  }).pipe(Effect.provideService(Scheduler.PreventSchedulerYield, true));
+}
+
 // Keep the typed handler together with the codecs at the heterogeneous transport boundary.
 function operation<const N extends string, I, E, O, F>(
   {
@@ -160,9 +186,21 @@ function operation<const N extends string, I, E, O, F>(
     session: ProjectSession,
     args: unknown,
   ) {
+    const handoff = yield* PipelineHandoff;
+    if (handoff && name !== "get_pipeline")
+      return yield* Effect.fail(reject(403));
     if (!allowed(session)) return yield* Effect.fail(reject(403));
     const parsed = yield* decode(args).pipe(Effect.mapError(() => reject(400)));
-    const result = yield* execute(session, parsed);
+    const current = handoff
+      ? () =>
+          handoff.current() &&
+          (!session.dispatchCurrent || session.dispatchCurrent())
+      : session.dispatchCurrent;
+    const result = yield* atDispatch(
+      current,
+      () => execute(session, parsed),
+      () => Effect.fail(reject(403)),
+    );
     return yield* Schema.encodeEffect(output)(result).pipe(
       Effect.mapError(() => reject(503)),
     );
@@ -187,7 +225,37 @@ function operation<const N extends string, I, E, O, F>(
     },
   };
 }
+const PipelineQuery = Schema.Record(Schema.String, Schema.Never);
+const sameScope = Schema.toEquivalence(ManagedTestHistory.fields.scope);
+const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {
+  const { changeScope } = session.actor;
+  const read = session.pipeline?.();
+  if (!read || !changeScope) return yield* Effect.fail(reject(403));
+  // Session selection can itself cross the local operator deadline.
+  const handoff = yield* PipelineHandoff;
+  const history = yield* Effect.suspend(() =>
+    handoff && !handoff.current() ? Effect.fail(reject(403)) : read,
+  ).pipe(Effect.mapError(() => reject(403)));
+  if (!sameScope(changeScope, history.scope))
+    return yield* Effect.fail(reject(403));
+  return history;
+});
+
 export const operations = [
+  operation(
+    {
+      name: "get_pipeline",
+      cli: { words: ["pipeline", "get"] },
+      description:
+        "Read the selected preview service’s managed test history. Check the origin revision and preview readiness separately.",
+      // Selecting the private binding here also gates discovery at delivery.
+      allowed: (s) => !!s.actor.changeScope && read(s) && !!s.pipeline?.(),
+      readOnlyHint: true,
+    },
+    PipelineQuery,
+    ManagedTestHistory,
+    pipeline,
+  ),
   operation(
     {
       name: "get_project_config_schema",
@@ -238,7 +306,7 @@ export const operations = [
     },
     ConfigApplyInput,
     ProjectConfig,
-    (s, q) => s.config.apply(q),
+    (s, q) => s.config.apply(q, s.dispatchCurrent),
   ),
   operation(
     {
@@ -384,7 +452,8 @@ export const projectCall = Effect.fn("project.call")(function* (
     strict,
   ).pipe(Effect.mapError(() => reject(400)));
   const op = operations.find((o) => o.name === call.name);
-  if (!op) return yield* Effect.fail(reject(400));
+  if (!op || (op.name === "get_pipeline" && !session.pipeline))
+    return yield* Effect.fail(reject(400));
   return yield* op.run(
     session,
     call.arguments === undefined ? {} : call.arguments,

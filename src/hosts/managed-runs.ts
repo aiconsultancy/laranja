@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Scheduler, Schema } from "effect";
 
 import {
   CandidatePin,
@@ -352,6 +352,17 @@ function permission(existing: typeof Stored.Type): Check {
     : { action: "wait", run: existing.run };
 }
 
+function reportProof(
+  host: Host,
+  setup: typeof ManagedTestSetup.Type,
+  report: typeof ManagedReportPath.Type | null,
+  existing: typeof Stored.Type,
+) {
+  if (existing.result && report !== null)
+    return verifyOriginal(host, setup, report, existing);
+  return digestCount(existing) > 0 ? undefined : true;
+}
+
 function inspectReservation(
   host: Host,
   setup: typeof ManagedTestSetup.Type,
@@ -369,13 +380,11 @@ function inspectReservation(
       eligible(setup, check) !== true)
   )
     return null;
-  const needsReport = existing.result !== null && report !== null;
-  if (needsReport) {
-    const verified = verifyOriginal(host, setup, report, existing);
-    if (eligible(setup, check) !== true) return null;
-    if (verified === undefined) return "unverified";
-    if (!verified) return null;
-  } else if (digestCount(existing) > 0) return "unverified";
+  const verified = reportProof(host, setup, report, existing);
+  if (existing.result && report !== null && eligible(setup, check) !== true)
+    return null;
+  if (verified === undefined) return "unverified";
+  if (!verified) return null;
   return existing.result
     ? ({
         status: "reused",
@@ -680,6 +689,8 @@ const record = Effect.fnUntraced(function* (
 });
 
 type HistoryHost = Host & {
+  readonly canDiscloseAttempt?: Host["eligible"];
+  readonly canDiscloseTimeout?: Host["verifiedTimeout"];
   // Check access to this candidate and registration throughout the read.
   readonly authorizedHistory: (
     setup: typeof ManagedTestSetup.Type,
@@ -777,28 +788,76 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
       result: row?.result ?? null,
     }) === true;
   let attempt: Check | undefined;
-  const permitted = () =>
-    (!attempt || host.eligible(setup, attempt) === true) &&
-    host.authorizedHistory(setup, key) === true;
-  const result = yield* store(db, () => {
-    const row = read(db, key);
-    if (row) attempt = permission(row);
-    const snapshot = (entry: typeof Stored.Type | undefined) =>
-      entry && encode(entry);
+  let timeout: typeof ManagedRetry.Type | undefined;
+  // Grant callbacks only. The operator holds one policy snapshot through
+  // each synchronous sample, including the final key and session checks.
+  const origin = () => {
+    if (host.authorizedHistory(setup, key) !== true) return false;
+    if (!attempt) return true;
+    if (
+      timeout &&
+      host.canDiscloseTimeout &&
+      host.canDiscloseTimeout(setup, timeout) !== true
+    )
+      return false;
+    if (
+      host.canDiscloseAttempt &&
+      host.canDiscloseAttempt(setup, attempt) !== true
+    )
+      return false;
+    return host.authorizedHistory(setup, key) === true;
+  };
+  const sample = <A>(query: () => A) =>
+    Effect.interruptible(
+      Effect.try({
+        try: query,
+        catch: () => PlanError.make({ phase: "store" }),
+      }),
+    );
+  // Each private callback gets its own interruption boundary. Keep both
+  // queries and the proof between them in the same scheduler turn.
+  const allowed = Effect.gen(function* () {
+    if (!(yield* sample(origin))) return false;
+    const entry = attempt;
+    if (!entry) return true;
+    if (!(yield* sample(() => host.eligible(setup, entry) === true)))
+      return false;
+    return yield* sample(origin);
+  });
+  const lookup = Effect.gen(function* () {
+    yield* store(db, () => undefined);
+    if (!(yield* allowed)) return yield* denied();
+    return yield* sample(() => read(db, key));
+  });
+  const snapshot = (entry: typeof Stored.Type | undefined) =>
+    entry && encode(entry);
+  const checkRetry = Effect.fnUntraced(function* (
+    retry: typeof ManagedRetry.Type,
+  ) {
+    timeout = retry;
+    if (!(yield* allowed)) return false;
+    if (!(yield* sample(() => verifyRetryHistory(host, setup, retry))))
+      return false;
+    return yield* allowed;
+  });
+  const result = yield* Effect.gen(function* () {
+    const row = yield* lookup;
     const bytes = snapshot(row);
-    const checked = row
-      ? inspectReservation(host, setup, report, row, (selection, entry) =>
-          host.eligible(selection, entry),
-        )
-      : true;
-    if (!checked || host.authorizedHistory(setup, key) !== true) return null;
-    // Even an evidence error discloses a stored result. Require independent
-    // confirmation of the entire chain, including a missing row, first.
-    if (!confirm(row) || !permitted()) return null;
-    const latest = read(db, key);
-    if (!permitted()) return null;
+    let verified: boolean | undefined = true;
+    if (row) {
+      attempt = permission(row);
+      if (!(yield* allowed)) return null;
+      if (row.retry && !(yield* checkRetry(row.retry))) return null;
+      verified = yield* sample(() => reportProof(host, setup, report, row));
+      if (verified === false || !(yield* allowed)) return null;
+    }
+    // Even a missing or unverified row requires independent confirmation.
+    if (!(yield* sample(origin)) || !(yield* sample(() => confirm(row))))
+      return null;
+    const latest = yield* lookup;
+    if (!(yield* allowed)) return null;
     if (snapshot(row) !== bytes || snapshot(latest) !== bytes) return "changed";
-    if (checked === "unverified") return checked;
+    if (verified === undefined) return "unverified";
     return history(
       latest
         ? projectAttempt(pin, required, latest)
@@ -806,10 +865,12 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     );
   }).pipe(
     Effect.catch((failure) =>
-      Effect.try({ try: permitted, catch: denied }).pipe(
-        Effect.flatMap((allowed) => Effect.fail(allowed ? failure : denied())),
+      allowed.pipe(
+        Effect.mapError(denied),
+        Effect.flatMap((ok) => Effect.fail(ok ? failure : denied())),
       ),
     ),
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
   );
   if (!result) return yield* denied();
   if (result === "unverified") return yield* invalid();

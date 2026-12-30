@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Scheduler, Schema } from "effect";
 
 import { ChangeScope } from "../preview-plan/index.ts";
 import { Principal } from "../release/index.ts";
@@ -211,6 +211,7 @@ export function projectConfig(store: Store, actor: Actor) {
       prepare(input).pipe(Effect.map(({ plan }) => plan)),
     apply: Effect.fn("config.apply")(function* (
       input: typeof ConfigApplyInput.Type,
+      current?: () => boolean,
     ) {
       const { plan, key, etag } = yield* prepare(input);
       if (plan.apply.digest !== input.digest) return yield* conflict();
@@ -222,16 +223,34 @@ export function projectConfig(store: Store, actor: Actor) {
         guidance,
         warningHours,
       }).pipe(Effect.mapError(unavailable));
-      const saved = yield* Effect.tryPromise({
-        try: () =>
-          store.put(key, encoded, {
-            onlyIf:
-              etag === undefined
-                ? { etagDoesNotMatch: "*" }
-                : { etagMatches: etag },
-          }),
-        catch: unavailable,
+      const commit = Effect.gen(function* () {
+        const put = yield* Effect.try({
+          try: () => store.put.bind(store),
+          catch: unavailable,
+        });
+        // A live request can outlast the calling fiber. Observe interruption
+        // during the final session sample before dispatching the write.
+        if (
+          current &&
+          !(yield* Effect.interruptible(
+            Effect.try({ try: current, catch: unavailable }),
+          ))
+        )
+          return yield* Effect.fail(reject(403));
+        return yield* Effect.tryPromise({
+          try: () =>
+            put(key, encoded, {
+              onlyIf:
+                etag === undefined
+                  ? { etagDoesNotMatch: "*" }
+                  : { etagMatches: etag },
+            }),
+          catch: unavailable,
+        });
       });
+      const saved = yield* commit.pipe(
+        Effect.provideService(Scheduler.PreventSchedulerYield, true),
+      );
       if (!saved) return yield* conflict();
       return ProjectConfig.make({
         ...plan.current,

@@ -1,7 +1,14 @@
-import { Console, Effect, Schema } from "effect";
+import { Clock, Console, Duration, Effect, Scheduler, Schema } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
+import {
+  beforeDispatch,
+  releaseUnread,
+  PipelineRequest,
+  pipelineMarker,
+  PipelineHandoff,
+} from "./gateway-input.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
 import {
@@ -11,13 +18,19 @@ import {
 } from "./project-config-file.ts";
 import { ProjectConfig, ConfigPlan } from "./project-config.ts";
 import { operations, ProjectCall } from "./project-operations.ts";
+import { Origin } from "./release-origin.ts";
 
 type Operation = (typeof operations)[number];
 export function projectRecovery(
   name: string | undefined,
   phase: PlanError["phase"],
 ) {
-  if (phase !== "release" && phase !== "conflict") return;
+  if (
+    phase !== "release" &&
+    phase !== "conflict" &&
+    !(name === "pipeline" && phase === "access")
+  )
+    return;
   switch (name ?? "") {
     case "config":
       return "Cannot confirm the settings. Run laranja config get and check the project. For YAML, run laranja config export again. Review a fresh plan before applying.";
@@ -25,6 +38,8 @@ export function projectRecovery(
       return "Cannot confirm the measurement. Run laranja observation get and check the target before probing again.";
     case "outcome":
       return "Outcome evidence unconfirmed. Run laranja outcome get with the exact release pin and review the evidence before retrying.";
+    case "pipeline":
+      return "Cannot read test history. Use the in-process operator host. Check the signed session, selected preview and history permission before retrying.";
     case "environment":
       return "Release state unconfirmed. Run laranja environment get and check the operation history before retrying.";
     case "events":
@@ -89,14 +104,210 @@ const write = Effect.fn("cli.projectOutput")(function* (result: unknown) {
   return yield* Console.log(output);
 });
 
+export const PipelineDeadline = Schema.BigInt.check(
+  Schema.isGreaterThanBigInt(0n),
+).pipe(Schema.brand("PipelineDeadline"));
+
+type Operator = {
+  readonly pipeline: {
+    readonly deadline: typeof PipelineDeadline.Type;
+    readonly identity: () => {
+      readonly origin: string;
+      readonly assertion: string;
+      readonly signal?: AbortSignal;
+    };
+    readonly post: (request: Request) => Effect.Effect<Response>;
+  };
+};
+const readPipeline = Effect.fnUntraced(function* (
+  operator: Operator | undefined,
+  operation: Extract<Operation, { name: "get_pipeline" }>,
+  input: unknown,
+) {
+  // No HTTP configuration or credentials here. The operator owns the
+  // fixed local gateway, signed identity and fence for the entire call.
+  const denied = () => PlanError.make({ phase: "access" });
+  if (typeof operator?.pipeline?.post !== "function") return yield* denied();
+  const body = yield* Schema.encodeEffect(Schema.fromJsonString(ProjectCall))({
+    name: operation.name,
+    arguments: input,
+  }).pipe(Effect.mapError(invalid));
+  const clock = yield* Clock.Clock;
+  const deadline = operator.pipeline.deadline;
+  if (!Schema.is(PipelineDeadline)(deadline)) return yield* denied();
+  const started = yield* Effect.try({
+    try: () => clock.monotonicTimeNanosUnsafe(),
+    catch: denied,
+  });
+  if (typeof started !== "bigint") return yield* denied();
+  if (deadline <= started) return yield* denied();
+  let captured:
+    | { readonly response: Response; readonly current: () => boolean }
+    | undefined;
+  let dispatched = started;
+  const inTime = () => {
+    const now = clock.monotonicTimeNanosUnsafe();
+    if (typeof now !== "bigint" || now < dispatched || now >= deadline)
+      return false;
+    dispatched = now;
+    return true;
+  };
+  const reply = yield* Effect.suspend(() => {
+    if (!inTime()) return Effect.fail(denied());
+    // Start the timer before calling the operator. Construction is
+    // synchronous and cannot be interrupted. Check again before execution.
+    const expiry = Effect.suspend(() => {
+      // The timer fiber may start later than the initial admission check.
+      if (!inTime()) return Effect.fail(denied());
+      return clock.sleep(Duration.nanos(deadline - dispatched));
+    }).pipe(Effect.andThen(Effect.fail(denied())));
+    const request = Effect.acquireUseRelease(
+      Effect.suspend(() => {
+        if (!inTime()) return Effect.fail(denied());
+        const { origin, assertion, signal } = operator.pipeline.identity();
+        if (
+          !Schema.is(Origin)(origin) ||
+          typeof assertion !== "string" ||
+          !assertion ||
+          assertion.trim() !== assertion ||
+          signal?.aborted ||
+          !inTime()
+        )
+          return Effect.fail(denied());
+        // Keep the entire query in CLI-owned memory. An operator never
+        // supplies a streaming request or controls the operation body.
+        return Effect.succeed(
+          new PipelineRequest(origin + "/p/project", {
+            method: "POST",
+            body,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(new TextEncoder().encode(body).length),
+              "X-Laranja-Command": "1",
+              [pipelineMarker]: "1",
+              "Cf-Access-Jwt-Assertion": assertion,
+            },
+            ...(signal && { signal }),
+          }),
+        );
+      }),
+      (input) =>
+        Effect.suspend(() => {
+          if (!inTime()) return Effect.fail(denied());
+          const url = input.url;
+          const assertion = input.headers.get("Cf-Access-Jwt-Assertion");
+          if (
+            !assertion ||
+            input.method !== "POST" ||
+            url !== new URL(url).origin + "/p/project"
+          )
+            return Effect.fail(denied());
+          let accepted = false;
+          let refused = false;
+          const bound = (candidate: Request) => {
+            try {
+              refused ||=
+                !inTime() ||
+                candidate !== input ||
+                input.url !== url ||
+                input.headers.get(pipelineMarker) !== "1" ||
+                input.headers.get("Cf-Access-Jwt-Assertion") !== assertion ||
+                input.signal.aborted;
+            } catch {
+              refused = true;
+            }
+            return !refused;
+          };
+          if (!bound(input)) return Effect.fail(denied());
+          const post = operator.pipeline.post(input);
+          if (!bound(input)) return Effect.fail(denied());
+          // Only get_pipeline can dispatch here, so cancellation never interrupts a write.
+          // A child inherits services, but cannot take ownership of dispatch.
+          const local = Effect.withFiber((owner) =>
+            post.pipe(
+              Effect.provideService(PipelineHandoff, {
+                // A substituted request can tee the original body. Neither
+                // cancellation can settle until both readers are released.
+                release: (candidate) =>
+                  candidate === input
+                    ? releaseUnread(input)
+                    : Effect.all(
+                        [releaseUnread(input), releaseUnread(candidate)],
+                        { concurrency: 2, discard: true },
+                      ),
+                current: () => accepted && bound(input),
+                accept(candidate, caller) {
+                  refused ||= accepted || caller !== owner;
+                  accepted = true;
+                  return bound(candidate);
+                },
+                retain(candidate, response, current) {
+                  refused ||= !accepted || captured !== undefined;
+                  if (!bound(candidate)) return false;
+                  captured = {
+                    response,
+                    current: () => bound(candidate) && current(),
+                  };
+                  return true;
+                },
+              }),
+            ),
+          );
+          return beforeDispatch(input, local).pipe(Effect.mapError(denied));
+        }),
+      releaseUnread,
+    );
+    return Effect.raceFirst(expiry, request);
+  }).pipe(Effect.catchDefect(() => Effect.fail(denied())));
+  if (reply.status !== 200) return yield* denied();
+  if (!captured || captured.response !== reply) return yield* denied();
+  const { current } = captured;
+  const data: unknown = yield* Effect.tryPromise({
+    try: () => reply.json(),
+    catch: denied,
+  });
+  const history = yield* Schema.decodeUnknownEffect(operation.output)(
+    data,
+    strict,
+  ).pipe(Effect.mapError(denied));
+  const text = yield* Schema.encodeEffect(
+    Schema.fromJsonString(operation.output),
+  )(history).pipe(Effect.mapError(denied));
+  const logger = yield* Console.Console;
+  // Keep the final grant sample and the synchronous local write in one
+  // scheduler turn. A separate Effect instruction lets the runtime deliver
+  // an interruption requested by a getter or grant callback before output.
+  const failed = () => PlanError.make({ phase: "output" });
+  return yield* Effect.try({
+    try: () => logger.log.bind(logger),
+    catch: failed,
+  }).pipe(
+    Effect.flatMap((write) =>
+      Effect.try({ try: current, catch: denied }).pipe(
+        Effect.flatMap((allowed) =>
+          allowed
+            ? Effect.try({ try: () => write(text), catch: failed })
+            : Effect.fail(denied()),
+        ),
+      ),
+    ),
+    Effect.interruptible,
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
+  );
+});
+
 export const projectCommand = Effect.fn("cli.project")(function* (
   args: readonly string[],
+  operator?: Operator,
 ) {
   const get = invoke("get_project_config", ProjectConfig, {});
   if (args.length === 2 && args[0] === "config" && args[1] === "export")
     return yield* Console.log(yield* exportPreferences(yield* get));
   const { operation, input, probe, preferences } =
     yield* prepareProjectCommand(args);
+  if (operation.name === "get_pipeline") {
+    return yield* readPipeline(operator, operation, input);
+  }
   if (preferences) {
     const plan = yield* planPreferences(preferences, get, (edit) =>
       invoke("plan_project_config", ConfigPlan, edit),

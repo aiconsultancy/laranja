@@ -185,6 +185,71 @@ test.each([0, 1] as const)(
         });
       };
       expect((yield* Effect.flip(late(() => {}))).phase).toBe("grant");
+      let keyVisible = true;
+      const afterLoss: string[] = [];
+      const expired = yield* Effect.flip(
+        read({
+          authorizedHistory: () => keyVisible,
+          canDiscloseTimeout: () => {
+            keyVisible = false;
+            return true;
+          },
+          eligible: () => {
+            if (!keyVisible) afterLoss.push("attempt");
+            return true;
+          },
+          verifiedTimeout: () => {
+            afterLoss.push("timeout");
+            return true;
+          },
+        }),
+      );
+      expect(expired.phase).toBe("grant");
+      expect(keyVisible).toBe(false);
+      expect(afterLoss).toEqual([]);
+      let attemptVisible = true;
+      let samples = 0;
+      const lostAttempt = yield* Effect.flip(
+        read({
+          canDiscloseAttempt: () => attemptVisible,
+          canDiscloseTimeout: () => {
+            if (++samples === 2) attemptVisible = false;
+            return true;
+          },
+          eligible: () => {
+            if (!attemptVisible) afterLoss.push("attempt");
+            return true;
+          },
+          verifiedTimeout: () => {
+            afterLoss.push("timeout");
+            return true;
+          },
+        }),
+      );
+      expect(lostAttempt.phase).toBe("grant");
+      expect(attemptVisible).toBe(false);
+      expect(afterLoss).toEqual([]);
+      let timeoutVisible = true;
+      const withdrawn = yield* Effect.flip(
+        read({
+          canDiscloseTimeout: () => timeoutVisible,
+          verifiedJUnit: () => {
+            afterLoss.push("junit");
+            return true;
+          },
+          confirmedHistory: () => {
+            afterLoss.push("chain");
+            return true;
+          },
+          verifiedTimeout: (candidate, receipt) => {
+            timeoutVisible = false;
+            return reader.verifiedTimeout(candidate, receipt);
+          },
+        }),
+      );
+      expect(timeoutVisible).toBe(false);
+      expect(withdrawn.phase).toBe("grant");
+      expect(afterLoss).toEqual([]);
       const completed = yield* read({});
       const publicView =
         yield* Schema.encodeEffect(ManagedTestHistory)(completed);
