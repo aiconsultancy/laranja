@@ -2,7 +2,11 @@ import { Effect, Schema } from "effect";
 
 import { State } from "../release/index.ts";
 import { Policy } from "./access.ts";
-import { operatorGuard, type RecoveryWindow } from "./environment-clock.ts";
+import {
+  guardReadExit,
+  operatorGuard,
+  type RecoveryWindow,
+} from "./environment-clock.ts";
 import {
   EnvironmentInput,
   type EnvironmentSession,
@@ -62,36 +66,31 @@ export function guardRecovery<E>(
   const { close } = window;
   // Abort must interrupt stalled authorization and input as well as a
   // namespace read. Join the interrupted work before returning a refusal.
-  return Effect.acquireUseRelease(
-    Effect.sync(() => window.observeAbort(signal)),
-    () =>
-      Effect.raceFirst(
-        // A listener installed by the caller can stop propagation on the
-        // source, but cannot suppress the private dependent signal.
-        recoveryDisconnect(AbortSignal.any([signal]), close),
-        Effect.suspend((): Effect.Effect<Response, E | Response> =>
-          !signal.aborted && window.active()
-            ? work
-            : Effect.fail(unavailable()),
-        ).pipe(
-          Effect.flatMap((response) =>
-            response.status === 200 || response.status === 202
-              ? Effect.succeed(response)
-              : Effect.fail(response),
-          ),
-          // The deadline or disconnect can interrupt a masked signing-key
-          // lookup. Cancel any untouched input in parallel with that join.
-          operatorGuard(close, Effect.never, releaseRecoveryInput(request)),
-          window.timeout(close),
-        ),
+  return Effect.raceFirst(
+    // A listener installed by the caller can stop propagation on the
+    // source, but cannot suppress the private dependent signal.
+    recoveryDisconnect(AbortSignal.any([signal]), close),
+    Effect.suspend((): Effect.Effect<Response, E | Response> =>
+      !signal.aborted && window.active() ? work : Effect.fail(unavailable()),
+    ).pipe(
+      Effect.flatMap((response) =>
+        response.status === 200 || response.status === 202
+          ? Effect.succeed(response)
+          : Effect.fail(response),
       ),
-    (finish, exit) =>
-      Effect.suspend(() => {
-        const admitted = finish(() => exit._tag === "Success");
-        return exit._tag === "Failure" || admitted
-          ? Effect.void
-          : Effect.fail(unavailable());
-      }),
+      // The deadline or disconnect can interrupt a masked signing-key
+      // lookup. Cancel any untouched input in parallel with that join.
+      operatorGuard(close, Effect.never, releaseRecoveryInput(request)),
+    ),
+  ).pipe(
+    window.timeout(close, () => {
+      const finish = window.observeAbort(signal);
+      return (success) => {
+        const admitted = finish(() => success);
+        return success && !admitted ? unavailable() : undefined;
+      };
+    }),
+    guardReadExit(close),
   );
 }
 

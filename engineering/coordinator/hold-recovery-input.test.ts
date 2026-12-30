@@ -577,6 +577,97 @@ test.each(["interrupt", "standalone abort", "guarded abort"])(
   },
 );
 
+test("a pending interruption under the caller mask still cancels unread signed input", () =>
+  Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    let cancelled = false;
+    const input = new Request(url, {
+      method: "POST",
+      body: new ReadableStream<Uint8Array>(
+        {
+          cancel() {
+            cancelled = !window.active();
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+    });
+    const signed = coordinatorRequest(Effect.die("unexpected lookup"));
+    const task = yield* Effect.gen(function* () {
+      const adapter = yield* Effect.fiber;
+      adapter.interruptUnsafe();
+      return yield* signed(scope, input, { ...window, current: () => true });
+    }).pipe(Effect.uninterruptible, Effect.forkChild);
+    const result = yield* Fiber.await(task);
+    expect(
+      result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
+    ).toBe(true);
+    expect(cancelled).toBe(true);
+  }).pipe(Effect.runPromise));
+
+test.each(["interrupt", "masked interrupt", "authority defect"])(
+  "the signed adapter closes on a final admission %s",
+  (fault) =>
+    Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const input = new Request(url, { method: "POST", body: "{}" });
+      const signed = coordinatorRequest(
+        Effect.succeed(() =>
+          Promise.resolve(
+            new WorkerdResponse("{}", {
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            }),
+          ),
+        ),
+      );
+      let final = false;
+      let checked = false;
+      const task = yield* Effect.gen(function* () {
+        const adapter = yield* Effect.fiber;
+        const read = signed(scope, input, {
+          ...window,
+          observeAbort(source) {
+            const finish = window.observeAbort(source);
+            return (check) => {
+              final = true;
+              return finish(check);
+            };
+          },
+          current() {
+            if (final) {
+              checked = true;
+              if (fault === "authority defect")
+                throw new Error("private diagnostic");
+              adapter.interruptUnsafe();
+            }
+            return true;
+          },
+        });
+        return yield* fault === "masked interrupt"
+          ? Effect.uninterruptible(read)
+          : read;
+      }).pipe(Effect.forkChild);
+      const result = yield* Fiber.await(task);
+      expect(checked).toBe(true);
+      expect(input.signal.aborted).toBe(false);
+      if (fault === "authority defect")
+        expect(result._tag === "Failure" && Cause.squash(result.cause)).toEqual(
+          CoordinatorRuntimeError.make({
+            phase: "request",
+            cause: "Recovery transport unavailable",
+          }),
+        );
+      else
+        expect(
+          result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
+        ).toBe(true);
+      expect(window.active()).toBe(false);
+    }).pipe(Effect.runPromise),
+);
+
 test.each([
   "control",
   "standalone abort",

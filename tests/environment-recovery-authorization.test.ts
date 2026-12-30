@@ -29,7 +29,7 @@ test("a second admission retains observation of a shared signal", () => {
 });
 
 test.each(["closed", "aborted", "refused"])(
-  "final observation cannot admit a %s request",
+  "final observation refuses a request (%s)",
   (fault) => {
     const caller = new AbortController();
     return Effect.gen(function* () {
@@ -41,6 +41,97 @@ test.each(["closed", "aborted", "refused"])(
       expect(window.active()).toBe(false);
     }).pipe(Effect.runPromise);
   },
+);
+
+test("recursive finish cannot drop observation from the original decision", () => {
+  const caller = new AbortController();
+  return Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const finish = window.observeAbort(caller.signal);
+    let sibling = false;
+    let nested = false;
+    const admitted = finish(() => {
+      nested = finish(() => true);
+      caller.abort();
+      sibling = window.active();
+      return true;
+    });
+    expect(nested).toBe(false);
+    expect(sibling).toBe(false);
+    expect(admitted).toBe(false);
+    expect(window.active()).toBe(false);
+  }).pipe(Effect.runPromise);
+});
+
+test.each([9_999_999_999n, 10_000_000_000n])(
+  "the gateway deadline includes the final observation at %s ns",
+  (elapsed) =>
+    Effect.gen(function* () {
+      const wall = yield* Clock.currentTimeMillis;
+      let tick = 0n;
+      const window = heldWindow({
+        currentTimeMillisUnsafe: () => wall,
+        monotonicTimeNanosUnsafe: () => tick,
+      });
+      let sibling = false;
+      let checked = false;
+      const result = yield* guardRecovery(
+        new Request("https://example.org/p/mcp"),
+        {
+          ...window,
+          observeAbort(source) {
+            const finish = window.observeAbort(source);
+            return (check) => {
+              checked = true;
+              tick = elapsed;
+              sibling = window.active();
+              return finish(check);
+            };
+          },
+        },
+        Effect.succeed(Response.json({})),
+      ).pipe(Effect.result);
+      const timely = elapsed < 10_000_000_000n;
+      expect(checked).toBe(true);
+      expect(sibling).toBe(timely);
+      expect(result._tag === "Success").toBe(timely);
+      expect(window.active()).toBe(timely);
+    }).pipe(Effect.runPromise),
+);
+
+test.each([true, false])(
+  "interruption during gateway admission closes the window (masked %s)",
+  (masked) =>
+    Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      let checked = false;
+      const task = yield* Effect.gen(function* () {
+        const reader = yield* Effect.fiber;
+        const run = guardRecovery(
+          new Request("https://example.org/p/mcp"),
+          {
+            ...window,
+            observeAbort(source) {
+              const finish = window.observeAbort(source);
+              return (check) =>
+                finish(() => {
+                  checked = true;
+                  reader.interruptUnsafe();
+                  return check();
+                });
+            },
+          },
+          Effect.succeed(Response.json({})),
+        );
+        return yield* masked ? Effect.uninterruptible(run) : run;
+      }).pipe(Effect.forkChild);
+      const result = yield* Fiber.await(task);
+      expect(checked).toBe(true);
+      expect(
+        result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
+      ).toBe(true);
+      expect(window.active()).toBe(false);
+    }).pipe(Effect.runPromise),
 );
 
 test("gateway delivery keeps a sibling blocked during final abort observation", () => {

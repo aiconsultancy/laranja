@@ -19,6 +19,7 @@ import {
   heldBytes,
 } from "../../src/hosts/environment-binding.ts";
 import {
+  guardReadExit,
   operatorGuard,
   type RecoveryWindow,
 } from "../../src/hosts/environment-clock.ts";
@@ -276,11 +277,9 @@ const statusRequest = Effect.fnUntraced(function* (
       });
     },
   ).pipe(
+    guardReadExit(guard.close),
     Effect.catchIf((failure) => failure instanceof Response, Effect.succeed),
-    Effect.catchDefect(() => {
-      guard.close();
-      return Effect.fail(refusal());
-    }),
+    Effect.catchDefect(() => Effect.fail(refusal())),
   );
 });
 

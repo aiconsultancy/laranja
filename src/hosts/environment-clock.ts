@@ -80,6 +80,9 @@ export function operatorWindow(
 export const recoveryWindowMs = 30_000;
 
 type Pending = { readonly start: bigint };
+// A request can own an additional synchronous admission check. Acquire it
+// with the deadline and decide before removing that deadline.
+type Admission<E> = () => (success: boolean) => E | undefined;
 const onTime = ({ start }: Pending, tick: bigint) =>
   tick >= start && tick - start < 10_000_000_000n;
 
@@ -130,8 +133,10 @@ export function recoveryWindow(
       signals.add(entry);
       // Keep the source registered while the last authority and clock
       // checks run. A synchronous disconnect can attempt sibling delivery.
+      let used = false;
       return (check: () => boolean) => {
-        if (!signals.has(entry)) return false;
+        if (used) return false;
+        used = true;
         let admitted = false;
         try {
           admitted = check() && active();
@@ -142,8 +147,8 @@ export function recoveryWindow(
         }
       };
     },
-    timeout: (refuse: () => void) =>
-      operatorTimeout(sample, refuse, pending, active),
+    timeout: <E = never>(refuse: () => void, begin?: Admission<E>) =>
+      operatorTimeout(sample, refuse, pending, active, begin),
     active,
     close: () => {
       closed = true;
@@ -174,6 +179,17 @@ export function refuseOperator(host: {
 }) {
   return host.window.notify(() => host.refuse());
 }
+
+// A caller can mask interruption through cleanup. Check for pending
+// interruption after release, never before taking ownership of unread
+// input. A failed exit must revoke siblings even after the watcher joins.
+export const guardReadExit =
+  (close: () => void) =>
+  <A, E, R>(read: Effect.Effect<A, E, R>) =>
+    read.pipe(
+      Effect.tap(Effect.interruptible(Effect.void)),
+      Effect.onError(() => Effect.sync(close)),
+    );
 
 // Keep a separate observer alive through uninterruptible cleanup. On
 // cancellation it can refuse immediately while raceFirst still joins work.
@@ -253,11 +269,12 @@ export const operatorScope =
 // and its join. A delayed timer must not leave the window open on either
 // side of a blocking finalizer.
 const operatorTimeout =
-  (
+  <Failure>(
     sample: ReturnType<typeof clockSamples>,
     refuse: () => void,
     pending: Set<Pending>,
     active: () => boolean,
+    begin?: Admission<Failure>,
   ) =>
   <A, E, R>(work: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
@@ -267,7 +284,7 @@ const operatorTimeout =
           refuse();
           return Effect.fail(new Cause.TimeoutError());
         }
-        const stage = { start: reading.before };
+        const stage = { start: reading.before, finish: begin?.() };
         pending.add(stage);
         return Effect.succeed(stage);
       }),
@@ -293,8 +310,13 @@ const operatorTimeout =
           Effect.tap(check),
         );
       },
-      (stage) =>
-        Effect.sync(() => {
-          pending.delete(stage);
+      (stage, exit) =>
+        Effect.suspend(() => {
+          try {
+            const failure = stage.finish?.(exit._tag === "Success");
+            return failure === undefined ? Effect.void : Effect.fail(failure);
+          } finally {
+            pending.delete(stage);
+          }
         }),
     );
