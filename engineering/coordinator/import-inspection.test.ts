@@ -4,6 +4,8 @@ import { Clock, Effect } from "effect";
 
 import {
   covered,
+  decodeRecord,
+  signedImports,
   activate,
   restorePaused,
   drill,
@@ -102,6 +104,14 @@ test(
         expect((yield* read).status).toBe(409);
         yield* install({ ...window, order: other });
         expect((yield* site.readImport(service, other)).status).toBe(403);
+        yield* site.configure(site.staffed);
+        const newline = yield* site.stageOrder(site.importOrder, site.earlier, {
+          approval: parties,
+          suffix: "\n",
+        });
+        expect((yield* site.readImport(human, newline)).status).toBe(409);
+        yield* install({ ...window, order: newline });
+        expect((yield* site.readImport(service, newline)).status).toBe(409);
         yield* site.configure(site.staffed);
         const signed = yield* site.stage(site.importOrder);
         expect((yield* site.approve(signed, parties.approver)).status).toBe(
@@ -520,6 +530,74 @@ test(
         expect(
           (yield* site.snapshot).storage["migration:current-import"],
         ).toEqual(damaged);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "tied Imports must agree with the policy that admitted Pause",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const earlier = yield* site.importPilot;
+        yield* site.configure(site.staffed);
+        const bucket = yield* host.bucket;
+        const { version } = yield* Effect.promise(() =>
+          bucket.put("release", site.bytes),
+        );
+        const latest = yield* site.run(
+          site.importOrder,
+          site.imported,
+          covered,
+        );
+        const paused = yield* site.run(pause, site.paused);
+        yield* site.pinReceipt(pause);
+        yield* site.configure(site.staffed);
+        const { storage } = yield* site.snapshot;
+        const execution = (pin: string) =>
+          decodeRecord(storage["handover:execution:" + pin]);
+        const { approvedAt } = yield* execution(paused);
+        const first = { ...(yield* execution(earlier)), approvedAt };
+        const second = { ...(yield* execution(latest)), approvedAt };
+        const tied = {
+          ...storage,
+          ["handover:execution:" + earlier]: first,
+          ["handover:approval:" + earlier]: first,
+          ["handover:execution:" + latest]: second,
+          ["handover:approval:" + latest]: second,
+          "migration:current-import": {
+            execution: second,
+            rawOrder: latest,
+            version,
+          },
+        };
+        yield* site.loadSnapshot(tied);
+        expect((yield* site.readReceipt(human, paused)).status).toBe(200);
+        // Both the index and pin now claim the first policy was last.
+        // The second policy could not also have admitted Pause afterwards.
+        yield* site.loadSnapshot({
+          ...tied,
+          "migration:executed-imports": signedImports(earlier, latest),
+          "migration:current-import": {
+            execution: first,
+            rawOrder: earlier,
+            version,
+          },
+        });
+        const partial = yield* site.readReceipt(human, paused);
+        expect(partial.status).toBe(409);
+        expect(
+          yield* Effect.promise<unknown>(() => partial.json()),
+        ).toMatchObject({ importExecution: "unverified" });
+        const next = yield* site.stage(activate);
+        expect((yield* site.approve(next)).status).toBe(200);
+        expect((yield* site.submit(human, next)).status).toBe(409);
+        yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
       }),
     ),
   30000,

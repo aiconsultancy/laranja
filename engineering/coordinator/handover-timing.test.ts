@@ -78,6 +78,7 @@ test(
           gate[key] = timed;
           gate["handover:approval:" + approval.digest] = timed;
         }
+        expect(gate["migration:current-import"]).toBeDefined();
         const imports = decisions.filter(
           (item) => item.order.instruction._tag === "Import",
         );

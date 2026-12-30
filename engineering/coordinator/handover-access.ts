@@ -71,7 +71,10 @@ export const checkedOrder = Effect.fnUntraced(function* (
     return yield* Effect.fail(conflict());
   // An inspection copy must have been eligible for the original approval.
   // Import status still accepts orders from before approvals existed.
-  if (party === "reader" && record.text !== (yield* canonical(record.text)))
+  if (
+    (party === "reader" || (party === "inspector" && approval)) &&
+    record.text !== (yield* canonical(record.text))
+  )
     return yield* Effect.fail(conflict());
   const recheck = Effect.gen(function* () {
     if ((yield* read).version !== record.version)

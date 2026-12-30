@@ -642,6 +642,16 @@ test(
           earlier(site.first.generation - 1, site.earlier.plan.release),
           200,
         );
+        const reversed = yield* read(
+          {
+            ...earlier(site.first.generation - 1, site.earlier.plan.release),
+            "migration:executed-imports": signedImports(displaced, imported),
+          },
+          409,
+        );
+        expect(
+          yield* Effect.promise<unknown>(() => reversed.json()),
+        ).toMatchObject({ importExecution: "unverified" });
         yield* refused(
           earlier(site.first.generation - 1, site.applied.plan.release),
         );

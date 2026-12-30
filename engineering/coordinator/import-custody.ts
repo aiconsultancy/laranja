@@ -124,9 +124,23 @@ export function signedStaging(
   return (
     !!history &&
     !history.transitions.size &&
-    corroborates(kv, source, order, digest, policy, now, history.imports)
+    corroborates(kv, source, order, digest, policy, {
+      imports: history.imports,
+      timeline: {
+        prefix: [],
+        windows: [],
+        suffix: [policyUse(policy.authority, now)],
+      },
+      transitions: [],
+    })
   );
 }
+
+type StagingHistory = {
+  imports: readonly Decision[];
+  timeline: Parameters<typeof orderedPolicies>[0];
+  transitions: readonly Decision[];
+};
 
 function corroborates(
   kv: InspectionStore,
@@ -134,8 +148,7 @@ function corroborates(
   order: typeof Order.Type,
   digest: typeof OrderDigest.Type,
   policy: InspectionPolicy,
-  now: number,
-  imports: readonly Decision[],
+  { imports, timeline, transitions }: StagingHistory,
 ) {
   const latest = imports.find(({ approval }) => approval.digest === digest);
   const legacy = legacySource(kv);
@@ -150,12 +163,11 @@ function corroborates(
       // Require a feasible execution of the indexed order after all
       // earlier stagings, including ties within one generation.
       {
-        prefix: [decisionUse(latest)],
-        windows: [],
-        suffix: [policyUse(policy.authority, now)],
+        ...timeline,
+        prefix: [decisionUse(latest), ...timeline.prefix],
       },
       imports,
-      [],
+      transitions,
       policy,
     )
   )
@@ -177,21 +189,20 @@ export function intactStaging(
   source: typeof Source.Type | undefined,
   policy: PolicySnapshot,
   now: number,
-  imports?: readonly Decision[],
+  history?: StagingHistory,
 ) {
   const raw = kv.get(stagingKey);
   if (raw === undefined) return true;
   const saved = Option.getOrUndefined(decodeCurrent(raw));
   if (!source || !saved) return false;
-  return imports
+  return history
     ? corroborates(
         kv,
         source,
         saved.execution.order,
         saved.rawOrder,
         policy,
-        now,
-        imports,
+        history,
       )
     : signedStaging(
         kv,

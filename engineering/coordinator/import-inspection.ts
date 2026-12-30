@@ -5,7 +5,7 @@ import { Policy, Principal } from "../../src/hosts/access.ts";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { pinnedControl, deny } from "./authority.ts";
 import { Scope } from "./environment.ts";
-import { checkedOrder } from "./handover-access.ts";
+import { canonical, checkedOrder } from "./handover-access.ts";
 import { OrderDigest } from "./handover-order.ts";
 import { Order } from "./handover-records.ts";
 import { authenticatedActor } from "./identity.ts";
@@ -102,6 +102,8 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   )
     return yield* Effect.fail(deny(409));
   const order = yield* orderFrom(record.text).pipe(Effect.mapError(refused));
+  if (order.approval && record.text !== (yield* canonical(record.text)))
+    return yield* Effect.fail(deny(409));
   if (
     (!order.approval && !order.operator.startsWith("user:")) ||
     order.instruction._tag !== "Import" ||

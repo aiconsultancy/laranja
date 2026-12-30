@@ -534,9 +534,7 @@ function canAdvance(
   if (
     !saved ||
     !next ||
-    (!(fenced && pause) &&
-      (!matchesImports(kv, saved.imports) ||
-        !intactStaging(kv, source, session, now, saved.imports)))
+    (!(fenced && pause) && !matchesImports(kv, saved.imports))
   )
     return false;
   const gates: Decision[] = [];
@@ -563,15 +561,19 @@ function canAdvance(
     gates.push(...audit.gates);
   }
   gates.push(next);
-  return orderedPolicies(
-    {
-      prefix: gates.map(decisionUse),
-      windows: [],
-      suffix: [policyUse(session.authority, now)],
-    },
-    saved.imports,
-    gates,
-    session,
+  const timeline = {
+    prefix: gates.map(decisionUse),
+    windows: [],
+    suffix: [policyUse(session.authority, now)],
+  };
+  return (
+    orderedPolicies(timeline, saved.imports, gates, session) &&
+    ((fenced && pause) ||
+      intactStaging(kv, source, session, now, {
+        imports: saved.imports,
+        timeline,
+        transitions: gates,
+      }))
   );
 }
 
@@ -663,14 +665,9 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     ...decisions.map(decisionUse),
     policyUse(checked.session.authority, now),
   ];
-  if (
-    !orderedPolicies(
-      { prefix, windows: times.windows, suffix },
-      imports,
-      [...gates, ...decisions],
-      checked.session,
-    )
-  )
+  const timeline = { prefix, windows: times.windows, suffix };
+  const steps = [...gates, ...decisions];
+  if (!orderedPolicies(timeline, imports, steps, checked.session))
     return conflict();
   const superseded = result?._tag === "Superseded";
   const reopening =
@@ -683,7 +680,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   // the retained executions proves the signed history is incomplete.
   const unverified =
     imports.length === 0 ||
-    !intactStaging(kv, source, checked.session, now, imports) ||
+    !intactStaging(kv, source, checked.session, now, {
+      imports,
+      timeline,
+      transitions: steps,
+    }) ||
     (kv.get(importIndexKey) !== undefined && !matchesImports(kv, imports));
   return Response.json(
     {
