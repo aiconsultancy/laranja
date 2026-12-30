@@ -1,6 +1,6 @@
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { changeAuthority, Policy, Principal } from "../src/hosts/access.ts";
+import { Policy } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
   coordinateSettingsChange,
@@ -32,6 +32,14 @@ import {
   SourceAlias,
 } from "../src/preview-plan/index.ts";
 import {
+  access,
+  patchParticipants,
+  recoveryPolicy,
+  request,
+  samePolicy,
+  signed,
+} from "./git-settings-actors.ts";
+import {
   type Scenario,
   type GitTree,
   candidateRef,
@@ -42,9 +50,9 @@ import {
   onlySettings,
 } from "./git-settings-tree.ts";
 import { candidate } from "./hosted-client-fixture.ts";
-import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
+import { authorize, fixture, owner, sign } from "./site-fixture.ts";
 
-const scope = { organizationId: "studio", projectId: "shop" };
+const scope = access.changeScope;
 const source = {
   scope,
   provider: "github",
@@ -52,24 +60,6 @@ const source = {
   repositoryId: "1234",
   ref: "refs/heads/main",
 };
-const access = {
-  ...policy,
-  changeScope: scope,
-  members: [
-    ...policy.members,
-    { principal: "user:reviewer", team: "ops" },
-    { principal: "user:reporter", team: "ops" },
-  ],
-};
-const recoveryPolicy = {
-  ...access,
-  members: [
-    ...access.members,
-    { principal: "user:new-owner", team: "ops" },
-    { principal: "user:new-reviewer", team: "ops" },
-  ],
-};
-
 const base = "a".repeat(40);
 const head = "b".repeat(40);
 const prior = {
@@ -103,12 +93,7 @@ const initialized = {
   acceptedHead: head,
   settled: [head],
 };
-const request = (jwt = owner) =>
-  new Request("https://example.com", {
-    headers: { "Cf-Access-Jwt-Assertion": jwt },
-  });
 const strict = { onExcessProperty: "error" } as const;
-const samePolicy = Schema.toEquivalence(Policy);
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 const sameReview = Schema.toEquivalence(Comparison);
@@ -162,27 +147,6 @@ expected: 0
 guidance: "Check navigation."
 warningHours: 4`;
 
-// A standalone coordinator uses a fixed policy. Project actors always
-// compare against the independent operator record after sampling the clock.
-const readPolicy = Schema.decodeUnknownOption(Policy);
-const signed = Effect.fnUntraced(function* (
-  jwt: string,
-  policy: typeof Policy.Encoded = access,
-  live: () => typeof Policy.Encoded | undefined = () => policy,
-) {
-  const expected = yield* Schema.decodeEffect(Policy)(policy);
-  const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
-    expected,
-  );
-  const actor = yield* authorize(raw, request(jwt));
-  return {
-    ...actor,
-    confirmPolicy: () => {
-      const current = readPolicy(live());
-      return Option.isSome(current) && samePolicy(expected, current.value);
-    },
-  };
-});
 type Fixture = Omit<
   typeof state,
   "accepted" | "acceptedHead" | "rejected" | "settled" | "policy"
@@ -245,9 +209,6 @@ const reserve = Effect.fnUntraced(function* (
     key: scopeKey,
     owner: "git",
   });
-  const reservation = storage.reserveKey(scopeKey, marker);
-  if (!reservation) return yield* PlanError.make({ phase: "conflict" });
-  const projected = () => values.get(scopeKey) === marker;
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
@@ -255,6 +216,13 @@ const reserve = Effect.fnUntraced(function* (
     policy: originPolicy,
     locked: structuredClone(current.locked),
   };
+  const reservation = storage.reserveKey(
+    scopeKey,
+    marker,
+    () => operator.policy,
+  );
+  if (!reservation) return yield* PlanError.make({ phase: "conflict" });
+  const projected = () => values.get(scopeKey) === marker;
   const ledger: {
     snapshot: unknown;
     archived: ReturnType<Archive>;
@@ -480,11 +448,9 @@ const submitPatch = Effect.fnUntraced(function* (
   const prior = project.ledger;
   const reader = projectReader(project);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
-  const substitute = Principal.make("user:new-owner");
-  const replacement = changeAuthority(
-    originPolicy,
-    substitute,
-  ).canApproveChange(substitute);
+  const participants = patchParticipants(originPolicy);
+  if (!participants) return yield* PlanError.make({ phase: "access" });
+  const { authorName, reviewerName, separateReporter } = participants;
   // Failed attempts can leave a journal behind without advancing Git.
   const attempt = target(current, ++project.attempts);
   const id = attempt.changeId;
@@ -492,14 +458,11 @@ const submitPatch = Effect.fnUntraced(function* (
     scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
   const changeId = scenario === "reuse-change" ? "settings" : id;
   const git = gitMove(current, revision, text, scenario, prior.tree);
-  const authorToken = replacement
-    ? yield* Effect.promise(() => sign("new-owner"))
-    : owner;
+  const authorToken =
+    authorName === "owner"
+      ? owner
+      : yield* Effect.promise(() => sign(authorName));
   const author = yield* project.signed(authorToken);
-  const reviewerName = ["new-reviewer", "reviewer", "reporter"].find((name) =>
-    author.canApproveChange(Principal.make("user:" + name)),
-  );
-  if (!reviewerName) return yield* PlanError.make({ phase: "access" });
   const token = yield* Effect.promise(() => sign(reviewerName));
   const reviewer = yield* project.signed(token);
   const intake = yield* proposeSettings(reader, request(authorToken), text);
@@ -563,10 +526,9 @@ const submitPatch = Effect.fnUntraced(function* (
   const primary = candidateRef(sync, 0);
   const alternative = candidateRef(sync, 1);
   // The source operator can report a patch proposed by another Admin.
-  const reporter =
-    !replacement && author.canApproveChange(Principal.make("user:reporter"))
-      ? yield* project.signed(yield* Effect.promise(() => sign("reporter")))
-      : author;
+  const reporter = separateReporter
+    ? yield* project.signed(yield* Effect.promise(() => sign("reporter")))
+    : author;
   if (!owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
   const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
@@ -814,7 +776,7 @@ const submitPatch = Effect.fnUntraced(function* (
   };
   const refresh = Effect.fnUntraced(function* (
     policy: typeof Policy.Encoded,
-    jwt: string = owner,
+    jwt: string = authorToken,
   ) {
     const prior = project.ledger;
     const live = project.operator.policy;

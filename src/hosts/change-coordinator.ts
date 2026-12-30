@@ -13,7 +13,7 @@ import {
   ReleaseError,
   sameReceipt,
 } from "../release/index.ts";
-import type { changeAuthority, verifier } from "./access.ts";
+import type { changeAuthority, Policy, verifier } from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
@@ -32,9 +32,22 @@ import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
-// Only the trusted settings host can compare the policy used to authenticate
-// this actor with the operator's live policy, synchronously at dispatch.
-type SettingsFence = { readonly confirmPolicy: () => boolean };
+// Return the authenticated policy only after synchronously checking the
+// operator's current policy and project reservation at dispatch.
+type SettingsFence = {
+  readonly confirmPolicy: () => typeof Policy.Type | undefined;
+};
+// A settings store independently checks the condition at commit. This
+// private, in-memory input never belongs in the journal or a provider call.
+export interface SettingsStore extends Store {
+  put(
+    key: string,
+    value: string,
+    options: Parameters<Store["put"]>[2] & {
+      readonly settingsPolicy?: typeof Policy.Type;
+    },
+  ): ReturnType<Store["put"]>;
+}
 type ChangeAuthority = ReturnType<typeof changeAuthority>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
@@ -598,7 +611,7 @@ function matchesExpected(input: Request, state: Journal | null) {
 // This is the single Change writer. One R2 object and one conditional write
 // linearise source refreshes, decisions and verification. Never touch release state.
 const coordinate = Effect.fn("change.coordinate")(function* (
-  store: Store,
+  store: SettingsStore,
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
@@ -639,7 +652,7 @@ const coordinate = Effect.fn("change.coordinate")(function* (
   return yield* commit(yield* decide(input, state, bytes, actor));
 });
 const persist = Effect.fn("change.persist")(function* (
-  store: Store,
+  store: SettingsStore,
   target: {
     readonly key: string;
     readonly etag: string | undefined;
@@ -665,13 +678,13 @@ const persist = Effect.fn("change.persist")(function* (
   const denied = Symbol();
   const saved = yield* Effect.tryPromise({
     try: () => {
-      if (
-        clock &&
-        (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
-          target.settings?.confirmPolicy() !== true)
-      )
-        throw denied;
+      const settingsPolicy =
+        clock && actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
+          ? target.settings?.confirmPolicy()
+          : undefined;
+      if (clock && !settingsPolicy) throw denied;
       return store.put(key, encoded, {
+        ...(settingsPolicy && { settingsPolicy }),
         onlyIf:
           etag !== undefined
             ? { etagMatches: etag }
@@ -693,7 +706,7 @@ export const coordinateChange = (
 ) => coordinate(store, actor, input, validate);
 
 export const coordinateSettingsChange = (
-  store: Store,
+  store: SettingsStore,
   actor: Actor & SettingsFence,
   input: Request,
 ) =>

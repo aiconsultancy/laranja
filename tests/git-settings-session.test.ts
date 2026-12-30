@@ -611,3 +611,65 @@ test("a lost marker at the session sample blocks only the settings journal", () 
       true,
     );
   }).pipe(Effect.runPromise));
+
+test("revocation after dispatch prevents the storage commit and custody advance", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const before = project.history();
+    const { env, values } = project.storage;
+    const store = env.STORE;
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const put = store.put.bind(store);
+    store.put = (...args) => {
+      if (!("etagMatches" in args[2].onlyIf)) return put(...args);
+      entered.resolve();
+      return resume.promise.then(() => put(...args));
+    };
+    const worker = yield* project
+      .next(yaml)
+      .pipe(Effect.result, Effect.forkChild);
+    yield* Effect.promise(() => entered.promise);
+    const previous = new Map(values);
+    yield* project.setPolicy({
+      ...access,
+      members: access.members.filter((m) => m.principal !== "user:reviewer"),
+    });
+    resume.resolve();
+    expect(yield* Fiber.join(worker)).toMatchObject({
+      _tag: "Failure",
+      failure: { status: 409 },
+    });
+    expect(values).toEqual(previous);
+    expect(project.history()).toEqual(before);
+    yield* project.setPolicy(access);
+    const child = yield* project.next(yaml);
+    const accepted = yield* verifySettingsAcceptance(child.writer(), request());
+    expect(accepted.head).toBe(child.incoming.head);
+  }).pipe(Effect.runPromise));
+
+test("an eligible pair can recover after a single admin lacked a second reviewer", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const previous = new Map(project.storage.values);
+    const members = access.members.filter((m) => m.team !== "ops");
+    members.push({ principal: "user:reader", team: "ops" });
+    yield* project.setPolicy({ ...access, members });
+    expect(yield* Effect.flip(project.next(yaml))).toMatchObject({
+      phase: "access",
+    });
+    expect(project.storage.values).toEqual(previous);
+    yield* project.setPolicy({
+      ...access,
+      members: [...members, { principal: "user:reporter", team: "ops" }],
+    });
+    const child = yield* project.next(yaml);
+    const accepted = yield* verifySettingsAcceptance(
+      child.writer(),
+      request(child.authorToken),
+    );
+    expect(accepted.proposal.author).toBe(Principal.make("user:reporter"));
+    expect(accepted.review.candidates[0].approval?.by).toBe(
+      Principal.make("user:reader"),
+    );
+  }).pipe(Effect.runPromise));

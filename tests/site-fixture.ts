@@ -11,7 +11,8 @@ import {
 
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
-import { gateway, type Store } from "../src/hosts/gateway.ts";
+import type { SettingsStore } from "../src/hosts/change-coordinator.ts";
+import { gateway } from "../src/hosts/gateway.ts";
 import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Ticket,
@@ -68,6 +69,10 @@ export const authorize = verifier(keyOptions);
 export const trackedKeyOptions = { ...keyOptions, timeoutDuration: 5_000 };
 export const trackedAccess = verifier(trackedKeyOptions, "tracked");
 const worker = gateway(authorize);
+const samePolicy = Schema.toEquivalence(Policy);
+const settingsScope = (journal: string) =>
+  "preview-config/" +
+  journal.slice("settings-changes/".length, journal.lastIndexOf("/"));
 function fixture(
   releaseClock?: () => Date,
   origin = Origin.make("https://example.com"),
@@ -75,7 +80,13 @@ function fixture(
   const values = new Map<string, string>();
   // Model an independently owned, immutable reservation. Damage to the
   // local map cannot make that key available to a competing writer.
-  const reservations = new Map<string, string>();
+  const reservations = new Map<
+    string,
+    {
+      marker: string;
+      policy: () => typeof Policy.Type;
+    }
+  >();
   // Source reports replace one another, so two forks can converge byte for
   // byte. Record divergence outside the local map until operator recovery.
   const journals = new Map<string, string>();
@@ -84,13 +95,18 @@ function fixture(
   // fence cannot call an instrumented reader or suspend between samples.
   const stored = values.get.bind(values);
   const write = values.set.bind(values);
-  const reserveKey = (key: string, marker: string) => {
+  const reserveKey = (
+    key: string,
+    marker: string,
+    policy: () => typeof Policy.Type,
+  ) => {
     if (stored(key) !== undefined || reservations.has(key)) return undefined;
-    reservations.set(key, marker);
+    reservations.set(key, { marker, policy });
     write(key, marker);
     const owns = () => stored(key) === marker;
     const matches = (journal: string, bytes: string) =>
       owns() &&
+      settingsScope(journal) === key &&
       stored(journal) === bytes &&
       journals.get(journal) === bytes &&
       !forked.has(journal);
@@ -101,13 +117,13 @@ function fixture(
     journals.get(key) === stored(key) &&
     forked.delete(key);
   let releaseUploaded: Date | undefined;
-  const STORE: Store = {
+  const STORE: SettingsStore = {
     async head(key) {
-      const v = reservations.get(key) ?? values.get(key);
+      const v = reservations.get(key)?.marker ?? values.get(key);
       return v === undefined ? null : { etag: sha(v) };
     },
     async get(key) {
-      const value = reservations.get(key) ?? values.get(key);
+      const value = reservations.get(key)?.marker ?? values.get(key);
       if (value === undefined) return null;
       const { buffer } = new TextEncoder().encode(value);
       return {
@@ -120,7 +136,7 @@ function fixture(
         arrayBuffer: async () => buffer,
       };
     },
-    async put(key, value, { onlyIf }) {
+    async put(key, value, { onlyIf, settingsPolicy }) {
       if (reservations.has(key)) return null;
       const old = stored(key);
       if (
@@ -130,8 +146,20 @@ function fixture(
       )
         return null;
       if (key.startsWith("settings-changes/") && !forked.has(key)) {
-        if (journals.get(key) === old) journals.set(key, value);
-        else forked.add(key);
+        // A detached coordinator can have its own policy. Only the exact
+        // live grant snapshot and reservation may advance operator custody.
+        const scope = settingsScope(key);
+        const reserved = reservations.get(scope);
+        if (journals.get(key) !== old) forked.add(key);
+        else if (reserved) {
+          if (
+            stored(scope) !== reserved.marker ||
+            !settingsPolicy ||
+            !samePolicy(reserved.policy(), settingsPolicy)
+          )
+            return null;
+          journals.set(key, value);
+        }
       }
       write(key, value);
       if (key === "release") releaseUploaded = releaseClock?.();

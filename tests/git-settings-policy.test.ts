@@ -832,3 +832,102 @@ test("an appended approval for the protected candidate cannot supersede the appr
     });
     expect(project.history()).toEqual(before);
   }).pipe(Effect.runPromise));
+
+test.each(["report", "approval", "missing marker", "changed policy"])(
+  "the reserved journal refuses a detached write under stale authority (%s)",
+  (action) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const { env, values } = project.storage;
+      const marker = [...values].find(([name]) =>
+        name.startsWith("preview-config/"),
+      );
+      const current = first.incoming.review;
+      const sibling = current.candidates[1];
+      if (!marker || !sibling)
+        return yield* Effect.die("Missing marker or alternative");
+      const policy =
+        action === "missing marker"
+          ? access
+          : action === "changed policy"
+            ? revoked
+            : {
+                ...access,
+                members: access.members.filter(
+                  (member) => member.principal !== "user:reporter",
+                ),
+              };
+      if (action === "missing marker") values.delete(marker[0]);
+      else yield* project.setPolicy(policy);
+      const before = project.history();
+      const previous = new Map(values);
+      const attempt =
+        action === "approval"
+          ? coordinateSettingsChange(
+              env.STORE,
+              yield* signed(yield* Effect.promise(() => sign("reporter"))),
+              {
+                ...first.decision,
+                candidateId: sibling.pin.candidateId,
+                expected: current.sequence,
+                review: current.review,
+              },
+            )
+          : report(env.STORE, first.sync, current.sequence, 2);
+      const result = yield* Effect.result(attempt);
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { status: 409 },
+      });
+      expect(values).toEqual(previous);
+      expect(project.history()).toEqual(before);
+      values.set(...marker);
+      const fresh = yield* first.refresh(policy);
+      expect(fresh.incoming.review.sequence).toBe(current.sequence);
+      expect(fresh.incoming.review.review).toBe(current.review);
+      expect(fresh.incoming.review.history).toEqual(current.history);
+    }).pipe(Effect.runPromise),
+);
+
+test.each(["removed", "demoted", "runner", "verifier"])(
+  "two eligible admins can review a child when the rejected patch's author is %s",
+  (change) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      yield* first.locks({ guidance: false, warningHours: true });
+      expect(
+        yield* Effect.flip(verifySettingsAcceptance(first.writer(), request())),
+      ).toMatchObject({ phase: "evidence" });
+      yield* first.locks(state.locked);
+      const members = access.members.filter(
+        (member) => member.principal !== "user:owner",
+      );
+      if (change !== "removed")
+        members.push({
+          principal: "user:owner",
+          team: change === "demoted" ? "review" : "ops",
+        });
+      const policy = {
+        ...access,
+        members,
+        ...(change === "runner" && { runner: "user:owner" }),
+        ...(change === "verifier" && { verifiers: ["user:owner"] }),
+      };
+      yield* project.setPolicy(policy);
+      const child = yield* project.next(yaml + "\n");
+      const fresh = yield* child.refresh(policy);
+      const receipt = yield* verifySettingsAcceptance(
+        fresh.writer(),
+        request(child.authorToken),
+      );
+      expect(receipt.base).toBe(first.incoming.head);
+      expect(receipt.proposal.author).toBe(Principal.make("user:reporter"));
+      expect(receipt.review.candidates[0].approval?.by).toBe(
+        Principal.make("user:reviewer"),
+      );
+      expect(project.retained()?.rejected).toEqual([first.incoming.head]);
+      yield* child.cleanup;
+    }).pipe(Effect.runPromise),
+);
