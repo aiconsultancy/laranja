@@ -597,3 +597,50 @@ test("a signed history read stops on expiry inside the final session check", () 
     expect((yield* Effect.flip(check())).phase).toBe("grant");
     expect(calls).toBe(expire);
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each([url, url + "/view"])(
+  "clock failure on the first signed grant sample denies %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const source = yield* Clock.Clock;
+      let checking = false;
+      let samples = 0;
+      let opened = false;
+      const clock: Clock.Clock = {
+        currentTimeMillis: source.currentTimeMillis,
+        currentTimeMillisUnsafe: () => {
+          if (checking) {
+            samples++;
+            throw new Error("clock unavailable");
+          }
+          return source.currentTimeMillisUnsafe();
+        },
+        currentTimeNanos: source.currentTimeNanos,
+        currentTimeNanosUnsafe: () => source.currentTimeNanosUnsafe(),
+        monotonicTimeNanos: source.monotonicTimeNanos,
+        monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
+        sleep: (duration) => source.sleep(duration),
+      };
+      const error = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            permitted: (who, destination) => {
+              checking = true;
+              return host.permitted(who, destination);
+            },
+            reader: (who) => {
+              opened = true;
+              return host.reader(who);
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Clock.Clock, clock));
+      expect(samples).toBe(1);
+      expect(opened).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);

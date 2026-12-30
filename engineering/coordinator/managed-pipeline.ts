@@ -227,7 +227,7 @@ const readAttempt = Effect.fn("pipeline.read")(
     // Hold both data and history-dependent errors until the cancellation
     // listener has been released and the same grant is checked again.
     // A read selects one key, one attempt and at most one timeout. Recheck
-    // their grants after rendering and listener cleanup, even on failure.
+    // their grants after rendering and cleanup. All failed lookups are withheld.
     let originAllowed = () => true;
     let attemptAllowed = () => true;
     let timeoutAllowed = () => true;
@@ -283,7 +283,7 @@ const readAttempt = Effect.fn("pipeline.read")(
         current(),
     };
   },
-  Effect.catchDefect(() => Effect.fail(unavailable())),
+  Effect.catchDefect(() => Effect.fail(denied())),
 );
 
 // A cancelled reader must release its own pending verifier or source work.
