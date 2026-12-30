@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   Context,
   Effect,
+  type Fiber,
   Option,
   Scheduler,
   Schema,
@@ -184,12 +185,32 @@ const recoveryInput = Effect.fnUntraced(function* (
 // A prior listener can stop propagation on the caller signal. Observe a
 // private dependent signal across the entire signed request, including the
 // intervals when a reader or the transport changes its own subscriptions.
-function watchStatus(request: Request, window?: Admission) {
+function watchStatus(
+  request: Request,
+  reader: Fiber.Fiber<unknown, unknown>,
+  window?: Admission,
+) {
   const source = request.signal;
   const local = new AbortController();
   const signal = AbortSignal.any([source, local.signal]);
   const close = () => window?.close();
-  const finish = window?.observeAbort(source);
+  // Pinned Effect 4.2.1 records interruption synchronously, even while
+  // masked. Fiber.pollUnsafe and exit observers see only completion.
+  // Missing or changed runtime state must withhold every shared reply.
+  const finish = window?.observeAbort({
+    get aborted() {
+      const cause = Object.getOwnPropertyDescriptor(
+        reader,
+        "_interruptedCause",
+      );
+      return (
+        source.aborted ||
+        !cause ||
+        !("value" in cause) ||
+        cause.value !== undefined
+      );
+    },
+  });
   signal.addEventListener("abort", close, { once: true });
   if (source.aborted || signal.aborted) close();
   const active = () => !source.aborted && !signal.aborted;
@@ -259,9 +280,10 @@ const statusRequest = Effect.fnUntraced(function* (
     }).pipe(Effect.mapError(refusal));
     return yield* recoveryResponse(response, guard, signal);
   });
+  const reader = yield* Effect.fiber;
   return yield* Effect.acquireUseRelease(
     Effect.try({
-      try: () => watchStatus(request, window),
+      try: () => watchStatus(request, reader, window),
       catch: deniedInput,
     }).pipe(Effect.onError(abandon)),
     // Signal the transport on fiber interruption, but retain late headers

@@ -110,7 +110,7 @@ export function recoveryWindow(
   let notificationFailed = false;
   // An earlier abort listener can attempt sibling delivery before the
   // protected listener runs. Observe the source state on every admission.
-  const signals = new Set<{ source: AbortSignal }>();
+  const signals = new Set<{ source: Pick<AbortSignal, "aborted"> }>();
   const close = () => {
     closed = true;
     signals.clear();
@@ -153,7 +153,7 @@ export function recoveryWindow(
   const active = (eligible?: (now: typeof Timestamp.Type) => boolean) =>
     decide(() => true, eligible);
   return Object.freeze({
-    observeAbort(source: AbortSignal) {
+    observeAbort(source: Pick<AbortSignal, "aborted">) {
       // Multiple requests can share a signal and finish independently.
       const entry = { source };
       if (!closed) signals.add(entry);
