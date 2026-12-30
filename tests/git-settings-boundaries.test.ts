@@ -8,7 +8,6 @@ import {
   checkSettingsSeed,
   continuesSettingsReview,
   GitSettingsSnapshot,
-  observeSettingsMove,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { Comparison, SyncChange } from "../src/hosts/hosted-change.ts";
@@ -23,6 +22,7 @@ import {
   localSnapshot,
   reviewed,
   openProject,
+  observeFromCheckpoint,
   request,
   retain,
   signed,
@@ -714,7 +714,7 @@ test("an inconsistent pending approval cannot reserve the store or survive obser
         ),
       ).toMatchObject({ phase: "store" });
       expect(storage.values.size).toBe(0);
-      const closed = yield* observeSettingsMove(
+      const closed = yield* observeFromCheckpoint(
         start,
         snapshot.head,
         bad.incoming,
@@ -754,7 +754,7 @@ test("a refreshed pending comparison can report deletion but cannot replace the 
     expect(review.candidates[0].approvalStatus).toBe("stale");
     const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
     expect(
-      yield* observeSettingsMove(start, snapshot.head, incoming),
+      yield* observeFromCheckpoint(start, snapshot.head, incoming),
     ).not.toHaveProperty("incoming");
     for (const change of [
       {
@@ -787,7 +787,7 @@ test("a return from the original commit's parent can retain a pending decision a
       base: origin,
       head: origin,
     });
-    const rewind = yield* observeSettingsMove(
+    const rewind = yield* observeFromCheckpoint(
       start,
       Revision.make(firstMove.head),
     );
@@ -840,7 +840,7 @@ test("the first receipt keeps the origin identifiable through a rewind and forwa
     for (const incoming of [undefined, patch.incoming]) {
       expect(
         yield* Effect.flip(
-          observeSettingsMove(damaged, patch.incoming.head, incoming),
+          observeFromCheckpoint(damaged, patch.incoming.head, incoming),
         ),
       ).toMatchObject({ phase: "store" });
     }
@@ -980,6 +980,6 @@ test("approvals occupying every sequence after the move leave no room for a cand
     }
     const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
     expect(
-      yield* observeSettingsMove(start, snapshot.head, current.incoming),
+      yield* observeFromCheckpoint(start, snapshot.head, current.incoming),
     ).not.toHaveProperty("incoming");
   }).pipe(Effect.runPromise));

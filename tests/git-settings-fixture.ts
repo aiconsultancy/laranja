@@ -217,6 +217,7 @@ const reserve = Effect.fnUntraced(function* (
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
+    reservation: structuredClone(initial),
     history: [evidence(initial, originPolicy, locked, tree)],
     policy: originPolicy,
     locked: structuredClone(locked),
@@ -379,6 +380,20 @@ function closesTip(
   );
 }
 
+// Isolated transition tests start at an explicitly trusted checkpoint.
+// The project host always uses the complete independent operator history.
+function observeFromCheckpoint(
+  snapshot: Snapshot,
+  head: Snapshot["head"],
+  incoming?: Snapshot["incoming"],
+) {
+  const reservation = settingsArchive(snapshot);
+  return observeSettingsMove(snapshot, head, incoming, {
+    reservation,
+    history: [{ archive: reservation }],
+  });
+}
+
 // A closed move is still the authoritative parent of the next patch.
 const observeTree = Effect.fnUntraced(function* (
   project: Project,
@@ -409,6 +424,7 @@ const observeTree = Effect.fnUntraced(function* (
     snapshot,
     observed.revision,
     incoming,
+    project.operator,
   );
   const current = evidence ? evidence.current() : project.owns();
   if (!current || project.ledger !== prior)
@@ -921,6 +937,7 @@ export {
   initialized,
   loseReply,
   openProject,
+  observeFromCheckpoint,
   prior,
   request,
   localSnapshot,

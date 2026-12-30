@@ -4,12 +4,15 @@ import { Effect, Schema } from "effect";
 
 import {
   checkSettingsSeed,
+  continuesSettingsReview,
   GitSettingsSnapshot,
   observeSettingsMove,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
+import { Comparison } from "../src/hosts/hosted-change.ts";
 import { Revision } from "../src/preview-plan/index.ts";
 import {
+  access,
   firstMove,
   gitMove,
   host,
@@ -210,7 +213,125 @@ test("a pending parent still supplies ancestry when a second move overtakes it",
       pending,
       origin,
       reverse.incoming,
+      { reservation: retain(start)(), history: first.history() },
     );
     expect(closed).not.toHaveProperty("incoming");
     expect(closed.settled).toEqual([first.incoming.head, origin]);
+  }).pipe(Effect.runPromise));
+
+test.each(["pending", "rejected", "accepted"])(
+  "operator ancestry survives repeated overtakes with final state %s",
+  (decision) =>
+    Effect.gen(function* () {
+      const project = yield* openProject(fixture(), start, retain(start));
+      const reservation = project.retained();
+      if (!reservation) return yield* Effect.die("Missing reservation");
+      yield* project.next(yaml);
+      yield* project.next(yaml + "\n");
+      const last = yield* project.next(yaml + "\n\n");
+      if (decision === "accepted")
+        yield* verifySettingsAcceptance(last.writer(), request());
+      if (decision === "rejected") {
+        yield* last.locks({ ...state.locked, warningHours: true });
+        expect(
+          yield* Effect.flip(
+            verifySettingsAcceptance(last.writer(), request()),
+          ),
+        ).toMatchObject({ phase: "evidence" });
+        yield* last.locks(state.locked);
+      }
+      const current = yield* localSnapshot(project);
+      const text =
+        decision === "accepted"
+          ? yaml.replace("expected: 0", "expected: 1")
+          : yaml + "\n\n\n";
+      const forged = yield* submitted(text, current, "repeat-tip", last.tree, {
+        retained: project.retained,
+      });
+      const history = project.history();
+      const claimed = forged.incoming;
+      expect(claimed.head).toBe(origin);
+      const closed = yield* observeSettingsMove(current, origin, claimed, {
+        reservation,
+        history,
+      });
+      expect(closed).not.toHaveProperty("incoming");
+      expect(closed.settled.at(-1)).toBe(origin);
+      const jumped = structuredClone(history);
+      const entry = jumped[1]?.archive;
+      if (!entry?.incoming) return yield* Effect.die("Missing initial move");
+      const refGeneration = GitSettingsSnapshot.fields.refGeneration.make(7);
+      Object.assign(entry, { refGeneration });
+      Object.assign(entry.incoming, { refGeneration });
+      for (const broken of [
+        jumped,
+        history.slice(1),
+        history.slice(0, -1),
+        history.filter((_, i) => i !== 1),
+      ]) {
+        expect(
+          yield* Effect.flip(
+            observeSettingsMove(current, origin, claimed, {
+              reservation,
+              history: broken,
+            }),
+          ),
+        ).toMatchObject({ phase: "store" });
+      }
+      const child = yield* project.next(text);
+      expect(
+        (yield* verifySettingsAcceptance(child.writer(), request())).base,
+      ).toBe(current.head);
+    }).pipe(Effect.runPromise),
+);
+
+test("operator history requires the initial authenticated comparison and every candidate", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const reservation = project.retained();
+    if (!reservation) return yield* Effect.die("Missing reservation");
+    const first = yield* project.next(yaml);
+    yield* first.retireOther;
+    const refreshed = yield* first.refresh(access);
+    const snapshot = yield* localSnapshot(project);
+    const history = project.history();
+    const valid = yield* observeSettingsMove(snapshot, parent, undefined, {
+      reservation,
+      history,
+    });
+    expect(valid.head).toBe(parent);
+    expect(
+      yield* Effect.flip(
+        observeSettingsMove(snapshot, parent, undefined, {
+          reservation,
+          history: history.filter((_, i) => i !== 1),
+        }),
+      ),
+    ).toMatchObject({ phase: "store" });
+    const { review } = refreshed.incoming;
+    const [main, other] = review.candidates;
+    if (!other) return yield* Effect.die("Missing alternative");
+    expect(continuesSettingsReview(first.incoming, review)).toBe(true);
+    for (const change of [
+      { scope: { ...review.scope, projectId: "unrelated" } },
+      { proposal: { ...review.proposal, intent: "different intent" } },
+      { proposalDigest: "f".repeat(64) },
+      { candidates: [main] },
+      { candidates: [main, main] },
+      { candidates: [other, main] },
+      {
+        candidates: [
+          main,
+          { ...other, pin: { ...other.pin, specification: "another patch" } },
+        ],
+      },
+      { candidates: first.incoming.review.candidates },
+      { sequence: review.sequence + 1 },
+    ]) {
+      const changed = yield* Schema.decodeUnknownEffect(Comparison)({
+        ...review,
+        ...change,
+      });
+      expect(continuesSettingsReview(first.incoming, changed)).toBe(false);
+    }
   }).pipe(Effect.runPromise));

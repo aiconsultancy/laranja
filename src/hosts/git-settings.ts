@@ -9,6 +9,11 @@ import {
 import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
 import {
+  operatorParents,
+  type GitSettingsHistory,
+} from "./git-settings-history.ts";
+import {
+  type SettingsParents,
   approvalAtMove,
   consistentSettingsHistory,
   pendingSettingsMove,
@@ -280,11 +285,17 @@ const verifyDecision = Effect.fnUntraced(function* (
 export const observeSettingsMove = Effect.fnUntraced(function* (
   snapshot: Snapshot,
   head: typeof Revision.Type,
-  incoming?: Tip,
+  incoming: Tip | undefined,
+  operator: GitSettingsHistory,
 ) {
   if (snapshot.refGeneration === Number.MAX_SAFE_INTEGER)
     return yield* unavailable();
-  const base = yield* proposalBase({ snapshot }).pipe(
+  const parents = yield* Effect.try({
+    try: () => operatorParents(snapshot, operator),
+    catch: unavailable,
+  });
+  if (!parents) return yield* unavailable();
+  const base = yield* proposalBase({ snapshot }, parents).pipe(
     Effect.mapError(unavailable),
   );
   if (head === snapshot.head) return snapshot;
@@ -302,7 +313,7 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   };
   if (
     incoming &&
-    consistentSettingsHistory({ ...moved, incoming }, previous) &&
+    consistentSettingsHistory({ ...moved, incoming }, parents) &&
     incoming.base === snapshot.head &&
     incoming.review.sequence === incoming.sequenceAtMove &&
     matchesPending(incoming, base)
@@ -311,11 +322,13 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   return { ...moved, settled: [...settled, head] };
 });
 
-const proposalBase = Effect.fnUntraced(function* ({
-  snapshot,
-}: Pick<Session, "snapshot">) {
+const proposalBase = Effect.fnUntraced(function* (
+  { snapshot }: Pick<Session, "snapshot">,
+  parents?: SettingsParents,
+) {
   const tip = snapshot.accepted;
-  if (!consistentSettingsHistory(snapshot)) return yield* unavailable();
+  if (!consistentSettingsHistory(snapshot, parents))
+    return yield* unavailable();
   // Git supplies the actual parent of the next patch. Only an accepted
   // receipt supplies effective preferences, even after an unapproved move.
   const prior = tip

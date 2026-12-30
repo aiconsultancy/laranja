@@ -693,9 +693,10 @@ test.each(["same generation", "advanced generation", "early decision"])(
       expect(view.sequence).toBeGreaterThan(saved.incoming.review.sequence);
       expect(view.history?.[0]).toEqual(first.incoming.review.history?.[0]);
       expect(saved.incoming.review.candidates[1]?.available).toBe(false);
-      // Exercise event ordering independently of the store's custody check.
+      // Only a newer generation can explain a reappearing branch.
+      // Even that plausible history cannot replace journal custody.
       expect(continuesReview(saved.incoming, view)).toBe(
-        fault !== "early decision",
+        fault === "advanced generation",
       );
       expect((yield* Effect.result(first.refresh(access)))._tag).toBe(
         "Failure",
@@ -952,3 +953,37 @@ test.each(["removed", "demoted", "runner", "verifier"])(
       yield* child.cleanup;
     }).pipe(Effect.runPromise),
 );
+
+test("an alternative approval on a fork cannot roll its source generation back", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const { values, settings } = project.storage;
+    const initial = [...values].find(([name]) =>
+      name.startsWith("settings-changes/"),
+    );
+    const other = first.incoming.review.candidates[1];
+    if (!initial || !other) return yield* Effect.die("Missing alternative");
+    const sequence = first.incoming.review.sequence;
+    yield* report(settings, first.sync, sequence, 3);
+    const saved = yield* first.refresh(access);
+    values.set(...initial);
+    const earlier = yield* report(settings, first.sync, sequence, 2);
+    const fork = yield* coordinateSettingsChange(
+      settings,
+      yield* signed(yield* Effect.promise(() => sign("reviewer"))),
+      {
+        ...first.decision,
+        expected: earlier.sequence,
+        review: earlier.review,
+        candidateId: other.pin.candidateId,
+      },
+    );
+    expect(continuesReview(first.incoming, fork)).toBe(true);
+    expect(continuesReview(saved.incoming, fork)).toBe(false);
+    // A later genuine report cannot repair the intervening approval
+    // of an older generation than the retained comparison.
+    const later = yield* report(settings, first.sync, fork.sequence, 4);
+    expect(continuesReview(first.incoming, later)).toBe(true);
+    expect(continuesReview(saved.incoming, later)).toBe(false);
+  }).pipe(Effect.runPromise));

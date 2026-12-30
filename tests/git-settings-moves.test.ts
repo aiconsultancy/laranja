@@ -11,7 +11,6 @@ import {
 import {
   acceptedSettings,
   GitSettingsSnapshot,
-  observeSettingsMove,
   proposeSettings,
   reviewSettingsPatch,
   verifySettingsAcceptance,
@@ -23,6 +22,7 @@ import {
   access,
   firstMove,
   openProject,
+  observeFromCheckpoint,
   host,
   initialized,
   loseReply,
@@ -54,7 +54,11 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       const actor = request(authorToken);
       const start =
         yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(current);
-      const moved = yield* observeSettingsMove(start, incoming.head, incoming);
+      const moved = yield* observeFromCheckpoint(
+        start,
+        incoming.head,
+        incoming,
+      );
       yield* locks({ ...state.locked, warningHours: true });
       const rejected = writer({
         ...moved,
@@ -66,7 +70,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       ).toBe("conflict");
       const saved = yield* localSnapshot(rejected);
       expect(saved.settled.length).toBe(Number(saved.refGeneration));
-      const undecidable = yield* observeSettingsMove(start, incoming.head);
+      const undecidable = yield* observeFromCheckpoint(start, incoming.head);
       const backfill = (yield* submitted(text, current, "normal", undefined, {
         retained,
       })).writer({ ...undecidable, incoming });
@@ -75,7 +79,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
       ).toBe("store");
       expect((yield* localSnapshot(backfill)).accepted).toEqual(accepted);
       for (const history of [undecidable, saved]) {
-        const rewind = yield* observeSettingsMove(
+        const rewind = yield* observeFromCheckpoint(
           { ...history, locked: state.locked },
           accepted.head,
         );
@@ -112,7 +116,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
         expect(repeat.incoming.review.candidates[0].approvalStatus).toBe(
           "current",
         );
-        const repeated = yield* observeSettingsMove(
+        const repeated = yield* observeFromCheckpoint(
           rewind,
           repeat.incoming.head,
           repeat.incoming,
@@ -136,7 +140,7 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
           retained: closed,
         });
         const pending = child.writer(
-          yield* observeSettingsMove(
+          yield* observeFromCheckpoint(
             rewind,
             child.incoming.head,
             child.incoming,
@@ -366,7 +370,7 @@ test("an overtaken pending move is settled before processing its successor", () 
       const start =
         yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
       const first = yield* submitted();
-      const pending = yield* observeSettingsMove(
+      const pending = yield* observeFromCheckpoint(
         start,
         first.incoming.head,
         first.incoming,
@@ -376,7 +380,10 @@ test("an overtaken pending move is settled before processing its successor", () 
       const second = yield* submitted(text, current, "normal", first.tree, {
         retained: retain(pending),
       });
-      const closed = yield* observeSettingsMove(pending, second.incoming.head);
+      const closed = yield* observeFromCheckpoint(
+        pending,
+        second.incoming.head,
+      );
       expect(closed.settled).toEqual([
         first.incoming.head,
         second.incoming.head,
@@ -385,7 +392,7 @@ test("an overtaken pending move is settled before processing its successor", () 
         (yield* proposeSettings(host(closed, retain(closed)), request(), text))
           .base,
       ).toBe(second.incoming.head);
-      const next = yield* observeSettingsMove(
+      const next = yield* observeFromCheckpoint(
         pending,
         second.incoming.head,
         second.incoming,
@@ -561,7 +568,7 @@ test("an inconsistent starting tip stops review before a first patch", () =>
       const inconsistent = { ...start, head: Revision.make(firstMove.head) };
       expect(
         (yield* Effect.flip(
-          observeSettingsMove(inconsistent, Revision.make("e".repeat(40))),
+          observeFromCheckpoint(inconsistent, Revision.make("e".repeat(40))),
         )).phase,
       ).toBe("store");
     }),

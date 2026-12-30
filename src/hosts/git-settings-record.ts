@@ -147,7 +147,7 @@ const sameDecision = Schema.toEquivalence(DecisionRecord);
 // whole pin and availability must stay fixed, even on a policy refresh.
 function followsSource(
   prior: Pick<Row, "pin" | "available">,
-  row: Row,
+  row: Pick<Row, "pin" | "available">,
   reported: boolean,
 ) {
   const { generation, revision } = row.pin;
@@ -160,68 +160,150 @@ function followsSource(
   );
 }
 
-function preservesPin(
-  { pin, sequenceAtMove }: Tip,
+type Event = typeof DecisionEvent.Type;
+type Sequence = typeof ChangeSequence.Type;
+type Review = Tip["review"];
+
+function approvedSource(row: Row, event: Event) {
+  const { revision, generation } = event;
+  return { pin: { ...row.pin, revision, generation }, available: true };
+}
+
+function matchesApproval(
   row: Row,
-  lastReport: typeof ChangeSequence.Type,
-  previous?: Tip["review"],
+  event: Event | undefined,
+  lastReport: Sequence,
 ) {
+  if (!event) return row.approval === null && row.approvalStatus === "missing";
   if (
-    !followsSource({ pin, available: true }, row, lastReport > sequenceAtMove)
+    !row.approval ||
+    !sameDecision(row.approval, event) ||
+    !followsSource(approvedSource(row, event), row, lastReport > event.sequence)
   )
     return false;
-  if (previous) {
-    const prior = previous.candidates.find(
-      (c) => c.pin.candidateId === pin.candidateId,
-    );
-    if (!prior || !followsSource(prior, row, lastReport > previous.sequence))
-      return false;
-  }
-  return row.pin.generation === pin.generation
+  return row.pin.generation === event.generation
     ? row.approvalStatus === "current" || row.approvalStatus === "revoked"
     : row.approvalStatus === "stale";
 }
 
+function followsEvent(
+  review: Review,
+  previous: Review | undefined,
+  event: Event,
+  prior: Event | undefined,
+  lastReport: Sequence,
+) {
+  const index = review.candidates.findIndex(
+    (c) => c.pin.candidateId === event.candidateId,
+  );
+  const row = review.candidates[index];
+  if (!row || row.pin.base === event.revision) return false;
+  const source = approvedSource(row, event);
+  if (previous && event.sequence > previous.sequence) {
+    const earlier = previous.candidates[index];
+    if (
+      !earlier ||
+      !followsSource(earlier, source, lastReport > previous.sequence)
+    )
+      return false;
+  }
+  return (
+    !prior ||
+    followsSource(
+      approvedSource(row, prior),
+      source,
+      lastReport > prior.sequence,
+    )
+  );
+}
+
 // Sequence one is the initial source report. Settings journals contain
 // only approvals, with gaps for later source reports.
-function approvalHistory({ review, pin }: Tip) {
-  if (review.selection !== null) return;
+function approvalHistory({ review, pin }: Tip, previous?: Review) {
+  if (review.selection !== null || !review.history) return;
   let lastReport = ChangeSequence.make(1);
-  let previous = lastReport;
-  let latest: typeof DecisionEvent.Type | undefined;
-  for (const event of review.history ?? []) {
+  let sequence = lastReport;
+  const latest = new Map<Event["candidateId"], Event>();
+  for (const event of review.history) {
     if (
       event.action !== "approve" ||
-      event.sequence <= previous ||
+      event.sequence <= sequence ||
       event.sequence > review.sequence
     )
       return;
-    if (event.sequence - previous > 1)
+    if (event.sequence - sequence > 1)
       lastReport = ChangeSequence.make(event.sequence - 1);
-    if (event.candidateId === pin.candidateId) latest = event;
-    previous = event.sequence;
+    if (
+      !followsEvent(
+        review,
+        previous,
+        event,
+        latest.get(event.candidateId),
+        lastReport,
+      )
+    )
+      return;
+    latest.set(event.candidateId, event);
+    sequence = event.sequence;
   }
-  if (previous < review.sequence) lastReport = review.sequence;
-  return latest && { event: latest, lastReport };
+  if (sequence < review.sequence) lastReport = review.sequence;
+  const seen = new Set<Event["candidateId"]>();
+  for (const row of review.candidates) {
+    const id = row.pin.candidateId;
+    if (seen.has(id) || !matchesApproval(row, latest.get(id), lastReport))
+      return;
+    seen.add(id);
+  }
+  const event = latest.get(pin.candidateId);
+  return event && { event, lastReport };
 }
 
-export function approvalAtMove(tip: Tip, previous?: Tip["review"]) {
+function followsComparison(
+  previous: Review,
+  review: Review,
+  lastReport: Sequence,
+) {
+  const reported = lastReport > previous.sequence;
+  if (
+    !previous.history ||
+    !review.history ||
+    previous.candidates.length !== review.candidates.length ||
+    (!reported && previous.reportedBy !== review.reportedBy)
+  )
+    return false;
+  // A no-op report cannot advance the journal. Each report consumes
+  // at least one generation advance across the candidate set.
+  let reports =
+    review.sequence -
+    previous.sequence -
+    (review.history.length - previous.history.length);
+  for (const [index, row] of review.candidates.entries()) {
+    const prior = previous.candidates[index];
+    if (!prior || !followsSource(prior, row, reported)) return false;
+    reports = Math.max(
+      0,
+      reports - (row.pin.generation - prior.pin.generation),
+    );
+  }
+  return reports === 0;
+}
+
+export function approvalAtMove(tip: Tip, previous?: Review) {
   const { pin, review, approvalSequence, sequenceAtMove } = tip;
-  const rows = review.candidates.filter(
-    (row) => row.pin.candidateId === pin.candidateId,
+  const row = review.candidates.find(
+    (c) => c.pin.candidateId === pin.candidateId,
   );
-  const row = rows[0];
-  if (rows.length !== 1 || !row?.approval) return;
-  const history = approvalHistory(tip);
-  if (!history || !preservesPin(tip, row, history.lastReport, previous)) return;
-  const { event } = history;
+  const history = approvalHistory(tip, previous);
+  if (!row || !history) return;
+  const { event, lastReport } = history;
+  if (previous && !followsComparison(previous, review, lastReport)) return;
   if (
     event.sequence === approvalSequence &&
     event.sequence <= sequenceAtMove &&
     sequenceAtMove <= review.sequence &&
     event.generation === pin.generation &&
     event.revision === pin.revision &&
-    sameDecision(event, row.approval)
+    followsSource({ pin, available: true }, row, lastReport > sequenceAtMove)
   )
     return { by: event.by, current: row.approvalStatus === "current" };
   return undefined;
@@ -229,6 +311,7 @@ export function approvalAtMove(tip: Tip, previous?: Tip["review"]) {
 
 // An advanced sequence can belong to a fork. Keep the whole decision
 // prefix, including the original approval event, across every refresh.
+const sameProposal = Schema.toEquivalence(Comparison.fields.proposal);
 const sameEvents = Schema.toEquivalence(Schema.Array(DecisionEvent));
 export function continuesSettingsReview(
   tip: Tip,
@@ -239,7 +322,11 @@ export function continuesSettingsReview(
   if (
     !prior.history ||
     !history ||
+    prior.streamId !== tip.streamId ||
     next.streamId !== tip.streamId ||
+    !sameScope(prior.scope, next.scope) ||
+    !sameProposal(prior.proposal, next.proposal) ||
+    prior.proposalDigest !== next.proposalDigest ||
     next.sequence < prior.sequence ||
     (next.sequence === prior.sequence && next.review !== prior.review) ||
     !sameEvents(prior.history, history.slice(0, prior.history.length))
@@ -249,6 +336,7 @@ export function continuesSettingsReview(
   const firstNewEvent = history[prior.history.length];
   return (
     (!firstNewEvent || firstNewEvent.sequence > prior.sequence) &&
+    approvalAtMove(tip) !== undefined &&
     approvalAtMove({ ...tip, review: next }, prior) !== undefined
   );
 }
@@ -288,23 +376,31 @@ function orderedAcceptance(
   );
 }
 
+export interface SettingsParents {
+  readonly origin: Snapshot["head"] | undefined;
+  readonly observed: ReadonlySet<Snapshot["head"]>;
+}
+
 // A decision proves that the previous tip was its Git parent. Every
 // edge leads to an earlier first settlement except the first move's
 // edge to the original tip. Only a chain back to that tip can cycle.
-// A later receipt replaces the original base, leaving that edge unknown.
+// An older checkpoint may lack the first parent. Operator history
+// preserves it across later receipts and every overtaken move.
 function acyclicParents(
   { accepted, base, rejected, settled, incoming }: Snapshot,
   first: Settlements,
-  overtaken?: Tip,
+  parents?: SettingsParents,
 ) {
-  if (accepted && accepted.refGeneration > 1) return true;
-  if (base === settled[0]) return false;
+  const origin =
+    parents?.origin ??
+    (accepted && accepted.refGeneration > 1 ? undefined : base);
+  if (!origin) return true;
+  if (origin === settled[0]) return false;
   const known = new Set(rejected);
   if (accepted) known.add(accepted.head);
-  if (overtaken) known.add(overtaken.head);
   if (incoming) known.add(incoming.head);
-  let child = base;
-  while (known.has(child)) {
+  let child = origin;
+  while (known.has(child) || parents?.observed.has(child)) {
     // A pending child follows the last settlement. Reaching position
     // zero proves the first move's parent is its own descendant.
     const index = first.get(child) ?? settled.length;
@@ -317,7 +413,10 @@ function acyclicParents(
 
 // A rewind can settle the same SHA again. Only its first settlement
 // could have accepted or rejected it.
-export function consistentSettingsHistory(snapshot: Snapshot, overtaken?: Tip) {
+export function consistentSettingsHistory(
+  snapshot: Snapshot,
+  parents?: SettingsParents,
+) {
   const { incoming, head, refGeneration, settled } = snapshot;
   const first = new Map<typeof Revision.Type, number>();
   for (const [index, revision] of settled.entries()) {
@@ -327,7 +426,7 @@ export function consistentSettingsHistory(snapshot: Snapshot, overtaken?: Tip) {
   if (
     !orderedAcceptance(snapshot, first) ||
     !orderedRejections(snapshot, first) ||
-    !acyclicParents(snapshot, first, overtaken)
+    !acyclicParents(snapshot, first, parents)
   )
     return false;
   if (incoming) return pendingSettingsMove(snapshot, incoming);
