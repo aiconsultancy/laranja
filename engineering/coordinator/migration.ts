@@ -103,7 +103,6 @@ const hasReservations = (kv: InspectionStore) =>
   kv.get(reservationKey) !== undefined ||
   Array.from(kv.list({ prefix: reserved, limit: 1 })).length > 0;
 export const hasImport = (kv: InspectionStore) =>
-  kv.get(stagingKey) !== undefined ||
   kv.get(importSourceKey) !== undefined ||
   kv.get(importIndexKey) !== undefined ||
   kv.get(legacyKey) !== undefined ||

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import admin from "./admin-channel.ts";
@@ -244,6 +244,11 @@ test(
   10_000,
 );
 
+// Retain the pre-v2 response decoder to exercise a relay-only rollback.
+const legacyReply = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ staged: Schema.Boolean })),
+  { onExcessProperty: "error" },
+);
 const statusUrl = origin + "/p/coordinator-import-status";
 const readStatus = (...args: Parameters<typeof inspectImport.fetch>) =>
   Effect.promise(() => inspectImport.fetch(...args));
@@ -258,6 +263,13 @@ test("an isolated Import inspection can report presence or absence but cannot di
           orderType: "signed",
           staged,
         };
+        expect(
+          yield* Effect.flip(
+            legacyReply(
+              yield* Effect.promise(() => Response.json(answer).text()),
+            ),
+          ),
+        ).toBeDefined();
         const { calls, env } = fixture(() =>
           Promise.resolve(Response.json(answer)),
         );
