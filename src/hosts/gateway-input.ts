@@ -47,7 +47,8 @@ export function releaseRecoveryInput(request: Request) {
       }),
     ),
     // A proxy or foreign request may have no native slots in this realm.
-    // Keep the original refusal when there is no accessible stream to own.
+    // Without a readable ownership check we cannot safely join its stream.
+    // Keep the original refusal and leave that cleanup with its owner.
     Effect.catchDefect(() => Effect.void),
   );
 }

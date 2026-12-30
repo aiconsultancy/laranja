@@ -141,8 +141,9 @@ const recoveryInput = Effect.fnUntraced(function* (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
   request: Request,
   window: Pick<RecoveryWindow, "close" | "active">,
+  signal: AbortSignal,
 ) {
-  const { method, signal } = request;
+  const { method } = request;
   const body = requestBody(request, window.close);
   if (method !== "POST" || !body || signal.aborted || !window.active())
     return yield* deniedInput();
@@ -159,7 +160,7 @@ const recoveryInput = Effect.fnUntraced(function* (
     const bytes = yield* heldBytes(body, 65536, window.close).pipe(
       Effect.mapError(deniedInput),
     );
-    return { dispatch, body: bytes.slice().buffer, signal, method, headers };
+    return { dispatch, body: bytes.slice().buffer, method, headers };
   });
   return yield* Effect.raceFirst(
     recoveryDisconnect(signal, window.close).pipe(Effect.mapError(deniedInput)),
@@ -169,46 +170,90 @@ const recoveryInput = Effect.fnUntraced(function* (
   ).pipe(Effect.interruptible);
 });
 
+// Keep one listener on the caller for the entire signed request. The
+// phase-specific readers can replace their listeners on the private signal
+// without opening a delivery gap for a sibling using the same window.
+function watchStatus(request: Request, close: () => void) {
+  const source = request.signal;
+  const local = new AbortController();
+  const revoke = () => {
+    close();
+    local.abort();
+  };
+  source.addEventListener("abort", revoke, { once: true });
+  if (source.aborted) revoke();
+  return {
+    signal: local.signal,
+    revoke,
+    detach: () => source.removeEventListener("abort", revoke),
+  };
+}
+
+const statusPath = (url: string) =>
+  new URL(url).pathname === "/_recovery-status";
+
 const statusRequest = Effect.fnUntraced(function* (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
   scope: typeof Scope.Type,
   request: Request,
-  url: string,
-  window: Admission | undefined,
+  target: { readonly window: Admission } | { readonly url: string },
 ) {
-  const guard = window
-    ? { close: window.close, active: () => window.current() && window.active() }
-    : standalone;
-  const { dispatch, body, method, headers, signal } = yield* recoveryInput(
-    transport,
-    request,
-    guard,
-  );
-  const revoke = () => guard.close();
-  const response = yield* attempt("request", (interrupted) => {
-    // The transport can ignore abort until headers arrive.
-    signal.addEventListener("abort", revoke, { once: true });
-    const abort = AbortSignal.any([signal, interrupted]);
-    // Never replay the signed assertion. Recheck admission after buffering
-    // and immediately before releasing the request to Workerd.
-    if (!guard.active() || abort.aborted) {
-      guard.close();
-      throw new Error("Recovery read no longer active");
-    }
-    return dispatch(scope, url, {
-      method,
-      headers,
-      body,
-      signal: abort,
-      redirect: "manual",
-    });
-  }).pipe(
-    Effect.mapError(deniedTransport),
-    Effect.ensuring(
-      Effect.sync(() => signal.removeEventListener("abort", revoke)),
-    ),
-  );
-  return yield* recoveryResponse(response, guard, signal);
+  const guard =
+    "window" in target
+      ? {
+          close: target.window.close,
+          active: () => target.window.current() && target.window.active(),
+        }
+      : standalone;
+  let dispatched = false;
+  const refusal = () => (dispatched ? deniedTransport() : deniedInput());
+  const abandon = () => {
+    guard.close();
+    return releaseRecoveryInput(request);
+  };
+  const send = Effect.fnUntraced(function* ({
+    signal,
+  }: ReturnType<typeof watchStatus>) {
+    const url = "url" in target ? target.url : request.url;
+    if ("window" in target && !statusPath(url)) return yield* deniedInput();
+    const { dispatch, body, method, headers } = yield* recoveryInput(
+      transport,
+      request,
+      guard,
+      signal,
+    );
+    const response = yield* attempt("request", (interrupted) => {
+      const abort = AbortSignal.any([signal, interrupted]);
+      if (!guard.active() || abort.aborted) throw deniedInput();
+      dispatched = true;
+      return dispatch(scope, url, {
+        method,
+        headers,
+        body,
+        signal: abort,
+        redirect: "manual",
+      });
+    }).pipe(Effect.mapError(refusal));
+    return yield* recoveryResponse(response, guard, signal);
+  });
+  return yield* Effect.acquireUseRelease(
+    Effect.try({
+      try: () => watchStatus(request, guard.close),
+      catch: deniedInput,
+    }).pipe(Effect.onError(abandon)),
+    // Signal the transport on fiber interruption, but retain late headers
+    // under the mask until recoveryResponse owns the reply and its cleanup.
+    (watch) =>
+      send(watch).pipe(
+        Effect.uninterruptible,
+        operatorGuard(watch.revoke),
+        Effect.interruptible,
+      ),
+    ({ detach }, exit) =>
+      (exit._tag === "Failure" ? abandon() : Effect.void).pipe(
+        Effect.ensuring(Effect.sync(detach)),
+      ),
+  ).pipe(Effect.catchDefect(() => Effect.fail(refusal())));
 });
 
 export const coordinatorRequest = (
@@ -219,26 +264,17 @@ export const coordinatorRequest = (
     request: Request,
     window?: Admission,
   ) {
-    const abandon = () => {
-      window?.close();
-      return releaseRecoveryInput(request);
-    };
+    // A supplied window must observe abort even during URL classification.
+    if (window)
+      return yield* statusRequest(transport, scope, request, { window });
     const { url, status } = yield* Effect.try({
       try: () => {
         const url = request.url;
-        return { url, status: new URL(url).pathname === "/_recovery-status" };
+        return { url, status: statusPath(url) };
       },
       catch: deniedInput,
-    }).pipe(Effect.onError(abandon));
-    if (status || window)
-      return yield* (
-        status
-          ? statusRequest(transport, scope, request, url, window)
-          : Effect.fail(deniedInput())
-      ).pipe(
-        Effect.catchDefect(() => Effect.fail(deniedInput())),
-        Effect.onError(abandon),
-      );
+    }).pipe(Effect.onError(() => releaseRecoveryInput(request)));
+    if (status) return yield* statusRequest(transport, scope, request, { url });
     const dispatch = yield* transport;
     const body = request.body
       ? yield* attempt("request", () => request.arrayBuffer())

@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
+import { getEventListeners } from "node:events";
 
-import { Clock, Effect, Fiber, Latch } from "effect";
+import { Cause, Clock, Effect, Fiber, Latch } from "effect";
 import { Response as WorkerdResponse } from "miniflare";
 
 import { recoveryReader } from "../../src/hosts/environment-contract.ts";
 import { gatewayHandler } from "../../src/hosts/gateway.ts";
 import { environmentSite } from "../../tests/environment-client-fixture.ts";
-import { heldWindow } from "../../tests/held-gateway-fixture.ts";
+import { heldGateway, heldWindow } from "../../tests/held-gateway-fixture.ts";
 import { owner, trackedAccess } from "../../tests/site-fixture.ts";
 import { Scope } from "./environment.ts";
 import { CoordinatorRuntimeError, coordinatorRequest } from "./runtime.ts";
@@ -128,6 +129,7 @@ test.each([
   "lookup abort",
   "guarded lookup abort",
   "lookup settles first",
+  "lookup interrupt",
   "closed",
   "expired",
   "rebound",
@@ -138,6 +140,7 @@ test.each([
   const caller = new AbortController();
   const finish = Promise.withResolvers<void>();
   const lookup = Promise.withResolvers<void>();
+  const interrupted = fault === "lookup interrupt";
   const abort =
     fault.endsWith("lookup abort") || fault === "lookup settles first";
   const guarded = ![
@@ -228,26 +231,42 @@ test.each([
     changed = true;
     if (fault === "expired") elapsed = 31_000;
     if (fault === "closed") window.close();
-    if (abort) caller.abort();
+    if (interrupted) yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
+    else if (abort) caller.abort();
     else lookup.resolve();
     const seen = yield* cancelling.await.pipe(Effect.timeoutOption("1 second"));
     const joined = pending.pollUnsafe() === undefined;
     if (fault === "lookup settles first") lookup.resolve();
     else finish.resolve();
-    if (abort) yield* Effect.sleep("1 millis");
+    if (abort || interrupted) yield* Effect.sleep("1 millis");
     const stillJoining = pending.pollUnsafe() === undefined;
     lookup.resolve();
     finish.resolve();
-    const result = yield* Fiber.join(pending);
+    const result = yield* Fiber.await(pending);
     expect(seen._tag).toBe("Some");
     expect(joined).toBe(true);
     if (guarded) expect(closed).toBe(true);
-    if (abort) expect(stillJoining).toBe(true);
+    if (abort || interrupted) expect(stillJoining).toBe(true);
     if (fault === "non-status" || fault === "already aborted")
       expect(acquired).toBe(false);
     expect(cancelled).toBe(1);
     expect(pulls).toBe(0);
-    expect(result._tag).toBe("Failure");
+    if (interrupted) {
+      expect(
+        result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
+      ).toBe(true);
+      expect(caller.signal.aborted).toBe(false);
+    } else {
+      expect(
+        result._tag === "Success" &&
+          result.value._tag === "Failure" &&
+          result.value.failure.cause,
+      ).toBe(
+        fault === "lookup failure" || fault === "lookup defect"
+          ? "Recovery transport unavailable"
+          : "Recovery input unavailable",
+      );
+    }
     expect(forwarded).toBe(0);
   }).pipe(
     Effect.ensuring(
@@ -295,3 +314,223 @@ test("a standalone status probe requires a request body before transport lookup"
     expect(result._tag).toBe("Failure");
     expect(acquired).toBe(false);
   }).pipe(Effect.runPromise));
+
+function unreadReply(cancel: () => Promise<void>) {
+  const reply = new WorkerdResponse(null, {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+  Object.defineProperty(reply, "body", {
+    value: new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.close();
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    ),
+  });
+  return reply;
+}
+
+test.each(["classification", "before dispatch", "after headers"])(
+  "abort withholds a queued sibling throughout the signed handoff (%s)",
+  (phase) => {
+    const caller = new AbortController();
+    const finish = Promise.withResolvers<void>();
+    return Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const queued = Response.json(heldGateway);
+      const input = new Request(url, {
+        method: "POST",
+        body: "{}",
+        signal: caller.signal,
+      });
+      const waiting = yield* Latch.make();
+      let sent = false;
+      let eligible = false;
+      let delivered: Response | undefined;
+      let cancelled = false;
+      const probe = () => {
+        if (caller.signal.aborted) return;
+        eligible = window.active();
+        caller.abort();
+        if (window.active()) delivered = queued;
+      };
+      // At a phase change, try delivery immediately after detachment. With
+      // continuous coverage the next admission check exercises the same edge.
+      const boundary = () => {
+        if (phase === "before dispatch" && input.bodyUsed && !sent) probe();
+        if (phase === "after headers" && sent) probe();
+      };
+      const before = getEventListeners(input.signal, "abort");
+      let removals = 0;
+      const remove = input.signal.removeEventListener.bind(input.signal);
+      Object.defineProperty(input.signal, "removeEventListener", {
+        value: (...args: Parameters<AbortSignal["removeEventListener"]>) => {
+          removals++;
+          remove(...args);
+          boundary();
+        },
+      });
+      if (phase === "classification")
+        Object.defineProperty(input, "url", {
+          get() {
+            probe();
+            return url;
+          },
+        });
+      const signed = coordinatorRequest(
+        Effect.succeed(() => {
+          sent = true;
+          const reply = unreadReply(() => {
+            cancelled = !window.active();
+            waiting.openUnsafe();
+            return finish.promise;
+          });
+          return Promise.resolve(reply);
+        }),
+      );
+      const pending = yield* signed(scope, input, {
+        ...window,
+        current() {
+          boundary();
+          return true;
+        },
+      }).pipe(
+        Effect.uninterruptible,
+        Effect.result,
+        Effect.ensuring(waiting.open),
+        Effect.forkChild,
+      );
+      yield* waiting.await;
+      const joining = pending.pollUnsafe() === undefined;
+      finish.resolve();
+      const result = yield* Fiber.join(pending);
+      expect(eligible).toBe(true);
+      expect(delivered).toBeUndefined();
+      expect(removals).toBe(1);
+      expect(getEventListeners(input.signal, "abort")).toEqual(before);
+      expect(window.active()).toBe(false);
+      expect(sent).toBe(phase === "after headers");
+      if (sent) {
+        expect(cancelled).toBe(true);
+        expect(joining).toBe(true);
+        expect(result._tag === "Success" && result.success.status).toBe(503);
+      } else {
+        expect(result._tag === "Failure" && result.failure.cause).toBe(
+          "Recovery input unavailable",
+        );
+      }
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => finish.resolve())),
+      Effect.runPromise,
+    );
+  },
+);
+
+test("a private authority failure after dispatch cannot imply a local input refusal", () =>
+  Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    let sent = false;
+    const signed = coordinatorRequest(
+      Effect.succeed(() => {
+        sent = true;
+        return Promise.resolve(
+          new WorkerdResponse("{}", {
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            },
+          }),
+        );
+      }),
+    );
+    const result = yield* signed(
+      scope,
+      new Request(url, { method: "POST", body: "{}" }),
+      {
+        ...window,
+        current() {
+          if (sent) throw new Error("private diagnostic");
+          return true;
+        },
+      },
+    ).pipe(Effect.flip);
+    expect(sent).toBe(true);
+    expect(window.active()).toBe(false);
+    expect(result.cause).toBe("Recovery transport unavailable");
+  }).pipe(Effect.runPromise));
+
+test("interrupting a masked signed header wait revokes siblings and joins late body cleanup", () => {
+  const headers = Promise.withResolvers<WorkerdResponse>();
+  const finish = Promise.withResolvers<void>();
+  return Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const waiting = yield* Latch.make();
+    const cancelling = yield* Latch.make();
+    const stopped = yield* Latch.make();
+    const input = new Request(url, { method: "POST", body: "{}" });
+    const before = getEventListeners(input.signal, "abort");
+    let aborted = false;
+    let cancelled = false;
+    const signed = coordinatorRequest(
+      Effect.succeed((_scope, _url, init) => {
+        init.signal.addEventListener(
+          "abort",
+          () => {
+            aborted = !window.active();
+            stopped.openUnsafe();
+          },
+          { once: true },
+        );
+        waiting.openUnsafe();
+        return headers.promise;
+      }),
+    );
+    const pending = yield* signed(scope, input, {
+      ...window,
+      current: () => true,
+    }).pipe(
+      Effect.uninterruptible,
+      Effect.ensuring(waiting.open),
+      Effect.forkChild,
+    );
+    yield* waiting.await;
+    const during = getEventListeners(input.signal, "abort").length;
+    yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
+    yield* stopped.await.pipe(Effect.timeoutOption("1 second"));
+    const revoked = aborted && !window.active();
+    const reply = unreadReply(() => {
+      cancelled = !window.active();
+      cancelling.openUnsafe();
+      return finish.promise;
+    });
+    headers.resolve(reply);
+    const seen = yield* cancelling.await.pipe(Effect.timeoutOption("1 second"));
+    const joined = pending.pollUnsafe() === undefined;
+    finish.resolve();
+    const outcome = yield* Fiber.await(pending);
+    expect(revoked).toBe(true);
+    expect(during).toBe(before.length + 1);
+    expect(getEventListeners(input.signal, "abort")).toEqual(before);
+    expect(input.signal.aborted).toBe(false);
+    expect(seen._tag).toBe("Some");
+    expect(cancelled).toBe(true);
+    expect(joined).toBe(true);
+    expect(
+      outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
+    ).toBe(true);
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        finish.resolve();
+        headers.resolve(new WorkerdResponse(null, { status: 503 }));
+      }),
+    ),
+    Effect.runPromise,
+  );
+});

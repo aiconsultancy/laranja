@@ -217,15 +217,18 @@ test.each(["closed", "aborted", "rebound"])(
       const outcome = yield* Fiber.join(pending);
       expect(input.bodyUsed).toBe(true);
       expect(forwarded).toBe(0);
-      expect(outcome._tag).toBe("Failure");
+      expect(outcome._tag === "Failure" && outcome.failure.cause).toBe(
+        "Recovery input unavailable",
+      );
       expect(window.active()).toBe(false);
     }).pipe(Effect.runPromise);
   },
 );
 
-test.each(["abort", "close"])(
+test.each(["abort", "close", "standalone abort"])(
   "late Workerd headers keep the lease through body cancellation even without fiber interruption (%s)",
   (fault) => {
+    const standalone = fault === "standalone abort";
     const caller = new AbortController();
     return Effect.gen(function* () {
       const window = heldWindow(yield* Clock.Clock);
@@ -241,7 +244,7 @@ test.each(["abort", "close"])(
             controller.close();
           },
           cancel() {
-            closed = !window.active();
+            closed = standalone || !window.active();
             cancelling.openUnsafe();
             return finish.promise;
           },
@@ -250,7 +253,7 @@ test.each(["abort", "close"])(
       );
       const request = coordinatorRequest(
         Effect.succeed(() => {
-          if (fault === "abort") caller.abort();
+          if (fault !== "close") caller.abort();
           else window.close();
           closedBeforeHeaders = !window.active();
           const response = new WorkerdResponse(null, { headers });
@@ -265,7 +268,7 @@ test.each(["abort", "close"])(
           body: "{}",
           signal: caller.signal,
         }),
-        { ...window, current: () => true },
+        standalone ? undefined : { ...window, current: () => true },
       ).pipe(
         Effect.uninterruptible,
         Effect.ensuring(cancelling.open),
@@ -275,7 +278,7 @@ test.each(["abort", "close"])(
       const blocked = pending.pollUnsafe() === undefined;
       finish.resolve();
       const reply = yield* Fiber.join(pending);
-      expect(closedBeforeHeaders).toBe(true);
+      expect(closedBeforeHeaders).toBe(!standalone);
       expect(pulls).toBe(0);
       expect(blocked).toBe(true);
       expect(closed).toBe(true);
