@@ -1013,6 +1013,15 @@ test(
           target,
           "3",
         );
+        const waiting = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...waiting,
+          "migration:executed-imports": undefined,
+        });
+        const damaged = yield* site.snapshot;
+        expect((yield* resume).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(damaged);
+        yield* site.loadSnapshot(waiting);
         expect((yield* resume).status).toBe(409);
         const pending = yield* site.snapshot;
         expect(pending.storage["pending"]).toEqual(target);

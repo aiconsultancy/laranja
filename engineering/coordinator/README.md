@@ -693,8 +693,10 @@ An installation without a usable index may lose Rollback after a failed
 observation when Restore is also unavailable. The running writer never
 fills in a missing index from local rows. Arrange a separately reviewed adoption or
 keep a compatible writer under exclusive custody. If the index and all executions are lost,
-a surviving `migration:current-import` still blocks new releases. Restore
-checks its own evidence independently. Losing all three records can
+a surviving `migration:current-import` still blocks new releases and Rollback.
+Deliver and ResumeRollback require readable Import reservations before
+new writes, even after Start. Acknowledging an already confirmed switch
+and Restore retain their independent checks. Losing all three records can
 resemble a pre-approval source.
 Never infer such a source from uncertain custody. The separately pinned
 conversion for oversized histories below has its own reservation format.

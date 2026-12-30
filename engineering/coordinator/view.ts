@@ -437,7 +437,7 @@ const options = Effect.fnUntraced(function* (
       // fresh write. Desired state alone never proves that switch.
       const next = execution(state);
       if (observed && sameTarget(observed, next)) offer("Deliver", target);
-      else {
+      else if (taken !== undefined) {
         // Before dispatch a rollback can still advance from its confirmed
         // predecessor. A pending switch requires the exact new desired state.
         // The archive read can outlive a manifest change. Check desired

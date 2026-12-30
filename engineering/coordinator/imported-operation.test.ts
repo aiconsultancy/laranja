@@ -261,6 +261,21 @@ test.each([false, true])(
         yield* send(operator, "Request");
         yield* send(reviewer, "Approve");
         yield* send(runner, "Start");
+        if (!legacy) {
+          const started = (yield* site.snapshot).storage;
+          const damaged = { ...started };
+          delete damaged["migration:executed-imports"];
+          for (const key of Object.keys(damaged))
+            if (key.startsWith("handover:execution:")) delete damaged[key];
+          yield* site.loadSnapshot(damaged);
+          const before = yield* site.snapshot;
+          expect(
+            (yield* post(runner, { action: "Deliver", target }, scope, "3"))
+              .status,
+          ).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+          yield* site.loadSnapshot(started);
+        }
         yield* send(runner, "Deliver");
         expect((yield* site.snapshot).provider).toMatchObject({
           attempts: 3,
@@ -533,6 +548,9 @@ test(
           { epoch: 4, writer: "pilot", pointer: site.state },
           parties,
           site.applied,
+        );
+        expect((yield* site.readRelease).text).toBe(
+          (yield* json(site.state)) + "\n",
         );
       }),
     ),
