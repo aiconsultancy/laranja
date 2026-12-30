@@ -621,7 +621,7 @@ test("a pending seed requires the observed settings blob even before acceptance"
     expect(restored.storage).toBe(storage);
     expect(restored.history()).toEqual(project.history());
     expect(restored.current()).toEqual(pending);
-    expect(restored.current()?.incoming).toEqual(incoming);
+    expect((yield* localSnapshot(restored)).incoming).toEqual(incoming);
     const next = yield* restored.next(yaml + "\n");
     expect(next.incoming.base).toBe(incoming.head);
   }).pipe(Effect.runPromise));
