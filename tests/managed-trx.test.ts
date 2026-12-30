@@ -385,6 +385,36 @@ test("TRX requires complete matching NUnit failure details", () =>
       );
   }).pipe(Effect.runPromise));
 
+test("VSTest may queue up to one microsecond after creating the report", () =>
+  Effect.gen(function* () {
+    const xml = pass.toString();
+    const queued = (value: string) =>
+      xml.replace(
+        'queuing="2026-12-29T03:11:39.1404980+00:00"',
+        'queuing="' + value + '"',
+      );
+    for (const fraction of ["1404981", "1404990"]) {
+      const updated = queued("2026-12-29T03:11:39." + fraction + "+00:00");
+      expect(updated).not.toBe(xml);
+      const bytes = encode(updated);
+      expect(hash(bytes)).toBe(yield* checkTRX(bytes, 0, 913));
+    }
+    for (const bad of [
+      queued("2026-12-29T03:11:39.1404979+00:00"),
+      queued("2026-12-29T03:11:39.1404991+00:00"),
+      queued("2026-12-29T03:11:39.140499+00:00"),
+      queued("2026-12-29T03:11:39.1404990+00:01"),
+      queued("2026-02-30T03:11:39.1404990+00:00"),
+      queued("2026-12-29T03:11:39.1404990+00:00").replace(
+        "39.1439720",
+        "39.1404989",
+      ),
+    ])
+      expect((yield* Effect.flip(checkTRX(encode(bad), 0, 913))).phase).toBe(
+        "evidence",
+      );
+  }).pipe(Effect.runPromise));
+
 test("TRX checks UTC ticks, serial wall time and independent elapsed measurement against the trusted exit", () =>
   Effect.gen(function* () {
     const xml = pass.toString();
