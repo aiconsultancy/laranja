@@ -7,7 +7,15 @@ import { Principal } from "../../src/hosts/access.ts";
 import { Target } from "./delivery.ts";
 import { request } from "./fixture.ts";
 import { Authority } from "./journal.ts";
-import { Delegation, Expiry, grant, Rules } from "./permissions.ts";
+import {
+  compatibleGrants,
+  Delegation,
+  Expiry,
+  grant,
+  possibleGrant,
+  Rules,
+  type GrantFact,
+} from "./permissions.ts";
 
 type Has<Name extends string, Value extends Brand.Brand<Name>> = Value;
 export type PermissionContract = [
@@ -329,3 +337,39 @@ test("journalled authority carries the exact policy version without tokens", () 
       expect(Schema.is(Authority)({ ...valid, policyVersion: "" })).toBe(false);
     }),
   ));
+
+test("an operation nomination precludes direct handover across generations and policy replacement", () => {
+  const next = decodeTarget({ ...target, generation: target.generation + 1 });
+  const rules = decodeRules(configured);
+  strictEqual(next._tag, "Some");
+  strictEqual(rules._tag, "Some");
+  const interval = { from: 100, through: 110 };
+  const delegated: GrantFact = {
+    ...interval,
+    required: {
+      action: "Request",
+      target: Schema.decodeSync(Target)(target),
+      principal: agent,
+      delegation: expectedDelegation.value,
+    },
+  };
+  for (const action of ["Cancel", "Approve"] as const) {
+    const required = {
+      action,
+      target: next.value,
+      principal: agent,
+      handover: true,
+    } satisfies GrantFact["required"];
+    const direct = { ...interval, required };
+    expect(compatibleGrants([direct])).toBe(true);
+    expect(compatibleGrants([direct, delegated])).toBe(false);
+    expect(compatibleGrants([delegated, direct])).toBe(false);
+    expect(possibleGrant(rules.value, required, 100, 110)).toBe(false);
+  }
+  const ordinary = {
+    ...interval,
+    required: { action: "Approve", principal: agent, target: next.value },
+  } satisfies GrantFact;
+  expect(possibleGrant(rules.value, ordinary.required, 100, 110)).toBe(true);
+  expect(compatibleGrants([ordinary, delegated])).toBe(true);
+});

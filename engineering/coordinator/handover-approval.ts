@@ -1,17 +1,11 @@
 import type {
   DurableObjectState,
-  R2Bucket,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import {
   authorityTime,
-  authorize,
-  pinnedControl,
-  controlBytes,
-  controlRecord,
-  current,
   deny,
   type JournalWindow,
   type Session,
@@ -20,6 +14,13 @@ import {
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Scope } from "./environment.ts";
+import {
+  canonical,
+  checkedOrder,
+  independentParties,
+  partiesGranted,
+  type OrderBindings,
+} from "./handover-access.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import {
   ApprovedOrder,
@@ -43,15 +44,12 @@ import {
 } from "./handover.ts";
 import { Authority, slots } from "./journal.ts";
 import {
-  grant,
-  matchesProject,
   compatibleGrants,
   possibleGrant,
   type GrantFact,
   type RequiredGrant,
   type Rules,
 } from "./permissions.ts";
-import { sha256 } from "./proof.ts";
 import { readClose, restoreOrderKey, StoredClose } from "./restore-close.ts";
 
 export {
@@ -61,18 +59,6 @@ export {
   reopeningAttemptsKey,
   reopeningKey,
 } from "./handover-records.ts";
-interface OrderBindings {
-  readonly CONTROL: R2Bucket;
-  readonly HANDOVER?: string;
-}
-// Cancel checks direct production Admin independently of application
-// rollback. Check the bound production project on every channel below.
-const channels = {
-  operator: { key: "/handover", action: "Cancel" },
-  inspector: { key: "/handover", action: "Cancel" },
-  approver: { key: "/handover", action: "Approve" },
-  reader: { key: "/handover-receipt", action: "Cancel" },
-} as const;
 type CheckedOrder = {
   readonly digest: typeof OrderDigest.Type;
   readonly order: typeof Order.Type;
@@ -82,15 +68,8 @@ export type ReadStore = { readonly get: (key: string) => unknown };
 
 const conflict = () => deny(409);
 const strict = { onExcessProperty: "error" } as const;
-const decodeOrder = Schema.decodeEffect(Schema.fromJsonString(Order), strict);
 const decodeApproval = Schema.decodeUnknownOption(HandoverApproval, strict);
 export const sameOrder = Schema.toEquivalence(Order);
-const Json = Schema.fromJsonString(Schema.Unknown);
-const canonical = (text: string) =>
-  Schema.decodeEffect(Json)(text).pipe(
-    Effect.flatMap(Schema.encodeEffect(Json)),
-    Effect.mapError(conflict),
-  );
 const approvalPrefix = "handover:approval:";
 export const hasApprovals = (kv: InspectionStore) =>
   Array.from(kv.list({ prefix: approvalPrefix, limit: 1 })).length > 0;
@@ -112,22 +91,14 @@ export const executedBy = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
 // Inspect the grant at the recorded decision time. Expiry since then must
 // not erase valid historical evidence.
 export function validDecision(
-  {
-    order: {
-      operator,
-      approval: { requester, approver },
-    },
-    authority,
-    approvedAt,
-  }: typeof HandoverApproval.Type,
+  { order, authority, approvedAt }: typeof HandoverApproval.Type,
   now: number,
 ) {
   return (
     approvedAt <= now &&
     approvedAt < authority.expires &&
     !authority.delegation &&
-    approver !== requester &&
-    approver !== operator
+    independentParties(order)
   );
 }
 
@@ -181,13 +152,20 @@ function approvalUse(
   const grants: RequiredGrant[] = [
     {
       action: "Request",
+      handover: true,
       principal: approval.requester,
       target,
       delegation: undefined,
     },
-    { action: "Approve", principal: approval.approver, target },
+    { action: "Approve", handover: true, principal: approval.approver, target },
   ];
-  if (executed) grants.push({ action: "Cancel", principal: operator, target });
+  if (executed)
+    grants.push({
+      action: "Cancel",
+      handover: true,
+      principal: operator,
+      target,
+    });
   return policyUse(authority, approvedAt, through, grants);
 }
 
@@ -542,102 +520,6 @@ export function committedApprovals(
   return execution?.digest === digest && sameOrder(execution.order, order)
     ? { execution, transitions, imports }
     : undefined;
-}
-
-export const checkedOrder = Effect.fnUntraced(function* (
-  { id }: Pick<DurableObjectState, "id">,
-  bindings: OrderBindings,
-  request: Request,
-  party: keyof typeof channels,
-) {
-  const scope = bindings.HANDOVER;
-  if (!Schema.is(Scope)(scope) || scope !== id.name)
-    return yield* Effect.fail(deny());
-  const digest = request.headers.get("X-Laranja-Order");
-  if (!Schema.is(OrderDigest)(digest)) return yield* Effect.fail(deny());
-  const orderKey = scope + channels[party].key;
-  // Only status v2 pins the raw bytes. Preserve existing replay digests
-  // for commands and receipt reads across upgrades.
-  const read =
-    party === "inspector"
-      ? pinnedControl(bindings.CONTROL, orderKey)
-      : controlRecord(bindings.CONTROL, orderKey).pipe(
-          Effect.map((record) => ({ ...record, bytes: record.text })),
-        );
-  const record = yield* read;
-  const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
-  const { operator, instruction, target, approval } = order;
-  if (
-    instruction.scope !== scope ||
-    target.scope !== scope ||
-    (!approval && !operator.startsWith("user:"))
-  )
-    return yield* Effect.fail(deny());
-  // Require the nominated principal and an existing direct grant: the operator's
-  // production Admin role or the approver's independent verifier role.
-  const session = yield* authorize(bindings.CONTROL, request, {
-    action: channels[party].action,
-    target,
-  });
-  const nominee = party === "approver" ? approval?.approver : operator;
-  if (
-    session.principal !== nominee ||
-    !matchesProject(session.rules.policy, target) ||
-    session.rules.delegations.some(
-      (row) =>
-        row.operation === target.operation &&
-        (row.agent === operator ||
-          ((party === "operator" || party === "approver") &&
-            row.agent === approval?.approver)),
-    )
-  )
-    return yield* Effect.fail(deny());
-  if (digest !== (yield* sha256(record.bytes).pipe(Effect.mapError(conflict))))
-    return yield* Effect.fail(conflict());
-  // An inspection copy must have been eligible for the original approval.
-  // Import status still accepts orders from before approvals existed.
-  if (party === "reader" && record.text !== (yield* canonical(record.text)))
-    return yield* Effect.fail(conflict());
-  const recheck = Effect.gen(function* () {
-    if ((yield* read).version !== record.version)
-      return yield* Effect.fail(conflict());
-    return yield* current(bindings.CONTROL, session);
-  });
-  // Only a new Import uses this supplemental pin. Match the exact
-  // version read by the command without changing its replay digest.
-  const executionDigest = Effect.gen(function* () {
-    const raw = yield* controlBytes(bindings.CONTROL, orderKey);
-    if (raw.version !== record.version) return yield* Effect.fail(conflict());
-    return yield* sha256(raw.bytes).pipe(
-      Effect.flatMap(Schema.decodeEffect(OrderDigest)),
-      Effect.mapError(conflict),
-    );
-  });
-  return {
-    scope,
-    digest,
-    order,
-    text: record.text,
-    session,
-    recheck,
-    executionDigest,
-  };
-});
-
-function partiesGranted(
-  rules: typeof Rules.Type,
-  { operator, target, approval }: typeof ApprovedOrder.Type,
-  now: number,
-) {
-  const { requester, approver } = approval;
-  const request = grant(rules, requester, "Request", target, now);
-  return (
-    approver !== requester &&
-    approver !== operator &&
-    request !== undefined &&
-    !request.delegation &&
-    grant(rules, approver, "Approve", target, now) !== undefined
-  );
 }
 
 // The stored approval, while it still covers this exact order and its people.

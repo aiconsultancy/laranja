@@ -57,7 +57,44 @@ test(
             changeScope: { organizationId: "example", projectId: "elsewhere" },
           },
         };
+        const other = "service:other.access";
+        yield* configure({
+          ...rules,
+          policy: {
+            ...policy,
+            members: [...policy.members, { principal: other, team: "ops" }],
+          },
+          expiries: [...rules.expiries, { principal: other, expires }],
+        });
+        const forged = yield* stage({
+          ...first,
+          approval: { requester: other, approver },
+        });
+        expect((yield* approve(forged, approver)).status).toBe(403);
         const pin = yield* stage(first);
+        const nomination = {
+          id: "nomination",
+          delegator: "user:owner",
+          team: "ops",
+          operation: earlier.operation,
+          plan: earlier.plan,
+          generation: earlier.generation + 1,
+          expires,
+        };
+        for (const participant of [operator, approver]) {
+          yield* configure({
+            ...rules,
+            delegations: [{ ...nomination, agent: participant }],
+          });
+          expect((yield* approve(pin, approver)).status).toBe(403);
+        }
+        for (const conflict of [
+          { observer: operator },
+          { policy: { ...policy, runner: operator } },
+        ]) {
+          yield* configure({ ...rules, ...conflict });
+          expect((yield* approve(pin, approver)).status).toBe(403);
+        }
         yield* configure(foreign);
         expect((yield* approve(pin, approver)).status).toBe(403);
         yield* configure(rules);

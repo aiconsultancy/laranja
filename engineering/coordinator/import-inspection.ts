@@ -5,7 +5,7 @@ import { Policy, Principal } from "../../src/hosts/access.ts";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { pinnedControl, deny } from "./authority.ts";
 import { Scope } from "./environment.ts";
-import { checkedOrder } from "./handover-approval.ts";
+import { checkedOrder } from "./handover-access.ts";
 import { OrderDigest } from "./handover-order.ts";
 import { Order } from "./handover-records.ts";
 import { authenticatedActor } from "./identity.ts";

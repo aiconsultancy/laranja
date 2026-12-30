@@ -10,9 +10,9 @@ import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { deny, policyUse } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { inFlight, Scope, type Generation } from "./environment.ts";
+import { checkedOrder } from "./handover-access.ts";
 import {
   approvedOrder,
-  checkedOrder,
   reopeningEvidence,
   recordApproval,
   reopeningKey,

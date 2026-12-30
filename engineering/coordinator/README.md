@@ -243,8 +243,14 @@ key could show the approver a different order from the one that runs.
 | Role | Must currently hold | Does |
 | --- | --- | --- |
 | Requester | A direct Request grant. The operator can also be the requester. | Asks for the step. |
-| Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Reviews the exact order and approves it with their own login. |
+| Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Signs off on the exact order under their own identity. |
 | Operator | A direct production Admin grant. | Runs the approved order. |
+
+For new orders, name the operator as requester. Approval permits a future
+request. The operator authenticates that request by submitting the exact
+approved digest. No request is attributed to the operator by approval alone.
+This pairing is required whenever a service participates. Earlier all-human
+orders may still name a separate requester by nomination.
 
 Each role accepts a person or service with its own Access identity and
 direct grant. Keep approval credentials independent of the operator and
@@ -252,9 +258,12 @@ requester. The runner, observer and delegated authority are ineligible.
 Naming an approver in the order is not approval.
 
 Before upgrading, close any active relays and check the direct grants of
-existing services. Keep the order and rules under exclusive custody. Use
+existing services. Confirm the configured project matches the production
+scope before upgrading. A mismatch now blocks every step, including Restore.
+Keep the order and rules under exclusive custody. Use
 a compatible recovery build once a service participates because earlier
-builds cannot validate that history. Unsigned legacy Imports retain their
+builds cannot validate that history. Do not downgrade after a service
+execution. Older coordinators can block further releases, Restore and reads. Unsigned legacy Imports retain their
 original human operator. Run `bun test ./signed-handover.test.ts` for the
 unattended rehearsal including receipt reads and Restore.
 
@@ -1047,7 +1056,11 @@ The nominated Admin must independently check the step, environment, epoch,
 operator, target and digest. Use the same empty POST for service and human
 callers on both approval and execution routes. A service authenticates
 through Access with its own credentials from the secret manager. A person
-can use the command below. Keep sessions separate and disable verbose traces.
+can use the command below. For services, send the same empty POST with
+`Content-Length: 0`, `X-Laranja-Order` and the Access service headers
+from the secret manager using a non-browser client such as curl with
+`--header @-`. Do not send Origin or Sec-Fetch headers. Some fetch clients
+add these automatically. Keep sessions separate and disable verbose traces.
 
 ~~~sh
 cloudflared access curl "$site/p/coordinator-admin" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
