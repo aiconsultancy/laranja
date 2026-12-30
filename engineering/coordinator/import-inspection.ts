@@ -61,7 +61,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
       ctx,
       bindings,
       request,
-      "operator",
+      "inspector",
     );
     return {
       order,

@@ -222,6 +222,7 @@ export function stagingLabels(
     proposed &&
     ImportIndex.make({
       legacy: legacy ?? preserve ?? null,
+      // The first digest and the current source are committed together.
       executed: [
         proposed.digest,
         ...imports

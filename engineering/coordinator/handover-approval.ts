@@ -10,6 +10,7 @@ import {
   authorityTime,
   authorize,
   pinnedControl,
+  controlRecord,
   current,
   deny,
   type JournalWindow,
@@ -67,6 +68,7 @@ interface OrderBindings {
 // production project. No release command is issued.
 const channels = {
   operator: { key: "/handover", action: "Cancel" },
+  inspector: { key: "/handover", action: "Cancel" },
   approver: { key: "/handover", action: "Approve" },
   reader: { key: "/handover-receipt", action: "Rollback" },
 } as const;
@@ -557,7 +559,15 @@ export const checkedOrder = Effect.fnUntraced(function* (
   const digest = request.headers.get("X-Laranja-Order");
   if (!Schema.is(OrderDigest)(digest)) return yield* Effect.fail(deny());
   const orderKey = scope + channels[party].key;
-  const record = yield* pinnedControl(bindings.CONTROL, orderKey);
+  // Only status v2 pins the raw bytes. Preserve existing replay digests
+  // for commands and receipt reads across upgrades.
+  const read =
+    party === "inspector"
+      ? pinnedControl(bindings.CONTROL, orderKey)
+      : controlRecord(bindings.CONTROL, orderKey).pipe(
+          Effect.map((record) => ({ ...record, bytes: record.text })),
+        );
+  const record = yield* read;
   const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
   const { operator, instruction, target, approval } = order;
   if (instruction.scope !== scope || target.scope !== scope || !human(operator))
@@ -577,10 +587,7 @@ export const checkedOrder = Effect.fnUntraced(function* (
   if (party === "reader" && record.text !== (yield* canonical(record.text)))
     return yield* Effect.fail(conflict());
   const recheck = Effect.gen(function* () {
-    if (
-      (yield* pinnedControl(bindings.CONTROL, orderKey)).version !==
-      record.version
-    )
+    if ((yield* read).version !== record.version)
       return yield* Effect.fail(conflict());
     return yield* current(bindings.CONTROL, session);
   });

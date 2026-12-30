@@ -136,6 +136,11 @@ test(
         yield* site.loadSnapshot(signedState.storage);
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         yield* install(signedWindow);
+        yield* site.put(scope + "/fixture-time", {
+          phase: "after-provider",
+          at: window.expires,
+        });
+        expect((yield* site.readImport(service, signed)).status).toBe(403);
         const saved = yield* site.snapshot;
         for (const storage of [
           unsignedImport(saved.storage, signed),
