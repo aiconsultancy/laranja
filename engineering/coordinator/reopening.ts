@@ -17,7 +17,7 @@ import {
   type Decision,
 } from "./handover-approval.ts";
 import { LegacyConfirmation, readConfirmation } from "./handover-records.ts";
-import { readClose, restoreOrderKey } from "./restore-close.ts";
+import { readClose, recordClose, restoreOrderKey } from "./restore-close.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
@@ -90,7 +90,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     return true;
   };
   if (saved !== undefined) {
-    const confirmed = readConfirmation(saved, !close?.fence);
+    const confirmed = readConfirmation(saved, close);
     if (!confirmed) return yield* Effect.fail(conflict());
     const records = retainedReopenings(kv);
     if (
@@ -157,7 +157,7 @@ export const findReopening = Effect.fnUntraced(function* (
   );
   const saved = kv.get(confirmedKey);
   if (saved !== undefined) {
-    const confirmed = readConfirmation(saved, !close?.fence);
+    const confirmed = readConfirmation(saved, close);
     if (!confirmed) return yield* Effect.fail(conflict());
     const approval = confirmedWinner(confirmed);
     if (
@@ -195,8 +195,17 @@ export const findReopening = Effect.fnUntraced(function* (
   return { approval, unchanged, published };
 });
 
-const confirmation = (winner: Approval, history: typeof Attempts.Type) =>
-  history.approvals.length > 1 ? { winner, history } : winner;
+function confirmation(
+  winner: Approval,
+  history: typeof Attempts.Type,
+  index: number,
+  legacy: boolean,
+) {
+  if (!legacy) return { winner, history };
+  return history.approvals.length === 1
+    ? winner
+    : LegacyConfirmation.make([history.fence, index, history.approvals]);
+}
 
 // The first confirmed reopening is final. No order can write another.
 export const confirmReopening = (
@@ -212,12 +221,13 @@ export const confirmReopening = (
     const history = kv.get(attemptsKey);
     if (index === undefined || index < 0 || !Schema.is(Attempts)(history))
       return false;
-    const saved =
-      !readClose(kv)?.fence && history.approvals.length > 1
-        ? LegacyConfirmation.make([history.fence, index, history.approvals])
-        : confirmation(approval, history);
+    const close = readClose(kv);
+    if (close === null) return false;
+    const saved = confirmation(approval, history, index, !close?.fence);
     if (!validNow()) return false;
     kv.put(confirmedKey, saved);
+    if (close?.fence)
+      recordClose(kv, close.digest, close.fence, history.approvals.length);
     kv.delete(attemptsKey);
     return true;
   });
@@ -265,8 +275,16 @@ export const reopenPilot = Effect.fnUntraced(function* (
     try: () =>
       storage.transactionSync(() => {
         if (kv.get(confirmedKey) !== undefined) throw conflict();
-        for (const winner of history.approvals)
-          kv.put(confirmedKey, confirmation(structuredClone(winner), history));
+        for (const [index, winner] of history.approvals.entries())
+          kv.put(
+            confirmedKey,
+            confirmation(
+              structuredClone(winner),
+              history,
+              index,
+              !close?.fence,
+            ),
+          );
         kv.delete(confirmedKey);
         if (!validNow()) throw deny();
         kv.put(attemptsKey, history);

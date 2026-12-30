@@ -8,6 +8,7 @@ import { hash } from "../../src/hosts/import-site.ts";
 import { Generation } from "../../src/release/index.ts";
 import {
   activateSite,
+  unsignedImport,
   decodeRecord,
   drill,
   execution,
@@ -18,6 +19,7 @@ import {
 } from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
 import { advance, matchesDesired, pointerKey } from "./desired.ts";
+import { OrderDigest } from "./handover-order.ts";
 import type { InspectionStore } from "./handover.ts";
 import {
   FrozenPolicy,
@@ -230,6 +232,7 @@ const archive = Effect.fnUntraced(function* (
   const snapshot = yield* site.snapshot;
   const staged = yield* decodeRecord(execution(initial, pin));
   const history = { ...snapshot.storage };
+  delete history["migration:executed-imports"];
   const final = {
     ...staged,
     order: {
@@ -283,14 +286,22 @@ const archive = Effect.fnUntraced(function* (
     };
   }
   if (distinct) {
+    // The signed transfer retained two Imports, Pause and Activate.
+    const digests = yield* Schema.decodeUnknownEffect(
+      Schema.Array(OrderDigest),
+    )(snapshot.storage["migration:executed-imports"]);
     for (const count of [64, 65]) {
       const rows = { ...snapshot.storage };
-      // The signed transfer retained two Imports, Pause and Activate.
+      const indexed = [...digests];
       for (let i = 0; i < count - 4; i++) {
-        const key = "handover:execution:" + i.toString(16).padStart(64, "0");
+        const pin = OrderDigest.make(i.toString(16).padStart(64, "0"));
+        const key = "handover:execution:" + pin;
+        indexed.push(pin);
         rows[key] = history[key];
         rows[key.replace("execution", "approval")] = history[key];
       }
+      if (count === 64) rows["migration:executed-imports"] = indexed;
+      else delete rows["migration:executed-imports"];
       const text = yield* encode(rows);
       const digest = FrozenImportDigest.make(hash(text));
       const converted = upgradeLegacyImport(text, scope, digest, policy);
@@ -382,6 +393,7 @@ test.each(["Request", "Approve", "view"])(
         const snapshot = yield* site.snapshot;
         const earlier = yield* decodeRecord(execution(snapshot, first));
         const rows = { ...snapshot.storage };
+        delete rows["migration:executed-imports"];
         // Add 61 synthetic signed stagings to the four actual executions.
         for (let i = 0; i < 61; i++) {
           const digest = i.toString(16).padStart(64, "0");
@@ -468,11 +480,7 @@ test.each([false, true])(
           const pin = yield* site.importPilot;
           const initial = yield* site.snapshot;
           if (!distinct)
-            yield* site.loadSnapshot({
-              ...initial.storage,
-              ["handover:execution:" + pin]: undefined,
-              ["handover:approval:" + pin]: undefined,
-            });
+            yield* site.loadSnapshot(unsignedImport(initial.storage, pin));
           const { live, send, active } = yield* activateSite(site, host);
           yield* send(operator, "Request");
           yield* send(reviewer, "Approve");
@@ -641,6 +649,7 @@ test(
         yield* send(reviewer, "Approve");
         yield* send(runner, "Start");
         const started = { ...(yield* site.snapshot).storage };
+        delete started["migration:executed-imports"];
         yield* send(runner, "Deliver");
         const prior = {
           ...site.earlier,
@@ -686,6 +695,7 @@ test(
           target: prior,
         };
         const history = { ...snapshot.storage };
+        delete history["migration:executed-imports"];
         // Synthetic earlier Imports alongside the four signed executions.
         for (let i = 0; i < 61; i++) {
           const digest = i.toString(16).padStart(64, "0");

@@ -555,10 +555,16 @@ proof verification stops staging even when the bytes are identical.
 A signed Import execution must retain its matching approval, including
 after replacement. Keep independent copies. A missing approval requires
 reconciliation. Never convert an incomplete signed staging to legacy data.
-When multiple Restore attempts compete, the coordinator now saves them
-with the winner. Confirm reader compatibility before an upgrade or downgrade.
-An older winner-only record cannot establish earlier attempts. Superseded
-attempts without independent confirmation can leave inspection inconclusive
+For a versioned Restore close, the coordinator saves the full attempt
+history with the winner, even for one attempt. The same transaction
+records the count on the close. Once recorded, the count requires a
+matching confirmation for renewal, readback and retry. A versioned close without that
+count still accepts a full competing history of at least two attempts.
+A bare winner on a versioned close cannot prove that no earlier attempts
+were lost. Preserve the records and reconcile independently before
+upgrading. Never remove the version or substitute a guessed count.
+
+Superseded attempts without independent confirmation can leave inspection inconclusive
 even after a different attempt succeeds. This includes repeated renewals
 of the same Restore order. Check R2 and the operator records.
 Before writing R2, Restore checks that SQLite can store the full
@@ -570,13 +576,18 @@ An earlier writer may already have reopened R2 before this capacity check
 existed. For a legacy close with competing attempts, confirmation stores
 the fence version, zero-based winner position and ordered approvals in
 one SQLite tuple. The winner occupies its original position only. The
-reader also accepts old winner-only and full-history records. Earlier
+reader also accepts old winner-only records for legacy closes without a
+version. Such records cannot establish earlier attempts. The preflight
+uses the actual confirmation format for the close being retried. Earlier
 readers cannot interpret the tuple or the new versioned closing record.
 Before upgrade or rollback, verify the recovery reader against the retained
 records. Run `bun test ./restore-legacy.test.ts` here. Before hosting, measure
 the maximum number of renewed attempts as well as long release journals.
 Checking a full confirmation for each possible winner takes quadratic
-work as the number of attempts grows.
+work as the number of attempts grows. Before hosting, verify the host
+persists SQLite attempts before sending R2 writes and pending deliveries
+before sending provider switches. Test a crash during each external call.
+These offline restarts happen between calls.
 
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
@@ -630,6 +641,26 @@ source (including legacy sources) and earlier executed Import orders. It
 refuses a known collision with 409. An unused approval does not reserve a
 label. While the acknowledgement still names the imported generation, it
 must agree with the source.
+
+Each new signed staging transaction saves the distinct executed Import order
+digests under `migration:executed-imports` alongside the source and execution.
+Renewing the same order consumes one entry. Back up this key and verify the
+exact membership against the signed executions and independent records.
+A missing or inconsistent index on a signed history blocks restaging, a new
+Pause, Activate and new Request, Rollback, Approve and Start admissions.
+A landed Pause can still finish, and Restore keeps its independent checks.
+Read-only diagnosis remains available. A surviving index that disagrees
+with a readable signed history gives a partial 409 receipt marked
+`importExecution: "unverified"`. Older receipts without this key can
+still attest the retained decisions. They cannot establish completeness.
+
+**Before installing on a signed history that predates this index**, stop
+and preserve the complete snapshot. The running writer never fills in a
+missing index from local rows. Arrange a separately reviewed adoption or
+keep a compatible writer under exclusive custody. Losing both this key
+and the entire execution history can resemble a pre-approval source.
+Never infer such a source from uncertain custody. The separately pinned
+conversion for oversized histories below has its own reservation format.
 
 When a signed Import replaces a source staged before execution records,
 the same transaction saves the earlier source once under
@@ -723,7 +754,9 @@ reconciliation and rollback takeover. If these records disagree, preserve
 both stores and reconcile independently before changing writers. A damaged
 predecessor can prevent both normal delivery and recovery.
 
-Active installations with up to 64 readable executions need no conversion.
+Active installations with up to 64 readable executions do not use the
+oversized-history converter. Verify signed Import index compatibility
+before installing, including on histories within that limit.
 At exactly 64, a legacy installation can still Restore when otherwise
 eligible. This commits execution 65. Signed inspection then refuses even
 the Restore receipt. Before releasing the pilot, verify the SQLite Restore
@@ -875,7 +908,7 @@ exact operation. Reconcile cannot accept the old switch. Preserve pending eviden
 independent repair.
 An unreadable index after activation can also block Rollback while a failed
 observation prevents Restore. Keep the independent recovery route available.
-Run `bun test ./writer-admission.test.ts ./imported-operation.test.ts ./legacy-import.test.ts ./handover-receipt.test.ts ./rollback.test.ts` here.
+Run `bun test ./writer-admission.test.ts ./import-custody.test.ts ./imported-operation.test.ts ./legacy-import.test.ts ./handover-receipt.test.ts ./rollback.test.ts` here.
 
 If the latest coordinator acknowledgement reuses the source label or any
 retained staging label, inspection returns an empty 409. Keep writes paused
@@ -911,9 +944,10 @@ retained approval. A later renewal alone cannot prove an earlier stamp.
 Only if the remaining checks pass, a 409 can include the checked receipt
 with either or both of these warnings.
 
-- `"importExecution": "unverified"` means no Import execution survives.
-  A legacy staging and a lost record look alike. The later receipt cannot
-  establish Import provenance.
+- `"importExecution": "unverified"` means no Import execution survives or
+  the saved Import digest index disagrees with the surviving executions.
+  The later receipt cannot establish complete Import provenance. Preserve
+  the snapshot and compare it with independent records.
 - `"reopeningEvidence": "unverified"` means a renewal displaced an approval
   needed to corroborate a reopening stamp. The reply omits all reopening
   details, including any claim of confirmation.

@@ -687,10 +687,9 @@ export function retainedReopenings(kv: ReadStore) {
   let winner: Approval | undefined;
   let rows = attempts;
   if (confirmed !== undefined) {
-    const record = readConfirmation(confirmed, !close?.fence);
+    const record = readConfirmation(confirmed, close);
     if (!record || attempts !== undefined) return;
     if (!("winner" in record)) return [record];
-    if (record.history.approvals.length < 2) return;
     winner = record.winner;
     rows = record.history;
   }

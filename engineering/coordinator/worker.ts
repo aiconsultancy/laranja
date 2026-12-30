@@ -366,7 +366,11 @@ export class EnvironmentHost {
             onFailure: () => Effect.succeed(failure(400)),
             onSuccess: (message) =>
               handle(this.ctx, this.bindings, message).pipe(
-                Effect.orElseSucceed(() => failure(503)),
+                Effect.catch((error) =>
+                  Effect.succeed(
+                    error instanceof Response ? error : failure(503),
+                  ),
+                ),
               ),
           }),
         ),

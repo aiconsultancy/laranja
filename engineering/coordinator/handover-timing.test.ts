@@ -68,9 +68,11 @@ test(
           gate[key] = timed;
           gate["handover:approval:" + approval.digest] = timed;
         }
-        const imported = decisions.find(
+        const imports = decisions.filter(
           (item) => item.order.instruction._tag === "Import",
         );
+        const imported = imports[0];
+        const executed = imports.map(({ digest }) => digest);
         const pause = decisions.find(
           (item) => item.order.instruction._tag === "Pause",
         );
@@ -138,6 +140,7 @@ test(
           };
           const signed = {
             ...patch,
+            "migration:executed-imports": [...executed, digest],
             ["handover:approval:" + digest]:
               patch["handover:execution:" + digest],
           };
@@ -172,6 +175,7 @@ test(
           };
           return {
             ...rows,
+            "migration:executed-imports": [...executed, digest, repeated],
             ["handover:approval:" + digest]:
               rows["handover:execution:" + digest],
             ["handover:approval:" + repeated]:

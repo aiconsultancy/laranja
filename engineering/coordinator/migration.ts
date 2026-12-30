@@ -23,7 +23,6 @@ import {
   hasExecutions,
   receiptExecutionLimit,
   sameDecision,
-  sameOrder,
   recordExecution,
   reopeningSequence,
   orderedPolicies,
@@ -57,6 +56,13 @@ import {
   sameInstruction,
   decodeSource,
 } from "./handover.ts";
+import {
+  executedStages,
+  executionLimits,
+  importIndexKey,
+  matchesImports,
+  type Scan,
+} from "./import-custody.ts";
 import {
   hasJournal,
   recoveryHoldKey,
@@ -92,6 +98,7 @@ const hasReservations = (kv: InspectionStore) =>
   Array.from(kv.list({ prefix: reserved, limit: 1 })).length > 0;
 export const hasImport = (kv: InspectionStore) =>
   kv.get(backup) !== undefined ||
+  kv.get(importIndexKey) !== undefined ||
   kv.get(legacyKey) !== undefined ||
   hasReservations(kv);
 export const canSeed = (kv: SyncKvStorage, bindings: TrustedBindings) =>
@@ -271,75 +278,6 @@ export function afterPredecessor(
 
 export { matchesTarget } from "./handover.ts";
 
-// Reserve room for Pause, Activate and Restore in the signed receipt
-// reader. Existing active installations may have longer histories.
-const executionLimits = {
-  Pause: receiptExecutionLimit - 3,
-  Activate: receiptExecutionLimit - 2,
-  Active: receiptExecutionLimit,
-};
-type Scan = keyof typeof executionLimits;
-function executedStages(
-  kv: InspectionStore,
-  scope: typeof Scope.Type,
-  source: typeof Source.Type,
-  phase: Scan,
-  now: number,
-  policy: PolicySnapshot,
-  proposed?: typeof HandoverApproval.Type,
-) {
-  const limit = executionLimits[phase];
-  const saved = executionWindows(kv, scope, now, limit);
-  if (!saved) return;
-  const { imports, transitions } = saved;
-  const gates: Decision[] = [];
-  if (transitions.has("Restore") || (phase === "Pause" && transitions.size))
-    return;
-  for (const tag of ["Pause", "Activate"] as const) {
-    const gate = transitions.get(tag);
-    if (!gate) continue;
-    const { instruction, target } = gate.approval.order;
-    if (
-      instruction._tag !== tag ||
-      instruction.epoch !== (tag === "Pause" ? 1 : 2) ||
-      !exact(target, source.target)
-    )
-      return;
-    gates.push(gate);
-  }
-  if (proposed) {
-    const prior = imports.find(
-      ({ approval }) => approval.digest === proposed.digest,
-    );
-    if (
-      prior
-        ? prior.approval.approvedAt >= proposed.approvedAt ||
-          !sameOrder(prior.approval.order, proposed.order)
-        : imports.length === limit
-    )
-      return;
-    const next = decisionWindow(kv, proposed, now, proposed);
-    if (!next) return;
-    // A replacement counts once in storage. Its earlier execution still
-    // has to fit before the renewed approval in the current history.
-    gates.push(next);
-  }
-  if (
-    !orderedPolicies(
-      {
-        prefix: gates.map(decisionUse),
-        windows: [],
-        suffix: [policyUse(policy.authority, now)],
-      },
-      imports,
-      gates,
-      policy,
-    )
-  )
-    return;
-  return imports.map(({ approval }) => approval.order);
-}
-
 function stagingLabels(
   kv: InspectionStore,
   scope: typeof Scope.Type,
@@ -352,7 +290,7 @@ function stagingLabels(
   if (source.target.scope !== scope) return;
   const legacy = legacySource(kv);
   if (legacy === undefined) return;
-  const stages = executedStages(
+  const history = executedStages(
     kv,
     scope,
     source,
@@ -361,7 +299,8 @@ function stagingLabels(
     policy,
     proposed,
   );
-  if (!stages) return;
+  if (!history) return;
+  const { stages, executed } = history;
   let preserve: typeof Source.Type | undefined;
   if (proposed) {
     const prior = readSource(kv);
@@ -385,7 +324,7 @@ function stagingLabels(
     undefined,
     legacy ?? preserve,
   );
-  return staging && { labels: staging.labels, preserve };
+  return staging && { labels: staging.labels, preserve, executed };
 }
 
 const operation = Target.fields.operation;
@@ -454,6 +393,7 @@ export function legacyImportSnapshot(
 ) {
   if (
     hasReservations(kv) ||
+    kv.get(importIndexKey) !== undefined ||
     hasReopening(kv) ||
     kv.get(recoveryHoldKey) !== undefined
   )
@@ -515,7 +455,12 @@ export function importedOperations(
           check.policy,
         )?.labels;
   const index = Option.getOrUndefined(header(saved));
-  if (!index || !sameBinding(index.binding, binding)) return;
+  if (
+    kv.get(importIndexKey) !== undefined ||
+    !index ||
+    !sameBinding(index.binding, binding)
+  )
+    return;
   // Two exports with the same source and epoch may retain different
   // stagings. Replay once, then require agreement for every live probe.
   const replay = check && switchJournal(kv, scope, check.now, check.policy);
@@ -617,7 +562,13 @@ function canAdvance(
     pause ? executionLimits.Pause : executionLimits.Activate,
   );
   const next = decisionWindow(kv, approval, now, approval);
-  if (!saved || !next) return false;
+  // Once R2 has been fenced, finishing Pause preserves the Restore path.
+  if (
+    !saved ||
+    !next ||
+    (!(fenced && pause) && !matchesImports(kv, saved.imports))
+  )
+    return false;
   const gates: Decision[] = [];
   if (pause) {
     const legacy = legacySource(kv);
@@ -758,7 +709,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     yield* checkReopening(kv, bindings.STORE, receipt.fence.pointer);
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.
-  const unverified = imports.length === 0;
+  // Keep old receipts inspectable. A surviving index that contradicts
+  // the retained executions proves the signed history is incomplete.
+  const unverified =
+    imports.length === 0 ||
+    (kv.get(importIndexKey) !== undefined && !matchesImports(kv, imports));
   return Response.json(
     {
       order: digest,
@@ -855,6 +810,7 @@ export const migrate = Effect.fnUntraced(function* (
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;
         if (history.preserve) kv.put(legacyKey, history.preserve);
+        kv.put(importIndexKey, history.executed);
         kv.put(backup, source);
         recordExecution(kv, approval);
         return true;

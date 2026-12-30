@@ -83,6 +83,7 @@ test(
           ...admit(stopped, 30, 40),
           ...admit(opened, 50, 60),
           ...admit(closed, 70, 80),
+          "handover:restore-order": pin,
           [confirm]: at(closed, 70, 80),
         };
         const read = Effect.fnUntraced(function* (

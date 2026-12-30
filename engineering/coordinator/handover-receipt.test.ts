@@ -315,6 +315,7 @@ test(
         const committed = yield* decodeRecord(execution(snapshot, pin));
         const key = "handover:execution:" + pin;
         const records = new Map(Object.entries(snapshot.storage));
+        records.set("handover:restore-order", pin);
         const now = yield* Clock.currentTimeMillis;
         const read = () =>
           committedApprovals(stored(records), committed, now)?.execution;
@@ -492,7 +493,14 @@ test(
           changes: Record<string, unknown>,
           status: number,
         ) {
-          yield* site.loadSnapshot({ ...before.storage, ...changes });
+          yield* site.loadSnapshot({
+            ...before.storage,
+            ...(changes[confirm] !== undefined ||
+            "handover:reopening-attempts" in changes
+              ? { "handover:restore-order": pin }
+              : {}),
+            ...changes,
+          });
           const initial = yield* site.snapshot;
           const response = yield* site.readReceipt(operator, pin);
           expect(response.status).toBe(status);
@@ -622,6 +630,7 @@ test(
             order: { ...staged.order, target, instruction },
           };
           return {
+            "migration:executed-imports": [imported, displaced],
             ["handover:execution:" + displaced]: step,
             ["handover:approval:" + displaced]: step,
           };
@@ -726,7 +735,9 @@ test(
 
         // Repeated Import stagings are allowed. A 65th execution must not be
         // hidden by the Workerd prefix scan, even if all its keys decode.
-        const extra: Record<string, unknown> = {};
+        const extra: Record<string, unknown> = {
+          "migration:executed-imports": undefined,
+        };
         for (let i = 0; i < 62; i++) {
           const digest = i.toString(16).padStart(64, "0");
           extra["handover:execution:" + digest] = { ...staged, digest };

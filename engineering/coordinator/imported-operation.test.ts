@@ -18,6 +18,7 @@ import {
   drill,
   execution,
   reopening,
+  unsignedImport,
 } from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
 import { pointerKey, manifestKey } from "./desired.ts";
@@ -33,6 +34,9 @@ import {
   runner,
   scope,
 } from "./signed-fixture.ts";
+
+const executionKeys = (rows: Record<string, unknown>) =>
+  Object.keys(rows).filter((key) => key.startsWith("handover:execution:"));
 
 test(
   "fresh requests leave orphaned executions and pilot-owned storage unseeded",
@@ -215,12 +219,7 @@ test.each([false, true])(
       Effect.gen(function* () {
         const pin = yield* site.importPilot;
         const { storage } = yield* site.snapshot;
-        if (legacy)
-          yield* site.loadSnapshot({
-            ...storage,
-            ["handover:execution:" + pin]: undefined,
-            ["handover:approval:" + pin]: undefined,
-          });
+        if (legacy) yield* site.loadSnapshot(unsignedImport(storage, pin));
         const { send, active } = yield* activateSite(site, host);
         yield* host.restart;
         const { post, target } = site.candidate;
@@ -460,6 +459,7 @@ test(
         for (const [key, value] of Object.entries(snapshot.storage)) {
           if (!key.startsWith("handover:execution:")) rows[key] = value;
         }
+        delete rows["migration:executed-imports"];
         // Legacy switches still reserve labels. Unused approvals do not.
         const unused = "f".repeat(64);
         rows["handover:approval:" + unused] = {
@@ -532,14 +532,22 @@ test(
         expect((yield* site.approve(stop)).status).toBe(200);
         const before = yield* site.snapshot;
         const staged = yield* decodeRecord(execution(before, pin));
+        const imported = [pin];
         const full = { ...before.storage };
         for (let i = 0; i < 60; i++) {
           const digest = i.toString(16).padStart(64, "0");
+          imported.push(digest);
           full["handover:approval:" + digest] = { ...staged, digest };
           full["handover:execution:" + digest] = { ...staged, digest };
         }
         const digest = "f".repeat(64);
+        full["migration:executed-imports"] = imported;
         const extra = "handover:execution:" + digest;
+        const overflow = {
+          [extra]: { ...staged, digest },
+          ["handover:approval:" + digest]: { ...staged, digest },
+          "migration:executed-imports": [...imported, digest],
+        };
         const refuse = Effect.fnUntraced(function* (
           order: string,
           storage: Record<string, unknown>,
@@ -571,7 +579,7 @@ test(
           yield* refuse(stop, { ...before.storage, [key]: {} });
           expect((yield* site.readRelease).text).toBe(site.bytes);
         }
-        yield* refuse(stop, { ...full, [extra]: { ...staged, digest } });
+        yield* refuse(stop, { ...full, ...overflow });
         yield* refuse(stop, { ...before.storage, [extra]: {} });
         yield* refuse(stop, {
           ...before.storage,
@@ -585,7 +593,7 @@ test(
         const { storage } = yield* site.snapshot;
         for (const key of reservations)
           yield* refuse(start, { ...storage, [key]: {} });
-        yield* refuse(start, { ...storage, [extra]: { ...staged, digest } });
+        yield* refuse(start, { ...storage, ...overflow });
         yield* refuse(start, { ...storage, [extra]: {} });
         yield* refuse(start, { ...storage, "handover:receipt:extra": {} });
         yield* site.loadSnapshot(storage);
@@ -673,11 +681,8 @@ test(
     drill((site, host) =>
       Effect.gen(function* () {
         const pin = yield* site.importPilot;
-        yield* site.loadSnapshot({
-          ...(yield* site.snapshot).storage,
-          ["handover:execution:" + pin]: undefined,
-          ["handover:approval:" + pin]: undefined,
-        });
+        const prior = yield* site.snapshot;
+        yield* site.loadSnapshot(unsignedImport(prior.storage, pin));
         yield* site.run(pause, site.paused);
         yield* host.restart;
         const activated = yield* site.run(activate, {
@@ -806,9 +811,7 @@ test(
           });
         }
         const keys = Effect.map(site.snapshot, ({ storage }) =>
-          Object.keys(storage).filter((key) =>
-            key.startsWith("handover:execution:"),
-          ),
+          executionKeys(storage),
         );
         expect(yield* keys).toHaveLength(61);
         yield* rewrite;
@@ -886,16 +889,13 @@ test(
         const snapshot = yield* site.snapshot;
         const staged = yield* decodeRecord(execution(snapshot, imported));
         const storage = { ...snapshot.storage };
+        delete storage["migration:executed-imports"];
         for (let i = 0; i < 60; i++) {
           const digest = i.toString(16).padStart(64, "0");
           storage["handover:approval:" + digest] = { ...staged, digest };
           storage["handover:execution:" + digest] = { ...staged, digest };
         }
-        const size = (rows: Record<string, unknown>) =>
-          Object.keys(rows).filter((key) =>
-            key.startsWith("handover:execution:"),
-          ).length;
-        expect(size(storage)).toBe(64);
+        expect(executionKeys(storage)).toHaveLength(64);
         yield* site.loadSnapshot(storage);
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const restored = yield* site.run(
@@ -906,7 +906,7 @@ test(
         );
         yield* host.restart;
         const after = yield* site.snapshot;
-        expect(size(after.storage)).toBe(65);
+        expect(executionKeys(after.storage)).toHaveLength(65);
         const approved = yield* decodeRecord(reopening(after));
         expect(execution(after, restored)).toEqual(approved);
         const bucket = yield* host.bucket;

@@ -87,6 +87,7 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
             fault === "confirmation"
               ? undefined
               : { fence: fence.version, approvals },
+          "handover:restore-order": pin,
           [reopeningKey]: fault === "confirmation" ? changed : undefined,
         };
         yield* site.loadSnapshot(damaged);
@@ -886,6 +887,10 @@ test.each([true, false])(
         const separateWinners: boolean[] = [];
         let rows = new Map<string, unknown>([
           [reopeningAttemptsKey, attempts],
+          [
+            "handover:restore-order",
+            { digest: admitted.digest, fence: fence.version },
+          ],
           ["migration:source", storage["migration:source"]],
         ]);
         const result = yield* reopenPilot(

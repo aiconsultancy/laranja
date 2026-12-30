@@ -17,7 +17,7 @@ import {
   reopeningAttemptsKey,
   reopeningKey,
 } from "./handover-records.ts";
-import { confirmReopening } from "./reopening.ts";
+import { confirmReopening, reopenPilot } from "./reopening.ts";
 import { restoreOrderKey } from "./restore-close.ts";
 import { human as operator, scope } from "./signed-fixture.ts";
 
@@ -97,6 +97,7 @@ test.each(["lose-reopening", "late-reopening"])(
       Effect.gen(function* () {
         yield* site.importPilot;
         yield* site.run(pause, site.paused);
+        const marker = yield* site.readRelease;
         const first = yield* site.stage(restorePaused);
         expect((yield* site.approve(first)).status).toBe(200);
         const key = scope + "/approval-fault";
@@ -146,6 +147,25 @@ test.each(["lose-reopening", "late-reopening"])(
         const { fence, approvals } = history;
         expect(saved).toEqual([fence, index, approvals]);
         expect(size(saved)).toBeLessThanOrEqual(limit);
+        // The same old attempt can also be retried while the marker is
+        // still in place. Model the same exact SQLite value limit.
+        rows.delete(reopeningKey);
+        rows.set(reopeningAttemptsKey, history);
+        const writes: string[] = [];
+        yield* reopenPilot(
+          model,
+          {
+            put(_key, _text, options) {
+              writes.push(options.customMetadata.approval);
+              return Promise.resolve(true);
+            },
+          },
+          { ...marker, etag: "unchanged", stamp: undefined },
+          site.first,
+          { approval: winner, validNow: () => true },
+        );
+        expect(writes).toEqual([winner.digest + ":" + winner.approvedAt]);
+        expect(rows.get(reopeningKey)).toEqual(saved);
         yield* site.pinReceipt(restorePaused);
         yield* site.stage(restorePaused);
         yield* site.loadSnapshot(storage);
@@ -235,6 +255,54 @@ test.each(["Import", "Pause", "Activate", "Restore", "Pause order"])(
         expect(result.status).toBe(409);
         expect(current.text).toBe(pilot.text);
         expect(after.storage).toEqual(before.storage);
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a bare winner only proves a legacy reopening",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const { version: fence } = yield* site.readRelease;
+        const first = yield* site.stage(restorePaused);
+        expect((yield* site.approve(first)).status).toBe(200);
+        const key = scope + "/approval-fault";
+        yield* site.put(key, "fail-reopening");
+        expect((yield* site.submit(operator, first)).status).toBe(409);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(key));
+        const other = yield* site.run(
+          restorePaused,
+          { epoch: 3, writer: "pilot", pointer: site.first },
+          covered,
+        );
+        const { storage } = yield* site.snapshot;
+        const bare = {
+          ...storage,
+          [reopeningKey]: storage["handover:approval:" + other],
+        };
+        yield* site.pinReceipt(restorePaused);
+        yield* site.loadSnapshot(bare);
+        yield* host.restart;
+        const before = yield* site.snapshot;
+        expect((yield* site.readReceipt(operator, first)).status).toBe(409);
+        expect((yield* site.approve(other, backup)).status).toBe(409);
+        expect((yield* site.submit(operator, other)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        const older = { digest: first, fence };
+        yield* inspect(site, first, { ...bare, [restoreOrderKey]: older }, 409);
+        yield* inspect(
+          site,
+          first,
+          { ...storage, [restoreOrderKey]: older },
+          200,
+        );
+        yield* inspect(site, first, { ...bare, [restoreOrderKey]: first }, 200);
+        expect((yield* site.submit(operator, other)).status).toBe(200);
       }),
     ),
   30_000,

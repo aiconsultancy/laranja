@@ -176,6 +176,13 @@ export const withoutApprovals = ({ storage, ...shared }: Snapshot) => ({
   ),
 });
 
+// A source retained by a writer that predates signed Import.
+export const unsignedImport = (storage: Snapshot["storage"], pin: string) => ({
+  ...storage,
+  "migration:executed-imports": undefined,
+  ["handover:execution:" + pin]: undefined,
+  ["handover:approval:" + pin]: undefined,
+});
 export const execution = ({ storage }: Snapshot, pin: string) =>
   storage["handover:execution:" + pin];
 export const reopening = ({ storage }: Snapshot) => {

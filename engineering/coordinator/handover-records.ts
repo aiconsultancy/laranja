@@ -34,8 +34,8 @@ export const ReopeningAttempts = Schema.Struct({
   approvals: Schema.Array(HandoverApproval),
 });
 
-// Single attempts and legacy confirmations store just the winner. New
-// competing attempts and the winner must survive or fail as one record.
+// Only legacy closes can confirm with a bare winner. Versioned closes
+// retain the history even if there was only one attempt.
 export const Confirmation = Schema.Union([
   HandoverApproval,
   Schema.Struct({ winner: HandoverApproval, history: ReopeningAttempts }),
@@ -59,12 +59,26 @@ const decodeConfirmation = Schema.decodeUnknownOption(StoredConfirmation, {
 
 export function readConfirmation(
   value: unknown,
-  legacy: boolean,
+  close:
+    | {
+        readonly fence: string | undefined;
+        readonly confirmedAttempts?: number | undefined;
+      }
+    | undefined,
 ): typeof Confirmation.Type | undefined {
   const saved = Option.getOrUndefined(decodeConfirmation(value));
-  if (!saved || "winner" in saved || "digest" in saved) return saved;
+  if (!saved) return;
+  if ("winner" in saved) {
+    const count = saved.history.approvals.length;
+    // Before the count was recorded, only competing attempts used this shape.
+    if (close?.confirmedAttempts === undefined)
+      return count >= 2 ? saved : undefined;
+    return count === close.confirmedAttempts ? saved : undefined;
+  }
+  if (close?.fence) return;
+  if ("digest" in saved) return saved;
   const [fence, index, approvals] = saved;
   const winner = approvals[index];
-  if (!legacy || !winner || approvals.length < 2) return;
+  if (!winner || approvals.length < 2) return;
   return { winner, history: { fence, approvals } };
 }
