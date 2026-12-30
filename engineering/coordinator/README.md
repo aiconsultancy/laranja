@@ -878,6 +878,7 @@ Run `bun test ./pipeline-clients.test.ts ./pipeline-binding.test.ts ./pipeline-c
 
 Tracked local handlers recheck the session on entry and suppress automatic scheduler yields during the entire handler, including work resumed after I/O. Explicit yields, I/O and interruption remain available. Keep synchronous work bounded. Untracked handlers use the normal scheduler.
 
+The operator must meet these requirements throughout each request.
 
 - Supply a trusted local key transport that observes cancellation through body consumption. Return a key set of at most 64 KiB with status 200. The verifier cancels error and oversized bodies and waits for cleanup. Complete teardown before the fetch or body promise settles. Detached work cannot be joined. Every verification on this local gateway loads keys independently and waits for the lookup to settle on disconnect or timeout. Budget for repeated key reads on other operations too, including event resumption.
 - The trusted local ingress must authenticate the CLI or MCP session and set the signed Access assertion for the intended origin. Discard client-supplied assertion headers. The test transport simulates this step for its synthetic session.

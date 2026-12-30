@@ -253,33 +253,23 @@ const readAttempt = Effect.fn("pipeline.read")(
           db,
           {
             read: (input) => reader.read(input),
-            confirmedHistory: (...args) =>
-              proofAllowed() && reader.confirmedHistory(...args),
+            confirmedHistory: (...args) => reader.confirmedHistory(...args),
             ...(reader.verifiedReport && {
-              verifiedReport: (candidate, evidence) =>
-                proofAllowed() &&
-                reader.verifiedReport?.(candidate, evidence) === true,
+              verifiedReport: reader.verifiedReport.bind(reader),
             }),
             ...(reader.verifiedJUnit && {
-              verifiedJUnit: (candidate, evidence) =>
-                proofAllowed() &&
-                reader.verifiedJUnit?.(candidate, evidence) === true,
+              verifiedJUnit: reader.verifiedJUnit.bind(reader),
             }),
             ...(reader.verifiedTRX && {
-              verifiedTRX: (candidate, evidence) =>
-                proofAllowed() &&
-                reader.verifiedTRX?.(candidate, evidence) === true,
+              verifiedTRX: reader.verifiedTRX.bind(reader),
             }),
-            verifiedTimeout(candidate, timeout) {
+            canDiscloseTimeout(candidate, timeout) {
               timeoutAllowed = () =>
                 reader.canDiscloseTimeout?.(candidate, timeout) === true;
-              return (
-                proofAllowed() &&
-                reader.verifiedTimeout?.(candidate, timeout) === true &&
-                timeoutAllowed() &&
-                current()
-              );
+              return current() && timeoutAllowed() && current();
             },
+            verifiedTimeout: (candidate, timeout) =>
+              reader.verifiedTimeout?.(candidate, timeout) === true,
             eligible(candidate, entry) {
               attemptAllowed = () => reader.eligible(candidate, entry) === true;
               return current() && attemptAllowed() && current();
@@ -287,7 +277,7 @@ const readAttempt = Effect.fn("pipeline.read")(
             authorizedHistory(candidate, key) {
               originAllowed = () =>
                 reader.authorizedHistory(candidate, key) === true;
-              return originAllowed();
+              return originAllowed() && timeoutAllowed();
             },
           },
           setup,

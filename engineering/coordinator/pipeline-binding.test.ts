@@ -16,6 +16,7 @@ import {
   request,
   selected,
   trackedAccess,
+  url,
 } from "./managed-pipeline-fixture.ts";
 import { type PipelineBinding, readPipeline } from "./managed-pipeline.ts";
 import { pipelineAccess } from "./pipeline-access.ts";
@@ -348,3 +349,64 @@ test.each(["/pipeline", "/pipeline/view"])(
       expect(input.headers.has("Cf-Access-Jwt-Assertion")).toBe(false);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+for (const address of [url, url + "/view"]) {
+  test.each(["source", "first probe", "second probe"] as const)(
+    "withdrawal during %s prevents the next private read at " + address,
+    (point) => {
+      const controller = new AbortController();
+      return Effect.gen(function* () {
+        const { db, reader, host } = yield* fixture;
+        const input = request(reader, address);
+        const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+        let opened = false;
+        let sources = 0;
+        let queries = 0;
+        let live = true;
+        const prepare = db.prepare.bind(db);
+        db.prepare = (sql) => {
+          if (sql.startsWith("SELECT entry")) queries++;
+          if (
+            sql === "PRAGMA fullfsync" &&
+            point !== "source" &&
+            queries === (point === "first probe" ? 0 : 1)
+          )
+            live = false;
+          return prepare(sql);
+        };
+        const read = readPipeline(
+          db,
+          {
+            ...host,
+            canDiscloseHistory(...args) {
+              if (opened && point === "source") controller.abort();
+              return live && host.canDiscloseHistory(...args);
+            },
+            reader(who) {
+              opened = true;
+              const source = host.reader(who);
+              return {
+                ...source,
+                read(input) {
+                  sources++;
+                  return source.read(input);
+                },
+              };
+            },
+          },
+          input,
+        );
+        const exit = yield* Effect.promise(() =>
+          run(read, { signal: controller.signal }),
+        );
+        expect(input.signal.aborted).toBe(false);
+        if (point === "source") {
+          expect(controller.signal.aborted).toBe(true);
+          expect(sources).toBe(0);
+        } else expect(live).toBe(false);
+        expect(queries).toBe(point === "second probe" ? 1 : 0);
+        expect(exit._tag).toBe("Failure");
+      }).pipe(Effect.scoped, Effect.runPromise);
+    },
+  );
+}

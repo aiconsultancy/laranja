@@ -813,8 +813,9 @@ for (const address of [url, url + "/view"]) {
   );
 }
 
-test("signed history retains the JUnit verifier receiver and withholds a withdrawn proof", () =>
-  Effect.gen(function* () {
+test("signed history retains the JUnit verifier receiver and withholds a withdrawn proof", () => {
+  const controller = new AbortController();
+  return Effect.gen(function* () {
     const db = yield* open(yield* database);
     const writer = {
       current: Effect.succeed(setup),
@@ -841,12 +842,17 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
       digest: hash(bytes),
     });
     let live = true;
+    let permitted = true;
+    let eligibility = 0;
     let proofs = 0;
     const source: ReturnType<Host["reader"]> = {
       read: trees(),
-      eligible: (_, entry) =>
-        entry.action === "reuse" && entry.run.id === run.id,
-      authorizedHistory: (_, key) => key?.fingerprint === run.key.fingerprint,
+      eligible: (_, entry) => {
+        eligibility++;
+        return entry.action === "reuse" && entry.run.id === run.id;
+      },
+      authorizedHistory: (_, key) =>
+        permitted && key?.fingerprint === run.key.fingerprint,
       confirmedHistory: (_, _key, chain) => chain.run?.id === run.id,
       verifiedJUnit(_, evidence) {
         proofs++;
@@ -920,65 +926,26 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
     ).toBe("grant");
     expect(at).toBe((now + 60) * 1000);
     expect(proofs).toBe(verified);
-  }).pipe(Effect.scoped, Effect.runPromise));
-
-for (const address of [url, url + "/view"]) {
-  test.each(["source", "first probe", "second probe"] as const)(
-    "withdrawal during %s prevents the next private read at " + address,
-    (point) => {
-      const controller = new AbortController();
-      return Effect.gen(function* () {
-        const { db, reader, host } = yield* fixture;
-        const input = request(reader, address);
-        const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
-        let opened = false;
-        let sources = 0;
-        let queries = 0;
-        let live = true;
-        const prepare = db.prepare.bind(db);
-        db.prepare = (sql) => {
-          if (sql.startsWith("SELECT entry")) queries++;
-          if (
-            sql === "PRAGMA fullfsync" &&
-            point !== "source" &&
-            queries === (point === "first probe" ? 0 : 1)
-          )
-            live = false;
-          return prepare(sql);
-        };
-        const read = readPipeline(
-          db,
-          {
-            ...host,
-            canDiscloseHistory(...args) {
-              if (opened && point === "source") controller.abort();
-              return live && host.canDiscloseHistory(...args);
-            },
-            reader(who) {
-              opened = true;
-              const source = host.reader(who);
-              return {
-                ...source,
-                read(input) {
-                  sources++;
-                  return source.read(input);
-                },
-              };
-            },
-          },
-          input,
-        );
-        const exit = yield* Effect.promise(() =>
-          run(read, { signal: controller.signal }),
-        );
-        expect(input.signal.aborted).toBe(false);
-        if (point === "source") {
-          expect(controller.signal.aborted).toBe(true);
-          expect(sources).toBe(0);
-        } else expect(live).toBe(false);
-        expect(queries).toBe(point === "second probe" ? 1 : 0);
-        expect(exit._tag).toBe("Failure");
-      }).pipe(Effect.scoped, Effect.runPromise);
-    },
-  );
-}
+    const previous = eligibility;
+    const execute = Effect.runPromiseExitWith(yield* Effect.context<never>());
+    db.prepare = (sql) => {
+      if (sql.startsWith("SELECT entry")) controller.abort();
+      return prepare(sql);
+    };
+    const cancelled = yield* Effect.promise(() =>
+      execute(read(), { signal: controller.signal }),
+    );
+    expect(cancelled._tag).toBe("Failure");
+    expect(controller.signal.aborted).toBe(true);
+    expect(proofs).toBe(verified);
+    expect(eligibility).toBe(previous);
+    db.prepare = (sql) => {
+      if (sql.startsWith("SELECT entry")) permitted = false;
+      return prepare(sql);
+    };
+    expect((yield* Effect.flip(read())).phase).toBe("grant");
+    expect(permitted).toBe(false);
+    expect(eligibility).toBe(previous);
+    expect(proofs).toBe(verified);
+  }).pipe(Effect.scoped, Effect.runPromise);
+});
