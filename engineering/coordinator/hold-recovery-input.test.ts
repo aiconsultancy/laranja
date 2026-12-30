@@ -608,6 +608,8 @@ test("a pending interruption under the caller mask still cancels unread signed i
 test.each([
   "interrupt",
   "masked interrupt",
+  "exit interrupt",
+  "masked exit interrupt",
   "authority defect",
   "release defect",
 ])("the signed adapter closes on a final admission %s", (fault) =>
@@ -626,10 +628,15 @@ test.each([
         ),
       ),
     );
+    const atExit = fault.includes("exit interrupt");
     let final = false;
     let checked = false;
     let finished = false;
     let scheduled = false;
+    let callerOwns = false;
+    let ownedAtYield = false;
+    let restored = false;
+    let delivered = false;
     let sibling: Response | undefined;
     const queued = Response.json(heldGateway);
     const task = yield* Effect.gen(function* () {
@@ -638,7 +645,11 @@ test.each([
       scheduler.shouldYield = (running) => {
         if (running !== adapter || !finished || scheduled) return false;
         scheduled = true;
-        if (window.active()) sibling = queued;
+        ownedAtYield = callerOwns;
+        if (atExit) adapter.interruptUnsafe();
+        // A yield before ownership transfer would expose a queued reply
+        // inside the adapter. After transfer the host owns refusal.
+        if (!callerOwns && window.active()) sibling = queued;
         return true;
       };
       const read = signed(scope, input, {
@@ -647,11 +658,13 @@ test.each([
           const finish = window.observeAbort(source);
           return (check) => {
             final = true;
-            if (fault === "release defect")
-              throw new Error("private diagnostic");
-            const accepted = finish(check);
-            finished = true;
-            return accepted;
+            try {
+              if (fault === "release defect")
+                throw new Error("private diagnostic");
+              return finish(check);
+            } finally {
+              finished = true;
+            }
           };
         },
         current() {
@@ -659,20 +672,48 @@ test.each([
             checked = true;
             if (fault === "authority defect")
               throw new Error("private diagnostic");
-            adapter.interruptUnsafe();
-            if (window.active()) sibling = queued;
+            if (!atExit) {
+              adapter.interruptUnsafe();
+              if (window.active()) sibling = queued;
+            }
           }
           return true;
         },
       });
+      const receive = read.pipe(
+        Effect.flatMap((reply) => {
+          callerOwns = reply.status === 200;
+          // Force a scheduler boundary before the host attempts delivery.
+          return Effect.interruptible(
+            Effect.sync(() => {
+              delivered = window.active();
+              return reply;
+            }),
+          );
+        }),
+      );
       return yield* (
-        fault === "masked interrupt" ? Effect.uninterruptible(read) : read
-      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
+        fault.startsWith("masked") ? Effect.uninterruptible(receive) : receive
+      ).pipe(
+        Effect.onExit(() =>
+          Effect.sync(() => {
+            restored = !adapter.getRef(Scheduler.PreventSchedulerYield);
+          }),
+        ),
+        Effect.provideService(Scheduler.Scheduler, scheduler),
+        Effect.onError(() =>
+          callerOwns ? Effect.sync(window.close) : Effect.void,
+        ),
+      );
     }).pipe(Effect.forkChild);
     const result = yield* Fiber.await(task);
     expect(final).toBe(true);
     expect(checked).toBe(fault !== "release defect");
-    expect(scheduled).toBe(!fault.endsWith("defect"));
+    expect(scheduled).toBe(true);
+    expect(restored).toBe(true);
+    expect(ownedAtYield).toBe(atExit);
+    expect(callerOwns).toBe(atExit);
+    expect(delivered).toBe(false);
     expect(sibling).toBeUndefined();
     expect(input.signal.aborted).toBe(false);
     if (fault.endsWith("defect"))
@@ -688,6 +729,72 @@ test.each([
       ).toBe(true);
     expect(window.active()).toBe(false);
   }).pipe(Effect.runPromise),
+);
+
+test.each([true, false])(
+  "concurrent signed replies share admission and preserve caller scheduling (prevent yield %s)",
+  (prevent) =>
+    Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const scheduler = new Scheduler.MixedScheduler();
+      let checked = 0;
+      let received = 0;
+      let gap = false;
+      let yielded = false;
+      scheduler.shouldYield = () => {
+        if (!checked || yielded) return false;
+        gap = checked !== received;
+        yielded = true;
+        return true;
+      };
+      const signed = coordinatorRequest(
+        Effect.succeed(() =>
+          Promise.resolve(
+            new WorkerdResponse("{}", {
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            }),
+          ),
+        ),
+      );
+      const read = Effect.gen(function* () {
+        const owner = yield* Effect.fiber;
+        return yield* signed(
+          scope,
+          new Request(url, { method: "POST", body: "{}" }),
+          {
+            ...window,
+            current: () => true,
+            observeAbort(source) {
+              const finish = window.observeAbort(source);
+              return (check) => {
+                const admitted = finish(check);
+                checked++;
+                return admitted;
+              };
+            },
+          },
+        ).pipe(
+          Effect.flatMap((reply) => {
+            received++;
+            const restored =
+              owner.getRef(Scheduler.PreventSchedulerYield) === prevent;
+            return Effect.sync(() => restored && reply.status === 200);
+          }),
+        );
+      });
+      const outcomes = yield* Effect.all([read, read], { concurrency: 2 }).pipe(
+        Effect.provideService(Scheduler.Scheduler, scheduler),
+        Effect.provideService(Scheduler.PreventSchedulerYield, prevent),
+      );
+      expect(outcomes).toEqual([true, true]);
+      expect(checked).toBe(2);
+      expect(yielded).toBe(!prevent);
+      expect(gap).toBe(false);
+      expect(window.active()).toBe(true);
+    }).pipe(Effect.runPromise),
 );
 
 test.each([

@@ -81,22 +81,37 @@ test("authority and eligibility predicates cannot deliver a nested reply", () =>
     expect(sibling).toBe(false);
   }).pipe(Effect.runPromise));
 
-test("closing the window releases any remaining abort observations", () =>
-  Effect.gen(function* () {
-    const window = heldWindow(yield* Clock.Clock);
-    const finish = window.observeAbort(
-      new Request("https://example.org").signal,
-    );
-    let checked = false;
-    window.close();
-    expect(
-      finish(() => {
-        checked = true;
-        return true;
-      }),
-    ).toBe(false);
-    expect(checked).toBe(false);
-  }).pipe(Effect.runPromise));
+test.each(["close", "revocation", "expiry"])(
+  "closing the window releases abort observations (%s)",
+  (fault) =>
+    Effect.gen(function* () {
+      const wall = yield* Clock.currentTimeMillis;
+      let elapsed = 0n;
+      let allowed = true;
+      const window = heldWindow(
+        {
+          currentTimeMillisUnsafe: () => wall,
+          monotonicTimeNanosUnsafe: () => elapsed,
+        },
+        () => allowed,
+      );
+      const finish = window.observeAbort(
+        new Request("https://example.org").signal,
+      );
+      let checked = false;
+      if (fault === "close") window.close();
+      if (fault === "revocation") allowed = false;
+      if (fault === "expiry") elapsed = 31_000_000_000n;
+      expect(window.active()).toBe(false);
+      expect(
+        finish(() => {
+          checked = true;
+          return true;
+        }),
+      ).toBe(false);
+      expect(checked).toBe(false);
+    }).pipe(Effect.runPromise),
+);
 
 test("an independent nested finish refuses both decisions", () =>
   Effect.gen(function* () {

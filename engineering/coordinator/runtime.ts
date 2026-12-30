@@ -3,7 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { Effect, Option, Schema, ScopedRef, Semaphore } from "effect";
+import {
+  Context,
+  Effect,
+  Option,
+  Scheduler,
+  Schema,
+  ScopedRef,
+  Semaphore,
+} from "effect";
 import {
   CoreHeaders,
   Miniflare,
@@ -19,7 +27,6 @@ import {
   heldBytes,
 } from "../../src/hosts/environment-binding.ts";
 import {
-  finalAdmission,
   operatorGuard,
   type RecoveryWindow,
 } from "../../src/hosts/environment-clock.ts";
@@ -193,12 +200,11 @@ function watchStatus(request: Request, window?: Admission) {
       close();
       local.abort();
     },
-    finish: (success: boolean) => {
-      signal.removeEventListener("abort", close);
-      return finish && window
+    detach: () => signal.removeEventListener("abort", close),
+    finish: (success: boolean) =>
+      finish && window
         ? finish(() => success && window.current() && active())
-        : success && active();
-    },
+        : success && active(),
   };
 }
 
@@ -265,31 +271,68 @@ const statusRequest = Effect.fnUntraced(function* (
         Effect.uninterruptible,
         operatorGuard(watch.revoke),
         Effect.interruptible,
+        Effect.map((response) => ({ response, finish: watch.finish })),
       ),
-    (watch, exit) => {
-      if (exit._tag === "Failure")
-        return abandon().pipe(
-          Effect.ensuring(Effect.sync(() => watch.finish(false))),
-        );
-      // The uninterruptible release makes the final authority decision
-      // after every join, before dropping shared observation.
-      return finalAdmission(guard.close, () => {
-        const success = exit.value.status === 200;
-        const admitted = watch.finish(success);
-        return !success || admitted ? undefined : error(503);
-      });
-    },
-  ).pipe(
-    Effect.onError(() => Effect.sync(guard.close)),
-    Effect.catchIf((failure) => failure instanceof Response, Effect.succeed),
-    Effect.catchDefect(() => Effect.fail(refusal())),
-  );
+    // Release the transport listener here. A successful read retains its
+    // window observation through the outermost synchronous handoff.
+    (watch, exit) =>
+      (exit._tag === "Failure" ? abandon() : Effect.void).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            watch.detach();
+            if (exit._tag === "Failure") watch.finish(false);
+          }),
+        ),
+      ),
+  ).pipe(Effect.catchDefect(() => Effect.fail(refusal())));
 });
+
+// Keep the signed return outside the traced request and its resource
+// bracket. A scoped service would restore the scheduler in a separate
+// finalizer, allowing another yield before the synchronous caller sees
+// the reply. Restore this fiber's context on both exits. Never add waits
+// or transport to this handoff. On Effect upgrades rerun the signed
+// scheduler probes in hold-recovery-input.test.ts. They check that the
+// terminal sync resumes the caller before the scheduler can yield.
+function handoff(
+  response: Response,
+  finish: (success: boolean) => boolean,
+  window?: Admission,
+) {
+  return Effect.withFiber((fiber) => {
+    const saved = fiber.context;
+    return Effect.suspend(() => {
+      fiber.setContext(
+        Context.add(saved, Scheduler.PreventSchedulerYield, true),
+      );
+      return Effect.interruptible(
+        Effect.sync(() => {
+          const success = response.status === 200;
+          const admitted = finish(success);
+          return !success || admitted ? response : error(503);
+        }),
+      );
+    }).pipe(
+      Effect.onError(() =>
+        Effect.sync(() => {
+          fiber.setContext(saved);
+          window?.close();
+        }),
+      ),
+      Effect.flatMap((reply) =>
+        Effect.sync(() => {
+          fiber.setContext(saved);
+          return reply;
+        }),
+      ),
+    );
+  }).pipe(Effect.catchDefect(() => Effect.fail(deniedTransport())));
+}
 
 export const coordinatorRequest = (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
-): CoordinatorRuntime["request"] =>
-  Effect.fn("coordinatorRuntime.request")(function* (
+): CoordinatorRuntime["request"] => {
+  const prepare = Effect.fn("coordinatorRuntime.request")(function* (
     scope: typeof Scope.Type,
     request: Request,
     window?: Admission,
@@ -326,6 +369,18 @@ export const coordinatorRequest = (
       headers: Array.from(response.headers.entries()),
     });
   });
+  return (scope, request, window) =>
+    Effect.uninterruptibleMask((restore) =>
+      restore(prepare(scope, request, window)).pipe(
+        Effect.onError(() => Effect.sync(() => window?.close())),
+        Effect.flatMap((prepared) =>
+          prepared instanceof Response
+            ? Effect.succeed(prepared)
+            : handoff(prepared.response, prepared.finish, window),
+        ),
+      ),
+    );
+};
 
 // Inspect the original Workerd metadata and stream before constructing a
 // Bun Response. Standalone control probes have no queued client deliveries.

@@ -134,18 +134,20 @@ export function recoveryWindow(
   ) => {
     if (deciding) return false;
     deciding = true;
+    let admitted = false;
     try {
-      return (
+      admitted =
         check() &&
         open() &&
         inWindow(
           (now) =>
             valid(now) && now <= last && authorized(now) && eligible(now),
         ) &&
-        open()
-      );
+        open();
+      return admitted;
     } finally {
       deciding = false;
+      if (!admitted) close();
     }
   };
   const active = (eligible?: (now: typeof Timestamp.Type) => boolean) =>
@@ -206,10 +208,10 @@ export function refuseOperator(host: {
 // that interruption before a queued sibling can run. Restrict the
 // no-yield region to a synchronous verdict and the interruption check.
 // All transport, cancellation and joins must have completed already.
-export function finalAdmission<E>(
-  close: () => void,
-  decide: () => E | undefined,
-) {
+// On Effect upgrades rerun the scheduler probes in hold-recovery-input
+// and environment-recovery-authorization. Deferred interruption must
+// close the window before the scheduler can yield again.
+function finalAdmission<E>(close: () => void, decide: () => E | undefined) {
   return Effect.suspend(() => {
     const failure = decide();
     return failure === undefined ? Effect.void : Effect.fail(failure);

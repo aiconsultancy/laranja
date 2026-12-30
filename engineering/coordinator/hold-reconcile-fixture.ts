@@ -449,7 +449,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       const revocable = { ...controls };
       const revoked = clientWindow(revocable, source);
       const revokedClient = clientWindow(revocable, source);
-      for (const window of [expired, rewound, revoked])
+      for (const window of [expired, rewound, revoked, revokedClient])
         expect(window.active()).toBe(true);
       wall = confirmation.ownerAfter + 30_001;
       expect(expired.active()).toBe(false);
