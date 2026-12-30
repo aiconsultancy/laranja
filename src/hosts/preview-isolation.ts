@@ -56,6 +56,16 @@ const reads = Schema.Struct({
   }),
 });
 const round = Schema.Struct({ retired: reads, sibling: reads });
+export function firstIsolationRead({ retired, sibling }: typeof round.Type) {
+  return [retired, sibling]
+    .flatMap(({ control, preview, deployment }) => [
+      control.startedAt,
+      preview.startedAt,
+      deployment.startedAt,
+    ])
+    .reduce((first, next) => (next < first ? next : first));
+}
+
 const put = {
   ...sample,
   ...viaWorker,
