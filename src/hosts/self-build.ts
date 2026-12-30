@@ -60,6 +60,7 @@ const coordinatorSources = [
   "delivery.ts",
   "desired.ts",
   "environment.ts",
+  "handover-access.ts",
   "handover-approval.ts",
   "handover-order.ts",
   "handover-records.ts",
