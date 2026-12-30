@@ -1118,8 +1118,8 @@ version and requires fresh approval for any subsequent command.
 
 For a signed order both paths require matching execution and approval
 history and the current staging digest at the front of the Import index.
-Each new staging records the exact executed approval (including digest) and R2 version together at
-`migration:current-import` in the same transaction. Both must match.
+Each new staging records the exact executed approval, raw order digest and R2 version together at
+`migration:current-import` in the same transaction. All three must match.
 This extra record grants no authority. A missing record leaves signed
 presence inconclusive, including after a no-op that stored no new staging.
 Give the inspector the original order type alongside its digest and record that type with the result.

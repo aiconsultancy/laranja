@@ -782,6 +782,7 @@ export const migrate = Effect.fnUntraced(function* (
     target,
     session,
     approval: proposed,
+    executionDigest,
     recheck,
   } = yield* approvedOrder(ctx, bindings, request);
   const pilot = yield* readPilot(bindings.STORE);
@@ -794,6 +795,7 @@ export const migrate = Effect.fnUntraced(function* (
       instruction,
       target,
     );
+    const rawOrder = yield* executionDigest;
     const { approval, validNow } = yield* recheck;
     yield* checkPilot(bindings.STORE, pilot);
     // Import is a comparison, never a grant. One approval stages one source. A
@@ -814,7 +816,11 @@ export const migrate = Effect.fnUntraced(function* (
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;
         if (preserve) kv.put(legacyKey, preserve);
-        kv.put(stagingKey, { execution: approval, version: source.version });
+        kv.put(stagingKey, {
+          execution: approval,
+          rawOrder,
+          version: source.version,
+        });
         kv.put(importIndexKey, index);
         kv.put(importSourceKey, source);
         recordExecution(kv, approval);

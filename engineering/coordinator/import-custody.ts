@@ -37,6 +37,7 @@ export const readSource = (kv: Pick<InspectionStore, "get">) =>
 export const stagingKey = "migration:current-import";
 const CurrentImport = Schema.Struct({
   execution: HandoverApproval,
+  rawOrder: OrderDigest,
   version: Source.fields.version,
 });
 const decodeCurrent = Schema.decodeUnknownOption(CurrentImport, {
@@ -50,6 +51,7 @@ function currentStaging(
   const stored = decodeCurrent(kv.get(stagingKey));
   return (
     Option.isSome(stored) &&
+    stored.value.rawOrder === execution.digest &&
     sameDecision(stored.value.execution, execution) &&
     stored.value.version === source.version
   );

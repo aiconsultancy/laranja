@@ -150,6 +150,7 @@ test(
             ...saved.storage,
             "migration:current-import": {
               execution: saved.storage["handover:execution:" + signed],
+              rawOrder: signed,
               version: "earlier",
             },
           },
@@ -340,6 +341,41 @@ test(
             executed: [order, later],
           },
         });
+        expect((yield* site.readImport(human, order)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "an execution under a BOM-stripping text reader cannot attest the replacement bytes",
+  () =>
+    drill((site, _host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.stage(site.importOrder);
+        expect((yield* site.approve(order, parties.approver)).status).toBe(200);
+        expect(
+          yield* site.stageOrder(site.importOrder, site.earlier, {
+            approval: parties,
+            prefix: "\uFEFF",
+          }),
+        ).not.toBe(order);
+        expect((yield* site.submit(human, order)).status).toBe(409);
+        yield* site.put(scope + "/approval-fault", "strip-order-bom");
+        expect((yield* site.submit(human, order)).status).toBe(200);
+        expect(yield* site.stage(site.importOrder)).toBe(order);
         expect((yield* site.readImport(human, order)).status).toBe(409);
         const starts = yield* Clock.currentTimeMillis;
         yield* site.put(scope + "/rules", {

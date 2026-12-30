@@ -10,6 +10,7 @@ import {
   authorityTime,
   authorize,
   pinnedControl,
+  controlBytes,
   controlRecord,
   current,
   deny,
@@ -591,7 +592,25 @@ export const checkedOrder = Effect.fnUntraced(function* (
       return yield* Effect.fail(conflict());
     return yield* current(bindings.CONTROL, session);
   });
-  return { scope, digest, order, text: record.text, session, recheck };
+  // Only a new Import uses this supplemental pin. Match the exact
+  // version read by the command without changing its replay digest.
+  const executionDigest = Effect.gen(function* () {
+    const raw = yield* controlBytes(bindings.CONTROL, orderKey);
+    if (raw.version !== record.version) return yield* Effect.fail(conflict());
+    return yield* sha256(raw.bytes).pipe(
+      Effect.flatMap(Schema.decodeEffect(OrderDigest)),
+      Effect.mapError(conflict),
+    );
+  });
+  return {
+    scope,
+    digest,
+    order,
+    text: record.text,
+    session,
+    recheck,
+    executionDigest,
+  };
 });
 
 function partiesGranted(
@@ -684,6 +703,7 @@ export const approvedOrder = Effect.fnUntraced(function* (
     session,
     approval,
     recheck: admission,
+    executionDigest: checked.executionDigest,
   };
 });
 

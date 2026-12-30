@@ -40,6 +40,7 @@ const Fault = Schema.fromJsonString(
     "switch-during-proof",
     "replace-on-writer",
     "replace-rules",
+    "strip-order-bom",
     "refresh-import-order",
     "refresh-import-window",
     "replace-receipt-order",
@@ -307,7 +308,26 @@ export class TrustedHost extends Host {
           if (name === "delete") return bucket.delete.bind(bucket);
           if (name === "get")
             return (key: string) =>
-              Effect.runPromise(beforeRead(key)).then(() => bucket.get(key));
+              Effect.runPromise(
+                Effect.gen(function* () {
+                  yield* beforeRead(key);
+                  const item = yield* Effect.promise(() => bucket.get(key));
+                  if (
+                    !item ||
+                    key !== orderKey ||
+                    (yield* fault) !== "strip-order-bom"
+                  )
+                    return item;
+                  // Simulate text normalization without changing the raw bytes.
+                  return {
+                    size: item.size,
+                    version: item.version,
+                    text: () =>
+                      item.text().then((text) => text.replace(/^\uFEFF/u, "")),
+                    arrayBuffer: () => item.arrayBuffer(),
+                  };
+                }),
+              );
           if (name === "head")
             return (key: string) =>
               bucket
