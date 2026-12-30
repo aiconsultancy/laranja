@@ -4,15 +4,24 @@ import { Clock, Effect, Schema } from "effect";
 
 import { Principal } from "../src/hosts/access.ts";
 import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
-import { verifySettingsAcceptance } from "../src/hosts/git-settings.ts";
+import {
+  acceptedSettings,
+  proposeSettings,
+  reviewSettingsPatch,
+  verifySettingsAcceptance,
+} from "../src/hosts/git-settings.ts";
 import { SyncChange } from "../src/hosts/hosted-change.ts";
 import {
   access,
+  localSnapshot,
   openProject,
   request,
+  reviewed,
   signed,
+  state,
   yaml,
 } from "./git-settings-fixture.ts";
+import { sign } from "./site-fixture.ts";
 
 test("a Viewer added as new-owner cannot displace an eligible settings author", () =>
   Effect.gen(function* () {
@@ -236,3 +245,142 @@ test.each(["refused", "failed", "expired"])(
       expect(project.retained()?.accepted).toBeNull();
     }).pipe(Effect.runPromise),
 );
+
+test.each(["read", "review", "proposal"])(
+  "the final %s clock sample cannot hide lost ownership or a stale tree",
+  (action) =>
+    Effect.gen(function* () {
+      const { project, first } = yield* reviewed();
+      const snapshot = yield* localSnapshot(project);
+      const archive = project.retained();
+      const { values } = project.storage;
+      const marker = [...values].find(([key]) =>
+        key.startsWith("preview-config/"),
+      );
+      if (!marker) return yield* Effect.die("Missing marker");
+      const text = yaml.replace("expected: 0", "expected: 1");
+      const patch = yield* proposeSettings(project, request(), text);
+      const reviewer = request(yield* Effect.promise(() => sign("reviewer")));
+      const before = project.history();
+      for (const fault of ["marker", "tree"]) {
+        let reads = 0;
+        let damaged = false;
+        const reader = {
+          ...project,
+          retained: () => {
+            reads++;
+            return project.retained();
+          },
+        };
+        const clock = sessionClock(yield* Clock.Clock, () => {
+          if (!damaged && reads === 2) {
+            damaged = true;
+            if (fault === "marker") values.delete(marker[0]);
+            else
+              project.restoreSnapshot(snapshot, archive, {
+                ...first.tree,
+                entries: new Map(),
+              });
+          }
+          return false;
+        });
+        const operation =
+          action === "read"
+            ? acceptedSettings(reader, request()).pipe(Effect.asVoid)
+            : action === "review"
+              ? reviewSettingsPatch(reader, reviewer, patch).pipe(Effect.asVoid)
+              : proposeSettings(reader, request(), text).pipe(Effect.asVoid);
+        const result = yield* Effect.result(
+          operation.pipe(Effect.provideService(Clock.Clock, clock)),
+        );
+        expect(damaged).toBe(true);
+        expect(result._tag).toBe("Failure");
+        expect(result).toMatchObject({ failure: { phase: "conflict" } });
+        expect(project.history()).toEqual(before);
+        values.set(...marker);
+        project.restoreSnapshot(snapshot, archive, first.tree);
+        yield* operation;
+      }
+    }).pipe(Effect.runPromise),
+);
+
+test.each(["removed", "demoted"])(
+  "a rejected first patch recovers when its separate reporter is %s",
+  (change) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      yield* first.locks({ guidance: false, warningHours: true });
+      expect(
+        yield* Effect.flip(verifySettingsAcceptance(first.writer(), request())),
+      ).toMatchObject({ phase: "evidence" });
+      yield* first.locks(state.locked);
+      const members = access.members.filter(
+        (member) => member.principal !== "user:reporter",
+      );
+      if (change === "demoted")
+        members.push({ principal: "user:reporter", team: "review" });
+      yield* project.setPolicy({ ...access, members });
+      const child = yield* project.next(yaml + "\n");
+      const receipt = yield* verifySettingsAcceptance(
+        child.writer(),
+        request(),
+      );
+      expect(receipt.base).toBe(first.incoming.head);
+      expect(receipt.review.reportedBy).toBe(receipt.proposal.author);
+      expect(receipt.review.candidates[0].approval?.by).toBe(
+        Principal.make("user:reviewer"),
+      );
+      expect(project.retained()?.rejected).toEqual([first.incoming.head]);
+      yield* child.cleanup;
+    }).pipe(Effect.runPromise),
+);
+
+test("a recorder cannot report success without checking the session", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const before = project.history();
+    const result = yield* Effect.result(
+      verifySettingsAcceptance(
+        { ...first.writer(), recordIfCurrent: () => true },
+        request(),
+      ),
+    );
+    expect(result._tag).toBe("Failure");
+    expect(result).toMatchObject({ failure: { phase: "store" } });
+    expect(project.history()).toEqual(before);
+  }).pipe(Effect.runPromise));
+
+test("expiry after a cleanup commit requires readback without another removal", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const store = project.storage.env.STORE;
+    const put = store.put.bind(store);
+    const before = project.history();
+    let writes = 0;
+    store.put = (...args) =>
+      put(...args).then((written) => {
+        if (written) writes++;
+        return written;
+      });
+    const clock = sessionClock(yield* Clock.Clock, () => writes > 0);
+    const refused = yield* Effect.flip(
+      first.cleanup.pipe(Effect.provideService(Clock.Clock, clock)),
+    );
+    expect(refused).toMatchObject({ phase: "conflict" });
+    expect(project.history()).toEqual(before);
+    const fresh = yield* first.refresh(access);
+    expect(fresh.incoming.review.sequence).toBeGreaterThan(
+      first.incoming.review.sequence,
+    );
+    expect(
+      fresh.incoming.review.candidates.every((row) => !row.available),
+    ).toBe(true);
+    expect(yield* Effect.flip(first.cleanup)).toMatchObject({
+      phase: "conflict",
+    });
+    expect(writes).toBe(1);
+    expect(project.retained()?.accepted).toBeNull();
+  }).pipe(Effect.runPromise));

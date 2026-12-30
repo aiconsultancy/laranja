@@ -663,9 +663,9 @@ test("a session or snapshot can expire during read, review or proposal", () =>
       ]) {
         let reads = 0;
         const race = {
+          ...host(state),
           retained: () => (reads === 1 ? retained() : retain(state)()),
           current: () => (++reads === 1 ? { ...initialized, accepted } : state),
-          verify: authorize,
         };
         expect((yield* Effect.flip(run(race))).phase).toBe("conflict");
         expect(reads).toBe(2);

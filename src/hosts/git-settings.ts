@@ -53,6 +53,9 @@ interface Host {
   readonly current: () => unknown;
   // Require the local archive to match the operator's latest independent record.
   readonly retained: () => unknown;
+  // After the session sample, compare directly against authoritative storage.
+  // Never call a projection reader or suspend inside this check.
+  readonly confirmRead: (expected: Snapshot) => boolean;
   readonly verify: ReturnType<typeof verifier>;
 }
 export interface GitSettingsDecision {
@@ -119,8 +122,17 @@ const open = Effect.fnUntraced(function* (host: Host, request: Request) {
   if (!gitSource(source)) return yield* conflict();
   const confirm = Effect.gen(function* () {
     if (!sameSnapshot(snapshot, yield* read(host))) return yield* conflict();
-    if (!actor.sessionActiveAt(yield* Clock.currentTimeMillis))
-      return yield* access();
+    const clock = yield* Clock.Clock;
+    const refusal = yield* Effect.try({
+      try: () => {
+        if (!actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
+          return access();
+        if (host.confirmRead(snapshot) !== true) return conflict();
+        return undefined;
+      },
+      catch: unavailable,
+    });
+    if (refusal) return yield* refusal;
   });
   return { actor, snapshot, confirm };
 });
@@ -431,15 +443,20 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     const clock = yield* Clock.Clock;
     const refusal = yield* Effect.try({
       try: () => {
+        const active = () =>
+          actor.sessionActiveAt(clock.currentTimeMillisUnsafe());
+        if (!active()) return access();
+        let checked = false;
         let expired = false;
         const sessionActive = () => {
-          expired ||= !actor.sessionActiveAt(clock.currentTimeMillisUnsafe());
+          checked = true;
+          expired ||= !active();
           return !expired;
         };
-        if (!sessionActive()) return access();
         const decision = { next, archive, sessionActive };
         if (host.recordIfCurrent(tip.review, snapshot, decision) !== true)
           return expired ? access() : conflict();
+        if (!checked || expired) return unavailable();
         return undefined;
       },
       catch: unavailable,

@@ -73,6 +73,8 @@ A signed Admin calls `verifySettingsAcceptance` with that observation and fresh 
 
 All handles for the scope share one authoritative snapshot. Fence the live protected tip against that snapshot until each read or decision finishes. A successor move must invalidate outstanding decisions. Reads and writes stop if the snapshot’s grants or locks differ from live controls. Verify the local tree revision and every root entry against the operator’s latest tree before either operation.
 
+After each settings read, proposal or patch review, the adapter rereads the projection and samples the signed session. The host’s synchronous `confirmRead` must then compare the exact snapshot with trusted storage, including the marker, tree, operator archive, live policy and locks. Complete the check without any external lookup or suspension.
+
 The host’s synchronous `recordIfCurrent` receives the review, expected snapshot and one decision containing `next`, `archive` and `sessionActive`. Update any older local recorder before use. The host makes these checks in one transaction.
 
 - Compare the expected snapshot with current storage and the operator’s latest record. Check live policy and locks again.
@@ -81,7 +83,7 @@ The host’s synchronous `recordIfCurrent` receives the review, expected snapsho
 - Require the supplied snapshot and archive to agree and close exactly the pending move, preserving all earlier decisions.
 - Call `sessionActive()` after the last projection lookup and immediately before the final trusted storage check. If it returns false, refuse both acceptance and rejection.
 
-If anything changed, leave the record untouched and return false. After any failure or interruption, reread the authoritative records. A `conflict` or `evidence` result alone cannot tell you whether the host recorded a rejection. Check the current receipt, pending move and rejected revisions before retrying.
+A recorder that reports success without calling `sessionActive()` causes a `store` error. This detects a broken host contract but cannot undo a write. If anything changed, leave the record untouched and return false. After any failure or interruption, reread the authoritative records. A `conflict` or `evidence` result alone cannot tell you whether the host recorded a rejection. Check the current receipt, pending move and rejected revisions before retrying.
 
 - On acceptance, retain the authenticated version 1 receipt privately as `accepted`, with its `base` and `proposal.current` as `base` and `prior`. Record the commit separately as `acceptedHead`. Only a new project starts with both receipt and marker null. A missing receipt with a populated marker stops planning.
 - On a verified policy or evidence rejection, append the protected commit to `rejected` and retain the prior values and acceptance. Keep rejected revisions across subsequent decisions and restarts. Restoring a lock or grant cannot revive a rejected commit.
@@ -102,7 +104,7 @@ The cleanup helper prepares the report before removing a ref. It checks both liv
 
 ### Recover after the protected branch moves
 
-For a wrong path, symlink, oversized file or direct push without prior approval, preserve the failed observation privately. Expose the observed `head` without `incoming` and require forward recovery. Never backfill approval for that commit. The adapter cannot record malformed evidence as a rejection. Passing it in `incoming` causes a store error and stops planning.
+When the host controls the protected move, a failed check prevents it. If an external push already moved the ref before the checks failed, record that move without `incoming` or stop reads until the full sequence is reconciled. For a wrong path, symlink, oversized file or direct push without prior approval, preserve the failed observation privately. Expose the observed `head` without `incoming` and require forward recovery. Never backfill approval for that commit. The adapter cannot record malformed evidence as a rejection. Passing it in `incoming` causes a store error and stops planning.
 
 If the last accepted commit was A and the branch moved to B without a valid acceptance, reads of the effective settings stop. Keep the receipt for A and preserve the failed evidence separately. A new pair of eligible Admins can propose and review a replacement. The patch uses B as its exact Git parent, A as `acceptedHead` and A’s settings revision and values for the comparison. Current locks preserve the corresponding values from A. If B was rejected, its revision also becomes `afterRejection`, invalidating any earlier plan for that parent. The replacement must change the bytes in B. For identical values, a trailing blank line is enough. Obtain a fresh independent approval and verify the resulting commit C against B. Only acceptance of C advances the settings revision. This accepts only the settings file. It does not certify unrelated changes inherited from B. If the branch moves again, start another review. Never reset the branch, clear the receipt or fall back to the gateway writer.
 

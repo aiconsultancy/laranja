@@ -128,6 +128,12 @@ const empty = retain(state);
 const host = (snapshot: unknown, retained: Archive = empty) => ({
   current: () => snapshot,
   retained,
+  confirmRead: (expected: Snapshot) => {
+    const current = decodeLoad({ snapshot, retained: retained() });
+    return (
+      Option.isSome(current) && sameSnapshot(expected, current.value.snapshot)
+    );
+  },
   verify: authorize,
 });
 const loseReply = (
@@ -246,6 +252,7 @@ const reserve = Effect.fnUntraced(function* (
     values,
     scopeKey,
     owns: () => projected() && reservation.owns(),
+    reserved: reservation.owns,
     ledger,
     operator,
     attempts: 0,
@@ -302,6 +309,14 @@ const projectReader = (project: Project) => ({
       ? structuredClone(project.ledger.snapshot)
       : undefined,
   retained: () => structuredClone(retainedHistory(project)),
+  confirmRead: (expected: Snapshot) => {
+    const current = load(project);
+    return (
+      project.reserved() &&
+      current !== undefined &&
+      sameSnapshot(expected, current)
+    );
+  },
   verify: authorize,
 });
 const decodeLoad = Schema.decodeUnknownOption(GitSettingsLoad, strict);
@@ -527,12 +542,13 @@ const submitPatch = Effect.fnUntraced(function* (
   const primary = candidateRef(sync, 0);
   const alternative = candidateRef(sync, 1);
   // The source operator can report a patch proposed by another Admin.
-  const reporter = replacement
-    ? author
-    : yield* signed(
-        yield* Effect.promise(() => sign("reporter")),
-        current.policy,
-      );
+  const reporter =
+    !replacement && author.canApproveChange(Principal.make("user:reporter"))
+      ? yield* signed(
+          yield* Effect.promise(() => sign("reporter")),
+          current.policy,
+        )
+      : author;
   if (!owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
   const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
