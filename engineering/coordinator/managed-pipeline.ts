@@ -133,8 +133,11 @@ const attempt = Effect.fnUntraced(function* (
     ...reader,
     current: Effect.succeed(setup),
     read: (input) =>
-      Effect.suspend(() =>
-        current() ? reader.read(input) : Effect.fail(denied()),
+      Effect.interruptible(Effect.sync(current)).pipe(
+        Effect.flatMap((ok) =>
+          ok ? reader.read(input) : Effect.fail(denied()),
+        ),
+        Effect.provideService(Scheduler.PreventSchedulerYield, true),
       ),
     authorizedHistory: (candidate, key) =>
       current() &&

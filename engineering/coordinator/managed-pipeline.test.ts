@@ -1,21 +1,27 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 import { Clock, Effect, Scheduler, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
+import { hash } from "../../src/hosts/import-site.ts";
 import {
   ManagedTestHistory,
+  ManagedJUnitEvidence,
+  finishManagedJUnit,
   ManagedRetry,
   retryManagedTest,
   reserveManagedTest,
 } from "../../src/hosts/managed-runs.ts";
 import { PlanError } from "../../src/preview-plan/index.ts";
 import { common, pin, primary } from "../../tests/inputs-fixture.ts";
-import { execution, setup, trees } from "../../tests/managed-fixture.ts";
+import { check, execution, setup, trees } from "../../tests/managed-fixture.ts";
 import { database, open } from "../../tests/managed-run-fixture.ts";
+import { sign } from "../../tests/site-fixture.ts";
 import {
   url,
   selected,
+  trackedAccess,
   binding,
   request,
   fixture,
@@ -801,6 +807,145 @@ for (const address of [url, url + "/view"]) {
         expect(controller.signal.aborted).toBe(true);
         expect(input.signal.aborted).toBe(false);
         expect(queries).toBe(prior);
+        expect(exit._tag).toBe("Failure");
+      }).pipe(Effect.scoped, Effect.runPromise);
+    },
+  );
+}
+
+test("signed history retains the JUnit verifier receiver and withholds a withdrawn proof", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const writer = {
+      current: Effect.succeed(setup),
+      read: trees(),
+      eligible: () => true,
+      verifiedJUnit: () => false,
+    };
+    const first = yield* reserveManagedTest(db, writer);
+    if (first.status !== "reserved") return yield* Effect.die("Missing job");
+    const { run } = first;
+    const bytes = readFileSync(
+      new URL("../../tests/fixtures/junit-red.xml.raw", import.meta.url),
+    );
+    const exit = {
+      run,
+      execution,
+      termination: "exited",
+      exitCode: 1,
+      durationMs: 507,
+    };
+    const proof = yield* Schema.decodeUnknownEffect(ManagedJUnitEvidence)({
+      exit,
+      path: check.report,
+      digest: hash(bytes),
+    });
+    let live = true;
+    const source: ReturnType<Host["reader"]> = {
+      read: trees(),
+      eligible: (_, entry) =>
+        entry.action === "reuse" && entry.run.id === run.id,
+      authorizedHistory: (_, key) => key?.fingerprint === run.key.fingerprint,
+      confirmedHistory: (_, _key, chain) => chain.run?.id === run.id,
+      verifiedJUnit(_, evidence) {
+        return (
+          this === source &&
+          live &&
+          Schema.toEquivalence(ManagedJUnitEvidence)(proof, evidence)
+        );
+      },
+    };
+    yield* finishManagedJUnit(
+      db,
+      {
+        ...writer,
+        verifiedJUnit: (_, evidence) =>
+          Schema.toEquivalence(ManagedJUnitEvidence)(proof, evidence),
+      },
+      { exit, path: check.report, bytes },
+    );
+    db.exec("PRAGMA query_only=ON");
+    const token = yield* Effect.promise(() => sign("reader"));
+    const read = () =>
+      readPipeline(
+        db,
+        {
+          current: () => ({ ...binding, setup }),
+          verify: trackedAccess,
+          permitted: (who) => who === "user:reader",
+          canDiscloseHistory: (who) => who === "user:reader",
+          reader: () => source,
+        },
+        request(token),
+      );
+    const response = yield* read();
+    const history = yield* decode(
+      yield* Effect.promise<unknown>(() => response.json()),
+    );
+    expect(history.test).toMatchObject({
+      status: "failed",
+      durationMs: 507,
+      runId: run.id,
+    });
+    live = false;
+    expect((yield* Effect.flip(read())).phase).toBe("grant");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+for (const address of [url, url + "/view"]) {
+  test.each(["source", "first probe", "second probe"] as const)(
+    "withdrawal during %s prevents the next private read at " + address,
+    (point) => {
+      const controller = new AbortController();
+      return Effect.gen(function* () {
+        const { db, reader, host } = yield* fixture;
+        const input = request(reader, address);
+        const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+        let opened = false;
+        let sources = 0;
+        let queries = 0;
+        let live = true;
+        const prepare = db.prepare.bind(db);
+        db.prepare = (sql) => {
+          if (sql.startsWith("SELECT entry")) queries++;
+          if (
+            sql === "PRAGMA fullfsync" &&
+            point !== "source" &&
+            queries === (point === "first probe" ? 0 : 1)
+          )
+            live = false;
+          return prepare(sql);
+        };
+        const read = readPipeline(
+          db,
+          {
+            ...host,
+            canDiscloseHistory(...args) {
+              if (opened && point === "source") controller.abort();
+              return live && host.canDiscloseHistory(...args);
+            },
+            reader(who) {
+              opened = true;
+              const source = host.reader(who);
+              return {
+                ...source,
+                read(input) {
+                  sources++;
+                  return source.read(input);
+                },
+              };
+            },
+          },
+          input,
+        );
+        const exit = yield* Effect.promise(() =>
+          run(read, { signal: controller.signal }),
+        );
+        expect(input.signal.aborted).toBe(false);
+        if (point === "source") {
+          expect(controller.signal.aborted).toBe(true);
+          expect(sources).toBe(0);
+        } else expect(live).toBe(false);
+        expect(queries).toBe(point === "second probe" ? 1 : 0);
         expect(exit._tag).toBe("Failure");
       }).pipe(Effect.scoped, Effect.runPromise);
     },

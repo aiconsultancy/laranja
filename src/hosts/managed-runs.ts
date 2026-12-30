@@ -783,8 +783,15 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
   // Observe cancellation raised by a grant callback before either query.
   // Keep the grant and the read in the same scheduler turn.
   const lookup = <A>(query: () => A) =>
-    Effect.interruptible(Effect.try({ try: permitted, catch: denied })).pipe(
-      Effect.flatMap((ok) => (ok ? store(db, query) : Effect.fail(denied()))),
+    Effect.interruptible(store(db, permitted)).pipe(
+      Effect.flatMap((ok) =>
+        ok
+          ? Effect.try({
+              try: query,
+              catch: () => PlanError.make({ phase: "store" }),
+            })
+          : Effect.fail(denied()),
+      ),
       Effect.provideService(Scheduler.PreventSchedulerYield, true),
     );
   const snapshot = (entry: typeof Stored.Type | undefined) =>
