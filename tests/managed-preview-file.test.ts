@@ -654,3 +654,20 @@ test("withdrawal during a refused plan hides the reason on export and reopen", (
       expect(failure.phase).toBe("grant");
     }
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["missing", "broken", "broken export"] as const)(
+  "withdrawal during the first lookup hides a %s record",
+  (mode) =>
+    Effect.gen(function* () {
+      const db = yield* open(yield* database);
+      if (mode === "missing") yield* initializePreviewPins(db);
+      let reads = 0;
+      const host = { canRead: () => ++reads <= 2, canCreate: () => false };
+      const failure =
+        mode === "broken export"
+          ? yield* Effect.flip(retainManagedPreview(db, host, selection))
+          : yield* Effect.flip(reopenManagedPreview(db, host, selection, ""));
+      expect(failure.phase).toBe("grant");
+      expect(reads).toBeGreaterThan(2);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);

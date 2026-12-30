@@ -114,9 +114,12 @@ export const reopenManagedPreview = Effect.fn("hosts.reopenManagedPreview")(
   ) {
     const preview = yield* authorize(host, reserved);
     const { operation } = preview;
-    const retained = yield* managedStore(db, () =>
-      allowed(() => host.canRead(preview)) ? read(db, operation) : null,
-    ).pipe(Effect.mapError(disclosure(host, preview)));
+    const lookup = managedStore(db, () => {
+      if (!allowed(() => host.canRead(preview))) return null;
+      const pin = read(db, operation);
+      return allowed(() => host.canRead(preview)) ? pin : null;
+    }).pipe(Effect.mapError(disclosure(host, preview)));
+    const retained = yield* lookup;
     if (retained === null) return yield* denied();
     if (!retained) return yield* mismatch();
     const plan = yield* importManagedPreview(
@@ -126,11 +129,7 @@ export const reopenManagedPreview = Effect.fn("hosts.reopenManagedPreview")(
       retained,
       manifest,
     ).pipe(Effect.mapError(disclosure(host, preview)));
-    const final = yield* managedStore(db, () => {
-      if (!allowed(() => host.canRead(preview))) return null;
-      const pin = read(db, operation);
-      return allowed(() => host.canRead(preview)) ? pin : null;
-    }).pipe(Effect.mapError(disclosure(host, preview)));
+    const final = yield* lookup;
     if (final === null) return yield* denied();
     if (final !== retained) return yield* mismatch();
     return plan;
