@@ -534,12 +534,13 @@ function canAdvance(
   if (
     !saved ||
     !next ||
-    (!(fenced && pause) && !matchesImports(kv, saved.imports))
+    (!(fenced && pause) &&
+      (!matchesImports(kv, saved.imports) ||
+        !intactStaging(kv, source, session, now, saved.imports)))
   )
     return false;
   const gates: Decision[] = [];
   if (pause) {
-    if (!fenced && !intactStaging(kv, source, session, now)) return false;
     const legacy = legacySource(kv);
     if (saved.transitions.size || legacy === undefined) return false;
     const staged = matchesImport(
@@ -682,6 +683,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   // the retained executions proves the signed history is incomplete.
   const unverified =
     imports.length === 0 ||
+    !intactStaging(kv, source, checked.session, now, imports) ||
     (kv.get(importIndexKey) !== undefined && !matchesImports(kv, imports));
   return Response.json(
     {
@@ -832,7 +834,7 @@ export const migrate = Effect.fnUntraced(function* (
         return true;
       });
       if (!committed) return deny();
-    }
+    } else if (!validNow()) return deny();
     return Response.json(
       { writer: "pilot", epoch: 1, pointer: instruction.original },
       { headers: { "Cache-Control": "no-store" } },

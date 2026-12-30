@@ -4,6 +4,8 @@ import { Clock, Effect } from "effect";
 
 import {
   covered,
+  activate,
+  restorePaused,
   drill,
   pause,
   unsignedImport,
@@ -473,6 +475,51 @@ test(
           expires: starts + 600_000,
         });
         expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "an interrupted Pause can recover a contradictory staging but cannot activate it",
+  () =>
+    drill((site) =>
+      Effect.gen(function* () {
+        const imported = yield* site.importPilot;
+        const pin = yield* site.stage(pause);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        yield* site.put(scope + "/approval-fault", "replace-rules");
+        expect((yield* site.submit(human, pin)).status).toBe(403);
+        const { storage } = yield* site.snapshot;
+        const damaged = {
+          execution: storage["handover:execution:" + imported],
+          rawOrder: "f".repeat(64),
+          version: site.firstVersion,
+        };
+        yield* site.loadSnapshot({
+          ...storage,
+          "migration:current-import": damaged,
+        });
+        expect(yield* site.run(pause, site.paused)).toBe(pin);
+        yield* site.pinReceipt(pause);
+        const partial = yield* site.readReceipt(human, pin);
+        expect(partial.status).toBe(409);
+        expect(
+          yield* Effect.promise<unknown>(() => partial.json()),
+        ).toMatchObject({ importExecution: "unverified", order: pin });
+        const next = yield* site.stage(activate);
+        expect((yield* site.approve(next)).status).toBe(200);
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(human, next)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
+        expect(
+          (yield* site.snapshot).storage["migration:current-import"],
+        ).toEqual(damaged);
       }),
     ),
   30000,

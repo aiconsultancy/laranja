@@ -260,7 +260,10 @@ requester. The runner, observer and delegated authority are ineligible.
 Naming an approver in the order is not approval.
 
 Before upgrading, close any active relays and check the direct grants of
-existing services. Confirm the configured project matches the production
+existing services. Review prior role assignments across policy versions.
+A service previously assigned as runner, observer or delegate can change roles
+when rules are replaced. Keep approval custody independent across changes.
+Confirm the configured project matches the production
 scope before upgrading with no promotion in flight. A mismatch blocks every
 step including Restore, ordinary Import inspection and delivery under the
 same handover rules. Replacing rules invalidates pending authority.
@@ -986,7 +989,7 @@ Only if the remaining checks pass, a 409 can include the checked receipt
 with either or both of these warnings.
 
 - `"importExecution": "unverified"` means no Import execution survives or
-  the saved Import digest index disagrees with the surviving executions.
+  the saved Import index or staging evidence conflicts with the surviving executions.
   The later receipt cannot establish complete Import provenance. Preserve
   the snapshot and compare it with independent records.
 - `"reopeningEvidence": "unverified"` means a renewal displaced an approval
@@ -1150,7 +1153,13 @@ Each new staging records the exact executed approval, raw order digest and R2 ve
 `migration:current-import` in the same transaction. All three must match.
 This extra record grants no authority. If present it must agree with the
 source, index and last feasible execution before replaying or replacing
-Import or starting a new Pause. Preserve contradictions for reconciliation.
+Import, starting a new Pause or activating the coordinator. A contradictory
+record produces an unverified receipt. A downgrade that restages Import
+without updating the supplemental evidence can cause this conflict. Freeze
+writes, preserve the snapshot, original order, approvals, R2 object versions
+and provider receipts, and compare them with independent recovery copies.
+Restore only a corroborated, consistent snapshot under the recovery plan.
+Do not delete the conflicting record or retry with a new approval.
 An already fenced Pause can still finish so the operator can Restore. A missing record leaves signed
 presence inconclusive, including after a no-op that stored no new staging.
 Give the inspector the original order type alongside its digest and record that type with the result.

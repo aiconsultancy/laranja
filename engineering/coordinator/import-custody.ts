@@ -121,19 +121,31 @@ export function signedStaging(
     now,
     receiptExecutionLimit,
   );
-  const latest = history?.imports.find(
-    ({ approval }) => approval.digest === digest,
+  return (
+    !!history &&
+    !history.transitions.size &&
+    corroborates(kv, source, order, digest, policy, now, history.imports)
   );
+}
+
+function corroborates(
+  kv: InspectionStore,
+  source: typeof Source.Type,
+  order: typeof Order.Type,
+  digest: typeof OrderDigest.Type,
+  policy: InspectionPolicy,
+  now: number,
+  imports: readonly Decision[],
+) {
+  const latest = imports.find(({ approval }) => approval.digest === digest);
   const legacy = legacySource(kv);
   if (
-    !history ||
     !latest ||
     !sameOrder(latest.approval.order, order) ||
     !sameStaging(latest.approval.order, source) ||
     !currentStaging(kv, latest.approval, source) ||
-    history.transitions.size ||
     legacy === undefined ||
-    !matchesImports(kv, history.imports, digest) ||
+    !matchesImports(kv, imports, digest) ||
     !orderedPolicies(
       // Require a feasible execution of the indexed order after all
       // earlier stagings, including ties within one generation.
@@ -142,13 +154,13 @@ export function signedStaging(
         windows: [],
         suffix: [policyUse(policy.authority, now)],
       },
-      history.imports,
+      imports,
       [],
       policy,
     )
   )
     return false;
-  const stages = history.imports.map(({ approval }) => approval.order);
+  const stages = imports.map(({ approval }) => approval.order);
   return !!matchesImport(
     source,
     stages,
@@ -165,22 +177,30 @@ export function intactStaging(
   source: typeof Source.Type | undefined,
   policy: PolicySnapshot,
   now: number,
+  imports?: readonly Decision[],
 ) {
   const raw = kv.get(stagingKey);
   if (raw === undefined) return true;
   const saved = Option.getOrUndefined(decodeCurrent(raw));
-  return (
-    !!source &&
-    !!saved &&
-    signedStaging(
-      kv,
-      source,
-      saved.execution.order,
-      saved.rawOrder,
-      policy,
-      now,
-    )
-  );
+  if (!source || !saved) return false;
+  return imports
+    ? corroborates(
+        kv,
+        source,
+        saved.execution.order,
+        saved.rawOrder,
+        policy,
+        now,
+        imports,
+      )
+    : signedStaging(
+        kv,
+        source,
+        saved.execution.order,
+        saved.rawOrder,
+        policy,
+        now,
+      );
 }
 
 // Reserve room for Pause, Activate and Restore in the signed receipt
