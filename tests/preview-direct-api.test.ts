@@ -92,6 +92,14 @@ test("both direct APIs refuse anonymous and client GET and PUT under healthy con
         );
       for (const role of ["anonymousApi", "clientApi"] as const) {
         const pair = side[role];
+        const wrongPath = { ...operations.write, path: "/other" };
+        yield* failed(
+          {
+            ...side,
+            [role]: { ...pair, write: { ...pair.write, target: wrongPath } },
+          },
+          "isolation",
+        );
         for (const method of ["read", "write"] as const) {
           const probe = pair[method];
           for (const [reason, patch] of [
@@ -182,6 +190,8 @@ test("both direct APIs refuse anonymous and client GET and PUT under healthy con
         ["evidence", { verifiedThroughout: false }],
         ["evidence", { redirected: true }],
         ["evidence", { status: 503 }],
+        ["evidence", { mutationApplied: true }],
+        ["evidence", { token: "private" }],
         ["identity", { apiOrigin: other.health.apiOrigin }],
         ["identity", { backend: other.health.backend }],
         ["identity", { target: operations.read }],
@@ -195,7 +205,7 @@ test("both direct APIs refuse anonymous and client GET and PUT under healthy con
         );
       }
     }
-    yield* Effect.flip(
+    const missing = yield* Effect.flip(
       assess({
         ...trace,
         isolation: {
@@ -204,6 +214,7 @@ test("both direct APIs refuse anonymous and client GET and PUT under healthy con
         },
       }),
     );
+    expect(missing.reason).toBe("evidence");
     yield* TestClock.setTime(start + 60000);
     expect((yield* Effect.flip(assess(trace))).reason).toBe("timing");
   }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));
