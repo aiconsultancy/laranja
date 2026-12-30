@@ -102,6 +102,7 @@ test.each([
             },
             checkpoint,
             Timestamp.make(checkpoint.wall + 60_000),
+            () => true,
           ),
           refuse() {
             closed = true;

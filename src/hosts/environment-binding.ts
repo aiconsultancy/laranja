@@ -2,11 +2,7 @@ import { Effect, Schema } from "effect";
 
 import { State } from "../release/index.ts";
 import { Policy } from "./access.ts";
-import {
-  guardReadExit,
-  operatorGuard,
-  type RecoveryWindow,
-} from "./environment-clock.ts";
+import { operatorGuard, type RecoveryWindow } from "./environment-clock.ts";
 import {
   EnvironmentInput,
   type EnvironmentSession,
@@ -93,7 +89,7 @@ export function guardRecovery<E>(
     // Pipeline admission already owns unread input even if a pending
     // interrupt prevents this guard starting under the caller's mask.
     Effect.interruptible,
-    guardReadExit(close),
+    Effect.onError(() => Effect.sync(close)),
   );
 }
 

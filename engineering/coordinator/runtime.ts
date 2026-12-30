@@ -19,7 +19,7 @@ import {
   heldBytes,
 } from "../../src/hosts/environment-binding.ts";
 import {
-  guardReadExit,
+  finalAdmission,
   operatorGuard,
   type RecoveryWindow,
 } from "../../src/hosts/environment-clock.ts";
@@ -273,14 +273,14 @@ const statusRequest = Effect.fnUntraced(function* (
         );
       // The uninterruptible release makes the final authority decision
       // after every join, before dropping shared observation.
-      return Effect.suspend(() => {
+      return finalAdmission(guard.close, () => {
         const success = exit.value.status === 200;
         const admitted = watch.finish(success);
-        return !success || admitted ? Effect.void : Effect.fail(error(503));
+        return !success || admitted ? undefined : error(503);
       });
     },
   ).pipe(
-    guardReadExit(guard.close),
+    Effect.onError(() => Effect.sync(guard.close)),
     Effect.catchIf((failure) => failure instanceof Response, Effect.succeed),
     Effect.catchDefect(() => Effect.fail(refusal())),
   );

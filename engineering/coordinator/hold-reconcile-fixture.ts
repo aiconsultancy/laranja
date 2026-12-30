@@ -448,6 +448,7 @@ export const retainIncident = Effect.fnUntraced(function* (
       const rewound = clientWindow(controls, source);
       const revocable = { ...controls };
       const revoked = clientWindow(revocable, source);
+      const revokedClient = clientWindow(revocable, source);
       for (const window of [expired, rewound, revoked])
         expect(window.active()).toBe(true);
       wall = confirmation.ownerAfter + 30_001;
@@ -460,7 +461,7 @@ export const retainIncident = Effect.fnUntraced(function* (
         revoked: [dispatch.decision.approver],
       };
       expect(revoked.window.active()).toBe(false);
-      expect(revoked.active()).toBe(false);
+      expect(revokedClient.active()).toBe(false);
       revocable.rules = controls.rules;
       // Reopen coordinator storage before the very first receipt readback.
       yield* host.restart;

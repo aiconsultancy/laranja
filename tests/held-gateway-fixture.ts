@@ -41,11 +41,15 @@ export const heldGateway = Schema.decodeSync(HeldGateway)({
   actions: [],
 });
 
-export function heldWindow(clock: OperatorClock) {
+export function heldWindow(
+  clock: OperatorClock,
+  authorized: () => boolean = () => true,
+) {
   const checkpoint = operatorCheckpoint(clock);
   return recoveryWindow(
     clock,
     checkpoint,
     Timestamp.make(checkpoint.wall + 60_000),
+    authorized,
   );
 }

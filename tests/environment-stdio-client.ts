@@ -154,6 +154,7 @@ export const client = Effect.fnUntraced(function* (
       Timestamp.make(
         checkpoint.wall + (pauseAfterCurrent?.authorityMs ?? 60_000),
       ),
+      () => true,
     );
   };
   const window = sharedWindow ?? openWindow();

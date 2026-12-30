@@ -1,4 +1,4 @@
-import { Cause, type Clock, Effect, Schema, Scope } from "effect";
+import { Cause, type Clock, Effect, Scheduler, Schema, Scope } from "effect";
 
 import { Timestamp } from "./diagnostic-time.ts";
 
@@ -93,7 +93,7 @@ export function recoveryWindow(
   clock: OperatorClock,
   checkpoint: ReturnType<typeof operatorCheckpoint>,
   authorityExpires: typeof Timestamp.Type,
-  authorized: (now: typeof Timestamp.Type) => boolean = () => true,
+  authorized: (now: typeof Timestamp.Type) => boolean,
 ) {
   const valid = Schema.is(Timestamp);
   const last =
@@ -111,11 +111,15 @@ export function recoveryWindow(
   // An earlier abort listener can attempt sibling delivery before the
   // protected listener runs. Observe the source state on every admission.
   const signals = new Set<{ source: AbortSignal }>();
+  const close = () => {
+    closed = true;
+    signals.clear();
+  };
   const open = () => {
     if (closed) return false;
     for (const { source } of signals)
       if (source.aborted) {
-        closed = true;
+        close();
         return false;
       }
     return true;
@@ -150,19 +154,19 @@ export function recoveryWindow(
     observeAbort(source: AbortSignal) {
       // Multiple requests can share a signal and finish independently.
       const entry = { source };
-      signals.add(entry);
+      if (!closed) signals.add(entry);
       // Keep the source registered while the last authority and clock
       // checks run. A synchronous disconnect can attempt sibling delivery.
       let used = false;
       return (check: () => boolean) => {
-        if (used) return false;
+        if (used || !signals.has(entry)) return false;
         used = true;
         let admitted = false;
         try {
           admitted = decide(check);
           return admitted;
         } finally {
-          if (!admitted) closed = true;
+          if (!admitted) close();
           signals.delete(entry);
         }
       };
@@ -170,11 +174,9 @@ export function recoveryWindow(
     timeout: <E = never>(refuse: () => void, begin?: DeadlineCheck<E>) =>
       operatorTimeout(sample, refuse, pending, active, begin),
     active,
-    close: () => {
-      closed = true;
-    },
+    close,
     notify: (refuse: () => void) => {
-      closed = true;
+      close();
       try {
         refuse();
         return true;
@@ -200,16 +202,23 @@ export function refuseOperator(host: {
   return host.window.notify(() => host.refuse());
 }
 
-// A caller can mask interruption through cleanup. Check for pending
-// interruption after release, never before taking ownership of unread
-// input. A failed exit must revoke siblings even after the watcher joins.
-export const guardReadExit =
-  (close: () => void) =>
-  <A, E, R>(read: Effect.Effect<A, E, R>) =>
-    read.pipe(
-      Effect.tap(Effect.interruptible(Effect.void)),
-      Effect.onError(() => Effect.sync(close)),
-    );
+// A callback in the masked release can interrupt its own fiber. Process
+// that interruption before a queued sibling can run. Restrict the
+// no-yield region to a synchronous verdict and the interruption check.
+// All transport, cancellation and joins must have completed already.
+export function finalAdmission<E>(
+  close: () => void,
+  decide: () => E | undefined,
+) {
+  return Effect.suspend(() => {
+    const failure = decide();
+    return failure === undefined ? Effect.void : Effect.fail(failure);
+  }).pipe(
+    Effect.tap(Effect.interruptible(Effect.void)),
+    Effect.onError(() => Effect.sync(close)),
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
+  );
+}
 
 // Keep a separate observer alive through uninterruptible cleanup. On
 // cancellation it can refuse immediately while raceFirst still joins work.
@@ -330,13 +339,15 @@ const operatorTimeout =
           Effect.tap(check),
         );
       },
-      (stage, exit) =>
-        Effect.suspend(() => {
-          try {
-            const failure = stage.finish?.(exit._tag === "Success");
-            return failure === undefined ? Effect.void : Effect.fail(failure);
-          } finally {
-            pending.delete(stage);
-          }
-        }),
+      (stage, exit) => {
+        const { finish } = stage;
+        const release = Effect.sync(() => {
+          pending.delete(stage);
+        });
+        return finish
+          ? finalAdmission(refuse, () => finish(exit._tag === "Success")).pipe(
+              Effect.ensuring(release),
+            )
+          : release;
+      },
     );

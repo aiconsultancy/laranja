@@ -628,10 +628,19 @@ test.each([
     );
     let final = false;
     let checked = false;
+    let finished = false;
+    let scheduled = false;
     let sibling: Response | undefined;
     const queued = Response.json(heldGateway);
     const task = yield* Effect.gen(function* () {
       const adapter = yield* Effect.fiber;
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = (running) => {
+        if (running !== adapter || !finished || scheduled) return false;
+        scheduled = true;
+        if (window.active()) sibling = queued;
+        return true;
+      };
       const read = signed(scope, input, {
         ...window,
         observeAbort(source) {
@@ -640,7 +649,9 @@ test.each([
             final = true;
             if (fault === "release defect")
               throw new Error("private diagnostic");
-            return finish(check);
+            const accepted = finish(check);
+            finished = true;
+            return accepted;
           };
         },
         current() {
@@ -654,13 +665,14 @@ test.each([
           return true;
         },
       });
-      return yield* fault === "masked interrupt"
-        ? Effect.uninterruptible(read)
-        : read;
+      return yield* (
+        fault === "masked interrupt" ? Effect.uninterruptible(read) : read
+      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
     }).pipe(Effect.forkChild);
     const result = yield* Fiber.await(task);
     expect(final).toBe(true);
     expect(checked).toBe(fault !== "release defect");
+    expect(scheduled).toBe(!fault.endsWith("defect"));
     expect(sibling).toBeUndefined();
     expect(input.signal.aborted).toBe(false);
     if (fault.endsWith("defect"))

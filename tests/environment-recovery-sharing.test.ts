@@ -48,6 +48,7 @@ test.each([
         clock,
         operatorCheckpoint(clock),
         Timestamp.make(wall + authorityMs),
+        () => true,
       );
       elapsed = 5_000_000_000n;
       let received = false;
@@ -401,6 +402,7 @@ test.each([
         clock,
         operatorCheckpoint(clock),
         Timestamp.make(now + expiry),
+        () => true,
       );
       const advance = Effect.sync(() => {
         millis = 9000;
@@ -881,6 +883,7 @@ test.each(["cli", "input"])(
         clock,
         operatorCheckpoint(clock),
         Timestamp.make(now + 5000),
+        () => true,
       );
       let refused = false;
       const refuse = () => {

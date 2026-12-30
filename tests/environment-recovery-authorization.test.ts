@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Cause, Clock, Effect, Fiber, Latch } from "effect";
+import { Cause, Clock, Effect, Fiber, Latch, Scheduler } from "effect";
 import { TestClock } from "effect/testing";
 import { customFetch } from "jose";
 
@@ -63,6 +63,57 @@ test("recursive finish cannot drop observation from the original decision", () =
   }).pipe(Effect.runPromise);
 });
 
+test("authority and eligibility predicates cannot deliver a nested reply", () =>
+  Effect.gen(function* () {
+    let attempt = () => false;
+    let sibling = false;
+    const window = heldWindow(yield* Clock.Clock, () => {
+      sibling ||= attempt();
+      return true;
+    });
+    attempt = window.active;
+    expect(
+      window.active(() => {
+        sibling ||= attempt();
+        return true;
+      }),
+    ).toBe(true);
+    expect(sibling).toBe(false);
+  }).pipe(Effect.runPromise));
+
+test("closing the window releases any remaining abort observations", () =>
+  Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const finish = window.observeAbort(
+      new Request("https://example.org").signal,
+    );
+    let checked = false;
+    window.close();
+    expect(
+      finish(() => {
+        checked = true;
+        return true;
+      }),
+    ).toBe(false);
+    expect(checked).toBe(false);
+  }).pipe(Effect.runPromise));
+
+test("an independent nested finish refuses both decisions", () =>
+  Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const source = new Request("https://example.org").signal;
+    const first = window.observeAbort(source);
+    const second = window.observeAbort(source);
+    let nested = false;
+    const admitted = first(() => {
+      nested = second(() => true);
+      return true;
+    });
+    expect(nested).toBe(false);
+    expect(admitted).toBe(false);
+    expect(window.active()).toBe(false);
+  }).pipe(Effect.runPromise));
+
 test.each([9_999_999_999n, 10_000_000_000n])(
   "the gateway deadline includes the final observation at %s ns",
   (elapsed) =>
@@ -99,37 +150,89 @@ test.each([9_999_999_999n, 10_000_000_000n])(
     }).pipe(Effect.runPromise),
 );
 
+test("suspension before gateway handoff cannot outlive the request deadline", () =>
+  Effect.gen(function* () {
+    const wall = yield* Clock.currentTimeMillis;
+    let tick = 0n;
+    const window = heldWindow({
+      currentTimeMillisUnsafe: () => wall,
+      monotonicTimeNanosUnsafe: () => tick,
+    });
+    let prepared = false;
+    let delayed = false;
+    let sibling = false;
+    const reader = yield* Effect.fiber;
+    const scheduler = new Scheduler.MixedScheduler();
+    scheduler.shouldYield = (running) => {
+      if (running !== reader || !prepared || delayed) return false;
+      delayed = true;
+      tick = 10_000_000_000n;
+      sibling = window.active();
+      return true;
+    };
+    const result = yield* guardRecovery(
+      new Request("https://example.org/p/mcp"),
+      window,
+      Effect.sync(() => {
+        prepared = true;
+        return Response.json({});
+      }),
+    ).pipe(
+      Effect.provideService(Scheduler.Scheduler, scheduler),
+      Effect.result,
+    );
+    expect(delayed).toBe(true);
+    expect(sibling).toBe(false);
+    expect(result._tag).toBe("Failure");
+    expect(window.active()).toBe(false);
+  }).pipe(Effect.runPromise));
+
 test.each([true, false])(
   "interruption during gateway admission closes the window (masked %s)",
   (masked) =>
     Effect.gen(function* () {
       const window = heldWindow(yield* Clock.Clock);
       let checked = false;
+      let finished = false;
+      let scheduled = false;
       let sibling: Response | undefined;
       const queued = Response.json({});
       const task = yield* Effect.gen(function* () {
         const reader = yield* Effect.fiber;
+        const scheduler = new Scheduler.MixedScheduler();
+        scheduler.shouldYield = (running) => {
+          if (running !== reader || !finished || scheduled) return false;
+          scheduled = true;
+          if (window.active()) sibling = queued;
+          return true;
+        };
         const run = guardRecovery(
           new Request("https://example.org/p/mcp"),
           {
             ...window,
             observeAbort(source) {
               const finish = window.observeAbort(source);
-              return (check) =>
-                finish(() => {
+              return (check) => {
+                const accepted = finish(() => {
                   checked = true;
                   reader.interruptUnsafe();
                   if (window.active()) sibling = queued;
                   return check();
                 });
+                finished = true;
+                return accepted;
+              };
             },
           },
           Effect.succeed(Response.json({})),
         );
-        return yield* masked ? Effect.uninterruptible(run) : run;
+        return yield* (masked ? Effect.uninterruptible(run) : run).pipe(
+          Effect.provideService(Scheduler.Scheduler, scheduler),
+        );
       }).pipe(Effect.forkChild);
       const result = yield* Fiber.await(task);
       expect(checked).toBe(true);
+      expect(scheduled).toBe(true);
       expect(sibling).toBeUndefined();
       expect(
         result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
