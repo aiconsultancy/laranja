@@ -24,6 +24,7 @@ import {
   prior,
   request,
   localSnapshot,
+  openProject,
   retain,
   reviewed,
   signed,
@@ -412,7 +413,7 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
 test("retain a verified decision after cleanup and let new Admins restore only unlocked values", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const { accepted, retained } = yield* reviewed();
+      const { accepted, retained, project, first } = yield* reviewed();
       const policy = {
         ...access,
         members: [
@@ -448,11 +449,21 @@ test("retain a verified decision after cleanup and let new Admins restore only u
           ),
         )).phase,
       ).toBe("access");
-      const { accepted: second, retained: nextArchive } = yield* reviewed(
-        restore,
+      yield* project.setPolicy(policy);
+      yield* first.locks(current.locked);
+      const recovered = yield* openProject(
+        fixture(),
         current,
         retained,
+        project.recovery(),
       );
+      const replacement = yield* recovered.next(restore);
+      const second = yield* verifySettingsAcceptance(
+        replacement.writer(),
+        next,
+      );
+      yield* replacement.cleanup;
+      const nextArchive = recovered.retained;
       expect(yield* get).toEqual(previous);
       expect(second.base).toBe(previous.head);
       expect(second.streamId).not.toBe(accepted.streamId);

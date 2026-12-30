@@ -1,4 +1,4 @@
-import { Array, Clock, Effect, Result, Schema } from "effect";
+import { Array, Clock, Effect, Option, Result, Schema } from "effect";
 
 import {
   CandidatePin,
@@ -245,7 +245,12 @@ export const changeReviewDigest = (
 ) =>
   ReviewDigest.make(hash(actor.issuer + "\0" + actor.audience + "\0" + bytes));
 
-function compare(state: Journal, actor: Actor, bytes: string) {
+function comparisonFor(
+  state: Journal,
+  actor: ChangeAuthority,
+  bytes: string,
+  canRead: boolean,
+) {
   const {
     snapshot: { change },
     sequence,
@@ -257,7 +262,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     reviewCandidate(state, c, actor, selected),
   );
   const { proposal, proposalDigest } = currentProposal(change);
-  return Schema.decodeUnknownEffect(Comparison)({
+  return {
     scope: change.scope,
     proposal,
     proposalDigest,
@@ -273,10 +278,10 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     settings: {
       origin: "site-policy",
       environment: "preview",
-      canReport: allowed(actor, "sync"),
-      canApprove: allowed(actor, "approve"),
-      canSelect: allowed(actor, "select"),
-      canVerify: allowed(actor, "verify"),
+      canReport: canRead && canAct(actor, "sync"),
+      canApprove: canRead && canAct(actor, "approve"),
+      canSelect: canRead && canAct(actor, "select"),
+      canVerify: canRead && canAct(actor, "verify"),
     },
     history: decisions,
     candidates: reviews.map((r) => r?.row),
@@ -287,7 +292,46 @@ function compare(state: Journal, actor: Actor, bytes: string) {
           current: reviews.some((r) => r?.current),
         }
       : null,
-  }).pipe(Effect.mapError(unavailable));
+  };
+}
+
+function compare(state: Journal, actor: Actor, bytes: string) {
+  return Schema.decodeUnknownEffect(Comparison)(
+    comparisonFor(state, actor, bytes, actor.allowed("read")),
+  ).pipe(Effect.mapError(unavailable));
+}
+
+function settingsViewer<T extends ChangeAuthority>(actor: T) {
+  return { ...actor, canSelectChange: () => false, canVerify: () => false };
+}
+
+// The committing actor wrote the last approval or the latest report.
+// Rebuild its exact comparison before retaining it independently.
+const readJournal = Schema.decodeUnknownOption(codec, strict);
+const readComparison = Schema.decodeUnknownOption(Comparison, strict);
+const sameComparison = Schema.toEquivalence(Comparison);
+export function settingsJournalMatches(
+  policy: typeof Policy.Type,
+  bytes: string,
+  comparison: typeof Comparison.Type,
+) {
+  const decoded = readJournal(bytes);
+  if (Option.isNone(decoded) || decoded.value.purpose !== "git-settings")
+    return false;
+  const state = decoded.value;
+  const last = state.decisions.at(-1);
+  const principal =
+    last?.sequence === state.sequence ? last.by : state.reportedBy;
+  const actor = settingsViewer(changeAuthority(policy, principal));
+  const admin = actor.canApproveChange(principal);
+  if (
+    !admin ||
+    !policy.changeScope ||
+    !sameScope(policy.changeScope, state.snapshot.change.scope)
+  )
+    return false;
+  const expected = readComparison(comparisonFor(state, actor, bytes, admin));
+  return Option.isSome(expected) && sameComparison(expected.value, comparison);
 }
 
 export function receiptMatchesPin(
@@ -440,7 +484,13 @@ function allowed(
   actor: Actor,
   action: (typeof ChangeWrite.Type)["action"] | "read",
 ): boolean {
-  if (!actor.allowed("read")) return false;
+  return actor.allowed("read") && canAct(actor, action);
+}
+
+function canAct(
+  actor: ChangeAuthority,
+  action: (typeof ChangeWrite.Type)["action"] | "read",
+): boolean {
   switch (action) {
     case "read":
       return true;
@@ -753,7 +803,7 @@ export const coordinateSettingsChange = (
       authenticatedWith: actor.authenticatedWith,
       confirmPolicy: actor.confirmPolicy,
     },
-    { ...actor, canSelectChange: () => false, canVerify: () => false },
+    settingsViewer(actor),
     input,
     () => Effect.fail(reject(403)),
   );

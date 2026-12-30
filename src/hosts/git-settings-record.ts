@@ -123,8 +123,10 @@ export function settingsScopesMatch({ policy, source, prior }: Snapshot) {
   );
 }
 
+type History = Pick<Snapshot, (typeof historyV1)[number]>;
+
 export function pendingSettingsMove(
-  snapshot: Snapshot,
+  snapshot: History,
   tip: typeof incoming.Type,
 ) {
   return (
@@ -355,7 +357,7 @@ export function continuesSettingsReview(
 type Settlements = ReadonlyMap<typeof Revision.Type, number>;
 
 function orderedRejections(
-  { rejected, accepted }: Snapshot,
+  { rejected, accepted }: History,
   first: Settlements,
 ) {
   let previous = -1;
@@ -371,7 +373,7 @@ function orderedRejections(
 }
 
 function orderedAcceptance(
-  { accepted, acceptedHead, settled, rejected }: Snapshot,
+  { accepted, acceptedHead, settled, rejected }: History,
   first: Settlements,
 ) {
   if (!accepted) return acceptedHead === null;
@@ -398,7 +400,7 @@ export interface SettingsParents {
 // An older checkpoint may lack the first parent. Operator history
 // preserves it across later receipts and every overtaken move.
 function acyclicParents(
-  { accepted, base, rejected, settled, incoming }: Snapshot,
+  { accepted, base, rejected, settled, incoming }: History,
   first: Settlements,
   parents?: SettingsParents,
 ) {
@@ -425,7 +427,7 @@ function acyclicParents(
 // A rewind can settle the same SHA again. Only its first settlement
 // could have accepted or rejected it.
 export function consistentSettingsHistory(
-  snapshot: Snapshot,
+  snapshot: History,
   parents?: SettingsParents,
 ) {
   const { incoming, head, refGeneration, settled } = snapshot;

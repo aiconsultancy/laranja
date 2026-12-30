@@ -12,7 +12,7 @@ import {
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
 import {
-  changeReviewDigest,
+  settingsJournalMatches,
   type SettingsStore,
 } from "../src/hosts/change-coordinator.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
@@ -191,7 +191,7 @@ function fixture(
         !settingsPolicy ||
         !comparison ||
         comparison.streamId !== sha(key) ||
-        comparison.review !== changeReviewDigest(settingsPolicy, value)
+        !settingsJournalMatches(settingsPolicy, value, comparison)
       )
         return null;
       const old = stored(key);

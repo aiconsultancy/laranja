@@ -383,7 +383,10 @@ test("late approval preserves the verified parent through no-op observations and
     ).toBe(origin);
     expect(
       yield* Effect.flip(
-        reconcileSettingsSeed({ snapshot, retained }, supplied),
+        reconcileSettingsSeed(
+          { snapshot, retained },
+          { ...project.recovery(), ...supplied },
+        ),
       ),
     ).toMatchObject({ phase: "store" });
   }).pipe(Effect.runPromise));

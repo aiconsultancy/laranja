@@ -1,4 +1,4 @@
-import { Clock, Effect, Result, Schema } from "effect";
+import { Clock, Effect, Result, Schema, Struct } from "effect";
 
 import {
   ChangeScope,
@@ -6,11 +6,15 @@ import {
   type Revision,
   SourceAlias,
 } from "../preview-plan/index.ts";
-import { Policy, Principal, type verifier } from "./access.ts";
-import { changeStreamId } from "./change-coordinator.ts";
+import { Policy, Principal, type verifier, changeAuthority } from "./access.ts";
+import {
+  changeStreamId,
+  settingsJournalMatches,
+} from "./change-coordinator.ts";
 import {
   operatorParents,
   type GitSettingsHistory,
+  type GitSettingsRecovery,
 } from "./git-settings-history.ts";
 import {
   type SettingsParents,
@@ -19,6 +23,7 @@ import {
   pendingSettingsMove,
   settingsScopesMatch,
   GitSettings,
+  GitSettingsArchive,
   GitSettingsLoad,
   settingsArchive,
   GitSettingsReceipt,
@@ -216,7 +221,10 @@ function matchesCommit({ base, head, pin }: Tip) {
   return base === pin.base && head !== base && head === pin.revision;
 }
 
-function matchesChange(tip: Tip, { policy, source }: ReviewBase) {
+function matchesChange(
+  tip: Pick<Tip, "pin" | "source" | "streamId" | "review">,
+  { policy, source }: Pick<ReviewBase, "policy" | "source">,
+) {
   const { pin, review } = tip;
   return (
     sameSource(source, tip.source) &&
@@ -396,23 +404,13 @@ export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
   return loaded;
 });
 
-// Importing a legacy pair also requires independent evidence from the
-// original reservation, including all pending moves before any decision.
-export const reconcileSettingsSeed = Effect.fn("config.reconcileGitSeed")(
-  function* (input: unknown, operator: GitSettingsHistory) {
-    const loaded = yield* checkSettingsSeed(input);
-    const parents = yield* checkedParents(loaded.snapshot, operator);
-    if (
-      operator.reservation.refGeneration !== 0 ||
-      !consistentSettingsHistory(loaded.snapshot, parents)
-    )
-      return yield* unavailable();
-    return loaded;
-  },
-);
+interface DecisionContext {
+  readonly actor: Pick<Session["actor"], "canApproveChange">;
+  readonly snapshot: Snapshot;
+}
 
 const assess = Effect.fnUntraced(function* (
-  { actor, snapshot }: Session,
+  { actor, snapshot }: DecisionContext,
   current: ReviewBase,
   tip: Tip,
 ) {
@@ -443,35 +441,125 @@ const assess = Effect.fnUntraced(function* (
   });
 });
 
+// Use exactly the live decision rules when checking a prior closure.
+// Replaying a receipt never authenticates the caller or grants a write.
+const decide = Effect.fnUntraced(function* (
+  session: DecisionContext,
+  tip: Tip,
+) {
+  const { snapshot } = session;
+  const { incoming: _, ...previous } = snapshot;
+  const current = yield* proposalBase(session);
+  const result = yield* Effect.result(assess(session, current, tip));
+  if (
+    Result.isFailure(result) &&
+    result.failure.phase !== "conflict" &&
+    result.failure.phase !== "evidence"
+  )
+    return yield* result.failure;
+
+  const settled = { ...previous, settled: [...previous.settled, tip.head] };
+  const next = Result.isFailure(result)
+    ? { ...settled, rejected: [...snapshot.rejected, tip.head] }
+    : {
+        ...settled,
+        accepted: result.success,
+        acceptedHead: tip.head,
+        base: tip.base,
+        prior: tip.proposal.current,
+      };
+  const archive = settingsArchive(next);
+  return { next, archive, result };
+});
+
+const sameArchive = Schema.toEquivalence(GitSettingsArchive);
+const liveControls = Schema.Struct({
+  policy: Policy,
+  locked: GitSettingsSnapshot.fields.locked,
+});
+const sameControls = Schema.toEquivalence(liveControls);
+
+// Rebuild each state against its own controls. This checks pending
+// proposals against the preceding receipt even when later superseded.
+const replay = Effect.fnUntraced(function* ({ history }: GitSettingsRecovery) {
+  let previous: Snapshot | undefined;
+  for (const {
+    archive,
+    policy,
+    locked,
+    observed,
+    comparison,
+    journalAtMove,
+  } of history) {
+    const facts = Struct.omit(archive, ["version", "issuer", "audience"]);
+    const { snapshot } = yield* checkSettingsSeed({
+      snapshot: { owner: "git", ...facts, policy, locked },
+      retained: archive,
+    });
+    if (
+      observed
+        ? !comparison ||
+          !journalAtMove ||
+          !matchesChange({ ...observed, review: comparison }, snapshot) ||
+          !settingsJournalMatches(snapshot.policy, journalAtMove, comparison)
+        : journalAtMove !== undefined
+    )
+      return yield* unavailable();
+    const tip = previous?.incoming;
+    if (
+      previous &&
+      tip &&
+      !snapshot.incoming &&
+      snapshot.refGeneration === previous.refGeneration
+    ) {
+      const expected = yield* decide(
+        {
+          actor: changeAuthority(snapshot.policy, tip.proposal.author),
+          snapshot: {
+            ...previous,
+            policy: snapshot.policy,
+            locked: snapshot.locked,
+          },
+        },
+        tip,
+      );
+      if (!sameArchive(expected.archive, archive)) return yield* unavailable();
+    }
+    previous = snapshot;
+  }
+});
+
+// Legacy recovery requires the independently held generation-zero
+// reservation, every subsequent record and separate live controls.
+export const reconcileSettingsSeed = Effect.fn("config.reconcileGitSeed")(
+  function* (input: unknown, operator: GitSettingsRecovery) {
+    const loaded = yield* checkSettingsSeed(input);
+    const parents = yield* checkedParents(loaded.snapshot, operator);
+    const live = yield* Schema.decodeEffect(
+      liveControls,
+      strict,
+    )(operator.live).pipe(Effect.mapError(unavailable));
+    if (
+      operator.reservation.refGeneration !== 0 ||
+      !sameControls(live, loaded.snapshot) ||
+      !consistentSettingsHistory(loaded.snapshot, parents)
+    )
+      return yield* unavailable();
+    yield* replay(operator).pipe(Effect.mapError(unavailable));
+    return loaded;
+  },
+);
+
 // An authorised decision on an observed protected tip is final. A stale
 // snapshot, expired caller or unavailable store cannot decide that tip.
 export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
   function* (host: AcceptanceHost, request: Request) {
     const session = yield* open(host, request);
     const { actor, snapshot } = session;
-    const { incoming: tip, ...previous } = snapshot;
+    const tip = snapshot.incoming;
     if (!actor.canApproveChange(actor.principal)) return yield* access();
     if (!tip || !pendingSettingsMove(snapshot, tip)) return yield* conflict();
-    const current = yield* proposalBase(session);
-    const result = yield* Effect.result(assess(session, current, tip));
-    if (
-      Result.isFailure(result) &&
-      result.failure.phase !== "conflict" &&
-      result.failure.phase !== "evidence"
-    )
-      return yield* result.failure;
-
-    const settled = { ...previous, settled: [...previous.settled, tip.head] };
-    const next = Result.isFailure(result)
-      ? { ...settled, rejected: [...snapshot.rejected, tip.head] }
-      : {
-          ...settled,
-          accepted: result.success,
-          acceptedHead: tip.head,
-          base: tip.base,
-          prior: tip.proposal.current,
-        };
-    const archive = settingsArchive(next);
+    const { next, archive, result } = yield* decide(session, tip);
     const clock = yield* Clock.Clock;
     const refusal = yield* Effect.try({
       try: () => {

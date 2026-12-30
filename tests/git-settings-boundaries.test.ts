@@ -141,7 +141,7 @@ test.each([
 
 test("a failed receipt check leaves the same store available for a verified restart", () =>
   Effect.gen(function* () {
-    const { accepted, retained } = yield* reviewed();
+    const { accepted, retained, project: original } = yield* reviewed();
     const storage = fixture();
     const current = { ...initialized, accepted };
     for (const [change, phase] of [
@@ -165,7 +165,8 @@ test("a failed receipt check leaves the same store available for a verified rest
       ).toMatchObject({ phase });
       expect(storage.values.size).toBe(0);
     }
-    const project = yield* openProject(storage, current, retained);
+    const history = original.recovery();
+    const project = yield* openProject(storage, current, retained, history);
     const child = yield* project.next(
       yaml.replace("expected: 0", "expected: 1") + "\n",
     );
@@ -391,7 +392,12 @@ test("a receipt cannot accept a SHA that was already settled before its generati
     expect(yield* Effect.flip(seed(duplicate))).toMatchObject({
       phase: "store",
     });
-    const corrected = yield* openProject(storage, valid, retain(valid));
+    const corrected = yield* openProject(
+      storage,
+      valid,
+      retain(valid),
+      project.recovery(),
+    );
     expect((yield* acceptedSettings(corrected, request())).head).toBe(
       receipt.head,
     );
@@ -456,7 +462,12 @@ test("recovery binds the last rejection before acceptance across later decisions
       yield* Effect.flip(openProject(storage, truncated, retain(truncated))),
     ).toMatchObject({ phase: "store" });
     expect(storage.values.size).toBe(0);
-    const corrected = yield* openProject(storage, restored, retain(restored));
+    const corrected = yield* openProject(
+      storage,
+      restored,
+      retain(restored),
+      project.recovery(),
+    );
     expect((yield* acceptedSettings(corrected, request())).head).toBe(
       receipt.head,
     );

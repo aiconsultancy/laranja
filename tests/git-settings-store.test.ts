@@ -347,3 +347,33 @@ test("the coordinator checks the confirmed application and project independently
       expect(project.storage.values).toEqual(previous);
     }
   }).pipe(Effect.runPromise));
+
+test("the store rejects a substituted comparison even with the right stream and byte digest", () =>
+  Effect.gen(function* () {
+    const { first, project, store, key, bytes, original } = yield* pending();
+    const view = first.incoming.review;
+    const settingsPolicy = yield* Schema.decodeEffect(Policy)(access);
+    const originalHistory = project.history();
+    const options = {
+      onlyIf: { etagMatches: original.etag },
+      predecessor: bytes,
+      settingsPolicy,
+    };
+    for (const comparison of [
+      { ...view, reportedBy: first.incoming.proposal.author },
+      { ...view, history: [] },
+      { ...view, candidates: [view.candidates[0], view.candidates[0]] },
+    ] as const) {
+      expect(
+        yield* Effect.promise(() =>
+          store.putSettings(key, bytes, { ...options, comparison }),
+        ),
+      ).toBeNull();
+      expect(project.history()).toEqual(originalHistory);
+    }
+    expect(
+      yield* Effect.promise(() =>
+        store.putSettings(key, bytes, { ...options, comparison: view }),
+      ),
+    ).toEqual({});
+  }).pipe(Effect.runPromise));

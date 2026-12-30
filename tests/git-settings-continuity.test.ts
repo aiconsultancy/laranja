@@ -120,7 +120,7 @@ test("operator reports survive a lost reply and reconcile a legacy receipt befor
     const storage = fixture();
     const restore = (entries: typeof history) =>
       openProject(storage, snapshot, project.retained, {
-        reservation,
+        ...project.recovery(),
         history: entries,
       });
     for (const [index, patch, phase] of [
