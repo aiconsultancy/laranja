@@ -285,3 +285,45 @@ test(
     ),
   30000,
 );
+
+test(
+  "both paths reject a recovered source behind a retained execution",
+  () =>
+    drill((site, _host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.importPilot;
+        const later = yield* site.stage(
+          { ...site.importOrder, original: site.state, expected: site.state },
+          parties,
+          site.applied,
+        );
+        expect((yield* site.approve(later, parties.approver)).status).toBe(200);
+        expect(yield* site.stage(site.importOrder)).toBe(order);
+        const { storage } = yield* site.snapshot;
+        const approval = storage["handover:approval:" + later];
+        expect(approval).toBeDefined();
+        yield* site.loadSnapshot({
+          ...storage,
+          ["handover:execution:" + later]: approval,
+          "migration:executed-imports": {
+            legacy: null,
+            executed: [order, later],
+          },
+        });
+        expect((yield* site.readImport(human, order)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);

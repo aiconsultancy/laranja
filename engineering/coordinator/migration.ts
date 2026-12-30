@@ -24,7 +24,6 @@ import {
   hasExecutions,
   receiptExecutionLimit,
   sameDecision,
-  sameOrder,
   recordExecution,
   reopeningSequence,
   orderedPolicies,
@@ -60,7 +59,7 @@ import {
 import {
   stagingLabels,
   executionLimits,
-  currentStaging,
+  signedStaging,
   stagingKey,
   importIndexKey,
   readSource,
@@ -739,26 +738,16 @@ export const importStatus = Effect.fnUntraced(function* (
       kv.get(legacyKey) !== undefined
     )
       return conflict();
-  } else {
-    const history = executionWindows(
+  } else if (
+    !signedStaging(
       kv,
-      instruction.scope,
+      source,
+      order,
+      inspectionDigest,
       yield* Clock.currentTimeMillis,
-      receiptExecutionLimit,
-    );
-    if (
-      !history ||
-      history.transitions.size ||
-      !matchesImports(kv, history.imports, inspectionDigest) ||
-      !history.imports.some(
-        ({ approval }) =>
-          approval.digest === inspectionDigest &&
-          sameOrder(approval.order, order) &&
-          currentStaging(kv, approval, source),
-      )
     )
-      return conflict();
-  }
+  )
+    return conflict();
   yield* checkPilot(bindings.STORE, pilot);
   yield* recheck;
   return Response.json(

@@ -1131,7 +1131,10 @@ approvals can only establish the presence or absence of a matching source
 comparison. Any surviving signed approval blocks that legacy check. They cannot establish which request stored it. An index that disagrees with
 the saved executions leaves the check inconclusive.
 
-Use the version 2 status relay and coordinator together. A rollback of
+Upgrade both the status relay and coordinator before submitting an Import
+that needs version 2 evidence. The check reconciles retained comparisons
+with the current pilot generation. A positive result does not verify the
+policy timeline or authorise Pause. A rollback of
 either side makes the check inconclusive. Require HTTP `200`, `version: 2`,
 the pinned digest in `order` and the expected `orderType` (`signed` or
 `legacy`). Reject older bare answers. A result with `staged: true` confirms the exact Import comparison is in the

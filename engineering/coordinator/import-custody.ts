@@ -18,6 +18,7 @@ import {
   type PolicySnapshot,
 } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
+import type { Order } from "./handover-records.ts";
 import {
   ImportSource as Source,
   legacySource,
@@ -41,7 +42,7 @@ const CurrentImport = Schema.Struct({
 const decodeCurrent = Schema.decodeUnknownOption(CurrentImport, {
   onExcessProperty: "error",
 });
-export function currentStaging(
+function currentStaging(
   kv: InspectionStore,
   execution: typeof HandoverApproval.Type,
   source: typeof Source.Type,
@@ -99,6 +100,48 @@ export function matchesImports(
     return false;
   const keys = new Set(index.executed);
   return imports.every(({ approval }) => keys.has(approval.digest));
+}
+
+// Readback can prove staging without establishing authority to Pause.
+// Check every retained comparison against the same source as the pilot.
+export function signedStaging(
+  kv: InspectionStore,
+  source: typeof Source.Type,
+  order: typeof Order.Type,
+  digest: typeof OrderDigest.Type,
+  now: number,
+) {
+  const history = executionWindows(
+    kv,
+    source.instruction.scope,
+    now,
+    receiptExecutionLimit,
+  );
+  const legacy = legacySource(kv);
+  if (
+    !history ||
+    history.transitions.size ||
+    legacy === undefined ||
+    !matchesImports(kv, history.imports, digest)
+  )
+    return false;
+  const stages = history.imports.map(({ approval }) => approval.order);
+  if (
+    !matchesImport(
+      source,
+      stages,
+      source.target,
+      undefined,
+      legacy ?? undefined,
+    )
+  )
+    return false;
+  return history.imports.some(
+    ({ approval }) =>
+      approval.digest === digest &&
+      sameOrder(approval.order, order) &&
+      currentStaging(kv, approval, source),
+  );
 }
 
 // Reserve room for Pause, Activate and Restore in the signed receipt
