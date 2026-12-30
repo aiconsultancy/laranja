@@ -366,12 +366,18 @@ test(
       Effect.gen(function* () {
         const order = yield* site.stage(site.importOrder);
         expect((yield* site.approve(order, parties.approver)).status).toBe(200);
-        expect(
-          yield* site.stageOrder(site.importOrder, site.earlier, {
+        const prefixed = yield* site.stageOrder(
+          site.importOrder,
+          site.earlier,
+          {
             approval: parties,
             prefix: "\uFEFF",
-          }),
-        ).not.toBe(order);
+          },
+        );
+        expect(prefixed).not.toBe(order);
+        expect((yield* site.approve(prefixed, parties.approver)).status).toBe(
+          409,
+        );
         expect((yield* site.submit(human, order)).status).toBe(409);
         yield* site.put(scope + "/approval-fault", "strip-order-bom");
         expect((yield* site.approve(order, parties.approver)).status).toBe(409);
