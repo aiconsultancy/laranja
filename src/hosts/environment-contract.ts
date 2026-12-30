@@ -8,10 +8,12 @@ import {
   Receipt,
   type State,
 } from "../release/index.ts";
+import { Timestamp } from "./diagnostic-time.ts";
 import {
   ProductionEnvironment as scope,
   ServiceId,
 } from "./environment-scope.ts";
+import { GatewayRecoveryHistory, IncidentEvidencePin } from "./held-gateway.ts";
 import { PlatformRelease } from "./platform-evidence.ts";
 export const releaseServingByHeader = "X-Laranja-Release-Serving-By";
 export const ReleaseServingTime = Schema.Int.check(
@@ -96,10 +98,34 @@ export const EnvironmentView = Schema.Struct({
   actions: Schema.Array(EnvironmentInput),
   history: Schema.Array(history),
 });
+// A held gateway is a read-only reconciliation, never an offer or a
+// statement about the health of the application being held.
+export const HeldGateway = Schema.Struct({
+  scope,
+  operation,
+  generation: Generation.check(Schema.isGreaterThan(0)),
+  current: Receipt.fields.artifactDigest,
+  evidence: EvidenceId,
+  planId,
+  incidentEvidence: IncidentEvidencePin,
+  recordedAt: Timestamp,
+  gateway: GatewayRecoveryHistory,
+  writes: Schema.Literal("held"),
+  next: Schema.Literal("independent-review"),
+  actions: Schema.Tuple([]),
+});
+export const EnvironmentRead = Schema.Union([EnvironmentView, HeldGateway]);
+// This local capability cannot be selected by an HTTP client or a
+// string-valued Worker binding.
+export const recoveryReader = Symbol("operator recovery");
+export const recoveryRefusal =
+  "Stop and reconcile independently. Keep writes held.";
 export interface EnvironmentSession {
+  readonly recovery?: true;
+  readonly closeRecovery?: () => void;
   readonly get: (
     query: typeof EnvironmentQuery.Type,
-  ) => Effect.Effect<typeof EnvironmentView.Type, Response>;
+  ) => Effect.Effect<typeof EnvironmentRead.Type, Response>;
   readonly act: (
     input: typeof EnvironmentInput.Type,
   ) => Effect.Effect<typeof EnvironmentView.Type, Response>;

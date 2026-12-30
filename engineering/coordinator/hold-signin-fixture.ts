@@ -25,6 +25,7 @@ import {
 import { projectLockoutIncident } from "../../tools/lockout-incident.ts";
 import { Target } from "./delivery.ts";
 import { Environment } from "./environment.ts";
+import { beginComparison } from "./hold-client-fixture.ts";
 import type { DispatchReceipt } from "./hold-contract.ts";
 import { retainIncident } from "./hold-reconcile-fixture.ts";
 import {
@@ -262,7 +263,9 @@ export const ownerLockout = Effect.fnUntraced(function* (
       return yield* decodeReceipt(response);
     });
     const receipt = yield* reconcile;
-    const ownerAfter = yield* Clock.currentTimeMillis;
+    const timing = beginComparison(yield* Clock.Clock);
+    const { ownerAfter } = timing;
+    timing.early.suspend();
     expect(ownerAfter).toBeGreaterThanOrEqual(saved.recordedAt);
     expect(receipt).toEqual(
       yield* Schema.decodeUnknownEffect(SwitchReceipt)(expectedReceipt),
@@ -416,10 +419,11 @@ export const ownerLockout = Effect.fnUntraced(function* (
       stale,
       wrong,
       fault,
+      timing,
     );
-    return Effect.fnUntraced(function* () {
+    return Effect.fnUntraced(function* (handoff?: "suspend") {
       yield* held(yield* activeGateway(provider, retained, host));
-      yield* replay();
+      yield* replay(handoff);
     });
   });
   return { incidentEvidence, recover };

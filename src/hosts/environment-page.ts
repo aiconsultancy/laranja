@@ -4,6 +4,8 @@ import type { Tags } from "./dashboard-changes.ts";
 import {
   EnvironmentInput,
   type EnvironmentSession,
+  type EnvironmentRead,
+  type HeldGateway,
   type EnvironmentView,
 } from "./environment-contract.ts";
 import { form } from "./gateway-input.ts";
@@ -31,7 +33,10 @@ const phases = {
 export const visitEnvironment = Effect.fn("dashboard.visitEnvironment")(
   function* (request: Request, environment: EnvironmentSession) {
     if (request.method === "GET") return yield* environment.get({});
-    if (request.method !== "POST") return new Response(null, { status: 405 });
+    if (environment.recovery || request.method !== "POST") {
+      environment.closeRecovery?.();
+      return new Response(null, { status: 405 });
+    }
     const fields = yield* form(request, 4096);
     const input = Schema.decodeUnknownOption(command)(fields.get("command"), {
       onExcessProperty: "error",
@@ -140,7 +145,83 @@ function releaseEvidence(h: Tags, view: View) {
   );
 }
 
-export function environmentContent(h: Tags, view: View) {
+function recoveryContent(h: Tags, view: typeof HeldGateway.Type) {
+  const { installed, promoted, restored } = view.gateway;
+  const time = DateTime.make(view.recordedAt).pipe(
+    Option.map(DateTime.formatIso),
+    Option.getOrElse(() => "unknown"),
+  );
+  const selection = (label: string, item: typeof installed) =>
+    h.details(
+      h.summary(
+        label +
+          " · Generation " +
+          item.generation +
+          " · " +
+          item.version.slice(0, 8),
+      ),
+      h.dl(
+        h.dt("Worker version"),
+        h.dd(item.version),
+        h.dt("Deployment"),
+        h.dd(item.deployment),
+      ),
+    );
+  return h.div
+    .class("environment")
+    .children(
+      h.section(
+        h.div(h.h1("Gateway recovery"), h.p(h.bdi(view.scope))),
+        h.a.attr("href", path).children("Refresh"),
+      ),
+      h.div
+        .class("connect platform")
+        .children(
+          h.h2("Writes on hold"),
+          h.p(
+            "The gateway returned to the installed version. An independent operator must review the recovery before writes resume.",
+          ),
+          h.p(
+            "Recorded · ",
+            h.time
+              .attr("datetime", time)
+              .children(time.slice(0, 19).replace("T", " ") + " UTC"),
+          ),
+          h.details(
+            h.summary("Incident · " + view.incidentEvidence.slice(0, 12)),
+            h.dl(h.dt("Incident evidence"), h.dd(view.incidentEvidence)),
+          ),
+        ),
+      h.div
+        .class("connect platform")
+        .children(
+          h.h2("Gateway history"),
+          selection("Installed", installed),
+          selection("Promoted", promoted),
+          selection("Restored", restored),
+        ),
+      h.div
+        .class("connect platform")
+        .children(
+          h.h2("Application · Generation " + view.generation),
+          h.p("Check release health separately."),
+          h.details(
+            h.summary(view.operation),
+            h.dl(
+              h.dt("Artefact SHA-256"),
+              h.dd(view.current),
+              h.dt("Plan ID"),
+              h.dd(view.planId),
+              h.dt("Evidence ID"),
+              h.dd(view.evidence),
+            ),
+          ),
+        ),
+    );
+}
+
+export function environmentContent(h: Tags, view: typeof EnvironmentRead.Type) {
+  if ("writes" in view) return recoveryContent(h, view);
   const { current, changeId, candidate, history } = view;
   return h.div.class("environment").children(
     h.section(

@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 
-import { DateTime, Effect, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Option, Schema } from "effect";
 
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { hash } from "../../src/hosts/import-site.ts";
@@ -12,6 +12,13 @@ import {
 } from "../../tools/owner-probe-contract.ts";
 import type { Target } from "./delivery.ts";
 import type { Environment } from "./environment.ts";
+import {
+  type beginComparison,
+  bindClients,
+  clientWindow,
+  compareClients,
+  operatorSession,
+} from "./hold-client-fixture.ts";
 import {
   decisionKey,
   dispatchKey,
@@ -71,11 +78,27 @@ export const retainIncident = Effect.fnUntraced(function* (
     earlier: unknown,
     wrongProbe: unknown,
     fault: HoldFault | undefined,
+    timing: ReturnType<typeof beginComparison>,
   ) {
+    const clock = yield* Clock.Clock;
     const confirmation = yield* Schema.decodeUnknownEffect(Confirmation)(
       recovered,
       strict,
     );
+    const controls = {
+      session: yield* operatorSession(60),
+      confirmation,
+      rules: yield* Schema.decodeEffect(Rules)(policy, strict),
+    };
+    expect(confirmation.ownerAfter).toBe(OwnerAfter.make(timing.ownerAfter));
+    const clients = clientWindow(controls, timing.late.source);
+    const positive = clientWindow(controls, timing.positive.source);
+    const pending = timing.pending.map(({ client, source }) => ({
+      client,
+      window: clientWindow(controls, source),
+    }));
+    const inconsistent = clientWindow(controls, timing.inconsistent.source);
+    const withdrawal = clientWindow(controls, timing.withdrawal.source);
     const { dispatch, receipt, ownerAfter, identity, probe } = confirmation;
     const { hold } = dispatch.decision;
     const { order } = hold;
@@ -224,7 +247,9 @@ export const retainIncident = Effect.fnUntraced(function* (
       expect((yield* submit(body)).status).toBe(403);
       yield* Effect.promise(() => control.put(key, text));
     });
-    const replaceEvidence = Effect.fnUntraced(function* () {
+    const replaceEvidence = Effect.fnUntraced(function* (
+      onRefusal?: Effect.Effect<void>,
+    ) {
       // Model a mix-up between two targets for the same Worker. Both
       // replacement probes and the identity agree with the other target.
       const update = yield* Schema.decodeEffect(Schema.fromJsonString(Update))(
@@ -279,6 +304,7 @@ export const retainIncident = Effect.fnUntraced(function* (
         });
         expect((yield* submit(otherBody)).status).toBe(409);
         expect((yield* read()).status).toBe(409);
+        if (onRefusal && "owner" in change) yield* onRefusal;
         // Even a corresponding change to the staged order must fail
         // against the original durable hold.
         yield* replace(
@@ -298,7 +324,9 @@ export const retainIncident = Effect.fnUntraced(function* (
       yield* replace("hold", yield* json(order));
       yield* replaceGateway();
     });
-    if (!fault) yield* replaceEvidence();
+    // Only the separate readback-fault runtime may replace the staged
+    // evidence. Leave the positive comparison store frozen throughout.
+    if (fault === "readback-hold") yield* replaceEvidence();
     for (const actor of [reviewer, dispatch.decision.approver])
       expect((yield* submit(body, actor)).status).toBe(403);
     for (const patch of [
@@ -382,14 +410,102 @@ export const retainIncident = Effect.fnUntraced(function* (
     // Discard the first successful receipt body in the interruption
     // case. Only the exact authorised replay may supply the receipt.
     if (!fault) {
+      const firstRead = clock.currentTimeMillisUnsafe();
+      expect(freshConfirmation(confirmation, firstRead)).toBe(true);
+      const suspended = clientWindow(controls, timing.early.source);
+      expect(yield* Effect.flip(compareClients(host, suspended))).toMatchObject(
+        { phase: "grant" },
+      );
+      expect(clients.active(firstRead)).toBe(false);
+      expect(clients.active()).toBe(true);
+      for (const { client, window } of pending)
+        yield* compareClients(host, window, client);
       expect((yield* submit(body)).status).toBe(200);
+      // Separate operator windows for negative controls. Expiry, a rewind
+      // or a revoked grant closes the window across a coordinator restart.
+      const now = yield* Clock.currentTimeMillis;
+      let wall = now;
+      const sample = {
+        currentTimeMillisUnsafe: () => wall,
+        monotonicTimeNanosUnsafe: () => 0n,
+      };
+      const source = {
+        clock: sample,
+        checkpoint: { wall: confirmation.ownerAfter, tick: 0n },
+      };
+      // A signed session can expire before confirmation or grants.
+      const short = clientWindow(
+        { ...controls, session: yield* operatorSession(5) },
+        source,
+      );
+      const longer = clientWindow(controls, source);
+      expect(short.active()).toBe(true);
+      wall = short.session.exp * 1_000;
+      expect(longer.active()).toBe(true);
+      expect(short.active()).toBe(false);
+      wall = now;
+      const expired = clientWindow(controls, source);
+      const rewound = clientWindow(controls, source);
+      const revocable = { ...controls };
+      const revoked = clientWindow(revocable, source);
+      const revokedClient = clientWindow(revocable, source);
+      for (const window of [expired, rewound, revoked, revokedClient])
+        expect(window.active()).toBe(true);
+      wall = confirmation.ownerAfter + 30_001;
+      expect(expired.active()).toBe(false);
+      wall = now - 1;
+      expect(rewound.active()).toBe(false);
+      wall = now;
+      revocable.rules = {
+        ...controls.rules,
+        revoked: [dispatch.decision.approver],
+      };
+      expect(revoked.window.active()).toBe(false);
+      expect(revokedClient.active()).toBe(false);
+      revocable.rules = controls.rules;
       // Reopen coordinator storage before the very first receipt readback.
       yield* host.restart;
       expect((yield* read()).status).toBe(200);
-      yield* replaceEvidence();
+      for (const window of [
+        ...pending.map(({ window }) => window),
+        suspended,
+        short,
+        expired,
+        rewound,
+        revoked,
+      ]) {
+        expect(yield* Effect.flip(compareClients(host, window))).toMatchObject({
+          phase: "grant",
+        });
+      }
     }
     const first = yield* check(fault ? "recorded" : "replay");
-    const checkStatus = Effect.fnUntraced(function* () {
+    const expected: typeof RecoveryStatus.Type = {
+      target: order.target,
+      incidentEvidence,
+      recordedAt: first.recordedAt,
+      gateway: {
+        installed: dispatch.gateway.retained,
+        promoted: dispatch.gateway.base,
+        restored: first.gateway,
+      },
+      writes: "held",
+      next: "independent-review",
+    };
+    const retainedClients = fault
+      ? undefined
+      : yield* bindClients(host, positive, expected);
+    const changed = fault
+      ? undefined
+      : yield* bindClients(
+          host,
+          clientWindow(controls, timing.replacement.source),
+          expected,
+        );
+    let firstSecond: number | undefined;
+    const checkStatus = Effect.fnUntraced(function* (
+      handoffFault?: "refuse" | (() => void),
+    ) {
       const response = yield* read();
       expect(response.status).toBe(200);
       expect(response.headers.get("Cache-Control")).toBe("no-store");
@@ -397,30 +513,98 @@ export const retainIncident = Effect.fnUntraced(function* (
         RecoveryStatus,
         strict,
       )(yield* Effect.promise<unknown>(() => response.json()));
-      expect(status).toEqual({
-        target: order.target,
-        incidentEvidence,
-        recordedAt: first.recordedAt,
-        gateway: {
-          installed: dispatch.gateway.retained,
-          promoted: dispatch.gateway.base,
-          restored: first.gateway,
-        },
-        writes: "held",
-        next: "independent-review",
-      });
+      expect(status).toEqual(expected);
+      if (fault === "readback-hold") {
+        if (handoffFault === "refuse") {
+          yield* compareClients(host, inconsistent, status, {
+            replace: replaceEvidence,
+          });
+          expect(inconsistent.active()).toBe(false);
+        } else {
+          expect(
+            yield* Effect.flip(compareClients(host, inconsistent)),
+          ).toMatchObject({ phase: "grant" });
+        }
+      } else if (retainedClients && changed) {
+        firstSecond ??= Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        if (typeof handoffFault === "function") {
+          const untilNext =
+            (firstSecond + 1) * 1000 - (yield* Clock.currentTimeMillis);
+          if (untilNext > 0) yield* Effect.sleep(untilNext + 1);
+          expect(
+            Math.floor((yield* Clock.currentTimeMillis) / 1000),
+          ).toBeGreaterThan(firstSecond);
+        }
+        yield* retainedClients.compare();
+        expect(positive.active()).toBe(true);
+        if (handoffFault === "refuse") {
+          // Exercise a short signed assertion through the same gateway and
+          // restarted coordinator without renewing the owner checkpoint.
+          const brief = clientWindow(
+            { ...controls, session: yield* operatorSession(5) },
+            timing.short.source,
+          );
+          yield* compareClients(host, brief, status);
+          expect(brief.active()).toBe(true);
+          // Move only this reader’s wall clock to the exclusive JWT boundary
+          // after the signed 200s, inside the CLI's final delivery check.
+          const expiry = brief.session.exp * 1_000;
+          expect(freshConfirmation(confirmation, expiry)).toBe(true);
+          yield* compareClients(host, brief, status, () => {
+            timing.short.setWall(expiry);
+          });
+          expect(brief.active()).toBe(false);
+          expect(positive.active()).toBe(true);
+          yield* changed.compare();
+          changed.bindings.ENVIRONMENTS = { ...changed.namespace };
+          for (const { failure, source } of timing.rejected) {
+            const rejected = clientWindow(controls, source);
+            yield* compareClients(host, rejected, status, failure);
+            expect(rejected.active()).toBe(false);
+          }
+        } else {
+          expect(yield* Effect.flip(changed.compare())).toMatchObject({
+            phase: "grant",
+          });
+          // Restoration must not revive the window on the next restart.
+          changed.bindings.ENVIRONMENTS = changed.namespace;
+          if (handoffFault) expect(withdrawal.active()).toBe(false);
+          yield* compareClients(
+            host,
+            handoffFault ? clients : withdrawal,
+            status,
+            handoffFault ?? "withdraw",
+          );
+        }
+      }
       for (const actor of [reviewer, dispatch.decision.approver])
         expect((yield* read(actor)).status).toBe(403);
       expect((yield* read(human, query + " ")).status).toBe(403);
     });
-    yield* checkStatus();
+    // Exercise the post-confirmation evidence swap against reopened storage.
+    if (fault === "readback-hold") yield* host.restart;
+    yield* checkStatus("refuse");
     checkTransaction(
       first,
       yield* Schema.decodeEffect(Rules)(policy, strict),
       state,
     );
-    return Effect.fnUntraced(function* () {
-      yield* checkStatus();
+    return Effect.fnUntraced(function* (handoff?: "suspend") {
+      const suspend = () => {
+        // Suspension plus a wall correction hides the entire elapsed interval.
+        expect(
+          freshConfirmation(confirmation, clock.currentTimeMillisUnsafe()),
+        ).toBe(true);
+        timing.late.suspend();
+      };
+      yield* checkStatus(handoff === "suspend" ? suspend : undefined);
+      if (!fault && handoff === "suspend") {
+        expect(yield* Effect.flip(compareClients(host, clients))).toMatchObject(
+          {
+            phase: "grant",
+          },
+        );
+      }
       expect(yield* check("replay")).toEqual(first);
       expect((yield* submit(body, reviewer)).status).toBe(403);
     });
