@@ -781,7 +781,7 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     (!attempt || host.eligible(setup, attempt) === true) &&
     host.authorizedHistory(setup, key) === true;
   // Observe cancellation raised by a grant callback before either query.
-  // Keep the grant and the read in the same scheduler turn.
+  // Keep both reads and the proof between them in the same scheduler turn.
   const lookup = <A>(query: () => A) =>
     Effect.interruptible(store(db, permitted)).pipe(
       Effect.flatMap((ok) =>
@@ -792,7 +792,6 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
             })
           : Effect.fail(denied()),
       ),
-      Effect.provideService(Scheduler.PreventSchedulerYield, true),
     );
   const snapshot = (entry: typeof Stored.Type | undefined) =>
     entry && encode(entry);
@@ -826,6 +825,7 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
       );
     });
   }).pipe(
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
     Effect.catch((failure) =>
       Effect.try({ try: permitted, catch: denied }).pipe(
         Effect.flatMap((allowed) => Effect.fail(allowed ? failure : denied())),

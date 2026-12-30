@@ -841,6 +841,7 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
       digest: hash(bytes),
     });
     let live = true;
+    let proofs = 0;
     const source: ReturnType<Host["reader"]> = {
       read: trees(),
       eligible: (_, entry) =>
@@ -848,6 +849,7 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
       authorizedHistory: (_, key) => key?.fingerprint === run.key.fingerprint,
       confirmedHistory: (_, _key, chain) => chain.run?.id === run.id,
       verifiedJUnit(_, evidence) {
+        proofs++;
         return (
           this === source &&
           live &&
@@ -865,7 +867,10 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
       { exit, path: check.report, bytes },
     );
     db.exec("PRAGMA query_only=ON");
-    const token = yield* Effect.promise(() => sign("reader"));
+    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const token = yield* Effect.promise(() =>
+      sign("reader", { iat: now, exp: now + 60 }),
+    );
     const read = () =>
       readPipeline(
         db,
@@ -889,6 +894,32 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
     });
     live = false;
     expect((yield* Effect.flip(read())).phase).toBe("grant");
+    live = true;
+    const verified = proofs;
+    expect(verified).toBeGreaterThan(0);
+    let at = now * 1000 + 500;
+    const base = yield* Clock.Clock;
+    const clock: Clock.Clock = {
+      currentTimeMillis: Effect.sync(() => at),
+      currentTimeMillisUnsafe: () => at,
+      currentTimeNanos: base.currentTimeNanos,
+      currentTimeNanosUnsafe: () => base.currentTimeNanosUnsafe(),
+      monotonicTimeNanos: base.monotonicTimeNanos,
+      monotonicTimeNanosUnsafe: () => base.monotonicTimeNanosUnsafe(),
+      sleep: (duration) => base.sleep(duration),
+    };
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql) => {
+      if (sql.startsWith("SELECT entry")) at = (now + 60) * 1000;
+      return prepare(sql);
+    };
+    expect(
+      (yield* Effect.flip(
+        read().pipe(Effect.provideService(Clock.Clock, clock)),
+      )).phase,
+    ).toBe("grant");
+    expect(at).toBe((now + 60) * 1000);
+    expect(proofs).toBe(verified);
   }).pipe(Effect.scoped, Effect.runPromise));
 
 for (const address of [url, url + "/view"]) {

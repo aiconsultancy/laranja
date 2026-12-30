@@ -234,6 +234,12 @@ const readAttempt = Effect.fn("pipeline.read")(
     let originAllowed = () => true;
     let attemptAllowed = () => true;
     let timeoutAllowed = () => true;
+    const proofAllowed = () =>
+      current() &&
+      originAllowed() &&
+      attemptAllowed() &&
+      timeoutAllowed() &&
+      current();
     const open = Effect.interruptible(Effect.sync(current)).pipe(
       Effect.map((granted) =>
         granted ? host.reader(actor.principal) : undefined,
@@ -247,22 +253,28 @@ const readAttempt = Effect.fn("pipeline.read")(
           db,
           {
             read: (input) => reader.read(input),
-            confirmedHistory: (...args) => reader.confirmedHistory(...args),
+            confirmedHistory: (...args) =>
+              proofAllowed() && reader.confirmedHistory(...args),
             ...(reader.verifiedReport && {
-              verifiedReport: reader.verifiedReport.bind(reader),
+              verifiedReport: (candidate, evidence) =>
+                proofAllowed() &&
+                reader.verifiedReport?.(candidate, evidence) === true,
             }),
             ...(reader.verifiedJUnit && {
-              verifiedJUnit: reader.verifiedJUnit.bind(reader),
+              verifiedJUnit: (candidate, evidence) =>
+                proofAllowed() &&
+                reader.verifiedJUnit?.(candidate, evidence) === true,
             }),
             ...(reader.verifiedTRX && {
-              verifiedTRX: reader.verifiedTRX.bind(reader),
+              verifiedTRX: (candidate, evidence) =>
+                proofAllowed() &&
+                reader.verifiedTRX?.(candidate, evidence) === true,
             }),
             verifiedTimeout(candidate, timeout) {
               timeoutAllowed = () =>
                 reader.canDiscloseTimeout?.(candidate, timeout) === true;
               return (
-                current() &&
-                timeoutAllowed() &&
+                proofAllowed() &&
                 reader.verifiedTimeout?.(candidate, timeout) === true &&
                 timeoutAllowed() &&
                 current()
@@ -270,7 +282,7 @@ const readAttempt = Effect.fn("pipeline.read")(
             },
             eligible(candidate, entry) {
               attemptAllowed = () => reader.eligible(candidate, entry) === true;
-              return attemptAllowed();
+              return current() && attemptAllowed() && current();
             },
             authorizedHistory(candidate, key) {
               originAllowed = () =>
@@ -287,12 +299,7 @@ const readAttempt = Effect.fn("pipeline.read")(
     );
     return {
       outcome,
-      current: () =>
-        current() &&
-        originAllowed() &&
-        attemptAllowed() &&
-        timeoutAllowed() &&
-        current(),
+      current: proofAllowed,
     };
   },
   Effect.catchDefect(() => Effect.fail(denied())),
