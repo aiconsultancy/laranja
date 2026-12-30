@@ -1,41 +1,80 @@
-import { expect } from "bun:test";
-
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { Policy } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
   coordinateSettingsChange,
+  settingsJournalMatches,
 } from "../src/hosts/change-coordinator.ts";
-import { GitSettingsLoad } from "../src/hosts/git-settings-record.ts";
 import {
+  approvalSequenceAtMove,
+  SettingsCandidate,
+  type SettingsMoveEvidence,
+  reportComparisons,
+} from "../src/hosts/git-settings-history.ts";
+import {
+  checkSettingsSeed,
+  reconcileSettingsSeed,
+  continuesSettingsReview as continuesReview,
+  type GitSettingsDecision,
+  matchesDecisionEvidence,
+  settingsArchive,
   GitSettingsObservation,
   GitSettingsReceipt,
   GitSettingsSnapshot,
   observeSettingsMove,
+  simulateSettingsMove,
   verifySettingsAcceptance,
   proposeSettings,
   reviewSettingsPatch,
 } from "../src/hosts/git-settings.ts";
 import {
   ChangeDecision,
+  ChangeQuery,
   Comparison,
   SyncChange,
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
-import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
+import { configKey } from "../src/hosts/project-config.ts";
+import { PlanError } from "../src/preview-plan/index.ts";
 import {
-  CandidatePin,
-  EntryIdentity,
-  PlanError,
-  RepositoryPath,
-  Revision,
-  SourceAlias,
-} from "../src/preview-plan/index.ts";
+  access,
+  patchParticipants,
+  recoveryPolicy,
+  request,
+  samePolicy,
+  signed,
+} from "./git-settings-actors.ts";
+import {
+  type Recovery,
+  type Project,
+  allocation,
+  reserve,
+  commit,
+  load,
+  projectReader,
+  policyControl,
+  updateControls,
+  closesTip,
+  sameSnapshot,
+  decodeLoad,
+} from "./git-settings-ledger.ts";
+import {
+  type Scenario,
+  type GitTree,
+  sameTree,
+  trustedTree,
+  reconcileTrees,
+  candidateRef,
+  config,
+  blob,
+  gitMove,
+  onlySettings,
+} from "./git-settings-tree.ts";
 import { candidate } from "./hosted-client-fixture.ts";
-import { authorize, fixture, owner, policy, sign } from "./site-fixture.ts";
+import { authorize, fixture, sign } from "./site-fixture.ts";
 
-const scope = { organizationId: "studio", projectId: "shop" };
+const scope = access.changeScope;
 const source = {
   scope,
   provider: "github",
@@ -43,24 +82,6 @@ const source = {
   repositoryId: "1234",
   ref: "refs/heads/main",
 };
-const access = {
-  ...policy,
-  changeScope: scope,
-  members: [
-    ...policy.members,
-    { principal: "user:reviewer", team: "ops" },
-    { principal: "user:reporter", team: "ops" },
-  ],
-};
-const recoveryPolicy = {
-  ...access,
-  members: [
-    ...access.members,
-    { principal: "user:new-owner", team: "ops" },
-    { principal: "user:new-reviewer", team: "ops" },
-  ],
-};
-
 const base = "a".repeat(40);
 const head = "b".repeat(40);
 const prior = {
@@ -94,22 +115,30 @@ const initialized = {
   acceptedHead: head,
   settled: [head],
 };
-const request = (jwt = owner) =>
-  new Request("https://example.com", {
-    headers: { "Cf-Access-Jwt-Assertion": jwt },
-  });
-const samePolicy = Schema.toEquivalence(Policy);
+
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
-const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
+
 const sameReview = Schema.toEquivalence(Comparison);
-const samePin = Schema.toEquivalence(CandidatePin);
-const sameSource = Schema.toEquivalence(CandidatePin.fields.source);
+const sameCandidate = Schema.toEquivalence(SettingsCandidate);
 type Snapshot = typeof GitSettingsSnapshot.Type;
-type Archive = () => Snapshot["accepted"];
-const empty: Archive = () => null;
+type Archive = () => ReturnType<typeof settingsArchive> | null;
+// Seed independent synthetic histories only at setup or at a verified transition.
+function retain(snapshot: unknown) {
+  if (!Schema.is(GitSettingsSnapshot)(snapshot))
+    throw new Error("Missing Git history");
+  const saved = settingsArchive(snapshot);
+  return () => structuredClone(saved);
+}
+const empty = retain(state);
 const host = (snapshot: unknown, retained: Archive = empty) => ({
   current: () => snapshot,
   retained,
+  confirmRead: (expected: Snapshot) => {
+    const current = decodeLoad({ snapshot, retained: retained() });
+    return (
+      Option.isSome(current) && sameSnapshot(expected, current.value.snapshot)
+    );
+  },
   verify: authorize,
 });
 const loseReply = (
@@ -121,7 +150,10 @@ const loseReply = (
     throw new Error("Lost response");
   },
 });
-const restart = Effect.fnUntraced(function* (from: ReturnType<typeof host>) {
+// Inspect only the projection, including during simulated archive damage.
+const localSnapshot = Effect.fnUntraced(function* (
+  from: ReturnType<typeof host>,
+) {
   const snapshot = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(
     from.current(),
   );
@@ -137,8 +169,6 @@ expected: 0
 guidance: "Check navigation."
 warningHours: 4`;
 
-const signed = (jwt: string, policy: typeof Policy.Encoded = access) =>
-  authorize(JSON.stringify(policy), request(jwt));
 type Fixture = Omit<
   typeof state,
   "accepted" | "acceptedHead" | "rejected" | "settled" | "policy"
@@ -149,158 +179,32 @@ type Fixture = Omit<
   rejected: readonly string[];
   accepted: typeof GitSettingsReceipt.Type | null;
 };
-function target(current: Fixture, attempt: number) {
-  if (attempt === 1 && current.refGeneration === 0)
-    return { changeId: "settings", revision: head };
-  if (attempt === 1 && current.refGeneration === 1)
-    return { changeId: "restore", revision: "c".repeat(40) };
-  return {
-    changeId: "patch-" + attempt,
-    revision: undefined,
-  };
-}
-type Scenario =
-  | "normal"
-  | "late-approval"
-  | "wrong-parent"
-  | "wrong-file"
-  | "rewind"
-  | "merge"
-  | "orphan"
-  | "addition"
-  | "deletion"
-  | "empty-add"
-  | "empty-remove"
-  | "mode"
-  | "unchanged"
-  | "alternative-first"
-  | "repeat-tip"
-  | "reuse-change"
-  | "reuse-branch"
-  | "self-approval"
-  | "other-intake";
-const config = RepositoryPath.make("laranja.yaml");
-const readme = RepositoryPath.make("README.md");
-// Compare immediate root entries. Subtree identities cover every descendant
-// and preserve empty directories that a recursive file listing would omit.
-type RootEntry = typeof EntryIdentity.Type | `040000 tree ${string}`;
-interface GitTree {
-  readonly revision: typeof Revision.Type;
-  readonly entries: ReadonlyMap<typeof RepositoryPath.Type, RootEntry>;
-}
-const emptyPath = RepositoryPath.make("empty");
-const emptyTree: RootEntry = `040000 tree ${hash("tree 0\0")}`;
-const blob = (text: string, mode = "100644") =>
-  EntryIdentity.make(mode + " blob " + hash(text));
-
-function initialTree(current: Fixture): GitTree {
-  const entries = new Map<typeof RepositoryPath.Type, RootEntry>([
-    [readme, blob("Studio")],
-    [emptyPath, emptyTree],
-  ]);
-  if (current.accepted) entries.set(config, blob(current.accepted.yaml));
-  return { revision: Revision.make(current.head), entries };
-}
-
-// Model complete synthetic Git trees independently of the Change report.
-function gitMove(
+function target(
   current: Fixture,
-  revision: string | undefined,
-  text: string,
-  scenario: Scenario,
-  priorTree?: GitTree,
+  attempt: number,
+  kind: "standalone" | "shared",
 ) {
-  const unrelated = Revision.make("f".repeat(40));
-  const parent =
-    scenario === "wrong-parent" ? unrelated : Revision.make(current.head);
-  const previous =
-    scenario === "rewind" || scenario === "wrong-parent"
-      ? unrelated
-      : (priorTree?.revision ?? Revision.make(current.head));
-  const parents = [parent];
-  if (scenario === "merge") parents.push(unrelated);
-  if (scenario === "orphan") parents.pop();
-  const before = new Map((priorTree ?? initialTree(current)).entries);
-  if (scenario === "unchanged") before.set(config, blob(text));
-  const after = new Map(before);
-  if (scenario === "empty-remove") after.delete(emptyPath);
-  if (scenario === "empty-add")
-    after.set(RepositoryPath.make("extra"), emptyTree);
-  const file = scenario === "wrong-file" ? text + "\n" : text;
-  after.set(config, blob(file));
-  if (scenario === "deletion") after.delete(readme);
-  if (scenario === "mode") after.set(readme, blob("Studio", "100755"));
-  if (scenario === "addition")
-    after.set(RepositoryPath.make("other.txt"), blob("Other"));
-  // Explicit revisions identify fixed pilot fixtures and intentional
-  // rewinds. Hash all parents and the full sorted tree for later attempts.
-  const entries = [...after].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const commit =
-    revision ?? hash(JSON.stringify([parents, entries])).slice(0, 40);
+  // Fixed identities exercise isolated checkpoint and rewind scenarios.
+  if (kind === "standalone" && current.refGeneration > 0) {
+    return current.refGeneration === 1
+      ? { changeId: "restore", revision: "c".repeat(40) }
+      : { changeId: "patch-1", revision: undefined };
+  }
   return {
-    previous: { revision: previous, entries: before },
-    next: { revision: Revision.make(commit), entries: after },
-    file,
-    parents,
+    changeId: allocation(attempt),
+    revision: attempt === 1 && current.refGeneration === 0 ? head : undefined,
   };
 }
-
-function onlySettings(previous: GitTree, next: GitTree) {
-  const paths = new Set([...previous.entries.keys(), ...next.entries.keys()]);
-  const changed = [...paths].filter(
-    (path) => previous.entries.get(path) !== next.entries.get(path),
-  );
-  return changed.length === 1 && changed[0] === config;
-}
-
-const reserve = Effect.fnUntraced(function* (
-  current: Fixture,
-  storage: ReturnType<typeof fixture>,
-  retained: Archive,
+// Isolated transition tests start at an explicitly trusted checkpoint.
+// The project host always uses the complete independent operator history.
+function observeFromCheckpoint(
+  snapshot: Snapshot,
+  head: Snapshot["head"],
+  incoming?: Snapshot["incoming"],
 ) {
-  const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
-  const { env, values } = storage;
-  const scopeKey = configKey(
-    originPolicy,
-    yield* Schema.decodeEffect(SourceAlias.fields.scope)(current.source.scope),
+  return simulateSettingsMove(snapshot, head, incoming).pipe(
+    Effect.map(({ simulated }) => simulated),
   );
-  const marker = yield* Schema.encodeEffect(
-    Schema.fromJsonString(GitConfigFence),
-  )({
-    key: scopeKey,
-    owner: "git",
-  });
-  const owns = () => values.get(scopeKey) === marker;
-  const reserved = yield* Effect.promise(() =>
-    env.STORE.put(scopeKey, marker, { onlyIf: { etagDoesNotMatch: "*" } }),
-  );
-  if (!reserved) return yield* PlanError.make({ phase: "conflict" });
-  const ledger: {
-    snapshot: unknown;
-    archived: Snapshot["accepted"];
-    tree?: GitTree;
-  } = {
-    snapshot: undefined,
-    archived: structuredClone(retained()),
-  };
-  return { env, values, scopeKey, owns, ledger, attempts: 0 };
-});
-type Project = Effect.Success<ReturnType<typeof reserve>>;
-const projectReader = (project: Project) => ({
-  current: () =>
-    project.owns() ? structuredClone(project.ledger.snapshot) : undefined,
-  retained: () => structuredClone(project.ledger.archived),
-  verify: authorize,
-});
-function load(project: Project) {
-  const { snapshot, archived } = project.ledger;
-  const value = { snapshot, retained: archived };
-  if (
-    Schema.is(GitSettingsLoad)(value) &&
-    value.snapshot.head === project.ledger.tree?.revision
-  )
-    return value.snapshot;
-  return undefined;
 }
 
 // A closed move is still the authoritative parent of the next patch.
@@ -308,26 +212,48 @@ const observeTree = Effect.fnUntraced(function* (
   project: Project,
   prior: Project["ledger"],
   tree: GitTree,
+  kind: "standalone" | "shared",
   incoming?: Snapshot["incoming"],
+  evidence?: {
+    proof: typeof SettingsMoveEvidence.Type;
+    current: () => boolean;
+  },
 ) {
+  const observed = yield* trustedTree(tree);
+  // A rewind can revisit a commit, never replace the tree it identified.
+  const recorded = project.operator.history.findLast(
+    (entry) => entry.tree?.revision === observed.revision,
+  )?.tree;
+  if (recorded && !sameTree(recorded, observed))
+    return yield* PlanError.make({ phase: "tree" });
   const snapshot = load(project);
-  if (!snapshot || project.ledger !== prior || snapshot.head === tree.revision)
+  if (
+    !snapshot ||
+    project.ledger !== prior ||
+    snapshot.head === observed.revision
+  )
     return yield* PlanError.make({ phase: "conflict" });
-  const observed = structuredClone(tree);
-  const moved = yield* observeSettingsMove(
-    snapshot,
-    observed.revision,
-    incoming,
-  );
-  if (!project.owns() || project.ledger !== prior)
+  // Wrong-parent fault injection simulates a raw move only.
+  const proof =
+    evidence?.proof.observed.base === snapshot.head
+      ? evidence.proof
+      : undefined;
+  const moved =
+    kind === "shared" || project.operator.reservation.refGeneration === 0
+      ? yield* observeSettingsMove(
+          snapshot,
+          observed.revision,
+          proof,
+          project.operator,
+        )
+      : yield* observeFromCheckpoint(snapshot, observed.revision, incoming);
+  if (
+    !(evidence ? evidence.current() : project.owns()) ||
+    project.ledger !== prior
+  )
     return yield* PlanError.make({ phase: "conflict" });
-  project.ledger = {
-    ...prior,
-    tree: observed,
-    snapshot: structuredClone(moved),
-  };
-  if (incoming && !moved.incoming)
-    return yield* PlanError.make({ phase: "conflict" });
+  commit(project, moved, settingsArchive(moved), proof, observed);
+  return moved;
 });
 
 const submitPatch = Effect.fnUntraced(function* (
@@ -335,36 +261,30 @@ const submitPatch = Effect.fnUntraced(function* (
   text: string,
   current: Fixture,
   scenario: Scenario,
-  priorTree?: GitTree,
+  kind: "standalone" | "shared",
 ) {
-  const { env, values, scopeKey, owns } = project;
+  const { settings, values, scopeKey, owns } = project;
   const prior = project.ledger;
-  const liveProject = projectReader(project);
-  const reader =
-    prior.snapshot === undefined
-      ? host(current, liveProject.retained)
-      : liveProject;
+  const reader = projectReader(project);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
-  const replacement =
-    current.accepted !== null &&
-    current.policy.members.some(
-      (member) => member.principal === "user:new-owner",
-    );
+  const participants = patchParticipants(originPolicy);
+  if (!participants) return yield* PlanError.make({ phase: "access" });
   // Failed attempts can leave a journal behind without advancing Git.
-  const attempt = target(current, ++project.attempts);
+  if (project.attempts === Number.MAX_SAFE_INTEGER)
+    return yield* PlanError.make({ phase: "store" });
+  const attempt = target(current, ++project.attempts, kind);
   const id = attempt.changeId;
   const revision =
     scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
-  const changeId = scenario === "reuse-change" ? "settings" : id;
-  const git = gitMove(current, revision, text, scenario, priorTree);
-  const authorToken = replacement
-    ? yield* Effect.promise(() => sign("new-owner"))
-    : owner;
-  const author = yield* signed(authorToken, current.policy);
-  const token = yield* Effect.promise(() =>
-    sign(replacement ? "new-reviewer" : "reviewer"),
+  const changeId = ChangeQuery.fields.changeId.make(
+    scenario === "reuse-change" ? "settings" : id,
   );
-  const reviewer = yield* signed(token, current.policy);
+  project.operator.allocations.push(changeId);
+  const git = gitMove(current, revision, text, scenario, prior.tree);
+  const authorToken = yield* participants.authorToken;
+  const author = yield* project.signed(authorToken);
+  const token = yield* participants.reviewerToken;
+  const reviewer = yield* project.signed(token);
   const intake = yield* proposeSettings(reader, request(authorToken), text);
   // A second eligible Admin can submit the same bytes. Even a genuine
   // approval for that other patch cannot stand in for the retained intake.
@@ -390,28 +310,23 @@ const submitPatch = Effect.fnUntraced(function* (
   const proposalDigest = hash(
     yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(proposal),
   );
-  // Authoritative branch state exists independently of coordinator reports.
-  let live = {
-    source: yield* Schema.decodeUnknownEffect(SourceAlias)({
-      ...current.source,
-      ref: "refs/heads/" + (scenario === "reuse-branch" ? "settings" : id),
-    }),
-    revision: git.next.revision,
-    generation: CandidatePin.fields.generation.make(1),
-    available: true,
-  };
   const sync = yield* Schema.decodeUnknownEffect(SyncChange)({
     action: "sync",
     expected: 0,
     change: {
-      scope,
+      scope: current.source.scope,
       changeId: proposal.changeId,
       proposals: [{ proposal, proposalDigest }],
       candidates: [
         {
           ...candidate,
           base: patch.base,
-          ...live,
+          source: {
+            ...current.source,
+            ref:
+              "refs/heads/" + (scenario === "reuse-branch" ? "settings" : id),
+          },
+          revision: git.next.revision,
           specification: patch.digest,
         },
         {
@@ -419,7 +334,10 @@ const submitPatch = Effect.fnUntraced(function* (
           candidateId: "other",
           base: patch.base,
           revision: git.next.revision,
-          source: { ...source, ref: "refs/heads/" + id + "-alternative" },
+          source: {
+            ...current.source,
+            ref: "refs/heads/" + id + "-alternative",
+          },
           specification: "d".repeat(64),
         },
       ],
@@ -428,39 +346,37 @@ const submitPatch = Effect.fnUntraced(function* (
       selections: [],
     },
   });
-  // This ref can move independently of reports to the coordinator. A
-  // delete/recreate at the same SHA must still advance the live generation.
-  const changeCandidate = (revision: typeof Revision.Type | null) => {
-    live = {
-      ...live,
-      available: revision !== null,
-      revision: revision ?? live.revision,
-      generation: CandidatePin.fields.generation.make(live.generation + 1),
-    };
-  };
+  const primary = candidateRef(sync, 0);
+  const alternative = candidateRef(sync, 1);
   // The source operator can report a patch proposed by another Admin.
-  const reporter = replacement
-    ? author
-    : yield* signed(
-        yield* Effect.promise(() => sign("reporter")),
-        current.policy,
-      );
+  const reporter = participants.separateReporter
+    ? yield* project.signed(yield* Effect.promise(() => sign("reporter")))
+    : author;
   if (!owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
-  const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
+  const pending = yield* coordinateSettingsChange(settings, reporter, sync);
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
-  const journalMatches = (view: typeof Comparison.Type) => {
+  // Complete every projection lookup before sampling session time. The
+  // returned check uses only trusted storage and the exact prior ledger.
+  const prepareReview = (
+    ledger: Project["ledger"],
+    view: typeof Comparison.Type,
+  ) => {
     const bytes = values.get(key);
-    return (
-      view.streamId === pending.streamId &&
-      bytes !== undefined &&
-      changeReviewDigest(originPolicy, bytes) === view.review
-    );
+    if (
+      view.streamId !== pending.streamId ||
+      bytes === undefined ||
+      changeReviewDigest(originPolicy, bytes) !== view.review ||
+      !project.projected()
+    )
+      return undefined;
+    return () =>
+      project.matchesJournal(key, bytes) && project.ledger === ledger
+        ? bytes
+        : undefined;
   };
-  const move = (view: typeof Comparison.Type) => {
-    if (!journalMatches(view))
-      return Effect.die("Journal moved before protected update");
+  const move = Effect.fnUntraced(function* (view: typeof Comparison.Type) {
     const { parents, previous, next, file } = git;
     if (
       parents.length !== 1 ||
@@ -469,16 +385,15 @@ const submitPatch = Effect.fnUntraced(function* (
       !onlySettings(previous, next) ||
       next.entries.get(config) !== blob(file)
     )
-      return Effect.fail(PlanError.make({ phase: "tree" }));
+      return yield* PlanError.make({ phase: "tree" });
     const row = view.candidates.find(
       (row) => row.pin.candidateId === candidate.candidateId,
     );
-    if (!row) return Effect.die("Missing candidate at the protected move");
-    const event = view.history?.findLast(
-      (entry) =>
-        entry.action === "approve" && entry.candidateId === row.pin.candidateId,
-    );
-    return Schema.decodeUnknownEffect(GitSettingsObservation)({
+    if (!row)
+      return yield* Effect.die("Missing candidate at the protected move");
+    const selected =
+      scenario === "replaced-first" ? pending.candidates[0].pin : row.pin;
+    const observed = yield* Schema.decodeUnknownEffect(GitSettingsObservation)({
       source: current.source,
       base: previous.revision,
       ...advance(current, next.revision),
@@ -488,16 +403,51 @@ const submitPatch = Effect.fnUntraced(function* (
       streamId: view.streamId,
       sequenceAtMove: view.sequence,
       proposal: intake,
-      pin: row.pin,
-      approvalSequence:
-        event &&
-        event.generation === row.pin.generation &&
-        event.revision === row.pin.revision
-          ? event.sequence
-          : null,
+      pin: selected,
+      approvalSequence: approvalSequenceAtMove(view, selected),
     });
-  };
+    const authenticated =
+      observed.approvalSequence === null
+        ? undefined
+        : {
+            ...observed,
+            approvalSequence: observed.approvalSequence,
+            review: view,
+          };
+    // Persist the observation at the move. No later approval, lost reply
+    // or standalone projection setup can supply or alter this evidence.
+    const clock = yield* Clock.Clock;
+    const confirm = prepareReview(prior, view);
+    const journalAtMove = confirm?.();
+    if (!journalAtMove) return yield* PlanError.make({ phase: "conflict" });
+    const candidateAtMove = primary.current();
+    const proof = {
+      observed,
+      comparison: view,
+      journalAtMove,
+      candidateAtMove,
+    };
+    if (scenario === "changed-after-sample") primary.remove();
+    const moved = yield* observeTree(
+      project,
+      prior,
+      next,
+      kind,
+      authenticated,
+      {
+        proof,
+        current: () =>
+          author.sessionActiveAt(clock.currentTimeMillisUnsafe()) &&
+          confirm?.() === journalAtMove &&
+          sameCandidate(candidateAtMove, primary.current()),
+      },
+    );
+    if (kind === "shared" && authenticated && !moved.incoming)
+      return yield* PlanError.make({ phase: "conflict" });
+    return proof;
+  });
   const early = scenario === "late-approval" ? yield* move(pending) : undefined;
+  const beforeApproval = early ? project.ledger : prior;
   const decision = yield* Schema.decodeEffect(ChangeDecision)({
     action: "approve",
     expected: pending.sequence,
@@ -506,10 +456,10 @@ const submitPatch = Effect.fnUntraced(function* (
     candidateId: candidate.candidateId,
     reason: "Checked the warning and guidance.",
   });
-  if (!owns() || project.ledger !== prior)
+  if (!owns() || project.ledger !== beforeApproval)
     return yield* PlanError.make({ phase: "conflict" });
   const approved = yield* coordinateSettingsChange(
-    env.STORE,
+    settings,
     scenario === "self-approval" ? author : reviewer,
     decision,
   );
@@ -520,177 +470,209 @@ const submitPatch = Effect.fnUntraced(function* (
     pin.specification !== patch.digest
   )
     return yield* Effect.die("Missing signed approval for the patch");
-  function candidateMatches(
-    view: typeof Comparison.Type,
-    requested: typeof pin,
-  ) {
-    const row = view.candidates.find(
-      (row) => row.pin.candidateId === requested.candidateId,
-    );
-    return (
-      row?.available &&
-      live.available &&
-      samePin(requested, row.pin) &&
-      requested.generation === live.generation &&
-      requested.revision === live.revision &&
-      sameSource(requested.source, live.source)
-    );
-  }
   const retire = (which: "all" | "alternative") =>
     Effect.gen(function* () {
       const ledger = project.ledger;
-      const policy =
-        ledger.snapshot === undefined ? originPolicy : load(project)?.policy;
+      const policy = load(project)?.policy;
       if (!owns() || !policy)
         return yield* PlanError.make({ phase: "conflict" });
-      const actor = yield* signed(authorToken, policy);
-      const view = yield* coordinateSettingsChange(env.STORE, actor, {
+      const actor = yield* project.signed(authorToken);
+      const view = yield* coordinateSettingsChange(settings, actor, {
         changeId: pin.changeId,
       });
-      const now = yield* Clock.currentTimeMillis;
-      // Journal access alone does not permit a source update.
-      if (
-        !view.settings?.canReport ||
-        actor.principal !== intake.author ||
-        !actor.sessionActiveAt(now)
-      )
-        return yield* Effect.fail(new Response(null, { status: 403 }));
-      if (
-        !owns() ||
-        project.ledger !== ledger ||
-        !journalMatches(view) ||
-        !candidateMatches(view, pin)
-      )
-        return yield* PlanError.make({ phase: "conflict" });
-      // Removal can occur before the coordinator sees it.
-      if (which === "all" && live.available) changeCandidate(null);
       const deleted = yield* Schema.decodeEffect(SyncChange)({
         ...sync,
         expected: view.sequence,
         change: {
           ...sync.change,
           candidates: sync.change.candidates.map((c) =>
-            c.candidateId === pin.candidateId
-              ? { ...c, ...live }
-              : {
-                  ...c,
-                  available: false,
-                  generation: c.generation + 1,
-                },
+            c.candidateId === pin.candidateId && which === "alternative"
+              ? c
+              : { ...c, available: false, generation: c.generation + 1 },
           ),
         },
       });
-      const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
-      expect(latest.candidates[0].available).toBe(which === "alternative");
-      if (which === "all" || samePolicy(originPolicy, policy))
-        expect(latest.candidates[0].approvalStatus).toBe(
-          which === "all" ? "stale" : "current",
-        );
+      const clock = yield* Clock.Clock;
+      const confirm = prepareReview(ledger, view);
+      if (
+        !view.settings?.canReport ||
+        actor.principal !== intake.author ||
+        !actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
+      )
+        return yield* Effect.fail(new Response(null, { status: 403 }));
+      if (
+        !confirm?.() ||
+        !primary.matchesRequested(view, pin) ||
+        !alternative.matches(view) ||
+        !alternative.removable()
+      )
+        return yield* PlanError.make({ phase: "conflict" });
+      // Only a fully checked transition may delete the source. A lost
+      // report after removal requires independent source reconciliation.
+      if (which === "all") primary.remove();
+      alternative.remove();
+      const latest = yield* coordinateSettingsChange(settings, actor, deleted);
+      const confirmed = prepareReview(ledger, latest);
+      if (
+        !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
+        !confirmed?.() ||
+        !primary.matches(latest) ||
+        !alternative.matches(latest)
+      )
+        return yield* PlanError.make({ phase: "conflict" });
       return { review: latest, policy };
     });
-  const atMove =
-    scenario === "alternative-first"
-      ? (yield* retire("alternative")).review
-      : approved;
-  const observed = structuredClone(early ?? (yield* move(atMove)));
+  const comparisonAtMove = Effect.fnUntraced(function* () {
+    if (scenario === "alternative-first")
+      return (yield* retire("alternative")).review;
+    if (
+      scenario === "unreported-deletion" ||
+      scenario === "unreported-recreation"
+    ) {
+      primary.remove();
+      if (scenario === "unreported-recreation") primary.change(pin.revision);
+      return approved;
+    }
+    if (scenario === "deleted-first") return (yield* retire("all")).review;
+    if (scenario !== "replaced-first") return approved;
+    // A replacement may reach the source journal between approval and
+    // the protected move. The attempted commit still has its original pin.
+    const revision = GitSettingsSnapshot.fields.head.make("e".repeat(40));
+    primary.change(revision);
+    const changed = yield* Schema.decodeEffect(SyncChange)({
+      ...sync,
+      expected: approved.sequence,
+      change: {
+        ...sync.change,
+        candidates: sync.change.candidates.map((row, index) =>
+          index === 0
+            ? { ...row, generation: row.generation + 1, revision }
+            : row,
+        ),
+      },
+    });
+    return yield* coordinateSettingsChange(settings, author, changed);
+  });
+  const atMove = yield* comparisonAtMove();
+  const proof = early ?? (yield* move(atMove));
+  const { observed } = proof;
   // Build the submitted claim separately. A later approval or another
   // author cannot change the observation retained at the protected move.
   const incoming = {
-    ...structuredClone(observed),
+    ...observed,
     proposal: proposed,
     approvalSequence: approved.sequence,
     pin,
     review: atMove,
   };
+  let canSeed = kind === "standalone";
   const loseArchive = () => {
     project.ledger = { ...project.ledger, archived: null };
   };
   const locks = Effect.fnUntraced(function* (locked: Snapshot["locked"]) {
-    const snapshot = load(project);
-    if (!snapshot) return yield* Effect.die("Missing snapshot");
-    project.ledger = { ...project.ledger, snapshot: { ...snapshot, locked } };
+    updateControls(project, { locked });
   });
   const advanceRef = (tree: GitTree) =>
-    observeTree(project, project.ledger, tree);
+    observeTree(project, project.ledger, tree, kind);
   // Capture an authenticated comparison, never a later version of its bytes.
   // At commit compare its digest directly to the live coordinator store.
-  const bind = (comparison: typeof Comparison.Type, policy = originPolicy) => {
+  const bind = (
+    comparison: typeof Comparison.Type,
+    policy = originPolicy,
+    observation = observed,
+    readBy = comparison.history?.find((d) => d.sequence === comparison.sequence)
+      ?.by ?? comparison.reportedBy,
+  ) => {
     const view = structuredClone(comparison);
     return (initial?: unknown) => {
       if (initial !== undefined) {
-        if (project.ledger.snapshot !== undefined)
-          throw new Error("Settings snapshot already initialized");
+        if (!canSeed) throw new Error("Settings snapshot already initialized");
+        // Fault injection can replace only the local projection.
         project.ledger = {
           ...project.ledger,
           snapshot: structuredClone(initial),
-          tree: structuredClone(git.next),
         };
       }
+      canSeed = false;
       return {
-        ...liveProject,
+        ...reader,
         recordIfCurrent: (
           review: typeof Comparison.Type,
           expected: Snapshot,
-          next: Snapshot,
+          { next, archive, sessionActive, by }: GitSettingsDecision,
         ) => {
+          const confirm = prepareReview(project.ledger, view);
           const snapshot = load(project);
           if (
-            !owns() ||
             configKey(expected.policy, expected.source.scope) !== scopeKey ||
             !snapshot ||
             !sameSnapshot(expected, snapshot) ||
             !expected.incoming ||
             !samePolicy(expected.policy, policy) ||
-            !sameObservation(expected.incoming, observed) ||
+            !sameObservation(expected.incoming, observation) ||
+            !closesTip(expected, next, archive) ||
             !sameReview(review, view) ||
-            !candidateMatches(view, expected.incoming.pin) ||
-            !journalMatches(view)
+            !sameReview(expected.incoming.review, view) ||
+            !sessionActive()
           )
             return false;
-          project.ledger = {
-            ...project.ledger,
-            snapshot: structuredClone(next),
-            archived:
-              next.acceptedHead === expected.acceptedHead
-                ? project.ledger.archived
-                : structuredClone(next.accepted),
-          };
+          const bytes = confirm?.();
+          if (!bytes) return false;
+          const decision = { by, bytes, readBy, candidate: primary.current() };
+          if (!matchesDecisionEvidence(expected, expected.incoming, decision))
+            return false;
+          commit(project, next, archive, { decision });
           return true;
         },
       };
     };
   };
   const refresh = Effect.fnUntraced(function* (
-    policy: typeof access,
-    jwt: string = owner,
+    policy: typeof Policy.Encoded,
+    jwt: string = authorToken,
   ) {
     const prior = project.ledger;
-    const actor = yield* signed(jwt, policy);
-    const currentPolicy = yield* Schema.decodeEffect(Policy)(policy);
-    const review = yield* coordinateSettingsChange(env.STORE, actor, {
+    const live = project.operator.policy;
+    const requested = yield* Schema.decodeEffect(Policy)(policy);
+    if (!samePolicy(requested, live))
+      return yield* PlanError.make({ phase: "conflict" });
+    const actor = yield* project.signed(jwt);
+    const review = yield* coordinateSettingsChange(settings, actor, {
       changeId: pin.changeId,
     });
-    if (project.ledger !== prior || !owns() || !journalMatches(review))
+    const clock = yield* Clock.Clock;
+    const confirm = prepareReview(prior, review);
+    const snapshot = load(project);
+    if (!snapshot?.incoming)
       return yield* PlanError.make({ phase: "conflict" });
-    if (prior.snapshot !== undefined) {
-      const snapshot = load(project);
-      if (
-        !snapshot?.incoming ||
-        !sameObservation(snapshot.incoming, observed) ||
-        !samePolicy(snapshot.policy, currentPolicy)
-      )
-        return yield* PlanError.make({ phase: "conflict" });
-      project.ledger = {
-        ...prior,
-        snapshot: {
-          ...snapshot,
-          incoming: { ...snapshot.incoming, review: structuredClone(review) },
-        },
-      };
-    }
+    const reports = project.reports(
+      key,
+      snapshot.incoming.review.sequence,
+      review.sequence,
+    );
+    if (
+      !sameObservation(snapshot.incoming, observed) ||
+      !samePolicy(snapshot.policy, live) ||
+      !continuesReview(snapshot.incoming, review, reportComparisons(reports)) ||
+      !actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
+    )
+      return yield* PlanError.make({ phase: "conflict" });
+    const bytes = confirm?.();
+    const reader = { readBy: actor.principal };
+    if (!bytes || !settingsJournalMatches(live, bytes, review, reader))
+      return yield* PlanError.make({ phase: "conflict" });
+    const updated = {
+      ...snapshot,
+      incoming: { ...snapshot.incoming, review },
+    };
+    if (!sameReview(snapshot.incoming.review, review))
+      commit(project, updated, settingsArchive(updated), {
+        reports,
+        refresh: { bytes, ...reader },
+      });
     return {
-      incoming: { ...incoming, review },
-      writer: bind(review, currentPolicy),
+      incoming: structuredClone(updated.incoming),
+      writer: bind(review, live, observed, actor.principal),
     };
   });
   const report = (which: "all" | "alternative") =>
@@ -701,24 +683,29 @@ const submitPatch = Effect.fnUntraced(function* (
       })),
     );
   return {
-    incoming,
+    incoming: structuredClone(incoming),
+    proof: structuredClone(proof),
     authorToken,
-    changeCandidate,
+    changeCandidate: primary.change,
+    changeAlternative: alternative.change,
     decision,
-    sync,
+    sync: structuredClone(sync),
     loseArchive,
     advanceRef,
     locks,
     cleanup: report("all"),
     retireOther: report("alternative"),
+    history: () => structuredClone(project.operator.history),
     writer: bind(atMove),
+    misboundWriter: (other: typeof GitSettingsObservation.Type) =>
+      bind(atMove, originPolicy, structuredClone(other))(),
     refresh,
     tree: structuredClone(git.next),
   };
 });
 
-// Disposable fault-injection trials seed the pending snapshot explicitly.
-// Shared stores always use the resumable project handle below.
+// Disposable trials can replace the local snapshot once for fault injection.
+// Always create an isolated store, even when given a pre-existing archive.
 const submitted = Effect.fnUntraced(function* (
   text: string = yaml,
   current: Fixture = state,
@@ -726,73 +713,99 @@ const submitted = Effect.fnUntraced(function* (
   priorTree?: GitTree,
   { retained = empty }: { readonly retained?: Archive } = {},
 ) {
-  const project = yield* reserve(current, fixture(), retained);
-  return yield* submitPatch(project, text, current, scenario, priorTree);
+  const initial = yield* checkSettingsSeed({
+    snapshot: current,
+    retained: retained(),
+  });
+  const project = yield* reserve(initial, fixture(), priorTree);
+  const patch = yield* submitPatch(
+    project,
+    text,
+    initial.snapshot,
+    scenario,
+    "standalone",
+  );
+  return { ...patch, setPolicy: policyControl(project) };
 });
 
 const openProject = Effect.fnUntraced(function* (
   storage: ReturnType<typeof fixture> = fixture(),
   current: Fixture = state,
   retained: Archive = empty,
+  setup?: Recovery,
 ) {
-  const { snapshot, retained: archived } = yield* Schema.decodeUnknownEffect(
-    GitSettingsLoad,
-  )({
-    snapshot: current,
-    retained: retained(),
-  });
-  if (snapshot.refGeneration && snapshot.head !== snapshot.acceptedHead)
+  const recovery = structuredClone(setup);
+  const input = { snapshot: current, retained: retained() };
+  const initial = recovery
+    ? yield* reconcileSettingsSeed(input, recovery)
+    : yield* checkSettingsSeed(input);
+  // Pair-only setup is restricted to a new project. Even a decided
+  // legacy snapshot requires the complete independent recovery record.
+  if (!recovery && initial.snapshot.refGeneration !== 0)
     return yield* PlanError.make({ phase: "conflict" });
-  const project = yield* reserve(snapshot, storage, () => archived);
-  project.ledger = {
-    ...project.ledger,
-    snapshot: structuredClone(snapshot),
-    tree: initialTree(snapshot),
-  };
-  const setPolicy = Effect.fnUntraced(function* (input: typeof Policy.Encoded) {
-    const policy = yield* Schema.decodeEffect(Policy)(input);
-    const snapshot = load(project);
-    if (
-      !project.owns() ||
-      !snapshot ||
-      !policy.changeScope ||
-      configKey(policy, policy.changeScope) !== project.scopeKey
-    )
-      return yield* PlanError.make({ phase: "conflict" });
-    project.ledger = { ...project.ledger, snapshot: { ...snapshot, policy } };
-  });
+  const tree = recovery ? yield* reconcileTrees(recovery.history) : undefined;
+  const project = yield* reserve(initial, storage, tree, recovery);
   const next = Effect.fnUntraced(function* (
     text: string,
-    scenario: "normal" | "repeat-tip" | "addition" = "normal",
+    scenario:
+      | "normal"
+      | "repeat-tip"
+      | "addition"
+      | "late-approval"
+      | "changed-after-sample"
+      | "unreported-deletion"
+      | "unreported-recreation"
+      | "deleted-first"
+      | "replaced-first" = "normal",
   ) {
     const prior = project.ledger;
     const snapshot = load(project);
-    if (!project.owns() || !snapshot || !prior.tree)
+    if (!project.owns() || project.ledger !== prior || !snapshot || !prior.tree)
       return yield* PlanError.make({ phase: "conflict" });
-    const patch = yield* submitPatch(
-      project,
-      text,
-      snapshot,
-      scenario,
-      prior.tree,
-    );
-    yield* observeTree(project, prior, patch.tree, patch.incoming);
-    return patch;
+    return yield* submitPatch(project, text, snapshot, scenario, "shared");
   });
-  return { ...projectReader(project), next, setPolicy, storage };
+  // Simulate loss of the local projection or of its whole backup pair.
+  const restoreSnapshot = (
+    snapshot: Snapshot,
+    archived = project.ledger.archived,
+    tree: GitTree | null = project.ledger.tree ?? null,
+  ) => {
+    project.ledger = structuredClone({
+      snapshot,
+      archived,
+      tree: tree ?? undefined,
+    });
+  };
+  return {
+    ...projectReader(project),
+    advanceRef: (tree: GitTree) =>
+      observeTree(project, project.ledger, tree, "shared"),
+    next,
+    setPolicy: policyControl(project),
+    signed: project.signed,
+    storage,
+    restoreSnapshot,
+    recovery: (): Recovery => {
+      const { reservation, history, live } = project.operator;
+      return structuredClone({
+        reservation,
+        history,
+        live,
+        attempts: project.attempts,
+        allocations: project.operator.allocations,
+      });
+    },
+    history: () => structuredClone(project.operator.history),
+  };
 });
 
-const reviewed = Effect.fnUntraced(function* (
-  text: string = yaml,
-  current: Fixture = state,
-  retained: Archive = empty,
-) {
-  const project = yield* openProject(fixture(), current, retained);
+const reviewed = Effect.fnUntraced(function* (text: string = yaml) {
+  const project = yield* openProject();
   const first = yield* project.next(text);
   const durable = first.writer();
   yield* verifySettingsAcceptance(durable, request(first.authorToken));
   yield* first.cleanup;
-  const { accepted } = yield* restart(durable);
+  const { accepted } = yield* localSnapshot(durable);
   if (!accepted) return yield* Effect.die("Missing accepted receipt");
   return {
     accepted,
@@ -805,7 +818,9 @@ const reviewed = Effect.fnUntraced(function* (
 
 export {
   access,
+  continuesReview,
   recoveryPolicy,
+  retain,
   advance,
   firstMove,
   gitMove,
@@ -814,9 +829,10 @@ export {
   initialized,
   loseReply,
   openProject,
+  observeFromCheckpoint,
   prior,
   request,
-  restart,
+  localSnapshot,
   reviewed,
   signed,
   source,

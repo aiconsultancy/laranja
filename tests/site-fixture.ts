@@ -11,7 +11,13 @@ import {
 
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
+import {
+  settingsJournalMatches,
+  type SettingsStore,
+} from "../src/hosts/change-coordinator.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
+import type { SourceReport } from "../src/hosts/git-settings-history.ts";
+import type { Comparison } from "../src/hosts/hosted-change.ts";
 import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Ticket,
@@ -68,19 +74,92 @@ export const authorize = verifier(keyOptions);
 export const trackedKeyOptions = { ...keyOptions, timeoutDuration: 5_000 };
 export const trackedAccess = verifier(trackedKeyOptions, "tracked");
 const worker = gateway(authorize);
+const samePolicy = Schema.toEquivalence(Policy);
+const settingsScope = (journal: string) =>
+  "preview-config/" +
+  journal.slice("settings-changes/".length, journal.lastIndexOf("/"));
+function matchesEtag(
+  old: string | undefined,
+  onlyIf: Parameters<Store["put"]>[2]["onlyIf"],
+) {
+  return old === undefined
+    ? "etagDoesNotMatch" in onlyIf
+    : "etagMatches" in onlyIf && sha(old) === onlyIf.etagMatches;
+}
 function fixture(
   releaseClock?: () => Date,
   origin = Origin.make("https://example.com"),
 ) {
   const values = new Map<string, string>();
+  // Model an independently owned, immutable reservation. Damage to the
+  // local map cannot make that key available to a competing writer.
+  const reservations = new Map<
+    string,
+    {
+      marker: string;
+      policy: () => typeof Policy.Type;
+    }
+  >();
+  // Source reports replace one another, so two forks can converge byte for
+  // byte. Record divergence outside the local map until operator recovery.
+  const journals = new Map<string, string>();
+  type Review = typeof Comparison.Type;
+  const reports = new Map<string, SourceReport[]>();
+  const forked = new Set<string>();
+  // Capture storage access before exposing the local projection. The final
+  // fence cannot call an instrumented reader or suspend between samples.
+  const stored = values.get.bind(values);
+  const write = values.set.bind(values);
+  const keys = values.keys.bind(values);
+  const reserveKey = (
+    key: string,
+    marker: string,
+    policy: () => typeof Policy.Type,
+  ) => {
+    if (stored(key) !== undefined || reservations.has(key)) return undefined;
+    for (const journal of keys()) {
+      if (
+        journal.startsWith("settings-changes/") &&
+        settingsScope(journal) === key
+      )
+        return undefined;
+    }
+    reservations.set(key, { marker, policy });
+    write(key, marker);
+    const owns = () => stored(key) === marker;
+    const matches = (journal: string, bytes: string) =>
+      owns() &&
+      settingsScope(journal) === key &&
+      stored(journal) === bytes &&
+      journals.get(journal) === bytes &&
+      !forked.has(journal);
+    const between = (
+      journal: string,
+      after: Review["sequence"],
+      before: Review["sequence"],
+    ) =>
+      owns() && settingsScope(journal) === key && !forked.has(journal)
+        ? structuredClone(
+            (reports.get(journal) ?? []).filter(
+              (r) =>
+                r.comparison.sequence > after && r.comparison.sequence < before,
+            ),
+          )
+        : [];
+    return { owns, matches, between };
+  };
+  const reconcileJournal = (key: string) =>
+    journals.has(key) &&
+    journals.get(key) === stored(key) &&
+    forked.delete(key);
   let releaseUploaded: Date | undefined;
   const STORE: Store = {
     async head(key) {
-      const v = values.get(key);
+      const v = reservations.get(key)?.marker ?? values.get(key);
       return v === undefined ? null : { etag: sha(v) };
     },
     async get(key) {
-      const value = values.get(key);
+      const value = reservations.get(key)?.marker ?? values.get(key);
       if (value === undefined) return null;
       const { buffer } = new TextEncoder().encode(value);
       return {
@@ -94,15 +173,62 @@ function fixture(
       };
     },
     async put(key, value, { onlyIf }) {
-      const old = values.get(key);
+      if (reservations.has(key) || key.startsWith("settings-changes/"))
+        return null;
+      if (!matchesEtag(stored(key), onlyIf)) return null;
+      write(key, value);
+      if (key === "release") releaseUploaded = releaseClock?.();
+      return {};
+    },
+  };
+  const settings: SettingsStore = {
+    get: (key) => STORE.get(key),
+    async putSettings(
+      key,
+      value,
+      { onlyIf, settingsPolicy, predecessor, comparison },
+    ) {
       if (
-        old === undefined
-          ? !("etagDoesNotMatch" in onlyIf)
-          : !("etagMatches" in onlyIf) || sha(old) !== onlyIf.etagMatches
+        !key.startsWith("settings-changes/") ||
+        !settingsPolicy ||
+        !comparison ||
+        comparison.streamId !== sha(key) ||
+        !settingsJournalMatches(settingsPolicy, value, comparison)
       )
         return null;
-      values.set(key, value);
-      if (key === "release") releaseUploaded = releaseClock?.();
+      const old = stored(key);
+      // The ETag may belong to a newer body. Require the exact bytes
+      // used to derive this write before touching either copy or the latch.
+      if ((old ?? null) !== predecessor || !matchesEtag(old, onlyIf))
+        return null;
+      // Check live authority before even marking a fork. A stale write
+      // must not force operator reconciliation after a projection restore.
+      const scope = settingsScope(key);
+      const reserved = reservations.get(scope);
+      if (
+        !reserved ||
+        stored(scope) !== reserved.marker ||
+        !samePolicy(reserved.policy(), settingsPolicy)
+      )
+        return null;
+      // Only this rehearsal permits authorised writes to a shadow. These
+      // test recovery after divergence and can never advance custody.
+      if (journals.get(key) !== old) forked.add(key);
+      else if (!forked.has(key)) {
+        if (comparison.history?.at(-1)?.sequence !== comparison.sequence) {
+          const retained = reports.get(key) ?? [];
+          retained.push(
+            structuredClone({
+              comparison,
+              bytes: value,
+              policy: settingsPolicy,
+            }),
+          );
+          reports.set(key, retained);
+        }
+        journals.set(key, value);
+      }
+      write(key, value);
       return {};
     },
   };
@@ -195,6 +321,16 @@ function fixture(
       },
     };
   };
-  return { env, values, call, send, stage, verified };
+  return {
+    env,
+    settings,
+    values,
+    reserveKey,
+    reconcileJournal,
+    call,
+    send,
+    stage,
+    verified,
+  };
 }
 export { fixture, sign, issuer, audience, owner, worker, policy };

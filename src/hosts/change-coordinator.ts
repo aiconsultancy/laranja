@@ -1,4 +1,4 @@
-import { Array, Clock, Effect, Result, Schema } from "effect";
+import { Array, Clock, Effect, Option, Result, Schema } from "effect";
 
 import {
   CandidatePin,
@@ -13,7 +13,12 @@ import {
   ReleaseError,
   sameReceipt,
 } from "../release/index.ts";
-import type { changeAuthority, verifier } from "./access.ts";
+import {
+  changeAuthority,
+  grantsFor,
+  type Policy,
+  type verifier,
+} from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
@@ -32,6 +37,33 @@ import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
+// Bind authenticatedWith to the exact policy used during authentication.
+// Independently read the current policy under the live reservation.
+type SettingsFence = {
+  readonly authenticatedWith: (policy: typeof Policy.Type) => boolean;
+  readonly confirmPolicy: () => typeof Policy.Type | undefined;
+};
+// Atomically compare the ETag, exact predecessor (null on creation), live
+// policy, reservation and independent custody before advancing both copies.
+// Hosted stores must refuse forked writes. Keep the comparison in operator
+// custody and exclude the write conditions from the journal.
+export interface SettingsStore extends Pick<Store, "get"> {
+  putSettings(
+    key: string,
+    value: string,
+    options: Parameters<Store["put"]>[2] & {
+      readonly settingsPolicy: typeof Policy.Type;
+      readonly comparison: typeof Comparison.Type;
+      readonly predecessor: string | null;
+    },
+  ): ReturnType<Store["put"]>;
+}
+type JournalWriter =
+  | { readonly kind: "ordinary"; readonly store: Store }
+  | (SettingsFence & {
+      readonly kind: "git-settings";
+      readonly store: SettingsStore;
+    });
 type ChangeAuthority = ReturnType<typeof changeAuthority>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
@@ -218,7 +250,12 @@ export const changeReviewDigest = (
 ) =>
   ReviewDigest.make(hash(actor.issuer + "\0" + actor.audience + "\0" + bytes));
 
-function compare(state: Journal, actor: Actor, bytes: string) {
+function comparisonFor(
+  state: Journal,
+  actor: ChangeAuthority,
+  bytes: string,
+  canRead: boolean,
+) {
   const {
     snapshot: { change },
     sequence,
@@ -230,7 +267,7 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     reviewCandidate(state, c, actor, selected),
   );
   const { proposal, proposalDigest } = currentProposal(change);
-  return Schema.decodeUnknownEffect(Comparison)({
+  return {
     scope: change.scope,
     proposal,
     proposalDigest,
@@ -246,10 +283,10 @@ function compare(state: Journal, actor: Actor, bytes: string) {
     settings: {
       origin: "site-policy",
       environment: "preview",
-      canReport: allowed(actor, "sync"),
-      canApprove: allowed(actor, "approve"),
-      canSelect: allowed(actor, "select"),
-      canVerify: allowed(actor, "verify"),
+      canReport: canRead && canAct(actor, "sync"),
+      canApprove: canRead && canAct(actor, "approve"),
+      canSelect: canRead && canAct(actor, "select"),
+      canVerify: canRead && canAct(actor, "verify"),
     },
     history: decisions,
     candidates: reviews.map((r) => r?.row),
@@ -260,7 +297,52 @@ function compare(state: Journal, actor: Actor, bytes: string) {
           current: reviews.some((r) => r?.current),
         }
       : null,
-  }).pipe(Effect.mapError(unavailable));
+  };
+}
+
+function compare(state: Journal, actor: Actor, bytes: string) {
+  return Schema.decodeUnknownEffect(Comparison)(
+    comparisonFor(state, actor, bytes, actor.allowed("read")),
+  ).pipe(Effect.mapError(unavailable));
+}
+
+function settingsViewer<T extends ChangeAuthority>(actor: T) {
+  return { ...actor, canSelectChange: () => false, canVerify: () => false };
+}
+
+// The committing actor wrote the last approval or the latest report.
+// Rebuild its exact comparison before retaining it independently.
+const readJournal = Schema.decodeUnknownOption(codec, strict);
+const readComparison = Schema.decodeUnknownOption(Comparison, strict);
+const sameComparison = Schema.toEquivalence(Comparison);
+export function settingsJournalMatches(
+  policy: typeof Policy.Type,
+  bytes: string,
+  comparison: typeof Comparison.Type,
+  viewer: "writer" | { readonly readBy: typeof Principal.Type } = "writer",
+) {
+  const decoded = readJournal(bytes);
+  if (Option.isNone(decoded) || decoded.value.purpose !== "git-settings")
+    return false;
+  const state = decoded.value;
+  const last = state.decisions.at(-1);
+  const writer = last?.sequence === state.sequence ? last.by : state.reportedBy;
+  const principal = viewer === "writer" ? writer : viewer.readBy;
+  const actor = settingsViewer(changeAuthority(policy, principal));
+  const authorized =
+    viewer === "writer"
+      ? actor.canApproveChange(principal)
+      : grantsFor(policy, principal).some((g) => g.preview !== null);
+  if (
+    !authorized ||
+    !policy.changeScope ||
+    !sameScope(policy.changeScope, state.snapshot.change.scope)
+  )
+    return false;
+  const expected = readComparison(
+    comparisonFor(state, actor, bytes, authorized),
+  );
+  return Option.isSome(expected) && sameComparison(expected.value, comparison);
 }
 
 export function receiptMatchesPin(
@@ -413,7 +495,13 @@ function allowed(
   actor: Actor,
   action: (typeof ChangeWrite.Type)["action"] | "read",
 ): boolean {
-  if (!actor.allowed("read")) return false;
+  return actor.allowed("read") && canAct(actor, action);
+}
+
+function canAct(
+  actor: ChangeAuthority,
+  action: (typeof ChangeWrite.Type)["action"] | "read",
+): boolean {
   switch (action) {
     case "read":
       return true;
@@ -444,7 +532,7 @@ const keyFor = Effect.fn("change.key")(function* (
 });
 
 const load = Effect.fn("change.load")(function* (
-  store: Store,
+  store: Pick<Store, "get">,
   location: Effect.Success<ReturnType<typeof keyFor>>,
 ) {
   const { key, scope, changeId } = location;
@@ -595,18 +683,24 @@ function matchesExpected(input: Request, state: Journal | null) {
 // This is the single Change writer. One R2 object and one conditional write
 // linearise source refreshes, decisions and verification. Never touch release state.
 const coordinate = Effect.fn("change.coordinate")(function* (
-  store: Store,
+  writer: JournalWriter,
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
-  purpose?: Journal["purpose"],
 ) {
+  const purpose = writer.kind === "git-settings" ? writer.kind : undefined;
   const location = yield* keyFor(actor, input, purpose);
   const { key } = location;
-  const { state, bytes, etag } = yield* load(store, location);
+  const { state, bytes, etag } = yield* load(writer.store, location);
   if (!matchesExpected(input, state)) return yield* Effect.fail(reject(409));
   const commit = (next: Journal) =>
-    persist(store, { key, etag }, next, actor, validate);
+    persist(
+      writer,
+      { key, etag, predecessor: state ? bytes : null },
+      next,
+      actor,
+      validate,
+    );
   const read = (current: Journal) =>
     compare(current, actor, bytes).pipe(
       Effect.flatMap((view) => projectPreviews(view, current, actor, validate)),
@@ -634,9 +728,25 @@ const coordinate = Effect.fn("change.coordinate")(function* (
     );
   return yield* commit(yield* decide(input, state, bytes, actor));
 });
+
+function confirmsActor(policy: typeof Policy.Type, actor: Actor) {
+  return (
+    policy.issuer === actor.issuer &&
+    policy.audience === actor.audience &&
+    policy.changeScope !== undefined &&
+    actor.changeScope !== undefined &&
+    sameScope(policy.changeScope, actor.changeScope) &&
+    changeAuthority(policy, actor.principal).canApproveChange(actor.principal)
+  );
+}
+
 const persist = Effect.fn("change.persist")(function* (
-  store: Store,
-  target: { readonly key: string; readonly etag: string | undefined },
+  writer: JournalWriter,
+  target: {
+    readonly key: string;
+    readonly etag: string | undefined;
+    readonly predecessor: string | null;
+  },
   next: Journal,
   actor: Actor,
   validate: ValidateReceipt,
@@ -652,15 +762,33 @@ const persist = Effect.fn("change.persist")(function* (
   if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
   const view = yield* compare(next, actor, encoded);
+  const clock = writer.kind === "git-settings" ? yield* Clock.Clock : undefined;
+  const condition: Parameters<Store["put"]>[2] = {
+    onlyIf:
+      etag !== undefined ? { etagMatches: etag } : { etagDoesNotMatch: "*" },
+  };
+  const denied = Symbol();
   const saved = yield* Effect.tryPromise({
-    try: () =>
-      store.put(key, encoded, {
-        onlyIf:
-          etag !== undefined
-            ? { etagMatches: etag }
-            : { etagDoesNotMatch: "*" },
-      }),
-    catch: unavailable,
+    try: () => {
+      if (writer.kind === "ordinary")
+        return writer.store.put(key, encoded, condition);
+      if (!clock || !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
+        throw denied;
+      const settingsPolicy = writer.confirmPolicy();
+      if (
+        !settingsPolicy ||
+        !confirmsActor(settingsPolicy, actor) ||
+        writer.authenticatedWith(settingsPolicy) !== true
+      )
+        throw denied;
+      return writer.store.putSettings(key, encoded, {
+        ...condition,
+        settingsPolicy,
+        comparison: view,
+        predecessor: target.predecessor,
+      });
+    },
+    catch: (error) => (error === denied ? reject(403) : unavailable()),
   });
   if (!saved) return yield* Effect.fail(reject(409));
   return yield* projectPreviews(view, next, actor, validate);
@@ -672,17 +800,21 @@ export const coordinateChange = (
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
-) => coordinate(store, actor, input, validate);
+) => coordinate({ kind: "ordinary", store }, actor, input, validate);
 
 export const coordinateSettingsChange = (
-  store: Store,
-  actor: Actor,
+  store: SettingsStore,
+  actor: Actor & SettingsFence,
   input: Request,
 ) =>
   coordinate(
-    store,
-    { ...actor, canSelectChange: () => false, canVerify: () => false },
+    {
+      kind: "git-settings",
+      store,
+      authenticatedWith: actor.authenticatedWith,
+      confirmPolicy: actor.confirmPolicy,
+    },
+    settingsViewer(actor),
     input,
     () => Effect.fail(reject(403)),
-    "git-settings",
   );
