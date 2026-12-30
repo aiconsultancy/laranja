@@ -393,3 +393,39 @@ test(
     ),
   30000,
 );
+
+test(
+  "a Restore stamp survives rollback to an empty coordinator",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.stage(site.importOrder, null);
+        yield* expectStaged(
+          yield* site.readImport(human, order),
+          false,
+          order,
+          "legacy",
+        );
+        const bucket = yield* host.bucket;
+        yield* Effect.promise(() =>
+          bucket.put("release", site.bytes, {
+            customMetadata: { approval: "a".repeat(64) },
+          }),
+        );
+        expect((yield* site.readImport(human, order)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);

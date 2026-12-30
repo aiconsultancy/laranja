@@ -713,6 +713,8 @@ export const importStatus = Effect.fnUntraced(function* (
   if (!(yield* emptyInspection(request))) return deny(400);
   const { kv } = ctx.storage;
   const pilot = yield* readPilot(bindings.STORE);
+  // A Restore stamp survives even if SQLite rolls back past the handover.
+  if (pilot.stamp !== undefined) return conflict();
   if (!(yield* confirmed(bindings, target))) return conflict();
   const source = yield* verifiedSource(
     kv,
@@ -795,13 +797,14 @@ export const migrate = Effect.fnUntraced(function* (
       instruction,
       target,
     );
-    const rawOrder = yield* executionDigest;
+    const staged = readSource(kv);
+    const rawOrder =
+      staged && sameSource(staged, source) ? undefined : yield* executionDigest;
     const { approval, validNow } = yield* recheck;
     yield* checkPilot(bindings.STORE, pilot);
     // Import is a comparison, never a grant. One approval stages one source. A
     // fresh approval can replace it until its exact version has been fenced.
-    const staged = readSource(kv);
-    if (!staged || !sameSource(staged, source)) {
+    if (rawOrder !== undefined) {
       const history = stagingLabels(
         kv,
         scope,
