@@ -127,40 +127,83 @@ test.each([
   "already aborted",
   "lookup abort",
   "guarded lookup abort",
+  "lookup settles first",
+  "closed",
+  "expired",
+  "rebound",
+  "current throws",
+  "lookup defect",
+  "non-status",
 ])("signed status joins unread input on %s", (fault) => {
   const caller = new AbortController();
   const finish = Promise.withResolvers<void>();
+  const lookup = Promise.withResolvers<void>();
+  const abort =
+    fault.endsWith("lookup abort") || fault === "lookup settles first";
+  const guarded = ![
+    "lookup failure",
+    "already aborted",
+    "lookup abort",
+  ].includes(fault);
   return Effect.gen(function* () {
-    const window = heldWindow(yield* Clock.Clock);
-    const guarded = fault === "guarded lookup abort";
+    const clock = yield* Clock.Clock;
+    let elapsed = 0;
+    const window = heldWindow({
+      currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + elapsed,
+      monotonicTimeNanosUnsafe: () =>
+        clock.monotonicTimeNanosUnsafe() + BigInt(elapsed) * 1_000_000n,
+    });
     const waiting = yield* Latch.make();
-    const lookup = yield* Latch.make();
     const cancelling = yield* Latch.make();
     let pulls = 0;
     let cancelled = 0;
     let closed = false;
     let forwarded = 0;
+    let changed = false;
+    let acquired = false;
     if (fault === "already aborted") caller.abort();
-    const input = new Request(url, {
-      method: "POST",
-      signal: caller.signal,
-      body: new ReadableStream<Uint8Array>(
-        {
-          pull(controller) {
-            pulls++;
-            controller.close();
+    const input = new Request(
+      fault === "non-status" ? "https://coordinator.test/_other" : url,
+      {
+        method: "POST",
+        signal: caller.signal,
+        body: new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              pulls++;
+              controller.close();
+            },
+            cancel() {
+              closed = !window.active();
+              cancelled++;
+              waiting.openUnsafe();
+              cancelling.openUnsafe();
+              return finish.promise;
+            },
           },
-          cancel() {
-            closed = !window.active();
-            cancelled++;
-            waiting.openUnsafe();
-            cancelling.openUnsafe();
-            return finish.promise;
-          },
-        },
-        { highWaterMark: 0 },
-      ),
-    });
+          { highWaterMark: 0 },
+        ),
+      },
+    );
+    const current = () => {
+      if (changed && fault === "current throws")
+        throw new Error("private diagnostic");
+      return !changed || fault !== "rebound";
+    };
+    // The adapter owns the join even if the lookup supplies no interruption mask.
+    const transport = Effect.promise(() => {
+      acquired = true;
+      waiting.openUnsafe();
+      return lookup.promise;
+    }).pipe(
+      Effect.map(() => {
+        if (fault === "lookup defect") throw new Error("private diagnostic");
+        return () => {
+          forwarded++;
+          return Promise.resolve(new WorkerdResponse(null, { status: 403 }));
+        };
+      }),
+    );
     const signed = coordinatorRequest(
       fault === "lookup failure"
         ? Effect.fail(
@@ -169,21 +212,12 @@ test.each([
               cause: "synthetic",
             }),
           )
-        : waiting.open.pipe(
-            Effect.andThen(lookup.await),
-            Effect.uninterruptible,
-            Effect.as(() => {
-              forwarded++;
-              return Promise.resolve(
-                new WorkerdResponse(null, { status: 403 }),
-              );
-            }),
-          ),
+        : transport,
     );
     const pending = yield* signed(
       scope,
       input,
-      guarded ? { ...window, current: () => true } : undefined,
+      guarded ? { ...window, current } : undefined,
     ).pipe(
       Effect.uninterruptible,
       Effect.result,
@@ -191,29 +225,58 @@ test.each([
       Effect.forkChild,
     );
     yield* waiting.await;
-    if (fault.endsWith("lookup abort")) caller.abort();
-    const seen = yield* cancelling.await.pipe(
-      Effect.timeoutOption("300 millis"),
-    );
+    changed = true;
+    if (fault === "expired") elapsed = 31_000;
+    if (fault === "closed") window.close();
+    if (abort) caller.abort();
+    else lookup.resolve();
+    const seen = yield* cancelling.await.pipe(Effect.timeoutOption("1 second"));
     const joined = pending.pollUnsafe() === undefined;
+    if (fault === "lookup settles first") lookup.resolve();
+    else finish.resolve();
+    if (abort) yield* Effect.sleep("1 millis");
+    const stillJoining = pending.pollUnsafe() === undefined;
+    lookup.resolve();
     finish.resolve();
-    yield* Effect.yieldNow;
-    const joiningLookup = pending.pollUnsafe() === undefined;
-    yield* lookup.open;
     const result = yield* Fiber.join(pending);
     expect(seen._tag).toBe("Some");
     expect(joined).toBe(true);
     if (guarded) expect(closed).toBe(true);
-    if (fault.endsWith("lookup abort")) expect(joiningLookup).toBe(true);
+    if (abort) expect(stillJoining).toBe(true);
+    if (fault === "non-status" || fault === "already aborted")
+      expect(acquired).toBe(false);
     expect(cancelled).toBe(1);
     expect(pulls).toBe(0);
     expect(result._tag).toBe("Failure");
     expect(forwarded).toBe(0);
   }).pipe(
-    Effect.ensuring(Effect.sync(() => finish.resolve())),
+    Effect.ensuring(
+      Effect.sync(() => {
+        finish.resolve();
+        lookup.resolve();
+      }),
+    ),
     Effect.runPromise,
   );
 });
+
+test("inaccessible native request metadata preserves the redacted refusal", () =>
+  Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const input = new Proxy(new Request(url, { method: "POST" }), {
+      get() {
+        throw new Error("private diagnostic");
+      },
+    });
+    const signed = coordinatorRequest(Effect.die("unexpected lookup"));
+    const result = yield* signed(scope, input, {
+      ...window,
+      current: () => true,
+    }).pipe(Effect.flip);
+    expect(window.active()).toBe(false);
+    expect(result.phase).toBe("request");
+    expect(String(result.cause)).not.toContain("private diagnostic");
+  }).pipe(Effect.runPromise));
 
 test("a standalone status probe requires a request body before transport lookup", () =>
   Effect.gen(function* () {

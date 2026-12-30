@@ -128,9 +128,15 @@ const deniedInput = () =>
     cause: "Recovery input unavailable",
   });
 
+const deniedTransport = () =>
+  CoordinatorRuntimeError.make({
+    phase: "request",
+    cause: "Recovery transport unavailable",
+  });
+
 // The query carries the target from a staged order of at most 64 KiB.
-// Only the transport needs an interruption mask. Abort must release input
-// even while an outstanding transport lookup is finishing.
+// Retain even a Promise-backed lookup through cancellation. The watcher
+// can close the window and cancel unread input independently of that join.
 const recoveryInput = Effect.fnUntraced(function* (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
   request: Request,
@@ -142,16 +148,25 @@ const recoveryInput = Effect.fnUntraced(function* (
     return yield* deniedInput();
   const headers = Array.from(request.headers.entries());
   const prepare = Effect.gen(function* () {
-    const dispatch = yield* transport;
-    const bytes = yield* heldBytes(body, 65536, window.close);
+    const dispatch = yield* transport.pipe(
+      Effect.uninterruptible,
+      Effect.mapError(deniedTransport),
+      Effect.catchDefect(() => Effect.fail(deniedTransport())),
+    );
+    // A sibling can revoke the binding without aborting this request.
+    if (body.locked || request.bodyUsed || !window.active() || signal.aborted)
+      return yield* deniedInput();
+    const bytes = yield* heldBytes(body, 65536, window.close).pipe(
+      Effect.mapError(deniedInput),
+    );
     return { dispatch, body: bytes.slice().buffer, signal, method, headers };
   });
   return yield* Effect.raceFirst(
-    recoveryDisconnect(signal, window.close),
+    recoveryDisconnect(signal, window.close).pipe(Effect.mapError(deniedInput)),
     prepare.pipe(
       operatorGuard(window.close, Effect.never, releaseRecoveryInput(request)),
     ),
-  ).pipe(Effect.interruptible, Effect.mapError(deniedInput));
+  ).pipe(Effect.interruptible);
 });
 
 const statusRequest = Effect.fnUntraced(function* (
@@ -169,7 +184,10 @@ const statusRequest = Effect.fnUntraced(function* (
     request,
     guard,
   );
+  const revoke = () => guard.close();
   const response = yield* attempt("request", (interrupted) => {
+    // The transport can ignore abort until headers arrive.
+    signal.addEventListener("abort", revoke, { once: true });
     const abort = AbortSignal.any([signal, interrupted]);
     // Never replay the signed assertion. Recheck admission after buffering
     // and immediately before releasing the request to Workerd.
@@ -184,7 +202,12 @@ const statusRequest = Effect.fnUntraced(function* (
       signal: abort,
       redirect: "manual",
     });
-  }).pipe(Effect.mapError(deniedInput));
+  }).pipe(
+    Effect.mapError(deniedTransport),
+    Effect.ensuring(
+      Effect.sync(() => signal.removeEventListener("abort", revoke)),
+    ),
+  );
   return yield* recoveryResponse(response, guard, signal);
 });
 

@@ -46,6 +46,9 @@ export function releaseRecoveryInput(request: Request) {
           : Effect.void;
       }),
     ),
+    // A proxy or foreign request may have no native slots in this realm.
+    // Keep the original refusal when there is no accessible stream to own.
+    Effect.catchDefect(() => Effect.void),
   );
 }
 

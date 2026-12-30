@@ -231,6 +231,7 @@ test.each(["abort", "close"])(
       const window = heldWindow(yield* Clock.Clock);
       const cancelling = yield* Latch.make();
       const finish = Promise.withResolvers<void>();
+      let closedBeforeHeaders = false;
       let pulls = 0;
       let closed = false;
       const body = new ReadableStream<Uint8Array>(
@@ -251,6 +252,7 @@ test.each(["abort", "close"])(
         Effect.succeed(() => {
           if (fault === "abort") caller.abort();
           else window.close();
+          closedBeforeHeaders = !window.active();
           const response = new WorkerdResponse(null, { headers });
           Object.defineProperty(response, "body", { value: body });
           return Promise.resolve(response);
@@ -273,6 +275,7 @@ test.each(["abort", "close"])(
       const blocked = pending.pollUnsafe() === undefined;
       finish.resolve();
       const reply = yield* Fiber.join(pending);
+      expect(closedBeforeHeaders).toBe(true);
       expect(pulls).toBe(0);
       expect(blocked).toBe(true);
       expect(closed).toBe(true);
@@ -493,6 +496,11 @@ test.each(["lookup", "buffer", "dispatch"])(
         { ...window, current: () => true },
       ).pipe(Effect.result);
       expect(result._tag).toBe("Failure");
+      expect(result._tag === "Failure" && result.failure.cause).toBe(
+        fault === "buffer"
+          ? "Recovery input unavailable"
+          : "Recovery transport unavailable",
+      );
       expect(forwarded).toBe(fault === "dispatch" ? 1 : 0);
       expect(window.active()).toBe(false);
     }).pipe(Effect.runPromise),
