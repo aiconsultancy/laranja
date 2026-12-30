@@ -339,6 +339,8 @@ test("journalled authority carries the exact policy version without tokens", () 
   ));
 
 test("an operation nomination precludes direct handover across generations and policy replacement", () => {
+  const original = decodeTarget(target);
+  strictEqual(original._tag, "Some");
   const next = decodeTarget({ ...target, generation: target.generation + 1 });
   const rules = decodeRules(configured);
   strictEqual(next._tag, "Some");
@@ -348,7 +350,7 @@ test("an operation nomination precludes direct handover across generations and p
     ...interval,
     required: {
       action: "Request",
-      target: Schema.decodeSync(Target)(target),
+      target: original.value,
       principal: agent,
       delegation: expectedDelegation.value,
     },
