@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import type { Comparison, SyncChange } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
@@ -6,6 +6,7 @@ import {
   CandidatePin,
   currentCandidatePin,
   EntryIdentity,
+  PlanError,
   RepositoryPath,
   Revision,
 } from "../src/preview-plan/index.ts";
@@ -34,6 +35,10 @@ export function candidateRef(sync: typeof SyncChange.Type, index: 0 | 1) {
   return {
     change,
     matches,
+    matchesRequested: (
+      view: typeof Comparison.Type,
+      requested: typeof CandidatePin.Type,
+    ) => available && samePin(pin, requested) && matches(view),
     removable: () =>
       pin.generation === initial.generation + (available ? 0 : 1),
     remove: () => {
@@ -70,18 +75,44 @@ const config = RepositoryPath.make("laranja.yaml");
 const readme = RepositoryPath.make("README.md");
 // Compare immediate root entries. Subtree identities cover every descendant
 // and preserve empty directories that a recursive file listing would omit.
-type RootEntry = typeof EntryIdentity.Type | `040000 tree ${string}`;
-interface GitTree {
-  readonly revision: typeof Revision.Type;
-  readonly entries: ReadonlyMap<typeof RepositoryPath.Type, RootEntry>;
+const RootEntry = Schema.Union([
+  EntryIdentity,
+  Schema.TemplateLiteral(["040000 tree ", Revision]),
+]);
+const Tree = Schema.Struct({
+  revision: Revision,
+  entries: Schema.ReadonlyMap(
+    RepositoryPath.check(Schema.makeFilter((path) => !path.includes("/"))),
+    RootEntry,
+  ),
+});
+type GitTree = typeof Tree.Type;
+// Every retained tree has already passed the schema at observation.
+// Compare restored entries directly to that immutable reference.
+function sameTree(retained: GitTree, local: GitTree) {
+  return (
+    retained.revision === local.revision &&
+    local.entries instanceof Map &&
+    retained.entries.size === local.entries.size &&
+    [...retained.entries].every(
+      ([path, entry]) => local.entries.get(path) === entry,
+    )
+  );
 }
+const decodeTree = Schema.decodeUnknownEffect(Tree, {
+  onExcessProperty: "error",
+});
+const trustedTree = (input: GitTree) =>
+  decodeTree(input).pipe(
+    Effect.mapError(() => PlanError.make({ phase: "tree" })),
+  );
 const emptyPath = RepositoryPath.make("empty");
-const emptyTree: RootEntry = `040000 tree ${hash("tree 0\0")}`;
+const emptyTree: typeof RootEntry.Type = `040000 tree ${hash("tree 0\0")}`;
 const blob = (text: string, mode = "100644") =>
   EntryIdentity.make(mode + " blob " + hash(text));
 
 function initialTree(current: Fixture): GitTree {
-  const entries = new Map<typeof RepositoryPath.Type, RootEntry>([
+  const entries = new Map<typeof RepositoryPath.Type, typeof RootEntry.Type>([
     [readme, blob("Studio")],
     [emptyPath, emptyTree],
   ]);
@@ -143,6 +174,8 @@ function onlySettings(previous: GitTree, next: GitTree) {
 export {
   type Scenario,
   type GitTree,
+  sameTree,
+  trustedTree,
   config,
   blob,
   initialTree,

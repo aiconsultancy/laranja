@@ -463,7 +463,9 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     });
     if (refusal) return yield* refusal;
     if (Result.isFailure(result)) return yield* result.failure;
-    return result.success;
+    // The host may keep the decision by reference. Never expose its receipt
+    // or nested approval records to the caller.
+    return structuredClone(result.success);
   },
 );
 

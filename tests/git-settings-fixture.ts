@@ -26,11 +26,7 @@ import {
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
 import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
-import {
-  CandidatePin,
-  PlanError,
-  SourceAlias,
-} from "../src/preview-plan/index.ts";
+import { ChangeScope, PlanError } from "../src/preview-plan/index.ts";
 import {
   access,
   patchParticipants,
@@ -42,6 +38,8 @@ import {
 import {
   type Scenario,
   type GitTree,
+  sameTree,
+  trustedTree,
   candidateRef,
   config,
   blob,
@@ -97,7 +95,7 @@ const strict = { onExcessProperty: "error" } as const;
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 const sameReview = Schema.toEquivalence(Comparison);
-const samePin = Schema.toEquivalence(CandidatePin);
+const sameScope = Schema.toEquivalence(ChangeScope);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 type Archive = () => ReturnType<typeof settingsArchive> | null;
 // Seed independent synthetic histories only at setup or at a verified transition.
@@ -187,22 +185,33 @@ function evidence(
   });
 }
 
-const reserve = Effect.fnUntraced(function* (
-  current: Fixture,
-  storage: ReturnType<typeof fixture>,
-  retained: Archive,
-  tree: GitTree = initialTree(current),
-) {
-  const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
-  const initial = yield* Schema.decodeUnknownEffect(
-    GitSettingsArchive,
-    strict,
-  )(retained());
-  const { settings, values } = storage;
-  const scopeKey = configKey(
-    originPolicy,
-    yield* Schema.decodeEffect(SourceAlias.fields.scope)(current.source.scope),
+function scoped({ policy, source, prior }: Snapshot) {
+  return (
+    policy.changeScope !== undefined &&
+    sameScope(policy.changeScope, source.scope) &&
+    sameScope(prior.scope, source.scope)
   );
+}
+
+const initialLoad = Schema.decodeUnknownEffect(GitSettingsLoad, strict);
+const reserve = Effect.fnUntraced(function* (
+  { snapshot, retained: initial }: typeof GitSettingsLoad.Type,
+  storage: ReturnType<typeof fixture>,
+  priorTree?: GitTree,
+) {
+  if (!scoped(snapshot)) return yield* PlanError.make({ phase: "conflict" });
+  const tree = yield* trustedTree(
+    priorTree === undefined ? initialTree(snapshot) : priorTree,
+  );
+  if (
+    tree.revision !== snapshot.head ||
+    (snapshot.accepted?.head === tree.revision &&
+      tree.entries.get(config) !== blob(snapshot.accepted.yaml))
+  )
+    return yield* PlanError.make({ phase: "tree" });
+  const { settings, values } = storage;
+  const { policy: originPolicy, locked } = snapshot;
+  const scopeKey = configKey(originPolicy, snapshot.source.scope);
   const marker = yield* Schema.encodeEffect(
     Schema.fromJsonString(GitConfigFence),
   )({
@@ -212,9 +221,9 @@ const reserve = Effect.fnUntraced(function* (
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
-    history: [evidence(initial, originPolicy, current.locked, tree)],
+    history: [evidence(initial, originPolicy, locked, tree)],
     policy: originPolicy,
-    locked: structuredClone(current.locked),
+    locked: structuredClone(locked),
   };
   const reservation = storage.reserveKey(
     scopeKey,
@@ -228,8 +237,8 @@ const reserve = Effect.fnUntraced(function* (
     archived: ReturnType<Archive>;
     tree: GitTree | undefined;
   } = {
-    tree: structuredClone(tree),
-    snapshot: structuredClone(current),
+    tree,
+    snapshot: structuredClone(snapshot),
     archived: structuredClone(initial),
   };
   return {
@@ -276,22 +285,15 @@ function commit(
   history.push(evidence(archive, policy, locked, tree, observed, comparison));
   project.ledger = local;
 }
-// Even a tree with the current revision can lose its entries on restore.
-function hasEntries(tree: GitTree | undefined): tree is GitTree {
-  return tree?.entries instanceof Map;
-}
 function currentControls({ ledger: { snapshot, tree }, operator }: Project) {
   const retained = operator.history.at(-1)?.tree;
   return (
     Schema.is(GitSettingsSnapshot)(snapshot) &&
-    hasEntries(tree) &&
-    hasEntries(retained) &&
+    scoped(snapshot) &&
+    tree !== undefined &&
+    retained !== undefined &&
     tree.revision === snapshot.head &&
-    retained.revision === tree.revision &&
-    tree.entries.size === retained.entries.size &&
-    [...retained.entries].every(
-      ([path, entry]) => tree.entries.get(path) === entry,
-    ) &&
+    sameTree(retained, tree) &&
     samePolicy(snapshot.policy, operator.policy) &&
     sameLocks(snapshot.locked, operator.locked)
   );
@@ -428,10 +430,20 @@ const observeTree = Effect.fnUntraced(function* (
     current: () => boolean;
   },
 ) {
+  const observed = yield* trustedTree(tree);
+  // A rewind can revisit a commit, never replace the tree it identified.
+  const recorded = project.operator.history.findLast(
+    (entry) => entry.tree?.revision === observed.revision,
+  )?.tree;
+  if (recorded && !sameTree(recorded, observed))
+    return yield* PlanError.make({ phase: "tree" });
   const snapshot = load(project);
-  if (!snapshot || project.ledger !== prior || snapshot.head === tree.revision)
+  if (
+    !snapshot ||
+    project.ledger !== prior ||
+    snapshot.head === observed.revision
+  )
     return yield* PlanError.make({ phase: "conflict" });
-  const observed = structuredClone(tree);
   const moved = yield* observeSettingsMove(
     snapshot,
     observed.revision,
@@ -504,7 +516,7 @@ const submitPatch = Effect.fnUntraced(function* (
     action: "sync",
     expected: 0,
     change: {
-      scope,
+      scope: current.source.scope,
       changeId: proposal.changeId,
       proposals: [{ proposal, proposalDigest }],
       candidates: [
@@ -524,7 +536,10 @@ const submitPatch = Effect.fnUntraced(function* (
           candidateId: "other",
           base: patch.base,
           revision: git.next.revision,
-          source: { ...source, ref: "refs/heads/" + id + "-alternative" },
+          source: {
+            ...current.source,
+            ref: "refs/heads/" + id + "-alternative",
+          },
           specification: "d".repeat(64),
         },
       ],
@@ -648,13 +663,6 @@ const submitPatch = Effect.fnUntraced(function* (
     pin.specification !== patch.digest
   )
     return yield* Effect.die("Missing signed approval for the patch");
-  const candidateMatches = (
-    view: typeof Comparison.Type,
-    requested: typeof pin,
-  ) =>
-    view.candidates[0].available &&
-    samePin(requested, view.candidates[0].pin) &&
-    primary.matches(view);
   const retire = (which: "all" | "alternative") =>
     Effect.gen(function* () {
       const ledger = project.ledger;
@@ -687,7 +695,7 @@ const submitPatch = Effect.fnUntraced(function* (
         return yield* Effect.fail(new Response(null, { status: 403 }));
       if (
         !confirm?.() ||
-        !candidateMatches(view, pin) ||
+        !primary.matchesRequested(view, pin) ||
         !alternative.matches(view) ||
         !alternative.removable()
       )
@@ -769,7 +777,7 @@ const submitPatch = Effect.fnUntraced(function* (
             !sameReview(expected.incoming.review, view) ||
             !sessionActive() ||
             !confirm?.() ||
-            !candidateMatches(view, expected.incoming.pin)
+            !primary.matchesRequested(view, expected.incoming.pin)
           )
             return false;
           commit(project, next, archive);
@@ -850,11 +858,15 @@ const submitted = Effect.fnUntraced(function* (
   priorTree?: GitTree,
   { retained = empty }: { readonly retained?: Archive } = {},
 ) {
-  const project = yield* reserve(current, fixture(), retained, priorTree);
+  const initial = yield* initialLoad({
+    snapshot: current,
+    retained: retained(),
+  });
+  const project = yield* reserve(initial, fixture(), priorTree);
   const patch = yield* submitPatch(
     project,
     text,
-    current,
+    initial.snapshot,
     scenario,
     "standalone",
   );
@@ -866,16 +878,14 @@ const openProject = Effect.fnUntraced(function* (
   current: Fixture = state,
   retained: Archive = empty,
 ) {
-  const { snapshot, retained: archived } = yield* Schema.decodeUnknownEffect(
-    GitSettingsLoad,
-    strict,
-  )({
+  const initial = yield* initialLoad({
     snapshot: current,
     retained: retained(),
   });
+  const { snapshot } = initial;
   if (snapshot.refGeneration && snapshot.head !== snapshot.acceptedHead)
     return yield* PlanError.make({ phase: "conflict" });
-  const project = yield* reserve(snapshot, storage, () => archived);
+  const project = yield* reserve(initial, storage);
   const next = Effect.fnUntraced(function* (
     text: string,
     scenario: "normal" | "repeat-tip" | "addition" | "late-approval" = "normal",
