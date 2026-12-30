@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { Console, Effect, Clock, Duration, Deferred, Schema } from "effect";
 import { customFetch } from "jose";
 
+import { PipelineHandoff } from "../../src/hosts/gateway-input.ts";
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
   PipelineDeadline,
@@ -12,7 +13,6 @@ import {
   ConfigPlanInput,
   projectConfig,
 } from "../../src/hosts/project-config.ts";
-import { PipelineHandoff } from "../../src/hosts/project-operations.ts";
 import { verificationClock } from "../../src/hosts/verification-clock.ts";
 import {
   fixture as site,

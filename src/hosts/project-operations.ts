@@ -1,4 +1,4 @@
-import { Context, Effect, Equal, Scheduler, Schema, Struct } from "effect";
+import { Effect, Equal, Scheduler, Schema, Struct } from "effect";
 
 import { RecordedOutcomeAcceptance } from "../release/index.ts";
 import type { verifier } from "./access.ts";
@@ -10,6 +10,7 @@ import {
   type EnvironmentSession,
 } from "./environment-contract.ts";
 import { PhaseQuery, PhasePage, phasePage } from "./environment-events.ts";
+import { PipelineHandoff } from "./gateway-input.ts";
 import { ManagedTestHistory } from "./managed-run-contract.ts";
 import {
   ObservationQuery,
@@ -151,12 +152,11 @@ export function atDispatch<A, E, D, F>(
   if (!current) return run();
   if (!current()) return refused();
   return Effect.gen(function* () {
-    if (!current()) return yield* refused();
+    // Observe cancellation at entry without unmasking a caller's write.
+    if (!(yield* Effect.interruptible(Effect.sync(current))))
+      return yield* refused();
     return yield* Effect.suspend(run);
-  }).pipe(
-    Effect.interruptible,
-    Effect.provideService(Scheduler.PreventSchedulerYield, true),
-  );
+  }).pipe(Effect.provideService(Scheduler.PreventSchedulerYield, true));
 }
 
 // Keep the typed handler together with the codecs at the heterogeneous transport boundary.
@@ -225,24 +225,6 @@ function operation<const N extends string, I, E, O, F>(
     },
   };
 }
-// A CLI invocation can receive the final grant check for its own
-// response. Ordinary gateway requests have no local output sink.
-export const PipelineHandoff = Context.Reference<
-  | {
-      accept: (
-        request: Request,
-        caller: Effect.Success<typeof Effect.fiber>,
-      ) => boolean;
-      release: (request: Request) => Effect.Effect<void>;
-      current: () => boolean;
-      retain: (
-        request: Request,
-        response: Response,
-        current: () => boolean,
-      ) => boolean;
-    }
-  | undefined
->("laranja/hosts/PipelineHandoff", { defaultValue: () => undefined });
 const PipelineQuery = Schema.Record(Schema.String, Schema.Never);
 const sameScope = Schema.toEquivalence(ManagedTestHistory.fields.scope);
 const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {

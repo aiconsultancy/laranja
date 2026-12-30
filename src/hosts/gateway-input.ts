@@ -1,7 +1,6 @@
-import { Clock, Effect, Stream } from "effect";
+import { Clock, Context, Effect, Stream } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
-import { PipelineHandoff } from "./project-operations.ts";
 import { verificationClock } from "./verification-clock.ts";
 const error = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
@@ -157,6 +156,25 @@ export class PipelineRequest extends Request {
     throw PlanError.make({ phase: "access" });
   }
 }
+
+// A CLI invocation can receive the final grant check for its own
+// response. Ordinary gateway requests have no local output sink.
+export const PipelineHandoff = Context.Reference<
+  | {
+      accept: (
+        request: Request,
+        caller: Effect.Success<typeof Effect.fiber>,
+      ) => boolean;
+      release: (request: Request) => Effect.Effect<void>;
+      current: () => boolean;
+      retain: (
+        request: Request,
+        response: Response,
+        current: () => boolean,
+      ) => boolean;
+    }
+  | undefined
+>("laranja/hosts/PipelineHandoff", { defaultValue: () => undefined });
 
 // A fresh runtime drops the local handoff. The request still belongs to
 // the CLI and cannot become an ordinary project request in that runtime.

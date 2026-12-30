@@ -9,7 +9,12 @@ import {
   settingsError,
 } from "./dashboard.ts";
 import type { ProductionRelease } from "./environment-contract.ts";
-import { checkedInput, commandBody, form } from "./gateway-input.ts";
+import {
+  checkedInput,
+  commandBody,
+  form,
+  type PipelineHandoff,
+} from "./gateway-input.ts";
 import { ManagedTestHistory } from "./managed-run-contract.ts";
 import { observation } from "./observation.ts";
 import {
@@ -25,11 +30,7 @@ import {
   ConfigPlanInput,
   projectConfig,
 } from "./project-config.ts";
-import {
-  projectCall,
-  type PipelineHandoff,
-  type ProjectSession,
-} from "./project-operations.ts";
+import { projectCall, type ProjectSession } from "./project-operations.ts";
 import { readEvidence } from "./release-evidence.ts";
 import type { Store } from "./store.ts";
 import type { verificationClock } from "./verification-clock.ts";

@@ -7,6 +7,7 @@ import {
   releaseUnread,
   PipelineRequest,
   pipelineMarker,
+  PipelineHandoff,
 } from "./gateway-input.ts";
 import { measureSite } from "./measure-site.ts";
 import { readAgreement } from "./preview.ts";
@@ -16,11 +17,7 @@ import {
   planPreferences,
 } from "./project-config-file.ts";
 import { ProjectConfig, ConfigPlan } from "./project-config.ts";
-import {
-  operations,
-  ProjectCall,
-  PipelineHandoff,
-} from "./project-operations.ts";
+import { operations, ProjectCall } from "./project-operations.ts";
 import { Origin } from "./release-origin.ts";
 
 type Operation = (typeof operations)[number];

@@ -786,6 +786,10 @@ test.each(["interrupt", "timeout", "deadline", "expired"])(
 test.each(["project", "mcp"] as const)(
   "a session expiring during key retrieval cannot write settings through %s",
   (path) => {
+    const cancellationCases = [
+      [false, new AbortController()],
+      [true, new AbortController()],
+    ] as const;
     const controller = new AbortController();
     return Effect.gen(function* () {
       const { db, host, signed, now } = yield* fixture;
@@ -795,6 +799,15 @@ test.each(["project", "mcp"] as const)(
       const source = yield* Clock.Clock;
       let at = now * 1000;
       let cancelOnEdit = false;
+      let abortWrite: AbortController | undefined;
+      let atPut = false;
+      const put = env.STORE.put.bind(env.STORE);
+      Object.defineProperty(env.STORE, "put", {
+        get() {
+          atPut = true;
+          return put;
+        },
+      });
       let armed = false;
       let expired = false;
       let force = false;
@@ -823,6 +836,7 @@ test.each(["project", "mcp"] as const)(
         currentTimeMillisUnsafe: () => {
           if (force && editing) armed = true;
           if (cancelOnEdit && editing) controller.abort();
+          if (atPut) abortWrite?.abort();
           return at;
         },
         sleep: (duration) => source.sleep(duration),
@@ -921,6 +935,20 @@ test.each(["project", "mcp"] as const)(
       expect(controller.signal.aborted).toBe(true);
       expect(values).toEqual(before);
       cancelOnEdit = false;
+      const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+      for (const [masked, enclosing] of cancellationCases) {
+        abortWrite = enclosing;
+        atPut = false;
+        const applyNow = send("apply_project_config", apply);
+        yield* Effect.promise(() =>
+          run(masked ? Effect.uninterruptible(applyNow) : applyNow, {
+            signal: enclosing.signal,
+          }),
+        );
+        expect(enclosing.signal.aborted).toBe(true);
+        expect(values).toEqual(before);
+      }
+      abortWrite = undefined;
       force = true;
       at = now * 1000;
       const delayed = yield* send("apply_project_config", apply).pipe(

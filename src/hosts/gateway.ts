@@ -41,6 +41,7 @@ import {
   commandBody,
   form,
   deliverResponse,
+  PipelineHandoff,
 } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
@@ -91,7 +92,6 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
-import { PipelineHandoff } from "./project-operations.ts";
 import {
   type PipelineReader,
   withPipeline,

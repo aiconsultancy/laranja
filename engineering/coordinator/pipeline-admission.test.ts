@@ -5,7 +5,7 @@ import { Effect, Scheduler, Schema } from "effect";
 import { pipelineMarker } from "../../src/hosts/gateway-input.ts";
 import { gatewayHandler } from "../../src/hosts/gateway.ts";
 import { mcp } from "../../src/hosts/mcp.ts";
-import { projectCall } from "../../src/hosts/project-operations.ts";
+import { atDispatch, projectCall } from "../../src/hosts/project-operations.ts";
 import { projectSession } from "../../src/hosts/project-route.ts";
 import { fixture as site } from "../../tests/site-fixture.ts";
 import {
@@ -163,6 +163,38 @@ test.each(["abort", "abort and throw"])(
       expect(result._tag).toBe("Failure");
       expect(controller.signal.aborted).toBe(true);
       expect(joined).toBe(true);
+    }).pipe(Effect.runPromise);
+  },
+);
+
+test.each([true, false])(
+  "tracked dispatch preserves the caller's write mask (%s)",
+  (masked) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const execute = Effect.runPromiseExitWith(yield* Effect.context<never>());
+      let joined = false;
+      const write = Effect.gen(function* () {
+        controller.abort();
+        yield* Effect.yieldNow;
+        joined = true;
+      });
+      const call = atDispatch(
+        () => true,
+        () => write,
+        () => Effect.die("unexpected refusal"),
+      );
+      yield* Effect.promise(() =>
+        execute(
+          Effect.andThen(
+            Effect.yieldNow,
+            masked ? Effect.uninterruptible(call) : call,
+          ),
+          { signal: controller.signal },
+        ),
+      );
+      expect(controller.signal.aborted).toBe(true);
+      expect(joined).toBe(masked);
     }).pipe(Effect.runPromise);
   },
 );
