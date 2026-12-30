@@ -563,7 +563,9 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       expect(text).not.toContain("user:private");
       const delivery = request(reader, address);
       const detach = delivery.signal.removeEventListener.bind(delivery.signal);
-      delivery.signal.removeEventListener = (...args) => {
+      delivery.signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
         detach(...args);
         if (args[0] === "abort") withdrawAtDelivery = true;
       };
