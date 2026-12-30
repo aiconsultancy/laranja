@@ -77,9 +77,18 @@ test(
         const attempts = "handover:reopening-attempts";
         const original = "handover:approval:" + pin;
         const other = "handover:approval:" + backup;
+        // Retime the supplemental Import comparison with the execution.
+        const importAt = (decision: Approval) => ({
+          ...admit(decision, 10, 20),
+          "migration:current-import": {
+            execution: at(decision, 10, 20),
+            rawOrder: imported,
+            version: site.firstVersion,
+          },
+        });
         const history = {
           ...before.storage,
-          ...admit(initial, 10, 20),
+          ...importAt(initial),
           ...admit(stopped, 30, 40),
           ...admit(opened, 50, 60),
           ...admit(closed, 70, 80),
@@ -132,7 +141,7 @@ test(
           expect(yield* Effect.promise(() => denied.text())).toBe("");
         }
         // A single replacement between Import and Pause is feasible.
-        yield* read(admit(replaced(initial), 10, 20), 200);
+        yield* read(importAt(replaced(initial)), 200);
         const good = yield* read({}, 200);
         expect(yield* Effect.promise<unknown>(() => good.json())).toMatchObject(
           {

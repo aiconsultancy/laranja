@@ -642,6 +642,16 @@ test(
           earlier(site.first.generation - 1, site.earlier.plan.release),
           200,
         );
+        const reversed = yield* read(
+          {
+            ...earlier(site.first.generation - 1, site.earlier.plan.release),
+            "migration:executed-imports": signedImports(displaced, imported),
+          },
+          409,
+        );
+        expect(
+          yield* Effect.promise<unknown>(() => reversed.json()),
+        ).toMatchObject({ importExecution: "unverified" });
         yield* refused(
           earlier(site.first.generation - 1, site.applied.plan.release),
         );
@@ -743,7 +753,16 @@ test(
           const digest = i.toString(16).padStart(64, "0");
           extra["handover:execution:" + digest] = { ...staged, digest };
           extra["handover:approval:" + digest] = { ...staged, digest };
-          if (i === 60) yield* read(extra, 200);
+          if (i === 60) {
+            // A surviving staging pin requires its index. Pre-index writers
+            // produced neither field and still support all 64 executions.
+            const incomplete = yield* read(extra, 409);
+            expect(
+              yield* Effect.promise<unknown>(() => incomplete.json()),
+            ).toMatchObject({ importExecution: "unverified" });
+            extra["migration:current-import"] = undefined;
+            yield* read(extra, 200);
+          }
         }
         yield* refused(extra);
       }),

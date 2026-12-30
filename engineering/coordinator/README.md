@@ -220,8 +220,8 @@ authorisation, so complete this check before staging the provider.
 
 ## Handover approval
 
-Import, Pause, Activate and Restore each need two people. The order names them.
-Agree the people before storing it, because any edit changes its digest. The
+Import, Pause, Activate and Restore each need at least two independent identities.
+Agree the roles before storing it, because any edit changes its digest. The
 example below is spaced for reading. Store the exact compact text that
 `JSON.stringify` writes. Any other form cannot be approved, because a repeated
 key could show the approver a different order from the one that runs.
@@ -240,14 +240,39 @@ key could show the approver a different order from the one that runs.
 }
 ~~~
 
-| Person | Must currently hold | Does |
+| Role | Must currently hold | Does |
 | --- | --- | --- |
 | Requester | A direct Request grant. The operator can also be the requester. | Asks for the step. |
-| Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Reviews the exact order and approves it with their own login. |
+| Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Signs off on the exact order under their own identity. |
 | Operator | A direct production Admin grant. | Runs the approved order. |
 
-All three are people. Services, the runner, the observer and delegated agents
-are refused. Naming an approver in the order is not approval.
+For new orders, name the operator as requester. Approval permits a future
+request. The operator authenticates that request by submitting the exact
+approved digest. No request is attributed to the operator by approval alone.
+This pairing is required whenever a service participates. The operator then
+needs preview access and production Admin in the same team. That role also
+permits normal Request and Cancel. Limit its scope and duration. Earlier all-human
+orders may still name a separate requester by nomination.
+
+Each role accepts a person or service with its own Access identity and
+direct grant. Keep approval credentials independent of the operator and
+requester. The runner, observer and delegated authority are ineligible.
+Naming an approver in the order is not approval.
+
+Before upgrading, close any active relays and check the direct grants of
+existing services. Review prior role assignments across policy versions.
+A service previously assigned as runner, observer or delegate can change roles
+when rules are replaced. Keep approval custody independent across changes.
+Confirm the configured project matches the production
+scope before upgrading with no promotion in flight. A mismatch blocks every
+step including Restore, ordinary Import inspection and delivery under the
+same handover rules. Replacing rules invalidates pending authority.
+Keep the order and rules under exclusive custody. Use
+a compatible recovery build once a service participates because earlier
+builds cannot validate that history. Do not downgrade after a service
+execution or service Restore attempt. Older coordinators can block further releases, Restore and reads. Unsigned legacy Imports retain their
+original human operator. Run `bun test ./signed-handover.test.ts` for the
+unattended rehearsal including receipt reads and Restore.
 
 1. Set the short-lived rules first. Replacing the rules, even with identical
    contents, ends every approval given under the old ones.
@@ -257,9 +282,9 @@ are refused. Naming an approver in the order is not approval.
    pinned binding, scope, origin and order digest as the Admin relay below.
    Expose only the exact `/p/coordinator-approval` route, with the same
    restrictions.
-4. The approver checks the step, environment, epoch, target and people. They
+4. The approver checks the step, environment, epoch, target and identities. They
    calculate the SHA-256 digest from the exact text they reviewed and send that
-   value from a private terminal. Do not rely on a digest somebody else sent.
+   value using their own Access identity. Do not rely on a digest somebody else sent.
 5. Remove the approval route and relay. The operator then uses the Admin relay
    with the same order.
 
@@ -440,7 +465,7 @@ below. Nobody can approve or run it. Resolve its outcome before issuing
 any new order.
 
 The coordinator compares identities. Before granting roles, confirm that the
-operator, requester and approver accounts belong to the people you expect.
+operator, requester and approver accounts belong to the intended participants.
 
 ### Inspect a saved handover receipt
 
@@ -964,7 +989,7 @@ Only if the remaining checks pass, a 409 can include the checked receipt
 with either or both of these warnings.
 
 - `"importExecution": "unverified"` means no Import execution survives or
-  the saved Import digest index disagrees with the surviving executions.
+  the saved Import index or staging evidence conflicts with the surviving executions.
   The later receipt cannot establish complete Import provenance. Preserve
   the snapshot and compare it with independent records.
 - `"reopeningEvidence": "unverified"` means a renewal displaced an approval
@@ -1021,7 +1046,7 @@ Before each step, the operator verifies the serving generation, retained
 proof, desired records, origin and the exact instruction. Store the order
 as canonical UTF-8 JSON without a BOM under `<scope>/handover` in CONTROL.
 Record its R2 version. Keep exclusive control through cleanup and use
-conditional writes. Set short-lived rules for the nominated direct human
+conditional writes. Set short-lived rules for the nominated direct
 Admin, the requester, the approver and the independent observer. Never grant
 the observer a release role. Have that exact order
 [approved](#handover-approval) before deploying this relay.
@@ -1035,8 +1060,14 @@ deployed versions and anonymous redirect. Remove the route and Worker after
 the step. Do not carry the relay into the next order.
 
 The nominated Admin must independently check the step, environment, epoch,
-operator, target and digest. Use a private terminal with their own Access
-login. Do not share sessions, print assertions or enable verbose traces.
+operator, target and digest. Use the same empty POST for service and human
+callers on both approval and execution routes. A service authenticates
+through Access with its own credentials from the secret manager. A person
+can use the command below. For services, send the same empty POST with
+`Content-Length: 0`, `X-Laranja-Order` and the Access service headers
+from the secret manager using a non-browser client such as curl with
+`--header @-`. Do not send Origin or Sec-Fetch headers. Some fetch clients
+add these automatically. Keep sessions separate and disable verbose traces.
 
 ~~~sh
 cloudflared access curl "$site/p/coordinator-admin" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
@@ -1120,7 +1151,16 @@ For a signed order both paths require matching execution and approval
 history and the current staging digest at the front of the Import index.
 Each new staging records the exact executed approval, raw order digest and R2 version together at
 `migration:current-import` in the same transaction. All three must match.
-This extra record grants no authority. A missing record leaves signed
+This extra record grants no authority. If present it must agree with the
+source, index and last feasible execution before replaying or replacing
+Import, starting a new Pause or activating the coordinator. A contradictory
+record produces an unverified receipt. A downgrade that restages Import
+without updating the supplemental evidence can cause this conflict. Freeze
+writes, preserve the snapshot, original order, approvals, R2 object versions
+and provider receipts, and compare them with independent recovery copies.
+Restore only a corroborated, consistent snapshot under the recovery plan.
+Do not delete the conflicting record or retry with a new approval.
+An already fenced Pause can still finish so the operator can Restore. A missing record leaves signed
 presence inconclusive, including after a no-op that stored no new staging.
 Give the inspector the original order type alongside its digest and record that type with the result.
 An earlier order cannot establish presence after a new staging, even if the
@@ -1133,8 +1173,8 @@ the saved executions leaves the check inconclusive.
 
 Upgrade both the status relay and coordinator before submitting an Import
 that needs version 2 evidence. The check reconciles retained comparisons
-with the current pilot generation. A positive result does not verify the
-policy timeline or authorise Pause. A rollback of
+with the current pilot generation. A signed result checks policy ordering and available grant evidence.
+It cannot recover superseded rules or authorise Pause. A rollback of
 either side makes the check inconclusive. Require HTTP `200`, `version: 2`,
 the pinned digest in `order` and the expected `orderType` (`signed` or
 `legacy`). Reject older bare answers. A result with `staged: true` confirms the exact Import comparison is in the

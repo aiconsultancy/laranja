@@ -86,6 +86,33 @@ function grantsFor(
 const admin = (grant: TeamGrant) => grant.production === "Admin";
 const promote = (grant: TeamGrant) => admin(grant) && grant.preview !== null;
 
+function matchesProject(
+  policy: typeof Policy.Type,
+  target: typeof Target.Type,
+) {
+  const project = policy.changeScope;
+  return (
+    !project ||
+    target.scope ===
+      [project.organizationId, project.projectId, "production"].join("/")
+  );
+}
+
+// A handover is always direct. A nomination still reserves that agent
+// for the operation when the target generation changes.
+export function directHandover(
+  rules: typeof Rules.Type,
+  principal: typeof Principal.Type,
+  target: typeof Target.Type,
+) {
+  return (
+    matchesProject(rules.policy, target) &&
+    !rules.delegations.some(
+      (row) => row.agent === principal && row.operation === target.operation,
+    )
+  );
+}
+
 // The target uses the reservation's base generation. The host resolves the
 // caller and rechecks the grants for previously journalled participants.
 export function grant(
@@ -134,13 +161,7 @@ export function grant(
     action === "Rollback" ||
     (action === "Deliver" && isRollback(target.plan))
   ) {
-    const project = policy.changeScope;
-    if (
-      project &&
-      target.scope !==
-        [project.organizationId, project.projectId, "production"].join("/")
-    )
-      return;
+    if (!matchesProject(policy, target)) return;
     return principal.startsWith("user:") &&
       !isRunner &&
       !isObserver &&
@@ -204,6 +225,7 @@ export function grant(
 // historical verifier, not an approver under the rollback policy.
 type Actor = typeof Principal.Type;
 export type RequiredGrant = {
+  readonly handover?: true;
   readonly principal: Actor;
   readonly target: typeof Target.Type;
 } & (
@@ -226,6 +248,8 @@ export function possibleGrant(
   through: number,
 ) {
   const { principal, target, action } = required;
+  if (required.handover && !directHandover(rules, principal, target))
+    return false;
   let at = from;
   if (action === "Rollback" && required.replacing) {
     const { actor, reserved } = required.replacing;
@@ -312,6 +336,19 @@ export function compatibleGrants(facts: readonly GrantFact[]) {
         through,
       };
     }
+  }
+  // An older policy may be gone, but its delegated requests still prove
+  // which agents could not also act directly on that operation.
+  for (const nomination of nominations.values()) {
+    if (
+      facts.some(
+        ({ required }) =>
+          required.handover &&
+          required.principal === nomination.agent &&
+          required.target.operation === nomination.operation,
+      )
+    )
+      return false;
   }
   // ResumeRollback requires the original Admin to be ineligible. A grant
   // cannot become active again until the rules change.

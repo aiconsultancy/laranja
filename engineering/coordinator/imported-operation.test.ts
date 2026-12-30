@@ -890,7 +890,9 @@ test(
         const snapshot = yield* site.snapshot;
         const staged = yield* decodeRecord(execution(snapshot, imported));
         const storage = { ...snapshot.storage };
+        // Pre-index histories also predate the supplemental pin.
         delete storage["migration:executed-imports"];
+        delete storage["migration:current-import"];
         for (let i = 0; i < 60; i++) {
           const digest = i.toString(16).padStart(64, "0");
           storage["handover:approval:" + digest] = { ...staged, digest };

@@ -16,6 +16,7 @@ import {
   type Decision,
   HandoverApproval,
   type PolicySnapshot,
+  type InspectionPolicy,
 } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
 import type { Order } from "./handover-records.ts";
@@ -111,38 +112,117 @@ export function signedStaging(
   source: typeof Source.Type,
   order: typeof Order.Type,
   digest: typeof OrderDigest.Type,
+  policy: InspectionPolicy,
   now: number,
 ) {
+  const history = beforeTransfer(kv, source, policy, now);
+  return !!history && corroborates(kv, source, order, digest, policy, history);
+}
+
+function beforeTransfer(
+  kv: InspectionStore,
+  source: typeof Source.Type,
+  policy: InspectionPolicy,
+  now: number,
+): StagingHistory | undefined {
   const history = executionWindows(
     kv,
     source.instruction.scope,
     now,
     receiptExecutionLimit,
   );
+  if (!history || history.transitions.size) return;
+  return {
+    imports: history.imports,
+    timeline: {
+      prefix: [],
+      windows: [],
+      suffix: [policyUse(policy.authority, now)],
+    },
+    transitions: [],
+  };
+}
+
+type StagingHistory = {
+  imports: readonly Decision[];
+  timeline: Parameters<typeof orderedPolicies>[0];
+  transitions: readonly Decision[];
+};
+
+function corroborates(
+  kv: InspectionStore,
+  source: typeof Source.Type,
+  order: typeof Order.Type | undefined,
+  digest: typeof OrderDigest.Type,
+  policy: InspectionPolicy,
+  { imports, timeline, transitions }: StagingHistory,
+) {
+  const latest = imports.find(({ approval }) => approval.digest === digest);
   const legacy = legacySource(kv);
   if (
-    !history ||
-    history.transitions.size ||
+    !latest ||
+    (order !== undefined &&
+      (!sameOrder(latest.approval.order, order) ||
+        !currentStaging(kv, latest.approval, source))) ||
+    !sameStaging(latest.approval.order, source) ||
     legacy === undefined ||
-    !matchesImports(kv, history.imports, digest)
-  )
-    return false;
-  const stages = history.imports.map(({ approval }) => approval.order);
-  if (
-    !matchesImport(
-      source,
-      stages,
-      source.target,
-      undefined,
-      legacy ?? undefined,
+    !matchesImports(kv, imports, digest) ||
+    !orderedPolicies(
+      // Require a feasible execution of the indexed order after all
+      // earlier stagings, including ties within one generation.
+      {
+        ...timeline,
+        prefix: [decisionUse(latest), ...timeline.prefix],
+      },
+      imports,
+      transitions,
+      policy,
     )
   )
     return false;
-  return history.imports.some(
-    ({ approval }) =>
-      approval.digest === digest &&
-      sameOrder(approval.order, order) &&
-      currentStaging(kv, approval, source),
+  const stages = imports.map(({ approval }) => approval.order);
+  return !!matchesImport(
+    source,
+    stages,
+    source.target,
+    undefined,
+    legacy ?? undefined,
+  );
+}
+
+// The index predates the supplemental pin. Its head still names the
+// current Import even if the pin is absent. Neither existed before indexing.
+export function intactStaging(
+  kv: InspectionStore,
+  source: typeof Source.Type | undefined,
+  policy: PolicySnapshot,
+  at: number | StagingHistory,
+) {
+  const raw = kv.get(stagingKey);
+  const index = kv.get(importIndexKey);
+  if (raw === undefined && index === undefined) return true;
+  if (!source) return false;
+  const history =
+    typeof at === "number" ? beforeTransfer(kv, source, policy, at) : at;
+  if (!history) return false;
+  if (raw === undefined) {
+    const saved = Option.getOrUndefined(decode(index));
+    return (
+      !!saved &&
+      corroborates(kv, source, undefined, saved.executed[0], policy, history)
+    );
+  }
+  const saved = Option.getOrUndefined(decodeCurrent(raw));
+  return (
+    !!saved &&
+    corroborates(
+      kv,
+      source,
+      saved.execution.order,
+      saved.rawOrder,
+      policy,
+      history,
+    )
   );
 }
 

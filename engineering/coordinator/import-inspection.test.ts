@@ -4,6 +4,10 @@ import { Clock, Effect } from "effect";
 
 import {
   covered,
+  decodeRecord,
+  signedImports,
+  activate,
+  restorePaused,
   drill,
   pause,
   unsignedImport,
@@ -100,6 +104,14 @@ test(
         expect((yield* read).status).toBe(409);
         yield* install({ ...window, order: other });
         expect((yield* site.readImport(service, other)).status).toBe(403);
+        yield* site.configure(site.staffed);
+        const newline = yield* site.stageOrder(site.importOrder, site.earlier, {
+          approval: parties,
+          suffix: "\n",
+        });
+        expect((yield* site.readImport(human, newline)).status).toBe(409);
+        yield* install({ ...window, order: newline });
+        expect((yield* site.readImport(service, newline)).status).toBe(409);
         yield* site.configure(site.staffed);
         const signed = yield* site.stage(site.importOrder);
         expect((yield* site.approve(signed, parties.approver)).status).toBe(
@@ -208,6 +220,11 @@ test(
           true,
           signed,
         );
+        const originalStaging = (yield* site.snapshot).storage[
+          "migration:current-import"
+        ];
+        // The next policy and staging must follow the first approval.
+        yield* site.configure(site.staffed);
         // The same bytes can be staged again under a new version and order.
         const store = yield* host.bucket;
         const rewritten = yield* Effect.promise(() =>
@@ -225,6 +242,21 @@ test(
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         expect((yield* site.readImport(human, signed)).status).toBe(409);
         const latest = (yield* site.snapshot).storage;
+        if (!originalStaging || typeof originalStaging !== "object")
+          return yield* Effect.die("Missing comparison");
+        yield* site.loadSnapshot({
+          ...latest,
+          "migration:current-import": {
+            ...originalStaging,
+            version: rewritten.version,
+          },
+          "migration:executed-imports": {
+            legacy: null,
+            executed: [signed, otherSigned],
+          },
+        });
+        // All pins agree, but a superseded policy cannot have staged last.
+        expect((yield* site.readImport(human, signed)).status).toBe(409);
         yield* site.loadSnapshot({
           ...latest,
           "migration:executed-imports": {
@@ -360,23 +392,51 @@ test(
 );
 
 test(
-  "an execution under a BOM-stripping text reader cannot attest the replacement bytes",
+  "a normalising text reader cannot change the approved or executed order bytes",
   () =>
     drill((site, _host, keys) =>
       Effect.gen(function* () {
         const order = yield* site.stage(site.importOrder);
         expect((yield* site.approve(order, parties.approver)).status).toBe(200);
-        expect(
-          yield* site.stageOrder(site.importOrder, site.earlier, {
+        const prefixed = yield* site.stageOrder(
+          site.importOrder,
+          site.earlier,
+          {
             approval: parties,
             prefix: "\uFEFF",
-          }),
-        ).not.toBe(order);
+          },
+        );
+        expect(prefixed).not.toBe(order);
+        expect((yield* site.approve(prefixed, parties.approver)).status).toBe(
+          409,
+        );
         expect((yield* site.submit(human, order)).status).toBe(409);
         yield* site.put(scope + "/approval-fault", "strip-order-bom");
-        expect((yield* site.submit(human, order)).status).toBe(200);
+        expect((yield* site.approve(order, parties.approver)).status).toBe(409);
+        expect((yield* site.submit(human, order)).status).toBe(409);
         expect(yield* site.stage(site.importOrder)).toBe(order);
+        yield* expectStaged(yield* site.readImport(human, order), false, order);
+        expect((yield* site.submit(human, order)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        // A retained comparison from an older writer used different bytes.
+        yield* site.loadSnapshot({
+          ...storage,
+          "migration:current-import": {
+            execution: storage["handover:execution:" + order],
+            rawOrder: "f".repeat(64),
+            version: site.firstVersion,
+          },
+        });
         expect((yield* site.readImport(human, order)).status).toBe(409);
+        const damaged = yield* site.snapshot;
+        expect((yield* site.submit(human, order)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(damaged);
+        const fence = yield* site.stage(pause);
+        expect((yield* site.approve(fence)).status).toBe(200);
+        const beforeFence = yield* site.snapshot;
+        expect((yield* site.submit(human, fence)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(beforeFence);
+        yield* site.stage(site.importOrder);
         const starts = yield* Clock.currentTimeMillis;
         yield* site.put(scope + "/rules", {
           kind: "InspectImport",
@@ -425,6 +485,127 @@ test(
           expires: starts + 600_000,
         });
         expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "an interrupted Pause can recover a contradictory staging but cannot activate it",
+  () =>
+    drill((site) =>
+      Effect.gen(function* () {
+        const imported = yield* site.importPilot;
+        const pin = yield* site.stage(pause);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        yield* site.put(scope + "/approval-fault", "replace-rules");
+        expect((yield* site.submit(human, pin)).status).toBe(403);
+        const { storage } = yield* site.snapshot;
+        const damaged = {
+          execution: storage["handover:execution:" + imported],
+          rawOrder: "f".repeat(64),
+          version: site.firstVersion,
+        };
+        yield* site.loadSnapshot({
+          ...storage,
+          "migration:current-import": damaged,
+        });
+        expect(yield* site.run(pause, site.paused)).toBe(pin);
+        yield* site.pinReceipt(pause);
+        const partial = yield* site.readReceipt(human, pin);
+        expect(partial.status).toBe(409);
+        expect(
+          yield* Effect.promise<unknown>(() => partial.json()),
+        ).toMatchObject({ importExecution: "unverified", order: pin });
+        const next = yield* site.stage(activate);
+        expect((yield* site.approve(next)).status).toBe(200);
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(human, next)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
+        expect(
+          (yield* site.snapshot).storage["migration:current-import"],
+        ).toEqual(damaged);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "tied Imports must agree with the policy that admitted Pause",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const earlier = yield* site.importPilot;
+        yield* site.configure(site.staffed);
+        const bucket = yield* host.bucket;
+        const { version } = yield* Effect.promise(() =>
+          bucket.put("release", site.bytes),
+        );
+        const latest = yield* site.run(
+          site.importOrder,
+          site.imported,
+          covered,
+        );
+        const paused = yield* site.run(pause, site.paused);
+        yield* site.pinReceipt(pause);
+        yield* site.configure(site.staffed);
+        const { storage } = yield* site.snapshot;
+        const execution = (pin: string) =>
+          decodeRecord(storage["handover:execution:" + pin]);
+        const { approvedAt } = yield* execution(paused);
+        const first = { ...(yield* execution(earlier)), approvedAt };
+        const second = { ...(yield* execution(latest)), approvedAt };
+        const tied = {
+          ...storage,
+          ["handover:execution:" + earlier]: first,
+          ["handover:approval:" + earlier]: first,
+          ["handover:execution:" + latest]: second,
+          ["handover:approval:" + latest]: second,
+          "migration:current-import": {
+            execution: second,
+            rawOrder: latest,
+            version,
+          },
+        };
+        yield* site.loadSnapshot(tied);
+        expect((yield* site.readReceipt(human, paused)).status).toBe(200);
+        yield* site.loadSnapshot({
+          ...tied,
+          "migration:current-import": undefined,
+        });
+        expect((yield* site.readReceipt(human, paused)).status).toBe(200);
+        // The index claims the first policy was last. The second policy
+        // could not also have admitted Pause afterwards, with or without a pin.
+        for (const pin of [
+          { execution: first, rawOrder: earlier, version },
+          undefined,
+        ]) {
+          yield* site.loadSnapshot({
+            ...tied,
+            "migration:executed-imports": signedImports(earlier, latest),
+            "migration:current-import": pin,
+          });
+          const partial = yield* site.readReceipt(human, paused);
+          expect(partial.status).toBe(409);
+          expect(
+            yield* Effect.promise<unknown>(() => partial.json()),
+          ).toMatchObject({ importExecution: "unverified" });
+          const next = yield* site.stage(activate);
+          expect((yield* site.approve(next)).status).toBe(200);
+          const before = yield* site.snapshot;
+          expect((yield* site.submit(human, next)).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
+        yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
       }),
     ),
   30000,

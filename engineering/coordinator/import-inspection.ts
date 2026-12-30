@@ -5,10 +5,11 @@ import { Policy, Principal } from "../../src/hosts/access.ts";
 import { ProductionEnvironment } from "../../src/hosts/environment-scope.ts";
 import { pinnedControl, deny } from "./authority.ts";
 import { Scope } from "./environment.ts";
-import { checkedOrder } from "./handover-approval.ts";
+import { canonical, checkedOrder } from "./handover-access.ts";
 import { OrderDigest } from "./handover-order.ts";
 import { Order } from "./handover-records.ts";
 import { authenticatedActor } from "./identity.ts";
+import { Authority } from "./journal.ts";
 import { Expiry } from "./permissions.ts";
 import { sha256 } from "./proof.ts";
 
@@ -54,10 +55,10 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   const key = scope + "/rules";
   const rules = yield* pinnedControl(bucket, key);
   const decoded = windowFrom(rules.text);
-  // Existing rules still require the nominated human and the original
-  // direct Admin grant. A service token cannot use that path.
+  // Ordinary rules require the nominated operator and direct Admin grant.
+  // Unsigned legacy orders retain their original human operator.
   if (Option.isNone(decoded)) {
-    const { order, digest, recheck } = yield* checkedOrder(
+    const { order, digest, recheck, session } = yield* checkedOrder(
       ctx,
       bindings,
       request,
@@ -66,6 +67,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     return {
       order,
       inspectionDigest: digest,
+      policy: session,
       recheck: Effect.asVoid(recheck),
     };
   }
@@ -100,8 +102,10 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   )
     return yield* Effect.fail(deny(409));
   const order = yield* orderFrom(record.text).pipe(Effect.mapError(refused));
+  if (order.approval && record.text !== (yield* canonical(record.text)))
+    return yield* Effect.fail(deny(409));
   if (
-    !order.operator.startsWith("user:") ||
+    (!order.approval && !order.operator.startsWith("user:")) ||
     order.instruction._tag !== "Import" ||
     order.instruction.scope !== scope ||
     order.target.scope !== scope
@@ -120,5 +124,13 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     )
       return yield* Effect.fail(deny());
   });
-  return { order, inspectionDigest: window.order, recheck };
+  const policyVersion = yield* Schema.decodeEffect(
+    Authority.fields.policyVersion,
+  )(rules.version).pipe(Effect.mapError(refused));
+  return {
+    order,
+    inspectionDigest: window.order,
+    recheck,
+    policy: { authority: { policyVersion }, rules: undefined },
+  };
 });

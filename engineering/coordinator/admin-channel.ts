@@ -10,7 +10,7 @@ const Receipt = Schema.Struct({
 });
 
 // This separate, temporary Worker can only relay one configured order from a
-// non-browser caller. The coordinator authenticates the nominated human and
+// non-browser caller. The coordinator authenticates the nominated operator and
 // checks the order against its current control record.
 const handover: Operation = {
   path: "/p/coordinator-admin",

@@ -82,7 +82,12 @@ to one authenticated person or agent for one environment and exact order for up 
 ten minutes. This lets automation reconcile a lost reply without a human
 session. The original operator remains on the order. The temporary window
 grants no command or approval rights. Close it after inspection and retire
-this path with pilot handover. The pilot command and approval paths still require human identities. That limitation remains outside this inspection change.
+this path with pilot handover.
+Signed pilot handover accepts a person or agent with the same direct role.
+The approver must be independent of both requester and operator. The
+[handover rehearsal](../engineering/coordinator/README.md#handover-approval)
+covers service identities through Restore. Each installation must establish
+independent custody before enabling these roles.
 
 1. **Prepare.** Record the target, artefacts, policy, verified inputs, compatibility and plan digest. Use [Alchemy.Domain](alchemy-domain.md) for release decisions inside one Durable Object per organisation, project and environment. An infrastructure adapter may use Alchemy to plan and apply resources. It cannot approve them.
 2. **Reserve and authorise.** Journal the operation ID and exact inputs. An identical retry returns the prior outcome. Reject conflicting reuse, stale generation and competing reservations. When approval is required, bind it to a distinct authorised principal and the exact plan. Recheck both grants, evidence and freshness at execution.

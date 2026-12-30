@@ -10,9 +10,9 @@ import { encodeFence, fenceMaxSize, State } from "../../src/release/index.ts";
 import { deny, policyUse } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { inFlight, Scope, type Generation } from "./environment.ts";
+import { checkedOrder } from "./handover-access.ts";
 import {
   approvedOrder,
-  checkedOrder,
   reopeningEvidence,
   recordApproval,
   reopeningKey,
@@ -61,6 +61,7 @@ import {
   stagingLabels,
   executionLimits,
   signedStaging,
+  intactStaging,
   stagingKey,
   importIndexKey,
   readSource,
@@ -560,15 +561,19 @@ function canAdvance(
     gates.push(...audit.gates);
   }
   gates.push(next);
-  return orderedPolicies(
-    {
-      prefix: gates.map(decisionUse),
-      windows: [],
-      suffix: [policyUse(session.authority, now)],
-    },
-    saved.imports,
-    gates,
-    session,
+  const timeline = {
+    prefix: gates.map(decisionUse),
+    windows: [],
+    suffix: [policyUse(session.authority, now)],
+  };
+  return (
+    orderedPolicies(timeline, saved.imports, gates, session) &&
+    ((fenced && pause) ||
+      intactStaging(kv, source, session, {
+        imports: saved.imports,
+        timeline,
+        transitions: gates,
+      }))
   );
 }
 
@@ -660,14 +665,9 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     ...decisions.map(decisionUse),
     policyUse(checked.session.authority, now),
   ];
-  if (
-    !orderedPolicies(
-      { prefix, windows: times.windows, suffix },
-      imports,
-      [...gates, ...decisions],
-      checked.session,
-    )
-  )
+  const timeline = { prefix, windows: times.windows, suffix };
+  const steps = [...gates, ...decisions];
+  if (!orderedPolicies(timeline, imports, steps, checked.session))
     return conflict();
   const superseded = result?._tag === "Superseded";
   const reopening =
@@ -680,6 +680,11 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   // the retained executions proves the signed history is incomplete.
   const unverified =
     imports.length === 0 ||
+    !intactStaging(kv, source, checked.session, {
+      imports,
+      timeline,
+      transitions: steps,
+    }) ||
     (kv.get(importIndexKey) !== undefined && !matchesImports(kv, imports));
   return Response.json(
     {
@@ -702,7 +707,7 @@ export const importStatus = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const { order, inspectionDigest, recheck } = yield* inspectionOrder(
+  const { order, inspectionDigest, recheck, policy } = yield* inspectionOrder(
     ctx,
     bindings,
     request,
@@ -752,6 +757,7 @@ export const importStatus = Effect.fnUntraced(function* (
       source,
       order,
       inspectionDigest,
+      policy,
       yield* Clock.currentTimeMillis,
     )
   )
@@ -783,7 +789,6 @@ export const migrate = Effect.fnUntraced(function* (
     target,
     session,
     approval: proposed,
-    executionDigest,
     recheck,
   } = yield* approvedOrder(ctx, bindings, request);
   const pilot = yield* readPilot(bindings.STORE);
@@ -797,8 +802,9 @@ export const migrate = Effect.fnUntraced(function* (
       target,
     );
     const staged = readSource(kv);
-    const rawOrder =
-      staged && sameSource(staged, source) ? undefined : yield* executionDigest;
+    if (!intactStaging(kv, staged, session, yield* Clock.currentTimeMillis))
+      return conflict();
+    const rawOrder = staged && sameSource(staged, source) ? undefined : digest;
     const { approval, validNow } = yield* recheck;
     yield* checkPilot(bindings.STORE, pilot);
     // Import is a comparison, never a grant. One approval stages one source. A
@@ -829,7 +835,7 @@ export const migrate = Effect.fnUntraced(function* (
         return true;
       });
       if (!committed) return deny();
-    }
+    } else if (!validNow()) return deny();
     return Response.json(
       { writer: "pilot", epoch: 1, pointer: instruction.original },
       { headers: { "Cache-Control": "no-store" } },

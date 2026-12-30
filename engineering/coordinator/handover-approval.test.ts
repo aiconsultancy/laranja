@@ -435,7 +435,7 @@ test.each(["attempted", "renewed attempt", "confirmed"])(
 );
 
 test(
-  "a step without a separate, eligible human approver changes nothing",
+  "a step without a separate, eligible approver changes nothing",
   () =>
     drill((site) =>
       Effect.gen(function* () {

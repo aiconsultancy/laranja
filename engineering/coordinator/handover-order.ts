@@ -6,8 +6,8 @@ export const Epoch = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
   Schema.brand("TrialWriterEpoch"),
 );
 
-// The SHA-256 of the exact CONTROL text. It binds the step, scope, epoch,
-// target and every named person.
+// The SHA-256 of the exact CONTROL bytes. It binds the step, scope, epoch,
+// target and every named identity.
 export const OrderDigest = Schema.String.check(
   Schema.isPattern(/^[0-9a-f]{64}$/u),
 ).pipe(Schema.brand("HandoverOrderDigest"));

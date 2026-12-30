@@ -72,7 +72,13 @@ test.each(["execution", "index"] as const)(
         expect(executed).toContain(OrderDigest.make(pin));
         expect(executed).not.toContain(OrderDigest.make(unused));
         if (missing === "index") {
-          expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+          // A surviving pin proves the index was lost. Keep Restore available.
+          expect(before.storage["migration:current-import"]).toBeDefined();
+          const partial = yield* site.readReceipt(operator, active);
+          expect(partial.status).toBe(409);
+          expect(
+            yield* Effect.promise<unknown>(() => partial.json()),
+          ).toMatchObject({ importExecution: "unverified" });
           yield* site.run(
             restore,
             { epoch: 4, writer: "pilot", pointer: site.state },
