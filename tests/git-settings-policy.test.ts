@@ -84,28 +84,25 @@ test.each(["failed write", "lost reply"])(
   (fault) =>
     Effect.gen(function* () {
       const storage = fixture();
-      const store = storage.env.STORE;
+      const store = storage.settings;
       const tree = gitMove(state, firstMove.head, yaml, "normal").next;
       let atWrite: typeof GitSettingsArchive.Type | undefined;
       let failed = false;
       let persisted = false;
       const project = yield* openProject({
         ...storage,
-        env: {
-          ...storage.env,
-          STORE: {
-            ...store,
-            put(...args) {
-              if (failed || !("etagMatches" in args[2].onlyIf))
-                return store.put(...args);
-              failed = true;
-              atWrite = project.history().at(-1)?.archive;
-              if (fault === "failed write") return Promise.resolve(null);
-              return store.put(...args).then((written) => {
-                persisted = written !== null;
-                throw new Error("Lost approval reply");
-              });
-            },
+        settings: {
+          ...store,
+          putSettings(...args) {
+            if (failed || !("etagMatches" in args[2].onlyIf))
+              return store.putSettings(...args);
+            failed = true;
+            atWrite = project.history().at(-1)?.archive;
+            if (fault === "failed write") return Promise.resolve(null);
+            return store.putSettings(...args).then((written) => {
+              persisted = written !== null;
+              throw new Error("Lost approval reply");
+            });
           },
         },
       });
@@ -209,7 +206,7 @@ test("a consistent local pair ahead of operator history stops planning", () =>
 // A restored coordinator can keep accepting reports on its own branch.
 // Exercise its writes directly, without trusted operator cleanup.
 const report = Effect.fnUntraced(function* (
-  store: ReturnType<typeof fixture>["env"]["STORE"],
+  store: ReturnType<typeof fixture>["settings"],
   sync: typeof SyncChange.Type,
   expected: typeof SyncChange.Type.expected,
   generation: number,
@@ -249,13 +246,13 @@ test.each([
       const pending = yield* localSnapshot(writer);
       const archive = project.retained();
       const before = project.history();
-      const { env, values } = project.storage;
+      const { settings, values } = project.storage;
       const previous = new Map(values);
       let armed = false;
       let restored = false;
       // Arm after the coordinator read or just as the decision starts.
-      const get = env.STORE.get.bind(env.STORE);
-      env.STORE.get = (key) =>
+      const get = settings.get.bind(settings);
+      settings.get = (key) =>
         get(key).then((value) => {
           armed = true;
           return value;
@@ -306,7 +303,7 @@ test.each([
   (action, fault) =>
     Effect.gen(function* () {
       const project = yield* openProject();
-      const { values, env } = project.storage;
+      const { values, settings } = project.storage;
       const initial = yield* localSnapshot(project);
       const first =
         action === "decision" ? yield* project.next(yaml) : undefined;
@@ -318,8 +315,9 @@ test.each([
       let armed = false;
       let changed = false;
       const writes: Promise<unknown>[] = [];
-      const put = env.STORE.put.bind(env.STORE);
-      env.STORE.put = (...args) =>
+      const settingsPolicy = yield* Schema.decodeEffect(Policy)(access);
+      const put = settings.putSettings.bind(settings);
+      settings.putSettings = (...args) =>
         put(...args).then((written) => {
           if ("etagMatches" in args[2].onlyIf) armed = true;
           return written;
@@ -335,7 +333,13 @@ test.each([
           else {
             // The synthetic store commits synchronously before replying.
             values.delete(key);
-            writes.push(put(key, bytes, { onlyIf: { etagDoesNotMatch: "*" } }));
+            writes.push(
+              put(key, bytes, {
+                onlyIf: { etagDoesNotMatch: "*" },
+                settingsPolicy,
+                predecessor: null,
+              }),
+            );
           }
         }
         return bytes;
@@ -434,7 +438,7 @@ test.each([
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
-      const { env, values } = project.storage;
+      const { settings, values } = project.storage;
       const { sync } = first;
       if (change === "reported recreation") {
         first.changeAlternative(null);
@@ -453,7 +457,7 @@ test.each([
             })
           : sync;
       yield* report(
-        env.STORE,
+        settings,
         alternate,
         first.incoming.review.sequence,
         change === "advanced generation" || change === "reported recreation"
@@ -483,11 +487,11 @@ test.each(["restore", "recreation", "alternative recreation"])(
       const project = yield* openProject();
       const first = yield* project.next(yaml);
       const pending = yield* localSnapshot(project);
-      const { env } = project.storage;
+      const { settings } = project.storage;
       const before = project.history();
-      const put = env.STORE.put.bind(env.STORE);
+      const put = settings.putSettings.bind(settings);
       let written = false;
-      env.STORE.put = (...args) =>
+      settings.putSettings = (...args) =>
         put(...args).then((response) => {
           if (response) {
             written = true;
@@ -510,23 +514,23 @@ test("converging source reports cannot restore custody or advance it through lat
   Effect.gen(function* () {
     const project = yield* openProject();
     const first = yield* project.next(yaml);
-    const { env, values } = project.storage;
+    const { settings, values } = project.storage;
     const entry = [...values].find(([name]) =>
       name.startsWith("settings-changes/"),
     );
     if (!entry) return yield* Effect.die("Missing settings journal");
     const [key, approved] = entry;
     const sequence = first.incoming.review.sequence;
-    const trusted = yield* report(env.STORE, first.sync, sequence, 2, false);
-    const latest = yield* report(env.STORE, first.sync, trusted.sequence, 3);
+    const trusted = yield* report(settings, first.sync, sequence, 2, false);
+    const latest = yield* report(settings, first.sync, trusted.sequence, 3);
     const bytes = values.get(key);
     if (!bytes) return yield* Effect.die("Missing retained report");
     const saved = yield* first.refresh(access);
     const before = project.history();
     values.set(key, approved);
-    const fork = yield* report(env.STORE, first.sync, sequence, 2);
+    const fork = yield* report(settings, first.sync, sequence, 2);
     expect(fork.review).not.toBe(trusted.review);
-    const copy = yield* report(env.STORE, first.sync, fork.sequence, 3);
+    const copy = yield* report(settings, first.sync, fork.sequence, 3);
     expect(copy).toEqual(latest);
     expect(values.get(key)).toBe(bytes);
     expect(yield* Effect.flip(first.refresh(access))).toMatchObject({
@@ -539,7 +543,7 @@ test("converging source reports cannot restore custody or advance it through lat
       (yield* Effect.flip(verifySettingsAcceptance(saved.writer(), request())))
         .phase,
     ).toBe("conflict");
-    yield* report(env.STORE, first.sync, copy.sequence, 4);
+    yield* report(settings, first.sync, copy.sequence, 4);
     expect(yield* Effect.flip(first.refresh(access))).toMatchObject({
       phase: "conflict",
     });
@@ -547,7 +551,7 @@ test("converging source reports cannot restore custody or advance it through lat
     expect(project.storage.reconcileJournal(key)).toBe(false);
     values.set(key, bytes);
     expect(project.storage.reconcileJournal(key)).toBe(true);
-    const next = yield* report(env.STORE, first.sync, latest.sequence, 4);
+    const next = yield* report(settings, first.sync, latest.sequence, 4);
     const restored = yield* first.refresh(access);
     expect(restored.incoming.review.sequence).toBe(next.sequence);
     const receipt = yield* verifySettingsAcceptance(
@@ -591,11 +595,11 @@ test("cleanup refuses a successful write if custody is lost before its reply", (
   Effect.gen(function* () {
     const project = yield* openProject();
     const first = yield* project.next(yaml);
-    const { env, values } = project.storage;
+    const { settings, values } = project.storage;
     const before = project.history();
-    const put = env.STORE.put.bind(env.STORE);
+    const put = settings.putSettings.bind(settings);
     let restored = false;
-    env.STORE.put = (...args) => {
+    settings.putSettings = (...args) => {
       const prior = values.get(args[0]);
       return put(...args).then((written) => {
         if (prior && written) {
@@ -620,7 +624,7 @@ test.each(["same generation", "advanced generation", "early decision"])(
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
-      const { values, env } = project.storage;
+      const { values, settings } = project.storage;
       const entry = [...values].find(([name]) =>
         name.startsWith("settings-changes/"),
       );
@@ -635,7 +639,7 @@ test.each(["same generation", "advanced generation", "early decision"])(
       values.set(...entry);
       let view = first.incoming.review;
       if (fault === "early decision") {
-        view = yield* coordinateSettingsChange(env.STORE, reporter, {
+        view = yield* coordinateSettingsChange(settings, reporter, {
           ...first.decision,
           expected: view.sequence,
           review: view.review,
@@ -644,15 +648,15 @@ test.each(["same generation", "advanced generation", "early decision"])(
         expect(view.history?.at(-1)?.sequence).toBe(
           saved.incoming.review.sequence,
         );
-        view = yield* report(env.STORE, first.sync, view.sequence, 2, false);
+        view = yield* report(settings, first.sync, view.sequence, 2, false);
       } else {
-        view = yield* report(env.STORE, first.sync, view.sequence, 2);
+        view = yield* report(settings, first.sync, view.sequence, 2);
         if (fault === "advanced generation") {
-          view = yield* report(env.STORE, first.sync, view.sequence, 3);
+          view = yield* report(settings, first.sync, view.sequence, 3);
         } else {
           const { sync } = first;
           view = yield* coordinateSettingsChange(
-            env.STORE,
+            settings,
             reporter,
             yield* Schema.decodeEffect(SyncChange)({
               ...sync,
@@ -688,7 +692,7 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
   Effect.gen(function* () {
     const project = yield* openProject();
     const first = yield* project.next(yaml);
-    const { env, values } = project.storage;
+    const { settings, values } = project.storage;
     const entry = [...values].find(([name]) =>
       name.startsWith("settings-changes/"),
     );
@@ -701,20 +705,20 @@ test("a forked journal cannot backfill a revoked approval after the protected mo
     const before = project.history();
     values.delete(entry[0]);
     const pending = yield* coordinateSettingsChange(
-      env.STORE,
+      settings,
       reporter,
       first.sync,
     );
     expect(pending.review).toBe(first.decision.review);
     const replacement = yield* coordinateSettingsChange(
-      env.STORE,
+      settings,
       reporter,
       first.decision,
     );
     expect(replacement.sequence).toBe(first.incoming.approvalSequence);
     expect(replacement.candidates[0].approval?.by).toBe(reporter.principal);
     const review = yield* report(
-      env.STORE,
+      settings,
       first.sync,
       replacement.sequence,
       2,
@@ -756,7 +760,7 @@ test.each(["replaced", "lost"])(
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
-      const { env, values } = project.storage;
+      const { settings, values } = project.storage;
       const entry = [...values].find(([name]) =>
         name.startsWith("settings-changes/"),
       );
@@ -772,7 +776,7 @@ test.each(["replaced", "lost"])(
       const reviewer = yield* signed(
         yield* Effect.promise(() => sign("reviewer")),
       );
-      yield* coordinateSettingsChange(env.STORE, reviewer, approveAlternative);
+      yield* coordinateSettingsChange(settings, reviewer, approveAlternative);
       const saved = yield* first.refresh(access);
       const before = project.history();
       const approval = saved.incoming.review.history?.[1];
@@ -786,10 +790,10 @@ test.each(["replaced", "lost"])(
       expect(project.history()).toEqual(before);
       values.set(...entry);
       const fork = yield* damage === "replaced"
-        ? coordinateSettingsChange(env.STORE, reporter, approveAlternative)
-        : report(env.STORE, first.sync, first.incoming.review.sequence, 2);
+        ? coordinateSettingsChange(settings, reporter, approveAlternative)
+        : report(settings, first.sync, first.incoming.review.sequence, 2);
       const review = yield* report(
-        env.STORE,
+        settings,
         first.sync,
         fork.sequence,
         3,
@@ -817,7 +821,7 @@ test("an appended approval for the protected candidate cannot supersede the appr
     );
     const before = project.history();
     const view = yield* coordinateSettingsChange(
-      project.storage.env.STORE,
+      project.storage.settings,
       reporter,
       {
         ...first.decision,
@@ -839,7 +843,7 @@ test.each(["report", "approval", "missing marker", "changed policy"])(
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
-      const { env, values } = project.storage;
+      const { settings, values } = project.storage;
       const marker = [...values].find(([name]) =>
         name.startsWith("preview-config/"),
       );
@@ -865,7 +869,7 @@ test.each(["report", "approval", "missing marker", "changed policy"])(
       const attempt =
         action === "approval"
           ? coordinateSettingsChange(
-              env.STORE,
+              settings,
               yield* signed(yield* Effect.promise(() => sign("reporter"))),
               {
                 ...first.decision,
@@ -874,7 +878,7 @@ test.each(["report", "approval", "missing marker", "changed policy"])(
                 review: current.review,
               },
             )
-          : report(env.STORE, first.sync, current.sequence, 2);
+          : report(settings, first.sync, current.sequence, 2);
       const result = yield* Effect.result(attempt);
       expect(result).toMatchObject({
         _tag: "Failure",

@@ -665,7 +665,7 @@ test("same-store settings and release approvals cannot cross journals even for t
   Effect.runPromise(
     Effect.gen(function* () {
       const { sync, decision, incoming } = yield* submitted();
-      const { env, values } = fixture();
+      const { env, values, settings: journal } = fixture();
       const reporter = yield* signed(
         yield* Effect.promise(() => sign("reporter")),
       );
@@ -687,11 +687,7 @@ test("same-store settings and release approvals cannot cross journals even for t
           decisions: [],
         }),
       ]);
-      const settings = yield* coordinateSettingsChange(
-        env.STORE,
-        reporter,
-        sync,
-      );
+      const settings = yield* coordinateSettingsChange(journal, reporter, sync);
       expect(values.size).toBe(2);
       expect(ordinary.candidates[0].pin).toEqual(settings.candidates[0].pin);
       expect(settings.streamId).toBe(incoming.streamId);
@@ -706,11 +702,11 @@ test("same-store settings and release approvals cannot cross journals even for t
       ).toBe(409);
       expect(
         (yield* Effect.flip(
-          coordinateSettingsChange(env.STORE, reviewer, releaseDecision),
+          coordinateSettingsChange(journal, reviewer, releaseDecision),
         )).status,
       ).toBe(409);
       const approved = yield* coordinateSettingsChange(
-        env.STORE,
+        journal,
         reviewer,
         decision,
       );
@@ -732,7 +728,7 @@ test("same-store settings and release approvals cannot cross journals even for t
       expect(released.review).not.toBe(approved.review);
       expect(
         (yield* Effect.flip(
-          coordinateSettingsChange(env.STORE, reporter, {
+          coordinateSettingsChange(journal, reporter, {
             ...decision,
             action: "select",
             expected: approved.sequence,
@@ -758,7 +754,7 @@ test("same-store settings and release approvals cannot cross journals even for t
       expect(verifier.canVerify(verifier.principal)).toBe(true);
       expect(
         (yield* Effect.flip(
-          coordinateSettingsChange(env.STORE, verifier, {
+          coordinateSettingsChange(journal, verifier, {
             action: "verify",
             changeId,
             candidateId: decision.candidateId,
@@ -806,9 +802,8 @@ test("same-store settings and release approvals cannot cross journals even for t
         )).status,
       ).toBe(503);
       expect(
-        (yield* Effect.flip(
-          coordinateSettingsChange(env.STORE, reporter, query),
-        )).status,
+        (yield* Effect.flip(coordinateSettingsChange(journal, reporter, query)))
+          .status,
       ).toBe(503);
     }),
   ));

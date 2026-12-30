@@ -82,13 +82,13 @@ test.each([
       const writer = first.writer();
       if (action === "reject")
         yield* first.locks({ guidance: false, warningHours: true });
-      const { env, values } = project.storage;
+      const { settings, values } = project.storage;
       const before = project.history();
       const previous = new Map(values);
       let armed = false;
       let expired = false;
-      const get = env.STORE.get.bind(env.STORE);
-      env.STORE.get = (key) =>
+      const get = settings.get.bind(settings);
+      settings.get = (key) =>
         get(key).then((value) => {
           armed = true;
           expired ||= stage === "read";
@@ -137,19 +137,19 @@ test.each(["report", "approval", "move"])(
   (stage) =>
     Effect.gen(function* () {
       const project = yield* openProject();
-      const { env, values } = project.storage;
+      const { settings, values } = project.storage;
       const before = project.history();
       let expired = false;
       let writes = 0;
-      const get = env.STORE.get.bind(env.STORE);
-      env.STORE.get = (key) =>
+      const get = settings.get.bind(settings);
+      settings.get = (key) =>
         get(key).then((value) => {
           if (stage === "report" || (stage === "approval" && value))
             expired = true;
           return value;
         });
-      const put = env.STORE.put.bind(env.STORE);
-      env.STORE.put = (...args) =>
+      const put = settings.putSettings.bind(settings);
+      settings.putSettings = (...args) =>
         put(...args).then((written) => {
           if (written) writes++;
           return written;
@@ -186,12 +186,11 @@ test.each(["refused", "failed", "expired"])(
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
-      const { env, values } = project.storage;
+      const { settings: store, values } = project.storage;
       const before = project.history();
       const previous = new Map(values);
-      const store = env.STORE;
       const get = store.get.bind(store);
-      const put = store.put.bind(store);
+      const put = store.putSettings.bind(store);
       let reads = 0;
       let writes = 0;
       store.get = (key) =>
@@ -199,7 +198,7 @@ test.each(["refused", "failed", "expired"])(
           reads++;
           return value;
         });
-      store.put = () => {
+      store.putSettings = () => {
         writes++;
         if (fault === "failed") throw new Error("Write failed");
         return Promise.resolve(null);
@@ -218,7 +217,7 @@ test.each(["refused", "failed", "expired"])(
       expect(values).toEqual(previous);
       expect(project.history()).toEqual(before);
       store.get = get;
-      store.put = put;
+      store.putSettings = put;
       expect(yield* Effect.flip(first.cleanup)).toMatchObject({
         phase: "conflict",
       });
@@ -363,11 +362,11 @@ test("expiry after a cleanup commit requires readback without another removal", 
   Effect.gen(function* () {
     const project = yield* openProject();
     const first = yield* project.next(yaml);
-    const store = project.storage.env.STORE;
-    const put = store.put.bind(store);
+    const store = project.storage.settings;
+    const put = store.putSettings.bind(store);
     const before = project.history();
     let writes = 0;
-    store.put = (...args) =>
+    store.putSettings = (...args) =>
       put(...args).then((written) => {
         if (written) writes++;
         return written;
@@ -403,12 +402,11 @@ test.each([
       const project = yield* openProject();
       const first = stage === "cleanup" ? yield* project.next(yaml) : undefined;
       const before = project.history();
-      const { env, values } = project.storage;
-      const store = env.STORE;
+      const { settings: store, values } = project.storage;
       const reading = Promise.withResolvers<void>();
       const resume = Promise.withResolvers<void>();
       const get = store.get.bind(store);
-      const put = store.put.bind(store);
+      const put = store.putSettings.bind(store);
       let reads = 0;
       let writes = 0;
       store.get = (key) =>
@@ -417,7 +415,7 @@ test.each([
           reading.resolve();
           return resume.promise.then(() => value);
         });
-      store.put = (...args) => {
+      store.putSettings = (...args) => {
         writes++;
         return put(...args);
       };
@@ -475,7 +473,7 @@ test("retiring the alternative preserves a revoked replacement approval", () =>
     );
     const current = first.incoming.review;
     const amended = yield* coordinateSettingsChange(
-      project.storage.env.STORE,
+      project.storage.settings,
       replacement,
       { ...first.decision, expected: current.sequence, review: current.review },
     );
@@ -586,7 +584,7 @@ test("a lost marker at the session sample blocks only the settings journal", () 
     const { sync, authorToken, decision } = yield* submitted();
     const project = yield* openProject();
     const actor = yield* project.signed(authorToken);
-    const { env, values } = project.storage;
+    const { settings, values } = project.storage;
     const marker = [...values.keys()].find((key) =>
       key.startsWith("preview-config/"),
     );
@@ -596,14 +594,17 @@ test("a lost marker at the session sample blocks only the settings journal", () 
       return false;
     });
     const refused = yield* Effect.flip(
-      coordinateSettingsChange(env.STORE, actor, sync).pipe(
+      coordinateSettingsChange(settings, actor, sync).pipe(
         Effect.provideService(Clock.Clock, clock),
       ),
     );
     expect(refused.status).toBe(403);
     expect(values.size).toBe(0);
-    const ordinary = yield* coordinateChange(env.STORE, actor, sync, () =>
-      Effect.die("No preview receipt"),
+    const ordinary = yield* coordinateChange(
+      project.storage.env.STORE,
+      actor,
+      sync,
+      () => Effect.die("No preview receipt"),
     );
     expect(ordinary.sequence).toBe(decision.expected);
     expect(values.size).toBe(1);
@@ -616,12 +617,11 @@ test("revocation after dispatch prevents the storage commit and custody advance"
   Effect.gen(function* () {
     const project = yield* openProject();
     const before = project.history();
-    const { env, values } = project.storage;
-    const store = env.STORE;
+    const { settings: store, values } = project.storage;
     const entered = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
-    const put = store.put.bind(store);
-    store.put = (...args) => {
+    const put = store.putSettings.bind(store);
+    store.putSettings = (...args) => {
       if (!("etagMatches" in args[2].onlyIf)) return put(...args);
       entered.resolve();
       return resume.promise.then(() => put(...args));

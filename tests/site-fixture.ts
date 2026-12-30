@@ -12,7 +12,7 @@ import {
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
 import type { SettingsStore } from "../src/hosts/change-coordinator.ts";
-import { gateway } from "../src/hosts/gateway.ts";
+import { gateway, type Store } from "../src/hosts/gateway.ts";
 import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Ticket,
@@ -73,6 +73,14 @@ const samePolicy = Schema.toEquivalence(Policy);
 const settingsScope = (journal: string) =>
   "preview-config/" +
   journal.slice("settings-changes/".length, journal.lastIndexOf("/"));
+function matchesEtag(
+  old: string | undefined,
+  onlyIf: Parameters<Store["put"]>[2]["onlyIf"],
+) {
+  return old === undefined
+    ? "etagDoesNotMatch" in onlyIf
+    : "etagMatches" in onlyIf && sha(old) === onlyIf.etagMatches;
+}
 function fixture(
   releaseClock?: () => Date,
   origin = Origin.make("https://example.com"),
@@ -117,7 +125,7 @@ function fixture(
     journals.get(key) === stored(key) &&
     forked.delete(key);
   let releaseUploaded: Date | undefined;
-  const STORE: SettingsStore = {
+  const STORE: Store = {
     async head(key) {
       const v = reservations.get(key)?.marker ?? values.get(key);
       return v === undefined ? null : { etag: sha(v) };
@@ -136,16 +144,25 @@ function fixture(
         arrayBuffer: async () => buffer,
       };
     },
-    async put(key, value, { onlyIf, settingsPolicy }) {
-      if (reservations.has(key)) return null;
-      const old = stored(key);
-      if (
-        old === undefined
-          ? !("etagDoesNotMatch" in onlyIf)
-          : !("etagMatches" in onlyIf) || sha(old) !== onlyIf.etagMatches
-      )
+    async put(key, value, { onlyIf }) {
+      if (reservations.has(key) || key.startsWith("settings-changes/"))
         return null;
-      if (key.startsWith("settings-changes/") && !forked.has(key)) {
+      if (!matchesEtag(stored(key), onlyIf)) return null;
+      write(key, value);
+      if (key === "release") releaseUploaded = releaseClock?.();
+      return {};
+    },
+  };
+  const settings: SettingsStore = {
+    get: (key) => STORE.get(key),
+    async putSettings(key, value, { onlyIf, settingsPolicy, predecessor }) {
+      if (!key.startsWith("settings-changes/") || !settingsPolicy) return null;
+      const old = stored(key);
+      // The ETag may belong to a newer body. Require the exact bytes
+      // used to derive this write before touching either copy or the latch.
+      if ((old ?? null) !== predecessor || !matchesEtag(old, onlyIf))
+        return null;
+      if (!forked.has(key)) {
         // A detached coordinator can have its own policy. Only the exact
         // live grant snapshot and reservation may advance operator custody.
         const scope = settingsScope(key);
@@ -154,7 +171,6 @@ function fixture(
         else if (reserved) {
           if (
             stored(scope) !== reserved.marker ||
-            !settingsPolicy ||
             !samePolicy(reserved.policy(), settingsPolicy)
           )
             return null;
@@ -162,7 +178,6 @@ function fixture(
         }
       }
       write(key, value);
-      if (key === "release") releaseUploaded = releaseClock?.();
       return {};
     },
   };
@@ -257,6 +272,7 @@ function fixture(
   };
   return {
     env,
+    settings,
     values,
     reserveKey,
     reconcileJournal,

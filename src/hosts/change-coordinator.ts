@@ -13,7 +13,7 @@ import {
   ReleaseError,
   sameReceipt,
 } from "../release/index.ts";
-import type { changeAuthority, Policy, verifier } from "./access.ts";
+import { changeAuthority, type Policy, type verifier } from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
@@ -39,15 +39,22 @@ type SettingsFence = {
 };
 // A settings store independently checks the condition at commit. This
 // private, in-memory input never belongs in the journal or a provider call.
-export interface SettingsStore extends Store {
-  put(
+export interface SettingsStore extends Pick<Store, "get"> {
+  putSettings(
     key: string,
     value: string,
     options: Parameters<Store["put"]>[2] & {
-      readonly settingsPolicy?: typeof Policy.Type;
+      readonly settingsPolicy: typeof Policy.Type;
+      readonly predecessor: string | null;
     },
   ): ReturnType<Store["put"]>;
 }
+type JournalWriter =
+  | { readonly kind: "ordinary"; readonly store: Store }
+  | (SettingsFence & {
+      readonly kind: "git-settings";
+      readonly store: SettingsStore;
+    });
 type ChangeAuthority = ReturnType<typeof changeAuthority>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
@@ -460,7 +467,7 @@ const keyFor = Effect.fn("change.key")(function* (
 });
 
 const load = Effect.fn("change.load")(function* (
-  store: Store,
+  store: Pick<Store, "get">,
   location: Effect.Success<ReturnType<typeof keyFor>>,
 ) {
   const { key, scope, changeId } = location;
@@ -611,19 +618,24 @@ function matchesExpected(input: Request, state: Journal | null) {
 // This is the single Change writer. One R2 object and one conditional write
 // linearise source refreshes, decisions and verification. Never touch release state.
 const coordinate = Effect.fn("change.coordinate")(function* (
-  store: SettingsStore,
+  writer: JournalWriter,
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
-  settings?: SettingsFence,
 ) {
-  const purpose = settings && "git-settings";
+  const purpose = writer.kind === "git-settings" ? writer.kind : undefined;
   const location = yield* keyFor(actor, input, purpose);
   const { key } = location;
-  const { state, bytes, etag } = yield* load(store, location);
+  const { state, bytes, etag } = yield* load(writer.store, location);
   if (!matchesExpected(input, state)) return yield* Effect.fail(reject(409));
   const commit = (next: Journal) =>
-    persist(store, { key, etag, settings }, next, actor, validate);
+    persist(
+      writer,
+      { key, etag, predecessor: state ? bytes : null },
+      next,
+      actor,
+      validate,
+    );
   const read = (current: Journal) =>
     compare(current, actor, bytes).pipe(
       Effect.flatMap((view) => projectPreviews(view, current, actor, validate)),
@@ -651,12 +663,24 @@ const coordinate = Effect.fn("change.coordinate")(function* (
     );
   return yield* commit(yield* decide(input, state, bytes, actor));
 });
+
+function confirmsActor(policy: typeof Policy.Type, actor: Actor) {
+  return (
+    policy.issuer === actor.issuer &&
+    policy.audience === actor.audience &&
+    policy.changeScope !== undefined &&
+    actor.changeScope !== undefined &&
+    sameScope(policy.changeScope, actor.changeScope) &&
+    changeAuthority(policy, actor.principal).canApproveChange(actor.principal)
+  );
+}
+
 const persist = Effect.fn("change.persist")(function* (
-  store: SettingsStore,
+  writer: JournalWriter,
   target: {
     readonly key: string;
     readonly etag: string | undefined;
-    readonly settings: SettingsFence | undefined;
+    readonly predecessor: string | null;
   },
   next: Journal,
   actor: Actor,
@@ -673,22 +697,25 @@ const persist = Effect.fn("change.persist")(function* (
   if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
   const view = yield* compare(next, actor, encoded);
-  const clock =
-    next.purpose === "git-settings" ? yield* Clock.Clock : undefined;
+  const clock = writer.kind === "git-settings" ? yield* Clock.Clock : undefined;
+  const condition: Parameters<Store["put"]>[2] = {
+    onlyIf:
+      etag !== undefined ? { etagMatches: etag } : { etagDoesNotMatch: "*" },
+  };
   const denied = Symbol();
   const saved = yield* Effect.tryPromise({
     try: () => {
-      const settingsPolicy =
-        clock && actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
-          ? target.settings?.confirmPolicy()
-          : undefined;
-      if (clock && !settingsPolicy) throw denied;
-      return store.put(key, encoded, {
-        ...(settingsPolicy && { settingsPolicy }),
-        onlyIf:
-          etag !== undefined
-            ? { etagMatches: etag }
-            : { etagDoesNotMatch: "*" },
+      if (writer.kind === "ordinary")
+        return writer.store.put(key, encoded, condition);
+      if (!clock || !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
+        throw denied;
+      const settingsPolicy = writer.confirmPolicy();
+      if (!settingsPolicy || !confirmsActor(settingsPolicy, actor))
+        throw denied;
+      return writer.store.putSettings(key, encoded, {
+        ...condition,
+        settingsPolicy,
+        predecessor: target.predecessor,
       });
     },
     catch: (error) => (error === denied ? reject(403) : unavailable()),
@@ -703,7 +730,7 @@ export const coordinateChange = (
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
-) => coordinate(store, actor, input, validate);
+) => coordinate({ kind: "ordinary", store }, actor, input, validate);
 
 export const coordinateSettingsChange = (
   store: SettingsStore,
@@ -711,9 +738,8 @@ export const coordinateSettingsChange = (
   input: Request,
 ) =>
   coordinate(
-    store,
+    { kind: "git-settings", store, confirmPolicy: actor.confirmPolicy },
     { ...actor, canSelectChange: () => false, canVerify: () => false },
     input,
     () => Effect.fail(reject(403)),
-    { confirmPolicy: actor.confirmPolicy },
   );

@@ -198,7 +198,7 @@ const reserve = Effect.fnUntraced(function* (
     GitSettingsArchive,
     strict,
   )(retained());
-  const { env, values } = storage;
+  const { settings, values } = storage;
   const scopeKey = configKey(
     originPolicy,
     yield* Schema.decodeEffect(SourceAlias.fields.scope)(current.source.scope),
@@ -233,7 +233,7 @@ const reserve = Effect.fnUntraced(function* (
     archived: structuredClone(initial),
   };
   return {
-    env,
+    settings,
     values,
     scopeKey,
     owns: () => projected() && reservation.owns(),
@@ -444,7 +444,7 @@ const submitPatch = Effect.fnUntraced(function* (
   scenario: Scenario,
   kind: "standalone" | "shared",
 ) {
-  const { env, values, scopeKey, owns } = project;
+  const { settings, values, scopeKey, owns } = project;
   const prior = project.ledger;
   const reader = projectReader(project);
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
@@ -531,7 +531,7 @@ const submitPatch = Effect.fnUntraced(function* (
     : author;
   if (!owns() || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
-  const pending = yield* coordinateSettingsChange(env.STORE, reporter, sync);
+  const pending = yield* coordinateSettingsChange(settings, reporter, sync);
   const key = [...values.keys()].find((key) => hash(key) === pending.streamId);
   if (!key) return yield* Effect.die("Missing Change journal");
   // Complete every projection lookup before sampling session time. The
@@ -627,7 +627,7 @@ const submitPatch = Effect.fnUntraced(function* (
   if (!owns() || project.ledger !== beforeApproval)
     return yield* PlanError.make({ phase: "conflict" });
   const approved = yield* coordinateSettingsChange(
-    env.STORE,
+    settings,
     scenario === "self-approval" ? author : reviewer,
     decision,
   );
@@ -652,7 +652,7 @@ const submitPatch = Effect.fnUntraced(function* (
       if (!owns() || !policy)
         return yield* PlanError.make({ phase: "conflict" });
       const actor = yield* project.signed(authorToken);
-      const view = yield* coordinateSettingsChange(env.STORE, actor, {
+      const view = yield* coordinateSettingsChange(settings, actor, {
         changeId: pin.changeId,
       });
       const deleted = yield* Schema.decodeEffect(SyncChange)({
@@ -686,7 +686,7 @@ const submitPatch = Effect.fnUntraced(function* (
       // report after removal requires independent source reconciliation.
       if (which === "all") primary.remove();
       alternative.remove();
-      const latest = yield* coordinateSettingsChange(env.STORE, actor, deleted);
+      const latest = yield* coordinateSettingsChange(settings, actor, deleted);
       const confirmed = prepareReview(ledger, latest);
       if (
         !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
@@ -784,7 +784,7 @@ const submitPatch = Effect.fnUntraced(function* (
     if (!samePolicy(requested, live))
       return yield* PlanError.make({ phase: "conflict" });
     const actor = yield* project.signed(jwt);
-    const review = yield* coordinateSettingsChange(env.STORE, actor, {
+    const review = yield* coordinateSettingsChange(settings, actor, {
       changeId: pin.changeId,
     });
     const clock = yield* Clock.Clock;
