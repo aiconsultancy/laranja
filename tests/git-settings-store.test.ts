@@ -92,6 +92,35 @@ test("an ordinary conditional write cannot advance a settings journal", () =>
     expect(fresh.incoming.review.review).toBe(first.incoming.review.review);
   }).pipe(Effect.runPromise));
 
+test("a policy check that throws cannot change the settings journal", () =>
+  Effect.gen(function* () {
+    const { first, project, store, decision } = yield* pending();
+    const actor = yield* project.signed(first.authorToken);
+    const previous = new Map(project.storage.values);
+    for (const check of ["confirmPolicy", "authenticatedWith"]) {
+      let checks = 0;
+      const unavailable = () => {
+        checks++;
+        throw new Error("Cannot check policy");
+      };
+      const refused = yield* Effect.flip(
+        coordinateSettingsChange(
+          store,
+          { ...actor, [check]: unavailable },
+          decision,
+        ),
+      );
+      expect({ check, status: refused.status, checks }).toEqual({
+        check,
+        status: 503,
+        checks: 1,
+      });
+      expect(project.storage.values).toEqual(previous);
+    }
+    const refreshed = yield* first.refresh(access);
+    expect(refreshed.incoming.review.review).toBe(first.incoming.review.review);
+  }).pipe(Effect.runPromise));
+
 test("a mistaken confirmation of live policy cannot validate a revoked actor", () =>
   Effect.gen(function* () {
     const { project, store, decision } = yield* pending();

@@ -836,6 +836,40 @@ test("an operator can revoke a review and tighten a lock while the projection is
     ).toBe("conflict");
   }).pipe(Effect.runPromise));
 
+test.each(["policy", "lock"])(
+  "a truncated local tree cannot prevent an independent operator %s change",
+  (control) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      const first = yield* project.next(yaml);
+      const pending = yield* localSnapshot(project);
+      const archive = project.retained();
+      const before = project.history();
+      const damaged = { ...first.tree };
+      expect(Reflect.deleteProperty(damaged, "entries")).toBe(true);
+      project.restoreSnapshot(pending, archive, damaged);
+      const policy = {
+        ...pending.policy,
+        members: pending.policy.members.filter(
+          (m) => m.principal !== "user:reviewer",
+        ),
+      };
+      const locked = { ...pending.locked, warningHours: true };
+      if (control === "policy") yield* project.setPolicy(policy);
+      else yield* first.locks(locked);
+      expect(project.current()).toBeUndefined();
+      expect(yield* Effect.flip(project.next(yaml))).toMatchObject({
+        phase: "conflict",
+      });
+      project.restoreSnapshot(pending, archive, first.tree);
+      expect(project.current()).toBeUndefined();
+      const updated = control === "policy" ? { policy } : { locked };
+      project.restoreSnapshot({ ...pending, ...updated }, archive, first.tree);
+      expect(project.current()).toEqual({ ...pending, ...updated });
+      expect(project.history()).toEqual(before);
+    }).pipe(Effect.runPromise),
+);
+
 test("a stale standalone projection cannot unlock a protected edit", () =>
   Effect.gen(function* () {
     const { incoming, locks, writer } = yield* submitted();

@@ -50,7 +50,7 @@ import {
   onlySettings,
 } from "./git-settings-tree.ts";
 import { candidate } from "./hosted-client-fixture.ts";
-import { authorize, fixture, owner, sign } from "./site-fixture.ts";
+import { authorize, fixture, sign } from "./site-fixture.ts";
 
 const scope = access.changeScope;
 const source = {
@@ -276,12 +276,16 @@ function commit(
   history.push(evidence(archive, policy, locked, tree, observed, comparison));
   project.ledger = local;
 }
+// Even a tree with the current revision can lose its entries on restore.
+function hasEntries(tree: GitTree | undefined): tree is GitTree {
+  return tree?.entries instanceof Map;
+}
 function currentControls({ ledger: { snapshot, tree }, operator }: Project) {
   const retained = operator.history.at(-1)?.tree;
   return (
     Schema.is(GitSettingsSnapshot)(snapshot) &&
-    tree !== undefined &&
-    retained !== undefined &&
+    hasEntries(tree) &&
+    hasEntries(retained) &&
     tree.revision === snapshot.head &&
     retained.revision === tree.revision &&
     tree.entries.size === retained.entries.size &&
@@ -318,21 +322,31 @@ function load(project: Project) {
   return Option.getOrUndefined(read)?.snapshot;
 }
 
+// Commit control changes before consulting the local projection. Mirror
+// them only if the projection matched the previous operator record.
+function updateControls(
+  project: Project,
+  change: Pick<Snapshot, "policy"> | Pick<Snapshot, "locked">,
+) {
+  const previous = { ...project.operator };
+  Object.assign(project.operator, structuredClone(change));
+  const snapshot = load({ ...project, operator: previous });
+  if (!snapshot) return;
+  project.ledger = {
+    ...project.ledger,
+    snapshot: { ...snapshot, ...structuredClone(change) },
+  };
+}
+
 const policyControl = (project: Project) =>
   Effect.fnUntraced(function* (input: typeof Policy.Encoded) {
     const policy = yield* Schema.decodeEffect(Policy)(input);
-    const snapshot = load(project);
     if (
       !policy.changeScope ||
       configKey(policy, policy.changeScope) !== project.scopeKey
     )
       return yield* PlanError.make({ phase: "conflict" });
-    project.operator.policy = structuredClone(policy);
-    if (!snapshot) return;
-    project.ledger = {
-      ...project.ledger,
-      snapshot: { ...snapshot, policy: structuredClone(policy) },
-    };
+    updateControls(project, { policy });
   });
 
 // An advanced sequence can belong to a fork. Keep the whole decision
@@ -450,7 +464,6 @@ const submitPatch = Effect.fnUntraced(function* (
   const originPolicy = yield* Schema.decodeEffect(Policy)(current.policy);
   const participants = patchParticipants(originPolicy);
   if (!participants) return yield* PlanError.make({ phase: "access" });
-  const { authorName, reviewerName, separateReporter } = participants;
   // Failed attempts can leave a journal behind without advancing Git.
   const attempt = target(current, ++project.attempts);
   const id = attempt.changeId;
@@ -458,12 +471,9 @@ const submitPatch = Effect.fnUntraced(function* (
     scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
   const changeId = scenario === "reuse-change" ? "settings" : id;
   const git = gitMove(current, revision, text, scenario, prior.tree);
-  const authorToken =
-    authorName === "owner"
-      ? owner
-      : yield* Effect.promise(() => sign(authorName));
+  const authorToken = yield* participants.authorToken;
   const author = yield* project.signed(authorToken);
-  const token = yield* Effect.promise(() => sign(reviewerName));
+  const token = yield* participants.reviewerToken;
   const reviewer = yield* project.signed(token);
   const intake = yield* proposeSettings(reader, request(authorToken), text);
   // A second eligible Admin can submit the same bytes. Even a genuine
@@ -526,7 +536,7 @@ const submitPatch = Effect.fnUntraced(function* (
   const primary = candidateRef(sync, 0);
   const alternative = candidateRef(sync, 1);
   // The source operator can report a patch proposed by another Admin.
-  const reporter = separateReporter
+  const reporter = participants.separateReporter
     ? yield* project.signed(yield* Effect.promise(() => sign("reporter")))
     : author;
   if (!owns() || project.ledger !== prior)
@@ -716,13 +726,7 @@ const submitPatch = Effect.fnUntraced(function* (
     project.ledger = { ...project.ledger, archived: null };
   };
   const locks = Effect.fnUntraced(function* (locked: Snapshot["locked"]) {
-    const snapshot = load(project);
-    project.operator.locked = structuredClone(locked);
-    if (!snapshot) return;
-    project.ledger = {
-      ...project.ledger,
-      snapshot: { ...snapshot, locked: structuredClone(locked) },
-    };
+    updateControls(project, { locked });
   });
   const advanceRef = (tree: GitTree) =>
     observeTree(project, project.ledger, tree);

@@ -1,7 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 
 import { changeAuthority, Policy, Principal } from "../src/hosts/access.ts";
-import { authorize, owner, policy } from "./site-fixture.ts";
+import { authorize, owner, policy, sign } from "./site-fixture.ts";
 
 const scope = { organizationId: "studio", projectId: "shop" };
 const access = {
@@ -54,32 +54,44 @@ const signed = Effect.fnUntraced(function* (
   };
 });
 
-// Grant changes can move a known fixture user between roles. A new
-// membership entry alone cannot add an identity to the synthetic signer.
-const users = [
+// Grant changes can move a known user or service between roles. A new
+// membership alone cannot add an identity to the synthetic signer.
+const principals = [
   ...new Set(
-    recoveryPolicy.members.flatMap(({ principal }) =>
-      principal.startsWith("user:") ? [principal.slice("user:".length)] : [],
-    ),
+    recoveryPolicy.members.map(({ principal }) => Principal.make(principal)),
   ),
 ];
+const preferredAuthors = ["user:new-owner", "user:owner", "user:reporter"].map(
+  (id) => Principal.make(id),
+);
+const preferredReviewers = ["user:new-reviewer", "user:reviewer"].map((id) =>
+  Principal.make(id),
+);
+
+function participantToken(id: typeof Principal.Type) {
+  if (id === "user:owner") return Effect.succeed(owner);
+  if (id === "service:bot.access") return Effect.promise(() => sign(""));
+  if (!id.startsWith("user:")) return Effect.die("Unknown synthetic signer");
+  return Effect.promise(() => sign(id.slice("user:".length)));
+}
 
 function patchParticipants(originPolicy: typeof Policy.Type) {
-  const eligible = users.filter((name) => {
-    const id = Principal.make("user:" + name);
-    return changeAuthority(originPolicy, id).canApproveChange(id);
-  });
-  const authorName = ["new-owner", "owner", "reporter", ...eligible].find(
-    (name) => eligible.includes(name),
+  const eligible = principals.filter((id) =>
+    changeAuthority(originPolicy, id).canApproveChange(id),
   );
-  const reviewerName = ["new-reviewer", "reviewer", ...eligible].find(
-    (name) => name !== authorName && eligible.includes(name),
+  const author = [...preferredAuthors, ...eligible].find((id) =>
+    eligible.includes(id),
   );
-  if (!authorName || !reviewerName) return undefined;
+  const reviewer = [...preferredReviewers, ...eligible].find(
+    (id) => id !== author && eligible.includes(id),
+  );
+  if (!author || !reviewer) return undefined;
   return {
-    authorName,
-    reviewerName,
-    separateReporter: authorName === "owner" && eligible.includes("reporter"),
+    authorToken: participantToken(author),
+    reviewerToken: participantToken(reviewer),
+    separateReporter:
+      author === "user:owner" &&
+      eligible.includes(Principal.make("user:reporter")),
   };
 }
 

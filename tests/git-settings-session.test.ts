@@ -676,6 +676,49 @@ test("an eligible pair can recover after a single admin lacked a second reviewer
     );
   }).pipe(Effect.runPromise));
 
+test("a read confirmation that throws stops the proposal with a store error", () =>
+  Effect.gen(function* () {
+    let checks = 0;
+    const confirmRead = () => {
+      checks++;
+      throw new Error("Cannot confirm trusted snapshot");
+    };
+    expect(
+      yield* Effect.flip(
+        proposeSettings({ ...host(state), confirmRead }, request(), yaml),
+      ),
+    ).toMatchObject({ phase: "store" });
+    expect(checks).toBe(1);
+  }).pipe(Effect.runPromise));
+
+test("an unknown service, runner or verifier cannot provide the second Admin", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const before = new Map(project.storage.values);
+    const bot = "service:bot.access";
+    for (const member of [
+      { principal: "service:other.access" },
+      { principal: bot, runner: bot },
+      { principal: bot, verifiers: [bot] },
+    ]) {
+      const { principal, ...restrictions } = member;
+      yield* project.setPolicy({
+        ...access,
+        ...restrictions,
+        members: [
+          { principal: "user:owner", team: "ops" },
+          { principal, team: "ops" },
+        ],
+      });
+      const refused = yield* Effect.flip(project.next(yaml));
+      expect({ member, refused }).toMatchObject({
+        member,
+        refused: { phase: "access" },
+      });
+      expect(project.storage.values).toEqual(before);
+    }
+  }).pipe(Effect.runPromise));
+
 test("a session or snapshot can expire during read, review or proposal", () =>
   Effect.runPromise(
     Effect.gen(function* () {

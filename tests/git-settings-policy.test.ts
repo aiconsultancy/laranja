@@ -395,9 +395,14 @@ test.each(["move", "delete", "recreate", "recreate after retirement"])(
     }).pipe(Effect.runPromise),
 );
 
-test.each(["reviewer", "team"])(
+test.each([
+  ["reviewer", "user:owner", "user:reporter"],
+  ["team", "user:new-owner", "user:new-reviewer"],
+  ["service reviewer", "user:owner", "service:bot.access"],
+  ["service author", "service:bot.access", "user:reviewer"],
+])(
   "a replacement %s can recover after rejection of the first patch",
-  (replacement) =>
+  (replacement, author, reviewer) =>
     Effect.gen(function* () {
       const project = yield* openProject();
       const first = yield* project.next(yaml);
@@ -414,16 +419,23 @@ test.each(["reviewer", "team"])(
               member.team !== "ops" || member.principal.startsWith("user:new-"),
           ),
         });
+      if (replacement.startsWith("service"))
+        yield* project.setPolicy({
+          ...access,
+          members: [
+            { principal: author, team: "ops" },
+            { principal: reviewer, team: "ops" },
+          ],
+        });
       const child = yield* project.next(yaml + "\n");
       const receipt = yield* verifySettingsAcceptance(
         child.writer(),
         request(child.authorToken),
       );
       expect(receipt.base).toBe(first.incoming.head);
+      expect(receipt.proposal.author).toBe(Principal.make(author));
       expect(receipt.review.candidates[0].approval?.by).toBe(
-        Principal.make(
-          replacement === "team" ? "user:new-reviewer" : "user:reporter",
-        ),
+        Principal.make(reviewer),
       );
       expect((yield* localSnapshot(project)).rejected).toEqual([
         first.incoming.head,
