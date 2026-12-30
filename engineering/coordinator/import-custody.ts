@@ -16,6 +16,7 @@ import {
   type Decision,
   HandoverApproval,
   type PolicySnapshot,
+  type InspectionPolicy,
 } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
 import type { Order } from "./handover-records.ts";
@@ -111,6 +112,7 @@ export function signedStaging(
   source: typeof Source.Type,
   order: typeof Order.Type,
   digest: typeof OrderDigest.Type,
+  policy: InspectionPolicy,
   now: number,
 ) {
   const history = executionWindows(
@@ -124,7 +126,13 @@ export function signedStaging(
     !history ||
     history.transitions.size ||
     legacy === undefined ||
-    !matchesImports(kv, history.imports, digest)
+    !matchesImports(kv, history.imports, digest) ||
+    !orderedPolicies(
+      { prefix: [], windows: [], suffix: [policyUse(policy.authority, now)] },
+      history.imports,
+      [],
+      policy,
+    )
   )
     return false;
   const stages = history.imports.map(({ approval }) => approval.order);

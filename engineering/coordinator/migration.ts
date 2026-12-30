@@ -702,7 +702,7 @@ export const importStatus = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const { order, inspectionDigest, recheck } = yield* inspectionOrder(
+  const { order, inspectionDigest, recheck, policy } = yield* inspectionOrder(
     ctx,
     bindings,
     request,
@@ -752,6 +752,7 @@ export const importStatus = Effect.fnUntraced(function* (
       source,
       order,
       inspectionDigest,
+      policy,
       yield* Clock.currentTimeMillis,
     )
   )
@@ -783,7 +784,6 @@ export const migrate = Effect.fnUntraced(function* (
     target,
     session,
     approval: proposed,
-    executionDigest,
     recheck,
   } = yield* approvedOrder(ctx, bindings, request);
   const pilot = yield* readPilot(bindings.STORE);
@@ -797,8 +797,7 @@ export const migrate = Effect.fnUntraced(function* (
       target,
     );
     const staged = readSource(kv);
-    const rawOrder =
-      staged && sameSource(staged, source) ? undefined : yield* executionDigest;
+    const rawOrder = staged && sameSource(staged, source) ? undefined : digest;
     const { approval, validNow } = yield* recheck;
     yield* checkPilot(bindings.STORE, pilot);
     // Import is a comparison, never a grant. One approval stages one source. A

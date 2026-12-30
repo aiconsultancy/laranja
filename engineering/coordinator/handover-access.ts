@@ -1,14 +1,7 @@
 import type { DurableObjectState, R2Bucket } from "@cloudflare/workers-types";
 import { Effect, Schema } from "effect";
 
-import {
-  authorize,
-  controlBytes,
-  controlRecord,
-  current,
-  deny,
-  pinnedControl,
-} from "./authority.ts";
+import { authorize, current, deny, pinnedControl } from "./authority.ts";
 import { Scope } from "./environment.ts";
 import { OrderDigest } from "./handover-order.ts";
 import { type ApprovedOrder, Order } from "./handover-records.ts";
@@ -50,14 +43,8 @@ export const checkedOrder = Effect.fnUntraced(function* (
   const digest = request.headers.get("X-Laranja-Order");
   if (!Schema.is(OrderDigest)(digest)) return yield* Effect.fail(deny());
   const orderKey = scope + channels[party].key;
-  // Only status v2 pins the raw bytes. Preserve existing replay digests
-  // for commands and receipt reads across upgrades.
-  const read =
-    party === "inspector"
-      ? pinnedControl(bindings.CONTROL, orderKey)
-      : controlRecord(bindings.CONTROL, orderKey).pipe(
-          Effect.map((record) => ({ ...record, bytes: record.text })),
-        );
+  // Use the same raw order bytes for approval, execution and readback.
+  const read = pinnedControl(bindings.CONTROL, orderKey);
   const record = yield* read;
   const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
   const { operator, instruction, target, approval } = order;
@@ -91,16 +78,6 @@ export const checkedOrder = Effect.fnUntraced(function* (
       return yield* Effect.fail(conflict());
     return yield* current(bindings.CONTROL, session);
   });
-  // Only a new Import uses this supplemental pin. Match the exact
-  // version read by the command without changing its replay digest.
-  const executionDigest = Effect.gen(function* () {
-    const raw = yield* controlBytes(bindings.CONTROL, orderKey);
-    if (raw.version !== record.version) return yield* Effect.fail(conflict());
-    return yield* sha256(raw.bytes).pipe(
-      Effect.flatMap(Schema.decodeEffect(OrderDigest)),
-      Effect.mapError(conflict),
-    );
-  });
   return {
     scope,
     digest,
@@ -108,7 +85,6 @@ export const checkedOrder = Effect.fnUntraced(function* (
     text: record.text,
     session,
     recheck,
-    executionDigest,
   };
 });
 

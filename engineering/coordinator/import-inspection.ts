@@ -9,6 +9,7 @@ import { checkedOrder } from "./handover-access.ts";
 import { OrderDigest } from "./handover-order.ts";
 import { Order } from "./handover-records.ts";
 import { authenticatedActor } from "./identity.ts";
+import { Authority } from "./journal.ts";
 import { Expiry } from "./permissions.ts";
 import { sha256 } from "./proof.ts";
 
@@ -57,7 +58,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   // Ordinary rules require the nominated operator and direct Admin grant.
   // Unsigned legacy orders retain their original human operator.
   if (Option.isNone(decoded)) {
-    const { order, digest, recheck } = yield* checkedOrder(
+    const { order, digest, recheck, session } = yield* checkedOrder(
       ctx,
       bindings,
       request,
@@ -66,6 +67,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     return {
       order,
       inspectionDigest: digest,
+      policy: session,
       recheck: Effect.asVoid(recheck),
     };
   }
@@ -120,5 +122,13 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     )
       return yield* Effect.fail(deny());
   });
-  return { order, inspectionDigest: window.order, recheck };
+  const policyVersion = yield* Schema.decodeEffect(
+    Authority.fields.policyVersion,
+  )(rules.version).pipe(Effect.mapError(refused));
+  return {
+    order,
+    inspectionDigest: window.order,
+    recheck,
+    policy: { authority: { policyVersion }, rules: undefined },
+  };
 });

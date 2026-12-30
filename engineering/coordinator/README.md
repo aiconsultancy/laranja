@@ -249,7 +249,9 @@ key could show the approver a different order from the one that runs.
 For new orders, name the operator as requester. Approval permits a future
 request. The operator authenticates that request by submitting the exact
 approved digest. No request is attributed to the operator by approval alone.
-This pairing is required whenever a service participates. Earlier all-human
+This pairing is required whenever a service participates. The operator then
+needs preview access and production Admin in the same team. That role also
+permits normal Request and Cancel. Limit its scope and duration. Earlier all-human
 orders may still name a separate requester by nomination.
 
 Each role accepts a person or service with its own Access identity and
@@ -259,11 +261,13 @@ Naming an approver in the order is not approval.
 
 Before upgrading, close any active relays and check the direct grants of
 existing services. Confirm the configured project matches the production
-scope before upgrading. A mismatch now blocks every step, including Restore.
+scope before upgrading with no promotion in flight. A mismatch blocks every
+step including Restore, ordinary Import inspection and delivery under the
+same handover rules. Replacing rules invalidates pending authority.
 Keep the order and rules under exclusive custody. Use
 a compatible recovery build once a service participates because earlier
 builds cannot validate that history. Do not downgrade after a service
-execution. Older coordinators can block further releases, Restore and reads. Unsigned legacy Imports retain their
+execution or service Restore attempt. Older coordinators can block further releases, Restore and reads. Unsigned legacy Imports retain their
 original human operator. Run `bun test ./signed-handover.test.ts` for the
 unattended rehearsal including receipt reads and Restore.
 
@@ -1157,8 +1161,8 @@ the saved executions leaves the check inconclusive.
 
 Upgrade both the status relay and coordinator before submitting an Import
 that needs version 2 evidence. The check reconciles retained comparisons
-with the current pilot generation. A positive result does not verify the
-policy timeline or authorise Pause. A rollback of
+with the current pilot generation. A signed result checks policy ordering and available grant evidence.
+It cannot recover superseded rules or authorise Pause. A rollback of
 either side makes the check inconclusive. Require HTTP `200`, `version: 2`,
 the pinned digest in `order` and the expected `orderType` (`signed` or
 `legacy`). Reject older bare answers. A result with `staged: true` confirms the exact Import comparison is in the

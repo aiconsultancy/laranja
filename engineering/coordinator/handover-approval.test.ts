@@ -488,10 +488,7 @@ test(
           },
           {
             named: { requester, approver: agent },
-            rules: {
-              policy: { ...policy, verifiers: [agent] },
-              delegations: [delegation],
-            },
+            rules: { policy: { ...policy, verifiers: [agent] } },
           },
           { named: { requester, approver: runner } },
           { named: { requester, approver: observer } },
@@ -507,7 +504,6 @@ test(
           {
             named: { requester: agent, approver },
             rules: {
-              revoked: [agent],
               policy: {
                 ...policy,
                 members: [...policy.members, { principal: agent, team: "ops" }],

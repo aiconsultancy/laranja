@@ -360,7 +360,7 @@ test(
 );
 
 test(
-  "an execution under a BOM-stripping text reader cannot attest the replacement bytes",
+  "a normalising text reader cannot change the approved or executed order bytes",
   () =>
     drill((site, _host, keys) =>
       Effect.gen(function* () {
@@ -374,8 +374,21 @@ test(
         ).not.toBe(order);
         expect((yield* site.submit(human, order)).status).toBe(409);
         yield* site.put(scope + "/approval-fault", "strip-order-bom");
-        expect((yield* site.submit(human, order)).status).toBe(200);
+        expect((yield* site.approve(order, parties.approver)).status).toBe(409);
+        expect((yield* site.submit(human, order)).status).toBe(409);
         expect(yield* site.stage(site.importOrder)).toBe(order);
+        yield* expectStaged(yield* site.readImport(human, order), false, order);
+        expect((yield* site.submit(human, order)).status).toBe(200);
+        const { storage } = yield* site.snapshot;
+        // A retained comparison from an older writer used different bytes.
+        yield* site.loadSnapshot({
+          ...storage,
+          "migration:current-import": {
+            execution: storage["handover:execution:" + order],
+            rawOrder: "f".repeat(64),
+            version: site.firstVersion,
+          },
+        });
         expect((yield* site.readImport(human, order)).status).toBe(409);
         const starts = yield* Clock.currentTimeMillis;
         yield* site.put(scope + "/rules", {

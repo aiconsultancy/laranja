@@ -98,8 +98,6 @@ function matchesProject(
   );
 }
 
-// The target uses the reservation's base generation. The host resolves the
-// caller and rechecks the grants for previously journalled participants.
 // A handover is always direct. A nomination still reserves that agent
 // for the operation when the target generation changes.
 export function directHandover(
@@ -115,6 +113,8 @@ export function directHandover(
   );
 }
 
+// The target uses the reservation's base generation. The host resolves the
+// caller and rechecks the grants for previously journalled participants.
 export function grant(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,

@@ -337,11 +337,16 @@ export type PolicySnapshot = {
   readonly rules: typeof Rules.Type;
   readonly authority: Pick<typeof Authority.Type, "policyVersion">;
 };
+// A scoped inspection replaces the rules. Its own version could never
+// have authorised a command. Earlier policies still need a feasible history.
+export type InspectionPolicy = Pick<PolicySnapshot, "authority"> & {
+  readonly rules: PolicySnapshot["rules"] | undefined;
+};
 export function orderedPolicies(
   timeline: Timeline,
   imports: readonly Decision[],
   transitions: readonly Decision[],
-  session: PolicySnapshot,
+  session: InspectionPolicy,
 ) {
   // The earliest deadline and latest lower bound for each version
   // delimit the period where no other version could have intervened.
@@ -404,6 +409,7 @@ export function orderedPolicies(
   // lower bounds forward before checking grants, including at inspection.
   let since = 0;
   const current = session.authority.policyVersion;
+  const rules = session.rules;
   let index = 0;
   let next = others[index];
   for (const version of versions) {
@@ -422,8 +428,9 @@ export function orderedPolicies(
     if (!compatibleGrants(grants)) return false;
     if (
       version === current &&
-      !grants.every(({ required, from, through }) =>
-        possibleGrant(session.rules, required, from, through),
+      !grants.every(
+        ({ required, from, through }) =>
+          rules !== undefined && possibleGrant(rules, required, from, through),
       )
     )
       return false;
@@ -594,7 +601,6 @@ export const approvedOrder = Effect.fnUntraced(function* (
     session,
     approval,
     recheck: admission,
-    executionDigest: checked.executionDigest,
   };
 });
 

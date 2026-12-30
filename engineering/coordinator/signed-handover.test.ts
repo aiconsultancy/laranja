@@ -2,14 +2,21 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
-import { drill, pause, activate, restore } from "./approval-site-fixture.ts";
+import {
+  decodeRecord,
+  execution,
+  drill,
+  pause,
+  activate,
+  restore,
+} from "./approval-site-fixture.ts";
 import { expectStaged } from "./pilot-fixture.ts";
 import { agent, observer, runner, scope } from "./signed-fixture.ts";
 
 test(
   "independent services complete a signed handover and read recovery evidence",
   () =>
-    drill((site, host) =>
+    drill((site, host, keys) =>
       Effect.gen(function* () {
         const operator = agent;
         const approver = "service:review.access";
@@ -113,6 +120,52 @@ test(
         expect((yield* submit(operator, pin)).status).toBe(200);
         yield* host.restart;
         yield* expectStaged(yield* site.readImport(operator, pin), true, pin);
+        const snapshot = yield* site.snapshot;
+        const saved = yield* decodeRecord(execution(snapshot, pin));
+        const control = yield* host.control;
+        const conflictingHistory = Effect.gen(function* () {
+          const current = yield* Effect.promise(() =>
+            control.head(scope + "/rules"),
+          );
+          if (!current) return yield* Effect.die("Missing rules");
+          const altered = {
+            ...saved,
+            authority: { ...saved.authority, policyVersion: current.version },
+          };
+          yield* site.loadSnapshot({
+            ...snapshot.storage,
+            ["handover:execution:" + pin]: altered,
+            ["handover:approval:" + pin]: altered,
+            "migration:current-import": {
+              execution: altered,
+              rawOrder: pin,
+              version: site.firstVersion,
+            },
+          });
+        });
+        yield* configure({
+          ...rules,
+          delegations: [{ ...nomination, agent: approver }],
+        });
+        yield* conflictingHistory;
+        expect((yield* site.readImport(operator, pin)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order: pin,
+          principal: operator,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        yield* site.loadSnapshot(snapshot.storage);
+        yield* expectStaged(yield* site.readImport(operator, pin), true, pin);
+        yield* conflictingHistory;
+        expect((yield* site.readImport(operator, pin)).status).toBe(409);
+        yield* site.loadSnapshot(snapshot.storage);
+        yield* configure(rules);
         for (const instruction of [pause, activate, restore]) {
           const step = order(instruction);
           const digest = yield* stage(step);
