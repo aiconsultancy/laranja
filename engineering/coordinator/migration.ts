@@ -61,6 +61,7 @@ import {
   stagingLabels,
   executionLimits,
   signedStaging,
+  intactStaging,
   stagingKey,
   importIndexKey,
   readSource,
@@ -538,6 +539,7 @@ function canAdvance(
     return false;
   const gates: Decision[] = [];
   if (pause) {
+    if (!fenced && !intactStaging(kv, source, session, now)) return false;
     const legacy = legacySource(kv);
     if (saved.transitions.size || legacy === undefined) return false;
     const staged = matchesImport(
@@ -797,6 +799,8 @@ export const migrate = Effect.fnUntraced(function* (
       target,
     );
     const staged = readSource(kv);
+    if (!intactStaging(kv, staged, session, yield* Clock.currentTimeMillis))
+      return conflict();
     const rawOrder = staged && sameSource(staged, source) ? undefined : digest;
     const { approval, validNow } = yield* recheck;
     yield* checkPilot(bindings.STORE, pilot);

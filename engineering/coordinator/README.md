@@ -1148,7 +1148,10 @@ For a signed order both paths require matching execution and approval
 history and the current staging digest at the front of the Import index.
 Each new staging records the exact executed approval, raw order digest and R2 version together at
 `migration:current-import` in the same transaction. All three must match.
-This extra record grants no authority. A missing record leaves signed
+This extra record grants no authority. If present it must agree with the
+source, index and last feasible execution before replaying or replacing
+Import or starting a new Pause. Preserve contradictions for reconciliation.
+An already fenced Pause can still finish so the operator can Restore. A missing record leaves signed
 presence inconclusive, including after a no-op that stored no new staging.
 Give the inspector the original order type alongside its digest and record that type with the result.
 An earlier order cannot establish presence after a new staging, even if the

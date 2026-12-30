@@ -121,14 +121,27 @@ export function signedStaging(
     now,
     receiptExecutionLimit,
   );
+  const latest = history?.imports.find(
+    ({ approval }) => approval.digest === digest,
+  );
   const legacy = legacySource(kv);
   if (
     !history ||
+    !latest ||
+    !sameOrder(latest.approval.order, order) ||
+    !sameStaging(latest.approval.order, source) ||
+    !currentStaging(kv, latest.approval, source) ||
     history.transitions.size ||
     legacy === undefined ||
     !matchesImports(kv, history.imports, digest) ||
     !orderedPolicies(
-      { prefix: [], windows: [], suffix: [policyUse(policy.authority, now)] },
+      // Require a feasible execution of the indexed order after all
+      // earlier stagings, including ties within one generation.
+      {
+        prefix: [decisionUse(latest)],
+        windows: [],
+        suffix: [policyUse(policy.authority, now)],
+      },
       history.imports,
       [],
       policy,
@@ -136,21 +149,37 @@ export function signedStaging(
   )
     return false;
   const stages = history.imports.map(({ approval }) => approval.order);
-  if (
-    !matchesImport(
+  return !!matchesImport(
+    source,
+    stages,
+    source.target,
+    undefined,
+    legacy ?? undefined,
+  );
+}
+
+// Older coordinators did not record this evidence. If present, it must
+// corroborate the prior source before a replay, replacement or first fence.
+export function intactStaging(
+  kv: InspectionStore,
+  source: typeof Source.Type | undefined,
+  policy: PolicySnapshot,
+  now: number,
+) {
+  const raw = kv.get(stagingKey);
+  if (raw === undefined) return true;
+  const saved = Option.getOrUndefined(decodeCurrent(raw));
+  return (
+    !!source &&
+    !!saved &&
+    signedStaging(
+      kv,
       source,
-      stages,
-      source.target,
-      undefined,
-      legacy ?? undefined,
+      saved.execution.order,
+      saved.rawOrder,
+      policy,
+      now,
     )
-  )
-    return false;
-  return history.imports.some(
-    ({ approval }) =>
-      approval.digest === digest &&
-      sameOrder(approval.order, order) &&
-      currentStaging(kv, approval, source),
   );
 }
 

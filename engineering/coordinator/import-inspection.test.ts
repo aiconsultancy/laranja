@@ -208,6 +208,11 @@ test(
           true,
           signed,
         );
+        const originalStaging = (yield* site.snapshot).storage[
+          "migration:current-import"
+        ];
+        // The next policy and staging must follow the first approval.
+        yield* site.configure(site.staffed);
         // The same bytes can be staged again under a new version and order.
         const store = yield* host.bucket;
         const rewritten = yield* Effect.promise(() =>
@@ -225,6 +230,21 @@ test(
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         expect((yield* site.readImport(human, signed)).status).toBe(409);
         const latest = (yield* site.snapshot).storage;
+        if (!originalStaging || typeof originalStaging !== "object")
+          return yield* Effect.die("Missing comparison");
+        yield* site.loadSnapshot({
+          ...latest,
+          "migration:current-import": {
+            ...originalStaging,
+            version: rewritten.version,
+          },
+          "migration:executed-imports": {
+            legacy: null,
+            executed: [signed, otherSigned],
+          },
+        });
+        // All pins agree, but a superseded policy cannot have staged last.
+        expect((yield* site.readImport(human, signed)).status).toBe(409);
         yield* site.loadSnapshot({
           ...latest,
           "migration:executed-imports": {
@@ -396,6 +416,15 @@ test(
           },
         });
         expect((yield* site.readImport(human, order)).status).toBe(409);
+        const damaged = yield* site.snapshot;
+        expect((yield* site.submit(human, order)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(damaged);
+        const fence = yield* site.stage(pause);
+        expect((yield* site.approve(fence)).status).toBe(200);
+        const beforeFence = yield* site.snapshot;
+        expect((yield* site.submit(human, fence)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(beforeFence);
+        yield* site.stage(site.importOrder);
         const starts = yield* Clock.currentTimeMillis;
         yield* site.put(scope + "/rules", {
           kind: "InspectImport",

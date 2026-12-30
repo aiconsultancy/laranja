@@ -123,7 +123,7 @@ test(
         const snapshot = yield* site.snapshot;
         const saved = yield* decodeRecord(execution(snapshot, pin));
         const control = yield* host.control;
-        const conflictingHistory = Effect.gen(function* () {
+        const bindCurrentVersion = Effect.gen(function* () {
           const current = yield* Effect.promise(() =>
             control.head(scope + "/rules"),
           );
@@ -143,11 +143,14 @@ test(
             },
           });
         });
+        yield* configure(rules);
+        yield* bindCurrentVersion;
+        yield* expectStaged(yield* site.readImport(operator, pin), true, pin);
         yield* configure({
           ...rules,
           delegations: [{ ...nomination, agent: approver }],
         });
-        yield* conflictingHistory;
+        yield* bindCurrentVersion;
         expect((yield* site.readImport(operator, pin)).status).toBe(409);
         const starts = yield* Clock.currentTimeMillis;
         yield* site.put(scope + "/rules", {
@@ -162,7 +165,7 @@ test(
         });
         yield* site.loadSnapshot(snapshot.storage);
         yield* expectStaged(yield* site.readImport(operator, pin), true, pin);
-        yield* conflictingHistory;
+        yield* bindCurrentVersion;
         expect((yield* site.readImport(operator, pin)).status).toBe(409);
         yield* site.loadSnapshot(snapshot.storage);
         yield* configure(rules);
