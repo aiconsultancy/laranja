@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema, Struct } from "effect";
 
+import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
 import {
   acceptedSettings,
   checkSettingsSeed,
@@ -9,10 +10,12 @@ import {
   observeSettingsMove,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
+import { Comparison, SyncChange } from "../src/hosts/hosted-change.ts";
 import { projectConfig } from "../src/hosts/project-config.ts";
-import { ChangeScope, GitRef } from "../src/preview-plan/index.ts";
+import { ChangeScope, GitRef, Revision } from "../src/preview-plan/index.ts";
 import {
   access,
+  continuesReview,
   firstMove,
   gitMove,
   host,
@@ -32,7 +35,7 @@ import {
   initialTree,
   type GitTree,
 } from "./git-settings-tree.ts";
-import { fixture, owner } from "./site-fixture.ts";
+import { fixture, owner, sign } from "./site-fixture.ts";
 
 const scope = Schema.decodeSync(ChangeScope)(access.changeScope);
 const sibling = Schema.decodeSync(ChangeScope)({
@@ -113,10 +116,10 @@ test.each([
   ["missing receipt", initialized, "store"],
   ["no-op first move", { refGeneration: 1, settled: [state.base] }, "store"],
   [
-    "rejected original base",
+    "rejected no-op first move",
     {
-      refGeneration: 2,
-      settled: [firstMove.head, state.base],
+      refGeneration: 1,
+      settled: [state.base],
       rejected: [state.base],
     },
     "store",
@@ -731,7 +734,12 @@ test("a refreshed pending comparison can report deletion but cannot replace the 
   Effect.gen(function* () {
     const trial = yield* submitted();
     yield* trial.cleanup;
-    const writer = (yield* trial.refresh(access)).writer();
+    const revoked = {
+      ...access,
+      members: access.members.filter((m) => m.principal !== "user:reviewer"),
+    };
+    yield* trial.setPolicy(revoked);
+    const writer = (yield* trial.refresh(revoked)).writer();
     const snapshot = yield* localSnapshot(writer);
     const incoming = snapshot.incoming;
     if (!incoming?.pin.source) return yield* Effect.die("Missing retained pin");
@@ -743,6 +751,11 @@ test("a refreshed pending comparison can report deletion but cannot replace the 
       retained: writer.retained(),
     });
     expect(loaded.snapshot.incoming?.pin).toEqual(trial.incoming.pin);
+    expect(review.candidates[0].approvalStatus).toBe("stale");
+    const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
+    expect(
+      yield* observeSettingsMove(start, snapshot.head, incoming),
+    ).not.toHaveProperty("incoming");
     for (const change of [
       {
         pin: {
@@ -766,31 +779,43 @@ test("a refreshed pending comparison can report deletion but cannot replace the 
     }
   }).pipe(Effect.runPromise));
 
-test("returning to the original base closes the move without a pending decision", () =>
+test("a return from the original commit's parent can retain a pending decision and a rejection", () =>
   Effect.gen(function* () {
-    const current = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)({
-      ...firstMove,
-      base: "c".repeat(40),
-      settled: [firstMove.head],
+    const origin = Revision.make("c".repeat(40));
+    const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)({
+      ...state,
+      base: origin,
+      head: origin,
     });
-    const trial = yield* submitted(yaml, current, "normal", undefined, {
-      retained: retain(current),
+    const rewind = yield* observeSettingsMove(
+      start,
+      Revision.make(firstMove.head),
+    );
+    const trial = yield* submitted(yaml, rewind, "normal", undefined, {
+      retained: retain(rewind),
     });
-    const { incoming } = trial;
-    expect(incoming.head).toBe(current.base);
-    const closed = yield* localSnapshot(trial.writer());
-    expect(closed).not.toHaveProperty("incoming");
-    expect(closed.settled).toEqual([current.head, current.base]);
-    expect((yield* seed(closed)).snapshot).toEqual(closed);
+    expect(trial.incoming.head).toBe(origin);
+    const writer = trial.writer();
+    const snapshot = yield* localSnapshot(writer);
+    const pending = yield* checkSettingsSeed({
+      snapshot,
+      retained: writer.retained(),
+    });
+    expect(pending.snapshot.incoming).toEqual(trial.incoming);
+    yield* trial.locks({ ...state.locked, warningHours: true });
     expect(
-      yield* Effect.flip(
-        seed({
-          ...closed,
-          settled: current.settled,
-          incoming,
-        }),
-      ),
-    ).toMatchObject({ phase: "store" });
+      yield* Effect.flip(verifySettingsAcceptance(writer, request())),
+    ).toMatchObject({ phase: "evidence" });
+    yield* trial.locks(state.locked);
+    const closed = yield* localSnapshot(writer);
+    expect(closed.rejected).toEqual([origin]);
+    expect(closed.settled).toEqual([rewind.head, origin]);
+    const next = yield* submitted(yaml + "\n", closed, "normal", trial.tree, {
+      retained: writer.retained,
+    });
+    const receipt = yield* verifySettingsAcceptance(next.writer(), request());
+    expect(receipt.base).toBe(origin);
+    expect(receipt.proposal.afterRejection).toBe(origin);
   }).pipe(Effect.runPromise));
 
 test("the first receipt keeps the origin identifiable through a rewind and forward recovery", () =>
@@ -802,16 +827,148 @@ test("the first receipt keeps the origin identifiable through a rewind and forwa
       accepted.head,
       accepted.base,
     ]);
-    expect(
-      yield* Effect.flip(seed({ ...rewind, rejected: [accepted.base] })),
-    ).toMatchObject({ phase: "store" });
     const patch = yield* project.next(
       yaml.replace("expected: 0", "expected: 1"),
     );
+    const damaged = {
+      ...rewind,
+      accepted: { ...accepted, yaml: accepted.yaml + "\n" },
+    };
+    for (const incoming of [undefined, patch.incoming]) {
+      expect(
+        yield* Effect.flip(
+          observeSettingsMove(damaged, patch.incoming.head, incoming),
+        ),
+      ).toMatchObject({ phase: "store" });
+    }
     const receipt = yield* verifySettingsAcceptance(patch.writer(), request());
     expect(receipt.base).toBe(accepted.base);
     expect(receipt.proposal.acceptedHead).toBe(accepted.head);
     expect(
       (yield* seed(yield* localSnapshot(project))).snapshot.accepted,
     ).toEqual(receipt);
+  }).pipe(Effect.runPromise));
+
+test("approvals occupying every sequence after the move leave no room for a candidate report", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    const { settings } = project.storage;
+    const { review } = first.incoming;
+    const other = review.candidates[1];
+    if (!other) return yield* Effect.die("Missing alternative");
+    const reporterToken = yield* Effect.promise(() => sign("reporter"));
+    const approveAlternative = Effect.fnUntraced(function* (
+      view: typeof review,
+      token: string,
+    ) {
+      return yield* coordinateSettingsChange(
+        settings,
+        yield* project.signed(token),
+        {
+          ...first.decision,
+          expected: view.sequence,
+          review: view.review,
+          candidateId: other.pin.candidateId,
+        },
+      );
+    });
+    const single = yield* approveAlternative(review, reporterToken);
+    yield* project.setPolicy({
+      ...access,
+      members: access.members.filter((m) => m.principal !== "user:reporter"),
+    });
+    const repeated = yield* approveAlternative(single, owner);
+    yield* project.setPolicy(access);
+    const current = yield* first.refresh(access);
+    expect(current.incoming.review.sequence).toBe(repeated.sequence);
+    const snapshot = yield* localSnapshot(project);
+    expect(
+      (yield* checkSettingsSeed({ snapshot, retained: project.retained() }))
+        .snapshot,
+    ).toEqual(snapshot);
+    const revision = Revision.make("d".repeat(40));
+    first.changeCandidate(revision);
+    first.changeCandidate(revision);
+    const { sync } = first;
+    const report = yield* Schema.decodeEffect(SyncChange)({
+      ...sync,
+      expected: repeated.sequence,
+      change: {
+        ...sync.change,
+        candidates: sync.change.candidates.map((candidate, index) =>
+          index === 0
+            ? { ...candidate, revision, generation: candidate.generation + 2 }
+            : candidate,
+        ),
+      },
+    });
+    yield* coordinateSettingsChange(
+      settings,
+      yield* project.signed(owner),
+      report,
+    );
+    const moved = yield* first.refresh(access);
+    const restored = yield* checkSettingsSeed({
+      snapshot: yield* localSnapshot(project),
+      retained: project.retained(),
+    });
+    const [row] = moved.incoming.review.candidates;
+    expect(row.available).toBe(true);
+    expect(row.approvalStatus).toBe("stale");
+    expect(restored.snapshot.incoming?.review.candidates[0].pin.revision).toBe(
+      revision,
+    );
+    // A single report between approvals can account for a generation jump.
+    yield* project.setPolicy({
+      ...access,
+      members: access.members.filter((m) => m.principal !== "user:owner"),
+    });
+    yield* approveAlternative(moved.incoming.review, reporterToken);
+    yield* project.setPolicy(access);
+    const later = yield* first.refresh(access);
+    const latest = yield* localSnapshot(project);
+    expect(
+      (yield* checkSettingsSeed({
+        snapshot: latest,
+        retained: project.retained(),
+      })).snapshot,
+    ).toEqual(latest);
+    expect(later.incoming.review.history?.at(-1)?.sequence).toBe(
+      later.incoming.review.sequence,
+    );
+    const tooLate = {
+      ...later.incoming,
+      sequenceAtMove: moved.incoming.review.sequence,
+    };
+    expect(
+      yield* Effect.flip(seed({ ...latest, incoming: tooLate })),
+    ).toMatchObject({ phase: "store" });
+    const newer = yield* Schema.decodeUnknownEffect(Comparison)({
+      ...later.incoming.review,
+      candidates: later.incoming.review.candidates.map((candidate, index) =>
+        index === 0
+          ? { ...row, pin: { ...row.pin, generation: row.pin.generation + 1 } }
+          : candidate,
+      ),
+    });
+    expect(continuesReview(moved.incoming, newer)).toBe(false);
+    for (const view of [single, repeated]) {
+      const bad = yield* Schema.decodeUnknownEffect(Comparison)({
+        ...view,
+        candidates: view.candidates.map((candidate, index) =>
+          index === 0 ? row : candidate,
+        ),
+      });
+      expect(
+        yield* Effect.flip(
+          seed({ ...snapshot, incoming: { ...first.incoming, review: bad } }),
+        ),
+      ).toMatchObject({ phase: "store" });
+      expect(continuesReview(first.incoming, bad)).toBe(false);
+    }
+    const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
+    expect(
+      yield* observeSettingsMove(start, snapshot.head, current.incoming),
+    ).not.toHaveProperty("incoming");
   }).pipe(Effect.runPromise));

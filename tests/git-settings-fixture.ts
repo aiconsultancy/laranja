@@ -5,6 +5,7 @@ import {
   changeReviewDigest,
   coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
+import { approvalAtMove } from "../src/hosts/git-settings-record.ts";
 import {
   checkSettingsSeed,
   settingsScopesMatch,
@@ -366,19 +367,10 @@ function continuesReview(
   )
     return false;
 
-  let sequence = prior.sequence;
-  for (const event of history.slice(prior.history.length)) {
-    if (event.sequence <= sequence || event.sequence > next.sequence)
-      return false;
-    sequence = event.sequence;
-  }
-  const approval = history.findLast(
-    (event) =>
-      event.action === "approve" && event.candidateId === tip.pin.candidateId,
-  );
+  const firstNewEvent = history[prior.history.length];
   return (
-    approval?.sequence === tip.approvalSequence &&
-    approval.sequence <= tip.sequenceAtMove
+    (!firstNewEvent || firstNewEvent.sequence > prior.sequence) &&
+    approvalAtMove({ ...tip, review: next }, prior) !== undefined
   );
 }
 

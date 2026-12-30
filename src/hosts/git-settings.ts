@@ -281,11 +281,11 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   head: typeof Revision.Type,
   incoming?: Tip,
 ) {
-  if (
-    !consistentSettingsHistory(snapshot) ||
-    snapshot.refGeneration === Number.MAX_SAFE_INTEGER
-  )
+  if (snapshot.refGeneration === Number.MAX_SAFE_INTEGER)
     return yield* unavailable();
+  const base = yield* proposalBase({ snapshot }).pipe(
+    Effect.mapError(unavailable),
+  );
   if (head === snapshot.head) return snapshot;
   const { incoming: previous, ...current } = snapshot;
   const settled = previous
@@ -303,7 +303,8 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
     incoming &&
     pendingSettingsMove(moved, incoming) &&
     incoming.base === snapshot.head &&
-    matchesPending(incoming, yield* proposalBase({ snapshot }))
+    incoming.review.sequence === incoming.sequenceAtMove &&
+    matchesPending(incoming, base)
   )
     return { ...moved, incoming };
   return { ...moved, settled: [...settled, head] };
