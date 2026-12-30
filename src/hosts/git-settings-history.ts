@@ -1,10 +1,12 @@
 import { Schema } from "effect";
 
 import { CandidatePin, SourceAlias } from "../preview-plan/index.ts";
+import { Policy, Principal } from "./access.ts";
+import { settingsJournalMatches } from "./change-coordinator.ts";
 import {
   approvalAtMove,
   continuesSettingsReview,
-  consistentSettingsHistory,
+  validParent,
   GitSettingsArchive,
   type GitSettingsSnapshot,
   GitSettingsObservation,
@@ -19,6 +21,21 @@ const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameReview = Schema.toEquivalence(Comparison);
 const sameArchive = Schema.toEquivalence(GitSettingsArchive);
 
+export interface SourceReport {
+  readonly comparison: Review;
+  readonly bytes: string;
+  readonly policy: Snapshot["policy"];
+}
+export const SettingsRead = Schema.Struct({
+  bytes: Schema.String,
+  readBy: Principal,
+});
+export const SettingsDecisionEvidence = Schema.Struct({
+  ...SettingsRead.fields,
+  by: Principal,
+  candidate: Schema.Struct({ pin: CandidatePin, available: Schema.Boolean }),
+});
+
 // The host supplies the independently retained reservation and every
 // subsequent entry. A local projection cannot authenticate this history.
 export interface GitSettingsHistory {
@@ -27,7 +44,9 @@ export interface GitSettingsHistory {
     readonly archive: Archive;
     readonly observed: typeof GitSettingsObservation.Type | undefined;
     readonly comparison: Review | undefined;
-    readonly reports: readonly Review[];
+    readonly reports: readonly SourceReport[];
+    readonly refresh: typeof SettingsRead.Type | undefined;
+    readonly decision: typeof SettingsDecisionEvidence.Type | undefined;
   }[];
 }
 
@@ -44,10 +63,27 @@ const sameSource = Schema.toEquivalence(SourceAlias);
 const isComparison = Schema.is(Comparison);
 const isObservation = Schema.is(GitSettingsObservation);
 
+export function activeCandidate(review: Review, pin: typeof CandidatePin.Type) {
+  const row = review.candidates.find(
+    (r) => r.pin.candidateId === pin.candidateId,
+  );
+  return row?.available === true && samePin(row.pin, pin);
+}
+export function matchesCandidate(
+  view: Review,
+  pin: typeof CandidatePin.Type,
+  live: typeof SettingsDecisionEvidence.Type.candidate,
+) {
+  return live.available && samePin(live.pin, pin) && activeCandidate(view, pin);
+}
+
 // A verified forward move may close before approval or when another
 // decision makes its proposal stale. Retain the contemporaneous evidence.
-function matchesClosed({ archive, comparison, observed }: Entry) {
-  if (!observed) return comparison === undefined;
+export function matchesObservation(
+  archive: Pick<Archive, "source" | "head" | "refGeneration">,
+  observed: typeof GitSettingsObservation.Type,
+  comparison: Review,
+) {
   if (!isObservation(observed) || !isComparison(comparison)) return false;
   if (
     !comparison.history ||
@@ -55,14 +91,36 @@ function matchesClosed({ archive, comparison, observed }: Entry) {
     comparison.streamId !== observed.streamId ||
     !sameSource(observed.source, archive.source) ||
     observed.head !== archive.head ||
+    observed.pin.revision !== observed.head ||
+    observed.pin.base !== observed.base ||
     observed.refGeneration !== archive.refGeneration
   )
     return false;
+  return matchesObservedPin(observed, comparison);
+}
+function matchesObservedPin(
+  observed: typeof GitSettingsObservation.Type,
+  comparison: Review,
+) {
   const { pin } = observed;
   const row = comparison.candidates.find(
     (c) => c.pin.candidateId === pin.candidateId,
   );
-  if (!row?.available || !samePin(row.pin, pin)) return false;
+  // A deletion or recreation before the protected move is diagnostic
+  // evidence only. Preserve it without establishing a parent edge.
+  if (
+    !row ||
+    row.pin.generation < pin.generation ||
+    !samePin(row.pin, {
+      ...pin,
+      generation: row.pin.generation,
+      revision:
+        row.pin.generation > pin.generation ? row.pin.revision : pin.revision,
+    })
+  )
+    return false;
+  if (observed.approvalSequence === null && !activeCandidate(comparison, pin))
+    return true;
   return approvalSequenceAtMove(comparison, pin) === observed.approvalSequence;
 }
 
@@ -82,11 +140,12 @@ export function approvalSequenceAtMove(
 
 function matchesMove(
   incoming: NonNullable<Archive["incoming"]>,
-  { observed, comparison }: Entry,
+  { observed, comparison, archive }: Entry,
 ) {
   return (
     observed !== undefined &&
     comparison !== undefined &&
+    matchesObservation(archive, observed, comparison) &&
     sameObservation(incoming, observed) &&
     sameReview(incoming.review, comparison) &&
     incoming.sequenceAtMove === incoming.review.sequence &&
@@ -94,11 +153,25 @@ function matchesMove(
   );
 }
 
+function matchesClosed(
+  prior: Archive,
+  { archive, comparison, observed }: Entry,
+) {
+  if (!observed) return comparison === undefined;
+  return (
+    observed.base === prior.head &&
+    comparison !== undefined &&
+    matchesObservation(archive, observed, comparison)
+  );
+}
+
 function advances(prior: Archive, entry: Entry) {
-  const { archive: next, reports } = entry;
+  const { archive: next, reports, refresh, decision } = entry;
   const { incoming: pending, ...previous } = prior;
   const { head, refGeneration, incoming } = next;
   if (
+    refresh ||
+    decision ||
     reports.length ||
     refGeneration !== prior.refGeneration + 1 ||
     head === prior.head
@@ -108,7 +181,7 @@ function advances(prior: Archive, entry: Entry) {
   const moved = { ...previous, head, refGeneration, settled };
   if (!incoming)
     return (
-      matchesClosed(entry) &&
+      matchesClosed(prior, entry) &&
       sameArchive(next, { ...moved, settled: [...settled, head] })
     );
   return (
@@ -117,26 +190,55 @@ function advances(prior: Archive, entry: Entry) {
     incoming.head === head &&
     incoming.refGeneration === refGeneration &&
     matchesMove(incoming, entry) &&
+    activeCandidate(incoming.review, incoming.pin) &&
     sameArchive(next, { ...moved, incoming })
   );
 }
 
-function updates(
-  prior: Archive,
-  { archive: next, reports, observed, comparison }: Entry,
-) {
+export function reportComparisons(reports: readonly SourceReport[]) {
+  return reports.map(({ comparison }) => comparison);
+}
+function authenticatedReport({ policy, bytes, comparison }: SourceReport) {
+  return (
+    Schema.is(Policy)(policy) &&
+    settingsJournalMatches(policy, bytes, comparison)
+  );
+}
+const isRefresh = Schema.is(SettingsRead);
+const isDecision = Schema.is(SettingsDecisionEvidence);
+function validRefresh({ reports, refresh, decision }: Entry) {
+  return !decision && isRefresh(refresh) && reports.every(authenticatedReport);
+}
+function closes(incoming: NonNullable<Archive["incoming"]>, entry: Entry) {
+  return (
+    !entry.refresh &&
+    isDecision(entry.decision) &&
+    matchesCandidate(incoming.review, incoming.pin, entry.decision.candidate)
+  );
+}
+function updates(prior: Archive, entry: Entry) {
+  const {
+    archive: next,
+    reports,
+    observed,
+    comparison,
+    refresh,
+    decision,
+  } = entry;
   if (observed || comparison || (!next.incoming && reports.length))
     return false;
-  if (!reports.length && sameArchive(prior, next)) return true;
+  if (!reports.length && sameArchive(prior, next)) return !refresh && !decision;
   const { incoming, ...previous } = prior;
   if (!incoming) return false;
   if (next.incoming) {
     const { review } = next.incoming;
     return (
-      continuesSettingsReview(incoming, review, reports) &&
+      validRefresh(entry) &&
+      continuesSettingsReview(incoming, review, reportComparisons(reports)) &&
       sameArchive(next, { ...prior, incoming: { ...incoming, review } })
     );
   }
+  if (!closes(incoming, entry)) return false;
   const closed = { ...previous, settled: [...prior.settled, incoming.head] };
   if (next.acceptedHead !== incoming.head)
     return sameArchive(next, {
@@ -159,33 +261,42 @@ function updates(
   );
 }
 
-// A refused return to the original tip must not poison future recovery.
-// All other first-time edges point to earlier settlements.
+// Keep a verified edge even on a later visit to an undecided SHA.
+// A refused contradictory return must not replace a proven parent.
 function parentHistory(initial: Archive) {
-  const origin =
-    initial.accepted && initial.accepted.refGeneration > 1
-      ? undefined
-      : initial.base;
-  const observed = new Set<Snapshot["head"]>(initial.rejected);
-  if (initial.incoming) observed.add(initial.head);
-  if (initial.accepted) observed.add(initial.accepted.head);
-  const parents = { origin, observed };
-  const remember = (prior: Archive, { archive, observed: move }: Entry) => {
-    if (
-      !move ||
-      move.base !== prior.head ||
-      prior.settled.includes(archive.head)
-    )
-      return;
-    observed.add(archive.head);
-    if (
-      !archive.incoming &&
-      archive.head === origin &&
-      !consistentSettingsHistory(archive, parents)
-    )
-      observed.delete(archive.head);
-  };
-  return { parents, remember };
+  const parents = new Map<Snapshot["head"], Snapshot["head"]>();
+  if (initial.accepted)
+    parents.set(initial.accepted.head, initial.accepted.base);
+  if (initial.incoming)
+    parents.set(initial.incoming.head, initial.incoming.base);
+  for (const child of initial.rejected) {
+    const index = initial.settled.indexOf(child);
+    const parent =
+      index === 0 && (!initial.accepted || initial.accepted.refGeneration === 1)
+        ? initial.base
+        : initial.settled[index - 1];
+    if (parent && validParent(parents, child, parent))
+      parents.set(child, parent);
+  }
+  return parents;
+}
+
+export function rememberParent(
+  parents: Map<Snapshot["head"], Snapshot["head"]>,
+  prior: Pick<Archive, "head">,
+  { archive, observed, comparison }: Entry,
+) {
+  if (
+    !observed ||
+    !comparison ||
+    observed.base !== prior.head ||
+    !activeCandidate(comparison, observed.pin)
+  )
+    return !archive.incoming;
+  if (!validParent(parents, observed.head, observed.base))
+    return !archive.incoming;
+  parents.set(observed.head, observed.base);
+  return true;
 }
 
 export function operatorParents(
@@ -195,6 +306,8 @@ export function operatorParents(
   const first = history[0];
   if (
     !first ||
+    first.refresh ||
+    first.decision ||
     first.observed ||
     first.comparison ||
     first.reports.length ||
@@ -202,7 +315,7 @@ export function operatorParents(
   )
     return;
   const initial = first.archive;
-  const { parents, remember } = parentHistory(initial);
+  const parents = parentHistory(initial);
   let prior = initial;
   for (const entry of history.slice(1)) {
     const { archive } = entry;
@@ -210,7 +323,7 @@ export function operatorParents(
       if (!updates(prior, entry)) return;
     } else {
       if (!advances(prior, entry)) return;
-      remember(prior, entry);
+      if (!rememberParent(parents, prior, entry)) return;
     }
     prior = archive;
   }

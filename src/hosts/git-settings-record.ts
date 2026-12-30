@@ -389,31 +389,48 @@ function orderedAcceptance(
   );
 }
 
-export interface SettingsParents {
-  readonly origin: Snapshot["head"] | undefined;
-  readonly observed: ReadonlySet<Snapshot["head"]>;
+type Commit = Snapshot["head"];
+export type SettingsParents = ReadonlyMap<Commit, Commit>;
+
+// A later observation may establish a previously unknown edge, even
+// after a rewind. Only walk edges whose exact parent has been verified.
+export function validParent(
+  parents: SettingsParents,
+  head: Commit,
+  base: Commit,
+) {
+  const known = parents.get(head);
+  if (known !== undefined) return known === base;
+  let ancestor: Commit | undefined = base;
+  let remaining = parents.size;
+  while (ancestor !== undefined) {
+    if (ancestor === head || remaining-- < 0) return false;
+    ancestor = parents.get(ancestor);
+  }
+  return true;
 }
 
-// A decision proves that the previous tip was its Git parent. Every
-// edge leads to an earlier first settlement except the first move's
-// edge to the original tip. Only a chain back to that tip can cycle.
-// An older checkpoint may lack the first parent. Operator history
-// preserves it across later receipts and every overtaken move.
+// Legacy checkpoints only prove the parents of decisions. Full operator
+// history supplies the additional edges and checks them during replay.
 function acyclicParents(
   { accepted, base, rejected, settled, incoming }: History,
   first: Settlements,
   parents?: SettingsParents,
 ) {
-  const origin =
-    parents?.origin ??
-    (accepted && accepted.refGeneration > 1 ? undefined : base);
+  if (
+    incoming &&
+    parents &&
+    !validParent(parents, incoming.head, incoming.base)
+  )
+    return false;
+  const origin = accepted && accepted.refGeneration > 1 ? undefined : base;
   if (!origin) return true;
   if (origin === settled[0]) return false;
   const known = new Set(rejected);
   if (accepted) known.add(accepted.head);
   if (incoming) known.add(incoming.head);
   let child = origin;
-  while (known.has(child) || parents?.observed.has(child)) {
+  while (known.has(child)) {
     // A pending child follows the last settlement. Reaching position
     // zero proves the first move's parent is its own descendant.
     const index = first.get(child) ?? settled.length;

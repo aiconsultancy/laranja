@@ -626,7 +626,7 @@ test("a decision must append one closure and retain its matching archive", () =>
         const recordIfCurrent: typeof writer.recordIfCurrent = (
           review,
           expected,
-          { next, archive, sessionActive },
+          { next, archive, sessionActive, by },
         ) => {
           const truncated = { ...next, settled: [next.head] };
           return writer.recordIfCurrent(review, expected, {
@@ -636,6 +636,7 @@ test("a decision must append one closure and retain its matching archive", () =>
                 ? settingsArchive(truncated)
                 : { ...archive, rejected: [next.head] },
             sessionActive,
+            by,
           });
         };
         expect(

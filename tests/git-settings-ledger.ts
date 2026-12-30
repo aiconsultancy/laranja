@@ -1,7 +1,12 @@
 import { Effect, Option, Schema } from "effect";
 
 import { Policy } from "../src/hosts/access.ts";
-import type { GitSettingsRecovery } from "../src/hosts/git-settings-history.ts";
+import type {
+  GitSettingsRecovery,
+  SourceReport,
+  SettingsDecisionEvidence,
+  SettingsRead,
+} from "../src/hosts/git-settings-history.ts";
 import {
   GitSettingsArchive,
   GitSettingsLoad,
@@ -9,7 +14,7 @@ import {
   GitSettingsSnapshot,
   settingsScopesMatch,
 } from "../src/hosts/git-settings.ts";
-import type { Comparison } from "../src/hosts/hosted-change.ts";
+import type { Comparison, ChangeQuery } from "../src/hosts/hosted-change.ts";
 import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
 import { PlanError } from "../src/preview-plan/index.ts";
 import { access, samePolicy, signed } from "./git-settings-actors.ts";
@@ -37,12 +42,16 @@ function evidence(
     observed,
     comparison,
     journalAtMove,
+    refresh,
+    decision,
     reports = [],
   }: {
     observed?: typeof GitSettingsObservation.Type | undefined;
     comparison?: typeof Comparison.Type | undefined;
     journalAtMove?: string | undefined;
-    reports?: readonly (typeof Comparison.Type)[];
+    refresh?: typeof SettingsRead.Type;
+    decision?: typeof SettingsDecisionEvidence.Type;
+    reports?: readonly SourceReport[];
   } = {},
 ) {
   return structuredClone({
@@ -53,30 +62,37 @@ function evidence(
     observed,
     comparison,
     journalAtMove,
+    refresh,
+    decision,
     reports,
   });
 }
 
 interface Recovery extends GitSettingsRecovery {
   readonly attempts: number;
+  readonly allocations: readonly (typeof ChangeQuery.Type.changeId)[];
   readonly history: readonly ReturnType<typeof evidence>[];
 }
 
 // Attempt allocation is independent of protected moves. A failed
 // submission can already own a journal without changing the generation.
-function validCounter({ attempts, history }: Recovery) {
-  if (
-    !Number.isSafeInteger(attempts) ||
-    attempts < 0 ||
-    attempts >= Number.MAX_SAFE_INTEGER
-  )
+function validCounter({ attempts, history, allocations }: Recovery) {
+  if (!Array.isArray(allocations) || attempts !== allocations.length)
     return false;
-  return history.every(({ comparison }) => {
-    if (!comparison) return true;
-    const id = comparison.proposal.changeId;
-    if (id === "settings" || id === "restore") return attempts >= 1;
-    return /^patch-[1-9][0-9]*$/.test(id) && Number(id.slice(6)) <= attempts;
-  });
+  for (const [index, id] of allocations.entries())
+    if (id !== (index === 0 ? "settings" : "patch-" + (index + 1)))
+      return false;
+  let previous = -1;
+  for (const { comparison } of history) {
+    if (!comparison) continue;
+    const index = allocations.indexOf(
+      comparison.proposal.changeId,
+      previous + 1,
+    );
+    if (index < 0) return false;
+    previous = index;
+  }
+  return true;
 }
 
 const reserve = Effect.fnUntraced(function* (
@@ -113,6 +129,7 @@ const reserve = Effect.fnUntraced(function* (
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
+    allocations: [...(recovery?.allocations ?? [])],
     reservation: recovery?.reservation ?? structuredClone(initial),
     history: recovery
       ? [...recovery.history]

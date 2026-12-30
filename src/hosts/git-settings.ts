@@ -13,11 +13,17 @@ import {
 } from "./change-coordinator.ts";
 import {
   operatorParents,
+  rememberParent,
+  matchesObservation,
+  activeCandidate,
+  matchesCandidate,
+  type SettingsDecisionEvidence,
   type GitSettingsHistory,
   type GitSettingsRecovery,
 } from "./git-settings-history.ts";
 import {
   type SettingsParents,
+  type GitSettingsObservation,
   approvalAtMove,
   consistentSettingsHistory,
   pendingSettingsMove,
@@ -72,6 +78,7 @@ interface Host {
   readonly verify: ReturnType<typeof verifier>;
 }
 export interface GitSettingsDecision {
+  readonly by: typeof Principal.Type;
   readonly next: Snapshot;
   readonly archive: ReturnType<typeof settingsArchive>;
   // Sample after all projection reads, immediately before the trusted fence.
@@ -308,9 +315,18 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   incoming: Tip | undefined,
   operator: GitSettingsHistory,
 ) {
+  const parents = yield* checkedParents(snapshot, operator);
+  return yield* advanceMove(snapshot, head, incoming, parents);
+});
+
+const advanceMove = Effect.fnUntraced(function* (
+  snapshot: Snapshot,
+  head: typeof Revision.Type,
+  incoming: Tip | undefined,
+  parents: SettingsParents,
+) {
   if (snapshot.refGeneration === Number.MAX_SAFE_INTEGER)
     return yield* unavailable();
-  const parents = yield* checkedParents(snapshot, operator);
   const base = yield* proposalBase({ snapshot }, parents).pipe(
     Effect.mapError(unavailable),
   );
@@ -332,6 +348,7 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
     consistentSettingsHistory({ ...moved, incoming }, parents) &&
     incoming.base === snapshot.head &&
     incoming.review.sequence === incoming.sequenceAtMove &&
+    activeCandidate(incoming.review, incoming.pin) &&
     matchesPending(incoming, base)
   )
     return { ...moved, incoming };
@@ -479,53 +496,132 @@ const liveControls = Schema.Struct({
 });
 const sameControls = Schema.toEquivalence(liveControls);
 
-// Rebuild each state against its own controls. This checks pending
-// proposals against the preceding receipt even when later superseded.
+type RecoveryEntry = GitSettingsRecovery["history"][number];
+
+// The recorder samples the selected candidate, decision principal and
+// journal under one fence. Historical evidence must pass the same checks.
+export function matchesDecisionEvidence(
+  snapshot: Snapshot,
+  tip: Tip,
+  proof: typeof SettingsDecisionEvidence.Type,
+) {
+  return (
+    matchesCandidate(tip.review, tip.pin, proof.candidate) &&
+    changeAuthority(snapshot.policy, proof.by).canApproveChange(proof.by) &&
+    settingsJournalMatches(snapshot.policy, proof.bytes, tip.review, proof)
+  );
+}
+
+export function matchesMoveEvidence(
+  snapshot: Snapshot,
+  moved: Pick<Snapshot, "source" | "head" | "refGeneration">,
+  observed: typeof GitSettingsObservation.Type,
+  comparison: typeof Comparison.Type,
+  bytes: string,
+) {
+  return (
+    observed.base === snapshot.head &&
+    matchesObservation(moved, observed, comparison) &&
+    matchesChange({ ...observed, review: comparison }, snapshot) &&
+    settingsJournalMatches(snapshot.policy, bytes, comparison)
+  );
+}
+
+const replayMove = Effect.fnUntraced(function* (
+  previous: Snapshot,
+  entry: RecoveryEntry,
+  parents: Map<Snapshot["head"], Snapshot["head"]>,
+) {
+  const { observed, comparison, journalAtMove, archive } = entry;
+  if (
+    observed &&
+    (!comparison ||
+      !journalAtMove ||
+      !matchesMoveEvidence(
+        previous,
+        archive,
+        observed,
+        comparison,
+        journalAtMove,
+      ))
+  )
+    return yield* unavailable();
+  const incoming =
+    observed && comparison && observed.approvalSequence !== null
+      ? {
+          ...observed,
+          approvalSequence: observed.approvalSequence,
+          review: comparison,
+        }
+      : undefined;
+  const expected = yield* advanceMove(
+    previous,
+    archive.head,
+    incoming,
+    parents,
+  );
+  if (
+    !sameArchive(settingsArchive(expected), archive) ||
+    !rememberParent(parents, previous, entry)
+  )
+    return yield* unavailable();
+});
+
+const replayUpdate = Effect.fnUntraced(function* (
+  previous: Snapshot,
+  entry: RecoveryEntry,
+) {
+  const { archive, refresh, decision } = entry;
+  if (
+    refresh &&
+    (!archive.incoming ||
+      !settingsJournalMatches(
+        previous.policy,
+        refresh.bytes,
+        archive.incoming.review,
+        refresh,
+      ))
+  )
+    return yield* unavailable();
+  if (!decision) return;
+  const tip = previous.incoming;
+  if (!tip || !matchesDecisionEvidence(previous, tip, decision))
+    return yield* unavailable();
+  const expected = yield* decide(
+    {
+      actor: changeAuthority(previous.policy, decision.by),
+      snapshot: previous,
+    },
+    tip,
+  );
+  if (!sameArchive(expected.archive, archive)) return yield* unavailable();
+});
+
+// Rebuild each state under its recorded controls. Check the original
+// move, every refresh and each closure, including superseded decisions.
 const replay = Effect.fnUntraced(function* ({ history }: GitSettingsRecovery) {
-  let previous: Snapshot | undefined;
-  for (const {
-    archive,
-    policy,
-    locked,
-    observed,
-    comparison,
-    journalAtMove,
-  } of history) {
+  // A later observation cannot change the eligibility of an earlier move.
+  const parents = new Map<Snapshot["head"], Snapshot["head"]>();
+  let prior: Snapshot | undefined;
+  for (const entry of history) {
+    const { archive, policy, locked, observed, journalAtMove } = entry;
     const facts = Struct.omit(archive, ["version", "issuer", "audience"]);
     const { snapshot } = yield* checkSettingsSeed({
       snapshot: { owner: "git", ...facts, policy, locked },
       retained: archive,
     });
-    if (
-      observed
-        ? !comparison ||
-          !journalAtMove ||
-          !matchesChange({ ...observed, review: comparison }, snapshot) ||
-          !settingsJournalMatches(snapshot.policy, journalAtMove, comparison)
-        : journalAtMove !== undefined
-    )
-      return yield* unavailable();
-    const tip = previous?.incoming;
-    if (
-      previous &&
-      tip &&
-      !snapshot.incoming &&
-      snapshot.refGeneration === previous.refGeneration
-    ) {
-      const expected = yield* decide(
-        {
-          actor: changeAuthority(snapshot.policy, tip.proposal.author),
-          snapshot: {
-            ...previous,
-            policy: snapshot.policy,
-            locked: snapshot.locked,
-          },
-        },
-        tip,
-      );
-      if (!sameArchive(expected.archive, archive)) return yield* unavailable();
+    if (!observed && journalAtMove !== undefined) return yield* unavailable();
+    if (prior) {
+      const current = {
+        ...prior,
+        policy: snapshot.policy,
+        locked: snapshot.locked,
+      };
+      if (snapshot.refGeneration !== prior.refGeneration)
+        yield* replayMove(current, entry, parents);
+      else yield* replayUpdate(current, entry);
     }
-    previous = snapshot;
+    prior = snapshot;
   }
 });
 
@@ -573,7 +669,7 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
           expired ||= !active();
           return !expired;
         };
-        const decision = { next, archive, sessionActive };
+        const decision = { next, archive, sessionActive, by: actor.principal };
         if (host.recordIfCurrent(tip.review, snapshot, decision) !== true)
           return expired ? access() : conflict();
         if (!checked || expired) return unavailable();

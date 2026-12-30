@@ -16,6 +16,7 @@ import {
   type SettingsStore,
 } from "../src/hosts/change-coordinator.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
+import type { SourceReport } from "../src/hosts/git-settings-history.ts";
 import type { Comparison } from "../src/hosts/hosted-change.ts";
 import { Origin } from "../src/hosts/release-origin.ts";
 import {
@@ -103,7 +104,7 @@ function fixture(
   // byte. Record divergence outside the local map until operator recovery.
   const journals = new Map<string, string>();
   type Review = typeof Comparison.Type;
-  const reports = new Map<string, Review[]>();
+  const reports = new Map<string, SourceReport[]>();
   const forked = new Set<string>();
   // Capture storage access before exposing the local projection. The final
   // fence cannot call an instrumented reader or suspend between samples.
@@ -140,7 +141,8 @@ function fixture(
       owns() && settingsScope(journal) === key && !forked.has(journal)
         ? structuredClone(
             (reports.get(journal) ?? []).filter(
-              (r) => r.sequence > after && r.sequence < before,
+              (r) =>
+                r.comparison.sequence > after && r.comparison.sequence < before,
             ),
           )
         : [];
@@ -215,7 +217,13 @@ function fixture(
       else if (!forked.has(key)) {
         if (comparison.history?.at(-1)?.sequence !== comparison.sequence) {
           const retained = reports.get(key) ?? [];
-          retained.push(structuredClone(comparison));
+          retained.push(
+            structuredClone({
+              comparison,
+              bytes: value,
+              policy: settingsPolicy,
+            }),
+          );
           reports.set(key, retained);
         }
         journals.set(key, value);

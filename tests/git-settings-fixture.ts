@@ -4,13 +4,19 @@ import { Policy } from "../src/hosts/access.ts";
 import {
   changeReviewDigest,
   coordinateSettingsChange,
+  settingsJournalMatches,
 } from "../src/hosts/change-coordinator.ts";
-import { approvalSequenceAtMove } from "../src/hosts/git-settings-history.ts";
+import {
+  approvalSequenceAtMove,
+  reportComparisons,
+} from "../src/hosts/git-settings-history.ts";
 import {
   checkSettingsSeed,
   reconcileSettingsSeed,
   continuesSettingsReview as continuesReview,
   type GitSettingsDecision,
+  matchesDecisionEvidence,
+  matchesMoveEvidence,
   settingsArchive,
   GitSettingsObservation,
   GitSettingsReceipt,
@@ -22,6 +28,7 @@ import {
 } from "../src/hosts/git-settings.ts";
 import {
   ChangeDecision,
+  ChangeQuery,
   Comparison,
   SyncChange,
 } from "../src/hosts/hosted-change.ts";
@@ -192,6 +199,8 @@ function observeFromCheckpoint(
       {
         archive: reservation,
         reports: [],
+        refresh: undefined,
+        decision: undefined,
         observed: undefined,
         comparison: undefined,
       },
@@ -234,13 +243,29 @@ const observeTree = Effect.fnUntraced(function* (
   const journalAtMove = evidence?.current();
   if (!(evidence ? journalAtMove : project.owns()) || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
+  // An unrelated parent is a raw ref move only. Do not retain it as
+  // a verified observation, even in a disposable fault-injection trial.
+  const trusted =
+    evidence?.observed.base === snapshot.head ? evidence : undefined;
+  if (
+    trusted &&
+    (!journalAtMove ||
+      !matchesMoveEvidence(
+        snapshot,
+        moved,
+        trusted.observed,
+        trusted.comparison,
+        journalAtMove,
+      ))
+  )
+    return yield* PlanError.make({ phase: "conflict" });
   commit(
     project,
     moved,
     settingsArchive(moved),
-    {
-      observed: evidence?.observed,
-      comparison: evidence?.comparison,
+    trusted && {
+      observed: trusted.observed,
+      comparison: trusted.comparison,
       journalAtMove,
     },
     observed,
@@ -268,7 +293,10 @@ const submitPatch = Effect.fnUntraced(function* (
   const id = attempt.changeId;
   const revision =
     scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
-  const changeId = scenario === "reuse-change" ? "settings" : id;
+  const changeId = ChangeQuery.fields.changeId.make(
+    scenario === "reuse-change" ? "settings" : id,
+  );
+  project.operator.allocations.push(changeId);
   const git = gitMove(current, revision, text, scenario, prior.tree);
   const authorToken = yield* participants.authorToken;
   const author = yield* project.signed(authorToken);
@@ -523,6 +551,8 @@ const submitPatch = Effect.fnUntraced(function* (
     comparison: typeof Comparison.Type,
     policy = originPolicy,
     observation = observed,
+    readBy = comparison.history?.find((d) => d.sequence === comparison.sequence)
+      ?.by ?? comparison.reportedBy,
   ) => {
     const view = structuredClone(comparison);
     return (initial?: unknown) => {
@@ -540,7 +570,7 @@ const submitPatch = Effect.fnUntraced(function* (
         recordIfCurrent: (
           review: typeof Comparison.Type,
           expected: Snapshot,
-          { next, archive, sessionActive }: GitSettingsDecision,
+          { next, archive, sessionActive, by }: GitSettingsDecision,
         ) => {
           const confirm = prepareReview(project.ledger, view);
           const snapshot = load(project);
@@ -554,12 +584,15 @@ const submitPatch = Effect.fnUntraced(function* (
             !closesTip(expected, next, archive) ||
             !sameReview(review, view) ||
             !sameReview(expected.incoming.review, view) ||
-            !sessionActive() ||
-            !confirm?.() ||
-            !primary.matchesRequested(view, expected.incoming.pin)
+            !sessionActive()
           )
             return false;
-          commit(project, next, archive);
+          const bytes = confirm?.();
+          if (!bytes) return false;
+          const decision = { by, bytes, readBy, candidate: primary.current() };
+          if (!matchesDecisionEvidence(expected, expected.incoming, decision))
+            return false;
+          commit(project, next, archive, { decision });
           return true;
         },
       };
@@ -591,20 +624,26 @@ const submitPatch = Effect.fnUntraced(function* (
     if (
       !sameObservation(snapshot.incoming, observed) ||
       !samePolicy(snapshot.policy, live) ||
-      !continuesReview(snapshot.incoming, review, reports) ||
-      !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
-      !confirm?.()
+      !continuesReview(snapshot.incoming, review, reportComparisons(reports)) ||
+      !actor.sessionActiveAt(clock.currentTimeMillisUnsafe())
     )
+      return yield* PlanError.make({ phase: "conflict" });
+    const bytes = confirm?.();
+    const reader = { readBy: actor.principal };
+    if (!bytes || !settingsJournalMatches(live, bytes, review, reader))
       return yield* PlanError.make({ phase: "conflict" });
     const updated = {
       ...snapshot,
       incoming: { ...snapshot.incoming, review },
     };
     if (!sameReview(snapshot.incoming.review, review))
-      commit(project, updated, settingsArchive(updated), { reports });
+      commit(project, updated, settingsArchive(updated), {
+        reports,
+        refresh: { bytes, ...reader },
+      });
     return {
       incoming: structuredClone(updated.incoming),
-      writer: bind(review, live),
+      writer: bind(review, live, observed, actor.principal),
     };
   });
   const report = (which: "all" | "alternative") =>
@@ -719,6 +758,7 @@ const openProject = Effect.fnUntraced(function* (
         history,
         live: { policy, locked },
         attempts: project.attempts,
+        allocations: project.operator.allocations,
       });
     },
     history: () => structuredClone(project.operator.history),

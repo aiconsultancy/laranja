@@ -33,8 +33,10 @@ export function candidateRef(sync: typeof SyncChange.Type, index: 0 | 1) {
     const report = view.candidates[index];
     return report?.available === available && samePin(pin, report.pin);
   };
+  const current = () => ({ pin, available });
   return {
     change,
+    current,
     matches,
     matchesRequested: (
       view: typeof Comparison.Type,

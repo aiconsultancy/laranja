@@ -125,12 +125,24 @@ test("operator reports survive a lost reply and reconcile a legacy receipt befor
       });
     for (const [index, patch, phase] of [
       [1, { comparison: latest }, "store"],
+      [1, { journalAtMove: undefined }, "store"],
+      [2, { journalAtMove: "unexpected" }, "store"],
+      [2, { refresh: undefined }, "store"],
+      [
+        2,
+        {
+          reports: history[2]?.reports.map((r, i) =>
+            i === 0 ? { ...r, bytes: r.bytes + "\n" } : r,
+          ),
+        },
+        "store",
+      ],
       [
         2,
         { tree: { ...first.tree, revision: Revision.make("e".repeat(40)) } },
         "tree",
       ],
-      [2, { reports: [third] }, "store"],
+      [2, { reports: history[2]?.reports.slice(1) }, "store"],
       [3, { archive: reservation }, "store"],
     ] as const) {
       const damaged = structuredClone(history);

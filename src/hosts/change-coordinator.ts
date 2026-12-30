@@ -13,7 +13,12 @@ import {
   ReleaseError,
   sameReceipt,
 } from "../release/index.ts";
-import { changeAuthority, type Policy, type verifier } from "./access.ts";
+import {
+  changeAuthority,
+  grantsFor,
+  type Policy,
+  type verifier,
+} from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
@@ -314,23 +319,29 @@ export function settingsJournalMatches(
   policy: typeof Policy.Type,
   bytes: string,
   comparison: typeof Comparison.Type,
+  viewer: "writer" | { readonly readBy: typeof Principal.Type } = "writer",
 ) {
   const decoded = readJournal(bytes);
   if (Option.isNone(decoded) || decoded.value.purpose !== "git-settings")
     return false;
   const state = decoded.value;
   const last = state.decisions.at(-1);
-  const principal =
-    last?.sequence === state.sequence ? last.by : state.reportedBy;
+  const writer = last?.sequence === state.sequence ? last.by : state.reportedBy;
+  const principal = viewer === "writer" ? writer : viewer.readBy;
   const actor = settingsViewer(changeAuthority(policy, principal));
-  const admin = actor.canApproveChange(principal);
+  const authorized =
+    viewer === "writer"
+      ? actor.canApproveChange(principal)
+      : grantsFor(policy, principal).some((g) => g.preview !== null);
   if (
-    !admin ||
+    !authorized ||
     !policy.changeScope ||
     !sameScope(policy.changeScope, state.snapshot.change.scope)
   )
     return false;
-  const expected = readComparison(comparisonFor(state, actor, bytes, admin));
+  const expected = readComparison(
+    comparisonFor(state, actor, bytes, authorized),
+  );
   return Option.isSome(expected) && sameComparison(expected.value, comparison);
 }
 
