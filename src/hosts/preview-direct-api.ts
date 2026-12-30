@@ -2,6 +2,7 @@ import { Effect, Schema } from "effect";
 
 import {
   assessPreviewIsolation,
+  firstIsolationRead,
   IsolationError,
   IsolationTrace,
 } from "./preview-isolation.ts";
@@ -84,15 +85,7 @@ export const assessDirectApiDenials = Effect.fn(
       trial: { context, operations },
     },
   } = isolation;
-  const first = Math.min(
-    ...[before.retired, before.sibling].flatMap(
-      ({ control, preview, deployment }) => [
-        control.startedAt,
-        preview.startedAt,
-        deployment.startedAt,
-      ],
-    ),
-  );
+  const first = firstIsolationRead(before);
   const controls = [trace.retired.health, trace.sibling.health];
   for (const side of ["retired", "sibling"] as const) {
     const { health, anonymousApi, clientApi } = trace[side];

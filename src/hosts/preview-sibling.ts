@@ -2,6 +2,7 @@ import { Effect, Schema } from "effect";
 
 import {
   assessPreviewIsolation,
+  firstIsolationRead,
   IsolationError,
   IsolationTrace,
 } from "./preview-isolation.ts";
@@ -73,13 +74,7 @@ const refuse = (reason: IsolationError["reason"]) =>
 // as the replay so the only permitted change precedes every denial.
 function coverage({ isolation, controls }: Trace) {
   const { replay, afterReplay } = isolation;
-  const firstRead = Math.min(
-    ...[afterReplay.retired, afterReplay.sibling].flatMap((side) => [
-      side.preview.startedAt,
-      side.deployment.startedAt,
-      side.control.startedAt,
-    ]),
-  );
+  const firstRead = firstIsolationRead(afterReplay);
   for (const key of ["retired", "sibling"] as const) {
     const observed = controls[key];
     const { startedAt, completedAt } = observed;

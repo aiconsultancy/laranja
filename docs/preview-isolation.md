@@ -18,7 +18,7 @@ The observer must independently authenticate the decisions and confirm inventory
 
 ## Check both private APIs directly
 
-Run `bun test tests/preview-direct-api.test.ts` for the [offline comparison](../src/hosts/preview-direct-api.ts). Give `assessDirectApiDenials` the original isolation registration and one authenticated trace. Begin the same independent mutation audit before the controls. Continuously verify HTTP 200 on the registered health path of each private API with the control identity. Correlate each control with the actual backend. Finish both controls before the first authorised seed read.
+Run `bun test tests/preview-direct-api.test.ts` for a synthetic self-test. For the [offline comparison](../src/hosts/preview-direct-api.ts), give `assessDirectApiDenials` the original isolation registration and one authenticated trace. Begin the same independent mutation audit before the controls. Continuously verify HTTP 200 on the registered health path of each private API with the control identity. Correlate each control with the actual backend. Finish both controls before the first authorised seed read.
 
 While both controls are healthy, compare GET and PUT on each registered API origin twice, once anonymously and once with the registered client session. Neither caller has a Worker grant. Disable redirects. The observer must authenticate each 403 decision and correlate it with the exact request, backend and complete store access logs. Withhold the trace on disclosure, a read, a mutation, a gap in monitoring or an unknown ingress. Never include a token in the evidence. Follow with the complete authorised isolation rehearsal within the same 60-second audit window.
 

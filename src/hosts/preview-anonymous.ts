@@ -2,6 +2,7 @@ import { Effect, Schema } from "effect";
 
 import {
   assessPreviewIsolation,
+  firstIsolationRead,
   IsolationError,
   IsolationTrace,
 } from "./preview-isolation.ts";
@@ -71,7 +72,7 @@ function compareRoutes(
   expected: typeof routes.Type,
   results: Trace["retired"],
   isolation: Trace["isolation"],
-  first: number,
+  first: ReturnType<typeof firstIsolationRead>,
 ) {
   const {
     audit,
@@ -118,13 +119,7 @@ export const assessAnonymousPreviews = Effect.fn("preview.assessAnonymous")(
       before,
       registration: { trial },
     } = isolation;
-    const first = Math.min(
-      ...[before.retired, before.sibling].flatMap((side) => [
-        side.preview.startedAt,
-        side.deployment.startedAt,
-        side.control.startedAt,
-      ]),
-    );
+    const first = firstIsolationRead(before);
     const failure =
       compareRoutes(trial.routes, trace.retired, isolation, first) ??
       compareRoutes(inventory, trace.sibling, isolation, first);

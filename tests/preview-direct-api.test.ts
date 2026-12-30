@@ -7,6 +7,7 @@ import {
   DirectApiTrace,
   assessDirectApiDenials,
 } from "../src/hosts/preview-direct-api.ts";
+import type { IsolationError } from "../src/hosts/preview-isolation.ts";
 import { observe, registration } from "./preview-isolation-fixture.ts";
 import { start } from "./preview-revocation-fixture.ts";
 
@@ -83,83 +84,115 @@ test("both direct APIs refuse anonymous and client GET and PUT under healthy con
     for (const key of ["retired", "sibling"] as const) {
       const side = trace[key],
         other = key === "retired" ? trace.sibling : trace.retired;
-      const failed = (patch: unknown) =>
+      const failed = (patch: unknown, reason: IsolationError["reason"]) =>
         Effect.flip(assess({ ...trace, [key]: patch })).pipe(
           Effect.tap((error) =>
-            Effect.sync(() => expect(error._tag).toBe("IsolationError")),
+            Effect.sync(() => expect(error.reason).toBe(reason)),
           ),
         );
       for (const role of ["anonymousApi", "clientApi"] as const) {
         const pair = side[role];
         for (const method of ["read", "write"] as const) {
           const probe = pair[method];
-          for (const patch of [
-            { status: 200 },
-            { decision: "grant-revoked" },
-            { redirected: true },
-            { storeAccessed: true },
-            { mutationApplied: true },
-            { protectedDataDisclosed: true },
-            { token: "private" },
-            {
-              actor:
-                role === "clientApi" ? context.controlRef : context.sessionRef,
-            },
-            { run: "0".repeat(64) },
-            { backend: other.health.backend },
-            { apiOrigin: other.health.apiOrigin },
-            {
-              target:
-                method === "read"
-                  ? operations.health
-                  : { ...operations.write, bodyDigest: "8".repeat(64) },
-            },
-            { startedAt: side.health.startedAt },
-            { completedAt: other.health.completedAt },
-            { completedAt: probe.startedAt },
-          ]) {
-            yield* failed({
-              ...side,
-              [role]: { ...pair, [method]: { ...probe, ...patch } },
-            });
+          for (const [reason, patch] of [
+            ["evidence", { status: 200 }],
+            ["evidence", { decision: "grant-revoked" }],
+            ["evidence", { redirected: true }],
+            ["evidence", { storeAccessed: true }],
+            ["evidence", { mutationApplied: true }],
+            ["evidence", { protectedDataDisclosed: true }],
+            ["evidence", { token: "private" }],
+            [
+              role === "clientApi" ? "identity" : "evidence",
+              {
+                actor:
+                  role === "clientApi"
+                    ? context.controlRef
+                    : context.sessionRef,
+              },
+            ],
+            ["identity", { run: "0".repeat(64) }],
+            ["identity", { backend: other.health.backend }],
+            ["identity", { apiOrigin: other.health.apiOrigin }],
+            [
+              "isolation",
+              {
+                target:
+                  method === "read"
+                    ? operations.health
+                    : { ...operations.write, bodyDigest: "8".repeat(64) },
+              },
+            ],
+            ["timing", { startedAt: side.health.startedAt }],
+            ["timing", { completedAt: other.health.completedAt }],
+            ["timing", { completedAt: probe.startedAt }],
+          ] as const) {
+            yield* failed(
+              {
+                ...side,
+                [role]: { ...pair, [method]: { ...probe, ...patch } },
+              },
+              reason,
+            );
           }
-          yield* failed({ ...side, [role]: { ...pair, [method]: undefined } });
+          yield* failed(
+            { ...side, [role]: { ...pair, [method]: undefined } },
+            "evidence",
+          );
         }
       }
       // Each control must also cover the opposite API's probes.
-      const crossed = {
-        ...other,
-        anonymousApi: {
-          ...other.anonymousApi,
-          read: { ...other.anonymousApi.read, startedAt: start - 7 },
-        },
-      };
       const opposite = key === "retired" ? "sibling" : "retired";
-      expect(
-        (yield* Effect.flip(
-          assess({
-            ...trace,
-            [opposite]: crossed,
-            [key]: {
-              ...side,
-              health: { ...side.health, startedAt: start - 7 },
-            },
-          }),
-        )).reason,
-      ).toBe("timing");
-      for (const patch of [
-        { actor: context.sessionRef },
-        { verifiedThroughout: false },
-        { redirected: true },
-        { status: 503 },
-        { apiOrigin: other.health.apiOrigin },
-        { backend: other.health.backend },
-        { target: operations.read },
-        { run: "0".repeat(64) },
-        { startedAt: start - 10 },
-        { completedAt: start + 1 },
+      for (const edge of [
+        { startedAt: start - 7 },
+        { completedAt: start - 2 },
       ]) {
-        yield* failed({ ...side, health: { ...side.health, ...patch } });
+        const crossed = {
+          ...other,
+          anonymousApi: {
+            ...other.anonymousApi,
+            read: { ...other.anonymousApi.read, ...edge },
+          },
+        };
+        const short = { ...side, health: { ...side.health, ...edge } };
+        expect(
+          (yield* Effect.flip(
+            assess({ ...trace, [opposite]: crossed, [key]: short }),
+          )).reason,
+        ).toBe("timing");
+      }
+      const { before } = isolation;
+      for (const field of ["control", "preview", "deployment"] as const) {
+        const earlier = {
+          ...before[key][field],
+          startedAt: side.health.completedAt,
+        };
+        const shifted = {
+          ...before,
+          [key]: { ...before[key], [field]: earlier },
+        };
+        expect(
+          (yield* Effect.flip(
+            assess({ ...trace, isolation: { ...isolation, before: shifted } }),
+          )).reason,
+        ).toBe("timing");
+      }
+      for (const [reason, patch] of [
+        ["identity", { actor: context.sessionRef }],
+        ["evidence", { verifiedThroughout: false }],
+        ["evidence", { redirected: true }],
+        ["evidence", { status: 503 }],
+        ["identity", { apiOrigin: other.health.apiOrigin }],
+        ["identity", { backend: other.health.backend }],
+        ["identity", { target: operations.read }],
+        ["identity", { run: "0".repeat(64) }],
+        ["timing", { startedAt: start - 10 }],
+        ["timing", { completedAt: start + 1 }],
+      ] as const) {
+        yield* failed(
+          { ...side, health: { ...side.health, ...patch } },
+          reason,
+        );
       }
     }
     yield* Effect.flip(
