@@ -13,14 +13,14 @@ import { inFlight, Scope, type Generation } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
-  Confirmation,
+  reopeningEvidence,
   recordApproval,
   reopeningKey,
   committedApprovals,
   decisionWindow,
   executedBy,
   executionWindows,
-  handoverExecutions,
+  hasExecutions,
   receiptExecutionLimit,
   sameDecision,
   sameOrder,
@@ -35,6 +35,7 @@ import {
 import { emptyInspection } from "./handover-order.ts";
 import {
   currentHandover,
+  hasReceipts,
   ImportSource as Source,
   Epoch,
   handover,
@@ -134,6 +135,29 @@ const readPilot = Effect.fnUntraced(function* (
   };
 });
 
+// Even a legacy Restore without the closing digest leaves an execution
+// or a transition receipt. Neither can belong to a direct environment.
+const directWriter = (kv: InspectionStore) =>
+  currentHandover(kv) === null &&
+  !hasImport(kv) &&
+  !hasReopening(kv) &&
+  !hasReceipts(kv) &&
+  !hasExecutions(kv);
+
+const checkFence = Effect.fnUntraced(function* (
+  store: R2Bucket,
+  expected: string,
+  version?: string,
+) {
+  const pilot = yield* readPilot(store, fenceMaxSize);
+  if (
+    pilot.text !== expected ||
+    pilot.stamp !== undefined ||
+    (version !== undefined && pilot.version !== version)
+  )
+    return yield* Effect.fail(conflict());
+});
+
 // The pilot write path requires an ordinary State. Its serving path can read
 // the imported snapshot from this marker while the writer remains fenced.
 export const checkWriter = Effect.fnUntraced(function* (
@@ -142,11 +166,7 @@ export const checkWriter = Effect.fnUntraced(function* (
   request: Request,
   scope: typeof Scope.Type,
 ) {
-  if (
-    bindings.HANDOVER === undefined &&
-    currentHandover(kv) === null &&
-    !hasImport(kv)
-  ) {
+  if (bindings.HANDOVER === undefined && directWriter(kv)) {
     // A fresh environment requires exclusive ownership. A pilot pointer, even
     // an empty one, requires the existing handover protocol instead.
     const pilot = yield* Effect.tryPromise({
@@ -170,9 +190,7 @@ export const checkWriter = Effect.fnUntraced(function* (
     !permits(kv, { scope, epoch: epoch.value, writer: "coordinator" })
   )
     return yield* Effect.fail(conflict());
-  const expected = yield* marker(source);
-  if ((yield* readPilot(bindings.STORE, fenceMaxSize)).text !== expected)
-    return yield* Effect.fail(conflict());
+  yield* checkFence(bindings.STORE, yield* marker(source));
 });
 
 // A signed switch must preserve the same route back to the pilot as
@@ -210,7 +228,7 @@ export function switchJournal(
   if (hasReopening(kv)) return;
   const result =
     kv.get(backup) === undefined
-      ? directTimeline(kv, scope, through)
+      ? directWriter(kv) && directTimeline(kv, scope, through)
       : importedTimeline(kv, scope, through);
   if (
     result &&
@@ -480,11 +498,7 @@ export function importedOperations(
 ) {
   if (hasReopening(kv)) return;
   if (kv.get(backup) === undefined)
-    return currentHandover(kv) === null &&
-      !hasImport(kv) &&
-      handoverExecutions(kv, scope, 0).next().done
-      ? new Set<Operation>()
-      : undefined;
+    return directWriter(kv) ? new Set<Operation>() : undefined;
   const binding = activeImport(kv, scope);
   if (!binding) return;
   const saved = kv.get(reservationKey);
@@ -632,13 +646,25 @@ function canAdvance(
   );
 }
 
-const confirmedReopening = Effect.fnUntraced(function* (
+// Inspection and approval compare the same R2 evidence as a retry.
+// Neither may confirm a pending attempt.
+const checkReopening = Effect.fnUntraced(function* (
   kv: InspectionStore,
   store: R2Bucket,
   pointer: typeof State.Type,
 ) {
-  const found = yield* findReopening(kv, yield* readPilot(store), pointer);
-  if (!found || (!found.unchanged && !found.published))
+  const source = readSource(kv);
+  if (!source) return yield* Effect.fail(conflict());
+  const found = yield* findReopening(
+    kv,
+    yield* readPilot(store),
+    pointer,
+    yield* marker(source),
+  );
+  if (
+    kv.get(reopeningKey) !== undefined &&
+    (!found || (!found.unchanged && !found.published))
+  )
     return yield* Effect.fail(conflict());
 });
 
@@ -649,16 +675,16 @@ export const approveOrder = Effect.fnUntraced(function* (
 ) {
   const checked = yield* checkedOrder(ctx, bindings, request, "approver");
   const { kv } = ctx.storage;
-  const saved =
+  const evidence =
     checked.order.instruction._tag === "Restore"
-      ? kv.get(reopeningKey)
+      ? reopeningEvidence(kv)
       : undefined;
-  if (saved !== undefined) {
+  if (evidence?.confirmed || evidence?.attempts) {
     const gate = currentHandover(kv);
-    if (!gate || !Schema.is(Confirmation)(saved)) return conflict();
-    yield* confirmedReopening(kv, bindings.STORE, gate.pointer);
+    if (!gate) return conflict();
+    yield* checkReopening(kv, bindings.STORE, gate.pointer);
   }
-  return yield* recordApproval(ctx.storage, checked, saved);
+  return yield* recordApproval(ctx.storage, checked, evidence);
 });
 
 // A private inspection uses a separate CONTROL key. Supplying an old order
@@ -722,15 +748,8 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const superseded = result?._tag === "Superseded";
   const reopening =
     !superseded && instruction._tag === "Restore" ? result : undefined;
-  if (reopening?._tag === "Confirmed")
-    yield* confirmedReopening(kv, bindings.STORE, receipt.fence.pointer);
-  if (reopening?._tag === "Unconfirmed") {
-    // Inspection never confirms a pending attempt or writes either store.
-    const pilot = yield* readPilot(bindings.STORE);
-    yield* findReopening(kv, pilot, receipt.fence.pointer);
-    const paused = pilot.text === (yield* marker(source));
-    if (paused !== (pilot.version === reopening.fence)) return conflict();
-  }
+  if (reopening?._tag === "Confirmed" || reopening?._tag === "Unconfirmed")
+    yield* checkReopening(kv, bindings.STORE, receipt.fence.pointer);
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.
   // Keep the independently checked later receipt available without claiming
@@ -847,6 +866,7 @@ export const migrate = Effect.fnUntraced(function* (
   if (!source) return conflict();
   const expectedMarker = yield* marker(source);
   const paused = pilot.text === expectedMarker;
+  if (paused && pilot.stamp !== undefined) return conflict();
   // A completed order returns its receipt even after a newer release. Pause and
   // Activate need the intact fence.
   if (instruction._tag !== "Restore" && paused && executedBy(kv, digest)) {
@@ -858,7 +878,12 @@ export const migrate = Effect.fnUntraced(function* (
     instruction._tag === "Restore" &&
     before?.epoch === instruction.epoch + 1
   ) {
-    const found = yield* findReopening(kv, pilot, before.pointer);
+    const found = yield* findReopening(
+      kv,
+      pilot,
+      before.pointer,
+      expectedMarker,
+    );
     if (found?.approval.digest === digest) {
       if (!found.unchanged && !found.published) return conflict();
       const { validNow } = yield* recheck;
@@ -894,6 +919,7 @@ export const migrate = Effect.fnUntraced(function* (
     );
     // Fence the pilot first. A lost comparison leaves it authoritative and
     // a lost reply can resume with this exact marker after a restart.
+    let fenceVersion = pilot.version;
     if (!paused) {
       const latest = yield* readPilot(bindings.STORE);
       if (
@@ -914,8 +940,10 @@ export const migrate = Effect.fnUntraced(function* (
         catch: conflict,
       });
       if (!saved) return conflict();
+      fenceVersion = saved.version;
     }
     const { approval, validNow } = yield* recheck;
+    yield* checkFence(bindings.STORE, expectedMarker, fenceVersion);
     return yield* Effect.try({
       try: () =>
         storage.transactionSync(() => {
@@ -944,6 +972,9 @@ export const migrate = Effect.fnUntraced(function* (
   // finish the conditional write, with both sides refusing new releases.
   const { approval, validNow } = yield* recheck;
   if (advancing && !sameDecision(proposed, approval)) return conflict();
+  // Proof and approval checks can outlive even a byte-identical fence.
+  if (before.epoch === instruction.epoch)
+    yield* checkFence(bindings.STORE, expectedMarker, pilot.version);
   const now = yield* Clock.currentTimeMillis;
   const response = storage.transactionSync(() => {
     if (
@@ -972,7 +1003,7 @@ export const migrate = Effect.fnUntraced(function* (
   const after = currentHandover(kv);
   if (!after || after.epoch !== instruction.epoch + 1) return conflict();
   // Another order may have reopened the pilot. This one can read that result.
-  const found = yield* findReopening(kv, pilot, after.pointer);
+  const found = yield* findReopening(kv, pilot, after.pointer, expectedMarker);
   if (found) {
     if (!found.unchanged) return conflict();
     if (!confirmReopening(storage, found.approval, validNow)) return deny();
@@ -980,6 +1011,7 @@ export const migrate = Effect.fnUntraced(function* (
   }
   if (!paused) return conflict();
   const admitted = yield* recheck;
+  yield* checkFence(bindings.STORE, expectedMarker, pilot.version);
   yield* reopenPilot(storage, bindings.STORE, pilot, after.pointer, admitted);
   return response;
 });

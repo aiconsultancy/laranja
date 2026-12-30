@@ -285,8 +285,10 @@ text is compact JSON with no trailing newline.
 
 A later approval cannot resolve contradictory records. Before a renewal
 or transition, Restore checks each order named by the retained attempts or
-confirmation. Renewing a confirmed Restore also checks the winner against
-the reopened pointer or a later pilot generation, as receipt inspection does.
+confirmation. Once a Restore attempt exists, the coordinator compares it
+with R2 before approving any order for that Restore, even a new backup.
+A replaced fence or contradictory stamp therefore blocks approval as well
+as submission. Preserve the records and reconcile them independently.
 Before closing the coordinator or reopening the pilot, Restore replays
 the application journal with the same timing checks as receipt inspection.
 An earlier writer can lack signed Pause or Activate approvals.
@@ -302,7 +304,9 @@ to write. If the requester or approver lost access, correct the rules first.
 Replace the Admin relay with the approval relay, have the approver renew the
 same order, then restore the Admin relay and have the operator repeat it.
 
-**The last check admits each write.** The rules and the release pointer are
+**The last check admits each write.** Pause, Activate and Restore check the
+unstamped fence and its R2 version again after proof and approval checks.
+Restore repeats that check before reopening the pilot. The rules and the release pointer are
 separate R2 objects. A revocation that lands while an admitted write is in
 flight cannot cancel it. Pause can then leave the pilot fenced with no writer.
 It cannot leave two. For an urgent revocation replace the rules first, then stop
@@ -518,8 +522,9 @@ cancellations per generation against the host budget
 before using this synchronous check on a live coordinator.
 
 Creating a direct seed requires empty coordinator storage and no pilot
-pointer. In particular, orphaned execution rows block the seed. Preserve
-them and reconcile the existing writer before retrying. The first accepted
+pointer. Orphaned handover executions and transition receipts also block
+direct delivery after Start, even if a legacy Restore has no closing digest.
+Preserve those records and reconcile the existing writer before retrying. The first accepted
 Request stores its seed and reservation together. A refusal leaves an empty
 installation eligible for a later signed Import.
 
@@ -898,8 +903,9 @@ coordinator releases. An earlier R2 write can still land late, even if the
 fence looks unchanged. For a pending or confirmed attempt, the recorded
 fence cannot name the R2 version containing the reopened bytes. While
 the marker is present, a pending attempt must name that exact version.
-A pending attempt can carry a stamp only on the exact reopened bytes.
-That stamp must match a retained attempt.
+A pending attempt requires the exact fence, the reopened bytes or a later
+readable pilot generation. Only the exact reopened bytes may carry a stamp.
+It must match a retained attempt and, once confirmed, the recorded winner.
 Before returning a confirmed Restore, inspection requires the reopened pointer or
 a later pilot generation. A conflicting stamp on the original reopened bytes
 blocks the receipt. Closing the pilot again also makes that historical

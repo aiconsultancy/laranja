@@ -4,6 +4,7 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import {
+  activate,
   activateSite,
   backup,
   parties,
@@ -113,8 +114,14 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
   30_000,
 );
 
-test.each(["wrong fence", "replaced fence", "foreign stamp", "foreign bytes"])(
-  "pending Restore inspection rejects a contradictory R2 record (%s)",
+test.each([
+  "wrong fence",
+  "replaced fence",
+  "foreign stamp",
+  "foreign bytes",
+  "malformed pointer",
+])(
+  "pending Restore inspection and approval reject a contradictory R2 record (%s)",
   (fault) =>
     drill((site, host) =>
       Effect.gen(function* () {
@@ -139,6 +146,8 @@ test.each(["wrong fence", "replaced fence", "foreign stamp", "foreign bytes"])(
           };
         } else if (fault === "replaced fence")
           yield* Effect.promise(() => store.put("release", fence.text));
+        else if (fault === "malformed pointer")
+          yield* Effect.promise(() => store.put("release", "{}"));
         else
           yield* Effect.promise(() =>
             store.put(
@@ -153,7 +162,66 @@ test.each(["wrong fence", "replaced fence", "foreign stamp", "foreign bytes"])(
         const before = yield* site.readRelease;
         yield* inspect(site, pin, storage, 409);
         expect((yield* site.submit(operator, pin)).status).toBe(409);
+        expect((yield* site.approve(pin)).status).toBe(409);
+        const other = yield* site.stage(restorePaused, covered);
+        expect((yield* site.approve(other, backup)).status).toBe(409);
+        expect((yield* site.snapshot).storage).toEqual(storage);
         expect(yield* site.readRelease).toEqual(before);
+      }),
+    ),
+  30_000,
+);
+
+test.each([
+  "rewritten Pause",
+  "stamped Restore",
+  "stamped Activate",
+  "published Activate",
+  "rewritten Activate",
+  "published Restore",
+])(
+  "a changed fence prevents the first transition (%s)",
+  (fault) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        const retryPause = fault === "rewritten Pause";
+        if (!retryPause) yield* site.run(pause, site.paused);
+        const step = retryPause
+          ? pause
+          : fault.endsWith("Restore")
+            ? restorePaused
+            : activate;
+        const pin = yield* site.stage(step);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        if (retryPause) {
+          yield* site.put(scope + "/fixture-time", {
+            phase: "second",
+            at: site.candidate.active.receipt.expires,
+          });
+          expect((yield* site.submit(operator, pin)).status).toBe(403);
+        }
+        const fence = yield* site.readRelease;
+        const store = yield* host.bucket;
+        if (fault.startsWith("stamped"))
+          yield* Effect.promise(() =>
+            store.put("release", fence.text, {
+              customMetadata: { approval: "foreign" },
+            }),
+          );
+        else
+          yield* site.put(
+            scope + "/approval-fault",
+            fault.startsWith("rewritten") ? "rewrite-pilot" : "publish-pilot",
+          );
+        const before = yield* site.snapshot;
+        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        expect((yield* site.readRelease).version).not.toBe(fence.version);
+        yield* host.restart;
+        expect((yield* site.snapshot).storage).toEqual(before.storage);
+        const reopened = yield* host.bucket;
+        yield* Effect.promise(() => reopened.put("release", fence.text));
+        expect((yield* site.submit(operator, pin)).status).toBe(200);
       }),
     ),
   30_000,

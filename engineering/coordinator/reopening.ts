@@ -140,8 +140,11 @@ export const findReopening = Effect.fnUntraced(function* (
   kv: ReadStore,
   pilot: Pilot,
   restored: Pointer,
+  marker: string,
 ) {
   const unchanged = pilot.text === (yield* reopenedText(restored));
+  if (pilot.stamp !== undefined && !unchanged)
+    return yield* Effect.fail(conflict());
   const published = Option.exists(
     decodePointer(pilot.text),
     ({ generation }) => generation > restored.generation,
@@ -154,24 +157,26 @@ export const findReopening = Effect.fnUntraced(function* (
     const approval = confirmedWinner(confirmed);
     if ("winner" in confirmed && confirmed.history.fence === pilot.version)
       return yield* Effect.fail(conflict());
-    if (
-      unchanged &&
-      pilot.stamp !== undefined &&
-      pilot.stamp !== stampOf(approval)
-    )
+    if (pilot.stamp !== undefined && pilot.stamp !== stampOf(approval))
       return yield* Effect.fail(conflict());
     return { approval, unchanged, published };
   }
   const attempts = yield* readAttempts(kv);
-  const approval = attempts?.approvals.find(
-    (attempt) => stampOf(attempt) === pilot.stamp,
-  );
+  if (!attempts) return;
+  // The original marker, exact reopened bytes or a later pilot generation
+  // are the only readable outcomes. Only an exact stamp can name a winner.
+  const paused = pilot.text === marker;
   if (
-    (unchanged && attempts?.fence === pilot.version) ||
-    (pilot.stamp !== undefined && (!unchanged || !approval))
+    paused !== (attempts.fence === pilot.version) ||
+    (!paused && !unchanged && !published)
   )
     return yield* Effect.fail(conflict());
-  return approval && unchanged ? { approval, unchanged, published } : undefined;
+  if (pilot.stamp === undefined) return;
+  const approval = attempts.approvals.find(
+    (attempt) => stampOf(attempt) === pilot.stamp,
+  );
+  if (!approval) return yield* Effect.fail(conflict());
+  return { approval, unchanged, published };
 });
 
 const confirmation = (winner: Approval, history: typeof Attempts.Type) =>

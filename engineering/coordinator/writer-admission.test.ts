@@ -7,7 +7,12 @@ import { customFetch } from "jose";
 import { verifier } from "../../src/hosts/access.ts";
 import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import { Generation, initialState } from "../../src/release/index.ts";
-import { activateSite, drill } from "./approval-site-fixture.ts";
+import {
+  activateSite,
+  drill,
+  pause,
+  restorePaused,
+} from "./approval-site-fixture.ts";
 import {
   authorityTime,
   authorize,
@@ -304,6 +309,74 @@ test.each(["Request", "Approve", "Start", "view"] as const)(
   30_000,
 );
 
+test.each(["execution", "receipt"])(
+  "direct Deliver rejects an orphaned Restore %s after restart",
+  (record) =>
+    drill((site, _, keys) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const pin = yield* site.run(restorePaused, {
+          epoch: 3,
+          writer: "pilot",
+          pointer: site.first,
+        });
+        // Legacy restorations did not retain the closing digest.
+        const key =
+          record === "execution"
+            ? "handover:execution:" + pin
+            : "handover:receipt:2";
+        const row = (yield* site.snapshot).storage[key];
+        expect(row).toBeDefined();
+        yield* withRuntime(
+          (host) =>
+            Effect.gen(function* () {
+              const client = yield* access(host, keys);
+              yield* client.approve;
+              yield* client.accepted(runner, "Start", "executing");
+              const inspect = host
+                .request(scope, new Request("https://coordinator.test/"))
+                .pipe(
+                  Effect.flatMap(success),
+                  Effect.flatMap(
+                    Schema.decodeUnknownEffect(
+                      Schema.Record(Schema.String, Schema.Unknown),
+                    ),
+                  ),
+                );
+              const clean = yield* inspect;
+              const load = Effect.fnUntraced(function* (
+                rows: Record<string, unknown>,
+              ) {
+                const reply = yield* host.request(
+                  scope,
+                  new Request("https://coordinator.test/fixture-snapshot", {
+                    method: "PUT",
+                    body: yield* json(rows),
+                  }),
+                );
+                expect(reply.status).toBe(200);
+              });
+              const damaged = { ...clean, [key]: row };
+              yield* load(damaged);
+              expect(yield* inspect).toEqual(damaged);
+              yield* host.restart;
+              expect(yield* inspect).toEqual(damaged);
+              expect(yield* client.status(runner, "Deliver")).toBe(409);
+              expect(yield* inspect).toEqual(damaged);
+              yield* client.untouched;
+              yield* load(clean);
+              expect(yield* client.status(runner, "Deliver")).toBe(200);
+            }),
+          keys.jwks,
+          undefined,
+          "approval",
+        );
+      }),
+    ),
+  30_000,
+);
+
 test(
   "a missing Activate receipt cannot be replaced by an active fence",
   () =>
@@ -316,8 +389,12 @@ test(
           ...storage,
           "handover:receipt:2": undefined,
         });
+        expect(
+          (yield* site.snapshot).storage["handover:receipt:2"],
+        ).toBeUndefined();
         yield* host.restart;
         const before = yield* site.snapshot;
+        expect(before.storage["handover:receipt:2"]).toBeUndefined();
         const response = yield* site.candidate.post(
           operator,
           { action: "Request", target: site.candidate.target },

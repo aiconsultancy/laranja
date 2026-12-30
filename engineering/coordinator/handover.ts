@@ -203,6 +203,9 @@ const emptySeed = (kv: Pick<Store, "get">) =>
     (key) => kv.get(key) === undefined,
   );
 
+export const hasReceipts = (kv: InspectionStore) =>
+  Array.from(kv.list({ prefix: receiptPrefix, limit: 1 })).length > 0;
+
 // Check the state that Import will seed and Activate must read before
 // making the external pilot fence durable.
 export function readyToFence(
@@ -216,7 +219,7 @@ export function readyToFence(
     emptySeed(kv) &&
     kv.get("dispatch") === undefined &&
     kv.get("appliedAt") === undefined &&
-    Array.from(kv.list({ prefix: receiptPrefix, limit: 1 })).length === 0 &&
+    !hasReceipts(kv) &&
     Option.isSome(initial) &&
     possibleSnapshot(original, initial.value, target) &&
     proofBindings(original, stages, initial.value) !== undefined

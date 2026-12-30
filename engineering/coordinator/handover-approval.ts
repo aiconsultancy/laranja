@@ -478,6 +478,9 @@ export function orderedPolicies(
 export const hasExecution = (kv: ReadStore, digest: typeof OrderDigest.Type) =>
   kv.get(executionKey(digest)) !== undefined;
 
+export const hasExecutions = (kv: InspectionStore) =>
+  Array.from(kv.list({ prefix: executionPrefix, limit: 1 })).length > 0;
+
 // Receipts are keyed by epoch, executions by digest. Check the entire
 // execution prefix before attributing a transition to a particular order.
 // Only Import can stage more than once. Reject a truncated scan.
@@ -958,7 +961,19 @@ function retainedDecisions(
   return selected;
 }
 
-const sameConfirmation = Schema.toEquivalence(Confirmation);
+const ReopeningEvidence = Schema.Struct({
+  confirmed: Schema.UndefinedOr(Confirmation),
+  attempts: Schema.UndefinedOr(ReopeningAttempts),
+});
+const decodeReopening = Schema.decodeUnknownOption(ReopeningEvidence, strict);
+const sameReopening = Schema.toEquivalence(ReopeningEvidence);
+export const reopeningEvidence = (kv: ReadStore) =>
+  Option.getOrUndefined(
+    decodeReopening({
+      confirmed: kv.get(reopeningKey),
+      attempts: kv.get(reopeningAttemptsKey),
+    }),
+  );
 
 // An exact retry is read-only. A replacement must follow the retained
 // approval and any decision that already admitted a transition.
@@ -971,7 +986,7 @@ export const recordApproval = Effect.fnUntraced(function* (
     session,
     recheck,
   }: Effect.Success<ReturnType<typeof checkedOrder>>,
-  confirmed: typeof Confirmation.Type | undefined,
+  evidence: typeof ReopeningEvidence.Type | undefined,
 ) {
   if (
     !Schema.is(ApprovedOrder)(order) ||
@@ -986,14 +1001,9 @@ export const recordApproval = Effect.fnUntraced(function* (
   const refused = storage.transactionSync(() => {
     const { kv } = storage;
     if (order.instruction._tag === "Restore") {
-      // The confirmation checked against R2 must still be the one we retain.
-      const saved = kv.get(reopeningKey);
-      if (
-        confirmed
-          ? !Schema.is(Confirmation)(saved) ||
-            !sameConfirmation(confirmed, saved)
-          : saved !== undefined
-      )
+      // Compare both keys again after the R2 and authority checks.
+      const saved = reopeningEvidence(kv);
+      if (!saved || !evidence || !sameReopening(evidence, saved))
         return conflict();
     }
     const retained = retainedDecisions(kv, digest, order, since, session);

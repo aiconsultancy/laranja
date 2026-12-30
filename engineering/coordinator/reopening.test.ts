@@ -186,6 +186,14 @@ test(
         expect(yield* Effect.promise<unknown>(() => reply.json())).toEqual(
           reopened,
         );
+        // A later pilot release cannot retain a reopening stamp.
+        yield* Effect.promise(() =>
+          store.put("release", next, {
+            customMetadata: { approval: "foreign" },
+          }),
+        );
+        expect((yield* submit(operator, closing.pin)).status).toBe(409);
+        expect((yield* approve(closing.pin)).status).toBe(409);
         // The pilot refuses each of these pointers, so the order does too.
         for (const text of [
           "{}",
@@ -388,11 +396,35 @@ test.each(["fail-reopening", "lose-reopening", "beat-reopening"] as const)(
         if (fault !== "beat-reopening")
           yield* Effect.promise(() => store.put("release", site.bytes + "\n"));
         expect((yield* readRelease).text).toBe(site.bytes + "\n");
+        yield* site.pinReceipt(restorePaused);
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(200);
         yield* refuseBoth;
         yield* Effect.promise(() => store.put("release", fence.text));
         yield* refuseBoth;
         yield* publish(site, host);
+        expect((yield* site.readReceipt(operator, pin)).status).toBe(200);
         yield* refuseBoth;
+      }),
+    ),
+  30_000,
+);
+
+test(
+  "a pending Restore cannot overwrite a fence rewritten during retry proof",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { pin, fence, after } = yield* interruptReopening(
+          site,
+          host,
+          "fail-reopening",
+        );
+        yield* site.put(scope + "/approval-fault", "rewrite-pilot");
+        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        const closed = yield* site.readRelease;
+        expect(closed.text).toBe(fence.text);
+        expect(closed.version).not.toBe(fence.version);
+        expect((yield* site.snapshot).storage).toEqual(after.storage);
       }),
     ),
   30_000,
@@ -404,6 +436,8 @@ test(
     drill((site, host) =>
       Effect.gen(function* () {
         const { approve, first, readRelease, snapshot, stage, submit } = site;
+        const other = yield* stage(restorePaused, covered);
+        expect((yield* approve(other, backup)).status).toBe(200);
         const { pin } = yield* interruptReopening(
           site,
           host,
@@ -417,9 +451,9 @@ test(
         expect(yield* servingState(store)).toEqual(first);
         const refused = yield* Effect.flip(readPilotRelease(store));
         expect(refused).toMatchObject({ status: 409 });
-        const other = yield* stage(restorePaused, covered);
-        expect((yield* approve(other, backup)).status).toBe(200);
+        expect(yield* stage(restorePaused, covered)).toBe(other);
         const before = yield* snapshot;
+        expect((yield* approve(other, backup)).status).toBe(409);
         expect((yield* submit(operator, other)).status).toBe(409);
         expect(yield* stage(restorePaused)).toBe(pin);
         expect((yield* submit(operator, pin)).status).toBe(409);
