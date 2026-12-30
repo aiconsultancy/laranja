@@ -27,6 +27,7 @@ import {
   ManagedRetry,
   ManagedTestHistory,
 } from "./managed-run-contract.ts";
+import { managedStore as store } from "./managed-store.ts";
 import { checkTRX, TRXReportDigest } from "./managed-trx.ts";
 
 export { ManagedRun, ManagedRetry, ManagedTestHistory };
@@ -172,25 +173,6 @@ const decode = Schema.decodeUnknownOption(Stored, strict);
 const sameScope = Schema.toEquivalence(CandidatePin.fields.scope);
 const invalid = () => PlanError.make({ phase: "evidence" });
 const denied = () => PlanError.make({ phase: "grant" });
-const store = <A>(db: DatabaseSync, action: () => A) =>
-  Effect.try({
-    try: () => {
-      const sync = db.prepare("PRAGMA main.synchronous").get()?.["synchronous"];
-      const mode = db.prepare("PRAGMA main.journal_mode").get()?.[
-        "journal_mode"
-      ];
-      if (
-        db.isTransaction !== false ||
-        sync !== 3 ||
-        mode !== "delete" ||
-        db.prepare("PRAGMA fullfsync").get()?.["fullfsync"] !== 1
-      )
-        throw new Error("durable autocommit connection required");
-      return action();
-    },
-    catch: () => PlanError.make({ phase: "store" }),
-  });
-
 // Provision once on a new, empty operator-owned database. Reopening never
 // creates or clears a table. Losing it requires manual reconciliation.
 export const initializeManagedRuns = (db: DatabaseSync) =>

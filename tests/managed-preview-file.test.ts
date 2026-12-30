@@ -10,11 +10,17 @@ import {
   ManagedPreviewReservationPin,
 } from "../src/hosts/managed-preview-file.ts";
 import {
+  initializePreviewPins,
+  retainManagedPreview,
+  reopenManagedPreview,
+} from "../src/hosts/managed-preview-journal.ts";
+import {
   type ManagedPreviewCatalog,
   planManagedPreview,
 } from "../src/hosts/managed-preview.ts";
 import { pin } from "./inputs-fixture.ts";
 import { setup } from "./managed-fixture.ts";
+import { database, open } from "./managed-run-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 type Binding = (typeof ManagedPreviewFile.Type.bindings)[number];
@@ -391,3 +397,137 @@ test("restore the original pin from separate operator storage and refuse reorder
       )).phase,
     ).toBe("mismatch");
   }).pipe(Effect.runPromise));
+
+const selection = { current: setup, reserved, catalog };
+
+test("the first approved manifest survives a competing export, a reopen and a lost reply", () =>
+  Effect.gen(function* () {
+    const file = yield* database;
+    const host = { canRead: () => true, canCreate: () => true };
+    const readOnly = { ...host, canCreate: () => false };
+    const original = yield* exportManagedPreview(setup, reserved, catalog);
+    const alternate = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      overrides,
+    );
+    const create = Effect.scoped(
+      Effect.gen(function* () {
+        const db = yield* open(file);
+        yield* initializePreviewPins(db);
+        const second = yield* open(file);
+        const save = (chosen: unknown) =>
+          retainManagedPreview(db, host, selection, chosen);
+        expect(
+          (yield* Effect.flip(retainManagedPreview(db, readOnly, selection)))
+            .phase,
+        ).toBe("grant");
+        expect(
+          (yield* Effect.flip(
+            reopenManagedPreview(db, host, selection, original.manifest),
+          )).phase,
+        ).toBe("mismatch");
+        expect(yield* save(undefined)).toBe(original.manifest);
+        expect(
+          (yield* Effect.flip(
+            retainManagedPreview(second, host, selection, overrides),
+          )).phase,
+        ).toBe("mismatch");
+        expect((yield* Effect.flip(initializePreviewPins(db))).phase).toBe(
+          "store",
+        );
+      }),
+    );
+    yield* create;
+    const db = yield* open(file);
+    db.exec("PRAGMA query_only=ON");
+    expect(yield* retainManagedPreview(db, readOnly, selection)).toBe(
+      original.manifest,
+    );
+    const load = (source: string) =>
+      reopenManagedPreview(db, readOnly, selection, source);
+    expect((yield* load(original.manifest)).status).toBe("planned");
+    expect((yield* Effect.flip(load(alternate.manifest))).phase).toBe(
+      "mismatch",
+    );
+    expect(
+      (yield* reopenManagedPreview(
+        db,
+        readOnly,
+        { ...selection, catalog: { ...catalog, tls: "pending" } },
+        original.manifest,
+      )).status,
+    ).toBe("review");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("lost grants, missing custody and damaged pins fail closed", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const original = yield* exportManagedPreview(setup, reserved, catalog);
+    let live = true;
+    const host = { canRead: () => live, canCreate: () => true };
+    const load = reopenManagedPreview(db, host, selection, original.manifest);
+    const save = retainManagedPreview(db, host, selection);
+    expect((yield* Effect.flip(load)).phase).toBe("store");
+    yield* initializePreviewPins(db);
+    db.exec("BEGIN");
+    expect((yield* Effect.flip(save)).phase).toBe("store");
+    db.exec("ROLLBACK");
+    live = false;
+    for (const action of [Effect.asVoid(save), Effect.asVoid(load)])
+      expect((yield* Effect.flip(action)).phase).toBe("grant");
+    live = true;
+    expect(yield* save).toBe(original.manifest);
+    db.exec("UPDATE preview_pins SET fingerprint='bad'");
+    for (const action of [Effect.asVoid(save), Effect.asVoid(load)])
+      expect((yield* Effect.flip(action)).phase).toBe("store");
+  }).pipe(Effect.scoped, Effect.runPromise));
+
+test("an independently committed pin wins a race and a withdrawn reader cannot reserve", () =>
+  Effect.gen(function* () {
+    const file = yield* database;
+    const db = yield* open(file);
+    const other = yield* open(file);
+    yield* initializePreviewPins(db);
+    const alternative = yield* exportManagedPreview(
+      setup,
+      reserved,
+      catalog,
+      overrides,
+    );
+    let live = true;
+    const attempt = (create: () => void) =>
+      retainManagedPreview(
+        db,
+        {
+          canRead: () => live,
+          canCreate: () => {
+            create();
+            return true;
+          },
+        },
+        selection,
+      );
+    expect(
+      (yield* Effect.flip(
+        attempt(() => {
+          live = false;
+        }),
+      )).phase,
+    ).toBe("grant");
+    expect(
+      other.prepare("SELECT operation FROM preview_pins").get(),
+    ).toBeUndefined();
+    live = true;
+    const race = attempt(() => {
+      other
+        .prepare("INSERT INTO preview_pins VALUES (?,?)")
+        .run(reserved.operation, alternative.fingerprint);
+    });
+    expect((yield* Effect.flip(race)).phase).toBe("mismatch");
+    const host = { canRead: () => true, canCreate: () => false };
+    expect(yield* retainManagedPreview(db, host, selection, overrides)).toBe(
+      alternative.manifest,
+    );
+  }).pipe(Effect.scoped, Effect.runPromise));
