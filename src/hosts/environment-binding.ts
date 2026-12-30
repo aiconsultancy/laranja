@@ -2,7 +2,11 @@ import { Effect, Schema } from "effect";
 
 import { State } from "../release/index.ts";
 import { Policy } from "./access.ts";
-import { operatorGuard, type RecoveryWindow } from "./environment-clock.ts";
+import {
+  operatorGuard,
+  readerCancellation,
+  type RecoveryWindow,
+} from "./environment-clock.ts";
 import {
   EnvironmentInput,
   type EnvironmentSession,
@@ -79,8 +83,8 @@ export function guardRecovery<E>(
       operatorGuard(close, Effect.never, releaseRecoveryInput(request)),
     ),
   ).pipe(
-    window.timeout(close, () => {
-      const finish = window.observeAbort(signal);
+    window.timeout(close, (reader) => {
+      const finish = window.observeAbort(readerCancellation(signal, reader));
       return (success) => {
         const admitted = finish(() => success);
         return success && !admitted ? unavailable() : undefined;

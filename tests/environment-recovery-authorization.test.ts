@@ -6,6 +6,7 @@ import { customFetch } from "jose";
 
 import { verifier } from "../src/hosts/access.ts";
 import { guardRecovery } from "../src/hosts/environment-binding.ts";
+import { readerCancellation } from "../src/hosts/environment-clock.ts";
 import { recoveryReader } from "../src/hosts/environment-contract.ts";
 import { gatewayHandler } from "../src/hosts/gateway.ts";
 import { environmentSite } from "./environment-client-fixture.ts";
@@ -443,4 +444,94 @@ test.each([
       Effect.runPromise,
     );
   },
+);
+
+test.each([true, false])(
+  "a queued sibling sees gateway cancellation before admission (masked %s)",
+  (masked) =>
+    Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const request = new Request("https://example.org/p/mcp");
+      let prepared = false;
+      let finishing = false;
+      let before: boolean | undefined;
+      let after: boolean | undefined;
+      const task = yield* Effect.gen(function* () {
+        const reader = yield* Effect.fiber;
+        const scheduler = new Scheduler.MixedScheduler();
+        scheduler.shouldYield = (running) => {
+          if (
+            running !== reader ||
+            !prepared ||
+            finishing ||
+            before !== undefined
+          )
+            return false;
+          before = window.active();
+          reader.interruptUnsafe();
+          after = window.active();
+          return true;
+        };
+        const run = guardRecovery(
+          request,
+          {
+            ...window,
+            observeAbort(source) {
+              const finish = window.observeAbort(source);
+              return (check) => {
+                finishing = true;
+                return finish(check);
+              };
+            },
+          },
+          Effect.sync(() => {
+            prepared = true;
+            return Response.json({});
+          }),
+        );
+        return yield* (masked ? Effect.uninterruptible(run) : run).pipe(
+          Effect.provideService(Scheduler.Scheduler, scheduler),
+        );
+      }).pipe(Effect.forkChild);
+      const result = yield* Fiber.await(task);
+      expect(before).toBe(true);
+      expect(after).toBe(false);
+      expect(request.signal.aborted).toBe(false);
+      expect(
+        result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
+      ).toBe(true);
+      expect(window.active()).toBe(false);
+    }).pipe(Effect.runPromise),
+);
+
+test.each(["missing", "accessor"])(
+  "an incompatible reader cancellation field closes recovery (%s)",
+  (shape) =>
+    Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      let accessed = false;
+      const reader = new Proxy(yield* Effect.fiber, {
+        getOwnPropertyDescriptor(target, key) {
+          if (key !== "_interruptedCause")
+            return Reflect.getOwnPropertyDescriptor(target, key);
+          if (shape === "missing") return undefined;
+          return {
+            configurable: true,
+            get() {
+              accessed = true;
+              return undefined;
+            },
+          };
+        },
+      });
+      const finish = window.observeAbort(
+        readerCancellation(
+          new Request("https://example.org/p/mcp").signal,
+          reader,
+        ),
+      );
+      expect(window.active()).toBe(false);
+      expect(finish(() => true)).toBe(false);
+      expect(accessed).toBe(false);
+    }).pipe(Effect.runPromise),
 );
