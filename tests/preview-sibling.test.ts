@@ -3,16 +3,14 @@ import { expect, test } from "bun:test";
 import { type Brand, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
-import {
-  IsolationTrace,
-  type IsolationError,
-} from "../src/hosts/preview-isolation.ts";
+import { type IsolationError } from "../src/hosts/preview-isolation.ts";
 import {
   assessSiblingDenials,
   SiblingDenialTrace,
 } from "../src/hosts/preview-sibling.ts";
-import { observe, registration } from "./preview-isolation-fixture.ts";
+import { registration } from "./preview-isolation-fixture.ts";
 import { start } from "./preview-revocation-fixture.ts";
+import { siblingTrace as trace } from "./preview-sibling-fixture.ts";
 
 type Has<K extends string, V extends Brand.Brand<K>> = V;
 type Denial = typeof SiblingDenialTrace.Type.retiredToSibling.preview.write;
@@ -25,58 +23,9 @@ export type Contract = [
   Has<"RevocationTrialTime", Denial["expiresAt"]>,
 ];
 
-const isolation = Schema.decodeUnknownSync(IsolationTrace)(observe());
+const { isolation } = trace;
 const { retired, sibling } = isolation.afterReplay;
 const { operations, context } = registration.trial;
-const control = (side: typeof retired) =>
-  ({
-    ...side.control,
-    verifiedThroughout: true,
-    startedAt: start + 33,
-    completedAt: start + 39,
-  }) as const;
-
-function denials(source: typeof retired, other: typeof retired) {
-  const pair = (route: typeof source.preview) => {
-    const { candidateId, generation, previewId } = route.destination;
-    const { destination } = other.control;
-    const sample = {
-      run: route.run,
-      actor: route.actor,
-      origin: route.origin,
-      issuer: route.issuer,
-      subject: route.subject,
-      candidateId,
-      generation,
-      previewId,
-      execution: "preview",
-      audience: destination.audience,
-      destination,
-      issuedAt: start + 30,
-      expiresAt: start + 60,
-      startedAt: start + 34,
-      completedAt: start + 38,
-      decision: "subject-denied",
-      status: 403,
-      storeAccessed: false,
-      protectedDataDisclosed: false,
-      mutationApplied: false,
-    } as const;
-    return {
-      read: { ...sample, target: operations.read },
-      write: { ...sample, target: operations.write },
-    };
-  };
-  return { preview: pair(source.preview), deployment: pair(source.deployment) };
-}
-
-const trace = {
-  isolation,
-  retiredToSibling: denials(retired, sibling),
-  siblingToRetired: denials(sibling, retired),
-  controls: { retired: control(retired), sibling: control(sibling) },
-} satisfies typeof SiblingDenialTrace.Encoded;
-
 const refuse = Effect.fnUntraced(function* (
   reason: IsolationError["reason"],
   evidence: unknown,

@@ -92,10 +92,10 @@ function coverage({ isolation, controls }: Trace) {
   return undefined;
 }
 
-function matches(
-  probe: typeof pair.Type.read | typeof pair.Type.write,
+export function matchesPreviewSource(
+  probe: Omit<typeof pair.Type.read, "target" | "destination">,
   worker: typeof preview.Type,
-  target: typeof destination.Type,
+  audience: typeof destination.Type.audience,
 ) {
   return (
     probe.run === worker.run &&
@@ -106,8 +106,7 @@ function matches(
     probe.candidateId === worker.destination.candidateId &&
     probe.generation === worker.destination.generation &&
     probe.previewId === worker.destination.previewId &&
-    probe.audience === target.audience &&
-    sameDestination(probe.destination, target)
+    probe.audience === audience
   );
 }
 
@@ -126,7 +125,14 @@ function direction(trace: Trace, from: keyof Trace["controls"]) {
     )
       return refuse("isolation");
     for (const probe of [read, write]) {
-      if (!matches(probe, source[route], other.destination))
+      if (
+        !matchesPreviewSource(
+          probe,
+          source[route],
+          other.destination.audience,
+        ) ||
+        !sameDestination(probe.destination, other.destination)
+      )
         return refuse("identity");
       if (
         probe.issuedAt > probe.startedAt ||
