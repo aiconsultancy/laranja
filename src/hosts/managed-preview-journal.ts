@@ -32,18 +32,20 @@ const reservation = (input: unknown) =>
     onExcessProperty: "error",
   }).pipe(Effect.mapError(() => PlanError.make({ phase: "evidence" })));
 
+function allowed(check: () => boolean) {
+  try {
+    return check() === true;
+  } catch {
+    return false;
+  }
+}
 const authorize = Effect.fnUntraced(function* (host: Host, reserved: unknown) {
   const preview = Object.freeze(yield* reservation(reserved));
-  if (
-    !(yield* Effect.try({
-      try: () => host.canRead(preview) === true,
-      catch: denied,
-    }))
-  )
-    return yield* denied();
+  if (!allowed(() => host.canRead(preview))) return yield* denied();
   return preview;
 });
 
+// Provision once. Never recreate a lost table during recovery.
 export const initializePreviewPins = (db: DatabaseSync) =>
   managedStore(db, () =>
     db.exec(
@@ -74,21 +76,21 @@ export const retainManagedPreview = Effect.fn("hosts.retainManagedPreview")(
       overrides,
     );
     const result = yield* managedStore(db, () => {
-      if (host.canRead(preview) !== true) return "denied";
+      if (!allowed(() => host.canRead(preview))) return "denied";
       let pin = read(db, operation);
       if (!pin) {
         const insert = db.prepare(
           "INSERT INTO main.preview_pins VALUES (?, ?) ON CONFLICT(operation) DO NOTHING",
         );
         if (
-          host.canCreate(preview, fingerprint) !== true ||
-          host.canRead(preview) !== true
+          !allowed(() => host.canCreate(preview, fingerprint)) ||
+          !allowed(() => host.canRead(preview))
         )
           return "denied";
         insert.run(operation, fingerprint);
         pin = read(db, operation);
       }
-      if (host.canRead(preview) !== true) return "denied";
+      if (!allowed(() => host.canRead(preview))) return "denied";
       return pin === fingerprint ? "saved" : "conflict";
     });
     if (result === "denied") return yield* denied();
@@ -107,7 +109,7 @@ export const reopenManagedPreview = Effect.fn("hosts.reopenManagedPreview")(
     const preview = yield* authorize(host, reserved);
     const { operation } = preview;
     const retained = yield* managedStore(db, () =>
-      host.canRead(preview) === true ? read(db, operation) : null,
+      allowed(() => host.canRead(preview)) ? read(db, operation) : null,
     );
     if (retained === null) return yield* denied();
     if (!retained) return yield* mismatch();
@@ -118,14 +120,13 @@ export const reopenManagedPreview = Effect.fn("hosts.reopenManagedPreview")(
       retained,
       manifest,
     );
-    if (
-      !(yield* managedStore(
-        db,
-        () =>
-          read(db, operation) === retained && host.canRead(preview) === true,
-      ))
-    )
-      return yield* denied();
+    const final = yield* managedStore(db, () => {
+      if (!allowed(() => host.canRead(preview))) return null;
+      const pin = read(db, operation);
+      return allowed(() => host.canRead(preview)) ? pin : null;
+    });
+    if (final === null) return yield* denied();
+    if (final !== retained) return yield* mismatch();
     return plan;
   },
 );

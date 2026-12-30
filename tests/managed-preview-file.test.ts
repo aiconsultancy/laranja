@@ -531,3 +531,98 @@ test("an independently committed pin wins a race and a withdrawn reader cannot r
       alternative.manifest,
     );
   }).pipe(Effect.scoped, Effect.runPromise));
+
+test.each(["withdraw", "throw", "missing", "replaced"] as const)(
+  "reopen checks %s at handoff",
+  (mode) =>
+    Effect.gen(function* () {
+      const file = yield* database;
+      const db = yield* open(file);
+      const peer = yield* open(file);
+      yield* initializePreviewPins(db);
+      const host = { canRead: () => true, canCreate: () => true };
+      const source = yield* retainManagedPreview(db, host, selection);
+      const alternate = yield* exportManagedPreview(
+        setup,
+        reserved,
+        catalog,
+        overrides,
+      );
+      let planning = false;
+      const live = {
+        ...catalog,
+        get tls() {
+          if (!planning) {
+            if (mode === "missing") peer.exec("DELETE FROM preview_pins");
+            if (mode === "replaced")
+              peer
+                .prepare("UPDATE preview_pins SET fingerprint=?")
+                .run(alternate.fingerprint);
+            planning = true;
+          }
+          return catalog.tls;
+        },
+      };
+      const result = yield* Effect.flip(
+        reopenManagedPreview(
+          db,
+          {
+            ...host,
+            canRead: () => {
+              if (planning && mode === "throw")
+                throw new Error("policy unavailable");
+              return !planning || mode !== "withdraw";
+            },
+          },
+          { ...selection, catalog: live },
+          source,
+        ),
+      );
+      expect(planning).toBe(true);
+      expect(result.phase).toBe(
+        mode === "missing" || mode === "replaced" ? "mismatch" : "grant",
+      );
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each(["lost access", "same pin"] as const)(
+  "recover the original export after commit (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      const file = yield* database;
+      const db = yield* open(file);
+      const peer = yield* open(file);
+      yield* initializePreviewPins(db);
+      const { manifest } = yield* exportManagedPreview(
+        setup,
+        reserved,
+        catalog,
+      );
+      const save = retainManagedPreview(
+        db,
+        {
+          canRead: () =>
+            mode === "same pin" ||
+            !peer.prepare("SELECT operation FROM preview_pins").get(),
+          canCreate: (preview, pin) => {
+            if (mode === "same pin")
+              peer
+                .prepare("INSERT INTO preview_pins VALUES (?,?)")
+                .run(preview.operation, pin);
+            return true;
+          },
+        },
+        selection,
+      );
+      if (mode === "same pin") expect(yield* save).toBe(manifest);
+      else expect((yield* Effect.flip(save)).phase).toBe("grant");
+      peer.exec("PRAGMA query_only=ON");
+      expect(
+        yield* retainManagedPreview(
+          peer,
+          { canRead: () => true, canCreate: () => false },
+          selection,
+        ),
+      ).toBe(manifest);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
