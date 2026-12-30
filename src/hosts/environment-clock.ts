@@ -81,8 +81,9 @@ export const recoveryWindowMs = 30_000;
 
 type Pending = { readonly start: bigint };
 // A request can own an additional synchronous admission check. Acquire it
-// with the deadline and decide before removing that deadline.
-type Admission<E> = () => (success: boolean) => E | undefined;
+// with the deadline and decide before removing it. An undefined result
+// preserves the exit. A returned error refuses delivery.
+type DeadlineCheck<E> = () => (success: boolean) => E | undefined;
 const onTime = ({ start }: Pending, tick: bigint) =>
   tick >= start && tick - start < 10_000_000_000n;
 
@@ -92,6 +93,7 @@ export function recoveryWindow(
   clock: OperatorClock,
   checkpoint: ReturnType<typeof operatorCheckpoint>,
   authorityExpires: typeof Timestamp.Type,
+  authorized: (now: typeof Timestamp.Type) => boolean = () => true,
 ) {
   const valid = Schema.is(Timestamp);
   const last =
@@ -118,14 +120,32 @@ export function recoveryWindow(
       }
     return true;
   };
-  // One failed eligibility sample permanently stops every reader sharing
-  // this assertion, including when a single caller observes its expiry.
-  const active = (
+  // A callback can interrupt its own fiber and attempt synchronous
+  // sibling delivery before Effect can report that interruption. Never
+  // admit a second reader during an unfinished authority decision.
+  let deciding = false;
+  const decide = (
+    check: () => boolean,
     eligible: (now: typeof Timestamp.Type) => boolean = () => true,
-  ) =>
-    open() &&
-    inWindow((now) => valid(now) && now <= last && eligible(now)) &&
-    open();
+  ) => {
+    if (deciding) return false;
+    deciding = true;
+    try {
+      return (
+        check() &&
+        open() &&
+        inWindow(
+          (now) =>
+            valid(now) && now <= last && authorized(now) && eligible(now),
+        ) &&
+        open()
+      );
+    } finally {
+      deciding = false;
+    }
+  };
+  const active = (eligible?: (now: typeof Timestamp.Type) => boolean) =>
+    decide(() => true, eligible);
   return Object.freeze({
     observeAbort(source: AbortSignal) {
       // Multiple requests can share a signal and finish independently.
@@ -139,7 +159,7 @@ export function recoveryWindow(
         used = true;
         let admitted = false;
         try {
-          admitted = check() && active();
+          admitted = decide(check);
           return admitted;
         } finally {
           if (!admitted) closed = true;
@@ -147,7 +167,7 @@ export function recoveryWindow(
         }
       };
     },
-    timeout: <E = never>(refuse: () => void, begin?: Admission<E>) =>
+    timeout: <E = never>(refuse: () => void, begin?: DeadlineCheck<E>) =>
       operatorTimeout(sample, refuse, pending, active, begin),
     active,
     close: () => {
@@ -274,7 +294,7 @@ const operatorTimeout =
     refuse: () => void,
     pending: Set<Pending>,
     active: () => boolean,
-    begin?: Admission<Failure>,
+    begin?: DeadlineCheck<Failure>,
   ) =>
   <A, E, R>(work: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(

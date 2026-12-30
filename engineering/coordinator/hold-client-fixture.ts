@@ -322,17 +322,21 @@ export function clientWindow(
       )
       .map(({ expires }) => expires),
   );
-  const window = recoveryWindow(clock, checkpoint, Timestamp.make(expires));
+  const window = recoveryWindow(
+    clock,
+    checkpoint,
+    Timestamp.make(expires),
+    (now) =>
+      freshConfirmation(confirmation, now) &&
+      !!grant(controls.rules, order.operator, "Rollback", target, now) &&
+      !!grant(controls.rules, decision.approver, "Rollback", target, now),
+  );
   const active = (sessionExpiry = expires) => {
     // Expiring one caller must not invalidate the operator's evidence.
     let session = true;
     const eligible = window.active((now) => {
       session &&= now < sessionExpiry;
-      return (
-        freshConfirmation(confirmation, now) &&
-        !!grant(controls.rules, order.operator, "Rollback", target, now) &&
-        !!grant(controls.rules, decision.approver, "Rollback", target, now)
-      );
+      return true;
     });
     return eligible && session;
   };
@@ -415,7 +419,7 @@ export const bindClients = Effect.fnUntraced(function* (
       close: window.close,
       active: window.active,
       observeAbort: window.observeAbort,
-      current,
+      current: sameBinding,
     }).pipe(
       // Join the Workerd fetch. Its bounded stream reader handles interruption.
       Effect.uninterruptible,
@@ -481,16 +485,18 @@ export const bindClients = Effect.fnUntraced(function* (
       operatorGuard(refuse),
     );
   }, Effect.orElseSucceed(unavailable));
+  function sameBinding() {
+    const matches =
+      bound[recoveryReader] === window &&
+      bound.ENVIRONMENTS === namespace &&
+      bound.ENVIRONMENT_SCOPE === target.scope &&
+      bound.ENVIRONMENT_EPOCH === undefined &&
+      bound.ACCESS_POLICY === policy;
+    if (!matches) refuse();
+    return matches;
+  }
   function current() {
-    if (
-      bound[recoveryReader] !== window ||
-      bound.ENVIRONMENTS !== namespace ||
-      bound.ENVIRONMENT_SCOPE !== target.scope ||
-      bound.ENVIRONMENT_EPOCH !== undefined ||
-      bound.ACCESS_POLICY !== policy
-    )
-      refuse();
-    return active();
+    return sameBinding() && active();
   }
   const command = { name: "get_environment", arguments: {} };
   const queryTool = {

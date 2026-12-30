@@ -105,6 +105,8 @@ test.each([true, false])(
     Effect.gen(function* () {
       const window = heldWindow(yield* Clock.Clock);
       let checked = false;
+      let sibling: Response | undefined;
+      const queued = Response.json({});
       const task = yield* Effect.gen(function* () {
         const reader = yield* Effect.fiber;
         const run = guardRecovery(
@@ -117,6 +119,7 @@ test.each([true, false])(
                 finish(() => {
                   checked = true;
                   reader.interruptUnsafe();
+                  if (window.active()) sibling = queued;
                   return check();
                 });
             },
@@ -127,6 +130,7 @@ test.each([true, false])(
       }).pipe(Effect.forkChild);
       const result = yield* Fiber.await(task);
       expect(checked).toBe(true);
+      expect(sibling).toBeUndefined();
       expect(
         result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
       ).toBe(true);
@@ -184,6 +188,8 @@ test("gateway delivery keeps a sibling blocked during final abort observation", 
 test.each([
   "abort",
   "synchronous abort",
+  "abort then deadline",
+  "masked interrupt",
   "suppressed abort",
   "interrupt",
   "deadline",
@@ -252,10 +258,10 @@ test.each([
           },
           { once: true },
         );
-      const pending = yield* run(incoming, bindings).pipe(
-        Effect.ensuring(waiting.open),
-        Effect.forkChild,
-      );
+      const request = run(incoming, bindings);
+      const pending = yield* (
+        fault === "masked interrupt" ? Effect.uninterruptible(request) : request
+      ).pipe(Effect.ensuring(waiting.open), Effect.forkChild);
       yield* waiting.await;
       const ordinary =
         fault === "shared lookup"
@@ -265,13 +271,20 @@ test.each([
             ).pipe(Effect.forkChild)
           : undefined;
       if (ordinary) yield* TestClock.adjust("0 millis");
-      if (fault === "abort" || fault === "suppressed abort" || ordinary)
+      if (
+        fault === "abort" ||
+        fault === "suppressed abort" ||
+        fault === "abort then deadline" ||
+        ordinary
+      )
         caller.abort();
-      if (fault === "interrupt")
+      if (fault.endsWith("interrupt"))
         yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
       const immediate = !window.active();
       yield* TestClock.adjust(fault === "deadline" ? "10 seconds" : "0 millis");
       const early = cancellations;
+      if (fault === "abort then deadline")
+        yield* TestClock.adjust("10 seconds");
       const joined = pending.pollUnsafe() === undefined;
       // Exercise both possible completion orders before inspecting the result.
       if (ordinary) releaseKeys();
@@ -292,7 +305,7 @@ test.each([
       expect(pulls).toBe(0);
       expect(joined).toBe(true);
       expect(stillJoining).toBe(true);
-      if (fault === "interrupt")
+      if (fault.endsWith("interrupt"))
         expect(
           result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
         ).toBe(true);

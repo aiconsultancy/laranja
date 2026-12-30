@@ -52,6 +52,8 @@ interface OperatorRelay {
 }
 
 type Admission = Pick<RecoveryWindow, "close" | "active" | "observeAbort"> & {
+  // Check binding identity only. The window samples grant freshness itself
+  // and refuses nested delivery while this callback is running.
   readonly current: () => boolean;
 };
 
@@ -77,8 +79,9 @@ export interface CoordinatorRuntime {
     CoordinatorRuntimeError
   >;
   // The signed adapter owns interruption masking and late reply cleanup.
-  // The host must signal disconnect, supply bounded transports, and check
-  // live authority again synchronously when delivering a private reply.
+  // The host must signal disconnect, supply bounded transports and keep
+  // its interruption guard through handoff. Recheck live authority
+  // synchronously when delivering a private reply.
   readonly request: (
     scope: typeof Scope.Type,
     request: Request,

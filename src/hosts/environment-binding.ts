@@ -90,6 +90,9 @@ export function guardRecovery<E>(
         return success && !admitted ? unavailable() : undefined;
       };
     }),
+    // Pipeline admission already owns unread input even if a pending
+    // interrupt prevents this guard starting under the caller's mask.
+    Effect.interruptible,
     guardReadExit(close),
   );
 }

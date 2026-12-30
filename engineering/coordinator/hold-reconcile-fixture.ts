@@ -459,6 +459,7 @@ export const retainIncident = Effect.fnUntraced(function* (
         ...controls.rules,
         revoked: [dispatch.decision.approver],
       };
+      expect(revoked.window.active()).toBe(false);
       expect(revoked.active()).toBe(false);
       revocable.rules = controls.rules;
       // Reopen coordinator storage before the very first receipt readback.

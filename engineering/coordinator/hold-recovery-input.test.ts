@@ -605,67 +605,77 @@ test("a pending interruption under the caller mask still cancels unread signed i
     expect(cancelled).toBe(true);
   }).pipe(Effect.runPromise));
 
-test.each(["interrupt", "masked interrupt", "authority defect"])(
-  "the signed adapter closes on a final admission %s",
-  (fault) =>
-    Effect.gen(function* () {
-      const window = heldWindow(yield* Clock.Clock);
-      const input = new Request(url, { method: "POST", body: "{}" });
-      const signed = coordinatorRequest(
-        Effect.succeed(() =>
-          Promise.resolve(
-            new WorkerdResponse("{}", {
-              headers: {
-                "Content-Type": "application/json",
-                "Cache-Control": "no-store",
-              },
-            }),
-          ),
-        ),
-      );
-      let final = false;
-      let checked = false;
-      const task = yield* Effect.gen(function* () {
-        const adapter = yield* Effect.fiber;
-        const read = signed(scope, input, {
-          ...window,
-          observeAbort(source) {
-            const finish = window.observeAbort(source);
-            return (check) => {
-              final = true;
-              return finish(check);
-            };
-          },
-          current() {
-            if (final) {
-              checked = true;
-              if (fault === "authority defect")
-                throw new Error("private diagnostic");
-              adapter.interruptUnsafe();
-            }
-            return true;
-          },
-        });
-        return yield* fault === "masked interrupt"
-          ? Effect.uninterruptible(read)
-          : read;
-      }).pipe(Effect.forkChild);
-      const result = yield* Fiber.await(task);
-      expect(checked).toBe(true);
-      expect(input.signal.aborted).toBe(false);
-      if (fault === "authority defect")
-        expect(result._tag === "Failure" && Cause.squash(result.cause)).toEqual(
-          CoordinatorRuntimeError.make({
-            phase: "request",
-            cause: "Recovery transport unavailable",
+test.each([
+  "interrupt",
+  "masked interrupt",
+  "authority defect",
+  "release defect",
+])("the signed adapter closes on a final admission %s", (fault) =>
+  Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const input = new Request(url, { method: "POST", body: "{}" });
+    const signed = coordinatorRequest(
+      Effect.succeed(() =>
+        Promise.resolve(
+          new WorkerdResponse("{}", {
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            },
           }),
-        );
-      else
-        expect(
-          result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
-        ).toBe(true);
-      expect(window.active()).toBe(false);
-    }).pipe(Effect.runPromise),
+        ),
+      ),
+    );
+    let final = false;
+    let checked = false;
+    let sibling: Response | undefined;
+    const queued = Response.json(heldGateway);
+    const task = yield* Effect.gen(function* () {
+      const adapter = yield* Effect.fiber;
+      const read = signed(scope, input, {
+        ...window,
+        observeAbort(source) {
+          const finish = window.observeAbort(source);
+          return (check) => {
+            final = true;
+            if (fault === "release defect")
+              throw new Error("private diagnostic");
+            return finish(check);
+          };
+        },
+        current() {
+          if (final) {
+            checked = true;
+            if (fault === "authority defect")
+              throw new Error("private diagnostic");
+            adapter.interruptUnsafe();
+            if (window.active()) sibling = queued;
+          }
+          return true;
+        },
+      });
+      return yield* fault === "masked interrupt"
+        ? Effect.uninterruptible(read)
+        : read;
+    }).pipe(Effect.forkChild);
+    const result = yield* Fiber.await(task);
+    expect(final).toBe(true);
+    expect(checked).toBe(fault !== "release defect");
+    expect(sibling).toBeUndefined();
+    expect(input.signal.aborted).toBe(false);
+    if (fault.endsWith("defect"))
+      expect(result._tag === "Failure" && Cause.squash(result.cause)).toEqual(
+        CoordinatorRuntimeError.make({
+          phase: "request",
+          cause: "Recovery transport unavailable",
+        }),
+      );
+    else
+      expect(
+        result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
+      ).toBe(true);
+    expect(window.active()).toBe(false);
+  }).pipe(Effect.runPromise),
 );
 
 test.each([
