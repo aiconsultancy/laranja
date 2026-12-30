@@ -52,16 +52,18 @@ import {
   matchesTarget,
   legacySource,
   legacyKey,
-  sameStaging,
   sameInstruction,
   decodeSource,
 } from "./handover.ts";
 import {
-  executedStages,
+  stagingLabels,
   executionLimits,
   importIndexKey,
+  readSource,
+  importSourceKey,
+  ImportInventoryDigest,
+  inventoryDigest,
   matchesImports,
-  type Scan,
 } from "./import-custody.ts";
 import {
   hasJournal,
@@ -90,14 +92,13 @@ const exact = Schema.toEquivalence(Target);
 const samePointer = Schema.toEquivalence(State);
 const encodePointer = Schema.encodeEffect(Schema.fromJsonString(State));
 const key = "release";
-const backup = "migration:source";
 export const reservationKey = "migration:reservations";
 const reserved = reservationKey + ":";
 const hasReservations = (kv: InspectionStore) =>
   kv.get(reservationKey) !== undefined ||
   Array.from(kv.list({ prefix: reserved, limit: 1 })).length > 0;
 export const hasImport = (kv: InspectionStore) =>
-  kv.get(backup) !== undefined ||
+  kv.get(importSourceKey) !== undefined ||
   kv.get(importIndexKey) !== undefined ||
   kv.get(legacyKey) !== undefined ||
   hasReservations(kv);
@@ -106,8 +107,6 @@ export const canSeed = (kv: SyncKvStorage, bindings: TrustedBindings) =>
   Array.from(kv.list({ limit: 1 })).length === 0;
 const maxPilotPointerSize = 64 * 1024;
 const sameSource = Schema.toEquivalence(Source);
-const readSource = (kv: Pick<InspectionStore, "get">) =>
-  Option.getOrUndefined(decodeSource(kv.get(backup)));
 const marker = (source: typeof Source.Type) =>
   encodeFence(source.version, source.instruction.original).pipe(
     Effect.mapError(conflict),
@@ -235,7 +234,7 @@ export function switchJournal(
   // Only a closed gate can have a Restore order, attempts or confirmation.
   if (hasReopening(kv)) return;
   const result =
-    kv.get(backup) === undefined
+    kv.get(importSourceKey) === undefined
       ? directWriter(kv) && directTimeline(kv, scope, through)
       : importedTimeline(kv, scope, through);
   if (
@@ -278,55 +277,6 @@ export function afterPredecessor(
 
 export { matchesTarget } from "./handover.ts";
 
-function stagingLabels(
-  kv: InspectionStore,
-  scope: typeof Scope.Type,
-  source: typeof Source.Type,
-  phase: Scan,
-  now: number,
-  policy: PolicySnapshot,
-  proposed?: typeof HandoverApproval.Type,
-) {
-  if (source.target.scope !== scope) return;
-  const legacy = legacySource(kv);
-  if (legacy === undefined) return;
-  const history = executedStages(
-    kv,
-    scope,
-    source,
-    phase,
-    now,
-    policy,
-    proposed,
-  );
-  if (!history) return;
-  const { stages, executed } = history;
-  let preserve: typeof Source.Type | undefined;
-  if (proposed) {
-    const prior = readSource(kv);
-    if (!prior && (kv.get(backup) !== undefined || stages.length)) return;
-    if (
-      prior &&
-      stages.length &&
-      !stages.some((row) => sameStaging(row, prior))
-    )
-      return;
-    if (!stages.length) {
-      if (legacy) return;
-      preserve = prior;
-    }
-    stages.push(proposed.order);
-  }
-  const staging = matchesImport(
-    source,
-    stages,
-    source.target,
-    undefined,
-    legacy ?? preserve,
-  );
-  return staging && { labels: staging.labels, preserve, executed };
-}
-
 const operation = Target.fields.operation;
 type Operation = typeof operation.Type;
 export const FrozenImportDigest = Schema.String.check(
@@ -340,7 +290,11 @@ const Binding = Schema.Struct({
 const sameBinding = Schema.toEquivalence(Binding);
 const strict = { onExcessProperty: "error" } as const;
 const header = Schema.decodeUnknownOption(
-  Schema.Struct({ digest: FrozenImportDigest, binding: Binding }),
+  Schema.Struct({
+    digest: FrozenImportDigest,
+    binding: Binding,
+    inventory: ImportInventoryDigest,
+  }),
   strict,
 );
 const Boundary = Schema.Struct({
@@ -428,7 +382,11 @@ export function legacyImportSnapshot(
     )
   )
     return;
-  return { binding, labels: audit.staging.labels };
+  return {
+    binding,
+    labels: audit.staging.labels,
+    inventory: inventoryDigest(saved.imports),
+  };
 }
 
 export function importedOperations(
@@ -438,7 +396,7 @@ export function importedOperations(
   check?: { now: number; policy: PolicySnapshot },
 ) {
   if (hasReopening(kv)) return;
-  if (kv.get(backup) === undefined)
+  if (kv.get(importSourceKey) === undefined)
     return directWriter(kv) ? new Set<Operation>() : undefined;
   const binding = activeImport(kv, scope);
   if (!binding) return;
@@ -465,7 +423,11 @@ export function importedOperations(
   // stagings. Replay once, then require agreement for every live probe.
   const replay = check && switchJournal(kv, scope, check.now, check.policy);
   const labels = replay && "labels" in replay ? replay.labels : undefined;
-  if (check && !labels) return;
+  if (
+    check &&
+    (!labels || !replay || inventoryDigest(replay.imports) !== index.inventory)
+  )
+    return;
   return {
     has(label: Operation) {
       // Only a proved open interval is free. If a boundary disappears,
@@ -751,7 +713,7 @@ export const importStatus = Effect.fnUntraced(function* (
     instruction,
     target,
   );
-  const saved = kv.get(backup);
+  const saved = kv.get(importSourceKey);
   if (saved !== undefined) {
     const staged = decodeSource(saved);
     if (Option.isNone(staged) || !sameSource(source, staged.value))
@@ -806,12 +768,13 @@ export const migrate = Effect.fnUntraced(function* (
         session,
         approval,
       );
-      if (!history) return conflict();
+      if (!history?.index) return conflict();
+      const { preserve, index } = history;
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;
-        if (history.preserve) kv.put(legacyKey, history.preserve);
-        kv.put(importIndexKey, history.executed);
-        kv.put(backup, source);
+        if (preserve) kv.put(legacyKey, preserve);
+        kv.put(importIndexKey, index);
+        kv.put(importSourceKey, source);
         recordExecution(kv, approval);
         return true;
       });
@@ -851,7 +814,8 @@ export const migrate = Effect.fnUntraced(function* (
       if (!found.unchanged && !found.published) return conflict();
       const { validNow } = yield* recheck;
       yield* checkPilot(bindings.STORE, pilot);
-      if (!confirmReopening(storage, found.approval, validNow)) return deny();
+      if (!(yield* confirmReopening(storage, found.approval, validNow)))
+        return deny();
       return savedHandover(kv, instruction) ?? conflict();
     }
   }
@@ -971,7 +935,8 @@ export const migrate = Effect.fnUntraced(function* (
   const found = yield* findReopening(kv, pilot, after.pointer, expectedMarker);
   if (found) {
     if (!found.unchanged) return conflict();
-    if (!confirmReopening(storage, found.approval, validNow)) return deny();
+    if (!(yield* confirmReopening(storage, found.approval, validNow)))
+      return deny();
     return response;
   }
   if (!paused) return conflict();

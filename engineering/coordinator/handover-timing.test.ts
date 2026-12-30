@@ -9,6 +9,7 @@ import {
   decodeRecord,
   deliverAfterActivate,
   drill,
+  signedImports,
   execution,
   parties,
   pause,
@@ -140,7 +141,7 @@ test(
           };
           const signed = {
             ...patch,
-            "migration:executed-imports": [...executed, digest],
+            "migration:executed-imports": signedImports(...executed, digest),
             ["handover:approval:" + digest]:
               patch["handover:execution:" + digest],
           };
@@ -175,7 +176,11 @@ test(
           };
           return {
             ...rows,
-            "migration:executed-imports": [...executed, digest, repeated],
+            "migration:executed-imports": signedImports(
+              ...executed,
+              digest,
+              repeated,
+            ),
             ["handover:approval:" + digest]:
               rows["handover:execution:" + digest],
             ["handover:approval:" + repeated]:

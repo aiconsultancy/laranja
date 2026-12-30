@@ -109,9 +109,9 @@ function convert(
     staticOrigin,
   );
   if (!staged) return;
-  const { binding, labels: labelsToReserve } = staged;
+  const { binding, labels: labelsToReserve, inventory } = staged;
   const reservations: Record<string, unknown> = {
-    [reservationKey]: { digest, binding },
+    [reservationKey]: { digest, binding, inventory },
   };
   let previous: Operation | null = null;
   const labels: (Operation | null)[] = [...labelsToReserve].sort();

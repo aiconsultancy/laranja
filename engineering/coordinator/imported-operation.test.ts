@@ -16,6 +16,7 @@ import {
   restorePaused,
   decodeRecord,
   drill,
+  signedImports,
   execution,
   reopening,
   unsignedImport,
@@ -541,12 +542,12 @@ test(
           full["handover:execution:" + digest] = { ...staged, digest };
         }
         const digest = "f".repeat(64);
-        full["migration:executed-imports"] = imported;
+        full["migration:executed-imports"] = signedImports(...imported);
         const extra = "handover:execution:" + digest;
         const overflow = {
           [extra]: { ...staged, digest },
           ["handover:approval:" + digest]: { ...staged, digest },
-          "migration:executed-imports": [...imported, digest],
+          "migration:executed-imports": signedImports(...imported, digest),
         };
         const refuse = Effect.fnUntraced(function* (
           order: string,

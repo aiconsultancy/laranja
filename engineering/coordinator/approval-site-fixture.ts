@@ -183,6 +183,10 @@ export const unsignedImport = (storage: Snapshot["storage"], pin: string) => ({
   ["handover:execution:" + pin]: undefined,
   ["handover:approval:" + pin]: undefined,
 });
+export const signedImports = (...executed: string[]) => ({
+  legacy: null,
+  executed,
+});
 export const execution = ({ storage }: Snapshot, pin: string) =>
   storage["handover:execution:" + pin];
 export const reopening = ({ storage }: Snapshot) => {

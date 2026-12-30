@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { Option, Schema } from "effect";
 
 import { policyUse } from "./authority.ts";
@@ -15,15 +17,41 @@ import {
   type PolicySnapshot,
 } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
-import type { ImportSource as Source, InspectionStore } from "./handover.ts";
+import {
+  ImportSource as Source,
+  legacySource,
+  decodeSource,
+  sameStaging,
+  matchesImport,
+  type InspectionStore,
+} from "./handover.ts";
 
 const exact = Schema.toEquivalence(Target);
+export const importSourceKey = "migration:source";
+export const readSource = (kv: Pick<InspectionStore, "get">) =>
+  Option.getOrUndefined(decodeSource(kv.get(importSourceKey)));
 export const importIndexKey = "migration:executed-imports";
-const decode = Schema.decodeUnknownOption(
-  Schema.NonEmptyArray(OrderDigest).check(
+export const ImportIndex = Schema.Struct({
+  legacy: Schema.NullOr(Source),
+  executed: Schema.NonEmptyArray(OrderDigest).check(
     Schema.isMaxLength(receiptExecutionLimit),
   ),
-);
+});
+const decode = Schema.decodeUnknownOption(ImportIndex, {
+  onExcessProperty: "error",
+});
+const sameLegacy = Schema.toEquivalence(ImportIndex.fields.legacy);
+
+// Converted histories can exceed a single SQLite value. Both the frozen
+// export and the live replay enumerate fixed-width order digests by key.
+export const ImportInventoryDigest = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{64}$/),
+).pipe(Schema.brand("ImportInventoryDigest"));
+export function inventoryDigest(imports: readonly Decision[]) {
+  const digest = createHash("sha256").update("laranja.import-inventory.v1\0");
+  for (const { approval } of imports) digest.update(approval.digest);
+  return ImportInventoryDigest.make(digest.digest("hex"));
+}
 
 // The approval book includes unused orders. Keep an independent list of
 // executed Import digests so a missing execution cannot free its label.
@@ -34,8 +62,15 @@ export function matchesImports(
   const raw = kv.get(importIndexKey);
   if (raw === undefined) return imports.length === 0;
   const index = Option.getOrUndefined(decode(raw));
-  if (!index || index.length !== imports.length) return false;
-  const keys = new Set(index);
+  const legacy = legacySource(kv);
+  if (
+    !index ||
+    index.executed.length !== imports.length ||
+    legacy === undefined ||
+    !sameLegacy(index.legacy, legacy)
+  )
+    return false;
+  const keys = new Set(index.executed);
   return imports.every(({ approval }) => keys.has(approval.digest));
 }
 
@@ -46,8 +81,8 @@ export const executionLimits = {
   Activate: receiptExecutionLimit - 2,
   Active: receiptExecutionLimit,
 };
-export type Scan = keyof typeof executionLimits;
-export function executedStages(
+type Scan = keyof typeof executionLimits;
+function executedStages(
   kv: InspectionStore,
   scope: typeof Scope.Type,
   source: typeof Source.Type,
@@ -105,10 +140,67 @@ export function executedStages(
     )
   )
     return;
-  const executed = new Set(imports.map(({ approval }) => approval.digest));
-  if (proposed) executed.add(proposed.digest);
-  return {
-    stages: imports.map(({ approval }) => approval.order),
-    executed: [...executed],
-  };
+  return imports;
+}
+
+export function stagingLabels(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+  source: typeof Source.Type,
+  phase: Scan,
+  now: number,
+  policy: PolicySnapshot,
+  proposed?: typeof HandoverApproval.Type,
+) {
+  if (source.target.scope !== scope) return;
+  const legacy = legacySource(kv);
+  if (legacy === undefined) return;
+  const imports = executedStages(
+    kv,
+    scope,
+    source,
+    phase,
+    now,
+    policy,
+    proposed,
+  );
+  if (!imports) return;
+  const stages = imports.map(({ approval }) => approval.order);
+  let preserve: typeof Source.Type | undefined;
+  if (proposed) {
+    const prior = readSource(kv);
+    if (!prior && (kv.get(importSourceKey) !== undefined || stages.length))
+      return;
+    if (
+      prior &&
+      stages.length &&
+      !stages.some((row) => sameStaging(row, prior))
+    )
+      return;
+    if (!stages.length) {
+      if (legacy) return;
+      preserve = prior;
+    }
+    stages.push(proposed.order);
+  }
+  const staging = matchesImport(
+    source,
+    stages,
+    source.target,
+    undefined,
+    legacy ?? preserve,
+  );
+  if (!staging) return;
+  const index =
+    proposed &&
+    ImportIndex.make({
+      legacy: legacy ?? preserve ?? null,
+      executed: [
+        proposed.digest,
+        ...imports
+          .map(({ approval }) => approval.digest)
+          .filter((digest) => digest !== proposed.digest),
+      ],
+    });
+  return { labels: staging.labels, preserve, index };
 }

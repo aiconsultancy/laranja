@@ -11,6 +11,7 @@ import {
   unsignedImport,
   decodeRecord,
   drill,
+  signedImports,
   execution,
   inspect,
   parties,
@@ -21,6 +22,11 @@ import { Target } from "./delivery.ts";
 import { advance, matchesDesired, pointerKey } from "./desired.ts";
 import { OrderDigest } from "./handover-order.ts";
 import type { InspectionStore } from "./handover.ts";
+import {
+  ImportIndex,
+  ImportInventoryDigest,
+  inventoryDigest,
+} from "./import-custody.ts";
 import {
   FrozenPolicy,
   frozenStore,
@@ -46,6 +52,20 @@ export type FrozenImportContract = Has<
   "FrozenImportDigest",
   Parameters<typeof upgradeLegacyImport>[2]
 >;
+
+export type InventoryContract = Has<
+  "ImportInventoryDigest",
+  ReturnType<typeof inventoryDigest>
+>;
+test("the conversion binds a separate inventory of ordered Import digests", () => {
+  const pin = inventoryDigest([]);
+  const expected = hash("laranja.import-inventory.v1\0");
+  expect(Schema.encodeOption(ImportInventoryDigest)(pin)).toEqual(
+    Option.some(expected),
+  );
+  expect(Schema.is(ImportInventoryDigest)(expected.toUpperCase())).toBe(false);
+  expect(Schema.is(ImportInventoryDigest)(expected.slice(1))).toBe(false);
+});
 
 test("the frozen export pin is an exact lowercase SHA-256", () => {
   const valid = hash("snapshot");
@@ -287,8 +307,8 @@ const archive = Effect.fnUntraced(function* (
   }
   if (distinct) {
     // The signed transfer retained two Imports, Pause and Activate.
-    const digests = yield* Schema.decodeUnknownEffect(
-      Schema.Array(OrderDigest),
+    const { executed: digests } = yield* Schema.decodeUnknownEffect(
+      ImportIndex,
     )(snapshot.storage["migration:executed-imports"]);
     for (const count of [64, 65]) {
       const rows = { ...snapshot.storage };
@@ -300,7 +320,8 @@ const archive = Effect.fnUntraced(function* (
         rows[key] = history[key];
         rows[key.replace("execution", "approval")] = history[key];
       }
-      if (count === 64) rows["migration:executed-imports"] = indexed;
+      if (count === 64)
+        rows["migration:executed-imports"] = signedImports(...indexed);
       else delete rows["migration:executed-imports"];
       const text = yield* encode(rows);
       const digest = FrozenImportDigest.make(hash(text));
@@ -428,6 +449,36 @@ test.each(["Request", "Approve", "view"])(
         );
         if (action === "Approve") expect((yield* request).status).toBe(200);
         const intact = (yield* site.snapshot).storage;
+        if (action === "Request") {
+          // The remaining orders still reserve the same label. The lost
+          // execution must nevertheless prevent a new admission.
+          const lost = { ...intact };
+          delete lost["handover:execution:" + first];
+          yield* site.loadSnapshot(lost);
+          yield* host.restart;
+          const before = yield* site.snapshot;
+          expect(before.storage["handover:approval:" + first]).toBeDefined();
+          expect((yield* request).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+          const header = yield* Schema.decodeUnknownEffect(Schema.JsonObject)(
+            intact[reservationKey],
+          );
+          for (const inventory of [undefined, hash("other")]) {
+            yield* site.loadSnapshot({
+              ...intact,
+              [reservationKey]: { ...header, inventory },
+            });
+            expect((yield* request).status).toBe(409);
+          }
+          const digest = "f".repeat(64);
+          const step = { ...earlier, digest };
+          yield* site.loadSnapshot({
+            ...lost,
+            ["handover:execution:" + digest]: step,
+            ["handover:approval:" + digest]: step,
+          });
+          expect((yield* request).status).toBe(409);
+        }
         yield* site.loadSnapshot({
           ...intact,
           ["handover:approval:" + first]: undefined,

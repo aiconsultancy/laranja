@@ -213,23 +213,27 @@ export const confirmReopening = (
   approval: Approval,
   validNow: () => boolean,
 ) =>
-  storage.transactionSync(() => {
-    const { kv } = storage;
-    if (kv.get(confirmedKey) !== undefined) return validNow();
-    const records = retainedReopenings(kv);
-    const index = records?.findIndex((row) => sameDecision(row, approval));
-    const history = kv.get(attemptsKey);
-    if (index === undefined || index < 0 || !Schema.is(Attempts)(history))
-      return false;
-    const close = readClose(kv);
-    if (close === null) return false;
-    const saved = confirmation(approval, history, index, !close?.fence);
-    if (!validNow()) return false;
-    kv.put(confirmedKey, saved);
-    if (close?.fence)
-      recordClose(kv, close.digest, close.fence, history.approvals.length);
-    kv.delete(attemptsKey);
-    return true;
+  Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        const { kv } = storage;
+        if (kv.get(confirmedKey) !== undefined) return validNow();
+        const records = retainedReopenings(kv);
+        const index = records?.findIndex((row) => sameDecision(row, approval));
+        const history = kv.get(attemptsKey);
+        if (index === undefined || index < 0 || !Schema.is(Attempts)(history))
+          return false;
+        const close = readClose(kv);
+        if (close === null) return false;
+        const saved = confirmation(approval, history, index, !close?.fence);
+        if (!validNow()) return false;
+        kv.put(confirmedKey, saved);
+        if (close?.fence)
+          recordClose(kv, close.digest, close.fence, history.approvals.length);
+        kv.delete(attemptsKey);
+        return true;
+      }),
+    catch: () => deny(503),
   });
 
 export const reopenPilot = Effect.fnUntraced(function* (
@@ -302,6 +306,6 @@ export const reopenPilot = Effect.fnUntraced(function* (
   });
   // An earlier attempt may have won. Repeating the order reads its stamp.
   if (!saved) return yield* Effect.fail(conflict());
-  if (!confirmReopening(storage, approval, validNow))
+  if (!(yield* confirmReopening(storage, approval, validNow)))
     return yield* Effect.fail(deny());
 });

@@ -138,9 +138,9 @@ test.each(["lose-reopening", "late-reopening"])(
           },
           transactionSync: <T>(run: () => T) => run(),
         };
-        expect(confirmReopening(model, winner, () => false)).toBe(false);
+        expect(yield* confirmReopening(model, winner, () => false)).toBe(false);
         expect(rows.get(reopeningAttemptsKey)).toEqual(history);
-        expect(confirmReopening(model, winner, () => true)).toBe(true);
+        expect(yield* confirmReopening(model, winner, () => true)).toBe(true);
         expect(rows.has(reopeningAttemptsKey)).toBe(false);
         const saved = rows.get(reopeningKey);
         const index = winnerPin === first ? 0 : 1;
@@ -152,8 +152,15 @@ test.each(["lose-reopening", "late-reopening"])(
         rows.delete(reopeningKey);
         rows.set(reopeningAttemptsKey, history);
         const writes: string[] = [];
-        yield* reopenPilot(
-          model,
+        const reopening = reopenPilot(
+          {
+            ...model,
+            transactionSync: (run) => {
+              if (fault === "late-reopening" && writes.length)
+                throw new Error("SQLite unavailable after R2");
+              return run();
+            },
+          },
           {
             put(_key, _text, options) {
               writes.push(options.customMetadata.approval);
@@ -164,6 +171,14 @@ test.each(["lose-reopening", "late-reopening"])(
           site.first,
           { approval: winner, validNow: () => true },
         );
+        if (fault === "late-reopening") {
+          const unavailable = yield* Effect.flip(reopening);
+          expect(unavailable).toMatchObject({ status: 503 });
+          expect(rows.has(reopeningKey)).toBe(false);
+          expect(rows.get(reopeningAttemptsKey)).toEqual(history);
+          // Retrying confirmation after the stamped R2 write never writes R2 twice.
+          expect(yield* confirmReopening(model, winner, () => true)).toBe(true);
+        } else yield* reopening;
         expect(writes).toEqual([winner.digest + ":" + winner.approvedAt]);
         expect(rows.get(reopeningKey)).toEqual(saved);
         yield* site.pinReceipt(restorePaused);

@@ -587,7 +587,11 @@ Checking a full confirmation for each possible winner takes quadratic
 work as the number of attempts grows. Before hosting, verify the host
 persists SQLite attempts before sending R2 writes and pending deliveries
 before sending provider switches. Test a crash during each external call.
-These offline restarts happen between calls.
+These offline restarts happen between calls. If the confirmation
+transaction fails after R2 reopens, the signed host returns 503. Keep
+writes paused, inspect the stamp and retained attempts, and retry the
+exact order under the same controls. A matching stamp lets the retry
+confirm without a second R2 write.
 
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
@@ -643,9 +647,12 @@ label. While the acknowledgement still names the imported generation, it
 must agree with the source.
 
 Each new signed staging transaction saves the distinct executed Import order
-digests under `migration:executed-imports` alongside the source and execution.
-Renewing the same order consumes one entry. Back up this key and verify the
-exact membership against the signed executions and independent records.
+digests under `executed` in `migration:executed-imports`. Its `legacy`
+field retains an independent copy of the exact superseded unsigned
+source or explicit `null` when none exists. The index, sources and
+execution commit together. Renewing the same order consumes one entry.
+Back up this key and compare it with the signed executions and independent
+records.
 A missing or inconsistent index on a signed history blocks restaging, a new
 Pause, Activate and new Request, Rollback, Approve and Start admissions.
 A landed Pause can still finish, and Restore keeps its independent checks.
@@ -654,9 +661,12 @@ with a readable signed history gives a partial 409 receipt marked
 `importExecution: "unverified"`. Older receipts without this key can
 still attest the retained decisions. They cannot establish completeness.
 
-**Before installing on a signed history that predates this index**, stop
-and preserve the complete snapshot. The running writer never fills in a
-missing index from local rows. Arrange a separately reviewed adoption or
+**Do not install on a signed history that predates this index**, including
+an earlier rehearsal with a bare digest array. Preserve the complete
+snapshot. A successful receipt alone cannot establish compatibility.
+An installation without a usable index may lose Rollback after a failed
+observation when Restore is also unavailable. The running writer never
+fills in a missing index from local rows. Arrange a separately reviewed adoption or
 keep a compatible writer under exclusive custody. Losing both this key
 and the entire execution history can resemble a pre-approval source.
 Never infer such a source from uncertain custody. The separately pinned
@@ -891,8 +901,17 @@ frozen evidence before proceeding.
    Never restore an earlier snapshot over subsequent commands.
 
 This relies on trustworthy, immutable coordinator records. The header binds
-the pin, epoch and scoped sources. Each occupied label and a final terminator
-record the preceding occupied label. One sorted successor lookup proves a
+the pin, epoch and scoped sources. Its `inventory` field also commits to
+every executed Import order digest in key order. The live admission or
+offer compares the digest of its full replay before probing any label.
+Losing an execution blocks admission even if another order used the
+same label. The frozen lookup without a live policy is only for an
+independently verified copy. Earlier rehearsal headers without this
+field require a new conversion from the independently pinned original
+export under the same freeze. Never derive the field from a suspect copy.
+
+Each occupied label and a final terminator record the preceding occupied
+label. One sorted successor lookup proves a
 name lies inside an open interval or is already taken. A missing boundary
 cannot widen the adjacent interval. Each live lookup must also agree with
 the labels replayed from the retained stagings. A damaged lookup or a

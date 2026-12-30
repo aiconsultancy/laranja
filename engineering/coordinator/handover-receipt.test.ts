@@ -10,6 +10,7 @@ import {
   covered,
   decodeRecord,
   drill,
+  signedImports,
   execution,
   pause,
   requester,
@@ -630,7 +631,7 @@ test(
             order: { ...staged.order, target, instruction },
           };
           return {
-            "migration:executed-imports": [imported, displaced],
+            "migration:executed-imports": signedImports(imported, displaced),
             ["handover:execution:" + displaced]: step,
             ["handover:approval:" + displaced]: step,
           };
