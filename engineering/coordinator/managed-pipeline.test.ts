@@ -502,6 +502,8 @@ test("the earlier timeout needs an independent disclosure grant through delivery
     );
     db.exec("PRAGMA query_only=ON");
     let visible = false;
+    let attemptVisible = true;
+    let withdrawAtDelivery = false;
     const selectedHost: Host = {
       ...host,
       reader(who) {
@@ -509,11 +511,17 @@ test("the earlier timeout needs an independent disclosure grant through delivery
         return {
           ...source,
           verifiedTimeout,
-          canDiscloseAttempt: (_, entry) => entry.run.id === run.id,
+          canDiscloseAttempt: (_, entry) =>
+            attemptVisible && entry.run.id === run.id,
           eligible: (_, entry) =>
             entry.action === "wait" && entry.run.id === run.id,
-          canDiscloseTimeout: (_: unknown, receipt: typeof ManagedRetry.Type) =>
-            visible && receipt.run.id === first.run.id,
+          canDiscloseTimeout: (
+            _: unknown,
+            receipt: typeof ManagedRetry.Type,
+          ) => {
+            if (withdrawAtDelivery) attemptVisible = false;
+            return visible && receipt.run.id === first.run.id;
+          },
           confirmedHistory: (_setup, _key, history) =>
             history.previous?.id === first.run.id && history.run?.id === run.id,
         };
@@ -553,6 +561,18 @@ test("the earlier timeout needs an independent disclosure grant through delivery
       expect(text).toContain(first.run.id);
       expect(text).toContain(run.id);
       expect(text).not.toContain("user:private");
+      const delivery = request(reader, address);
+      const detach = delivery.signal.removeEventListener.bind(delivery.signal);
+      delivery.signal.removeEventListener = (...args) => {
+        detach(...args);
+        if (args[0] === "abort") withdrawAtDelivery = true;
+      };
+      expect(
+        (yield* Effect.flip(readPipeline(db, selectedHost, delivery))).phase,
+      ).toBe("grant");
+      expect(attemptVisible).toBe(false);
+      withdrawAtDelivery = false;
+      attemptVisible = true;
       const input = request(reader, address);
       const signal = input.signal;
       const remove = signal.removeEventListener.bind(signal);

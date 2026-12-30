@@ -789,12 +789,24 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     }) === true;
   let attempt: Check | undefined;
   let timeout: typeof ManagedRetry.Type | undefined;
-  const origin = () =>
-    host.authorizedHistory(setup, key) === true &&
-    (!timeout ||
-      !host.canDiscloseTimeout ||
-      (host.canDiscloseTimeout(setup, timeout) === true &&
-        host.authorizedHistory(setup, key) === true));
+  // Grant callbacks only. The operator holds one policy snapshot through
+  // each synchronous sample, including the final key and session checks.
+  const origin = () => {
+    if (host.authorizedHistory(setup, key) !== true) return false;
+    if (!attempt) return true;
+    if (
+      timeout &&
+      host.canDiscloseTimeout &&
+      host.canDiscloseTimeout(setup, timeout) !== true
+    )
+      return false;
+    if (
+      host.canDiscloseAttempt &&
+      host.canDiscloseAttempt(setup, attempt) !== true
+    )
+      return false;
+    return host.authorizedHistory(setup, key) === true;
+  };
   const sample = <A>(query: () => A) =>
     Effect.interruptible(
       Effect.try({
@@ -808,13 +820,6 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     if (!(yield* sample(origin))) return false;
     const entry = attempt;
     if (!entry) return true;
-    if (host.canDiscloseAttempt) {
-      if (
-        !(yield* sample(() => host.canDiscloseAttempt?.(setup, entry) === true))
-      )
-        return false;
-      if (!(yield* sample(origin))) return false;
-    }
     if (!(yield* sample(() => host.eligible(setup, entry) === true)))
       return false;
     return yield* sample(origin);
