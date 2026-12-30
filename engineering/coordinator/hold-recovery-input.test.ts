@@ -908,73 +908,79 @@ test.each([
   },
 );
 
-// Sample both the first adapter turn and a late turn during bracket
-// exit on the pinned runtime. Require a live window before interruption.
-test.each(
-  [true, false].flatMap((masked) =>
-    [0, 24].map((offset) => ({ masked, offset })),
-  ),
-)(
-  "a queued sibling sees direct cancellation before signed handoff (%j)",
-  ({ masked, offset }) =>
+// Sweep every adapter turn after dispatch through bracket cleanup. The
+// first uninterrupted run must reach the finisher with a successful reply.
+test.each([true, false])(
+  "a queued sibling sees direct cancellation before signed handoff (masked %s)",
+  (masked) =>
     Effect.gen(function* () {
-      const window = heldWindow(yield* Clock.Clock);
-      const input = new Request(url, { method: "POST", body: "{}" });
-      let sent = false;
-      let steps = 0;
-      let prior = false;
-      let interrupted = false;
-      let finishing = false;
-      let eligible = false;
-      const signed = coordinatorRequest(
-        Effect.succeed(() => {
-          sent = true;
-          return Promise.resolve(
-            new WorkerdResponse("{}", {
-              headers: {
-                "Content-Type": "application/json",
-                "Cache-Control": "no-store",
-              },
-            }),
-          );
-        }),
-      );
-      const task = yield* Effect.gen(function* () {
-        const reader = yield* Effect.fiber;
-        const scheduler = new Scheduler.MixedScheduler();
-        scheduler.shouldYield = (running) => {
-          if (running !== reader || !sent || finishing || interrupted)
-            return false;
-          if (steps++ < offset) return false;
-          prior = window.active();
-          interrupted = true;
-          reader.interruptUnsafe();
-          eligible = window.active();
-          return true;
-        };
-        const read = signed(scope, input, {
-          ...window,
-          current: () => true,
-          observeAbort(source) {
-            const finish = window.observeAbort(source);
-            return (check) => {
-              finishing = true;
-              return finish(check);
-            };
-          },
-        });
-        return yield* (masked ? Effect.uninterruptible(read) : read).pipe(
-          Effect.provideService(Scheduler.Scheduler, scheduler),
+      for (let offset = 0; offset < 100; offset++) {
+        const window = heldWindow(yield* Clock.Clock);
+        const input = new Request(url, { method: "POST", body: "{}" });
+        let sent = false;
+        let steps = 0;
+        let prior = false;
+        let interrupted = false;
+        let finishing = false;
+        let eligible = false;
+        const signed = coordinatorRequest(
+          Effect.succeed(() => {
+            sent = true;
+            return Promise.resolve(
+              new WorkerdResponse("{}", {
+                headers: {
+                  "Content-Type": "application/json",
+                  "Cache-Control": "no-store",
+                },
+              }),
+            );
+          }),
         );
-      }).pipe(Effect.forkChild);
-      const outcome = yield* Fiber.await(task);
-      expect(interrupted).toBe(true);
-      expect(prior).toBe(true);
-      expect(input.signal.aborted).toBe(false);
-      expect(eligible).toBe(false);
-      expect(
-        outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
-      ).toBe(true);
-      expect(window.active()).toBe(false);
+        const task = yield* Effect.gen(function* () {
+          const reader = yield* Effect.fiber;
+          const scheduler = new Scheduler.MixedScheduler();
+          scheduler.shouldYield = (running) => {
+            if (running !== reader || !sent || finishing || interrupted)
+              return false;
+            if (steps++ < offset) return false;
+            prior = window.active();
+            interrupted = true;
+            reader.interruptUnsafe();
+            eligible = window.active();
+            return true;
+          };
+          const read = signed(scope, input, {
+            ...window,
+            current: () => true,
+            observeAbort(source) {
+              const finish = window.observeAbort(source);
+              return (check) => {
+                finishing = true;
+                return finish(check);
+              };
+            },
+          });
+          return yield* (masked ? Effect.uninterruptible(read) : read).pipe(
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+          );
+        }).pipe(Effect.forkChild);
+        const outcome = yield* Fiber.await(task);
+        if (!interrupted) {
+          expect(offset).toBeGreaterThan(0);
+          expect(steps).toBe(offset);
+          expect(finishing).toBe(true);
+          expect(outcome._tag === "Success" && outcome.value.status).toBe(200);
+          expect(window.active()).toBe(true);
+          return;
+        }
+        expect(prior).toBe(true);
+        expect(input.signal.aborted).toBe(false);
+        expect(eligible).toBe(false);
+        expect(
+          outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
+        ).toBe(true);
+        expect(window.active()).toBe(false);
+      }
+      throw new Error("signed handoff exceeded the scheduler sweep");
     }).pipe(Effect.runPromise),
 );

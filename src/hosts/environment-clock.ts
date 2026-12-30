@@ -1,4 +1,12 @@
-import { Cause, type Clock, Effect, Scheduler, Schema, Scope } from "effect";
+import {
+  Cause,
+  type Clock,
+  type Fiber,
+  Effect,
+  Scheduler,
+  Schema,
+  Scope,
+} from "effect";
 
 import { Timestamp } from "./diagnostic-time.ts";
 
@@ -80,10 +88,35 @@ export function operatorWindow(
 export const recoveryWindowMs = 30_000;
 
 type Pending = { readonly start: bigint };
+export function readerCancellation(
+  source: AbortSignal,
+  reader: Fiber.Fiber<unknown, unknown>,
+) {
+  // Pinned Effect 4.2.1 records interruption synchronously, even while
+  // masked. Fiber.pollUnsafe and exit observers see only completion.
+  // Missing or changed runtime state must withhold every shared reply.
+  return {
+    get aborted() {
+      const cause = Object.getOwnPropertyDescriptor(
+        reader,
+        "_interruptedCause",
+      );
+      return (
+        source.aborted ||
+        !cause ||
+        !Object.hasOwn(cause, "value") ||
+        cause.value !== undefined
+      );
+    },
+  };
+}
+
 // A request can own an additional synchronous admission check. Acquire it
 // with the deadline and decide before removing it. An undefined result
 // preserves the exit. A returned error refuses delivery.
-type DeadlineCheck<E> = () => (success: boolean) => E | undefined;
+type DeadlineCheck<E> = (
+  reader: Fiber.Fiber<unknown, unknown>,
+) => (success: boolean) => E | undefined;
 const onTime = ({ start }: Pending, tick: bigint) =>
   tick >= start && tick - start < 10_000_000_000n;
 
@@ -212,11 +245,13 @@ export function refuseOperator(host: {
 // and environment-recovery-authorization. Deferred interruption must
 // close the window before the scheduler can yield again.
 function finalAdmission<E>(close: () => void, decide: () => E | undefined) {
-  return Effect.suspend(() => {
-    const failure = decide();
-    return failure === undefined ? Effect.void : Effect.fail(failure);
-  }).pipe(
+  // Process cancellation even if it made the synchronous verdict refuse.
+  // Preserve the interrupt alone instead of adding a service failure.
+  return Effect.sync(decide).pipe(
     Effect.tap(Effect.interruptible(Effect.void)),
+    Effect.flatMap((failure) =>
+      failure === undefined ? Effect.void : Effect.fail(failure),
+    ),
     Effect.onError(() => Effect.sync(close)),
     Effect.provideService(Scheduler.PreventSchedulerYield, true),
   );
@@ -309,13 +344,13 @@ const operatorTimeout =
   ) =>
   <A, E, R>(work: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
-      Effect.suspend(() => {
+      Effect.withFiber((reader) => {
         const reading = sample();
         if (!reading) {
           refuse();
           return Effect.fail(new Cause.TimeoutError());
         }
-        const stage = { start: reading.before, finish: begin?.() };
+        const stage = { start: reading.before, finish: begin?.(reader) };
         pending.add(stage);
         return Effect.succeed(stage);
       }),

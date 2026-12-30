@@ -29,6 +29,7 @@ import {
 } from "../../src/hosts/environment-binding.ts";
 import {
   operatorGuard,
+  readerCancellation,
   type RecoveryWindow,
 } from "../../src/hosts/environment-clock.ts";
 import {
@@ -194,23 +195,7 @@ function watchStatus(
   const local = new AbortController();
   const signal = AbortSignal.any([source, local.signal]);
   const close = () => window?.close();
-  // Pinned Effect 4.2.1 records interruption synchronously, even while
-  // masked. Fiber.pollUnsafe and exit observers see only completion.
-  // Missing or changed runtime state must withhold every shared reply.
-  const finish = window?.observeAbort({
-    get aborted() {
-      const cause = Object.getOwnPropertyDescriptor(
-        reader,
-        "_interruptedCause",
-      );
-      return (
-        source.aborted ||
-        !cause ||
-        !("value" in cause) ||
-        cause.value !== undefined
-      );
-    },
-  });
+  const finish = window?.observeAbort(readerCancellation(source, reader));
   signal.addEventListener("abort", close, { once: true });
   if (source.aborted || signal.aborted) close();
   const active = () => !source.aborted && !signal.aborted;
@@ -280,12 +265,13 @@ const statusRequest = Effect.fnUntraced(function* (
     }).pipe(Effect.mapError(refusal));
     return yield* recoveryResponse(response, guard, signal);
   });
-  const reader = yield* Effect.fiber;
   return yield* Effect.acquireUseRelease(
-    Effect.try({
-      try: () => watchStatus(request, reader, window),
-      catch: deniedInput,
-    }).pipe(Effect.onError(abandon)),
+    Effect.withFiber((reader) =>
+      Effect.try({
+        try: () => watchStatus(request, reader, window),
+        catch: deniedInput,
+      }),
+    ).pipe(Effect.onError(abandon)),
     // Signal the transport on fiber interruption, but retain late headers
     // under the mask until recoveryResponse owns the reply and its cleanup.
     (watch) =>
