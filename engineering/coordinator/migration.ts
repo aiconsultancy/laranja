@@ -20,6 +20,7 @@ import {
   decisionWindow,
   executedBy,
   executionWindows,
+  hasApprovals,
   hasExecutions,
   receiptExecutionLimit,
   sameDecision,
@@ -59,6 +60,8 @@ import {
 import {
   stagingLabels,
   executionLimits,
+  currentStaging,
+  stagingKey,
   importIndexKey,
   readSource,
   importSourceKey,
@@ -100,6 +103,7 @@ const hasReservations = (kv: InspectionStore) =>
   kv.get(reservationKey) !== undefined ||
   Array.from(kv.list({ prefix: reserved, limit: 1 })).length > 0;
 export const hasImport = (kv: InspectionStore) =>
+  kv.get(stagingKey) !== undefined ||
   kv.get(importSourceKey) !== undefined ||
   kv.get(importIndexKey) !== undefined ||
   kv.get(legacyKey) !== undefined ||
@@ -729,6 +733,8 @@ export const importStatus = Effect.fnUntraced(function* (
   if (saved === undefined || !order.approval) {
     if (
       hasExecutions(kv) ||
+      (!order.approval && hasApprovals(kv)) ||
+      kv.get(stagingKey) !== undefined ||
       kv.get(importIndexKey) !== undefined ||
       kv.get(legacyKey) !== undefined
     )
@@ -743,6 +749,7 @@ export const importStatus = Effect.fnUntraced(function* (
     if (
       !history ||
       history.transitions.size ||
+      !currentStaging(kv, inspectionDigest, source) ||
       !matchesImports(kv, history.imports, inspectionDigest) ||
       !history.imports.some(
         ({ approval }) =>
@@ -806,6 +813,7 @@ export const migrate = Effect.fnUntraced(function* (
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;
         if (preserve) kv.put(legacyKey, preserve);
+        kv.put(stagingKey, { digest, version: source.version });
         kv.put(importIndexKey, index);
         kv.put(importSourceKey, source);
         recordExecution(kv, approval);

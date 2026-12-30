@@ -1118,12 +1118,17 @@ version and requires fresh approval for any subsequent command.
 
 For a signed order both paths require matching execution and approval
 history and the current staging digest at the front of the Import index.
+Each new staging records its digest and R2 version together at
+`migration:current-import` in the same transaction. Both must match.
+This extra record grants no authority. A missing record leaves signed
+presence inconclusive, including after a no-op that stored no new staging.
+Keep the original order type with the result.
 An earlier order cannot establish presence after a new staging, even if the
 pilot bytes are identical. A signed installation without the index gives an
 inconclusive result. Preserve its evidence for independent reconciliation. Different orders with identical
 content cannot substitute for one another. Orders from before signed
 approvals can only establish the presence or absence of a matching source
-comparison. They cannot establish which request stored it. An index that disagrees with
+comparison. Any surviving signed approval blocks that legacy check. They cannot establish which request stored it. An index that disagrees with
 the saved executions leaves the check inconclusive.
 
 A `200` with `{"staged":true}` confirms the exact Import comparison is in the

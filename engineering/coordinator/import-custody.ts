@@ -30,6 +30,28 @@ const exact = Schema.toEquivalence(Target);
 export const importSourceKey = "migration:source";
 export const readSource = (kv: Pick<InspectionStore, "get">) =>
   Option.getOrUndefined(decodeSource(kv.get(importSourceKey)));
+// Supplemental readback evidence only. Keep the existing source and
+// index shapes readable by older coordinators during rollback.
+export const stagingKey = "migration:current-import";
+const CurrentImport = Schema.Struct({
+  digest: OrderDigest,
+  version: Source.fields.version,
+});
+const decodeCurrent = Schema.decodeUnknownOption(CurrentImport, {
+  onExcessProperty: "error",
+});
+export function currentStaging(
+  kv: InspectionStore,
+  digest: typeof OrderDigest.Type,
+  source: typeof Source.Type,
+) {
+  const stored = decodeCurrent(kv.get(stagingKey));
+  return (
+    Option.isSome(stored) &&
+    stored.value.digest === digest &&
+    stored.value.version === source.version
+  );
+}
 export const importIndexKey = "migration:executed-imports";
 export const ImportIndex = Schema.Struct({
   legacy: Schema.NullOr(Source),

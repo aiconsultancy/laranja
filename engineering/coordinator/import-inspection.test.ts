@@ -98,7 +98,14 @@ test(
         expect(yield* site.stage(site.importOrder, null)).toBe(pin);
         yield* install(window);
         const signedState = yield* site.snapshot;
-        yield* site.loadSnapshot(unsignedImport(signedState.storage, signed));
+        const legacy = unsignedImport(signedState.storage, signed);
+        const approvedKey = "handover:approval:" + signed;
+        yield* site.loadSnapshot({
+          ...legacy,
+          [approvedKey]: signedState.storage[approvedKey],
+        });
+        expect((yield* read).status).toBe(409);
+        yield* site.loadSnapshot(legacy);
         yield* expectStaged(yield* read, true);
         yield* site.loadSnapshot(signedState.storage);
         expect(yield* site.stage(site.importOrder)).toBe(signed);
@@ -106,6 +113,11 @@ test(
         const saved = yield* site.snapshot;
         for (const storage of [
           unsignedImport(saved.storage, signed),
+          { ...saved.storage, "migration:current-import": undefined },
+          {
+            ...saved.storage,
+            "migration:current-import": { digest: signed, version: "earlier" },
+          },
           { ...saved.storage, ["handover:approval:" + signed]: undefined },
           {
             ...saved.storage,
@@ -160,9 +172,19 @@ test(
         yield* expectStaged(yield* site.readImport(human, otherSigned), true);
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         expect((yield* site.readImport(human, signed)).status).toBe(409);
+        const latest = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...latest,
+          "migration:executed-imports": {
+            legacy: null,
+            executed: [signed, otherSigned],
+          },
+        });
+        expect((yield* site.readImport(human, signed)).status).toBe(409);
         yield* install(signedWindow);
         expect((yield* inspect(service)).status).toBe(503);
         yield* site.configure(site.staffed);
+        yield* site.loadSnapshot(latest);
         const paused = yield* site.run(pause, site.paused);
         yield* site.pinReceipt(pause);
         expect((yield* site.readReceipt(human, paused)).status).toBe(200);

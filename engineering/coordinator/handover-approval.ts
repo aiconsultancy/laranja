@@ -89,8 +89,11 @@ const canonical = (text: string) =>
     Effect.mapError(conflict),
   );
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
+const approvalPrefix = "handover:approval:";
+export const hasApprovals = (kv: InspectionStore) =>
+  Array.from(kv.list({ prefix: approvalPrefix, limit: 1 })).length > 0;
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
-  "handover:approval:" + digest;
+  approvalPrefix + digest;
 const executionPrefix = "handover:execution:";
 const executionKey = (digest: typeof OrderDigest.Type) =>
   executionPrefix + digest;
