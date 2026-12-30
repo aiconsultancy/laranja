@@ -113,6 +113,8 @@ function separate(
     !origins.has(api.apiOrigin) &&
     new Set(ids.map((id) => id.toLowerCase())).size === ids.length &&
     api.controlDigest !== trial.operations.write.bodyDigest &&
+    api.controlDigest !== String(retired.dataDigest) &&
+    api.controlDigest !== String(sibling.dataDigest) &&
     api.audience !== context.audience &&
     api.audience !== siblingAudience &&
     ![context.sessionRef, context.assertionRef, context.controlRef].includes(

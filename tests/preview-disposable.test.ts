@@ -104,6 +104,18 @@ test("compare both authenticated preview sources with an independently pinned di
     for (const patch of [
       { disposable: false },
       { controlDigest: operations.write.bodyDigest },
+      { controlDigest: registration.trial.retired.dataDigest },
+      { controlDigest: registration.trial.sibling.dataDigest },
+      { backend: context.account },
+      { backend: context.worker },
+      { backend: registration.trial.retired.previewId },
+      { storeId: registration.trial.sibling.previewId },
+      { controlRef: context.assertionRef },
+      { audience: context.audience },
+      { apiOrigin: registration.siblingApi },
+      { apiOrigin: registration.trial.sibling.origin },
+      { apiOrigin: context.client.issuer },
+      ...registration.trial.routes.map(({ origin }) => ({ apiOrigin: origin })),
       { backend: registration.trial.sibling.backend.toUpperCase() },
       { storeId: registration.trial.retired.backend },
       { storeId: destination.backend },
@@ -151,7 +163,11 @@ test("compare both authenticated preview sources with an independently pinned di
         )).reason,
       ).toBe("isolation");
     }
-    for (const wrong of [operations.write, { ...target, path: "/other" }]) {
+    for (const wrong of [
+      operations.write,
+      { ...target, bodyDigest: "8".repeat(64) },
+      { ...target, path: "/other" },
+    ]) {
       expect(
         (yield* Effect.flip(
           check({
@@ -212,6 +228,23 @@ test.each(["retired", "sibling"] as const)(
         const pair = routes[route];
         for (const method of ["read", "write"] as const) {
           const probe = pair[method];
+          if (method === "write") {
+            const wrong = {
+              ...pair.write,
+              target: {
+                ...pair.write.target,
+                bodyDigest: destination.controlDigest,
+              },
+            };
+            expect(
+              (yield* Effect.flip(
+                check({
+                  ...trace,
+                  [side]: { ...routes, [route]: { ...pair, write: wrong } },
+                }),
+              )).reason,
+            ).toBe("isolation");
+          }
           for (const patch of [
             { status: 200 },
             { decision: "access-denied" },
