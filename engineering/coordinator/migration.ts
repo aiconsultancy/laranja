@@ -550,7 +550,7 @@ export function importedOperations(
 
 const verifiedSource = Effect.fnUntraced(function* (
   kv: Pick<SyncKvStorage, "get">,
-  store: R2Bucket,
+  bindings: TrustedBindings,
   pilot: Effect.Success<ReturnType<typeof readPilot>>,
   instruction: typeof HandoverInstruction.cases.Import.Type,
   target: typeof Target.Type,
@@ -571,12 +571,19 @@ const verifiedSource = Effect.fnUntraced(function* (
     version: pilot.version,
   });
   yield* marker(source);
-  yield* verifyPilot(store, original).pipe(Effect.mapError(conflict));
-  // Do not spend a staging slot on a version replaced during verification.
+  yield* verifyPilot(bindings.STORE, original).pipe(Effect.mapError(conflict));
+  if (!(yield* confirmed(bindings, target)))
+    return yield* Effect.fail(conflict());
+  return source;
+});
+
+const checkPilot = Effect.fnUntraced(function* (
+  store: R2Bucket,
+  pilot: Effect.Success<ReturnType<typeof readPilot>>,
+) {
   const latest = yield* readPilot(store);
   if (latest.version !== pilot.version || latest.etag !== pilot.etag)
     return yield* Effect.fail(conflict());
-  return source;
 });
 
 type ReadHost = Pick<DurableObjectState, "id"> & {
@@ -680,15 +687,9 @@ export const approveOrder = Effect.fnUntraced(function* (
     checked.order.instruction._tag === "Restore"
       ? reopeningEvidence(kv)
       : undefined;
-  if (
-    evidence?.confirmed ||
-    evidence?.attempts ||
-    typeof evidence?.close === "object"
-  ) {
-    const gate = currentHandover(kv);
-    if (!gate) return conflict();
+  const gate = evidence && currentHandover(kv);
+  if (gate?.writer === "pilot" && gate.epoch > 1)
     yield* checkReopening(kv, bindings.STORE, gate.pointer);
-  }
   return yield* recordApproval(ctx.storage, checked, evidence);
 });
 
@@ -790,7 +791,7 @@ export const importStatus = Effect.fnUntraced(function* (
   if (!(yield* confirmed(bindings, target))) return conflict();
   const source = yield* verifiedSource(
     kv,
-    bindings.STORE,
+    bindings,
     pilot,
     instruction,
     target,
@@ -801,6 +802,7 @@ export const importStatus = Effect.fnUntraced(function* (
     if (Option.isNone(staged) || !sameSource(source, staged.value))
       return conflict();
   }
+  yield* checkPilot(bindings.STORE, pilot);
   yield* recheck;
   return Response.json(
     { staged: saved !== undefined },
@@ -829,12 +831,13 @@ export const migrate = Effect.fnUntraced(function* (
     if (!(yield* confirmed(bindings, target))) return conflict();
     const source = yield* verifiedSource(
       kv,
-      bindings.STORE,
+      bindings,
       pilot,
       instruction,
       target,
     );
     const { approval, validNow } = yield* recheck;
+    yield* checkPilot(bindings.STORE, pilot);
     // Import is a comparison, never a grant. One approval stages one source. A
     // fresh approval can replace it until its exact version has been fenced.
     const staged = readSource(kv);
@@ -870,8 +873,7 @@ export const migrate = Effect.fnUntraced(function* (
   const expectedMarker = yield* marker(source);
   const paused = pilot.text === expectedMarker;
   if (paused && pilot.stamp !== undefined) return conflict();
-  // A completed order returns its receipt even after a newer release. Pause and
-  // Activate need the intact fence.
+  // A completed Pause or Activate still needs the intact fence.
   if (instruction._tag !== "Restore" && paused && executedBy(kv, digest)) {
     const { validNow } = yield* recheck;
     yield* checkFence(bindings.STORE, expectedMarker, pilot.version);
@@ -892,6 +894,7 @@ export const migrate = Effect.fnUntraced(function* (
     if (found?.approval.digest === digest) {
       if (!found.unchanged && !found.published) return conflict();
       const { validNow } = yield* recheck;
+      yield* checkPilot(bindings.STORE, pilot);
       if (!confirmReopening(storage, found.approval, validNow)) return deny();
       return savedHandover(kv, instruction) ?? conflict();
     }
@@ -922,20 +925,16 @@ export const migrate = Effect.fnUntraced(function* (
     yield* verifyPilot(bindings.STORE, source.instruction.original).pipe(
       Effect.mapError(conflict),
     );
+    if (!(yield* confirmed(bindings, target))) return conflict();
     // Fence the pilot first. A lost comparison leaves it authoritative and
     // a lost reply can resume with this exact marker after a restart.
     let fenceVersion = pilot.version;
     if (!paused) {
-      const latest = yield* readPilot(bindings.STORE);
-      if (
-        latest.version !== source.version ||
-        latest.etag !== source.etag ||
-        pilot.version !== source.version ||
-        pilot.etag !== source.etag
-      )
-        return conflict();
       const { approval, validNow } = yield* recheck;
       if (!sameDecision(proposed, approval)) return conflict();
+      if (pilot.version !== source.version || pilot.etag !== source.etag)
+        return conflict();
+      yield* checkPilot(bindings.STORE, pilot);
       if (!validNow()) return deny();
       const saved = yield* Effect.tryPromise({
         try: () =>
@@ -969,6 +968,7 @@ export const migrate = Effect.fnUntraced(function* (
   const candidate = idlePointer(kv, scope);
   if (!candidate) return conflict();
   yield* verifyPilot(bindings.STORE, candidate).pipe(Effect.mapError(conflict));
+  if (!(yield* confirmed(bindings, target))) return conflict();
   if (instruction._tag !== "Restore" && !paused) return conflict();
   if (instruction._tag === "Restore" && !paused && before.writer !== "pilot")
     return conflict();
@@ -977,9 +977,10 @@ export const migrate = Effect.fnUntraced(function* (
   // finish the conditional write, with both sides refusing new releases.
   const { approval, validNow } = yield* recheck;
   if (advancing && !sameDecision(proposed, approval)) return conflict();
-  // Proof and approval checks can outlive even a byte-identical fence.
+  // Proof and approval checks can outlive the fence or another order's stamp.
   if (instruction._tag !== "Restore" || before.epoch === instruction.epoch)
     yield* checkFence(bindings.STORE, expectedMarker, pilot.version);
+  else yield* checkPilot(bindings.STORE, pilot);
   const now = yield* Clock.currentTimeMillis;
   const response = storage.transactionSync(() => {
     if (

@@ -646,15 +646,8 @@ test(
           },
         });
         yield* refused({ [confirm]: undefined });
-        const noAttempt = yield* read(
-          { [confirm]: undefined, "handover:restore-order": pin },
-          200,
-        );
-        expect(
-          yield* Effect.promise<unknown>(() => noAttempt.json()),
-        ).toMatchObject({
-          reopening: { _tag: "NoRecord" },
-        });
+        // The older closing digest cannot corroborate a stamp by itself.
+        yield* refused({ [confirm]: undefined, "handover:restore-order": pin });
         const other = { ...site.earlier, operation: "other" };
         const previous = { ...site.first, previous: site.applied.plan.release };
         const changed = {

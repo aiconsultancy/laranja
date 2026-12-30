@@ -8,7 +8,7 @@ import {
   ReopeningAttempts as Attempts,
   reopeningAttemptsKey as attemptsKey,
   reopeningKey as confirmedKey,
-  Confirmation,
+  type Confirmation,
   retainedReopenings,
   sameDecision,
   attemptOrder,
@@ -16,6 +16,7 @@ import {
   type ReadStore,
   type Decision,
 } from "./handover-approval.ts";
+import { LegacyConfirmation, readConfirmation } from "./handover-records.ts";
 import { readClose, restoreOrderKey } from "./restore-close.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
@@ -44,7 +45,6 @@ const strict = { onExcessProperty: "error" } as const;
 const PointerText = Schema.fromJsonString(State);
 const encodePointer = Schema.encodeEffect(PointerText);
 const decodePointer = Schema.decodeOption(PointerText, strict);
-const decodeConfirmed = Schema.decodeUnknownEffect(Confirmation, strict);
 const confirmedWinner = (record: typeof Confirmation.Type) =>
   "winner" in record ? record.winner : record;
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
@@ -90,9 +90,8 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     return true;
   };
   if (saved !== undefined) {
-    const confirmed = yield* decodeConfirmed(saved).pipe(
-      Effect.mapError(conflict),
-    );
+    const confirmed = readConfirmation(saved, !close?.fence);
+    if (!confirmed) return yield* Effect.fail(conflict());
     const records = retainedReopenings(kv);
     if (
       !records ||
@@ -158,9 +157,8 @@ export const findReopening = Effect.fnUntraced(function* (
   );
   const saved = kv.get(confirmedKey);
   if (saved !== undefined) {
-    const confirmed = yield* decodeConfirmed(saved).pipe(
-      Effect.mapError(conflict),
-    );
+    const confirmed = readConfirmation(saved, !close?.fence);
+    if (!confirmed) return yield* Effect.fail(conflict());
     const approval = confirmedWinner(confirmed);
     if (
       close?.fence === pilot.version ||
@@ -174,8 +172,8 @@ export const findReopening = Effect.fnUntraced(function* (
   const attempts = yield* readAttempts(kv);
   if (!attempts) {
     if (
-      close?.fence &&
-      (pilot.text !== marker || close.fence !== pilot.version)
+      pilot.text !== marker ||
+      (close?.fence && close.fence !== pilot.version)
     )
       return yield* Effect.fail(conflict());
     return;
@@ -208,16 +206,18 @@ export const confirmReopening = (
 ) =>
   storage.transactionSync(() => {
     const { kv } = storage;
-    if (kv.get(confirmedKey) !== undefined) return true;
+    if (kv.get(confirmedKey) !== undefined) return validNow();
     const records = retainedReopenings(kv);
+    const index = records?.findIndex((row) => sameDecision(row, approval));
     const history = kv.get(attemptsKey);
-    if (
-      !records?.some((row) => sameDecision(row, approval)) ||
-      !Schema.is(Attempts)(history) ||
-      !validNow()
-    )
+    if (index === undefined || index < 0 || !Schema.is(Attempts)(history))
       return false;
-    kv.put(confirmedKey, confirmation(approval, history));
+    const saved =
+      !readClose(kv)?.fence && history.approvals.length > 1
+        ? LegacyConfirmation.make([history.fence, index, history.approvals])
+        : confirmation(approval, history);
+    if (!validNow()) return false;
+    kv.put(confirmedKey, saved);
     kv.delete(attemptsKey);
     return true;
   });

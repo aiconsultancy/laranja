@@ -21,6 +21,16 @@ import { Target } from "./delivery.ts";
 import { Scope } from "./environment.ts";
 import { ApprovalReceipt, OrderDigest } from "./handover-order.ts";
 import {
+  ApprovedOrder,
+  HandoverApproval,
+  Order,
+  readConfirmation,
+  ReopeningAttempts,
+  reopeningAttemptsKey,
+  reopeningKey,
+  StoredConfirmation,
+} from "./handover-records.ts";
+import {
   currentHandover,
   idlePointer,
   transitionReceipts,
@@ -42,40 +52,13 @@ import {
 import { sha256 } from "./proof.ts";
 import { readClose, restoreOrderKey, StoredClose } from "./restore-close.ts";
 
-const ApprovedOrder = Schema.Struct({
-  operator: Principal,
-  instruction: HandoverInstruction,
-  target: Target,
-  approval: Schema.Struct({ requester: Principal, approver: Principal }),
-});
-// An order issued before approvals existed can still be decoded, so its Import
-// can be inspected. No stored approval can match it, so it can never execute.
-const Order = Schema.Struct({
-  ...ApprovedOrder.fields,
-  approval: Schema.optionalKey(ApprovedOrder.fields.approval),
-});
-export const HandoverApproval = Schema.Struct({
-  digest: OrderDigest,
-  order: ApprovedOrder,
-  authority: Authority,
-  approvedAt: Schema.Natural,
-});
-
-// A backup Restore can attempt or complete the R2 write without being
-// the order that closed the SQLite gate. Its approval survives here too.
-export const reopeningKey = "handover:reopening";
-export const reopeningAttemptsKey = "handover:reopening-attempts";
-export const ReopeningAttempts = Schema.Struct({
-  fence: Schema.String,
-  approvals: Schema.Array(HandoverApproval),
-});
-
-// Single attempts and legacy confirmations store just the winner. New
-// competing attempts and the winner must survive or fail as one record.
-export const Confirmation = Schema.Union([
+export {
+  Confirmation,
   HandoverApproval,
-  Schema.Struct({ winner: HandoverApproval, history: ReopeningAttempts }),
-]);
+  ReopeningAttempts,
+  reopeningAttemptsKey,
+  reopeningKey,
+} from "./handover-records.ts";
 interface OrderBindings {
   readonly CONTROL: R2Bucket;
   readonly HANDOVER?: string;
@@ -696,7 +679,6 @@ export const approvedOrder = Effect.fnUntraced(function* (
 
 const decodeAttempts = Schema.decodeUnknownOption(ReopeningAttempts, strict);
 
-const decodeConfirmation = Schema.decodeUnknownOption(Confirmation, strict);
 export function retainedReopenings(kv: ReadStore) {
   const close = readClose(kv);
   if (close === null) return;
@@ -705,7 +687,7 @@ export function retainedReopenings(kv: ReadStore) {
   let winner: Approval | undefined;
   let rows = attempts;
   if (confirmed !== undefined) {
-    const record = Option.getOrUndefined(decodeConfirmation(confirmed));
+    const record = readConfirmation(confirmed, !close?.fence);
     if (!record || attempts !== undefined) return;
     if (!("winner" in record)) return [record];
     if (record.history.approvals.length < 2) return;
@@ -962,7 +944,7 @@ function retainedDecisions(
 
 const ReopeningEvidence = Schema.Struct({
   close: Schema.UndefinedOr(StoredClose),
-  confirmed: Schema.UndefinedOr(Confirmation),
+  confirmed: Schema.UndefinedOr(StoredConfirmation),
   attempts: Schema.UndefinedOr(ReopeningAttempts),
 });
 const decodeReopening = Schema.decodeUnknownOption(ReopeningEvidence, strict);

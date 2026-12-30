@@ -13,6 +13,7 @@ import {
   State,
 } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
+import { Scope } from "./environment.ts";
 import { HandoverApproval, hasExecution } from "./handover-approval.ts";
 import { TrustedHost as Host } from "./host.ts";
 import type { TrustedBindings } from "./migration.ts";
@@ -35,6 +36,8 @@ const Fault = Schema.fromJsonString(
     "replace-on-selection",
     "replace-after-provider",
     "rewrite-pilot",
+    "rewrite-on-order",
+    "switch-during-proof",
     "replace-on-writer",
     "replace-rules",
     "replace-receipt-order",
@@ -78,7 +81,9 @@ function damage(
 // - "*-on-selection" changes policy or pilot ownership at the final preflight lookup.
 // - "*-after-provider" changes ownership or policy after a successful switch
 //   or exact provider readback, before SQLite acknowledgement.
-// - "rewrite-pilot" replaces the same pointer with a new version during Import.
+// - "rewrite-pilot" replaces the same pointer during proof verification.
+// - "rewrite-on-order" does this during the following order check.
+// - "switch-during-proof" advances the provider during a handover proof read.
 // - "replace-on-writer" republishes CONTROL during the second direct writer check.
 // - "replace-rules" lands after the next check has read the old rules.
 // - "replace-receipt-*" rewrites the selected CONTROL object immediately
@@ -131,6 +136,7 @@ export class TrustedHost extends Host {
       yield* Effect.promise(() => STORE.put("release", pilot));
       yield* Effect.promise(() => CONTROL.delete(faultKey));
     });
+    let rewriteOnOrder = false;
     let selections = 0;
     const beforeRead = Effect.fnUntraced(function* (key: string) {
       if (
@@ -140,6 +146,21 @@ export class TrustedHost extends Host {
         selections = 0;
         const active = yield* fault;
         if (active === "publish-pilot") yield* publishPilot;
+        if (active === "rewrite-on-order") rewriteOnOrder = true;
+        if (active === "switch-during-proof" && HANDOVER) {
+          const { target } = yield* provider.read(Scope.make(HANDOVER));
+          if (!target) return yield* Effect.die("Missing provider target");
+          yield* provider.apply(
+            target,
+            Target.make({
+              ...target,
+              operation: Target.fields.operation.make("drift"),
+              generation: Target.fields.generation.make(target.generation + 1),
+            }),
+            Effect.void,
+          );
+          yield* Effect.promise(() => CONTROL.delete(faultKey));
+        }
         if (active === "occupy-during-proof") {
           const { _tag, generation } = yield* Schema.decodeUnknownEffect(
             Schema.Struct({ _tag: Schema.String, generation: Schema.Natural }),
@@ -161,9 +182,10 @@ export class TrustedHost extends Host {
       }
       if (
         HANDOVER &&
-        key.startsWith("verified/") &&
-        (yield* fault) === "rewrite-pilot"
+        ((key.startsWith("verified/") && (yield* fault) === "rewrite-pilot") ||
+          (key === orderKey && rewriteOnOrder))
       ) {
+        rewriteOnOrder = false;
         const item = yield* Effect.promise(() => STORE.get("release"));
         if (!item) return yield* Effect.die("Missing pilot");
         const pointer = yield* Effect.promise(() => item.text());

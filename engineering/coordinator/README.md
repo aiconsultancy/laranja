@@ -291,13 +291,15 @@ first reopening attempt, a replacement version with identical bytes
 blocks approval, inspection and submission, including a new backup order.
 Preserve the records and reconcile them independently.
 
-Earlier writers saved just the closing order digest or only the unique
-Restore execution. Their first recorded attempt supplies the fence
-version. Before that attempt, the coordinator cannot detect an identical
-replacement across restarts. Verify custody and the original fence version
-from independent records before resuming an older Restore. Earlier writers
-cannot read the new closing record. Keep the compatible recovery build
-available throughout handover.
+Earlier rehearsal builds saved just the closing order digest or only the
+unique Restore execution. With no saved attempt or confirmation, renewal,
+inspection and retry require the expected unstamped R2 marker. A closing
+approval alone cannot corroborate a stamp. These builds first recorded the
+fence version at the first reopening attempt. Verify custody and the original
+version independently before resuming an older Restore. The coordinator
+cannot detect an identical replacement across restarts before that attempt.
+Keep the compatible recovery build available throughout handover.
+
 Before closing the coordinator or reopening the pilot, Restore replays
 the application journal with the same timing checks as receipt inspection.
 An earlier writer can lack signed Pause or Activate approvals.
@@ -313,9 +315,12 @@ to write. If the requester or approver lost access, correct the rules first.
 Replace the Admin relay with the approval relay, have the approver renew the
 same order, then restore the Admin relay and have the operator repeat it.
 
-**The last check admits each write.** Pause, Activate and Restore check the
-unstamped fence and its R2 version again after proof and approval checks.
-Restore repeats that check before reopening the pilot. The rules and the release pointer are
+**The last check admits each write.** Import, Pause, Activate and Restore
+compare the desired records and serving target again after reading proof.
+Pause checks the source version after rechecking approval, before writing
+the fence. Pause, Activate and Restore check the unstamped fence and its
+R2 version after proof and approval checks. Restore repeats that check
+before reopening the pilot. The rules and the release pointer are
 separate R2 objects. A revocation that lands while an admitted write is in
 flight cannot cancel it. Pause can then leave the pilot fenced with no writer.
 It cannot leave two. For an urgent revocation replace the rules first, then stop
@@ -560,6 +565,18 @@ Before writing R2, Restore checks that SQLite can store the full
 confirmation for any possible winner. A capacity failure leaves the
 fence and earlier attempts intact. Preserve the journal and reconcile
 independently. Never remove attempts to make room.
+
+An earlier writer may already have reopened R2 before this capacity check
+existed. For a legacy close with competing attempts, confirmation stores
+the fence version, zero-based winner position and ordered approvals in
+one SQLite tuple. The winner occupies its original position only. The
+reader also accepts old winner-only and full-history records. Earlier
+readers cannot interpret the tuple or the new versioned closing record.
+Before upgrade or rollback, verify the recovery reader against the retained
+records. Run `bun test ./restore-legacy.test.ts` here. Before hosting, measure
+the maximum number of renewed attempts as well as long release journals.
+Checking a full confirmation for each possible winner takes quadratic
+work as the number of attempts grows.
 
 Keep a trusted, nondecreasing clock across requests and restarts. A new
 acknowledgement must never predate the preceding accepted observation or
@@ -927,9 +944,9 @@ and check R2 separately.
 
 | Restore `reopening` | What SQLite recorded |
 | --- | --- |
-| `NoRecord` | No saved attempt or confirmation. The R2 outcome is unknown. |
+| `NoRecord` | No saved attempt or confirmation. Inspection found the expected unstamped marker. The R2 outcome is still unknown. |
 | `Unconfirmed` | The original fence version and every attempted approval stamp. Compare them with saved R2 metadata and operator records. Reading never confirms a write. |
-| `Confirmed` | The stamp that reopened the pilot. Confirmation removes the attempts. Later writes may have changed R2. |
+| `Confirmed` | The stamp that reopened the pilot. Confirmation clears the pending key and preserves competing attempts. Later writes may have changed R2. |
 
 Each stamp is the order digest, a colon and the approval time in Unix
 milliseconds. A different approval may have reopened the pilot. A refusal,
