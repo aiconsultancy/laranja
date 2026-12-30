@@ -131,7 +131,7 @@ The [Alchemy.Domain design](docs/alchemy-domain.md) explains how we plan to enfo
 
 Use Bun 1.5.0. For an optional local reproduction of CI, run `bun install --frozen-lockfile --ignore-scripts`, then `bun run check`. The [quality guide](docs/quality.md) covers formatting, type checking, Effect diagnostics and tests. Follow the [risk-based review policy](AGENTS.md#risk-based-reviews). Both [Cursor reviews](AGENTS.md#cursor-code-reviews) and `bun run prepr` are mandatory before opening a PR.
 
-For Effect work, `bash scripts/install-effect-skills.sh` installs the three [pinned guidance skills](AGENTS.md#effect-skills) locally.
+For agent-assisted Effect work, use the [user-level Effect AF plugin](AGENTS.md#marketplace-skills).
 
 ## Licence
 

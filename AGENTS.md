@@ -25,9 +25,13 @@ For each new domain distinction, add a compile-time contract check and exercise 
 
 Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` at the root and in `engineering/coordinator` for model tests or repository-wide lint and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Write application code, tests and tooling in strict TypeScript with Effect.
 
+## Marketplace skills
+
+Use the [AICD skills marketplace](https://github.com/aiconsultancy/skills-marketplace#install) for the plugins named below. Install at user scope with `codex plugin add <plugin>@aicd-skills` or `claude plugin install <plugin>@aicd-skills --scope user`. Before the relevant work, check that the plugin is installed and enabled using `codex plugin list --marketplace aicd-skills` or `claude plugin list`, then load the named skill from that plugin. If a required skill is unavailable, report it and keep that step pending.
+
 ## Effect skills
 
-For Effect work, install [Effect AF 1.1.0 skills](https://github.com/aiconsultancy/skills-marketplace/tree/37b6c8b227403aa7d821f1f65bb0185308583ee7/plugins/effect-af) locally with `bash scripts/install-effect-skills.sh`. Move existing local copies outside the checkout before upgrading. This verifies the pinned files before installation. Use `effect-af` for implementation and `effect-af-code-quality-review` for focused review. The repository pins take precedence over tool version examples in the skills.
+For Effect work, use `effect-af@aicd-skills`. Load `effect-af:effect-af` for implementation, `effect-af:effect-af-code-quality-review` for focused review and `effect-af:effect-project-template` for the engineering template. The repository pins take precedence over tool version examples in the skills.
 
 Read the [local Effect guide](.guides/effect/README.md) before adding a capability. Use the template for engineering conventions. Our merge-candidate CI, both Cursor reviews, independent Opus and Sol reviews at xhigh and human approval rules take precedence over its example workflows, hooks and review instructions. Keep full-suite runs out of hooks and pushes to main.
 
@@ -62,11 +66,11 @@ Use [Rat Stack](https://ratstack.sh/) and [its source](https://github.com/joelho
 
 ## Cursor code reviews
 
-Run **both** reviews by name before opening any PR. For follow-ups, apply both checklists to the new delta and its effects. Specify the base reference if it differs from `origin/main`.
+Use `thermo-nuclear-reviews@aicd-skills` for both Cursor checklists and `second-opinion@aicd-skills` for the `second-opinion:ask-opus` procedure described in the quality guide. Run **both** Cursor reviews by name before opening any PR. For follow-ups, apply both checklists to the new delta and its effects. Specify the base reference if it differs from `origin/main`.
 
-- [`$thermo-nuclear-code-quality-review`](.agents/skills/thermo-nuclear-code-quality-review/SKILL.md) examines maintainability, unnecessary abstractions, oversized files and complex branching.
-- [`$thermo-nuclear-review`](.agents/skills/thermo-nuclear-review/SKILL.md) checks security, correctness, breaking changes and feature isolation.
+- `thermo-nuclear-reviews:thermo-nuclear-code-quality-review` examines maintainability, unnecessary abstractions, oversized files and complex branching.
+- `thermo-nuclear-reviews:thermo-nuclear-review` checks security, correctness, breaking changes and feature isolation.
 
 Cover the complete diff against the target branch through the initial pass and recorded follow-ups. Report findings with file locations and evidence. Clear all blockers and confirm coverage of the final head. Record both declarations in the [PR template](.github/pull_request_template.md) and pass `bun run prepr /path/to/pr-body.md` before opening the PR. A review request alone does not authorise edits.
 
-The skill text comes from [Cursor’s Thermos plugin](https://github.com/cursor/plugins/tree/dc415439eebed0cd8fddb11e896dee43bce9d8b0/thermos). The Codex metadata comes from [AICD’s skills marketplace](https://github.com/aiconsultancy/skills-marketplace/tree/ceb0bd1c22f382d036b6cc5e6d0af2650fd7ad62/plugins/thermo-nuclear-reviews). Each skill directory includes both MIT notices.
+See the [plugin’s upstream source and licence](https://github.com/aiconsultancy/skills-marketplace/tree/main/plugins/thermo-nuclear-reviews).
