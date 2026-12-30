@@ -37,7 +37,7 @@ test(
         expect((yield* read).status).toBe(403);
         yield* install(window);
         const before = yield* site.snapshot;
-        yield* expectStaged(yield* read, false);
+        yield* expectStaged(yield* read, false, pin, "legacy");
         for (const who of [human, agent, "service:other.access"])
           expect((yield* site.readImport(who, pin)).status).toBe(403);
         expect((yield* site.readImport(service, "0".repeat(64))).status).toBe(
@@ -46,13 +46,18 @@ test(
         expect((yield* site.readImport(service, pin, "{}")).status).toBe(400);
         expect(yield* site.snapshot).toEqual(before);
         yield* install({ ...window, principal: human });
-        yield* expectStaged(yield* site.readImport(human, pin), false);
+        yield* expectStaged(
+          yield* site.readImport(human, pin),
+          false,
+          pin,
+          "legacy",
+        );
         expect((yield* read).status).toBe(403);
         yield* install(window);
         for (const fault of ["refresh-import-order", "refresh-import-window"]) {
           yield* site.put(scope + "/approval-fault", fault);
           expect((yield* read).status).toBe(403);
-          yield* expectStaged(yield* read, false);
+          yield* expectStaged(yield* read, false, pin, "legacy");
         }
         for (const at of [window.expires - 1, window.expires]) {
           yield* site.put(scope + "/fixture-time", {
@@ -127,7 +132,7 @@ test(
         });
         expect((yield* read).status).toBe(409);
         yield* site.loadSnapshot(legacy);
-        yield* expectStaged(yield* read, true);
+        yield* expectStaged(yield* read, true, pin, "legacy");
         yield* site.loadSnapshot(signedState.storage);
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         yield* install(signedWindow);
@@ -170,10 +175,10 @@ test(
             },
           );
         });
-        yield* expectStaged(yield* inspect(service), true);
+        yield* expectStaged(yield* inspect(service), true, signed);
         expect(yield* site.snapshot).toEqual(saved);
         yield* install({ ...signedWindow, principal: human });
-        yield* expectStaged(yield* inspect(human), true);
+        yield* expectStaged(yield* inspect(human), true, signed);
         expect((yield* inspect(service)).status).toBe(503);
         const control = yield* host.control;
         for (const key of [scope + "/rules", scope + "/handover"]) {
@@ -183,7 +188,11 @@ test(
         expect((yield* inspect(human)).status).toBe(503);
         yield* site.configure(site.staffed);
         expect(yield* site.stage(site.importOrder)).toBe(signed);
-        yield* expectStaged(yield* site.readImport(human, signed), true);
+        yield* expectStaged(
+          yield* site.readImport(human, signed),
+          true,
+          signed,
+        );
         // The same bytes can be staged again under a new version and order.
         const store = yield* host.bucket;
         const rewritten = yield* Effect.promise(() =>
@@ -193,7 +202,11 @@ test(
         expect(yield* site.run(site.importOrder, site.imported, covered)).toBe(
           otherSigned,
         );
-        yield* expectStaged(yield* site.readImport(human, otherSigned), true);
+        yield* expectStaged(
+          yield* site.readImport(human, otherSigned),
+          true,
+          otherSigned,
+        );
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         expect((yield* site.readImport(human, signed)).status).toBe(409);
         const latest = (yield* site.snapshot).storage;

@@ -1,8 +1,11 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
+import { ImportStatus } from "./handover-order.ts";
 import { type Bindings, type Operation, relay } from "./operator-channel.ts";
 
-const ImportStatus = Schema.Struct({ staged: Schema.Boolean });
+const read = Schema.decodeUnknownOption(Schema.fromJsonString(ImportStatus), {
+  onExcessProperty: "error",
+});
 
 // This separate, temporary Worker can only ask whether the configured order's
 // uncertain Import was staged. It cannot reach the handover, and anything but
@@ -10,9 +13,13 @@ const ImportStatus = Schema.Struct({ staged: Schema.Boolean });
 const importStatus: Operation = {
   path: "/p/coordinator-import-status",
   target: "/_import-status",
-  decode: Schema.decodeEffect(Schema.fromJsonString(ImportStatus), {
-    onExcessProperty: "error",
-  }),
+  inspect(body, _scope, order, status) {
+    if (status !== 200) return;
+    const answer = read(body);
+    if (Option.isSome(answer) && answer.value.order === order)
+      return answer.value;
+    return undefined;
+  },
 };
 
 export default {

@@ -12,6 +12,15 @@ export const OrderDigest = Schema.String.check(
   Schema.isPattern(/^[0-9a-f]{64}$/u),
 ).pipe(Schema.brand("HandoverOrderDigest"));
 
+// An earlier relay returned a bare boolean for a source comparison.
+// Version 2 distinguishes that evidence from an exact signed staging.
+export const ImportStatus = Schema.Struct({
+  version: Schema.Literal(2),
+  order: OrderDigest,
+  orderType: Schema.Literals(["signed", "legacy"]),
+  staged: Schema.Boolean,
+});
+
 // The coordinator's reply to a recorded approval. The approval relay accepts
 // only this shape. It lives apart from the authority checks so that the relay
 // bundle carries none of them.

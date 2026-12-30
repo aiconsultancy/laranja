@@ -845,7 +845,7 @@ test(
         yield* site.loadSnapshot(rewritten.storage);
         expect((yield* approve(pin)).status).toBe(200);
         expect((yield* submit(operator, pin)).status).toBe(200);
-        yield* expectStaged(yield* readImport(operator, pin), true);
+        yield* expectStaged(yield* readImport(operator, pin), true, pin);
         const renewed = yield* decodeRecord(execution(yield* snapshot, pin));
         expect(renewed.approvedAt).toBeGreaterThan(used.approvedAt);
         // Same digest, different execution. Recovery may have kept the older row.
@@ -949,18 +949,28 @@ test(
         const issued = yield* stage(site.importOrder, null);
         const inspectOnly = Effect.fnUntraced(function* (staged: boolean) {
           const before = yield* snapshot;
-          yield* expectStaged(yield* readImport(operator, issued), staged);
+          yield* expectStaged(
+            yield* readImport(operator, issued),
+            staged,
+            issued,
+            "legacy",
+          );
           expect((yield* approve(issued)).status).toBe(403);
           expect((yield* submit(operator, issued)).status).toBe(403);
-          yield* expectStaged(yield* readImport(operator, issued), staged);
+          yield* expectStaged(
+            yield* readImport(operator, issued),
+            staged,
+            issued,
+            "legacy",
+          );
           expect(yield* snapshot).toEqual(before);
         });
         yield* inspectOnly(false);
         const named = yield* stage(site.importOrder);
         expect(named).not.toBe(issued);
-        yield* expectStaged(yield* readImport(operator, named), false);
+        yield* expectStaged(yield* readImport(operator, named), false, named);
         yield* site.importPilot;
-        yield* expectStaged(yield* readImport(operator, named), true);
+        yield* expectStaged(yield* readImport(operator, named), true, named);
         expect(yield* stage(site.importOrder, null)).toBe(issued);
         expect((yield* readImport(operator, issued)).status).toBe(409);
         const signed = yield* snapshot;

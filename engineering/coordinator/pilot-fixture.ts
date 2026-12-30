@@ -193,10 +193,15 @@ export const expectStaged = Effect.fnUntraced(function* (
     readonly headers: { get: (name: string) => string | null };
   },
   staged: boolean,
+  order: string,
+  orderType: "signed" | "legacy" = "signed",
 ) {
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   expect(yield* Effect.promise<unknown>(() => response.json())).toEqual({
+    version: 2,
+    order,
+    orderType,
     staged,
   });
 });

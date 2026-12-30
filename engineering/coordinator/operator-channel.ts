@@ -19,14 +19,17 @@ type Route =
   | {
       readonly path: "/p/coordinator-approval";
       readonly target: "/_handover-approval";
+    };
+type ReceiptRoute = (
+  | {
+      readonly path: "/p/coordinator-receipt";
+      readonly target: "/_handover-receipt";
     }
   | {
       readonly path: "/p/coordinator-import-status";
       readonly target: "/_import-status";
-    };
-type ReceiptRoute = {
-  readonly path: "/p/coordinator-receipt";
-  readonly target: "/_handover-receipt";
+    }
+) & {
   readonly inspect: (
     body: string,
     scope: typeof ProductionEnvironment.Type,

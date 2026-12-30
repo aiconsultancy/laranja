@@ -33,7 +33,7 @@ import {
   type HandoverApproval,
   type PolicySnapshot,
 } from "./handover-approval.ts";
-import { emptyInspection } from "./handover-order.ts";
+import { emptyInspection, ImportStatus } from "./handover-order.ts";
 import {
   currentHandover,
   hasReceipts,
@@ -762,7 +762,12 @@ export const importStatus = Effect.fnUntraced(function* (
   yield* checkPilot(bindings.STORE, pilot);
   yield* recheck;
   return Response.json(
-    { staged: saved !== undefined },
+    ImportStatus.make({
+      version: 2,
+      order: inspectionDigest,
+      orderType: order.approval ? "signed" : "legacy",
+      staged: saved !== undefined,
+    }),
     { headers: { "Cache-Control": "no-store" } },
   );
 });

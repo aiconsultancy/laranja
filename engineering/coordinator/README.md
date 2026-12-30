@@ -1131,10 +1131,13 @@ approvals can only establish the presence or absence of a matching source
 comparison. Any surviving signed approval blocks that legacy check. They cannot establish which request stored it. An index that disagrees with
 the saved executions leaves the check inconclusive.
 
-A `200` with `{"staged":true}` confirms the exact Import comparison is in the
+Use the version 2 status relay and coordinator together. A rollback of
+either side makes the check inconclusive. Require HTTP `200`, `version: 2`,
+the pinned digest in `order` and the expected `orderType` (`signed` or
+`legacy`). Reject older bare answers. A result with `staged: true` confirms the exact Import comparison is in the
 coordinator and matches the current verified pilot pointer, R2 version and
 ETag, retained bytes, desired records and provider target. A `200` with
-`{"staged":false}` confirms the comparison is absent at the time of the check.
+`staged: false` confirms the comparison is absent at the time of the check.
 Any other response leaves the outcome unknown. A stored comparison cannot
 identify a particular dispatch. The check makes no writes and grants no
 authority to Pause. Verify the fence, serving bytes and actual writer
