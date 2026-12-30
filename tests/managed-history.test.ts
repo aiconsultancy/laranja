@@ -185,6 +185,18 @@ test.each([0, 1] as const)(
         });
       };
       expect((yield* Effect.flip(late(() => {}))).phase).toBe("grant");
+      let timeoutVisible = true;
+      const withdrawn = yield* Effect.flip(
+        read({
+          canDiscloseTimeout: () => timeoutVisible,
+          verifiedTimeout: (candidate, receipt) => {
+            timeoutVisible = false;
+            return reader.verifiedTimeout(candidate, receipt);
+          },
+        }),
+      );
+      expect(timeoutVisible).toBe(false);
+      expect(withdrawn.phase).toBe("grant");
       const completed = yield* read({});
       const publicView =
         yield* Schema.encodeEffect(ManagedTestHistory)(completed);

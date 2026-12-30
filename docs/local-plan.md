@@ -194,6 +194,8 @@ One conditional update preserves that receipt and reserves a fresh run ID in the
 
 ### Read the attempts for a managed test
 
+A direct host can supply `canDiscloseAttempt` and `canDiscloseTimeout` to separate permission from private evidence verification. Without these callbacks the corresponding permission must already be covered by the host’s existing grants. The signed Pipeline reader requires a separate attempt grant and refuses timeout history without a separate timeout grant. Keep grant checks local and independent of private evidence.
+
 Run `bun test tests/managed-history.test.ts` for the file-backed rehearsal. Use `readManagedTestHistory` in the [SQLite host](../src/hosts/managed-runs.ts) with the current candidate’s trusted setup. It makes no reservation or other write. The [advisory result](../src/hosts/managed-run-contract.ts) identifies one installation, project, service and candidate revision. It omits private operator details, report paths, raw evidence and execution pins.
 
 | Test status | Evidence |

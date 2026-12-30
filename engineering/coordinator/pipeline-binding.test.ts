@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Console, Effect, Schema } from "effect";
+import { Clock, Console, Effect, Scheduler, Schema } from "effect";
 
 import { gatewayHandler } from "../../src/hosts/gateway.ts";
 import {
@@ -466,4 +466,60 @@ test.each(["lookup", "delivery"])(
       expect(exit._tag).toBe("Failure");
     }).pipe(Effect.scoped, Effect.runPromise);
   },
+);
+
+test.each([url, url + "/view"])(
+  "failed second lookup keeps eligibility inside the permission sample at %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, host, reader } = yield* fixture;
+      const prepare = db.prepare.bind(db);
+      let queries = 0;
+      let failed = false;
+      let grants = 0;
+      let withdrawn = false;
+      let unauthorized = 0;
+      db.prepare = (sql) => {
+        if (sql.startsWith("SELECT entry") && ++queries === 2) {
+          failed = true;
+          throw new Error("no readback");
+        }
+        return prepare(sql);
+      };
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (grants < 2 || withdrawn) return false;
+        withdrawn = true;
+        return true;
+      };
+      const result = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            canDiscloseHistory: (...args) =>
+              !withdrawn && host.canDiscloseHistory(...args),
+            reader(who) {
+              const source = host.reader(who);
+              return {
+                ...source,
+                authorizedHistory(...args) {
+                  if (failed) grants++;
+                  return source.authorizedHistory(...args);
+                },
+                eligible(...args) {
+                  if (withdrawn) unauthorized++;
+                  return source.eligible(...args);
+                },
+              };
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
+      expect(result.phase).toBe("grant");
+      expect(failed).toBe(true);
+      expect(withdrawn).toBe(true);
+      expect(unauthorized).toBe(0);
+    }).pipe(Effect.scoped, Effect.runPromise),
 );

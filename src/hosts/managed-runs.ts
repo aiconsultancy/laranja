@@ -788,7 +788,12 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
       result: row?.result ?? null,
     }) === true;
   let attempt: Check | undefined;
-  const origin = () => host.authorizedHistory(setup, key) === true;
+  let timeout: typeof ManagedRetry.Type | undefined;
+  const origin = () =>
+    host.authorizedHistory(setup, key) === true &&
+    (!timeout ||
+      !host.canDiscloseTimeout ||
+      host.canDiscloseTimeout(setup, timeout) === true);
   const sample = <A>(query: () => A) =>
     Effect.interruptible(
       Effect.try({
@@ -823,11 +828,7 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
   const checkRetry = Effect.fnUntraced(function* (
     retry: typeof ManagedRetry.Type,
   ) {
-    if (
-      host.canDiscloseTimeout &&
-      !(yield* sample(() => host.canDiscloseTimeout?.(setup, retry) === true))
-    )
-      return false;
+    timeout = retry;
     if (!(yield* allowed)) return false;
     if (!(yield* sample(() => verifyRetryHistory(host, setup, retry))))
       return false;
@@ -857,13 +858,13 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
         : { status: "held", reason: "unreserved", required },
     );
   }).pipe(
-    Effect.provideService(Scheduler.PreventSchedulerYield, true),
     Effect.catch((failure) =>
       allowed.pipe(
         Effect.mapError(denied),
         Effect.flatMap((ok) => Effect.fail(ok ? failure : denied())),
       ),
     ),
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
   );
   if (!result) return yield* denied();
   if (result === "unverified") return yield* invalid();
