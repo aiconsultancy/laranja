@@ -11,8 +11,12 @@ import {
 
 import { Policy, verifier } from "../src/hosts/access.ts";
 import { sha } from "../src/hosts/build.ts";
-import type { SettingsStore } from "../src/hosts/change-coordinator.ts";
+import {
+  changeReviewDigest,
+  type SettingsStore,
+} from "../src/hosts/change-coordinator.ts";
 import { gateway, type Store } from "../src/hosts/gateway.ts";
+import type { Comparison } from "../src/hosts/hosted-change.ts";
 import { Origin } from "../src/hosts/release-origin.ts";
 import {
   Ticket,
@@ -98,6 +102,8 @@ function fixture(
   // Source reports replace one another, so two forks can converge byte for
   // byte. Record divergence outside the local map until operator recovery.
   const journals = new Map<string, string>();
+  type Review = typeof Comparison.Type;
+  const reports = new Map<string, Review[]>();
   const forked = new Set<string>();
   // Capture storage access before exposing the local projection. The final
   // fence cannot call an instrumented reader or suspend between samples.
@@ -126,7 +132,19 @@ function fixture(
       stored(journal) === bytes &&
       journals.get(journal) === bytes &&
       !forked.has(journal);
-    return { owns, matches };
+    const between = (
+      journal: string,
+      after: Review["sequence"],
+      before: Review["sequence"],
+    ) =>
+      owns() && settingsScope(journal) === key && !forked.has(journal)
+        ? structuredClone(
+            (reports.get(journal) ?? []).filter(
+              (r) => r.sequence > after && r.sequence < before,
+            ),
+          )
+        : [];
+    return { owns, matches, between };
   };
   const reconcileJournal = (key: string) =>
     journals.has(key) &&
@@ -163,8 +181,19 @@ function fixture(
   };
   const settings: SettingsStore = {
     get: (key) => STORE.get(key),
-    async putSettings(key, value, { onlyIf, settingsPolicy, predecessor }) {
-      if (!key.startsWith("settings-changes/") || !settingsPolicy) return null;
+    async putSettings(
+      key,
+      value,
+      { onlyIf, settingsPolicy, predecessor, comparison },
+    ) {
+      if (
+        !key.startsWith("settings-changes/") ||
+        !settingsPolicy ||
+        !comparison ||
+        comparison.streamId !== sha(key) ||
+        comparison.review !== changeReviewDigest(settingsPolicy, value)
+      )
+        return null;
       const old = stored(key);
       // The ETag may belong to a newer body. Require the exact bytes
       // used to derive this write before touching either copy or the latch.
@@ -183,7 +212,14 @@ function fixture(
       // Only this rehearsal permits authorised writes to a shadow. These
       // test recovery after divergence and can never advance custody.
       if (journals.get(key) !== old) forked.add(key);
-      else if (!forked.has(key)) journals.set(key, value);
+      else if (!forked.has(key)) {
+        if (comparison.history?.at(-1)?.sequence !== comparison.sequence) {
+          const retained = reports.get(key) ?? [];
+          retained.push(structuredClone(comparison));
+          reports.set(key, retained);
+        }
+        journals.set(key, value);
+      }
       write(key, value);
       return {};
     },

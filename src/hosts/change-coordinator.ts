@@ -40,13 +40,15 @@ type SettingsFence = {
 };
 // Atomically compare the ETag, exact predecessor (null on creation), live
 // policy, reservation and independent custody before advancing both copies.
-// Hosted stores must refuse forked writes. Never persist these conditions.
+// Hosted stores must refuse forked writes. Keep the comparison in operator
+// custody and exclude the write conditions from the journal.
 export interface SettingsStore extends Pick<Store, "get"> {
   putSettings(
     key: string,
     value: string,
     options: Parameters<Store["put"]>[2] & {
       readonly settingsPolicy: typeof Policy.Type;
+      readonly comparison: typeof Comparison.Type;
       readonly predecessor: string | null;
     },
   ): ReturnType<Store["put"]>;
@@ -721,6 +723,7 @@ const persist = Effect.fn("change.persist")(function* (
       return writer.store.putSettings(key, encoded, {
         ...condition,
         settingsPolicy,
+        comparison: view,
         predecessor: target.predecessor,
       });
     },

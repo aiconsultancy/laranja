@@ -7,6 +7,7 @@ import {
 } from "../src/hosts/change-coordinator.ts";
 import {
   checkSettingsSeed,
+  reconcileSettingsSeed,
   continuesSettingsReview as continuesReview,
   settingsScopesMatch,
   GitSettingsArchive,
@@ -42,6 +43,7 @@ import {
   type GitTree,
   sameTree,
   trustedTree,
+  reconcileTrees,
   candidateRef,
   config,
   blob,
@@ -173,8 +175,15 @@ function evidence(
   policy: Snapshot["policy"],
   locked: Snapshot["locked"],
   tree: GitTree | undefined,
-  observed?: typeof GitSettingsObservation.Type,
-  comparison?: typeof Comparison.Type,
+  {
+    observed,
+    comparison,
+    reports = [],
+  }: {
+    observed?: typeof GitSettingsObservation.Type | undefined;
+    comparison?: typeof Comparison.Type | undefined;
+    reports?: readonly (typeof Comparison.Type)[];
+  } = {},
 ) {
   return structuredClone({
     archive,
@@ -183,13 +192,20 @@ function evidence(
     tree,
     observed,
     comparison,
+    reports,
   });
+}
+
+interface Recovery {
+  readonly reservation: typeof GitSettingsArchive.Type;
+  readonly history: readonly ReturnType<typeof evidence>[];
 }
 
 const reserve = Effect.fnUntraced(function* (
   { snapshot, retained: initial }: typeof GitSettingsLoad.Type,
   storage: ReturnType<typeof fixture>,
   priorTree?: GitTree,
+  recovery?: Recovery,
 ) {
   const { policy: originPolicy, locked } = snapshot;
   if (
@@ -217,8 +233,10 @@ const reserve = Effect.fnUntraced(function* (
   // Independent operator custody. Recovery can replace the local pair,
   // never this archive or the live controls.
   const operator = {
-    reservation: structuredClone(initial),
-    history: [evidence(initial, originPolicy, locked, tree)],
+    reservation: recovery?.reservation ?? structuredClone(initial),
+    history: recovery
+      ? [...recovery.history]
+      : [evidence(initial, originPolicy, locked, tree)],
     policy: originPolicy,
     locked: structuredClone(locked),
   };
@@ -246,9 +264,10 @@ const reserve = Effect.fnUntraced(function* (
     reserved: reservation.owns,
     ledger,
     operator,
-    attempts: 0,
+    attempts: recovery ? snapshot.refGeneration : 0,
     projected,
     matchesJournal: reservation.matches,
+    reports: reservation.between,
     signed: (jwt: string) =>
       signed(jwt, operator.policy, () =>
         reservation.owns() ? operator.policy : undefined,
@@ -273,13 +292,12 @@ function commit(
   project: Project,
   snapshot: unknown,
   archive: typeof GitSettingsArchive.Type,
+  details?: Parameters<typeof evidence>[4],
   tree = project.ledger.tree,
-  observed?: typeof GitSettingsObservation.Type,
-  comparison?: typeof Comparison.Type,
 ) {
   const local = structuredClone({ snapshot, archived: archive, tree });
   const { history, policy, locked } = project.operator;
-  history.push(evidence(archive, policy, locked, tree, observed, comparison));
+  history.push(evidence(archive, policy, locked, tree, details));
   project.ledger = local;
 }
 function currentControls({ ledger: { snapshot, tree }, operator }: Project) {
@@ -390,7 +408,14 @@ function observeFromCheckpoint(
   const reservation = settingsArchive(snapshot);
   return observeSettingsMove(snapshot, head, incoming, {
     reservation,
-    history: [{ archive: reservation }],
+    history: [
+      {
+        archive: reservation,
+        reports: [],
+        observed: undefined,
+        comparison: undefined,
+      },
+    ],
   });
 }
 
@@ -433,9 +458,8 @@ const observeTree = Effect.fnUntraced(function* (
     project,
     moved,
     settingsArchive(moved),
+    { observed: evidence?.observed, comparison: evidence?.comparison },
     observed,
-    evidence?.observed,
-    evidence?.comparison,
   );
   return moved;
 });
@@ -779,11 +803,17 @@ const submitPatch = Effect.fnUntraced(function* (
     const clock = yield* Clock.Clock;
     const confirm = prepareReview(prior, review);
     const snapshot = load(project);
+    if (!snapshot?.incoming)
+      return yield* PlanError.make({ phase: "conflict" });
+    const reports = project.reports(
+      key,
+      snapshot.incoming.review.sequence,
+      review.sequence,
+    );
     if (
-      !snapshot?.incoming ||
       !sameObservation(snapshot.incoming, observed) ||
       !samePolicy(snapshot.policy, live) ||
-      !continuesReview(snapshot.incoming, review) ||
+      !continuesReview(snapshot.incoming, review, reports) ||
       !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()) ||
       !confirm?.()
     )
@@ -792,7 +822,7 @@ const submitPatch = Effect.fnUntraced(function* (
       ...snapshot,
       incoming: { ...snapshot.incoming, review },
     };
-    commit(project, updated, settingsArchive(updated));
+    commit(project, updated, settingsArchive(updated), { reports });
     return {
       incoming: structuredClone(updated.incoming),
       writer: bind(review, live),
@@ -861,15 +891,22 @@ const openProject = Effect.fnUntraced(function* (
   storage: ReturnType<typeof fixture> = fixture(),
   current: Fixture = state,
   retained: Archive = empty,
+  setup: "checkpoint" | Recovery = "checkpoint",
 ) {
-  const initial = yield* checkSettingsSeed({
-    snapshot: current,
-    retained: retained(),
-  });
+  const recovery = setup === "checkpoint" ? undefined : structuredClone(setup);
+  const input = { snapshot: current, retained: retained() };
+  const initial = recovery
+    ? yield* reconcileSettingsSeed(input, recovery)
+    : yield* checkSettingsSeed(input);
   const { snapshot } = initial;
-  if (snapshot.refGeneration && snapshot.head !== snapshot.acceptedHead)
+  if (
+    !recovery &&
+    snapshot.refGeneration &&
+    snapshot.head !== snapshot.acceptedHead
+  )
     return yield* PlanError.make({ phase: "conflict" });
-  const project = yield* reserve(initial, storage);
+  const tree = recovery ? yield* reconcileTrees(recovery.history) : undefined;
+  const project = yield* reserve(initial, storage, tree, recovery);
   const next = Effect.fnUntraced(function* (
     text: string,
     scenario: "normal" | "repeat-tip" | "addition" | "late-approval" = "normal",

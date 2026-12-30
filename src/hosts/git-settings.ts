@@ -280,6 +280,18 @@ const verifyDecision = Effect.fnUntraced(function* (
   return { current, by: approval.by };
 });
 
+const checkedParents = Effect.fnUntraced(function* (
+  snapshot: Snapshot,
+  operator: GitSettingsHistory,
+) {
+  const parents = yield* Effect.try({
+    try: () => operatorParents(snapshot, operator),
+    catch: unavailable,
+  });
+  if (!parents) return yield* unavailable();
+  return parents;
+});
+
 // Pure transition for the trusted host to persist with the ref observation.
 // Settle an overtaken move first. No later approval can revive a closed SHA.
 export const observeSettingsMove = Effect.fnUntraced(function* (
@@ -290,11 +302,7 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
 ) {
   if (snapshot.refGeneration === Number.MAX_SAFE_INTEGER)
     return yield* unavailable();
-  const parents = yield* Effect.try({
-    try: () => operatorParents(snapshot, operator),
-    catch: unavailable,
-  });
-  if (!parents) return yield* unavailable();
+  const parents = yield* checkedParents(snapshot, operator);
   const base = yield* proposalBase({ snapshot }, parents).pipe(
     Effect.mapError(unavailable),
   );
@@ -387,6 +395,21 @@ export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
     return yield* conflict();
   return loaded;
 });
+
+// Importing a legacy pair also requires independent evidence from the
+// original reservation, including all pending moves before any decision.
+export const reconcileSettingsSeed = Effect.fn("config.reconcileGitSeed")(
+  function* (input: unknown, operator: GitSettingsHistory) {
+    const loaded = yield* checkSettingsSeed(input);
+    const parents = yield* checkedParents(loaded.snapshot, operator);
+    if (
+      operator.reservation.refGeneration !== 0 ||
+      !consistentSettingsHistory(loaded.snapshot, parents)
+    )
+      return yield* unavailable();
+    return loaded;
+  },
+);
 
 const assess = Effect.fnUntraced(function* (
   { actor, snapshot }: Session,

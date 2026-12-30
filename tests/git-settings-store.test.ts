@@ -142,7 +142,7 @@ test("a mistaken confirmation of live policy cannot validate a revoked actor", (
     expect(project.storage.values).toEqual(previous);
   }).pipe(Effect.runPromise));
 
-test.each(["settingsPolicy", "predecessor"])(
+test.each(["settingsPolicy", "predecessor", "comparison"])(
   "the reserved store rejects a malformed write without %s",
   (missing) =>
     Effect.gen(function* () {
@@ -150,12 +150,13 @@ test.each(["settingsPolicy", "predecessor"])(
       const options = {
         onlyIf: { etagMatches: original.etag },
         predecessor: bytes,
+        comparison: first.incoming.review,
         settingsPolicy: yield* Schema.decodeEffect(Policy)(access),
       };
       // Model a malformed caller despite the required TypeScript fields.
       expect(Reflect.deleteProperty(options, missing)).toBe(true);
       const result = yield* Effect.promise(() =>
-        store.putSettings(key, bytes + "\n", options),
+        store.putSettings(key, bytes, options),
       );
       expect(result).toBeNull();
       expect(project.storage.values.get(key)).toBe(bytes);

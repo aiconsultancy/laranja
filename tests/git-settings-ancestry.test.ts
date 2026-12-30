@@ -7,6 +7,7 @@ import {
   continuesSettingsReview,
   GitSettingsSnapshot,
   observeSettingsMove,
+  reconcileSettingsSeed,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { Comparison } from "../src/hosts/hosted-change.ts";
@@ -334,4 +335,55 @@ test("operator history requires the initial authenticated comparison and every c
       });
       expect(continuesSettingsReview(first.incoming, changed)).toBe(false);
     }
+  }).pipe(Effect.runPromise));
+
+test("late approval preserves the verified parent through no-op observations and recovery", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject(fixture(), start, retain(start));
+    const reservation = project.retained();
+    if (!reservation) return yield* Effect.die("Missing reservation");
+    const first = yield* project.next(yaml, "late-approval");
+    const current = yield* localSnapshot(project);
+    const forged = yield* submitted(
+      yaml + "\n",
+      current,
+      "repeat-tip",
+      first.tree,
+      { retained: project.retained },
+    );
+    const history = project.history();
+    const duplicate = history[0];
+    if (!duplicate) return yield* Effect.die("Missing reservation record");
+    const operator = { reservation, history: [duplicate, ...history] };
+    const incoming = forged.incoming;
+    const closed = yield* observeSettingsMove(
+      current,
+      origin,
+      incoming,
+      operator,
+    );
+    expect(closed).not.toHaveProperty("incoming");
+    expect(closed.settled).toEqual([current.head, origin]);
+    const snapshot = {
+      ...current,
+      head: origin,
+      refGeneration: incoming.refGeneration,
+      incoming,
+    };
+    const retained = retain(snapshot)();
+    const entry = forged.history().at(-1);
+    if (!entry) return yield* Effect.die("Missing historical observation");
+    const supplied = {
+      reservation,
+      history: [...history, { ...entry, archive: retained }],
+    };
+    expect(
+      (yield* checkSettingsSeed({ snapshot, retained })).snapshot.incoming
+        ?.head,
+    ).toBe(origin);
+    expect(
+      yield* Effect.flip(
+        reconcileSettingsSeed({ snapshot, retained }, supplied),
+      ),
+    ).toMatchObject({ phase: "store" });
   }).pipe(Effect.runPromise));

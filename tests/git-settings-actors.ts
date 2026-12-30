@@ -1,6 +1,11 @@
 import { Effect, Option, Schema } from "effect";
 
 import { changeAuthority, Policy, Principal } from "../src/hosts/access.ts";
+import {
+  coordinateSettingsChange,
+  type SettingsStore,
+} from "../src/hosts/change-coordinator.ts";
+import { SyncChange } from "../src/hosts/hosted-change.ts";
 import { authorize, owner, policy, sign } from "./site-fixture.ts";
 
 const scope = { organizationId: "studio", projectId: "shop" };
@@ -103,3 +108,34 @@ export {
   samePolicy,
   signed,
 };
+
+// A restored coordinator can keep accepting reports on its own branch.
+// Exercise its writes directly, without trusted operator cleanup.
+export const report = Effect.fnUntraced(function* (
+  store: SettingsStore,
+  sync: typeof SyncChange.Type,
+  expected: typeof SyncChange.Type.expected,
+  generation: number,
+  available: boolean = true,
+  policy: typeof Policy.Encoded = access,
+  token?: string,
+) {
+  const reporter = yield* signed(
+    token ?? (yield* Effect.promise(() => sign("reporter"))),
+    policy,
+  );
+  return yield* coordinateSettingsChange(
+    store,
+    reporter,
+    yield* Schema.decodeEffect(SyncChange)({
+      ...sync,
+      expected,
+      change: {
+        ...sync.change,
+        candidates: sync.change.candidates.map((row, i) =>
+          i === 1 ? { ...row, generation, available } : row,
+        ),
+      },
+    }),
+  );
+});

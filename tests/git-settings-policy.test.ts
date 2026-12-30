@@ -12,6 +12,7 @@ import {
 } from "../src/hosts/git-settings.ts";
 import { SyncChange } from "../src/hosts/hosted-change.ts";
 import { Revision } from "../src/preview-plan/index.ts";
+import { report } from "./git-settings-actors.ts";
 import {
   access,
   continuesReview,
@@ -203,36 +204,6 @@ test("a consistent local pair ahead of operator history stops planning", () =>
     expect(project.history()).toEqual(before);
   }).pipe(Effect.runPromise));
 
-// A restored coordinator can keep accepting reports on its own branch.
-// Exercise its writes directly, without trusted operator cleanup.
-const report = Effect.fnUntraced(function* (
-  store: ReturnType<typeof fixture>["settings"],
-  sync: typeof SyncChange.Type,
-  expected: typeof SyncChange.Type.expected,
-  generation: number,
-  available: boolean = true,
-  policy: typeof Policy.Encoded = access,
-) {
-  const reporter = yield* signed(
-    yield* Effect.promise(() => sign("reporter")),
-    policy,
-  );
-  return yield* coordinateSettingsChange(
-    store,
-    reporter,
-    yield* Schema.decodeEffect(SyncChange)({
-      ...sync,
-      expected,
-      change: {
-        ...sync.change,
-        candidates: sync.change.candidates.map((row, i) =>
-          i === 1 ? { ...row, generation, available } : row,
-        ),
-      },
-    }),
-  );
-});
-
 test.each([
   ["decision", "preview-config/"],
   ["decision", "settings-changes/"],
@@ -334,13 +305,14 @@ test.each([
           if (fault === "archive") project.restoreSnapshot(initial, null);
           else if (fault === "marker") values.delete(marker);
           else if (fault === "bytes") values.set(key, bytes + "\n");
-          else {
+          else if (first) {
             // The synthetic store commits synchronously before replying.
             values.delete(key);
             writes.push(
               put(key, bytes, {
                 onlyIf: { etagDoesNotMatch: "*" },
                 settingsPolicy,
+                comparison: first.incoming.review,
                 predecessor: null,
               }),
             );
@@ -979,11 +951,11 @@ test("an alternative approval on a fork cannot roll its source generation back",
         candidateId: other.pin.candidateId,
       },
     );
-    expect(continuesReview(first.incoming, fork)).toBe(true);
+    expect(continuesReview(first.incoming, fork, [earlier])).toBe(true);
     expect(continuesReview(saved.incoming, fork)).toBe(false);
     // A later genuine report cannot repair the intervening approval
     // of an older generation than the retained comparison.
     const later = yield* report(settings, first.sync, fork.sequence, 4);
-    expect(continuesReview(first.incoming, later)).toBe(true);
+    expect(continuesReview(first.incoming, later, [earlier])).toBe(true);
     expect(continuesReview(saved.incoming, later)).toBe(false);
   }).pipe(Effect.runPromise));

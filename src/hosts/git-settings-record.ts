@@ -188,41 +188,47 @@ function matchesApproval(
 
 function followsEvent(
   review: Review,
-  previous: Review | undefined,
   event: Event,
   prior: Event | undefined,
   lastReport: Sequence,
 ) {
-  const index = review.candidates.findIndex(
+  const row = review.candidates.find(
     (c) => c.pin.candidateId === event.candidateId,
   );
-  const row = review.candidates[index];
-  if (!row || row.pin.base === event.revision) return false;
-  const source = approvedSource(row, event);
-  if (previous && event.sequence > previous.sequence) {
-    const earlier = previous.candidates[index];
-    if (
-      !earlier ||
-      !followsSource(earlier, source, lastReport > previous.sequence)
-    )
-      return false;
-  }
   return (
-    !prior ||
-    followsSource(
-      approvedSource(row, prior),
-      source,
-      lastReport > prior.sequence,
-    )
+    !!row &&
+    row.pin.base !== event.revision &&
+    (!prior ||
+      followsSource(
+        approvedSource(row, prior),
+        approvedSource(row, event),
+        lastReport > prior.sequence,
+      ))
   );
+}
+
+function matchesRows(
+  review: Review,
+  latest: ReadonlyMap<Event["candidateId"], Event>,
+  lastReport: Sequence,
+) {
+  const seen = new Set<Event["candidateId"]>();
+  for (const row of review.candidates) {
+    const id = row.pin.candidateId;
+    if (seen.has(id) || !matchesApproval(row, latest.get(id), lastReport))
+      return false;
+    seen.add(id);
+  }
+  return true;
 }
 
 // Sequence one is the initial source report. Settings journals contain
 // only approvals, with gaps for later source reports.
-function approvalHistory({ review, pin }: Tip, previous?: Review) {
+function approvalHistory({ review, pin }: Tip) {
   if (review.selection !== null || !review.history) return;
   let lastReport = ChangeSequence.make(1);
   let sequence = lastReport;
+  let reporter: Review["reportedBy"] | undefined;
   const latest = new Map<Event["candidateId"], Event>();
   for (const event of review.history) {
     if (
@@ -233,70 +239,28 @@ function approvalHistory({ review, pin }: Tip, previous?: Review) {
       return;
     if (event.sequence - sequence > 1)
       lastReport = ChangeSequence.make(event.sequence - 1);
-    if (
-      !followsEvent(
-        review,
-        previous,
-        event,
-        latest.get(event.candidateId),
-        lastReport,
-      )
-    )
+    else if (reporter && event.reportedBy !== reporter) return;
+    reporter = event.reportedBy;
+    if (!followsEvent(review, event, latest.get(event.candidateId), lastReport))
       return;
     latest.set(event.candidateId, event);
     sequence = event.sequence;
   }
   if (sequence < review.sequence) lastReport = review.sequence;
-  const seen = new Set<Event["candidateId"]>();
-  for (const row of review.candidates) {
-    const id = row.pin.candidateId;
-    if (seen.has(id) || !matchesApproval(row, latest.get(id), lastReport))
-      return;
-    seen.add(id);
-  }
+  else if (reporter !== review.reportedBy) return;
+  if (!matchesRows(review, latest, lastReport)) return;
   const event = latest.get(pin.candidateId);
   return event && { event, lastReport };
 }
 
-function followsComparison(
-  previous: Review,
-  review: Review,
-  lastReport: Sequence,
-) {
-  const reported = lastReport > previous.sequence;
-  if (
-    !previous.history ||
-    !review.history ||
-    previous.candidates.length !== review.candidates.length ||
-    (!reported && previous.reportedBy !== review.reportedBy)
-  )
-    return false;
-  // A no-op report cannot advance the journal. Each report consumes
-  // at least one generation advance across the candidate set.
-  let reports =
-    review.sequence -
-    previous.sequence -
-    (review.history.length - previous.history.length);
-  for (const [index, row] of review.candidates.entries()) {
-    const prior = previous.candidates[index];
-    if (!prior || !followsSource(prior, row, reported)) return false;
-    reports = Math.max(
-      0,
-      reports - (row.pin.generation - prior.pin.generation),
-    );
-  }
-  return reports === 0;
-}
-
-export function approvalAtMove(tip: Tip, previous?: Review) {
+export function approvalAtMove(tip: Tip) {
   const { pin, review, approvalSequence, sequenceAtMove } = tip;
   const row = review.candidates.find(
     (c) => c.pin.candidateId === pin.candidateId,
   );
-  const history = approvalHistory(tip, previous);
+  const history = approvalHistory(tip);
   if (!row || !history) return;
   const { event, lastReport } = history;
-  if (previous && !followsComparison(previous, review, lastReport)) return;
   if (
     event.sequence === approvalSequence &&
     event.sequence <= sequenceAtMove &&
@@ -309,14 +273,42 @@ export function approvalAtMove(tip: Tip, previous?: Review) {
   return undefined;
 }
 
-// An advanced sequence can belong to a fork. Keep the whole decision
-// prefix, including the original approval event, across every refresh.
+// Within one interval, the prior report identifies the exact reporter
+// and every available source until the next report ends the interval.
+function approvesPrior(prior: Review, event: Event, offset: number) {
+  const row = prior.candidates.find(
+    (c) => c.pin.candidateId === event.candidateId,
+  );
+  return (
+    event.sequence - prior.sequence === offset + 1 &&
+    event.reportedBy === prior.reportedBy &&
+    row?.available === true &&
+    event.generation === row.pin.generation &&
+    event.revision === row.pin.revision
+  );
+}
+
+function followsComparison(
+  prior: Review,
+  next: Review,
+  events: readonly Event[],
+) {
+  const reports = next.sequence - prior.sequence - events.length;
+  if (reports !== 0 && reports !== 1) return false;
+  if (!events.every((event, i) => approvesPrior(prior, event, i))) return false;
+  if (reports === 0 && prior.reportedBy !== next.reportedBy) return false;
+  let changed = false;
+  for (const [index, row] of next.candidates.entries()) {
+    const previous = prior.candidates[index];
+    if (!previous || !followsSource(previous, row, reports === 1)) return false;
+    changed ||= row.pin.generation > previous.pin.generation;
+  }
+  return changed === (reports === 1);
+}
+
 const sameProposal = Schema.toEquivalence(Comparison.fields.proposal);
 const sameEvents = Schema.toEquivalence(Schema.Array(DecisionEvent));
-export function continuesSettingsReview(
-  tip: Tip,
-  next: typeof Comparison.Type,
-) {
+function continuesInterval(tip: Tip, next: Review) {
   const prior = tip.review;
   const { history } = next;
   if (
@@ -327,18 +319,37 @@ export function continuesSettingsReview(
     !sameScope(prior.scope, next.scope) ||
     !sameProposal(prior.proposal, next.proposal) ||
     prior.proposalDigest !== next.proposalDigest ||
-    next.sequence < prior.sequence ||
+    prior.candidates.length !== next.candidates.length ||
     (next.sequence === prior.sequence && next.review !== prior.review) ||
     !sameEvents(prior.history, history.slice(0, prior.history.length))
   )
     return false;
-
-  const firstNewEvent = history[prior.history.length];
   return (
-    (!firstNewEvent || firstNewEvent.sequence > prior.sequence) &&
-    approvalAtMove(tip) !== undefined &&
-    approvalAtMove({ ...tip, review: next }, prior) !== undefined
+    followsComparison(prior, next, history.slice(prior.history.length)) &&
+    approvalAtMove({ ...tip, review: next }) !== undefined
   );
+}
+
+// Only authenticated intermediate source reports can explain a gap
+// between approvals. Never infer them from the final generation jump.
+export function continuesSettingsReview(
+  tip: Tip,
+  next: Review,
+  reports: readonly Review[] = [],
+) {
+  if (!approvalAtMove(tip)) return false;
+  let current = tip;
+  for (const review of reports) {
+    if (
+      review.sequence <= current.review.sequence ||
+      review.sequence >= next.sequence ||
+      review.history?.at(-1)?.sequence === review.sequence ||
+      !continuesInterval(current, review)
+    )
+      return false;
+    current = { ...tip, review };
+  }
+  return continuesInterval(current, next);
 }
 
 type Settlements = ReadonlyMap<typeof Revision.Type, number>;

@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect";
 
+import type { GitSettingsHistory } from "../src/hosts/git-settings-history.ts";
 import type { Comparison, SyncChange } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
 import {
@@ -182,3 +183,33 @@ export {
   gitMove,
   onlySettings,
 };
+
+// Rehearse the host's Git checks on independently retained synthetic trees.
+export const reconcileTrees = Effect.fnUntraced(function* (
+  history: readonly (GitSettingsHistory["history"][number] & {
+    tree: GitTree | undefined;
+  })[],
+) {
+  const seen = new Map<GitTree["revision"], GitTree>();
+  let prior: GitTree | undefined;
+  for (const { tree, archive, observed } of history) {
+    if (!tree) return yield* PlanError.make({ phase: "tree" });
+    const current = yield* trustedTree(tree);
+    const saved = seen.get(current.revision);
+    if (
+      current.revision !== archive.head ||
+      (saved && !sameTree(saved, current)) ||
+      (observed &&
+        (!prior ||
+          observed.base !== prior.revision ||
+          observed.head !== current.revision ||
+          !onlySettings(prior, current) ||
+          current.entries.get(config) !== blob(observed.yaml)))
+    )
+      return yield* PlanError.make({ phase: "tree" });
+    seen.set(current.revision, current);
+    prior = current;
+  }
+  if (!prior) return yield* PlanError.make({ phase: "tree" });
+  return prior;
+});
