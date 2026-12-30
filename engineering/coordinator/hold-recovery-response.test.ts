@@ -497,3 +497,75 @@ test.each(["lookup", "buffer", "dispatch"])(
       expect(window.active()).toBe(false);
     }).pipe(Effect.runPromise),
 );
+
+test.each([true, false])(
+  "a masked signed request cancels and joins its stalled input (abort on first pull %s)",
+  (synchronous) => {
+    const caller = new AbortController();
+    return Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const waiting = yield* Latch.make();
+      const cancelling = yield* Latch.make();
+      const finish = Promise.withResolvers<void>();
+      let closed = false;
+      let forwarded = 0;
+      const unblock = Promise.withResolvers<void>();
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (synchronous) caller.abort();
+            waiting.openUnsafe();
+            return unblock.promise.then(() => {
+              if (!closed) controller.close();
+            });
+          },
+          cancel() {
+            closed = !window.active();
+            unblock.resolve();
+            cancelling.openUnsafe();
+            return finish.promise;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const input = new Request("https://coordinator.test/_recovery-status", {
+        method: "POST",
+        signal: caller.signal,
+        body,
+      });
+      const request = coordinatorRequest(
+        Effect.succeed(() => {
+          forwarded++;
+          return Promise.resolve(new WorkerdResponse("{}", { headers }));
+        }),
+      );
+      const pending = yield* request(
+        Scope.make("studio/welcome/production"),
+        input,
+        { ...window, current: () => true },
+      ).pipe(
+        Effect.uninterruptible,
+        Effect.result,
+        Effect.ensuring(waiting.open),
+        Effect.forkChild,
+      );
+      yield* waiting.await;
+      if (!synchronous) caller.abort();
+      const immediate = !window.active();
+      const seen = yield* cancelling.await.pipe(
+        Effect.timeoutOption("1 second"),
+      );
+      const blocked = pending.pollUnsafe() === undefined;
+      // Only a failed cancellation contract needs help to release the producer.
+      if (seen._tag === "None") unblock.resolve();
+      finish.resolve();
+      const outcome = yield* Fiber.join(pending);
+      expect(seen._tag).toBe("Some");
+      expect(immediate).toBe(true);
+      expect(closed).toBe(true);
+      expect(blocked).toBe(true);
+      expect(outcome._tag).toBe("Failure");
+      expect(forwarded).toBe(0);
+    }).pipe(Effect.runPromise);
+  },
+);

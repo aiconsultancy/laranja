@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 
-import type { verifier } from "./access.ts";
+import { JoinAccessVerification, type verifier } from "./access.ts";
 import {
   environmentBinding,
   guardRecovery,
@@ -57,7 +57,9 @@ export function gatewayRoute<B extends EnvironmentBindings, E>(
     const api =
       request.method === "POST" && (path === "/p/mcp" || path === "/p/project");
     if (!dashboard && !api) return error(403);
-    const actor = yield* authorize(env.ACCESS_POLICY, request);
+    const actor = yield* authorize(env.ACCESS_POLICY, request).pipe(
+      Effect.provideService(JoinAccessVerification, true),
+    );
     if (!actor.changeScope || !actor.allowed("read")) return error(403);
     const environment = yield* environmentBinding(env, request);
     if (!environment?.session.recovery) return error(503);

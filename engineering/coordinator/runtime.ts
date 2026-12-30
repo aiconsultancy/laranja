@@ -13,12 +13,12 @@ import {
   type V4WorkerOptions,
 } from "miniflare";
 
-import { heldBody } from "../../src/hosts/environment-binding.ts";
+import { heldBody, heldBytes } from "../../src/hosts/environment-binding.ts";
 import {
   operatorGuard,
   type RecoveryWindow,
 } from "../../src/hosts/environment-clock.ts";
-import { releaseUnread } from "../../src/hosts/gateway-input.ts";
+import { releaseUnread, requestBody } from "../../src/hosts/gateway-input.ts";
 import { error } from "../../src/hosts/preview-receipt.ts";
 import type { Scope } from "./environment.ts";
 import { fixtureIssuer } from "./identity-fixture.ts";
@@ -114,6 +114,34 @@ type Dispatch = (
   },
 ) => Promise<MiniflareResponse>;
 
+// The query carries the target from a staged order of at most 64 KiB.
+// Only the transport needs an interruption mask. A stalled producer must
+// receive cancellation and finish cleanup before the signed lease returns.
+const recoveryInput = Effect.fnUntraced(function* (
+  request: Request,
+  window: Pick<RecoveryWindow, "close" | "active">,
+) {
+  const denied = () =>
+    CoordinatorRuntimeError.make({
+      phase: "request",
+      cause: "Recovery input unavailable",
+    });
+  const body = requestBody(request, window.close);
+  if (!body || request.signal.aborted || !window.active())
+    return yield* denied();
+  const bytes = yield* heldBytes(
+    body,
+    65536,
+    window.close,
+    request.signal,
+  ).pipe(
+    operatorGuard(window.close),
+    Effect.interruptible,
+    Effect.mapError(denied),
+  );
+  return bytes.slice().buffer;
+});
+
 export const coordinatorRequest = (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
 ): CoordinatorRuntime["request"] =>
@@ -126,9 +154,11 @@ export const coordinatorRequest = (
         active: () => window.current() && window.active(),
       };
       const dispatch = yield* transport;
-      const body = request.body
-        ? yield* attempt("request", () => request.arrayBuffer())
-        : null;
+      const body = guard
+        ? yield* recoveryInput(request, guard)
+        : request.body
+          ? yield* attempt("request", () => request.arrayBuffer())
+          : null;
       const response = yield* attempt("request", (signal) => {
         const init = {
           method: request.method,

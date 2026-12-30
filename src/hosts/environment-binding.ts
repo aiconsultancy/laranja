@@ -92,6 +92,15 @@ function disconnected(signal: AbortSignal, close: () => void) {
     return Effect.sync(() => signal.removeEventListener("abort", stop));
   });
 }
+export function heldBytes(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  close: () => void,
+  signal?: AbortSignal,
+) {
+  const read = readBytes(body, limit, close, unavailable);
+  return signal ? Effect.raceFirst(disconnected(signal, close), read) : read;
+}
 export const heldBody = Effect.fnUntraced(function* (
   reply: Pick<Response, "body" | "bodyUsed" | "status" | "redirected"> & {
     readonly headers: Pick<Headers, "get">;
@@ -118,10 +127,7 @@ export const heldBody = Effect.fnUntraced(function* (
       status === 403 || status === 409 ? error(status) : unavailable(),
     );
   }
-  const read = readBytes(body, 16384, window.close, unavailable);
-  const bytes = yield* signal
-    ? Effect.raceFirst(disconnected(signal, window.close), read)
-    : read;
+  const bytes = yield* heldBytes(body, 16384, window.close, signal);
   return yield* Effect.try({
     try: () =>
       new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),

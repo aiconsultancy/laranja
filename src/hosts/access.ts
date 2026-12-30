@@ -1,4 +1,4 @@
-import { Clock, DateTime, Effect, Schema } from "effect";
+import { Clock, Context, DateTime, Effect, Schema } from "effect";
 import {
   createRemoteJWKSet,
   errors,
@@ -139,6 +139,18 @@ function verifiedTimeRefusal(error: unknown) {
   );
 }
 
+// jose owns its signing-key lookup and may share it with another caller.
+// A private recovery reader must retain its lease until verification settles.
+export const JoinAccessVerification = Context.Reference<boolean>(
+  "laranja/hosts/JoinAccessVerification",
+  { defaultValue: () => false },
+);
+
+const awaitVerification = <A, E>(verify: Effect.Effect<A, E>) =>
+  Effect.flatMap(JoinAccessVerification, (join) =>
+    join ? Effect.uninterruptible(verify) : verify,
+  );
+
 export const verifier = (
   options: RemoteJWKSetOptions = {},
   time: "system" | "tracked" = "system",
@@ -202,6 +214,7 @@ export const verifier = (
       catch: (error) =>
         onVerifiedTime !== undefined && verifiedTimeRefusal(error),
     }).pipe(
+      awaitVerification,
       Effect.tapError((verified) => (verified ? verifiedTimes : Effect.void)),
       Effect.mapError(denied),
     );
