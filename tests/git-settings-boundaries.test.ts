@@ -598,25 +598,32 @@ test("an incoming seed binds the parent history and all project scopes before re
 
 test("a pending seed requires the observed settings blob even before acceptance", () =>
   Effect.gen(function* () {
-    const { incoming, tree } = yield* submitted();
-    const pending = { ...firstMove, incoming };
-    const archive = { retained: retain(pending), storage: fixture() };
-    const text = yaml + "\n";
-    for (const damaged of [
+    const project = yield* openProject();
+    const { incoming } = yield* project.next(yaml);
+    const pending = yield* localSnapshot(project);
+    const storage = fixture();
+    const restore = (proof = project.recovery()) =>
+      openProject(storage, pending, project.retained, proof);
+    for (const tree of [
       initialTree(pending),
       gitMove(state, incoming.head, yaml + "\n\n", "normal").next,
     ]) {
-      expect(
-        yield* Effect.flip(
-          submitted(text, pending, "normal", damaged, archive),
-        ),
-      ).toMatchObject({ phase: "tree" });
+      const damaged = project.recovery();
+      const last = damaged.history.at(-1);
+      if (!last) return yield* Effect.die("Missing protected move");
+      Object.assign(last, { tree });
+      expect(yield* Effect.flip(restore(damaged))).toMatchObject({
+        phase: "tree",
+      });
+      expect(storage.values.size).toBe(0);
     }
-    expect(archive.storage.values.size).toBe(0);
-    const next = yield* submitted(text, pending, "normal", tree, archive);
+    const restored = yield* restore();
+    expect(restored.storage).toBe(storage);
+    expect(restored.history()).toEqual(project.history());
+    expect(restored.current()).toEqual(pending);
+    expect(restored.current()?.incoming).toEqual(incoming);
+    const next = yield* restored.next(yaml + "\n");
     expect(next.incoming.base).toBe(incoming.head);
-    expect(archive.storage.values.size).toBe(0);
-    expect((yield* openProject(archive.storage)).current()).toEqual(state);
   }).pipe(Effect.runPromise));
 
 test("the observed intake survives a restart even when another Admin's patch was approved", () =>

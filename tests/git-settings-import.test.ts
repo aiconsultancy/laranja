@@ -839,6 +839,15 @@ test("the last settings revision can still record external protected moves", () 
     const patch = yield* project.next(text);
     yield* verifySettingsAcceptance(patch.writer(), request());
     const before = yield* localSnapshot(project);
+    const history = project.history();
+    expect(
+      yield* Effect.flip(
+        project.next(
+          yaml.replace("expected: 0", "expected: " + Number.MAX_SAFE_INTEGER),
+        ),
+      ),
+    ).toMatchObject({ phase: "conflict" });
+    expect(project.history()).toEqual(history);
     const raw = gitMove(
       before,
       undefined,
