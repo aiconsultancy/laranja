@@ -40,6 +40,7 @@ import {
   provider,
   verifySelf,
 } from "../src/hosts/cloud.ts";
+import { recoveryReader } from "../src/hosts/environment-contract.ts";
 import { Version } from "../src/hosts/gateway-version.ts";
 import { localGit } from "../src/hosts/git.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
@@ -54,7 +55,10 @@ import {
   comparePreview,
   comparisonJson,
 } from "../src/hosts/preview.ts";
-import { projectCommand } from "../src/hosts/project-cli.ts";
+import {
+  heldEnvironmentCommand,
+  projectCommand,
+} from "../src/hosts/project-cli.ts";
 import { publish } from "../src/hosts/publish.ts";
 import {
   EvidenceId,
@@ -83,6 +87,7 @@ import {
   environmentSite,
   environmentView,
 } from "./environment-client-fixture.ts";
+import { heldGateway, heldWindow } from "./held-gateway-fixture.ts";
 import { candidate, comparison, decision } from "./hosted-client-fixture.ts";
 import {
   fixture,
@@ -332,11 +337,17 @@ test("environment CLI reads the gateway and submits the reviewed action once", a
     const { bindings, inputs } = environmentSite();
     const { STORE, ACCESS_POLICY } = bindings;
     let target: ReturnType<typeof fixture>["env"] = bindings;
+    let injected: unknown;
+    let expire = false;
+    let requests = 0;
+    const deadline = 100;
+    let now = deadline - 1;
     const lines: unknown[] = [];
     const logger = await Effect.runPromise(Console.Console);
     const endpoint = Object.assign(
       async (url: unknown, init?: RequestInit) => {
         const request = new Request(String(url), init);
+        requests++;
         expect(request.url).toBe(gatewayOrigin + "/p/project");
         expect(request.headers.get("Cookie")).toBe("CF_Authorization=" + owner);
         request.headers.set("Cf-Access-Jwt-Assertion", owner);
@@ -344,23 +355,60 @@ test("environment CLI reads the gateway and submits the reviewed action once", a
           "Content-Length",
           String((await request.clone().arrayBuffer()).byteLength),
         );
+        if (injected) return Response.json(injected);
         return siteGateway.fetch(request, target);
       },
       { preconnect: fetch.preconnect },
     );
-    const run = (...args: string[]) =>
-      projectCommand(["environment", ...args, "--json"]).pipe(
+    const invoke = <E>(
+      command: Effect.Effect<
+        void,
+        E,
+        Effect.Services<ReturnType<typeof projectCommand>>
+      >,
+      origin = gatewayOrigin,
+    ) =>
+      command.pipe(
         Effect.provideService(Console.Console, captureLog(logger, lines)),
         Effect.provideService(FetchHttpClient.Fetch, endpoint),
         Effect.provide(
           ConfigProvider.layer(
             ConfigProvider.fromUnknown({
               LARANJA_ACCESS_JWT: owner,
-              LARANJA_ORIGIN: gatewayOrigin,
+              LARANJA_ORIGIN: origin,
             }),
           ),
         ),
       );
+    const run = (...args: string[]) =>
+      invoke(projectCommand(["environment", ...args, "--json"]));
+    const clock = await Effect.runPromise(Clock.Clock);
+    let broken = false;
+    const held = (...args: string[]) => {
+      let closed = false;
+      return invoke(
+        heldEnvironmentCommand(["environment", ...args, "--json"], {
+          [recoveryReader]: true,
+          window: heldWindow(clock),
+          expected: heldGateway,
+          refuse: () => {
+            closed = true;
+          },
+          read: Effect.sync(() => {
+            if (expire) now = deadline;
+            return injected;
+          }),
+          current: () => {
+            if (broken) throw new Error("private-token");
+            return !closed && now < deadline;
+          },
+          write: (line) => {
+            lines.push(line);
+          },
+        }),
+        Origin.make("https://unrelated.example.org"),
+      );
+    };
     await Effect.runPromise(run("get"));
     await Effect.runPromise(run("act", file));
     const replay = await run("act", file).pipe(Effect.flip, Effect.runPromise);
@@ -368,15 +416,113 @@ test("environment CLI reads the gateway and submits the reviewed action once", a
     target = { STORE, ACCESS_POLICY };
     const disabled = await run("get").pipe(Effect.flip, Effect.runPromise);
     expect(disabled.phase).toBe("access");
+    injected = heldGateway;
+    expect((await run("get").pipe(Effect.flip, Effect.runPromise)).phase).toBe(
+      "release",
+    );
+    const ordinaryRequests = requests;
+    broken = true;
+    expect((await held("get").pipe(Effect.flip, Effect.runPromise)).phase).toBe(
+      "conflict",
+    );
+    broken = false;
+    await Effect.runPromise(held("get"));
+    for (const invalid of [
+      environmentView,
+      { ...heldGateway, operator: "private-token" },
+    ]) {
+      injected = invalid;
+      expect(
+        (await held("get").pipe(Effect.flip, Effect.runPromise)).phase,
+      ).toBe("release");
+    }
+    expect(
+      (await held("act", file).pipe(Effect.flip, Effect.runPromise)).phase,
+    ).toBe("arguments");
+    for (const patch of [
+      { scope: "studio/other/production" },
+      { incidentEvidence: heldGateway.evidence },
+      { current: heldGateway.planId },
+      { operation: "another" },
+      { generation: 2 },
+      { recordedAt: heldGateway.recordedAt + 1 },
+      {
+        gateway: {
+          ...heldGateway.gateway,
+          restored: {
+            ...heldGateway.gateway.restored,
+            deployment: "59ee3f55-58fe-4ee2-9f1d-1274acb26bf9",
+          },
+        },
+      },
+    ]) {
+      injected = { ...heldGateway, ...patch };
+      expect(
+        (await held("get").pipe(Effect.flip, Effect.runPromise)).phase,
+      ).toBe("conflict");
+    }
+    injected = heldGateway;
+    expire = true;
+    expect((await held("get").pipe(Effect.flip, Effect.runPromise)).phase).toBe(
+      "conflict",
+    );
+    expect(now).toBe(deadline);
+    expect(requests).toBe(ordinaryRequests);
     expect(inputs).toEqual([{}, environmentApproval, environmentApproval]);
-    expect(lines).toHaveLength(2);
+    expect(lines).toHaveLength(3);
     const decode = Schema.decodeUnknownSync(
       Schema.fromJsonString(Schema.Unknown),
     );
+    expect(decode(lines[2])).toEqual(heldGateway);
     expect(decode(lines[0])).toEqual(environmentView);
     expect(decode(lines[1])).toMatchObject({ phase: "approved", actions: [] });
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the held CLI closes the shared window on changed replies and late failures", async () => {
+  for (const [failure, phase] of [
+    ["changed", "conflict"],
+    ["malformed", "release"],
+    ["grant", "conflict"],
+    ["sink", "output"],
+  ] as const) {
+    let open = true;
+    let reads = 0;
+    const lines: string[] = [];
+    const command = heldEnvironmentCommand(["environment", "get"], {
+      [recoveryReader]: true,
+      window: heldWindow(await Effect.runPromise(Clock.Clock)),
+      expected: heldGateway,
+      refuse() {
+        expect(this.expected).toBe(heldGateway);
+        open = false;
+      },
+      current: () => {
+        if (open && reads && failure === "grant") throw new Error("grant");
+        return open;
+      },
+      read: Effect.sync(() => {
+        if (++reads === 1 && failure === "changed")
+          return { ...heldGateway, incidentEvidence: heldGateway.evidence };
+        if (failure === "malformed") return {};
+        return heldGateway;
+      }),
+      write: (line) => {
+        if (failure === "sink") throw new Error("sink");
+        lines.push(line);
+      },
+    });
+    expect((await command.pipe(Effect.flip, Effect.runPromise)).phase).toBe(
+      phase,
+    );
+    expect(open).toBe(false);
+    expect((await command.pipe(Effect.flip, Effect.runPromise)).phase).toBe(
+      "conflict",
+    );
+    expect(reads).toBe(1);
+    expect(lines).toEqual([]);
   }
 });
 

@@ -1,0 +1,265 @@
+import { Cause, type Clock, Effect, Schema, Scope } from "effect";
+
+import { Timestamp } from "./diagnostic-time.ts";
+
+export type OperatorClock = Pick<
+  Clock.Clock,
+  "monotonicTimeNanosUnsafe" | "currentTimeMillisUnsafe"
+>;
+
+// Read elapsed time first so even suspension during the checkpoint counts.
+export function operatorCheckpoint(clock: OperatorClock) {
+  const tick = clock.monotonicTimeNanosUnsafe();
+  const wall = clock.currentTimeMillisUnsafe();
+  return { tick, wall } as const;
+}
+
+// The independent host supplies a monotonic clock that counts suspension.
+// Start once, before waiting for input. A correction between wall samples
+// must never extend the lifetime of a grant or confirmation.
+function clockSamples(
+  clock: OperatorClock,
+  start: ReturnType<typeof operatorCheckpoint>,
+) {
+  let previousTick = start.tick;
+  let previousWall = start.wall;
+  let offset = BigInt(previousWall) * 1_000_000n - previousTick;
+  let valid = true;
+  return () => {
+    if (!valid) return;
+    // A thrown read or a backwards step invalidates every later sample.
+    valid = false;
+    const before = clock.monotonicTimeNanosUnsafe();
+    const now = clock.currentTimeMillisUnsafe();
+    const after = clock.monotonicTimeNanosUnsafe();
+    if (
+      typeof before !== "bigint" ||
+      typeof after !== "bigint" ||
+      !Number.isSafeInteger(now) ||
+      before < previousTick ||
+      after < before ||
+      now < previousWall
+    )
+      return;
+    // Include a pause during the wall read without adding past sampling
+    // delays again. Each observation can only shorten the session.
+    const sampled = BigInt(now) * 1_000_000n - before;
+    if (sampled > offset) offset = sampled;
+    const latest = Number((after + offset + 999_999n) / 1_000_000n);
+    previousTick = after;
+    previousWall = now;
+    valid = true;
+    return { before, after, now, latest };
+  };
+}
+
+function eligibility(
+  sample: ReturnType<typeof clockSamples>,
+  pending: ReadonlySet<Pending>,
+) {
+  let valid = true;
+  return (activeAt: (milliseconds: number) => boolean) => {
+    if (!valid) return false;
+    valid = false;
+    const reading = sample();
+    if (!reading) return false;
+    for (const stage of pending)
+      if (!onTime(stage, reading.after)) return false;
+    valid = activeAt(reading.now) && activeAt(reading.latest);
+    return valid;
+  };
+}
+
+export function operatorWindow(
+  clock: OperatorClock,
+  start = operatorCheckpoint(clock),
+) {
+  return eligibility(clockSamples(clock, start), new Set());
+}
+
+export const recoveryWindowMs = 30_000;
+
+type Pending = { readonly start: bigint };
+const onTime = ({ start }: Pending, tick: bigint) =>
+  tick >= start && tick - start < 10_000_000_000n;
+
+// Construct once under operator custody, before opening any readers. Share
+// the same instance across sessions. A host notification cannot reopen it.
+export function recoveryWindow(
+  clock: OperatorClock,
+  checkpoint: ReturnType<typeof operatorCheckpoint>,
+  authorityExpires: typeof Timestamp.Type,
+) {
+  const valid = Schema.is(Timestamp);
+  const last =
+    valid(checkpoint.wall) && valid(authorityExpires)
+      ? Math.min(checkpoint.wall + recoveryWindowMs, authorityExpires - 1)
+      : 0;
+  // A sibling may reach delivery while another producer is still joining
+  // and its timer hasn't fired. Include every outstanding deadline.
+  const pending = new Set<Pending>();
+  // Deadline and delivery samples must advance the same high-water marks.
+  const sample = clockSamples(clock, checkpoint);
+  const inWindow = eligibility(sample, pending);
+  let closed = !last;
+  let notificationFailed = false;
+  // One failed eligibility sample permanently stops every reader sharing
+  // this assertion, including when a single caller observes its expiry.
+  const active = (
+    eligible: (now: typeof Timestamp.Type) => boolean = () => true,
+  ) =>
+    !closed &&
+    inWindow((now) => valid(now) && now <= last && eligible(now)) &&
+    !closed;
+  return Object.freeze({
+    timeout: (refuse: () => void) =>
+      operatorTimeout(sample, refuse, pending, active),
+    active,
+    close: () => {
+      closed = true;
+    },
+    notify: (refuse: () => void) => {
+      closed = true;
+      try {
+        refuse();
+        return true;
+      } catch {
+        notificationFailed = true;
+        refuse();
+        return false;
+      }
+    },
+    get notificationFailed() {
+      return notificationFailed;
+    },
+  });
+}
+export type RecoveryWindow = ReturnType<typeof recoveryWindow>;
+
+// Stop queued clients before notifying the host. A failed notification is
+// still an error, even if the immediate retry succeeds.
+export function refuseOperator(host: {
+  readonly window: RecoveryWindow;
+  readonly refuse: () => void;
+}) {
+  return host.window.notify(() => host.refuse());
+}
+
+// Keep a separate observer alive through uninterruptible cleanup. On
+// cancellation it can refuse immediately while raceFirst still joins work.
+// When upgrading Effect, rerun the blocked-finalizer tests to verify that
+// raceFirst still interrupts the watcher before waiting for its sibling.
+export const operatorGuard =
+  <T = never>(
+    refuse: () => void,
+    alarm: Effect.Effect<never, T> = Effect.never,
+  ) =>
+  <A, E, R>(work: Effect.Effect<A, E, R>) =>
+    Effect.suspend(() => {
+      let succeeded = false;
+      const watch = alarm.pipe(
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            if (!succeeded) refuse();
+          }),
+        ),
+      );
+      return Effect.raceFirst(
+        watch,
+        work.pipe(
+          Effect.map((value) => {
+            succeeded = true;
+            return value;
+          }),
+        ),
+      );
+    });
+
+// Effect 4.2 reports aggregate scope failure only after every join. Observe
+// each registered join before the next can stall. Private work inside a
+// single join still needs the operator's own early failure notification.
+// On Effect upgrades verify Scope.State storage and rerun the blocked
+// finalizer cases in tests/environment-recovery-sharing.test.ts.
+type Join = NonNullable<Scope.State.Open["finalizer"]>;
+export const operatorScope =
+  (refuse: () => void, active: () => boolean) =>
+  <A, E, R>(work: Effect.Effect<A, E, R>) => {
+    // Check between joins. A later finalizer can rewind the clock before
+    // the scope returns. Refusal must not skip the remaining joins.
+    const checkpoint = Effect.sync(() => {
+      if (!active()) refuse();
+    });
+    return Effect.acquireUseRelease(
+      Scope.make(),
+      (scope) => Scope.provide(work, scope).pipe(Effect.tap(checkpoint)),
+      (scope, exit) => {
+        const observe =
+          (join: Join): Join =>
+          (result) =>
+            Effect.suspend(() => join(result)).pipe(
+              Effect.tap(checkpoint),
+              Effect.onError(() => Effect.sync(refuse)),
+            );
+        const state = scope.state;
+        if (state._tag === "Open") {
+          if (state.finalizer) state.finalizer = observe(state.finalizer);
+          if (state.finalizers)
+            for (const [key, join] of state.finalizers)
+              state.finalizers.set(key, observe(join));
+        }
+        // Keep Effect's order, exit and failure aggregation. Close immediately
+        // in this uninterruptible release so no registration can slip between.
+        return Scope.closeUnsafe(scope, exit) ?? Effect.void;
+      },
+    );
+  };
+
+// Own the producer scope so the same elapsed budget covers the result
+// and its join. A delayed timer must not leave the window open on either
+// side of a blocking finalizer.
+const operatorTimeout =
+  (
+    sample: ReturnType<typeof clockSamples>,
+    refuse: () => void,
+    pending: Set<Pending>,
+    active: () => boolean,
+  ) =>
+  <A, E, R>(work: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.suspend(() => {
+        const reading = sample();
+        if (!reading) {
+          refuse();
+          return Effect.fail(new Cause.TimeoutError());
+        }
+        const stage = { start: reading.before };
+        pending.add(stage);
+        return Effect.succeed(stage);
+      }),
+      (stage) => {
+        const elapsed = () => {
+          refuse();
+          return Effect.fail(new Cause.TimeoutError());
+        };
+        const check = Effect.suspend(() => {
+          const reading = sample();
+          return reading && onTime(stage, reading.after)
+            ? Effect.void
+            : elapsed();
+        });
+        return work.pipe(
+          Effect.tap(check),
+          Effect.onError(() => Effect.sync(refuse)),
+          operatorScope(refuse, active),
+          operatorGuard(
+            refuse,
+            Effect.sleep("10 seconds").pipe(Effect.andThen(elapsed)),
+          ),
+          Effect.tap(check),
+        );
+      },
+      (stage) =>
+        Effect.sync(() => {
+          pending.delete(stage);
+        }),
+    );

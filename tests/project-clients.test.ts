@@ -1,8 +1,13 @@
 import { expect, test } from "bun:test";
 
-import { type Brand, Schema } from "effect";
+import { type Brand, DateTime, Schema } from "effect";
 
+import {
+  recoveryReader,
+  recoveryRefusal,
+} from "../src/hosts/environment-contract.ts";
 import { PhasePage } from "../src/hosts/environment-events.ts";
+import { ConfigPlan } from "../src/hosts/project-config.ts";
 import { Generation } from "../src/release/index.ts";
 import {
   approval,
@@ -12,6 +17,7 @@ import {
   platformEnvironmentView,
   platformRelease,
 } from "./environment-client-fixture.ts";
+import { heldGateway, heldWindow } from "./held-gateway-fixture.ts";
 import { candidate, comparison } from "./hosted-client-fixture.ts";
 import { fixture, owner, policy, sign, worker } from "./site-fixture.ts";
 
@@ -355,6 +361,307 @@ test("MCP advertises only coordinated release tools, validates inputs and return
     await (await call("/p/mcp", rpc("act_environment", approval))).json(),
   ).toMatchObject({ error: { code: -32009 } });
   expect(inputs).toEqual([{}, approval, approval]);
+});
+
+const recoveryBinding = () => ({
+  [recoveryReader]: heldWindow({
+    currentTimeMillisUnsafe: () => heldGateway.recordedAt,
+    monotonicTimeNanosUnsafe: () => 0n,
+  }),
+});
+test("a recovery marker without its isolated binding cannot fall back to pilot operations", async () => {
+  const { env, call, values } = site();
+  Object.assign(env, recoveryBinding());
+  expect((await call("/p/environment")).status).toBe(503);
+  Object.assign(env, recoveryBinding());
+  expect((await call("/p/mcp", rpc("list_previews"))).status).toBe(503);
+  Object.assign(env, recoveryBinding());
+  expect((await call("/p/project", command("get_project_config"))).status).toBe(
+    503,
+  );
+  Object.assign(env, recoveryBinding());
+  expect((await call("/_release", { action: "status" })).status).toBe(403);
+  Object.assign(env, recoveryBinding());
+  expect((await call("/")).status).toBe(403);
+  expect(values.size).toBe(0);
+});
+
+test("recovery allows only the held read even for an administrator with a valid settings edit", async () => {
+  const { bindings, call, inputs } = environmentSite();
+  const plan = await call("/p/project", command("plan_project_config", edit));
+  const { apply } = Schema.decodeUnknownSync(ConfigPlan)(await plan.json());
+  const write = command("apply_project_config", apply);
+  const admin = { ...bindings };
+  Object.assign(bindings, recoveryBinding());
+  expect((await call("/p/project", write)).status).toBe(403);
+  Object.assign(bindings, recoveryBinding());
+  expect(
+    await (await call("/p/mcp", rpc(write.name, apply))).json(),
+  ).toMatchObject({
+    error: { code: -32003 },
+  });
+  Object.assign(bindings, recoveryBinding());
+  expect(await toolNames(call, owner)).toEqual(["get_environment"]);
+  for (const name of ["list_previews", "runner_status", "get_project_config"]) {
+    Object.assign(bindings, recoveryBinding());
+    expect(await (await call("/p/mcp", rpc(name))).json()).toMatchObject({
+      error: { code: name === "get_project_config" ? -32003 : -32602 },
+    });
+  }
+  Object.assign(bindings, recoveryBinding());
+  const form = () =>
+    browser({
+      action: "apply",
+      expected: String(apply.expected),
+      warningHours: String(apply.warningHours),
+      guidance: apply.guidance,
+      digest: apply.digest,
+    });
+  expect((await worker.fetch(form(), bindings)).status).toBe(403);
+  for (const path of [
+    "/p/runner",
+    "/p/import",
+    "/p/change",
+    "/p/",
+    "/p/outcome",
+    "/p/changes",
+    "/_release",
+  ]) {
+    Object.assign(bindings, recoveryBinding());
+    expect((await call(path, {})).status).toBe(403);
+  }
+  Object.assign(bindings, recoveryBinding());
+  expect((await call("/p/identity")).status).toBe(403);
+  Object.assign(bindings, recoveryBinding());
+  expect((await call("/p/mcp")).status).toBe(403);
+  Object.assign(bindings, recoveryBinding());
+  expect((await call("/p/project")).status).toBe(403);
+  Object.assign(bindings, recoveryBinding(), { ENVIRONMENT_EPOCH: "1" });
+  expect((await call("/p/project", command("get_environment"))).status).toBe(
+    503,
+  );
+  expect(inputs).toEqual([]);
+  // The exact edit is still available through the independent ordinary binding.
+  expect((await worker.fetch(form(), admin)).status).toBe(303);
+});
+
+test.each([
+  [403, -32003],
+  [409, -32009],
+  [503, -32603],
+] as const)(
+  "held dashboard and MCP give independent recovery guidance for %i",
+  async (status, code) => {
+    const { bindings, call } = environmentSite();
+    Object.assign(bindings, recoveryBinding());
+    bindings.ENVIRONMENTS = {
+      getByName: () => ({
+        fetch: () => Promise.resolve(new Response("private", { status })),
+      }),
+    };
+    const page = await call("/p/environment");
+    expect(page.status).toBe(status);
+    const html = await page.text();
+    expect(html).toContain(recoveryRefusal);
+    expect(html).not.toContain("Refresh");
+    expect(html).not.toContain("private");
+    Object.assign(bindings, recoveryBinding());
+    expect(
+      await (await call("/p/mcp", rpc("get_environment"))).json(),
+    ).toMatchObject({ error: { code, message: recoveryRefusal } });
+  },
+);
+const heldHeaders = {
+  "Cache-Control": "no-store",
+  "Content-Type": "application/json",
+};
+const heldBytes = JSON.stringify(heldGateway);
+test.each([
+  ["created", 201, heldBytes],
+  ["partial", 206, heldBytes],
+  ["redirected", 200, heldBytes],
+  ["bom", 200, "\uFEFF" + heldBytes],
+  ["duplicate", 200, '{"writes":"open",' + heldBytes.slice(1)],
+  ["padding", 200, heldBytes + " "],
+  ["malformed", 200, new Uint8Array([0xff])],
+  ["oversize", 200, heldBytes + " ".repeat(20000)],
+  ["cache", 200, heldBytes],
+  ["type", 200, heldBytes],
+] as const)(
+  "the operator gateway rejects %s at the namespace before projecting a held reply",
+  async (fault, status, body) => {
+    const { bindings, call } = environmentSite();
+    Object.assign(bindings, recoveryBinding());
+    bindings.ENVIRONMENTS = {
+      getByName: () => ({
+        async fetch() {
+          const headers = new Headers(heldHeaders);
+          if (fault === "cache") headers.delete("Cache-Control");
+          if (fault === "type") headers.set("Content-Type", "text/plain");
+          const response = new Response(body, { status, headers });
+          if (fault === "redirected")
+            Object.defineProperty(response, "redirected", { value: true });
+          return response;
+        },
+      }),
+    };
+    const command = { name: "get_environment", arguments: {} };
+    const page = await call("/p/environment");
+    expect(page.status).toBe(503);
+    expect(await page.text()).not.toContain(heldGateway.incidentEvidence);
+    Object.assign(bindings, recoveryBinding());
+    expect((await call("/p/project", command)).status).toBe(503);
+    Object.assign(bindings, recoveryBinding());
+    const response = await call("/p/mcp", rpc("get_environment"));
+    expect(await response.json()).toMatchObject({
+      error: { code: -32603, message: recoveryRefusal },
+    });
+  },
+);
+test.each(["/p/mcp", "/p/project"])(
+  "recovery closes before oversized %s input finishes cancelling",
+  async (path) => {
+    const { bindings } = environmentSite();
+    const recovery = recoveryBinding();
+    Object.assign(bindings, recovery);
+    const cancelling = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let done = false;
+    const pending = worker
+      .fetch(
+        new Request("https://example.com" + path, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": "16384",
+            "X-Laranja-Command": "1",
+            "Cf-Access-Jwt-Assertion": owner,
+          },
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(16385));
+            },
+            cancel() {
+              cancelling.resolve();
+              return finish.promise;
+            },
+          }),
+        }),
+        bindings,
+      )
+      .finally(() => {
+        done = true;
+        cancelling.resolve();
+      });
+    await cancelling.promise;
+    const blocked = !done;
+    const active = recovery[recoveryReader].active();
+    finish.resolve();
+    expect((await pending).status).toBe(path === "/p/mcp" ? 413 : 400);
+    expect(blocked).toBe(true);
+    expect(active).toBe(false);
+  },
+);
+test("held MCP validates the handshake and rejects malformed envelopes before discovery", async () => {
+  const { bindings, call } = environmentSite();
+  const recovery = recoveryBinding();
+  Object.assign(bindings, recovery);
+  const list = { jsonrpc: "2.0", id: 2, method: "tools/list" };
+  const initialize = {
+    ...list,
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "local", version: "1" },
+    },
+  };
+  const ack = { jsonrpc: "2.0", method: "notifications/initialized" };
+  expect((await call("/p/mcp", initialize)).status).toBe(200);
+  expect((await call("/p/mcp", ack)).status).toBe(202);
+  expect(recovery[recoveryReader].active()).toBe(true);
+  expect(await toolNames(call, owner)).toEqual(["get_environment"]);
+  for (const invalid of [
+    { ...list, params: null },
+    { ...list, params: [] },
+    { ...list, params: { cursor: "unknown" } },
+    { ...list, id: 1.5 },
+    { ...list, extra: true },
+    { ...initialize, params: {} },
+    { ...list, method: "ping", params: false },
+    { ...ack, params: null },
+    {
+      ...list,
+      method: "tools/call",
+      params: { name: "get_environment", arguments: null },
+    },
+  ]) {
+    const attempt = recoveryBinding();
+    Object.assign(bindings, attempt);
+    const reply = await call("/p/mcp", invalid);
+    expect(await reply.text()).not.toContain('"result"');
+    expect(attempt[recoveryReader].active()).toBe(false);
+  }
+});
+
+test("held dashboard preserves the full UTC receipt time", async () => {
+  const { bindings, call } = environmentSite();
+  Object.assign(bindings, recoveryBinding());
+  bindings.ENVIRONMENTS = {
+    getByName: () => ({
+      fetch: () =>
+        Promise.resolve(
+          Response.json(
+            {
+              ...heldGateway,
+              recordedAt: heldGateway.recordedAt + 123,
+            },
+            { headers: heldHeaders },
+          ),
+        ),
+    }),
+  };
+  const page = await call("/p/environment");
+  expect(page.status).toBe(200);
+  const markup = await page.text();
+  expect(markup).toContain("<title>Gateway recovery · Laranja</title>");
+  expect(markup).toContain(
+    '<time datetime="' +
+      DateTime.formatIso(DateTime.makeUnsafe(heldGateway.recordedAt + 123)) +
+      '">',
+  );
+});
+
+test("the private recovery binding rejects mixed reads and dashboard actions before forwarding", async () => {
+  const { bindings, call } = environmentSite();
+  const command = { name: "get_environment", arguments: {} };
+  const calls: string[] = [];
+  let reply: unknown = heldGateway;
+  bindings.ENVIRONMENTS = {
+    getByName: () => ({
+      async fetch(request) {
+        calls.push(request.url);
+        return Response.json(reply, { headers: heldHeaders });
+      },
+    }),
+  };
+  expect((await call("/p/project", command)).status).toBe(503);
+  Object.assign(bindings, recoveryBinding());
+  reply = environmentView;
+  expect((await call("/p/project", command)).status).toBe(503);
+  reply = heldGateway;
+  Object.assign(bindings, recoveryBinding());
+  expect((await call("/p/project", command)).status).toBe(200);
+  const post = browser(
+    { command: JSON.stringify(approval) },
+    owner,
+    "/p/environment",
+  );
+  expect((await worker.fetch(post, bindings)).status).toBe(403);
+  expect(calls).toEqual(
+    Array.from({ length: 3 }, () => "https://coordinator.invalid/_environment"),
+  );
 });
 
 test("dashboard confirms one exact environment action and reloads the view without replay", async () => {

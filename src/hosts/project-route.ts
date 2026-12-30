@@ -9,6 +9,7 @@ import {
   settingsError,
 } from "./dashboard.ts";
 import type { ProductionRelease } from "./environment-contract.ts";
+import { parseRecoveryFrame } from "./environment-protocol.ts";
 import {
   checkedInput,
   commandBody,
@@ -433,11 +434,11 @@ export const projectRoute = Effect.fn("project.route")(function* (
   const body = yield* checkedInput(
     request,
     current,
-    commandBody(request, 16384),
+    commandBody(request, 16384, session.environment?.closeRecovery),
   );
-  const params = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
-    body,
-  );
+  const params = session.environment?.recovery
+    ? parseRecoveryFrame(body)
+    : Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(body);
   if (params._tag === "None") return error(400);
   return Response.json(yield* projectCall(session, params.value), { headers });
 });

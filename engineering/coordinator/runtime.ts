@@ -13,6 +13,13 @@ import {
   type V4WorkerOptions,
 } from "miniflare";
 
+import { heldBody } from "../../src/hosts/environment-binding.ts";
+import {
+  operatorGuard,
+  type RecoveryWindow,
+} from "../../src/hosts/environment-clock.ts";
+import { releaseUnread } from "../../src/hosts/gateway-input.ts";
+import { error } from "../../src/hosts/preview-receipt.ts";
 import type { Scope } from "./environment.ts";
 import { fixtureIssuer } from "./identity-fixture.ts";
 
@@ -36,6 +43,10 @@ interface OperatorRelay {
   readonly orderDigest: string;
 }
 
+type Admission = Pick<RecoveryWindow, "close" | "active"> & {
+  readonly current: () => boolean;
+};
+
 export interface CoordinatorRuntime {
   readonly control: Effect.Effect<
     Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
@@ -57,9 +68,13 @@ export interface CoordinatorRuntime {
     Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
     CoordinatorRuntimeError
   >;
+  // A signed reader owns the request signal and must close its window and
+  // abort the signal on interruption. Mask interruption while joining this
+  // fetch, as bindClients does, so late headers still reach recoveryResponse.
   readonly request: (
     scope: typeof Scope.Type,
     request: Request,
+    window?: Admission,
   ) => Effect.Effect<Response, CoordinatorRuntimeError>;
   readonly restart: Effect.Effect<void, CoordinatorRuntimeError>;
   readonly restartWithGateway: (
@@ -86,6 +101,133 @@ function attempt<A>(
     catch: (cause) => CoordinatorRuntimeError.make({ phase, cause }),
   });
 }
+
+type Dispatch = (
+  scope: typeof Scope.Type,
+  url: string,
+  init: {
+    method: string;
+    headers: [string, string][];
+    body: ArrayBuffer | null;
+    signal: AbortSignal;
+    redirect?: "manual";
+  },
+) => Promise<MiniflareResponse>;
+
+export const coordinatorRequest = (
+  transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
+): CoordinatorRuntime["request"] =>
+  Effect.fn("coordinatorRuntime.request")(
+    function* (scope: typeof Scope.Type, request: Request, window?: Admission) {
+      const url = request.url;
+      const status = new URL(url).pathname === "/_recovery-status";
+      const guard = window && {
+        close: window.close,
+        active: () => window.current() && window.active(),
+      };
+      const dispatch = yield* transport;
+      const body = request.body
+        ? yield* attempt("request", () => request.arrayBuffer())
+        : null;
+      const response = yield* attempt("request", (signal) => {
+        const init = {
+          method: request.method,
+          // Inspect the first status response. Never replay a signed request.
+          ...(status && { redirect: "manual" as const }),
+          headers: Array.from(request.headers.entries()),
+          body,
+          // The signed reader masks interruption while joining this Promise.
+          signal: status ? AbortSignal.any([request.signal, signal]) : signal,
+        };
+        // The window can close while preparing the body. Check immediately
+        // before releasing the signed assertion to Workerd.
+        if (guard && (!status || !guard.active() || init.signal.aborted)) {
+          guard.close();
+          throw new Error("Recovery read no longer active");
+        }
+        return dispatch(scope, url, init);
+      });
+      if (status)
+        return yield* recoveryResponse(response, guard, request.signal);
+      const responseBody = response.body
+        ? yield* attempt("request", () => response.arrayBuffer())
+        : null;
+      return new Response(responseBody, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: Array.from(response.headers.entries()),
+      });
+    },
+    (work, _scope, request, window) =>
+      window
+        ? work.pipe(
+            Effect.onError(() => {
+              window.close();
+              return releaseUnread(request);
+            }),
+          )
+        : work,
+  );
+
+// Inspect the original Workerd metadata and stream before constructing a
+// Bun Response. Standalone control probes have no queued client deliveries.
+export const recoveryResponse = Effect.fnUntraced(function* (
+  reply: MiniflareResponse,
+  window: Pick<RecoveryWindow, "close" | "active"> = {
+    close: () => {},
+    active: () => true,
+  },
+  signal?: AbortSignal,
+) {
+  const { body, headers, redirected, status } = reply;
+  // An interrupted fetch can fulfill under the mask before the stream
+  // reader starts. Keep ownership of any untouched body through cancellation.
+  const discard = Effect.gen(function* () {
+    window.close();
+    if (body && !body.locked && !reply.bodyUsed)
+      yield* attempt("request", () => body.cancel()).pipe(Effect.ignore);
+  }).pipe(Effect.uninterruptible);
+  if (body && !(body instanceof ReadableStream)) {
+    yield* discard;
+    return error(503);
+  }
+  const read = heldBody(
+    {
+      body,
+      // Preserve the live disturbance check through the operator guard.
+      get bodyUsed() {
+        return reply.bodyUsed;
+      },
+      headers,
+      redirected,
+      status,
+    },
+    window,
+    signal,
+  );
+  const current = () => window.active() && !signal?.aborted;
+  return yield* Effect.suspend(() =>
+    current() ? read : Effect.fail(error(503)),
+  ).pipe(
+    operatorGuard(window.close),
+    Effect.interruptible,
+    Effect.onError(() => discard),
+    Effect.match({
+      onFailure: (response) => response,
+      onSuccess: (body) => {
+        const response = new Response(body, {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          },
+        });
+        if (current()) return response;
+        window.close();
+        return error(503);
+      },
+    }),
+  );
+});
 
 const bundle = Effect.fnUntraced(function* (entry: string) {
   const result = yield* attempt("bundle", () =>
@@ -322,31 +464,14 @@ export function withRuntime<A, E, R>(
         });
       return current.value;
     });
-    const request = Effect.fn("coordinatorRuntime.request")(function* (
-      scope: typeof Scope.Type,
-      request: Request,
-    ) {
-      const { namespace } = yield* resources;
-      const body = request.body
-        ? yield* attempt("request", () => request.arrayBuffer())
-        : null;
-      const response = yield* attempt("request", (signal) =>
-        namespace.get(namespace.idFromName(scope)).fetch(request.url, {
-          method: request.method,
-          headers: Array.from(request.headers.entries()),
-          body,
-          signal,
-        }),
-      );
-      const responseBody = response.body
-        ? yield* attempt("request", () => response.arrayBuffer())
-        : null;
-      return new Response(responseBody, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: Array.from(response.headers.entries()),
-      });
-    });
+    const request = coordinatorRequest(
+      Effect.map(
+        resources,
+        ({ namespace }) =>
+          (scope, url, init) =>
+            namespace.get(namespace.idFromName(scope)).fetch(url, init),
+      ),
+    );
     return yield* use({
       request,
       restart: restart(),

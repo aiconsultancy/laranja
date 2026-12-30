@@ -1,33 +1,162 @@
-import { Clock, Context, Effect, Stream } from "effect";
+import { Cause, Clock, Context, Effect, Stream } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { verificationClock } from "./verification-clock.ts";
+
 const error = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+// A held reader owns one intact stream. Never take a caller's lock or
+// interpret the remaining suffix as a complete command.
+export function requestBody(request: Request, closeRecovery?: () => void) {
+  const body = request.body;
+  if (closeRecovery && (request.bodyUsed || body?.locked)) {
+    closeRecovery();
+    return null;
+  }
+  return body;
+}
+
+// A rejected request or reply can still own an open stream. Never take a
+// caller's lock, and join cancellation before releasing the request.
+export const releaseUnread = Effect.fnUntraced(function* (
+  message: Pick<Response, "body" | "bodyUsed">,
+) {
+  const { body } = message;
+  if (body && !message.bodyUsed && !body.locked)
+    yield* Effect.tryPromise({
+      try: () => body.cancel(),
+      catch: () => error(503),
+    }).pipe(Effect.ignore, Effect.uninterruptible);
+});
+
+// Read only intrinsic slots. A producer may shadow getters or supply a
+// different prototype, including a proxy with side effects.
+const bufferPrototype: unknown =
+  typeof Buffer === "undefined" ? undefined : Buffer.prototype;
+const typedArray = Reflect.getPrototypeOf(Uint8Array.prototype);
+const slot = (key: PropertyKey) =>
+  typedArray && Reflect.getOwnPropertyDescriptor(typedArray, key)?.get;
+const lengthOf = slot("length");
+const nameOf = slot(Symbol.toStringTag);
+const offsetOf = slot("byteOffset");
+const bufferOf = slot("buffer");
+const bufferLength = Reflect.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength",
+)?.get;
+const resizable = Reflect.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "resizable",
+)?.get;
+
+function fixedBuffer(value: unknown): value is ArrayBuffer {
+  // The ArrayBuffer getter rejects shared storage, including growable buffers.
+  return (
+    typeof bufferLength?.call(value) === "number" &&
+    resizable?.call(value) !== true
+  );
+}
+
+// Use a fixed view of the exact range, including the offset of a pooled Buffer.
+// Detached, shared and resizable storage cannot supply a stable byte range.
+export function chunkBytes(chunk: unknown) {
+  try {
+    if (!ArrayBuffer.isView(chunk) || nameOf?.call(chunk) !== "Uint8Array")
+      return "non-byte";
+    // A view cannot be a proxy. Compare only its immediate prototype by
+    // identity, without inspecting a producer-supplied prototype or getter.
+    const prototype = Reflect.getPrototypeOf(chunk);
+    if (prototype !== Uint8Array.prototype && prototype !== bufferPrototype)
+      return "invalid";
+    const buffer: unknown = bufferOf?.call(chunk);
+    const offset: unknown = offsetOf?.call(chunk);
+    const length: unknown = lengthOf?.call(chunk);
+    if (
+      Object.hasOwn(chunk, "length") ||
+      !fixedBuffer(buffer) ||
+      typeof offset !== "number" ||
+      typeof length !== "number"
+    )
+      return "invalid";
+    return new Uint8Array(buffer, offset, length);
+  } catch {
+    return "invalid";
+  }
+}
+
+export function copyChunk(bytes: Uint8Array, offset: number, chunk: unknown) {
+  const view = chunkBytes(chunk);
+  if (typeof view === "string") return view;
+  const length = view.length;
+  if (length > bytes.length - offset) return "overflow";
+  try {
+    bytes.set(view, offset);
+    return offset + length;
+  } catch {
+    return "invalid";
+  }
+}
+
+export const readBytes = Effect.fnUntraced(function* (
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  close: (() => void) | undefined,
+  malformed: () => Response,
+  overflow: () => Response = malformed,
+) {
+  const bytes = new Uint8Array(limit);
+  let used = 0;
+  let refuse = malformed;
+  const fail = () => {
+    close?.();
+    return refuse();
+  };
+  const read = Stream.runForEach(
+    Stream.fromReadableStream({ evaluate: () => body, onError: fail }),
+    (chunk) => {
+      const next = copyChunk(bytes, used, chunk);
+      if (typeof next !== "number") {
+        if (next === "overflow" || (!close && next === "non-byte"))
+          refuse = overflow;
+        return Effect.fail(fail());
+      }
+      used = next;
+      return Effect.void;
+    },
+  );
+  // A rejecting cancellation can replace the original typed failure with
+  // a private defect. Keep its public refusal and preserve interruption.
+  yield* close
+    ? read.pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () => Effect.fail(fail()),
+        ),
+      )
+    : read;
+  return bytes.subarray(0, used);
+});
+
 export const boundedBody = Effect.fn("gateway.boundedBody")(function* (
   request: Request,
   limit: number,
+  closeRecovery?: () => void,
 ) {
   const size = Number(request.headers.get("content-length"));
   if (!Number.isSafeInteger(size) || size <= 0 || size > limit)
     return yield* Effect.fail(error(400));
-  const body = request.body;
+  const body = requestBody(request, closeRecovery);
   if (!body) return yield* Effect.fail(error(400));
-  const bytes = new Uint8Array(size);
-  let used = 0;
-  yield* Stream.runForEach(
-    Stream.fromReadableStream({
-      evaluate: () => body,
-      onError: () => error(400),
-    }),
-    (chunk) => {
-      if (chunk.length > size - used) return Effect.fail(error(400));
-      bytes.set(chunk, used);
-      used += chunk.length;
-      return Effect.void;
-    },
-  );
-  if (used !== size) return yield* Effect.fail(error(400));
+  const bytes = yield* readBytes(body, size, closeRecovery, () => error(400));
+  if (bytes.length !== size) return yield* Effect.fail(error(400));
+  if (closeRecovery)
+    return yield* Effect.try({
+      try: () =>
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          bytes,
+        ),
+      catch: () => error(400),
+    });
   return new TextDecoder().decode(bytes);
 });
 export const form = Effect.fn("gateway.form")(function* (
@@ -49,6 +178,7 @@ export const form = Effect.fn("gateway.form")(function* (
 export const commandBody = Effect.fn("gateway.commandBody")(function* (
   request: Request,
   limit: number,
+  closeRecovery?: () => void,
 ) {
   const origin = request.headers.get("Origin");
   if (
@@ -61,7 +191,7 @@ export const commandBody = Effect.fn("gateway.commandBody")(function* (
     "application/json"
   )
     return yield* Effect.fail(error(415));
-  return yield* boundedBody(request, limit);
+  return yield* boundedBody(request, limit, closeRecovery);
 });
 
 // Limit cancellation to pre-dispatch work. Joining the losing fiber keeps
@@ -120,19 +250,6 @@ export const projectAccess = Effect.fnUntraced(function* <
   }).pipe(Effect.catchDefect(() => Effect.fail(error(403))));
 });
 
-// Before a reader takes ownership, the request owner releases an
-// unread stream. Once consumed, the Effect stream joins its own finalizer.
-export function releaseUnread(request: Request) {
-  return Effect.suspend(() => {
-    const body = request.body;
-    if (!body || request.bodyUsed || body.locked) return Effect.void;
-    return Effect.tryPromise({
-      try: () => body.cancel(),
-      catch: () => error(403),
-    }).pipe(Effect.ignore);
-  });
-}
-
 export function checkedInput<A>(
   request: Request,
   current: (() => boolean) | undefined,
@@ -181,20 +298,22 @@ export const PipelineHandoff = Context.Reference<
 // Capture ownership once in acquire, before interruption can skip cleanup.
 export function admitPipeline<A, E>(
   request: Request,
-  installed: boolean,
-  scoped: boolean,
+  profile:
+    | { installed: boolean; scoped: boolean }
+    | { closeRecovery: () => void },
   handle: Effect.Effect<A, E>,
 ) {
+  const recovery = "closeRecovery" in profile;
   const admission = Effect.gen(function* () {
     const handoff = yield* PipelineHandoff;
     const caller = yield* Effect.fiber;
     const accepted = yield* Effect.try({
       try: () =>
         handoff
-          ? handoff.accept(request, caller) && installed
+          ? handoff.accept(request, caller) && !recovery && profile.installed
           : !(request instanceof PipelineRequest) &&
             (!request.headers.has(pipelineMarker) ||
-              new URL(request.url).pathname !== "/p/project"),
+              (!recovery && new URL(request.url).pathname !== "/p/project")),
       catch: () => error(403),
     }).pipe(Effect.orElseSucceed(() => false));
     return { accepted, handoff };
@@ -203,9 +322,15 @@ export function admitPipeline<A, E>(
     admission,
     ({ accepted }): Effect.Effect<A, E | Response> =>
       accepted ? handle : Effect.fail(error(403)),
-    ({ accepted, handoff }) => {
+    ({ accepted, handoff }, exit) => {
+      // Admission can refuse or be interrupted before the recovery guard
+      // starts. Revoke before joining either side of a substituted request.
+      const abandon = recovery && exit._tag === "Failure";
+      if (abandon) profile.closeRecovery();
       if (!accepted && handoff) return handoff.release(request);
-      return !accepted || scoped ? releaseUnread(request) : Effect.void;
+      return !accepted || (!recovery && profile.scoped) || abandon
+        ? releaseUnread(request)
+        : Effect.void;
     },
   );
 }

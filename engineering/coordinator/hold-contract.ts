@@ -2,7 +2,17 @@ import { Schema } from "effect";
 
 import { Principal } from "../../src/hosts/access.ts";
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
-import { Version } from "../../src/hosts/gateway-version.ts";
+import {
+  GatewayGeneration,
+  GatewaySelection,
+  GatewayRecoveryHistory,
+  IncidentEvidencePin,
+} from "../../src/hosts/held-gateway.ts";
+export {
+  GatewayGeneration,
+  GatewaySelection,
+  IncidentEvidencePin,
+} from "../../src/hosts/held-gateway.ts";
 import { Deployment, approval } from "../../src/hosts/platform-receipts.ts";
 import { EvidenceId } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
@@ -12,10 +22,6 @@ import { Expiry } from "./permissions.ts";
 export const GatewayEvidencePin = EvidenceId.pipe(
   Schema.brand("GatewayEvidencePin"),
 );
-export const IncidentEvidencePin = EvidenceId.pipe(
-  Schema.brand("IncidentEvidencePin"),
-);
-
 // The independent operator stages the exact affected deployment and release.
 // No caller-supplied incident facts, no recovery execution or release command.
 export const Order = Schema.Struct({
@@ -49,16 +55,6 @@ export const DispatchRequest = Schema.Struct({
   action: Schema.Literal("DispatchGatewayRollback"),
   decision: GatewayDecision,
 });
-// Only a witnessed fresh gateway, its first promotion and one recovery.
-// These numbers never advance the held application's generation.
-export const GatewayGeneration = Schema.Natural.check(
-  Schema.isLessThanOrEqualTo(2),
-).pipe(Schema.brand("GatewayGeneration"));
-export const GatewaySelection = Schema.Struct({
-  generation: GatewayGeneration,
-  deployment: Deployment.fields.id,
-  version: Version,
-});
 export const GatewayReservation = Schema.Struct({
   retained: GatewaySelection,
   base: GatewaySelection,
@@ -81,11 +77,7 @@ export const RecoveryStatus = Schema.Struct({
   target: Target,
   incidentEvidence: IncidentEvidencePin,
   recordedAt: Timestamp,
-  gateway: Schema.Struct({
-    installed: GatewaySelection,
-    promoted: GatewaySelection,
-    restored: GatewaySelection,
-  }),
+  gateway: GatewayRecoveryHistory,
   writes: Schema.Literal("held"),
   next: Schema.Literal("independent-review"),
 });

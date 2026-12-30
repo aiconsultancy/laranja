@@ -831,7 +831,7 @@ test.each([
               });
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
-              yield* restartAndCheckHold();
+              yield* restartAndCheckHold("suspend");
               expect(yield* status(agent, "Request")).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(409);
               expect((yield* confirm(backup)).status).toBe(409);

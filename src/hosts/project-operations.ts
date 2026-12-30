@@ -6,10 +6,13 @@ import { EventPage } from "./change-events.ts";
 import {
   EnvironmentInput,
   EnvironmentQuery,
+  EnvironmentRead,
+  HeldGateway,
   EnvironmentView,
   type EnvironmentSession,
 } from "./environment-contract.ts";
 import { PhaseQuery, PhasePage, phasePage } from "./environment-events.ts";
+import { RequestBody } from "./environment-protocol.ts";
 import { PipelineHandoff } from "./gateway-input.ts";
 import { ManagedTestHistory } from "./managed-run-contract.ts";
 import {
@@ -160,7 +163,14 @@ export function atDispatch<A, E, D, F>(
 }
 
 // Keep the typed handler together with the codecs at the heterogeneous transport boundary.
-function operation<const N extends string, I, E, O, F>(
+function operation<
+  const N extends string,
+  I,
+  E,
+  O,
+  F,
+  Ordinary extends Schema.Constraint = Schema.Codec<O, F>,
+>(
   {
     name,
     cli,
@@ -179,7 +189,12 @@ function operation<const N extends string, I, E, O, F>(
   input: Schema.Codec<I, E>,
   output: Schema.Codec<O, F>,
   execute: (session: ProjectSession, args: I) => Effect.Effect<O, Response>,
+  ordinary?: Ordinary,
 ) {
+  const permitted = (session: ProjectSession) =>
+    (!session.environment?.recovery || name === "get_environment") &&
+    allowed(session);
+  const publicOutput = ordinary ?? output;
   const codec = Schema.toCodecJson(input);
   const decode = Schema.decodeUnknownEffect(codec, strict);
   const run = Effect.fn("project." + name)(function* (
@@ -189,7 +204,7 @@ function operation<const N extends string, I, E, O, F>(
     const handoff = yield* PipelineHandoff;
     if (handoff && name !== "get_pipeline")
       return yield* Effect.fail(reject(403));
-    if (!allowed(session)) return yield* Effect.fail(reject(403));
+    if (!permitted(session)) return yield* Effect.fail(reject(403));
     const parsed = yield* decode(args).pipe(Effect.mapError(() => reject(400)));
     const current = handoff
       ? () =>
@@ -209,14 +224,15 @@ function operation<const N extends string, I, E, O, F>(
     name,
     cli,
     input: codec,
-    output,
-    allowed,
+    output: publicOutput,
+    allowed: permitted,
     run,
     tool: {
       name,
       description,
       inputSchema: document(input),
-      outputSchema: document(output),
+      // Keep ordinary discovery byte-compatible across a gateway rollback.
+      outputSchema: document(publicOutput),
       annotations: {
         readOnlyHint,
         destructiveHint: !readOnlyHint,
@@ -241,6 +257,20 @@ const pipeline = Effect.fnUntraced(function* (session: ProjectSession) {
   return history;
 });
 
+const recoverySchema = document(HeldGateway);
+export function environmentTool<T extends { readonly name: string }>(
+  tool: T,
+  recovery: boolean,
+) {
+  return recovery && tool.name === "get_environment"
+    ? {
+        ...tool,
+        description:
+          "Read the held gateway recovery and the next independent review. No release actions are available.",
+        outputSchema: recoverySchema,
+      }
+    : tool;
+}
 export const operations = [
   operation(
     {
@@ -331,8 +361,17 @@ export const operations = [
       readOnlyHint: true,
     },
     EnvironmentQuery,
+    EnvironmentRead,
+    ({ environment }, q) =>
+      environment
+        ? environment.get(q).pipe(
+            Effect.filterOrFail(
+              (view) => "writes" in view === (environment.recovery === true),
+              () => reject(503),
+            ),
+          )
+        : Effect.fail(reject(404)),
     EnvironmentView,
-    (s, q) => s.environment?.get(q) ?? Effect.fail(reject(404)),
   ),
   operation(
     {
@@ -351,9 +390,11 @@ export const operations = [
             .get({})
             .pipe(
               Effect.flatMap((view) =>
-                phasePage(s.actor, view, q).pipe(
-                  Effect.mapError(() => reject(503)),
-                ),
+                "writes" in view
+                  ? Effect.fail(reject(409))
+                  : phasePage(s.actor, view, q).pipe(
+                      Effect.mapError(() => reject(503)),
+                    ),
               ),
             )
         : Effect.fail(reject(404)),
@@ -451,6 +492,13 @@ export const projectCall = Effect.fn("project.call")(function* (
     params,
     strict,
   ).pipe(Effect.mapError(() => reject(400)));
+  if (session.environment?.recovery && call.name === "get_environment")
+    yield* Schema.decodeUnknownEffect(
+      RequestBody,
+      strict,
+    )({ method: "tools/call", params }).pipe(
+      Effect.mapError(() => reject(400)),
+    );
   const op = operations.find((o) => o.name === call.name);
   if (!op || (op.name === "get_pipeline" && !session.pipeline))
     return yield* Effect.fail(reject(400));

@@ -1,62 +1,51 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { Effect, Schema, Stream } from "effect";
+import { Clock, Effect, Fiber, Latch, Schema } from "effect";
+import { TestClock } from "effect/testing";
 
-import { EnvironmentView } from "../src/hosts/environment-contract.ts";
+import {
+  EnvironmentView,
+  HeldGateway,
+} from "../src/hosts/environment-contract.ts";
 import {
   phasePage,
   PhaseQuery,
   PhasePage,
 } from "../src/hosts/environment-events.ts";
 import {
-  EnvironmentStdio,
-  serveEnvironmentStdio,
-} from "../src/hosts/environment-stdio.ts";
-import { operations } from "../src/hosts/project-operations.ts";
+  operations,
+  environmentTool,
+} from "../src/hosts/project-operations.ts";
 import { PlanError } from "../src/preview-plan/index.ts";
 import {
   directEnvironmentView,
   platformEnvironmentView,
   platformRelease,
 } from "./environment-client-fixture.ts";
-import { owner, policy, trackedAccess } from "./site-fixture.ts";
+import {
+  jsonrpc,
+  initialize,
+  ready,
+  start,
+  list,
+  get,
+  operation,
+  events,
+  encode,
+  bytes,
+  decode,
+  readerIdentity,
+  client,
+  gatewayView as view,
+} from "./environment-stdio-client.ts";
+import { heldGateway } from "./held-gateway-fixture.ts";
 
-const jsonrpc = "2.0";
-const initialize = {
-  jsonrpc,
-  id: 1,
-  method: "initialize",
-  params: {
-    protocolVersion: "2025-11-25",
-    capabilities: {},
-    clientInfo: { name: "ünit", version: "0.1.0" },
-  },
-};
-const ready = { jsonrpc, method: "notifications/initialized" };
-const start = [initialize, ready];
-const list = { jsonrpc, method: "tools/list", id: 2 };
-const get = {
-  jsonrpc,
-  method: "tools/call",
-  id: 3,
-  params: { name: "get_environment", arguments: {} },
-};
-const operation = "publish-welcome";
-const events = {
-  ...get,
-  id: "events-4",
-  params: { name: "get_environment_events", arguments: { operation } },
-};
 const deniedReads = [get.id, events.id].map((id) => ({
   jsonrpc,
   id,
   error: { code: -32003, message: "Access denied" },
 }));
-const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const bytes = (...messages: readonly unknown[]) =>
-  Buffer.from(messages.map((m) => encode(m) + "\n").join(""));
-const decode = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
 const fields = Schema.decodeUnknownSync(
   Schema.Struct({
     id: Schema.Union([Schema.String, Schema.Int]),
@@ -240,77 +229,6 @@ test("invalid UTF-8, duplicate names, batches and unfinished or oversized frames
     ).toHaveLength(1);
 });
 
-const readerIdentity = Effect.fnUntraced(function* () {
-  const raw = encode({
-    ...policy,
-    changeScope: { organizationId: "studio", projectId: "welcome" },
-  });
-  const actor = yield* trackedAccess(
-    raw,
-    new Request("https://example.org/p/mcp", {
-      headers: { "Cf-Access-Jwt-Assertion": owner },
-    }),
-  );
-  return actor;
-});
-
-const client = Effect.fnUntraced(function* (
-  respond: (value: unknown) => Response,
-  stop = false,
-  after?: string,
-  request: typeof get | typeof list = get,
-) {
-  const input = bytes(
-    ...start,
-    { ...get, id: 11, params: { name: "act_environment" } },
-    request,
-    {
-      ...events,
-      params: { ...events.params, arguments: { operation, after } },
-    },
-  );
-  const actor = yield* readerIdentity();
-  const output: unknown[] = [];
-  const calls: string[] = [];
-  const session = serveEnvironmentStdio.pipe(
-    Effect.provideService(EnvironmentStdio, {
-      actor,
-      current: () => true,
-      writable: Effect.void,
-      input: Stream.fromIterable(Array.from(input, (n) => Uint8Array.of(n))),
-      post: (body) =>
-        Effect.sync(() => {
-          calls.push(body);
-          if (calls.length === 1)
-            return Response.json({
-              jsonrpc,
-              id: 1,
-              result: {
-                protocolVersion: "2025-11-25",
-                capabilities: { tools: {} },
-                serverInfo: { name: "laranja", version: "0.1.0" },
-              },
-            });
-          return respond({
-            jsonrpc,
-            id: 3,
-            result: {
-              content: [{ type: "text", text: encode(directEnvironmentView) }],
-              structuredContent: directEnvironmentView,
-            },
-          });
-        }),
-      write: (frame) => {
-        if (stop && output.length === 2)
-          throw PlanError.make({ phase: "output" });
-        output.push(decode(Buffer.from(frame).toString()));
-      },
-    }),
-  );
-  const outcome = yield* Effect.result(session);
-  return { calls, output, outcome };
-});
-
 test("fragmented requests use an allowlist and stop after an output failure", () =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -327,19 +245,197 @@ test("fragmented requests use an allowlist and stop after an output failure", ()
     }),
   ));
 
+test("forbidden tools and invalid envelopes close recovery before a fresh-ID read", () =>
+  Effect.gen(function* () {
+    for (const request of [
+      events,
+      { ...get, params: { name: events.params.name } },
+      { ...get, params: { name: events.params.name, arguments: null } },
+      {
+        ...get,
+        params: { name: events.params.name, arguments: { operation: 42 } },
+      },
+      { ...get, params: { name: "act_environment" } },
+      [events],
+    ]) {
+      const result = yield* client(
+        () => Response.json({}),
+        false,
+        undefined,
+        request,
+        "retry",
+      );
+      expect(result.refused).toBe(true);
+      // A batch fails envelope decoding before even initialization can run.
+      const batch = Array.isArray(request);
+      expect(result.calls).toHaveLength(batch ? 0 : 1);
+      expect(result.output[2]).toMatchObject({
+        id: 12,
+        error: { code: batch ? -32600 : -32003 },
+      });
+    }
+  }).pipe(Effect.runPromise));
+
+test("malformed initialization and tool notifications close recovery before valid initialization", () =>
+  Effect.gen(function* () {
+    for (const frame of [
+      { ...ready, params: null },
+      { method: events.method, jsonrpc, params: events.params },
+    ]) {
+      const result = yield* client(
+        () => view(get.id, heldGateway),
+        false,
+        undefined,
+        get,
+        "retry",
+        { beforeReady: [frame] },
+      );
+      expect(result.refused).toBe(true);
+      if (frame.params === null) {
+        // Both frames were buffered. Refuse before even forwarding initialize.
+        expect(result.calls).toHaveLength(0);
+        expect(result.output[1]).toMatchObject({
+          id: null,
+          error: { code: -32600 },
+        });
+        expect(result.output.at(-1)).toMatchObject({
+          id: 12,
+          error: { code: -32600 },
+        });
+        continue;
+      }
+      expect(result.calls).toHaveLength(1);
+      expect(result.output[2]).toMatchObject({
+        id: 12,
+        error: { code: -32003 },
+      });
+    }
+  }).pipe(Effect.runPromise));
+
+test("recovery refusals close shared access before blocked producer cleanup or output", () =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    yield* Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      for (const failure of ["conflict", "timeout", "mismatch", "malformed"]) {
+        const timeout = failure === "timeout";
+        const waiting = yield* Latch.make();
+        const blocked = yield* Latch.make();
+        const resume = yield* Latch.make();
+        let cancelled = false;
+        let closed = false;
+        const pause = (refused: boolean) =>
+          Effect.gen(function* () {
+            closed = refused;
+            yield* blocked.open;
+            yield* resume.await;
+          });
+        const session = yield* client(
+          () => {
+            waiting.openUnsafe();
+            if (failure === "mismatch")
+              return view(get.id, {
+                ...heldGateway,
+                incidentEvidence: heldGateway.evidence,
+              });
+            if (failure === "malformed")
+              return Response.json({ jsonrpc, id: get.id, result: {} });
+            if (!timeout)
+              return Response.json({
+                jsonrpc,
+                id: get.id,
+                error: { code: -32009, message: "Conflict" },
+              });
+            return new Response(
+              new ReadableStream({
+                cancel() {
+                  cancelled = true;
+                },
+              }),
+              { headers: { "content-type": "application/json" } },
+            );
+          },
+          false,
+          undefined,
+          get,
+          "retry",
+          failure === "conflict" || timeout
+            ? { capacity: pause }
+            : { join: pause },
+        ).pipe(Effect.forkChild);
+        yield* waiting.await;
+        if (timeout) yield* TestClock.adjust("10 seconds");
+        yield* blocked.await;
+        const refusedAtBlock = closed;
+        yield* resume.open;
+        expect(refusedAtBlock).toBe(true);
+        const result = yield* Fiber.join(session);
+        expect(result.refused).toBe(true);
+        expect(cancelled).toBe(timeout);
+        expect(result.calls).toHaveLength(3);
+        expect(result.output[1]).toMatchObject({
+          id: get.id,
+          error: { code: failure === "conflict" ? -32009 : -32603 },
+        });
+        expect(result.output[2]).toMatchObject({
+          id: 12,
+          error: { code: -32003 },
+        });
+      }
+    }).pipe(Effect.provide(TestClock.layer()));
+  }).pipe(Effect.runPromise));
+
+test("a recovery conflict or inconsistent pin closes the session before a fresh-ID retry", () =>
+  Effect.gen(function* () {
+    const retry = (first: Response) => {
+      let sent = false;
+      return client(
+        () => {
+          if (sent) return view(12, heldGateway);
+          sent = true;
+          return first;
+        },
+        false,
+        undefined,
+        get,
+        "retry",
+      );
+    };
+    const accepted = yield* retry(view(get.id, heldGateway));
+    expect(data(accepted.output[2])).toEqual(heldGateway);
+    expect(accepted.calls).toHaveLength(4);
+    expect(accepted.refused).toBe(false);
+    for (const [first, code] of [
+      [
+        Response.json({
+          id: get.id,
+          jsonrpc,
+          error: { code: -32009, message: "private-token" },
+        }),
+        -32009,
+      ],
+      [
+        view(get.id, {
+          ...heldGateway,
+          incidentEvidence: heldGateway.evidence,
+        }),
+        -32603,
+      ],
+    ] as const) {
+      const { calls, output, refused } = yield* retry(first);
+      expect(refused).toBe(true);
+      expect(output[1]).toMatchObject({ error: { code } });
+      expect(output[2]).toMatchObject({ id: 12, error: { code: -32003 } });
+      expect(calls).toHaveLength(3);
+      expect(encode(output)).not.toContain("private-token");
+      expect(encode(output)).not.toContain("structuredContent");
+    }
+  }).pipe(Effect.runPromise));
+
 test("an inconsistent, oversized or private gateway reply cannot reach stdout", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const error = { code: -32003, message: "private-token" };
-      const view = (id: string | number, value: unknown) =>
-        Response.json({
-          id,
-          jsonrpc,
-          result: {
-            content: [{ type: "text", text: encode(value) }],
-            structuredContent: value,
-          },
-        });
       const actor = yield* readerIdentity();
       const query = yield* Schema.decodeEffect(PhaseQuery)({
         operation,
@@ -392,6 +488,70 @@ test("an inconsistent, oversized or private gateway reply cannot reach stdout", 
         expect(data(output[2])).toEqual(valid);
         expect(data(output[3])).toEqual(page);
       }
+      const held = yield* client(
+        () => view(get.id, heldGateway),
+        false,
+        undefined,
+        get,
+        true,
+      );
+      expect(data(held.output[1])).toEqual(heldGateway);
+      expect(held.calls).toHaveLength(3);
+      for (const [index, id] of [
+        [2, events.id],
+        [3, 12],
+      ] as const)
+        expect(held.output[index]).toMatchObject({
+          id,
+          error: { code: -32003 },
+        });
+      const expired = yield* client(
+        () => view(get.id, heldGateway),
+        false,
+        undefined,
+        get,
+        "expire-at-output",
+      );
+      expect(expired.calls).toHaveLength(3);
+      expect(expired.output[1]).toMatchObject({
+        id: get.id,
+        error: { code: -32003 },
+      });
+      expect(encode(expired.output)).not.toContain(
+        heldGateway.incidentEvidence,
+      );
+      expect(encode(expired.output)).not.toContain("structuredContent");
+      for (const invalid of [
+        { ...heldGateway, scope: "foreign/welcome/production" },
+        { ...heldGateway, incidentEvidence: heldGateway.evidence },
+        { ...heldGateway, current: heldGateway.planId },
+        { ...heldGateway, recordedAt: heldGateway.recordedAt + 1 },
+        {
+          ...heldGateway,
+          gateway: {
+            ...heldGateway.gateway,
+            restored: {
+              ...heldGateway.gateway.restored,
+              deployment: "59ee3f55-58fe-4ee2-9f1d-1274acb26bf9",
+            },
+          },
+        },
+        { ...heldGateway, operator: "private-token" },
+        directEnvironmentView,
+      ]) {
+        const { output } = yield* client(
+          () => view(get.id, invalid),
+          false,
+          undefined,
+          get,
+          true,
+        );
+        expect(output[1]).toMatchObject({ error: { code: -32603 } });
+        expect(encode(output)).not.toContain("private-token");
+        expect(encode(output)).not.toContain("structuredContent");
+      }
+      const ordinary = yield* client(() => view(get.id, heldGateway));
+      expect(ordinary.output[2]).toMatchObject({ error: { code: -32603 } });
       const foreign = {
         ...platformEnvironmentView,
         platform: {
@@ -810,3 +970,43 @@ test("a reply that fits only without the terminating LF falls back to one comple
       });
     }),
   ));
+
+test("operator discovery uses an object schema and leaves ordinary environment discovery unchanged", () =>
+  Effect.gen(function* () {
+    for (const { tool } of operations) {
+      expect(tool.inputSchema).toMatchObject({ type: "object" });
+      expect(tool.outputSchema).toMatchObject({ type: "object" });
+    }
+    const op = operations.find((op) => op.name === "get_environment");
+    if (!op) return yield* Effect.die("Missing environment operation");
+    const tool = environmentTool(op.tool, true);
+    for (const [actual, type] of [
+      [op.tool.outputSchema, EnvironmentView],
+      [tool.outputSchema, HeldGateway],
+    ] as const) {
+      const { schema, definitions } = Schema.toJsonSchemaDocument(type, {
+        onExcessProperty: "error",
+      });
+      expect(actual).toEqual({ ...schema, $defs: definitions });
+    }
+    const respond = () =>
+      Response.json({ jsonrpc, id: list.id, result: { tools: [tool] } });
+    const scoped = yield* client(respond, false, undefined, list, true);
+    expect(scoped.output[1]).toMatchObject({ result: { tools: [tool] } });
+    for (const tools of [
+      [tool, { name: "apply_project_config" }],
+      [tool, op.tool],
+      [],
+    ]) {
+      const mixed = yield* client(
+        () => Response.json({ jsonrpc, id: list.id, result: { tools } }),
+        false,
+        undefined,
+        list,
+        true,
+      );
+      expect(mixed.output[1]).toMatchObject({ error: { code: -32603 } });
+    }
+    const mixed = yield* client(respond, false, undefined, list);
+    expect(mixed.output[2]).toMatchObject({ error: { code: -32603 } });
+  }).pipe(Effect.runPromise));

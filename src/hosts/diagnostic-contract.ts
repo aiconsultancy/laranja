@@ -15,9 +15,7 @@ export const Release = Schema.Struct({
   generation: Generation.check(Schema.isGreaterThan(0)),
   artifactDigest: Receipt.fields.artifactDigest,
 });
-export const Timestamp = Schema.Int.check(
-  Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
-).pipe(Schema.brand("DiagnosticTimestamp"));
+export { Timestamp } from "./diagnostic-time.ts";
 export const Role = Schema.Literals(["candidate", "serving"]);
 
 export const Termination = Schema.Struct({

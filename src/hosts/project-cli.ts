@@ -1,7 +1,21 @@
-import { Clock, Console, Duration, Effect, Scheduler, Schema } from "effect";
+import {
+  Clock,
+  Console,
+  Duration,
+  Effect,
+  Scheduler,
+  Schema,
+  type Scope,
+} from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { gatewayControl } from "./cloud.ts";
+import { refuseOperator, type RecoveryWindow } from "./environment-clock.ts";
+import {
+  HeldGateway,
+  recoveryReader,
+  recoveryRefusal,
+} from "./environment-contract.ts";
 import {
   beforeDispatch,
   releaseUnread,
@@ -295,6 +309,106 @@ const readPipeline = Effect.fnUntraced(function* (
     Effect.provideService(Scheduler.PreventSchedulerYield, true),
   );
 });
+
+// Keep held refusals out of the ordinary project retry guidance.
+export class HeldReadError extends Schema.TaggedError<HeldReadError>()(
+  "HeldReadError",
+  {
+    phase: PlanError.fields.phase,
+    guidance: Schema.Literal(recoveryRefusal),
+    notificationFailed: Schema.Boolean,
+  },
+) {
+  override get message() {
+    return this.guidance;
+  }
+}
+
+// Operator-only entry point. The independent session supplies its own
+// confirmed view (absent before reconciliation) and synchronous output sink.
+const encodeHeld = Schema.encodeEffect(Schema.fromJsonString(HeldGateway));
+const conflict = () => PlanError.make({ phase: "conflict" });
+export const heldEnvironmentCommand = Effect.fn("cli.readHeld")(
+  function* (
+    args: readonly string[],
+    session: {
+      readonly [recoveryReader]: true;
+      readonly window: RecoveryWindow;
+      readonly expected: typeof HeldGateway.Type | undefined;
+      // Private in-process handler, already bound to this session's origin,
+      // signed assertion and empty get_environment call. Never read CLI config.
+      // Register joins in this scope. On failure before private cleanup,
+      // call refuseOperator(session) to close the window then notify the host.
+      readonly read: Effect.Effect<unknown, PlanError, Scope.Scope>;
+      readonly refuse: () => void;
+      readonly current: () => boolean;
+      readonly write: (line: string) => undefined;
+    },
+  ) {
+    if (
+      session[recoveryReader] !== true ||
+      args[0] !== "environment" ||
+      args[1] !== "get"
+    )
+      return yield* invalid();
+    const { operation } = yield* prepareProjectCommand(args);
+    if (operation.name !== "get_environment") return yield* invalid();
+    const { expected, read, window } = session;
+    const pin =
+      expected &&
+      (yield* encodeHeld(expected, strict).pipe(Effect.mapError(conflict)));
+    const current = () =>
+      window.active() && session.current() === true && window.active();
+    if (!(yield* Effect.try({ try: current, catch: conflict })))
+      return yield* conflict();
+    const refuse = () => refuseOperator(session);
+    // Inspect the reply and signal failure before joining the producer.
+    const line = yield* Effect.gen(function* () {
+      const view = yield* Schema.decodeUnknownEffect(HeldGateway)(
+        yield* Effect.suspend(() =>
+          current() ? read : Effect.fail(conflict()),
+        ).pipe(
+          Effect.mapError((error) => PlanError.make({ phase: error.phase })),
+        ),
+        strict,
+      ).pipe(Effect.mapError(() => PlanError.make({ phase: "release" })));
+      const encoded = yield* encodeHeld(view).pipe(Effect.mapError(conflict));
+      if (encoded !== pin) return yield* conflict();
+      return encoded;
+    }).pipe(
+      window.timeout(refuse),
+      Effect.mapError((error) =>
+        error._tag === "TimeoutError" ? conflict() : error,
+      ),
+    );
+    // No yield between the final check and delivery.
+    let writing = false;
+    const delivered = yield* Effect.try({
+      try: () => {
+        const write = session.write.bind(session);
+        if (!current()) return false;
+        writing = true;
+        write(line);
+        return true;
+      },
+      catch: () => (writing ? PlanError.make({ phase: "output" }) : conflict()),
+    });
+    if (!delivered) return yield* conflict();
+  },
+  (effect, _args, session) =>
+    effect.pipe(
+      Effect.onError(() => Effect.sync(() => refuseOperator(session))),
+      // Never pass private transport, decoder or session defects to a runner.
+      Effect.catchDefect(() => Effect.fail(conflict())),
+      Effect.mapError(({ phase }) =>
+        HeldReadError.make({
+          phase,
+          guidance: recoveryRefusal,
+          notificationFailed: session.window.notificationFailed,
+        }),
+      ),
+    ),
+);
 
 export const projectCommand = Effect.fn("cli.project")(function* (
   args: readonly string[],

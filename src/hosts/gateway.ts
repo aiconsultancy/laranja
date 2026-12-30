@@ -37,12 +37,11 @@ import {
 } from "./environment-binding.ts";
 import {
   projectAccess,
-  admitPipeline,
   commandBody,
   form,
-  deliverResponse,
   PipelineHandoff,
 } from "./gateway-input.ts";
+import { gatewayRoute } from "./gateway-route.ts";
 import {
   gatewayVersionBinding,
   gatewayVersionHeader,
@@ -976,19 +975,13 @@ export function gatewayHandler(
       ? yield* commandRequest(request, env)
       : error(404);
   });
-  // Keep the request inside the caller's lifetime for in-process clients.
-  return (request: Request, env: Bindings) =>
-    admitPipeline(
-      request,
-      Boolean(preview),
-      scopedInput(new URL(request.url).pathname),
-      handle(request, env),
-    ).pipe(
-      Effect.catch((e) =>
-        Effect.succeed(e instanceof Response ? e : error(503)),
-      ),
-      Effect.flatMap(deliverResponse),
-    );
+  return gatewayRoute(handle, {
+    authorize,
+    session,
+    environmentDashboard,
+    scopedInput,
+    installed: Boolean(preview),
+  });
 }
 
 export function gateway(...args: Parameters<typeof gatewayHandler>) {
