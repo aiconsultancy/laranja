@@ -301,7 +301,7 @@ export const operations = [
     },
     ConfigApplyInput,
     ProjectConfig,
-    (s, q) => s.config.apply(q),
+    (s, q) => s.config.apply(q, s.dispatchCurrent),
   ),
   operation(
     {

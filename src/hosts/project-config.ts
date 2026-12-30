@@ -211,6 +211,7 @@ export function projectConfig(store: Store, actor: Actor) {
       prepare(input).pipe(Effect.map(({ plan }) => plan)),
     apply: Effect.fn("config.apply")(function* (
       input: typeof ConfigApplyInput.Type,
+      current?: () => boolean,
     ) {
       const { plan, key, etag } = yield* prepare(input);
       if (plan.apply.digest !== input.digest) return yield* conflict();
@@ -222,15 +223,19 @@ export function projectConfig(store: Store, actor: Actor) {
         guidance,
         warningHours,
       }).pipe(Effect.mapError(unavailable));
+      const refused = Symbol();
       const saved = yield* Effect.tryPromise({
-        try: () =>
-          store.put(key, encoded, {
+        try: () => {
+          const put = store.put.bind(store);
+          if (current && !current()) throw refused;
+          return put(key, encoded, {
             onlyIf:
               etag === undefined
                 ? { etagDoesNotMatch: "*" }
                 : { etagMatches: etag },
-          }),
-        catch: unavailable,
+          });
+        },
+        catch: (cause) => (cause === refused ? reject(403) : unavailable()),
       });
       if (!saved) return yield* conflict();
       return ProjectConfig.make({

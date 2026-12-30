@@ -178,3 +178,10 @@ export const admitPipeline = Effect.fnUntraced(function* (
   );
   return yield* Effect.fail(error(403));
 });
+
+// Sync checks deferred interruption before the next continuation.
+export function deliverResponse(ready: Response | (() => Response)) {
+  return typeof ready === "function"
+    ? Effect.interruptible(Effect.sync(ready))
+    : Effect.succeed(ready);
+}

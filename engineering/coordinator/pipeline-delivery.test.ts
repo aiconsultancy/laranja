@@ -89,7 +89,6 @@ test.each([...routes, "control"] as const)(
       let sampled = false;
       let delivered = false;
       let expired = false;
-      const now = yield* Clock.currentTimeMillis;
       const wall = () => {
         if (cleaned && !delivered) {
           sampled = true;
@@ -129,6 +128,7 @@ test.each([...routes, "control"] as const)(
               },
               () => {},
             );
+      const now = yield* Clock.currentTimeMillis;
       yield* read.pipe(
         Effect.flatMap((response) => {
           delivered = true;
@@ -183,3 +183,40 @@ for (const masked of [false, true])
       }).pipe(Effect.runPromise);
     },
   );
+
+test("interruption at MCP admission joins cancellation of the unread body", () => {
+  const controller = new AbortController();
+  return Effect.gen(function* () {
+    const { db, host } = yield* fixture;
+    let joined = false;
+    const input = new Request(origin + "/p/mcp", {
+      method: "POST",
+      body: new ReadableStream<Uint8Array>({
+        cancel() {
+          return Bun.sleep(5).then(() => {
+            joined = true;
+          });
+        },
+      }),
+    });
+    const has = input.headers.has.bind(input.headers);
+    input.headers.has = (key) => {
+      controller.abort();
+      return has(key);
+    };
+    const handler = gatewayHandler(
+      trackedAccess,
+      undefined,
+      pipelineReader(db, host),
+    );
+    const execute = Effect.runPromiseExitWith(yield* Effect.context<never>());
+    const result = yield* Effect.promise(() =>
+      execute(Effect.andThen(Effect.yieldNow, handler(input, site().env)), {
+        signal: controller.signal,
+      }),
+    );
+    expect(result._tag).toBe("Failure");
+    expect(controller.signal.aborted).toBe(true);
+    expect(joined).toBe(true);
+  }).pipe(Effect.scoped, Effect.runPromise);
+});

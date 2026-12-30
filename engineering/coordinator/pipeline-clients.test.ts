@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Deferred, Fiber, Effect, Schema, Console } from "effect";
+import {
+  Clock,
+  Deferred,
+  Fiber,
+  Effect,
+  Schema,
+  Console,
+  Scheduler,
+} from "effect";
 import { customFetch } from "jose";
 
 import { gateway, gatewayHandler } from "../../src/hosts/gateway.ts";
@@ -860,6 +868,16 @@ test.each(["project", "mcp"] as const)(
       const source = yield* Clock.Clock;
       let at = now * 1000;
       let cancelOnEdit = false;
+      let armed = false;
+      let expired = false;
+      let force = false;
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (!armed || expired) return false;
+        expired = true;
+        at = (now + 60) * 1000;
+        return true;
+      };
       let editing = false;
       let expireOnPolicy = false;
       const policyText = env.ACCESS_POLICY;
@@ -876,6 +894,7 @@ test.each(["project", "mcp"] as const)(
         monotonicTimeNanosUnsafe: () => source.monotonicTimeNanosUnsafe(),
         currentTimeMillis: Effect.sync(() => at),
         currentTimeMillisUnsafe: () => {
+          if (force && editing) armed = true;
           if (cancelOnEdit && editing) controller.abort();
           return at;
         },
@@ -975,6 +994,16 @@ test.each(["project", "mcp"] as const)(
       expect(controller.signal.aborted).toBe(true);
       expect(values).toEqual(before);
       cancelOnEdit = false;
+      force = true;
+      at = now * 1000;
+      const delayed = yield* send("apply_project_config", apply).pipe(
+        Effect.provideService(Scheduler.Scheduler, scheduler),
+      );
+      expect(expired).toBe(true);
+      expect(values).toEqual(before);
+      expect(delayed.status).toBe(403);
+      force = false;
+      at = now * 1000;
       delay = 59_999;
       expect((yield* send("apply_project_config", apply)).status).toBe(200);
       expect(values).not.toEqual(before);

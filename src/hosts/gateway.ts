@@ -41,6 +41,7 @@ import {
   commandBody,
   form,
   releaseUnread,
+  deliverResponse,
 } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
@@ -958,8 +959,7 @@ export function gatewayHandler(
         "/p/receipts",
       ].includes(path)
     ) {
-      const cleanup = scopedInput(path) ? releaseUnread(request) : Effect.void;
-      return yield* Effect.ensuring(workspace(request, env, path), cleanup);
+      return yield* workspace(request, env, path);
     }
     if (request.method === "GET") {
       const target = route(path);
@@ -981,15 +981,15 @@ export function gatewayHandler(
   // Keep the request inside the caller's lifetime for in-process clients.
   return (request: Request, env: Bindings) =>
     handle(request, env).pipe(
+      Effect.ensuring(
+        scopedInput(new URL(request.url).pathname)
+          ? releaseUnread(request)
+          : Effect.void,
+      ),
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
       ),
-      // Sync checks deferred interruption before the next continuation.
-      Effect.flatMap((ready) =>
-        typeof ready === "function"
-          ? Effect.interruptible(Effect.sync(ready))
-          : Effect.succeed(ready),
-      ),
+      Effect.flatMap(deliverResponse),
     );
 }
 
