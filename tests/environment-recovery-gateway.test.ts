@@ -2,9 +2,7 @@ import { expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
 
 import { Cause, Clock, Effect, Fiber, Latch, Stream } from "effect";
-import { customFetch } from "jose";
 
-import { verifier } from "../src/hosts/access.ts";
 import { recoveryReader } from "../src/hosts/environment-contract.ts";
 import {
   EnvironmentStdio,
@@ -26,7 +24,7 @@ import {
   start,
 } from "./environment-stdio-client.ts";
 import { heldGateway, heldWindow } from "./held-gateway-fixture.ts";
-import { owner, signingKeys, trackedAccess } from "./site-fixture.ts";
+import { owner, trackedAccess } from "./site-fixture.ts";
 
 const request = (body: string) =>
   new Request("https://example.org/p/mcp", {
@@ -927,52 +925,3 @@ test("bounded reads do not invoke chunk accessors or prototype traps", () => {
   expect(copyChunk(output, 0, buffer)).toBe("invalid");
   expect(touched).toBe(0);
 });
-
-test.each(["abort", "synchronous abort", "interrupt"])(
-  "held authorization closes immediately but joins a pending signing-key lookup (%s)",
-  (fault) => {
-    const caller = new AbortController();
-    return Effect.gen(function* () {
-      const { bindings, inputs } = environmentSite();
-      const window = heldWindow(yield* Clock.Clock);
-      Object.assign(bindings, { [recoveryReader]: window });
-      const waiting = yield* Latch.make();
-      const keys = Promise.withResolvers<Response>();
-      const run = gatewayHandler(
-        verifier({
-          [customFetch]: () => {
-            if (fault === "synchronous abort") caller.abort();
-            waiting.openUnsafe();
-            return keys.promise;
-          },
-        }),
-      );
-      const incoming = new Request(request(encode(get)), {
-        signal: caller.signal,
-      });
-      const pending = yield* run(incoming, bindings).pipe(
-        Effect.ensuring(waiting.open),
-        Effect.forkChild,
-      );
-      yield* waiting.await;
-      if (fault === "abort") caller.abort();
-      if (fault === "interrupt")
-        yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
-      else expect(window.active()).toBe(false);
-      yield* Effect.sleep("1 millis");
-      const closed = !window.active();
-      const joined = pending.pollUnsafe() === undefined;
-      keys.resolve(Response.json(signingKeys));
-      const result = yield* Fiber.await(pending);
-      expect(closed).toBe(true);
-      expect(joined).toBe(true);
-      if (fault === "interrupt")
-        expect(
-          result._tag === "Failure" && Cause.hasInterruptsOnly(result.cause),
-        ).toBe(true);
-      else expect(result._tag === "Success" && result.value.status).toBe(503);
-      expect(inputs).toEqual([]);
-      expect(window.active()).toBe(false);
-    }).pipe(Effect.runPromise);
-  },
-);

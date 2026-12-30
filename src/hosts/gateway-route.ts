@@ -57,9 +57,7 @@ export function gatewayRoute<B extends EnvironmentBindings, E>(
     const api =
       request.method === "POST" && (path === "/p/mcp" || path === "/p/project");
     if (!dashboard && !api) return error(403);
-    const actor = yield* authorize(env.ACCESS_POLICY, request).pipe(
-      Effect.provideService(JoinAccessVerification, true),
-    );
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
     if (!actor.changeScope || !actor.allowed("read")) return error(403);
     const environment = yield* environmentBinding(env, request);
     if (!environment?.session.recovery) return error(503);
@@ -88,7 +86,13 @@ export function gatewayRoute<B extends EnvironmentBindings, E>(
             if (typeof window?.close === "function") window.close();
           },
         },
-        guardRecovery(request, window, recovery(request, env, path)),
+        guardRecovery(
+          request,
+          window,
+          recovery(request, env, path).pipe(
+            Effect.provideService(JoinAccessVerification, true),
+          ),
+        ),
       );
     }).pipe(
       Effect.catch((e) =>

@@ -153,14 +153,17 @@ export const operatorGuard =
   <T = never>(
     refuse: () => void,
     alarm: Effect.Effect<never, T> = Effect.never,
+    cleanup: Effect.Effect<void> = Effect.void,
   ) =>
   <A, E, R>(work: Effect.Effect<A, E, R>) =>
     Effect.suspend(() => {
       let succeeded = false;
       const watch = alarm.pipe(
         Effect.onInterrupt(() =>
-          Effect.sync(() => {
-            if (!succeeded) refuse();
+          Effect.suspend(() => {
+            if (succeeded) return Effect.void;
+            refuse();
+            return cleanup;
           }),
         ),
       );

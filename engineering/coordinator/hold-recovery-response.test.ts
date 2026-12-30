@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Fiber, Latch } from "effect";
+import { Cause, Clock, Effect, Fiber, Latch } from "effect";
 import { Response as WorkerdResponse, fetch as workerdFetch } from "miniflare";
 
 import { environmentBinding } from "../../src/hosts/environment-binding.ts";
@@ -498,10 +498,11 @@ test.each(["lookup", "buffer", "dispatch"])(
     }).pipe(Effect.runPromise),
 );
 
-test.each([true, false])(
-  "a masked signed request cancels and joins its stalled input (abort on first pull %s)",
-  (synchronous) => {
+test.each(["abort", "first pull", "interrupt", "standalone"])(
+  "a masked signed request cancels and joins its stalled input (%s)",
+  (fault) => {
     const caller = new AbortController();
+    const standalone = fault === "standalone";
     return Effect.gen(function* () {
       const window = heldWindow(yield* Clock.Clock);
       const waiting = yield* Latch.make();
@@ -513,14 +514,15 @@ test.each([true, false])(
       const body = new ReadableStream<Uint8Array>(
         {
           pull(controller) {
-            if (synchronous) caller.abort();
+            if (fault === "first pull") caller.abort();
             waiting.openUnsafe();
             return unblock.promise.then(() => {
               if (!closed) controller.close();
             });
           },
           cancel() {
-            closed = !window.active();
+            closed = standalone || !window.active();
+            waiting.openUnsafe();
             unblock.resolve();
             cancelling.openUnsafe();
             return finish.promise;
@@ -542,7 +544,7 @@ test.each([true, false])(
       const pending = yield* request(
         Scope.make("studio/welcome/production"),
         input,
-        { ...window, current: () => true },
+        standalone ? undefined : { ...window, current: () => true },
       ).pipe(
         Effect.uninterruptible,
         Effect.result,
@@ -550,7 +552,9 @@ test.each([true, false])(
         Effect.forkChild,
       );
       yield* waiting.await;
-      if (!synchronous) caller.abort();
+      if (fault === "interrupt")
+        yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
+      else if (fault !== "first pull") caller.abort();
       const immediate = !window.active();
       const seen = yield* cancelling.await.pipe(
         Effect.timeoutOption("1 second"),
@@ -559,13 +563,75 @@ test.each([true, false])(
       // Only a failed cancellation contract needs help to release the producer.
       if (seen._tag === "None") unblock.resolve();
       finish.resolve();
-      const outcome = yield* Fiber.join(pending);
+      const outcome = yield* Fiber.await(pending);
       expect(seen._tag).toBe("Some");
-      expect(immediate).toBe(true);
+      if (fault !== "interrupt" && !standalone) expect(immediate).toBe(true);
       expect(closed).toBe(true);
       expect(blocked).toBe(true);
-      expect(outcome._tag).toBe("Failure");
+      if (fault === "interrupt") {
+        expect(
+          outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
+        ).toBe(true);
+        expect(caller.signal.aborted).toBe(false);
+      } else
+        expect(outcome._tag === "Success" && outcome.value._tag).toBe(
+          "Failure",
+        );
       expect(forwarded).toBe(0);
     }).pipe(Effect.runPromise);
   },
+);
+
+test.each([
+  ["standalone", 65536],
+  ["guarded", 65536],
+  ["standalone", 65537],
+  ["guarded", 65537],
+  ["standalone", "shared"],
+] as const)(
+  "signed status input validates fixed bytes and the 64 KiB limit (%s, %s)",
+  (mode, size) =>
+    Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const accepted = size === 65536;
+      const guarded = mode === "guarded";
+      const chunk =
+        size === "shared"
+          ? new Uint8Array(new SharedArrayBuffer(2))
+          : new Uint8Array(size);
+      let sent = false;
+      let cancelled = false;
+      const input = new Request("https://coordinator.test/_recovery-status", {
+        method: "POST",
+        body: new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              if (sent) return controller.close();
+              sent = true;
+              controller.enqueue(chunk);
+            },
+            cancel() {
+              cancelled = !guarded || !window.active();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      });
+      const forwarded: number[] = [];
+      const request = coordinatorRequest(
+        Effect.succeed((_scope, _url, init) => {
+          forwarded.push(init.body?.byteLength ?? 0);
+          return Promise.resolve(new WorkerdResponse("{}", { headers }));
+        }),
+      );
+      const result = yield* request(
+        Scope.make("studio/welcome/production"),
+        input,
+        guarded ? { ...window, current: () => true } : undefined,
+      ).pipe(Effect.result);
+      expect(cancelled).toBe(!accepted);
+      expect(forwarded).toEqual(accepted ? [65536] : []);
+      expect(result._tag).toBe(accepted ? "Success" : "Failure");
+      if (guarded) expect(window.active()).toBe(accepted);
+    }).pipe(Effect.runPromise),
 );

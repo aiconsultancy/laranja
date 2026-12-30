@@ -142,17 +142,27 @@ const recoveryInput = Effect.fnUntraced(function* (
   return bytes.slice().buffer;
 });
 
+const standalone = { close: () => {}, active: () => true };
+
 export const coordinatorRequest = (
   transport: Effect.Effect<Dispatch, CoordinatorRuntimeError>,
 ): CoordinatorRuntime["request"] =>
-  Effect.fn("coordinatorRuntime.request")(
-    function* (scope: typeof Scope.Type, request: Request, window?: Admission) {
-      const url = request.url;
-      const status = new URL(url).pathname === "/_recovery-status";
-      const guard = window && {
-        close: window.close,
-        active: () => window.current() && window.active(),
-      };
+  Effect.fn("coordinatorRuntime.request")(function* (
+    scope: typeof Scope.Type,
+    request: Request,
+    window?: Admission,
+  ) {
+    const url = request.url;
+    const status = new URL(url).pathname === "/_recovery-status";
+    const guard = window
+      ? {
+          close: window.close,
+          active: () => window.current() && window.active(),
+        }
+      : status
+        ? standalone
+        : undefined;
+    const send = Effect.gen(function* () {
       const dispatch = yield* transport;
       const body = guard
         ? yield* recoveryInput(request, guard)
@@ -187,26 +197,22 @@ export const coordinatorRequest = (
         statusText: response.statusText,
         headers: Array.from(response.headers.entries()),
       });
-    },
-    (work, _scope, request, window) =>
-      window
-        ? work.pipe(
-            Effect.onError(() => {
-              window.close();
-              return releaseUnread(request);
-            }),
-          )
-        : work,
-  );
+    });
+    return yield* guard
+      ? send.pipe(
+          Effect.onError(() => {
+            guard.close();
+            return releaseUnread(request);
+          }),
+        )
+      : send;
+  });
 
 // Inspect the original Workerd metadata and stream before constructing a
 // Bun Response. Standalone control probes have no queued client deliveries.
 export const recoveryResponse = Effect.fnUntraced(function* (
   reply: MiniflareResponse,
-  window: Pick<RecoveryWindow, "close" | "active"> = {
-    close: () => {},
-    active: () => true,
-  },
+  window: Pick<RecoveryWindow, "close" | "active"> = standalone,
   signal?: AbortSignal,
 ) {
   const { body, headers, redirected, status } = reply;

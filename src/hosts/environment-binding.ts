@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect";
 
 import { State } from "../release/index.ts";
 import { Policy } from "./access.ts";
-import type { RecoveryWindow } from "./environment-clock.ts";
+import { operatorGuard, type RecoveryWindow } from "./environment-clock.ts";
 import {
   EnvironmentInput,
   type EnvironmentSession,
@@ -67,6 +67,9 @@ export function guardRecovery<E>(
           ? Effect.succeed(response)
           : Effect.fail(response),
       ),
+      // The deadline or disconnect can interrupt a masked signing-key
+      // lookup. Cancel any untouched input in parallel with that join.
+      operatorGuard(close, Effect.never, releaseUnread(request)),
       window.timeout(close),
     ),
   ).pipe(
