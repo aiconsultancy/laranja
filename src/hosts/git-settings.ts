@@ -10,6 +10,9 @@ import {
 import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
 import {
+  consistentSettingsHistory,
+  pendingSettingsMove,
+  settingsScopesMatch,
   GitSettings,
   GitSettingsLoad,
   settingsArchive,
@@ -26,6 +29,7 @@ import { hash } from "./import-site.ts";
 import { planPreferences, readPreferences } from "./project-config-file.ts";
 import { prepareConfigPlan, ProjectConfig } from "./project-config.ts";
 export {
+  settingsScopesMatch,
   GitSettings,
   GitSettingsArchive,
   GitSettingsLoad,
@@ -108,7 +112,7 @@ function gitSource(source: typeof SourceAlias.Type) {
 
 const open = Effect.fnUntraced(function* (host: Host, request: Request) {
   const snapshot = yield* read(host);
-  const { policy, prior, source } = snapshot;
+  const { policy, source } = snapshot;
   const raw = yield* Schema.encodeEffect(Schema.fromJsonString(Policy))(
     policy,
   ).pipe(Effect.mapError(unavailable));
@@ -117,7 +121,7 @@ const open = Effect.fnUntraced(function* (host: Host, request: Request) {
     !actor.allowed("read") ||
     !actor.changeScope ||
     !sameScope(actor.changeScope, source.scope) ||
-    !sameScope(prior.scope, source.scope)
+    !settingsScopesMatch(snapshot)
   )
     return yield* access();
   if (!gitSource(source)) return yield* conflict();
@@ -204,11 +208,20 @@ const inspect = Effect.fnUntraced(function* (
 type Tip = NonNullable<Snapshot["incoming"]>;
 type Session = Effect.Success<ReturnType<typeof open>>;
 
+function matchesCommit({ base, head, pin }: Tip) {
+  return base === pin.base && head !== base && head === pin.revision;
+}
+
 function matchesChange(tip: Tip, { policy, source }: ReviewBase) {
   const { pin, review } = tip;
   return (
     sameSource(source, tip.source) &&
     sameScope(review.scope, source.scope) &&
+    review.candidates.every(
+      ({ pin }) =>
+        sameScope(pin.scope, source.scope) &&
+        (pin.source === null || sameScope(pin.source.scope, source.scope)),
+    ) &&
     sameScope(pin.scope, source.scope) &&
     pin.source !== null &&
     canonicalRef(pin.source.ref) &&
@@ -265,9 +278,7 @@ const verifyDecision = Effect.fnUntraced(function* (
     !matchesChange(tip, snapshot) ||
     tip.base !== snapshot.base ||
     tip.refGeneration !== snapshot.parentGeneration + 1 ||
-    tip.base !== tip.pin.base ||
-    tip.head === tip.base ||
-    tip.head !== tip.pin.revision
+    !matchesCommit(tip)
   )
     return yield* conflict();
   const by = approvedBy(tip);
@@ -293,37 +304,6 @@ const verifyDecision = Effect.fnUntraced(function* (
   return { current, by };
 });
 
-function pending(snapshot: Snapshot, tip: Tip) {
-  return (
-    tip.head === snapshot.head &&
-    tip.refGeneration === snapshot.refGeneration &&
-    tip.refGeneration === snapshot.settled.length + 1 &&
-    tip.base === (snapshot.settled.at(-1) ?? snapshot.base) &&
-    !snapshot.settled.includes(tip.head) &&
-    !snapshot.rejected.includes(tip.head)
-  );
-}
-
-function consistent(snapshot: Snapshot) {
-  const { accepted, incoming, head, refGeneration, settled } = snapshot;
-  if (snapshot.acceptedHead !== (accepted?.head ?? null)) return false;
-  const closed = new Set(settled);
-  if (snapshot.rejected.some((revision) => !closed.has(revision))) return false;
-  if (
-    accepted &&
-    ((accepted.refGeneration > 1 &&
-      settled[accepted.refGeneration - 2] !== accepted.base) ||
-      settled[accepted.refGeneration - 1] !== accepted.head ||
-      snapshot.rejected.includes(accepted.head))
-  )
-    return false;
-  if (incoming) return pending(snapshot, incoming);
-  return (
-    settled.length === refGeneration &&
-    (refGeneration ? settled.at(-1) === head : head === snapshot.base)
-  );
-}
-
 // Pure transition for the trusted host to persist with the ref observation.
 // Settle an overtaken move first. No later approval can revive a closed SHA.
 export const observeSettingsMove = Effect.fnUntraced(function* (
@@ -332,7 +312,7 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   incoming?: Tip,
 ) {
   if (
-    !consistent(snapshot) ||
+    !consistentSettingsHistory(snapshot) ||
     snapshot.refGeneration === Number.MAX_SAFE_INTEGER
   )
     return yield* unavailable();
@@ -349,7 +329,11 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
       snapshot.refGeneration + 1,
     ),
   };
-  if (incoming && pending(moved, incoming) && incoming.base === snapshot.head)
+  if (
+    incoming &&
+    pendingSettingsMove(moved, incoming) &&
+    incoming.base === snapshot.head
+  )
     return { ...moved, incoming };
   return { ...moved, settled: [...settled, head] };
 });
@@ -358,7 +342,7 @@ const proposalBase = Effect.fnUntraced(function* ({
   snapshot,
 }: Pick<Session, "snapshot">) {
   const tip = snapshot.accepted;
-  if (!consistent(snapshot)) return yield* unavailable();
+  if (!consistentSettingsHistory(snapshot)) return yield* unavailable();
   // Git supplies the actual parent of the next patch. Only an accepted
   // receipt supplies effective preferences, even after an unapproved move.
   const prior = tip
@@ -382,6 +366,24 @@ const proposalBase = Effect.fnUntraced(function* ({
   };
 });
 
+// A pending observation may still be rejected. Check its provenance
+// without asking for a current approval or applying today's field locks.
+const sameValues = Schema.toEquivalence(values);
+function pendingSeed(tip: Tip, current: ReviewBase) {
+  const { proposal } = tip;
+  return (
+    matchesChange(tip, current) &&
+    matchesCommit(tip) &&
+    tip.pin.specification === proposal.digest &&
+    sameSource(proposal.source, current.source) &&
+    sameValues(proposal.current, current.prior) &&
+    proposal.base === tip.base &&
+    proposal.parentGeneration + 1 === tip.refGeneration &&
+    proposal.acceptedHead === current.acceptedHead &&
+    proposal.afterRejection === current.afterRejection
+  );
+}
+
 // A matching snapshot and archive can still name an unusable source or
 // decision history. Check the same evidence needed for the next proposal
 // before the host claims ownership. This cannot authenticate either input.
@@ -389,9 +391,14 @@ export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
   input: unknown,
 ) {
   const loaded = yield* decodeLoad(input).pipe(Effect.mapError(unavailable));
-  if (!gitSource(loaded.snapshot.source)) return yield* conflict();
-  const { prior } = yield* proposalBase(loaded);
-  if (prior.revision === Number.MAX_SAFE_INTEGER) return yield* conflict();
+  const { snapshot } = loaded;
+  if (!settingsScopesMatch(snapshot) || !gitSource(snapshot.source))
+    return yield* conflict();
+  const current = yield* proposalBase(loaded);
+  if (snapshot.incoming && !pendingSeed(snapshot.incoming, current))
+    return yield* unavailable();
+  if (current.prior.revision === Number.MAX_SAFE_INTEGER)
+    return yield* conflict();
   return loaded;
 });
 
@@ -435,7 +442,7 @@ export const verifySettingsAcceptance = Effect.fn("config.verifyGitAcceptance")(
     const { actor, snapshot } = session;
     const { incoming: tip, ...previous } = snapshot;
     if (!actor.canApproveChange(actor.principal)) return yield* access();
-    if (!tip || !pending(snapshot, tip)) return yield* conflict();
+    if (!tip || !pendingSettingsMove(snapshot, tip)) return yield* conflict();
     const current = yield* proposalBase(session);
     const result = yield* Effect.result(assess(session, current, tip));
     if (

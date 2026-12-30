@@ -164,20 +164,10 @@ test("a rewind cannot restore an old receipt or review after an undecidable or r
 test("the exact retained pin and live ref are required for either outcome", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      for (const action of [
-        "delete",
-        "move",
-        "recreate",
-        "swap",
-        "specification",
-      ]) {
-        const changedPin = action === "swap" || action === "specification";
-        for (const warningHours of changedPin ? [false] : [true, false]) {
+      for (const action of ["delete", "move", "recreate"]) {
+        for (const warningHours of [true, false]) {
           const { incoming, writer, locks, changeCandidate } =
             yield* submitted();
-          const sibling = incoming.review.candidates[1]?.pin;
-          if (!sibling) return yield* Effect.die("Missing alternative pin");
-          const pin = action === "swap" ? sibling : { ...incoming.pin };
           if (action === "delete" || action === "recreate")
             changeCandidate(null);
           if (action === "move") changeCandidate(Revision.make("e".repeat(40)));
@@ -186,16 +176,10 @@ test("the exact retained pin and live ref are required for either outcome", () =
           const initial = {
             ...firstMove,
             locked: { ...state.locked, warningHours },
-            incoming: {
-              ...incoming,
-              pin:
-                action === "specification"
-                  ? { ...pin, specification: sibling.specification }
-                  : pin,
-            },
+            incoming,
           };
           yield* locks(initial.locked);
-          const pending = { ...writer(initial), retained: retain(initial) };
+          const pending = writer(initial);
           expect(
             (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
               .phase,
@@ -205,6 +189,32 @@ test("the exact retained pin and live ref are required for either outcome", () =
       }
     }),
   ));
+
+test.each(["swap", "specification"])(
+  "the operator archive refuses a restored pin %s even with a matching reader archive",
+  (action) =>
+    Effect.gen(function* () {
+      const { incoming, writer } = yield* submitted();
+      const sibling = incoming.review.candidates[1]?.pin;
+      if (!sibling) return yield* Effect.die("Missing alternative pin");
+      const pin =
+        action === "swap"
+          ? sibling
+          : { ...incoming.pin, specification: sibling.specification };
+      const initial = { ...firstMove, incoming: { ...incoming, pin } };
+      const original = writer(initial);
+      const pending = { ...original, retained: retain(initial) };
+      expect(incoming.review.candidates[0].available).toBe(true);
+      expect(original.retained()?.incoming?.pin).toEqual(incoming.pin);
+      expect(pending.retained()?.incoming?.pin).toEqual(pin);
+      expect(
+        (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
+          .phase,
+      ).toBe("conflict");
+      expect(pending.current()).toEqual(initial);
+      expect(original.retained()?.incoming?.pin).toEqual(incoming.pin);
+    }).pipe(Effect.runPromise),
+);
 
 test("a restored observation and receipt must follow the actual settled parent", () =>
   Effect.runPromise(

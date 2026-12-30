@@ -7,6 +7,7 @@ import {
 } from "../src/hosts/change-coordinator.ts";
 import {
   checkSettingsSeed,
+  settingsScopesMatch,
   GitSettingsArchive,
   type GitSettingsDecision,
   GitSettingsLoad,
@@ -27,7 +28,7 @@ import {
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
 import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
-import { ChangeScope, PlanError } from "../src/preview-plan/index.ts";
+import { PlanError } from "../src/preview-plan/index.ts";
 import {
   access,
   patchParticipants,
@@ -96,7 +97,6 @@ const strict = { onExcessProperty: "error" } as const;
 const sameObservation = Schema.toEquivalence(GitSettingsObservation);
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
 const sameReview = Schema.toEquivalence(Comparison);
-const sameScope = Schema.toEquivalence(ChangeScope);
 type Snapshot = typeof GitSettingsSnapshot.Type;
 type Archive = () => ReturnType<typeof settingsArchive> | null;
 // Seed independent synthetic histories only at setup or at a verified transition.
@@ -186,14 +186,6 @@ function evidence(
   });
 }
 
-function scoped({ policy, source, prior }: Snapshot) {
-  return (
-    policy.changeScope !== undefined &&
-    sameScope(policy.changeScope, source.scope) &&
-    sameScope(prior.scope, source.scope)
-  );
-}
-
 const reserve = Effect.fnUntraced(function* (
   { snapshot, retained: initial }: typeof GitSettingsLoad.Type,
   storage: ReturnType<typeof fixture>,
@@ -201,7 +193,6 @@ const reserve = Effect.fnUntraced(function* (
 ) {
   const { policy: originPolicy, locked } = snapshot;
   if (
-    !scoped(snapshot) ||
     originPolicy.issuer !== access.issuer ||
     originPolicy.audience !== access.audience
   )
@@ -209,10 +200,10 @@ const reserve = Effect.fnUntraced(function* (
   const tree = yield* trustedTree(
     priorTree === undefined ? initialTree(snapshot) : priorTree,
   );
+  const tip = snapshot.incoming ?? snapshot.accepted;
   if (
     tree.revision !== snapshot.head ||
-    (snapshot.accepted?.head === tree.revision &&
-      tree.entries.get(config) !== blob(snapshot.accepted.yaml))
+    (tip?.head === tree.revision && tree.entries.get(config) !== blob(tip.yaml))
   )
     return yield* PlanError.make({ phase: "tree" });
   const { settings, values } = storage;
@@ -294,7 +285,7 @@ function currentControls({ ledger: { snapshot, tree }, operator }: Project) {
   const retained = operator.history.at(-1)?.tree;
   return (
     Schema.is(GitSettingsSnapshot)(snapshot) &&
-    scoped(snapshot) &&
+    settingsScopesMatch(snapshot) &&
     tree !== undefined &&
     retained !== undefined &&
     tree.revision === snapshot.head &&

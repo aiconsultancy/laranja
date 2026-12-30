@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import { Effect, Schema, Struct } from "effect";
 
 import {
+  acceptedSettings,
+  checkSettingsSeed,
   GitSettingsSnapshot,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
@@ -10,7 +12,9 @@ import { projectConfig } from "../src/hosts/project-config.ts";
 import { ChangeScope, GitRef } from "../src/preview-plan/index.ts";
 import {
   access,
+  firstMove,
   gitMove,
+  host,
   initialized,
   localSnapshot,
   reviewed,
@@ -334,4 +338,245 @@ test("the live candidate requires the requested pin even when the comparison is 
     expect(ref.matchesRequested(retired, retired.candidates[0].pin)).toBe(
       false,
     );
+  }).pipe(Effect.runPromise));
+
+const seed = (snapshot: unknown) =>
+  checkSettingsSeed({ snapshot, retained: retain(snapshot)() });
+
+test("a receipt cannot accept a SHA that was already settled before its generation", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    // The first move was undecidable, so replacing it leaves the receipt's
+    // parent and previous acceptance intact. Only first occurrence changes.
+    yield* project.next(yaml, "late-approval");
+    const parent = yield* project.next(yaml + "\n");
+    yield* verifySettingsAcceptance(parent.writer(), request());
+    const child = yield* project.next(
+      yaml.replace("expected: 0", "expected: 1"),
+    );
+    const receipt = yield* verifySettingsAcceptance(child.writer(), request());
+    const valid = yield* localSnapshot(project);
+    expect(receipt.proposal.acceptedHead).toBe(parent.incoming.head);
+    expect(Number(receipt.refGeneration)).toBe(3);
+    const bad = {
+      ...valid,
+      settled: [receipt.head, receipt.base, receipt.head],
+    };
+    const storage = fixture();
+    expect(
+      yield* Effect.flip(openProject(storage, bad, retain(bad))),
+    ).toMatchObject({ phase: "store" });
+    expect(storage.values.size).toBe(0);
+    expect(
+      yield* Effect.flip(acceptedSettings(host(bad, retain(bad)), request())),
+    ).toMatchObject({ phase: "store" });
+    const duplicate = {
+      ...valid,
+      settled: [receipt.base, receipt.base, receipt.head],
+    };
+    expect(yield* Effect.flip(seed(duplicate))).toMatchObject({
+      phase: "store",
+    });
+    const corrected = yield* openProject(storage, valid, retain(valid));
+    expect((yield* acceptedSettings(corrected, request())).head).toBe(
+      receipt.head,
+    );
+  }).pipe(Effect.runPromise));
+
+test("a previous acceptance must appear before the receipt's settlement", () =>
+  Effect.gen(function* () {
+    const { project, accepted } = yield* reviewed();
+    const text = yaml.replace("expected: 0", "expected: 1");
+    const intermediate = yield* project.next(text, "late-approval");
+    const patch = yield* project.next(text + "\n");
+    const receipt = yield* verifySettingsAcceptance(patch.writer(), request());
+    const valid = yield* localSnapshot(project);
+    expect(receipt.proposal.acceptedHead).toBe(accepted.head);
+    expect(receipt.base).toBe(intermediate.incoming.head);
+    expect((yield* seed(valid)).snapshot).toEqual(valid);
+    const settled = [accepted.base, receipt.base, receipt.head];
+    expect(yield* Effect.flip(seed({ ...valid, settled }))).toMatchObject({
+      phase: "store",
+    });
+    // A later appearance cannot establish an earlier approval.
+    expect(
+      yield* Effect.flip(
+        seed({
+          ...valid,
+          head: accepted.head,
+          refGeneration: 4,
+          settled: [...settled, accepted.head],
+        }),
+      ),
+    ).toMatchObject({ phase: "store" });
+  }).pipe(Effect.runPromise));
+
+test("recovery binds the last rejection before acceptance across later decisions", () =>
+  Effect.gen(function* () {
+    const { project, accepted } = yield* reviewed();
+    const text = yaml.replace("expected: 0", "expected: 1");
+    const reject = Effect.fnUntraced(function* (body: string) {
+      const patch = yield* project.next(body);
+      yield* patch.locks({ ...state.locked, warningHours: true });
+      expect(
+        yield* Effect.flip(verifySettingsAcceptance(patch.writer(), request())),
+      ).toMatchObject({ phase: "evidence" });
+      yield* patch.locks(state.locked);
+      return patch.incoming.head;
+    });
+    const first = yield* reject(
+      text.replace("warningHours: 4", "warningHours: 7"),
+    );
+    const second = yield* reject(
+      text.replace("warningHours: 4", "warningHours: 8"),
+    );
+    const gap = yield* project.next(text, "late-approval");
+    const repair = yield* project.next(text + "\n");
+    const receipt = yield* verifySettingsAcceptance(repair.writer(), request());
+    expect(receipt.proposal.afterRejection).toBe(second);
+    expect(receipt.base).toBe(gap.incoming.head);
+    const restored = yield* localSnapshot(project);
+    const storage = fixture();
+    const truncated = { ...restored, rejected: [first] };
+    expect(
+      yield* Effect.flip(openProject(storage, truncated, retain(truncated))),
+    ).toMatchObject({ phase: "store" });
+    expect(storage.values.size).toBe(0);
+    const corrected = yield* openProject(storage, restored, retain(restored));
+    expect((yield* acceptedSettings(corrected, request())).head).toBe(
+      receipt.head,
+    );
+    const next = text.replace("expected: 1", "expected: 2");
+    const third = yield* reject(
+      next.replace("warningHours: 4", "warningHours: 9"),
+    );
+    const fourth = yield* reject(
+      next.replace("warningHours: 4", "warningHours: 10"),
+    );
+    const later = yield* localSnapshot(project);
+    expect((yield* seed(later)).snapshot.rejected).toEqual([
+      first,
+      second,
+      third,
+      fourth,
+    ]);
+    for (const rejected of [
+      [first, second, gap.incoming.head, third, fourth],
+      [first, second, fourth, third],
+      [first, second, third, third, fourth],
+      [accepted.head, first, second, third, fourth],
+      [first, third, fourth],
+    ]) {
+      expect(yield* Effect.flip(seed({ ...later, rejected }))).toMatchObject({
+        phase: "store",
+      });
+    }
+    const pending = yield* project.next(next + "\n");
+    const recovered = yield* verifySettingsAcceptance(
+      pending.writer(),
+      request(),
+    );
+    expect(recovered.proposal.afterRejection).toBe(fourth);
+    expect(recovered.proposal.acceptedHead).toBe(receipt.head);
+  }).pipe(Effect.runPromise));
+
+test("seed validation itself requires matching policy, source and prior scopes", () =>
+  Effect.gen(function* () {
+    for (const change of [
+      { policy: Struct.omit(access, ["changeScope"]) },
+      { policy: { ...access, changeScope: sibling } },
+      { source: { ...state.source, scope: sibling } },
+      { prior: { ...state.prior, scope: sibling } },
+    ]) {
+      expect(yield* Effect.flip(seed({ ...state, ...change }))).toMatchObject({
+        phase: "conflict",
+      });
+    }
+  }).pipe(Effect.runPromise));
+
+test("an incoming seed binds the parent history and all project scopes before review", () =>
+  Effect.gen(function* () {
+    const { incoming } = yield* submitted();
+    const pending = { ...firstMove, incoming };
+    expect((yield* seed(pending)).snapshot.incoming).toEqual(incoming);
+    const { proposal, pin, review, source } = incoming;
+    const revoked = {
+      ...pending,
+      policy: {
+        ...access,
+        members: access.members.filter((m) => m.principal !== "user:reviewer"),
+      },
+      locked: { ...state.locked, warningHours: true },
+    };
+    expect((yield* seed(revoked)).snapshot.incoming).toEqual(incoming);
+    const [row, other] = review.candidates;
+    if (!other?.pin.source) return yield* Effect.die("Missing alternative");
+    for (const change of [
+      { proposal: { ...proposal, afterRejection: incoming.base } },
+      { proposal: { ...proposal, acceptedHead: incoming.base } },
+      { proposal: { ...proposal, parentGeneration: 1 } },
+      { proposal: { ...proposal, base: incoming.head } },
+      {
+        proposal: {
+          ...proposal,
+          current: { ...proposal.current, scope: sibling },
+        },
+      },
+      { proposal: { ...proposal, source: { ...source, scope: sibling } } },
+      { source: { ...source, scope: sibling } },
+      { pin: { ...pin, scope: sibling } },
+      { pin: { ...pin, base: incoming.head } },
+      { pin: { ...pin, revision: incoming.base } },
+      { pin: { ...pin, specification: other.pin.specification } },
+      { review: { ...review, scope: sibling } },
+      {
+        review: {
+          ...review,
+          candidates: [
+            row,
+            { ...other, pin: { ...other.pin, scope: sibling } },
+          ],
+        },
+      },
+      {
+        review: {
+          ...review,
+          candidates: [
+            row,
+            {
+              ...other,
+              pin: {
+                ...other.pin,
+                source: { ...other.pin.source, scope: sibling },
+              },
+            },
+          ],
+        },
+      },
+    ]) {
+      const damaged = { ...pending, incoming: { ...incoming, ...change } };
+      expect(yield* Effect.flip(seed(damaged))).toMatchObject({
+        phase: "store",
+      });
+    }
+  }).pipe(Effect.runPromise));
+
+test("a pending seed requires the observed settings blob even before acceptance", () =>
+  Effect.gen(function* () {
+    const { incoming, tree } = yield* submitted();
+    const pending = { ...firstMove, incoming };
+    const archive = { retained: retain(pending) };
+    const text = yaml + "\n";
+    for (const damaged of [
+      initialTree(pending),
+      gitMove(state, incoming.head, yaml + "\n\n", "normal").next,
+    ]) {
+      expect(
+        yield* Effect.flip(
+          submitted(text, pending, "normal", damaged, archive),
+        ),
+      ).toMatchObject({ phase: "tree" });
+    }
+    const next = yield* submitted(text, pending, "normal", tree, archive);
+    expect(next.incoming.base).toBe(incoming.head);
   }).pipe(Effect.runPromise));

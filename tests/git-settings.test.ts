@@ -340,17 +340,35 @@ test("require live grants and a distinct canonical candidate at acceptance", () 
         source.ref,
       ]) {
         const updated = { ...pin, source: { ...pin.source, ref } };
-        const trial = yield* submitted();
+        // Change both copies of the pin so pin disagreement cannot hide
+        // a missing canonical-ref check. Observe the decision before the
+        // independent operator refuses to commit the substituted evidence.
+        const [row, ...others] = review.candidates;
         const setup = {
           ...firstMove,
-          incoming: { ...trial.incoming, pin: updated },
+          incoming: {
+            ...incoming,
+            pin: updated,
+            review: {
+              ...review,
+              candidates: [{ ...row, pin: updated }, ...others],
+            },
+          },
         };
-        const pending = { ...trial.writer(setup), retained: retain(setup) };
+        const live = writer();
+        let rejected = false;
+        const recordIfCurrent: typeof live.recordIfCurrent = (...args) => {
+          rejected = args[2].next.rejected.includes(incoming.head);
+          return live.recordIfCurrent(...args);
+        };
+        const pending = { ...host(setup, retain(setup)), recordIfCurrent };
         expect(
           (yield* Effect.flip(verifySettingsAcceptance(pending, request())))
             .phase,
         ).toBe("conflict");
+        expect({ ref, rejected }).toEqual({ ref, rejected: true });
         expect((yield* localSnapshot(pending)).rejected).toEqual([]);
+        expect((yield* localSnapshot(live)).rejected).toEqual([]);
       }
       for (const alias of [
         { ref: "HEAD" },

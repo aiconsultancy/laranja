@@ -1,6 +1,11 @@
 import { Schema, Struct } from "effect";
 
-import { CandidatePin, Revision, SourceAlias } from "../preview-plan/index.ts";
+import {
+  CandidatePin,
+  ChangeScope,
+  Revision,
+  SourceAlias,
+} from "../preview-plan/index.ts";
 import { Policy, Principal } from "./access.ts";
 import { ChangeSequence, ChangeStreamId, Comparison } from "./hosted-change.ts";
 import {
@@ -101,6 +106,86 @@ export const GitSettingsSnapshot = Schema.Struct({
     ({ refGeneration, head, base }) => refGeneration > 0 || head === base,
   ),
 );
+
+type Snapshot = typeof GitSettingsSnapshot.Type;
+const sameScope = Schema.toEquivalence(ChangeScope);
+export function settingsScopesMatch({ policy, source, prior }: Snapshot) {
+  return (
+    policy.changeScope !== undefined &&
+    sameScope(policy.changeScope, source.scope) &&
+    sameScope(prior.scope, source.scope)
+  );
+}
+
+export function pendingSettingsMove(
+  snapshot: Snapshot,
+  tip: typeof incoming.Type,
+) {
+  return (
+    tip.head === snapshot.head &&
+    tip.refGeneration === snapshot.refGeneration &&
+    tip.refGeneration === snapshot.settled.length + 1 &&
+    tip.base === (snapshot.settled.at(-1) ?? snapshot.base) &&
+    !snapshot.settled.includes(tip.head) &&
+    !snapshot.rejected.includes(tip.head)
+  );
+}
+
+type Settlements = ReadonlyMap<typeof Revision.Type, number>;
+
+function orderedRejections(
+  { rejected, accepted }: Snapshot,
+  first: Settlements,
+) {
+  let previous = -1;
+  let beforeReceipt: Snapshot["acceptedHead"] = null;
+  for (const revision of rejected) {
+    const index = first.get(revision);
+    if (index === undefined || index <= previous) return false;
+    previous = index;
+    if (accepted && index + 1 < accepted.refGeneration)
+      beforeReceipt = revision;
+  }
+  return !accepted || accepted.proposal.afterRejection === beforeReceipt;
+}
+
+function orderedAcceptance(
+  { accepted, acceptedHead, settled, rejected }: Snapshot,
+  first: Settlements,
+) {
+  if (!accepted) return acceptedHead === null;
+  const position = accepted.refGeneration - 1;
+  const prior = accepted.proposal.acceptedHead;
+  return (
+    acceptedHead === accepted.head &&
+    first.get(accepted.head) === position &&
+    (position === 0 || settled[position - 1] === accepted.base) &&
+    !rejected.includes(accepted.head) &&
+    (prior === null ||
+      ((first.get(prior) ?? position) < position && !rejected.includes(prior)))
+  );
+}
+
+// A rewind can settle the same SHA again. Only its first settlement
+// could have accepted or rejected it.
+export function consistentSettingsHistory(snapshot: Snapshot) {
+  const { incoming, head, refGeneration, settled } = snapshot;
+  const first = new Map<typeof Revision.Type, number>();
+  for (const [index, revision] of settled.entries()) {
+    if (revision === settled[index - 1]) return false;
+    if (!first.has(revision)) first.set(revision, index);
+  }
+  if (
+    !orderedAcceptance(snapshot, first) ||
+    !orderedRejections(snapshot, first)
+  )
+    return false;
+  if (incoming) return pendingSettingsMove(snapshot, incoming);
+  return (
+    settled.length === refGeneration &&
+    (refGeneration ? settled.at(-1) === head : head === snapshot.base)
+  );
+}
 
 // Keep the authenticated tip and every closure, including undecidable
 // moves. Rejecting a patch does not change the last accepted receipt.
