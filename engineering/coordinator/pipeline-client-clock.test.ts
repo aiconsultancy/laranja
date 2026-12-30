@@ -516,9 +516,9 @@ test("grant withdrawal during retention with a valid JWT withholds the gateway r
         const original = host.reader(who);
         return {
           ...original,
-          eligible(...args) {
+          canDiscloseAttempt(...args) {
             if (retained) refused = true;
-            return !retained && original.eligible(...args);
+            return !retained && original.canDiscloseAttempt(...args);
           },
         };
       },

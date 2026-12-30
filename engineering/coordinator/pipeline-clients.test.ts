@@ -64,6 +64,8 @@ test("the signed project CLI and MCP share one selected Pipeline result and lose
         const source = host.reader(who);
         return {
           ...source,
+          canDiscloseAttempt: (setup, entry) =>
+            this.eligible && source.canDiscloseAttempt(setup, entry),
           eligible: (setup, entry) =>
             this.eligible && source.eligible(setup, entry),
         };

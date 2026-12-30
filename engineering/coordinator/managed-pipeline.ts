@@ -71,6 +71,8 @@ interface PipelineHost {
     HistoryReader,
     "current"
   > & {
+    // Permission only. Never fetch runner evidence during response delivery.
+    readonly canDiscloseAttempt: HistoryReader["eligible"];
     // Proof of a timeout does not confer permission to reveal its details.
     readonly canDiscloseTimeout?: HistoryReader["verifiedTimeout"];
   };
@@ -270,14 +272,16 @@ const readAttempt = Effect.fn("pipeline.read")(
             },
             verifiedTimeout: (candidate, timeout) =>
               reader.verifiedTimeout?.(candidate, timeout) === true,
-            eligible(candidate, entry) {
-              attemptAllowed = () => reader.eligible(candidate, entry) === true;
-              return current() && attemptAllowed() && current();
+            canDiscloseAttempt(candidate, entry) {
+              attemptAllowed = () =>
+                reader.canDiscloseAttempt(candidate, entry) === true;
+              return attemptAllowed();
             },
+            eligible: (candidate, entry) => reader.eligible(candidate, entry),
             authorizedHistory(candidate, key) {
               originAllowed = () =>
                 reader.authorizedHistory(candidate, key) === true;
-              return originAllowed() && timeoutAllowed();
+              return originAllowed() && timeoutAllowed() && attemptAllowed();
             },
           },
           setup,

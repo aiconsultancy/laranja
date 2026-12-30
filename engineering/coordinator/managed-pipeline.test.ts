@@ -365,10 +365,10 @@ test.each([
               if (mode === "selected error") throw new Error("private");
               return source.confirmedHistory(...args);
             },
-            eligible: (setup, entry) =>
+            canDiscloseAttempt: (setup, entry) =>
               (disclose ||
                 (!mode.endsWith("attempt") && mode !== "selected error")) &&
-              source.eligible(setup, entry),
+              source.canDiscloseAttempt(setup, entry),
             authorizedHistory: (setup, key) =>
               (disclose || !mode.endsWith("origin")) &&
               source.authorizedHistory(setup, key),
@@ -509,6 +509,7 @@ test("the earlier timeout needs an independent disclosure grant through delivery
         return {
           ...source,
           verifiedTimeout,
+          canDiscloseAttempt: (_, entry) => entry.run.id === run.id,
           eligible: (_, entry) =>
             entry.action === "wait" && entry.run.id === run.id,
           canDiscloseTimeout: (_: unknown, receipt: typeof ManagedRetry.Type) =>
@@ -847,6 +848,7 @@ test("signed history retains the JUnit verifier receiver and withholds a withdra
     let proofs = 0;
     const source: ReturnType<Host["reader"]> = {
       read: trees(),
+      canDiscloseAttempt: (_, entry) => entry.run.id === run.id,
       eligible: (_, entry) => {
         eligibility++;
         return entry.action === "reuse" && entry.run.id === run.id;

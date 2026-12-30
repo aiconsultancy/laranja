@@ -85,6 +85,7 @@ export const fixture = Effect.gen(function* () {
       users.push(who);
       return {
         read: trees(),
+        canDiscloseAttempt: (_, entry) => entry.run.id === run.id,
         eligible: (_, entry) =>
           entry.action === "reuse" &&
           entry.run.id === run.id &&

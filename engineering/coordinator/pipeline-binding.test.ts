@@ -410,3 +410,60 @@ for (const address of [url, url + "/view"]) {
     },
   );
 }
+
+test.each(["lookup", "delivery"])(
+  "cancellation at the %s grant prevents further eligibility checks",
+  (phase) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      const input = request(reader);
+      const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+      let selected = false;
+      let grants = 0;
+      let afterCancel = 0;
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql) => {
+        if (sql.startsWith("SELECT entry")) selected = true;
+        return prepare(sql);
+      };
+      const remove = input.signal.removeEventListener.bind(input.signal);
+      let cleanup = false;
+      input.signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        remove(...args);
+        if (args[0] === "abort") cleanup = true;
+      };
+      const read = readPipeline(
+        db,
+        {
+          ...host,
+          canDiscloseHistory(...args) {
+            if (phase === "delivery" ? cleanup : selected && ++grants === 3)
+              controller.abort();
+            return host.canDiscloseHistory(...args);
+          },
+          reader(who) {
+            const source = host.reader(who);
+            return {
+              ...source,
+              eligible(...args) {
+                if (controller.signal.aborted) afterCancel++;
+                return source.eligible(...args);
+              },
+            };
+          },
+        },
+        input,
+      );
+      const exit = yield* Effect.promise(() =>
+        run(read, { signal: controller.signal }),
+      );
+      expect(input.signal.aborted).toBe(false);
+      expect(controller.signal.aborted).toBe(true);
+      expect(afterCancel).toBe(0);
+      expect(exit._tag).toBe("Failure");
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);

@@ -689,6 +689,7 @@ const record = Effect.fnUntraced(function* (
 });
 
 type HistoryHost = Host & {
+  readonly canDiscloseAttempt?: Host["eligible"];
   readonly canDiscloseTimeout?: Host["verifiedTimeout"];
   // Check access to this candidate and registration throughout the read.
   readonly authorizedHistory: (
@@ -801,6 +802,13 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
     if (!(yield* sample(origin))) return false;
     const entry = attempt;
     if (!entry) return true;
+    if (host.canDiscloseAttempt) {
+      if (
+        !(yield* sample(() => host.canDiscloseAttempt?.(setup, entry) === true))
+      )
+        return false;
+      if (!(yield* sample(origin))) return false;
+    }
     if (!(yield* sample(() => host.eligible(setup, entry) === true)))
       return false;
     return yield* sample(origin);
