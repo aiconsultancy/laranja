@@ -64,11 +64,25 @@ Keep local Git available. Store provider identifiers as scoped aliases. Migrate 
 
 ### One contract for people and agents
 
+**Design requirement.** An authorised agent must be able to complete its task unattended under its own identity.
+People and agents in the same role use the same permissions and checks.
+An independent authorised agent can verify another agent’s work.
+Test the full workflow through recovery and cleanup without human approval,
+interactive sign-in or a manual command on the agent’s behalf.
+
 Authenticate through Cloudflare Access first. Resolve the individual human or service principal and any delegation server-side. An organisation owns connections and destinations. A team owns a project grouping services, possibly across repositories. Roles and collaboration grants apply to a project and environment. Bind each target to an allowed account, cluster or namespace. A path filter selects work and confers no rights.
 
 Use one Effect Schema contract for Effect UI, CLI JSON and MCP. Decode identifiers into domain types. Return the Change, proposal version, candidate, target, operation, evidence, observed health with time, blockers and permitted next actions. Recheck permissions on every write. Redact secrets and separate the actor from any delegator. Configuration files and client commands share validation, planning, approval and revision checks. Git-owned settings change through a reviewed patch. Authorise resumable MCP events at delivery too. Reload current state after gaps.
 
 ### One release authority
+
+For an uncertain pilot Import, the installation owner may delegate the
+[staged status check](../engineering/coordinator/README.md#check-an-uncertain-import)
+to one authenticated person or agent for one environment and exact order for up to
+ten minutes. This lets automation reconcile a lost reply without a human
+session. The original operator remains on the order. The temporary window
+grants no command or approval rights. Close it after inspection and retire
+this path with pilot handover. The pilot command and approval paths still require human identities. That limitation remains outside this inspection change.
 
 1. **Prepare.** Record the target, artefacts, policy, verified inputs, compatibility and plan digest. Use [Alchemy.Domain](alchemy-domain.md) for release decisions inside one Durable Object per organisation, project and environment. An infrastructure adapter may use Alchemy to plan and apply resources. It cannot approve them.
 2. **Reserve and authorise.** Journal the operation ID and exact inputs. An identical retry returns the prior outcome. Reject conflicting reuse, stale generation and competing reservations. When approval is required, bind it to a distinct authorised principal and the exact plan. Recheck both grants, evidence and freshness at execution.

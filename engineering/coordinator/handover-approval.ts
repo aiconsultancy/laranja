@@ -9,6 +9,8 @@ import { Principal } from "../../src/release/index.ts";
 import {
   authorityTime,
   authorize,
+  pinnedControl,
+  controlBytes,
   controlRecord,
   current,
   deny,
@@ -67,6 +69,7 @@ interface OrderBindings {
 // production project. No release command is issued.
 const channels = {
   operator: { key: "/handover", action: "Cancel" },
+  inspector: { key: "/handover", action: "Cancel" },
   approver: { key: "/handover", action: "Approve" },
   reader: { key: "/handover-receipt", action: "Rollback" },
 } as const;
@@ -89,8 +92,11 @@ const canonical = (text: string) =>
     Effect.mapError(conflict),
   );
 const human = (id: typeof Principal.Type) => id.startsWith("user:");
+const approvalPrefix = "handover:approval:";
+export const hasApprovals = (kv: InspectionStore) =>
+  Array.from(kv.list({ prefix: approvalPrefix, limit: 1 })).length > 0;
 export const approvalKey = (digest: typeof OrderDigest.Type) =>
-  "handover:approval:" + digest;
+  approvalPrefix + digest;
 const executionPrefix = "handover:execution:";
 const executionKey = (digest: typeof OrderDigest.Type) =>
   executionPrefix + digest;
@@ -554,7 +560,15 @@ export const checkedOrder = Effect.fnUntraced(function* (
   const digest = request.headers.get("X-Laranja-Order");
   if (!Schema.is(OrderDigest)(digest)) return yield* Effect.fail(deny());
   const orderKey = scope + channels[party].key;
-  const record = yield* controlRecord(bindings.CONTROL, orderKey);
+  // Only status v2 pins the raw bytes. Preserve existing replay digests
+  // for commands and receipt reads across upgrades.
+  const read =
+    party === "inspector"
+      ? pinnedControl(bindings.CONTROL, orderKey)
+      : controlRecord(bindings.CONTROL, orderKey).pipe(
+          Effect.map((record) => ({ ...record, bytes: record.text })),
+        );
+  const record = yield* read;
   const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
   const { operator, instruction, target, approval } = order;
   if (instruction.scope !== scope || target.scope !== scope || !human(operator))
@@ -567,21 +581,36 @@ export const checkedOrder = Effect.fnUntraced(function* (
   });
   const nominee = party === "approver" ? approval?.approver : operator;
   if (session.principal !== nominee) return yield* Effect.fail(deny());
-  if (digest !== (yield* sha256(record.text).pipe(Effect.mapError(conflict))))
+  if (digest !== (yield* sha256(record.bytes).pipe(Effect.mapError(conflict))))
     return yield* Effect.fail(conflict());
   // An inspection copy must have been eligible for the original approval.
   // Import status still accepts orders from before approvals existed.
   if (party === "reader" && record.text !== (yield* canonical(record.text)))
     return yield* Effect.fail(conflict());
   const recheck = Effect.gen(function* () {
-    if (
-      (yield* controlRecord(bindings.CONTROL, orderKey)).version !==
-      record.version
-    )
+    if ((yield* read).version !== record.version)
       return yield* Effect.fail(conflict());
     return yield* current(bindings.CONTROL, session);
   });
-  return { scope, digest, order, text: record.text, session, recheck };
+  // Only a new Import uses this supplemental pin. Match the exact
+  // version read by the command without changing its replay digest.
+  const executionDigest = Effect.gen(function* () {
+    const raw = yield* controlBytes(bindings.CONTROL, orderKey);
+    if (raw.version !== record.version) return yield* Effect.fail(conflict());
+    return yield* sha256(raw.bytes).pipe(
+      Effect.flatMap(Schema.decodeEffect(OrderDigest)),
+      Effect.mapError(conflict),
+    );
+  });
+  return {
+    scope,
+    digest,
+    order,
+    text: record.text,
+    session,
+    recheck,
+    executionDigest,
+  };
 });
 
 function partiesGranted(
@@ -674,6 +703,7 @@ export const approvedOrder = Effect.fnUntraced(function* (
     session,
     approval,
     recheck: admission,
+    executionDigest: checked.executionDigest,
   };
 });
 

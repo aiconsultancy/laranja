@@ -165,8 +165,8 @@ export const rehearse = Effect.fnUntraced(function* (
     relayHeaders,
   );
   yield* expose("import-status");
-  yield* expectStaged(yield* inspect, false);
-  yield* expectStaged(yield* inspect, false);
+  yield* expectStaged(yield* inspect, false, pin);
+  yield* expectStaged(yield* inspect, false, pin);
   expect(yield* records).toEqual(beforeReadback);
 
   // The rules changed after the first approval, so the approver must renew it.
@@ -220,9 +220,9 @@ export const rehearse = Effect.fnUntraced(function* (
   );
   yield* configure(inspectionRules);
   const beforeInspection = yield* records;
-  yield* expectStaged(yield* readImport(operator, pin), true);
-  yield* expectStaged(yield* inspect, true);
-  yield* expectStaged(yield* inspect, true);
+  yield* expectStaged(yield* readImport(operator, pin), true, pin);
+  yield* expectStaged(yield* inspect, true, pin);
+  yield* expectStaged(yield* inspect, true, pin);
   expect(yield* records).toEqual(beforeInspection);
   const rulesKey = scope + "/rules";
   expect(
@@ -262,7 +262,7 @@ export const rehearse = Effect.fnUntraced(function* (
   const newPin = yield* stageOrder(start);
   expect((yield* readImport(operator, newPin)).status).toBe(409);
   const startPin = yield* step(start, imported);
-  yield* expectStaged(yield* readImport(operator, startPin), true);
+  yield* expectStaged(yield* readImport(operator, startPin), true, startPin);
   expect((yield* request("1")).status).toBe(409);
 
   // This Pause could run through the write relay while the source is current.

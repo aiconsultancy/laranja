@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
 import { initialState } from "../../src/release/index.ts";
 import admin from "./admin-channel.ts";
@@ -244,6 +244,11 @@ test(
   10_000,
 );
 
+// Retain the pre-v2 response decoder to exercise a relay-only rollback.
+const legacyReply = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ staged: Schema.Boolean })),
+  { onExcessProperty: "error" },
+);
 const statusUrl = origin + "/p/coordinator-import-status";
 const readStatus = (...args: Parameters<typeof inspectImport.fetch>) =>
   Effect.promise(() => inspectImport.fetch(...args));
@@ -252,8 +257,21 @@ test("an isolated Import inspection can report presence or absence but cannot di
   Effect.runPromise(
     Effect.gen(function* () {
       for (const staged of [false, true]) {
+        const answer = {
+          version: 2,
+          order: digest,
+          orderType: "signed",
+          staged,
+        };
+        expect(
+          yield* Effect.flip(
+            legacyReply(
+              yield* Effect.promise(() => Response.json(answer).text()),
+            ),
+          ),
+        ).toBeDefined();
         const { calls, env } = fixture(() =>
-          Promise.resolve(Response.json({ staged })),
+          Promise.resolve(Response.json(answer)),
         );
         const input = request({}, {}, statusUrl);
         yield* expectEmpty(yield* run(input, env), 404);
@@ -264,7 +282,7 @@ test("an isolated Import inspection can report presence or absence but cannot di
         expect(response.headers.get("Cache-Control")).toBe("no-store");
         expect(
           yield* Effect.promise((): Promise<unknown> => response.json()),
-        ).toEqual({ staged });
+        ).toEqual(answer);
         expect(calls).toHaveLength(1);
         const call = calls.at(0);
         expect(call?.name).toBe(scope);
@@ -302,6 +320,24 @@ test("Import inspection refuses unauthorised input and keeps uncertain results d
       expect(calls).toHaveLength(0);
       for (const reply of [
         Response.json(receipt),
+        Response.json({ staged: true }),
+        Response.json({ staged: false }),
+        Response.json({
+          version: 1,
+          order: digest,
+          orderType: "signed",
+          staged: true,
+        }),
+        Response.json({
+          version: 2,
+          order: "b".repeat(64),
+          orderType: "signed",
+          staged: true,
+        }),
+        Response.json(
+          { version: 2, order: digest, orderType: "signed", staged: true },
+          { status: 409 },
+        ),
         Response.json({ staged: "false" }),
         Response.json({ staged: false, pointer: initialState }),
         Response.json({ staged: false }, { status: 409 }),

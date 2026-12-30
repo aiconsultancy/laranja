@@ -19,14 +19,17 @@ type Route =
   | {
       readonly path: "/p/coordinator-approval";
       readonly target: "/_handover-approval";
+    };
+type ReceiptRoute = (
+  | {
+      readonly path: "/p/coordinator-receipt";
+      readonly target: "/_handover-receipt";
     }
   | {
       readonly path: "/p/coordinator-import-status";
       readonly target: "/_import-status";
-    };
-type ReceiptRoute = {
-  readonly path: "/p/coordinator-receipt";
-  readonly target: "/_handover-receipt";
+    }
+) & {
   readonly inspect: (
     body: string,
     scope: typeof ProductionEnvironment.Type,
@@ -93,7 +96,7 @@ const dispatch = Effect.fn("operator.dispatch")(function* (
   return Response.json(answer, { headers: noStore });
 });
 
-// The coordinator authenticates the nominated human and checks the order
+// The coordinator authenticates the nominated principal and checks the order
 // against its current control record. This only narrows what can reach it.
 const relayOrder = Effect.fn("operator.relay")(function* (
   request: Request,

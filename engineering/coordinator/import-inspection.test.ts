@@ -1,0 +1,431 @@
+import { expect, test } from "bun:test";
+
+import { Clock, Effect } from "effect";
+
+import {
+  covered,
+  drill,
+  pause,
+  unsignedImport,
+  parties,
+} from "./approval-site-fixture.ts";
+import { expectStaged } from "./pilot-fixture.ts";
+import { agent, human, scope } from "./signed-fixture.ts";
+
+const service = "service:inspect.access";
+const origin = "https://pilot.example.test";
+
+test(
+  "people and agents share one permission to inspect the pinned Import across restart",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const pin = yield* site.stage(site.importOrder, null);
+        const starts = (yield* Clock.currentTimeMillis) - 1000;
+        const window = {
+          kind: "InspectImport",
+          scope,
+          order: pin,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        };
+        const install = (value: object) => site.put(scope + "/rules", value);
+        const read = site.readImport(service, pin);
+        expect((yield* read).status).toBe(403);
+        yield* install(window);
+        const before = yield* site.snapshot;
+        yield* expectStaged(yield* read, false, pin, "legacy");
+        for (const who of [human, agent, "service:other.access"])
+          expect((yield* site.readImport(who, pin)).status).toBe(403);
+        expect((yield* site.readImport(service, "0".repeat(64))).status).toBe(
+          403,
+        );
+        expect((yield* site.readImport(service, pin, "{}")).status).toBe(400);
+        expect(yield* site.snapshot).toEqual(before);
+        yield* install({ ...window, principal: human });
+        yield* expectStaged(
+          yield* site.readImport(human, pin),
+          false,
+          pin,
+          "legacy",
+        );
+        expect((yield* read).status).toBe(403);
+        yield* install(window);
+        for (const fault of ["refresh-import-order", "refresh-import-window"]) {
+          yield* site.put(scope + "/approval-fault", fault);
+          expect((yield* read).status).toBe(403);
+          yield* expectStaged(yield* read, false, pin, "legacy");
+        }
+        for (const at of [window.expires - 1, window.expires]) {
+          yield* site.put(scope + "/fixture-time", {
+            phase: "after-provider",
+            at,
+          });
+          expect((yield* read).status).toBe(at === window.expires ? 403 : 200);
+        }
+        const exp = Math.floor((starts + 120_000) / 1000);
+        const short = new Request("https://coordinator.test/_import-status", {
+          method: "POST",
+          headers: {
+            "X-Laranja-Order": pin,
+            "Cf-Access-Jwt-Assertion": yield* keys.token(service, { exp }),
+          },
+        });
+        expect((yield* host.request(scope, short.clone())).status).toBe(200);
+        yield* site.put(scope + "/fixture-time", {
+          phase: "after-provider",
+          at: exp * 1000,
+        });
+        expect((yield* host.request(scope, short)).status).toBe(403);
+        yield* site.time(window.expires);
+        expect((yield* read).status).toBe(403);
+        for (const change of [
+          { expires: starts + 600_001 },
+          { expires: starts + 1 },
+          { starts: starts + 100_000 },
+          { scope: "example/other/production" },
+          { principal: "invalid" },
+          { audience: "b".repeat(64) },
+          { ...site.staffed },
+          { extra: 1 },
+        ]) {
+          yield* install({ ...window, ...change });
+          expect((yield* read).status).toBe(403);
+        }
+        yield* install(window);
+        const other = yield* site.stage(pause, null);
+        expect((yield* read).status).toBe(409);
+        yield* install({ ...window, order: other });
+        expect((yield* site.readImport(service, other)).status).toBe(403);
+        yield* site.configure(site.staffed);
+        const signed = yield* site.stage(site.importOrder);
+        expect((yield* site.approve(signed, parties.approver)).status).toBe(
+          200,
+        );
+        const signedWindow = { ...window, order: signed };
+        yield* install(signedWindow);
+        expect((yield* site.approve(signed, parties.approver)).status).toBe(
+          403,
+        );
+        for (const who of [human, service])
+          expect((yield* site.submit(who, signed)).status).toBe(403);
+        yield* site.configure(site.staffed);
+        expect(yield* site.importPilot).toBe(signed);
+        expect(yield* site.stage(site.importOrder, null)).toBe(pin);
+        yield* install(window);
+        // Same source, different order. A signed execution cannot prove this pin.
+        expect((yield* read).status).toBe(409);
+        const otherSigned = yield* site.stage(site.importOrder, covered);
+        yield* install({ ...window, order: otherSigned });
+        expect((yield* site.readImport(service, otherSigned)).status).toBe(409);
+        expect(yield* site.stage(site.importOrder, null)).toBe(pin);
+        yield* install(window);
+        const signedState = yield* site.snapshot;
+        const legacy = unsignedImport(signedState.storage, signed);
+        const approvedKey = "handover:approval:" + signed;
+        yield* site.loadSnapshot({
+          ...legacy,
+          [approvedKey]: signedState.storage[approvedKey],
+        });
+        expect((yield* read).status).toBe(409);
+        yield* site.loadSnapshot(legacy);
+        yield* expectStaged(yield* read, true, pin, "legacy");
+        yield* site.loadSnapshot(signedState.storage);
+        expect(yield* site.stage(site.importOrder)).toBe(signed);
+        yield* install(signedWindow);
+        yield* site.put(scope + "/fixture-time", {
+          phase: "after-provider",
+          at: window.expires,
+        });
+        expect((yield* site.readImport(service, signed)).status).toBe(403);
+        const saved = yield* site.snapshot;
+        for (const storage of [
+          unsignedImport(saved.storage, signed),
+          { ...saved.storage, "migration:executed-imports": undefined },
+          { ...saved.storage, "migration:current-import": undefined },
+          {
+            ...saved.storage,
+            "migration:current-import": {
+              execution: saved.storage["handover:execution:" + signed],
+              rawOrder: signed,
+              version: "earlier",
+            },
+          },
+          { ...saved.storage, ["handover:approval:" + signed]: undefined },
+          {
+            ...saved.storage,
+            "migration:executed-imports": {
+              legacy: null,
+              executed: [otherSigned],
+            },
+          },
+        ]) {
+          yield* site.loadSnapshot(storage);
+          expect((yield* site.readImport(service, signed)).status).toBe(409);
+        }
+        yield* site.loadSnapshot(saved.storage);
+        yield* host.restartWithRelay({
+          channel: "import-status",
+          origin,
+          orderDigest: signed,
+        });
+        const inspect = Effect.fnUntraced(function* (who: string) {
+          return yield* host.operatorRequest(
+            origin + "/p/coordinator-import-status",
+            {
+              "Cf-Access-Jwt-Assertion": yield* keys.token(who),
+              "Content-Length": "0",
+              "X-Laranja-Order": signed,
+            },
+          );
+        });
+        yield* expectStaged(yield* inspect(service), true, signed);
+        expect(yield* site.snapshot).toEqual(saved);
+        yield* install({ ...signedWindow, principal: human });
+        yield* expectStaged(yield* inspect(human), true, signed);
+        expect((yield* inspect(service)).status).toBe(503);
+        const control = yield* host.control;
+        for (const key of [scope + "/rules", scope + "/handover"]) {
+          yield* Effect.promise(() => control.delete(key));
+          expect(yield* Effect.promise(() => control.head(key))).toBeNull();
+        }
+        expect((yield* inspect(human)).status).toBe(503);
+        yield* site.configure(site.staffed);
+        expect(yield* site.stage(site.importOrder)).toBe(signed);
+        yield* expectStaged(
+          yield* site.readImport(human, signed),
+          true,
+          signed,
+        );
+        expect((yield* site.approve(signed, parties.approver)).status).toBe(
+          200,
+        );
+        yield* expectStaged(
+          yield* site.readImport(human, signed),
+          true,
+          signed,
+        );
+        // The same bytes can be staged again under a new version and order.
+        const store = yield* host.bucket;
+        const rewritten = yield* Effect.promise(() =>
+          store.put("release", site.bytes),
+        );
+        expect(rewritten.version).not.toBe(site.firstVersion);
+        expect(yield* site.run(site.importOrder, site.imported, covered)).toBe(
+          otherSigned,
+        );
+        yield* expectStaged(
+          yield* site.readImport(human, otherSigned),
+          true,
+          otherSigned,
+        );
+        expect(yield* site.stage(site.importOrder)).toBe(signed);
+        expect((yield* site.readImport(human, signed)).status).toBe(409);
+        const latest = (yield* site.snapshot).storage;
+        yield* site.loadSnapshot({
+          ...latest,
+          "migration:executed-imports": {
+            legacy: null,
+            executed: [signed, otherSigned],
+          },
+        });
+        expect((yield* site.readImport(human, signed)).status).toBe(409);
+        expect(yield* site.stage(site.importOrder, covered)).toBe(otherSigned);
+        expect((yield* site.readImport(human, otherSigned)).status).toBe(409);
+        expect(yield* site.stage(site.importOrder)).toBe(signed);
+        yield* install(signedWindow);
+        expect((yield* inspect(service)).status).toBe(503);
+        yield* site.configure(site.staffed);
+        yield* site.loadSnapshot(latest);
+        const paused = yield* site.run(pause, site.paused);
+        yield* site.pinReceipt(pause);
+        expect((yield* site.readReceipt(human, paused)).status).toBe(200);
+        yield* install(signedWindow);
+        for (const who of [service, human])
+          expect((yield* site.readReceipt(who, paused)).status).toBe(403);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "both inspection paths refuse malformed UTF-8 and a prefixed byte order mark",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.stage(site.importOrder, null);
+        const control = yield* host.control;
+        const key = scope + "/handover";
+        const record = yield* Effect.promise(() => control.get(key));
+        if (!record) return yield* Effect.die("Missing staged order");
+        const bytes = yield* Effect.promise(() => record.arrayBuffer());
+        const starts = yield* Clock.currentTimeMillis;
+        for (const prefix of [[0xef, 0xbb, 0xbf], [0xff]]) {
+          const changed = new Uint8Array(prefix.length + bytes.byteLength);
+          changed.set(prefix);
+          changed.set(new Uint8Array(bytes), prefix.length);
+          yield* Effect.promise(() => control.put(key, changed));
+          yield* site.configure(site.staffed);
+          expect((yield* site.readImport(human, order)).status).toBe(409);
+          yield* site.put(scope + "/rules", {
+            kind: "InspectImport",
+            scope,
+            order,
+            principal: service,
+            issuer: keys.issuer,
+            audience: keys.audience,
+            starts,
+            expires: starts + 600_000,
+          });
+          expect((yield* site.readImport(service, order)).status).toBe(409);
+        }
+      }),
+    ),
+  30000,
+);
+
+test(
+  "both paths reject a recovered source behind a retained execution",
+  () =>
+    drill((site, _host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.importPilot;
+        const initial = (yield* site.snapshot).storage;
+        const since = yield* Clock.currentTimeMillis;
+        for (const extra of [
+          { applied: site.applied },
+          {
+            "handover:receipt:3": {
+              instruction: { _tag: "Restore", scope, epoch: 3 },
+            },
+          },
+          { "order:1": "later" },
+          { "recovery:hold": true },
+          { pending: site.applied },
+          { dispatch: "later" },
+        ]) {
+          yield* site.loadSnapshot({ ...initial, ...extra });
+          expect((yield* site.readImport(human, order)).status).toBe(409);
+          yield* site.put(scope + "/rules", {
+            kind: "InspectImport",
+            scope,
+            order,
+            principal: service,
+            issuer: keys.issuer,
+            audience: keys.audience,
+            starts: since,
+            expires: since + 600_000,
+          });
+          expect((yield* site.readImport(service, order)).status).toBe(409);
+          yield* site.configure(site.staffed);
+        }
+        yield* site.loadSnapshot(initial);
+        const later = yield* site.stage(
+          { ...site.importOrder, original: site.state, expected: site.state },
+          parties,
+          site.applied,
+        );
+        expect((yield* site.approve(later, parties.approver)).status).toBe(200);
+        expect(yield* site.stage(site.importOrder)).toBe(order);
+        const { storage } = yield* site.snapshot;
+        const approval = storage["handover:approval:" + later];
+        expect(approval).toBeDefined();
+        yield* site.loadSnapshot({
+          ...storage,
+          ["handover:execution:" + later]: approval,
+          "migration:executed-imports": {
+            legacy: null,
+            executed: [order, later],
+          },
+        });
+        expect((yield* site.readImport(human, order)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "an execution under a BOM-stripping text reader cannot attest the replacement bytes",
+  () =>
+    drill((site, _host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.stage(site.importOrder);
+        expect((yield* site.approve(order, parties.approver)).status).toBe(200);
+        expect(
+          yield* site.stageOrder(site.importOrder, site.earlier, {
+            approval: parties,
+            prefix: "\uFEFF",
+          }),
+        ).not.toBe(order);
+        expect((yield* site.submit(human, order)).status).toBe(409);
+        yield* site.put(scope + "/approval-fault", "strip-order-bom");
+        expect((yield* site.submit(human, order)).status).toBe(200);
+        expect(yield* site.stage(site.importOrder)).toBe(order);
+        expect((yield* site.readImport(human, order)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);
+
+test(
+  "a Restore stamp survives rollback to an empty coordinator",
+  () =>
+    drill((site, host, keys) =>
+      Effect.gen(function* () {
+        const order = yield* site.stage(site.importOrder, null);
+        yield* expectStaged(
+          yield* site.readImport(human, order),
+          false,
+          order,
+          "legacy",
+        );
+        const bucket = yield* host.bucket;
+        yield* Effect.promise(() =>
+          bucket.put("release", site.bytes, {
+            customMetadata: { approval: "a".repeat(64) },
+          }),
+        );
+        expect((yield* site.readImport(human, order)).status).toBe(409);
+        const starts = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/rules", {
+          kind: "InspectImport",
+          scope,
+          order,
+          principal: service,
+          issuer: keys.issuer,
+          audience: keys.audience,
+          starts,
+          expires: starts + 600_000,
+        });
+        expect((yield* site.readImport(service, order)).status).toBe(409);
+      }),
+    ),
+  30000,
+);

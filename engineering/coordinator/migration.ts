@@ -20,6 +20,7 @@ import {
   decisionWindow,
   executedBy,
   executionWindows,
+  hasApprovals,
   hasExecutions,
   receiptExecutionLimit,
   sameDecision,
@@ -31,7 +32,7 @@ import {
   type HandoverApproval,
   type PolicySnapshot,
 } from "./handover-approval.ts";
-import { emptyInspection } from "./handover-order.ts";
+import { emptyInspection, ImportStatus } from "./handover-order.ts";
 import {
   currentHandover,
   hasReceipts,
@@ -43,6 +44,7 @@ import {
   HandoverInstruction,
   permits,
   readyToFence,
+  unseededPilot,
   savedHandover,
   transitionReceipts,
   transitionChain,
@@ -58,6 +60,8 @@ import {
 import {
   stagingLabels,
   executionLimits,
+  signedStaging,
+  stagingKey,
   importIndexKey,
   readSource,
   importSourceKey,
@@ -65,6 +69,7 @@ import {
   inventoryDigest,
   matchesImports,
 } from "./import-custody.ts";
+import { inspectionOrder } from "./import-inspection.ts";
 import {
   hasJournal,
   recoveryHoldKey,
@@ -697,14 +702,18 @@ export const importStatus = Effect.fnUntraced(function* (
   bindings: TrustedBindings,
   request: Request,
 ) {
-  const {
-    order: { instruction, target },
-    recheck,
-  } = yield* checkedOrder(ctx, bindings, request, "operator");
+  const { order, inspectionDigest, recheck } = yield* inspectionOrder(
+    ctx,
+    bindings,
+    request,
+  );
+  const { instruction, target } = order;
   if (instruction._tag !== "Import") return conflict();
   if (!(yield* emptyInspection(request))) return deny(400);
   const { kv } = ctx.storage;
   const pilot = yield* readPilot(bindings.STORE);
+  // A Restore stamp survives even if SQLite rolls back past the handover.
+  if (pilot.stamp !== undefined) return conflict();
   if (!(yield* confirmed(bindings, target))) return conflict();
   const source = yield* verifiedSource(
     kv,
@@ -719,10 +728,43 @@ export const importStatus = Effect.fnUntraced(function* (
     if (Option.isNone(staged) || !sameSource(source, staged.value))
       return conflict();
   }
+  // No dispatch can be attributed to an unsigned pilot comparison.
+  // Never use that compatibility case for a signed history or order.
+  if (
+    !unseededPilot(kv) ||
+    hasJournal(kv) ||
+    hasReopening(kv) ||
+    hasReservations(kv)
+  )
+    return conflict();
+  if (saved === undefined || !order.approval) {
+    if (
+      hasExecutions(kv) ||
+      (!order.approval && hasApprovals(kv)) ||
+      kv.get(stagingKey) !== undefined ||
+      kv.get(importIndexKey) !== undefined ||
+      kv.get(legacyKey) !== undefined
+    )
+      return conflict();
+  } else if (
+    !signedStaging(
+      kv,
+      source,
+      order,
+      inspectionDigest,
+      yield* Clock.currentTimeMillis,
+    )
+  )
+    return conflict();
   yield* checkPilot(bindings.STORE, pilot);
   yield* recheck;
   return Response.json(
-    { staged: saved !== undefined },
+    ImportStatus.make({
+      version: 2,
+      order: inspectionDigest,
+      orderType: order.approval ? "signed" : "legacy",
+      staged: saved !== undefined,
+    }),
     { headers: { "Cache-Control": "no-store" } },
   );
 });
@@ -741,6 +783,7 @@ export const migrate = Effect.fnUntraced(function* (
     target,
     session,
     approval: proposed,
+    executionDigest,
     recheck,
   } = yield* approvedOrder(ctx, bindings, request);
   const pilot = yield* readPilot(bindings.STORE);
@@ -753,12 +796,14 @@ export const migrate = Effect.fnUntraced(function* (
       instruction,
       target,
     );
+    const staged = readSource(kv);
+    const rawOrder =
+      staged && sameSource(staged, source) ? undefined : yield* executionDigest;
     const { approval, validNow } = yield* recheck;
     yield* checkPilot(bindings.STORE, pilot);
     // Import is a comparison, never a grant. One approval stages one source. A
     // fresh approval can replace it until its exact version has been fenced.
-    const staged = readSource(kv);
-    if (!staged || !sameSource(staged, source)) {
+    if (rawOrder !== undefined) {
       const history = stagingLabels(
         kv,
         scope,
@@ -773,6 +818,11 @@ export const migrate = Effect.fnUntraced(function* (
       const committed = storage.transactionSync(() => {
         if (!validNow()) return false;
         if (preserve) kv.put(legacyKey, preserve);
+        kv.put(stagingKey, {
+          execution: approval,
+          rawOrder,
+          version: source.version,
+        });
         kv.put(importIndexKey, index);
         kv.put(importSourceKey, source);
         recordExecution(kv, approval);

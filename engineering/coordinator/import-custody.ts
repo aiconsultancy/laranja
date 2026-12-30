@@ -10,13 +10,15 @@ import {
   executionWindows,
   receiptExecutionLimit,
   sameOrder,
+  sameDecision,
   orderedPolicies,
   decisionUse,
   type Decision,
-  type HandoverApproval,
+  HandoverApproval,
   type PolicySnapshot,
 } from "./handover-approval.ts";
 import { OrderDigest } from "./handover-order.ts";
+import type { Order } from "./handover-records.ts";
 import {
   ImportSource as Source,
   legacySource,
@@ -30,6 +32,30 @@ const exact = Schema.toEquivalence(Target);
 export const importSourceKey = "migration:source";
 export const readSource = (kv: Pick<InspectionStore, "get">) =>
   Option.getOrUndefined(decodeSource(kv.get(importSourceKey)));
+// Supplemental readback evidence only. Keep the existing source and
+// index shapes readable by older coordinators during rollback.
+export const stagingKey = "migration:current-import";
+const CurrentImport = Schema.Struct({
+  execution: HandoverApproval,
+  rawOrder: OrderDigest,
+  version: Source.fields.version,
+});
+const decodeCurrent = Schema.decodeUnknownOption(CurrentImport, {
+  onExcessProperty: "error",
+});
+function currentStaging(
+  kv: InspectionStore,
+  execution: typeof HandoverApproval.Type,
+  source: typeof Source.Type,
+) {
+  const stored = decodeCurrent(kv.get(stagingKey));
+  return (
+    Option.isSome(stored) &&
+    stored.value.rawOrder === execution.digest &&
+    sameDecision(stored.value.execution, execution) &&
+    stored.value.version === source.version
+  );
+}
 export const importIndexKey = "migration:executed-imports";
 export const ImportIndex = Schema.Struct({
   legacy: Schema.NullOr(Source),
@@ -58,13 +84,17 @@ export function inventoryDigest(imports: readonly Decision[]) {
 export function matchesImports(
   kv: InspectionStore,
   imports: readonly Decision[],
+  current?: typeof OrderDigest.Type,
 ) {
   const raw = kv.get(importIndexKey);
-  if (raw === undefined) return imports.length === 0;
+  if (raw === undefined) return current === undefined && imports.length === 0;
   const index = Option.getOrUndefined(decode(raw));
   const legacy = legacySource(kv);
   if (
     !index ||
+    // stagingLabels prepends the exact order atomically with the source.
+    // The remaining rows reserve labels and are not chronological.
+    (current !== undefined && index.executed[0] !== current) ||
     index.executed.length !== imports.length ||
     legacy === undefined ||
     !sameLegacy(index.legacy, legacy)
@@ -72,6 +102,48 @@ export function matchesImports(
     return false;
   const keys = new Set(index.executed);
   return imports.every(({ approval }) => keys.has(approval.digest));
+}
+
+// Readback can prove staging without establishing authority to Pause.
+// Check every retained comparison against the same source as the pilot.
+export function signedStaging(
+  kv: InspectionStore,
+  source: typeof Source.Type,
+  order: typeof Order.Type,
+  digest: typeof OrderDigest.Type,
+  now: number,
+) {
+  const history = executionWindows(
+    kv,
+    source.instruction.scope,
+    now,
+    receiptExecutionLimit,
+  );
+  const legacy = legacySource(kv);
+  if (
+    !history ||
+    history.transitions.size ||
+    legacy === undefined ||
+    !matchesImports(kv, history.imports, digest)
+  )
+    return false;
+  const stages = history.imports.map(({ approval }) => approval.order);
+  if (
+    !matchesImport(
+      source,
+      stages,
+      source.target,
+      undefined,
+      legacy ?? undefined,
+    )
+  )
+    return false;
+  return history.imports.some(
+    ({ approval }) =>
+      approval.digest === digest &&
+      sameOrder(approval.order, order) &&
+      currentStaging(kv, approval, source),
+  );
 }
 
 // Reserve room for Pause, Activate and Restore in the signed receipt
@@ -195,6 +267,7 @@ export function stagingLabels(
     proposed &&
     ImportIndex.make({
       legacy: legacy ?? preserve ?? null,
+      // The first digest and the current source are committed together.
       executed: [
         proposed.digest,
         ...imports

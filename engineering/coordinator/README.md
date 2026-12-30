@@ -1074,22 +1074,73 @@ the manual write.
 
 ### Check an uncertain Import
 
-If the Import reply is missing and the exact Import order and nominated
-Admin’s authority are still current, remove the Admin relay and its route.
+If the Import reply is missing, keep the exact order. Remove the Admin relay
+and its route. Close approval and execution.
 Use the separate [read-only relay](import-status-channel.ts) with the same
 verified binding, scope, origin and order digest. Expose only the exact
 `/p/coordinator-import-status` route behind the same Access application, with
-workers.dev, preview URLs, logging and other triggers disabled. The same
+workers.dev, preview URLs, logging and other triggers disabled. With ordinary rules the
 nominated Admin checks the order and uses their own Access login.
 
 ~~~sh
 cloudflared access curl "$site/p/coordinator-import-status" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
 ~~~
 
-A `200` with `{"staged":true}` confirms the exact Import comparison is in the
+For a scoped check, grant the same [inspection permission](import-inspection.ts)
+to a person or agent using their own Access identity. Automate setup and cleanup under the
+installation’s policy owner identity. Give the inspector a separate identity
+without CONTROL access. Check coordinator compatibility and rollback first.
+Reserve both CONTROL keys exclusively. If earlier temporary controls remain,
+close their routes, settle outstanding requests and archive the exact records.
+Verify ownership and versions before retiring those temporary controls.
+Stop on an active policy or uncertain ownership. Create each new record
+only if absent. Stage the original unchanged order at
+`<scope>/handover` and the compact JSON below at `<scope>/rules` in the
+shown field order without a trailing newline. Substitute the production scope, SHA-256 of the original
+order bytes, principal, verified Access issuer and application
+audience, and a fresh interval in Unix milliseconds of at most ten minutes.
+
+~~~json
+{"kind":"InspectImport","scope":"example/app/production","order":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","principal":"service:inspect.access","issuer":"https://example.cloudflareaccess.com","audience":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","starts":1900000000000,"expires":1900000600000}
+~~~
+
+Use the same empty POST for either identity. An agent uses its own service
+credentials from the secret manager and must already have Access to the
+route. A person uses their own Access session. Keep credentials and assertions out of logs. Only the
+status handler accepts this window. It checks both storage versions and
+the session and window deadlines before returning. Freeze control changes
+through the read since separate storage reads cannot lock both records.
+Arrange automatic cleanup even on error. Remove the route and relay,
+verify and remove only the two owned versions and confirm closure.
+Retire any temporary Access admission and credentials. Never mix this window
+with normal rules or replace a live policy. Reinstalling rules changes their
+version and requires fresh approval for any subsequent command.
+
+For a signed order both paths require matching execution and approval
+history and the current staging digest at the front of the Import index.
+Each new staging records the exact executed approval, raw order digest and R2 version together at
+`migration:current-import` in the same transaction. All three must match.
+This extra record grants no authority. A missing record leaves signed
+presence inconclusive, including after a no-op that stored no new staging.
+Give the inspector the original order type alongside its digest and record that type with the result.
+An earlier order cannot establish presence after a new staging, even if the
+pilot bytes are identical. A signed installation without the index gives an
+inconclusive result. Preserve its evidence for independent reconciliation. Different orders with identical
+content cannot substitute for one another. Orders from before signed
+approvals can only establish the presence or absence of a matching source
+comparison. Any surviving signed approval blocks that legacy check. They cannot establish which request stored it. An index that disagrees with
+the saved executions leaves the check inconclusive.
+
+Upgrade both the status relay and coordinator before submitting an Import
+that needs version 2 evidence. The check reconciles retained comparisons
+with the current pilot generation. A positive result does not verify the
+policy timeline or authorise Pause. A rollback of
+either side makes the check inconclusive. Require HTTP `200`, `version: 2`,
+the pinned digest in `order` and the expected `orderType` (`signed` or
+`legacy`). Reject older bare answers. A result with `staged: true` confirms the exact Import comparison is in the
 coordinator and matches the current verified pilot pointer, R2 version and
 ETag, retained bytes, desired records and provider target. A `200` with
-`{"staged":false}` confirms the comparison is absent at the time of the check.
+`staged: false` confirms the comparison is absent at the time of the check.
 Any other response leaves the outcome unknown. A stored comparison cannot
 identify a particular dispatch. The check makes no writes and grants no
 authority to Pause. Verify the fence, serving bytes and actual writer
@@ -1389,7 +1440,7 @@ The CLI reads no remote configuration or credentials for this operation. The sta
 
 ### Stage the updated coordinator builder
 
-The coordinator profile now needs `handover-records.ts`, `import-custody.ts` and
+The coordinator profile now needs `import-inspection.ts`, `handover-records.ts`, `import-custody.ts` and
 `restore-close.ts` in its fixed source list. A retained builder without those
 entries cannot compile this coordinator. Use the retained pilot profile to
 build the reviewed successor CLI from the same commit first. Verify that CLI
