@@ -220,8 +220,8 @@ authorisation, so complete this check before staging the provider.
 
 ## Handover approval
 
-Import, Pause, Activate and Restore each need two people. The order names them.
-Agree the people before storing it, because any edit changes its digest. The
+Import, Pause, Activate and Restore each need at least two independent identities.
+Agree the roles before storing it, because any edit changes its digest. The
 example below is spaced for reading. Store the exact compact text that
 `JSON.stringify` writes. Any other form cannot be approved, because a repeated
 key could show the approver a different order from the one that runs.
@@ -240,14 +240,23 @@ key could show the approver a different order from the one that runs.
 }
 ~~~
 
-| Person | Must currently hold | Does |
+| Role | Must currently hold | Does |
 | --- | --- | --- |
 | Requester | A direct Request grant. The operator can also be the requester. | Asks for the step. |
 | Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Reviews the exact order and approves it with their own login. |
 | Operator | A direct production Admin grant. | Runs the approved order. |
 
-All three are people. Services, the runner, the observer and delegated agents
-are refused. Naming an approver in the order is not approval.
+Each role accepts a person or service with its own Access identity and
+direct grant. Keep approval credentials independent of the operator and
+requester. The runner, observer and delegated authority are ineligible.
+Naming an approver in the order is not approval.
+
+Before upgrading, close any active relays and check the direct grants of
+existing services. Keep the order and rules under exclusive custody. Use
+a compatible recovery build once a service participates because earlier
+builds cannot validate that history. Unsigned legacy Imports retain their
+original human operator. Run `bun test ./signed-handover.test.ts` for the
+unattended rehearsal including receipt reads and Restore.
 
 1. Set the short-lived rules first. Replacing the rules, even with identical
    contents, ends every approval given under the old ones.
@@ -257,9 +266,9 @@ are refused. Naming an approver in the order is not approval.
    pinned binding, scope, origin and order digest as the Admin relay below.
    Expose only the exact `/p/coordinator-approval` route, with the same
    restrictions.
-4. The approver checks the step, environment, epoch, target and people. They
+4. The approver checks the step, environment, epoch, target and identities. They
    calculate the SHA-256 digest from the exact text they reviewed and send that
-   value from a private terminal. Do not rely on a digest somebody else sent.
+   value using their own Access identity. Do not rely on a digest somebody else sent.
 5. Remove the approval route and relay. The operator then uses the Admin relay
    with the same order.
 
@@ -440,7 +449,7 @@ below. Nobody can approve or run it. Resolve its outcome before issuing
 any new order.
 
 The coordinator compares identities. Before granting roles, confirm that the
-operator, requester and approver accounts belong to the people you expect.
+operator, requester and approver accounts belong to the intended participants.
 
 ### Inspect a saved handover receipt
 
@@ -1021,7 +1030,7 @@ Before each step, the operator verifies the serving generation, retained
 proof, desired records, origin and the exact instruction. Store the order
 as canonical UTF-8 JSON without a BOM under `<scope>/handover` in CONTROL.
 Record its R2 version. Keep exclusive control through cleanup and use
-conditional writes. Set short-lived rules for the nominated direct human
+conditional writes. Set short-lived rules for the nominated direct
 Admin, the requester, the approver and the independent observer. Never grant
 the observer a release role. Have that exact order
 [approved](#handover-approval) before deploying this relay.
@@ -1035,8 +1044,10 @@ deployed versions and anonymous redirect. Remove the route and Worker after
 the step. Do not carry the relay into the next order.
 
 The nominated Admin must independently check the step, environment, epoch,
-operator, target and digest. Use a private terminal with their own Access
-login. Do not share sessions, print assertions or enable verbose traces.
+operator, target and digest. Use the same empty POST for service and human
+callers on both approval and execution routes. A service authenticates
+through Access with its own credentials from the secret manager. A person
+can use the command below. Keep sessions separate and disable verbose traces.
 
 ~~~sh
 cloudflared access curl "$site/p/coordinator-admin" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"

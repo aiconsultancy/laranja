@@ -54,8 +54,8 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   const key = scope + "/rules";
   const rules = yield* pinnedControl(bucket, key);
   const decoded = windowFrom(rules.text);
-  // Existing rules still require the nominated human and the original
-  // direct Admin grant. A service token cannot use that path.
+  // Ordinary rules require the nominated operator and direct Admin grant.
+  // Unsigned legacy orders retain their original human operator.
   if (Option.isNone(decoded)) {
     const { order, digest, recheck } = yield* checkedOrder(
       ctx,
@@ -101,7 +101,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     return yield* Effect.fail(deny(409));
   const order = yield* orderFrom(record.text).pipe(Effect.mapError(refused));
   if (
-    !order.operator.startsWith("user:") ||
+    (!order.approval && !order.operator.startsWith("user:")) ||
     order.instruction._tag !== "Import" ||
     order.instruction.scope !== scope ||
     order.target.scope !== scope

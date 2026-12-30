@@ -86,6 +86,18 @@ function grantsFor(
 const admin = (grant: TeamGrant) => grant.production === "Admin";
 const promote = (grant: TeamGrant) => admin(grant) && grant.preview !== null;
 
+export function matchesProject(
+  policy: typeof Policy.Type,
+  target: typeof Target.Type,
+) {
+  const project = policy.changeScope;
+  return (
+    !project ||
+    target.scope ===
+      [project.organizationId, project.projectId, "production"].join("/")
+  );
+}
+
 // The target uses the reservation's base generation. The host resolves the
 // caller and rechecks the grants for previously journalled participants.
 export function grant(
@@ -134,13 +146,7 @@ export function grant(
     action === "Rollback" ||
     (action === "Deliver" && isRollback(target.plan))
   ) {
-    const project = policy.changeScope;
-    if (
-      project &&
-      target.scope !==
-        [project.organizationId, project.projectId, "production"].join("/")
-    )
-      return;
+    if (!matchesProject(policy, target)) return;
     return principal.startsWith("user:") &&
       !isRunner &&
       !isObserver &&

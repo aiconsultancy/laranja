@@ -5,7 +5,6 @@ import type {
 } from "@cloudflare/workers-types";
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Principal } from "../../src/release/index.ts";
 import {
   authorityTime,
   authorize,
@@ -45,6 +44,7 @@ import {
 import { Authority, slots } from "./journal.ts";
 import {
   grant,
+  matchesProject,
   compatibleGrants,
   possibleGrant,
   type GrantFact,
@@ -65,13 +65,13 @@ interface OrderBindings {
   readonly CONTROL: R2Bucket;
   readonly HANDOVER?: string;
 }
-// Inspect with the existing direct Admin grant that also checks the bound
-// production project. No release command is issued.
+// Cancel checks direct production Admin independently of application
+// rollback. Check the bound production project on every channel below.
 const channels = {
   operator: { key: "/handover", action: "Cancel" },
   inspector: { key: "/handover", action: "Cancel" },
   approver: { key: "/handover", action: "Approve" },
-  reader: { key: "/handover-receipt", action: "Rollback" },
+  reader: { key: "/handover-receipt", action: "Cancel" },
 } as const;
 type CheckedOrder = {
   readonly digest: typeof OrderDigest.Type;
@@ -91,7 +91,6 @@ const canonical = (text: string) =>
     Effect.flatMap(Schema.encodeEffect(Json)),
     Effect.mapError(conflict),
   );
-const human = (id: typeof Principal.Type) => id.startsWith("user:");
 const approvalPrefix = "handover:approval:";
 export const hasApprovals = (kv: InspectionStore) =>
   Array.from(kv.list({ prefix: approvalPrefix, limit: 1 })).length > 0;
@@ -127,9 +126,6 @@ export function validDecision(
     approvedAt <= now &&
     approvedAt < authority.expires &&
     !authority.delegation &&
-    human(operator) &&
-    human(requester) &&
-    human(approver) &&
     approver !== requester &&
     approver !== operator
   );
@@ -571,16 +567,31 @@ export const checkedOrder = Effect.fnUntraced(function* (
   const record = yield* read;
   const order = yield* decodeOrder(record.text).pipe(Effect.mapError(conflict));
   const { operator, instruction, target, approval } = order;
-  if (instruction.scope !== scope || target.scope !== scope || !human(operator))
+  if (
+    instruction.scope !== scope ||
+    target.scope !== scope ||
+    (!approval && !operator.startsWith("user:"))
+  )
     return yield* Effect.fail(deny());
-  // Require the nominated human and an existing direct grant: the operator's
+  // Require the nominated principal and an existing direct grant: the operator's
   // production Admin role or the approver's independent verifier role.
   const session = yield* authorize(bindings.CONTROL, request, {
     action: channels[party].action,
     target,
   });
   const nominee = party === "approver" ? approval?.approver : operator;
-  if (session.principal !== nominee) return yield* Effect.fail(deny());
+  if (
+    session.principal !== nominee ||
+    !matchesProject(session.rules.policy, target) ||
+    session.rules.delegations.some(
+      (row) =>
+        row.operation === target.operation &&
+        (row.agent === operator ||
+          ((party === "operator" || party === "approver") &&
+            row.agent === approval?.approver)),
+    )
+  )
+    return yield* Effect.fail(deny());
   if (digest !== (yield* sha256(record.bytes).pipe(Effect.mapError(conflict))))
     return yield* Effect.fail(conflict());
   // An inspection copy must have been eligible for the original approval.
@@ -621,8 +632,6 @@ function partiesGranted(
   const { requester, approver } = approval;
   const request = grant(rules, requester, "Request", target, now);
   return (
-    human(requester) &&
-    human(approver) &&
     approver !== requester &&
     approver !== operator &&
     request !== undefined &&
