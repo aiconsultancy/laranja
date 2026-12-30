@@ -69,6 +69,8 @@ type Scenario =
   | "mode"
   | "unchanged"
   | "alternative-first"
+  | "deleted-first"
+  | "replaced-first"
   | "repeat-tip"
   | "reuse-change"
   | "reuse-branch"

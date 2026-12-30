@@ -214,7 +214,11 @@ test("a pending parent still supplies ancestry when a second move overtakes it",
       pending,
       origin,
       reverse.incoming,
-      { reservation: retain(start)(), history: first.history() },
+      {
+        live: { policy: start.policy, locked: start.locked },
+        reservation: retain(start)(),
+        history: first.history(),
+      },
     );
     expect(closed).not.toHaveProperty("incoming");
     expect(closed.settled).toEqual([first.incoming.head, origin]);
@@ -253,6 +257,7 @@ test.each(["pending", "rejected", "accepted"])(
       const claimed = forged.incoming;
       expect(claimed.head).toBe(origin);
       const closed = yield* observeSettingsMove(current, origin, claimed, {
+        live: project.recovery().live,
         reservation,
         history,
       });
@@ -273,6 +278,7 @@ test.each(["pending", "rejected", "accepted"])(
         expect(
           yield* Effect.flip(
             observeSettingsMove(current, origin, claimed, {
+              live: project.recovery().live,
               reservation,
               history: broken,
             }),
@@ -297,6 +303,7 @@ test("operator history requires the initial authenticated comparison and every c
     const snapshot = yield* localSnapshot(project);
     const history = project.history();
     const valid = yield* observeSettingsMove(snapshot, parent, undefined, {
+      live: project.recovery().live,
       reservation,
       history,
     });
@@ -304,6 +311,7 @@ test("operator history requires the initial authenticated comparison and every c
     expect(
       yield* Effect.flip(
         observeSettingsMove(snapshot, parent, undefined, {
+          live: project.recovery().live,
           reservation,
           history: history.filter((_, i) => i !== 1),
         }),
@@ -354,7 +362,11 @@ test("late approval preserves the verified parent through no-op observations and
     const history = project.history();
     const duplicate = history[0];
     if (!duplicate) return yield* Effect.die("Missing reservation record");
-    const operator = { reservation, history: [duplicate, ...history] };
+    const operator = {
+      live: project.recovery().live,
+      reservation,
+      history: [duplicate, ...history],
+    };
     const incoming = forged.incoming;
     const closed = yield* observeSettingsMove(
       current,

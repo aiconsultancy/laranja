@@ -263,7 +263,7 @@ function updates(prior: Archive, entry: Entry) {
 
 // Keep a verified edge even on a later visit to an undecided SHA.
 // A refused contradictory return must not replace a proven parent.
-function parentHistory(initial: Archive) {
+export function checkpointParents(initial: Archive) {
   const parents = new Map<Snapshot["head"], Snapshot["head"]>();
   if (initial.accepted)
     parents.set(initial.accepted.head, initial.accepted.base);
@@ -315,7 +315,7 @@ export function operatorParents(
   )
     return;
   const initial = first.archive;
-  const parents = parentHistory(initial);
+  const parents = checkpointParents(initial);
   let prior = initial;
   for (const entry of history.slice(1)) {
     const { archive } = entry;

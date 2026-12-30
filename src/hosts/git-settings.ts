@@ -18,7 +18,6 @@ import {
   activeCandidate,
   matchesCandidate,
   type SettingsDecisionEvidence,
-  type GitSettingsHistory,
   type GitSettingsRecovery,
 } from "./git-settings-history.ts";
 import {
@@ -295,31 +294,25 @@ const verifyDecision = Effect.fnUntraced(function* (
   return { current, by: approval.by };
 });
 
-const checkedParents = Effect.fnUntraced(function* (
-  snapshot: Snapshot,
-  operator: GitSettingsHistory,
-) {
-  const parents = yield* Effect.try({
-    try: () => operatorParents(snapshot, operator),
-    catch: unavailable,
-  });
-  if (!parents) return yield* unavailable();
-  return parents;
-});
-
 // Pure transition for the trusted host to persist with the ref observation.
 // Settle an overtaken move first. No later approval can revive a closed SHA.
 export const observeSettingsMove = Effect.fnUntraced(function* (
   snapshot: Snapshot,
   head: typeof Revision.Type,
   incoming: Tip | undefined,
-  operator: GitSettingsHistory,
+  operator: GitSettingsRecovery,
 ) {
-  const parents = yield* checkedParents(snapshot, operator);
-  return yield* advanceMove(snapshot, head, incoming, parents);
+  const retained = yield* Effect.try({
+    try: () => operator.history.at(-1)?.archive,
+    catch: unavailable,
+  });
+  const { parents } = yield* verifiedHistory({ snapshot, retained }, operator);
+  return yield* simulateSettingsMove(snapshot, head, incoming, parents);
 });
 
-const advanceMove = Effect.fnUntraced(function* (
+// Only computes a possible transition from a checkpoint. This does not
+// verify custody or permit a host to record a move.
+export const simulateSettingsMove = Effect.fnUntraced(function* (
   snapshot: Snapshot,
   head: typeof Revision.Type,
   incoming: Tip | undefined,
@@ -554,7 +547,7 @@ const replayMove = Effect.fnUntraced(function* (
           review: comparison,
         }
       : undefined;
-  const expected = yield* advanceMove(
+  const expected = yield* simulateSettingsMove(
     previous,
     archive.head,
     incoming,
@@ -625,24 +618,35 @@ const replay = Effect.fnUntraced(function* ({ history }: GitSettingsRecovery) {
   }
 });
 
-// Legacy recovery requires the independently held generation-zero
-// reservation, every subsequent record and separate live controls.
+// A live observation and an import need the same generation-zero history
+// and independent controls. Replay uses only pure transitions.
+const verifiedHistory = Effect.fnUntraced(function* (
+  input: unknown,
+  operator: GitSettingsRecovery,
+) {
+  const loaded = yield* checkSettingsSeed(input);
+  const parents = yield* Effect.try({
+    try: () => operatorParents(loaded.snapshot, operator),
+    catch: unavailable,
+  });
+  if (!parents || operator.reservation.refGeneration !== 0)
+    return yield* unavailable();
+  const live = yield* Schema.decodeEffect(
+    liveControls,
+    strict,
+  )(operator.live).pipe(Effect.mapError(unavailable));
+  if (
+    !sameControls(live, loaded.snapshot) ||
+    !consistentSettingsHistory(loaded.snapshot, parents)
+  )
+    return yield* unavailable();
+  yield* replay(operator).pipe(Effect.mapError(unavailable));
+  return { loaded, parents };
+});
+
 export const reconcileSettingsSeed = Effect.fn("config.reconcileGitSeed")(
   function* (input: unknown, operator: GitSettingsRecovery) {
-    const loaded = yield* checkSettingsSeed(input);
-    const parents = yield* checkedParents(loaded.snapshot, operator);
-    const live = yield* Schema.decodeEffect(
-      liveControls,
-      strict,
-    )(operator.live).pipe(Effect.mapError(unavailable));
-    if (
-      operator.reservation.refGeneration !== 0 ||
-      !sameControls(live, loaded.snapshot) ||
-      !consistentSettingsHistory(loaded.snapshot, parents)
-    )
-      return yield* unavailable();
-    yield* replay(operator).pipe(Effect.mapError(unavailable));
-    return loaded;
+    return (yield* verifiedHistory(input, operator)).loaded;
   },
 );
 

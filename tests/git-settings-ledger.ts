@@ -14,7 +14,7 @@ import {
   GitSettingsSnapshot,
   settingsScopesMatch,
 } from "../src/hosts/git-settings.ts";
-import type { Comparison, ChangeQuery } from "../src/hosts/hosted-change.ts";
+import { type Comparison, ChangeQuery } from "../src/hosts/hosted-change.ts";
 import { configKey, GitConfigFence } from "../src/hosts/project-config.ts";
 import { PlanError } from "../src/preview-plan/index.ts";
 import { access, samePolicy, signed } from "./git-settings-actors.ts";
@@ -74,14 +74,19 @@ interface Recovery extends GitSettingsRecovery {
   readonly history: readonly ReturnType<typeof evidence>[];
 }
 
+export function allocation(attempt: number) {
+  return ChangeQuery.fields.changeId.make(
+    attempt === 1 ? "settings" : "patch-" + attempt,
+  );
+}
+
 // Attempt allocation is independent of protected moves. A failed
 // submission can already own a journal without changing the generation.
 function validCounter({ attempts, history, allocations }: Recovery) {
   if (!Array.isArray(allocations) || attempts !== allocations.length)
     return false;
   for (const [index, id] of allocations.entries())
-    if (id !== (index === 0 ? "settings" : "patch-" + (index + 1)))
-      return false;
+    if (id !== allocation(index + 1)) return false;
   let previous = -1;
   for (const { comparison } of history) {
     if (!comparison) continue;
@@ -136,6 +141,9 @@ const reserve = Effect.fnUntraced(function* (
       : [evidence(initial, originPolicy, locked, tree)],
     policy: originPolicy,
     locked: structuredClone(locked),
+    get live() {
+      return { policy: this.policy, locked: this.locked };
+    },
   };
   const reservation = storage.reserveKey(
     scopeKey,

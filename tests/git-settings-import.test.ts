@@ -2,13 +2,11 @@ import { expect, test } from "bun:test";
 
 import { Effect, Schema } from "effect";
 
-import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
 import {
   GitSettingsSnapshot,
   observeSettingsMove,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
-import { SyncChange } from "../src/hosts/hosted-change.ts";
 import { Revision, GitRef } from "../src/preview-plan/index.ts";
 import {
   access,
@@ -189,12 +187,14 @@ test("a closed observation needs its original comparison, and a refused late cyc
     const entry = reverse.history().at(-1);
     if (!entry) return yield* Effect.die("Missing return");
     const closed = yield* observeSettingsMove(current, origin, undefined, {
+      live: project.recovery().live,
       reservation,
       history,
     });
     const next = Revision.make("d".repeat(40));
     expect(
       (yield* observeSettingsMove(closed, next, undefined, {
+        live: project.recovery().live,
         reservation,
         history: [...history, entry],
       })).head,
@@ -231,7 +231,7 @@ test.each(["accept", "reject"])(
         prior,
         child.incoming.head,
         child.incoming,
-        { reservation, history },
+        { live: project.recovery().live, reservation, history },
       );
       expect(current).not.toHaveProperty("incoming");
       const text = decision === "accept" ? after : yaml + "\n\n";
@@ -247,6 +247,7 @@ test.each(["accept", "reject"])(
         origin,
         reverse.incoming,
         {
+          live: project.recovery().live,
           reservation,
           history: [...history, { ...move, archive: retain(current)() }],
         },
@@ -564,56 +565,22 @@ test.each(["deletion", "generation change"])(
   (fault) =>
     Effect.gen(function* () {
       const project = yield* openProject(fixture(), start, retain(start));
-      const first = yield* project.next(yaml);
-      const { sync } = first;
-      const review =
-        fault === "deletion"
-          ? (yield* first.cleanup).review
-          : yield* coordinateSettingsChange(
-              project.storage.settings,
-              yield* project.signed(first.authorToken),
-              yield* Schema.decodeEffect(SyncChange)({
-                ...sync,
-                expected: first.incoming.review.sequence,
-                change: {
-                  ...sync.change,
-                  candidates: sync.change.candidates.map((row, index) =>
-                    index === 0
-                      ? {
-                          ...row,
-                          generation: row.generation + 1,
-                          revision: "e".repeat(40),
-                        }
-                      : row,
-                  ),
-                },
-              }),
-            );
-      expect(review.candidates[0].available).toBe(fault !== "deletion");
+      if (fault === "deletion") yield* project.next(yaml, "deleted-first");
+      else
+        expect(
+          yield* Effect.flip(project.next(yaml, "replaced-first")),
+        ).toMatchObject({ phase: "conflict" });
       const recovery = project.recovery();
       const entry = recovery.history.at(-1);
-      const bytes = [...project.storage.values].find(([key]) =>
-        key.startsWith("settings-changes/"),
-      )?.[1];
-      if (!entry?.observed || !bytes)
-        return yield* Effect.die("Missing report");
-      const { incoming, ...prior } = yield* localSnapshot(project);
-      if (!incoming) return yield* Effect.die("Missing observation");
-      const closed = { ...prior, settled: [prior.head] };
-      const retained = retain(closed);
-      const observed = {
-        ...entry.observed,
-        sequenceAtMove: review.sequence,
-        ...(fault === "deletion"
-          ? { pin: review.candidates[0].pin, approvalSequence: null }
-          : {}),
-      };
-      Object.assign(entry, {
-        archive: retained(),
-        observed,
-        comparison: review,
-        journalAtMove: bytes,
-      });
+      if (!entry?.observed || !entry.comparison || !entry.tree)
+        return yield* Effect.die("Missing comparison");
+      const candidate = entry.comparison.candidates[0];
+      expect(candidate.available).toBe(fault !== "deletion");
+      expect(Number(candidate.pin.generation)).toBe(2);
+      const closed = yield* localSnapshot(project);
+      expect(closed).not.toHaveProperty("incoming");
+      expect(closed.settled).toEqual([entry.observed.head]);
+      const retained = project.retained;
       const restored = yield* openProject(
         fixture(),
         closed,
@@ -626,7 +593,7 @@ test.each(["deletion", "generation change"])(
         yaml + "\n",
         closed,
         "repeat-tip",
-        first.tree,
+        entry.tree,
         { retained },
       );
       expect(
@@ -636,7 +603,7 @@ test.each(["deletion", "generation change"])(
       const child = yield* restored.next(yaml + "\n");
       expect(
         (yield* verifySettingsAcceptance(child.writer(), request())).base,
-      ).toBe(prior.head);
+      ).toBe(closed.head);
     }).pipe(Effect.runPromise),
 );
 
@@ -721,4 +688,112 @@ test("a recovered decision needs the original live ref, journal and authorised p
       project.recovery(),
     );
     expect(restored.current()).toEqual(snapshot);
+  }).pipe(Effect.runPromise));
+
+test.each([1, 2])(
+  "raw move count %i leaves the first allocation recoverable twice",
+  (count) =>
+    Effect.gen(function* () {
+      const project = yield* openProject();
+      for (let i = 0; i < count; i++) {
+        const current = yield* localSnapshot(project);
+        yield* project.advanceRef(
+          gitMove(current, undefined, yaml + "\n".repeat(i + 1), "normal").next,
+        );
+      }
+      const before = project.recovery();
+      expect(before.allocations).toEqual([]);
+      const recovered = yield* openProject(
+        fixture(),
+        yield* localSnapshot(project),
+        project.retained,
+        before,
+      );
+      const patch = yield* recovered.next(yaml);
+      const receipt = yield* verifySettingsAcceptance(
+        patch.writer(),
+        request(),
+      );
+      const again = yield* openProject(
+        fixture(),
+        yield* localSnapshot(recovered),
+        recovered.retained,
+        recovered.recovery(),
+      );
+      const child = yield* again.next(after);
+      expect(
+        (yield* verifySettingsAcceptance(child.writer(), request())).base,
+      ).toBe(receipt.head);
+      expect(child.incoming.streamId).not.toBe(receipt.streamId);
+    }).pipe(Effect.runPromise),
+);
+
+test("live moves and imports both require the complete original evidence for every earlier entry", () =>
+  Effect.gen(function* () {
+    const project = yield* openProject();
+    const first = yield* project.next(yaml);
+    yield* first.retireOther;
+    const refreshed = yield* first.refresh(access);
+    yield* verifySettingsAcceptance(refreshed.writer(), request());
+    const snapshot = yield* localSnapshot(project);
+    const storage = fixture();
+    const move = Revision.make("e".repeat(40));
+    const valid = project.recovery();
+    const refresh = valid.history[2]?.refresh;
+    const decision = valid.history[3]?.decision;
+    if (!refresh || !decision) return yield* Effect.die("Missing evidence");
+    const latest = valid.history.at(-1);
+    if (!latest) return yield* Effect.die("Missing latest entry");
+    const checkpoint = {
+      ...valid,
+      reservation: latest.archive,
+      history: [{ ...latest, decision: undefined }],
+    };
+    const stale = {
+      ...valid,
+      live: { ...valid.live, locked: { ...snapshot.locked, guidance: true } },
+    };
+    const cases = [checkpoint, stale];
+    for (const [index, patch] of [
+      [2, { refresh: { ...refresh, bytes: refresh.bytes + "\n" } }],
+      [3, { decision: { ...decision, bytes: decision.bytes + "\n" } }],
+      [1, { journalAtMove: undefined }],
+      [2, { refresh: { ...refresh, readBy: "user:missing" } }],
+      [3, { decision: { ...decision, by: "user:missing" } }],
+      [2, { refresh: undefined }],
+      [3, { decision: undefined }],
+    ] as const) {
+      const damaged = project.recovery();
+      const entry = damaged.history[index];
+      if (!entry) return yield* Effect.die("Missing entry");
+      Object.assign(entry, patch);
+      cases.push(damaged);
+    }
+    for (const damaged of cases) {
+      expect(
+        yield* Effect.flip(
+          observeSettingsMove(snapshot, move, undefined, damaged),
+        ),
+      ).toMatchObject({ phase: "store" });
+      expect(
+        yield* Effect.flip(
+          openProject(storage, snapshot, project.retained, damaged),
+        ),
+      ).toMatchObject({ phase: "store" });
+      expect(storage.values.size).toBe(0);
+    }
+    const restored = yield* openProject(
+      storage,
+      snapshot,
+      project.retained,
+      valid,
+    );
+    expect(
+      (yield* observeSettingsMove(
+        snapshot,
+        move,
+        undefined,
+        restored.recovery(),
+      )).head,
+    ).toBe(move);
   }).pipe(Effect.runPromise));

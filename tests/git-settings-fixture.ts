@@ -8,6 +8,7 @@ import {
 } from "../src/hosts/change-coordinator.ts";
 import {
   approvalSequenceAtMove,
+  checkpointParents,
   reportComparisons,
 } from "../src/hosts/git-settings-history.ts";
 import {
@@ -22,6 +23,7 @@ import {
   GitSettingsReceipt,
   GitSettingsSnapshot,
   observeSettingsMove,
+  simulateSettingsMove,
   verifySettingsAcceptance,
   proposeSettings,
   reviewSettingsPatch,
@@ -46,6 +48,7 @@ import {
 import {
   type Recovery,
   type Project,
+  allocation,
   reserve,
   commit,
   load,
@@ -175,14 +178,20 @@ type Fixture = Omit<
   rejected: readonly string[];
   accepted: typeof GitSettingsReceipt.Type | null;
 };
-function target(current: Fixture, attempt: number) {
-  if (attempt === 1 && current.refGeneration === 0)
-    return { changeId: "settings", revision: head };
-  if (attempt === 1 && current.refGeneration === 1)
-    return { changeId: "restore", revision: "c".repeat(40) };
+function target(
+  current: Fixture,
+  attempt: number,
+  kind: "standalone" | "shared",
+) {
+  // Fixed identities exercise isolated checkpoint and rewind scenarios.
+  if (kind === "standalone" && current.refGeneration > 0) {
+    return current.refGeneration === 1
+      ? { changeId: "restore", revision: "c".repeat(40) }
+      : { changeId: "patch-1", revision: undefined };
+  }
   return {
-    changeId: "patch-" + attempt,
-    revision: undefined,
+    changeId: allocation(attempt),
+    revision: attempt === 1 && current.refGeneration === 0 ? head : undefined,
   };
 }
 // Isolated transition tests start at an explicitly trusted checkpoint.
@@ -192,20 +201,12 @@ function observeFromCheckpoint(
   head: Snapshot["head"],
   incoming?: Snapshot["incoming"],
 ) {
-  const reservation = settingsArchive(snapshot);
-  return observeSettingsMove(snapshot, head, incoming, {
-    reservation,
-    history: [
-      {
-        archive: reservation,
-        reports: [],
-        refresh: undefined,
-        decision: undefined,
-        observed: undefined,
-        comparison: undefined,
-      },
-    ],
-  });
+  return simulateSettingsMove(
+    snapshot,
+    head,
+    incoming,
+    checkpointParents(settingsArchive(snapshot)),
+  );
 }
 
 // A closed move is still the authoritative parent of the next patch.
@@ -213,6 +214,7 @@ const observeTree = Effect.fnUntraced(function* (
   project: Project,
   prior: Project["ledger"],
   tree: GitTree,
+  kind: "standalone" | "shared",
   incoming?: Snapshot["incoming"],
   evidence?: {
     observed: typeof GitSettingsObservation.Type;
@@ -234,12 +236,15 @@ const observeTree = Effect.fnUntraced(function* (
     snapshot.head === observed.revision
   )
     return yield* PlanError.make({ phase: "conflict" });
-  const moved = yield* observeSettingsMove(
-    snapshot,
-    observed.revision,
-    incoming,
-    project.operator,
-  );
+  const moved =
+    kind === "shared" || project.operator.reservation.refGeneration === 0
+      ? yield* observeSettingsMove(
+          snapshot,
+          observed.revision,
+          incoming,
+          project.operator,
+        )
+      : yield* observeFromCheckpoint(snapshot, observed.revision, incoming);
   const journalAtMove = evidence?.current();
   if (!(evidence ? journalAtMove : project.owns()) || project.ledger !== prior)
     return yield* PlanError.make({ phase: "conflict" });
@@ -289,7 +294,7 @@ const submitPatch = Effect.fnUntraced(function* (
   // Failed attempts can leave a journal behind without advancing Git.
   if (project.attempts === Number.MAX_SAFE_INTEGER)
     return yield* PlanError.make({ phase: "store" });
-  const attempt = target(current, ++project.attempts);
+  const attempt = target(current, ++project.attempts, kind);
   const id = attempt.changeId;
   const revision =
     scenario === "repeat-tip" ? "c".repeat(40) : attempt.revision;
@@ -408,6 +413,8 @@ const submitPatch = Effect.fnUntraced(function* (
     );
     if (!row)
       return yield* Effect.die("Missing candidate at the protected move");
+    const selected =
+      scenario === "replaced-first" ? pending.candidates[0].pin : row.pin;
     const observed = yield* Schema.decodeUnknownEffect(GitSettingsObservation)({
       source: current.source,
       base: previous.revision,
@@ -418,8 +425,8 @@ const submitPatch = Effect.fnUntraced(function* (
       streamId: view.streamId,
       sequenceAtMove: view.sequence,
       proposal: intake,
-      pin: row.pin,
-      approvalSequence: approvalSequenceAtMove(view, row.pin),
+      pin: selected,
+      approvalSequence: approvalSequenceAtMove(view, selected),
     });
     const authenticated =
       observed.approvalSequence === null
@@ -432,16 +439,23 @@ const submitPatch = Effect.fnUntraced(function* (
     // Persist the observation at the move. No later approval, lost reply
     // or standalone projection setup can supply or alter this evidence.
     const clock = yield* Clock.Clock;
-    const moved = yield* observeTree(project, prior, next, authenticated, {
-      observed,
-      comparison: view,
-      current: () => {
-        const confirm = prepareReview(prior, view);
-        return author.sessionActiveAt(clock.currentTimeMillisUnsafe())
-          ? confirm?.()
-          : undefined;
+    const moved = yield* observeTree(
+      project,
+      prior,
+      next,
+      kind,
+      authenticated,
+      {
+        observed,
+        comparison: view,
+        current: () => {
+          const confirm = prepareReview(prior, view);
+          return author.sessionActiveAt(clock.currentTimeMillisUnsafe())
+            ? confirm?.()
+            : undefined;
+        },
       },
-    });
+    );
     if (kind === "shared" && authenticated && !moved.incoming)
       return yield* PlanError.make({ phase: "conflict" });
     return observed;
@@ -522,10 +536,30 @@ const submitPatch = Effect.fnUntraced(function* (
         return yield* PlanError.make({ phase: "conflict" });
       return { review: latest, policy };
     });
-  const atMove =
-    scenario === "alternative-first"
-      ? (yield* retire("alternative")).review
-      : approved;
+  const comparisonAtMove = Effect.fnUntraced(function* () {
+    if (scenario === "alternative-first")
+      return (yield* retire("alternative")).review;
+    if (scenario === "deleted-first") return (yield* retire("all")).review;
+    if (scenario !== "replaced-first") return approved;
+    // A replacement may reach the source journal between approval and
+    // the protected move. The attempted commit still has its original pin.
+    const revision = GitSettingsSnapshot.fields.head.make("e".repeat(40));
+    primary.change(revision);
+    const changed = yield* Schema.decodeEffect(SyncChange)({
+      ...sync,
+      expected: approved.sequence,
+      change: {
+        ...sync.change,
+        candidates: sync.change.candidates.map((row, index) =>
+          index === 0
+            ? { ...row, generation: row.generation + 1, revision }
+            : row,
+        ),
+      },
+    });
+    return yield* coordinateSettingsChange(settings, author, changed);
+  });
+  const atMove = yield* comparisonAtMove();
   const observed = early ?? (yield* move(atMove));
   // Build the submitted claim separately. A later approval or another
   // author cannot change the observation retained at the protected move.
@@ -544,7 +578,7 @@ const submitPatch = Effect.fnUntraced(function* (
     updateControls(project, { locked });
   });
   const advanceRef = (tree: GitTree) =>
-    observeTree(project, project.ledger, tree);
+    observeTree(project, project.ledger, tree, kind);
   // Capture an authenticated comparison, never a later version of its bytes.
   // At commit compare its digest directly to the live coordinator store.
   const bind = (
@@ -724,7 +758,13 @@ const openProject = Effect.fnUntraced(function* (
   const project = yield* reserve(initial, storage, tree, recovery);
   const next = Effect.fnUntraced(function* (
     text: string,
-    scenario: "normal" | "repeat-tip" | "addition" | "late-approval" = "normal",
+    scenario:
+      | "normal"
+      | "repeat-tip"
+      | "addition"
+      | "late-approval"
+      | "deleted-first"
+      | "replaced-first" = "normal",
   ) {
     const prior = project.ledger;
     const snapshot = load(project);
@@ -746,17 +786,19 @@ const openProject = Effect.fnUntraced(function* (
   };
   return {
     ...projectReader(project),
+    advanceRef: (tree: GitTree) =>
+      observeTree(project, project.ledger, tree, "shared"),
     next,
     setPolicy: policyControl(project),
     signed: project.signed,
     storage,
     restoreSnapshot,
     recovery: (): Recovery => {
-      const { reservation, history, policy, locked } = project.operator;
+      const { reservation, history, live } = project.operator;
       return structuredClone({
         reservation,
         history,
-        live: { policy, locked },
+        live,
         attempts: project.attempts,
         allocations: project.operator.allocations,
       });
