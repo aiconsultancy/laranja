@@ -75,12 +75,13 @@ interface AcceptanceHost extends Host {
     decision: GitSettingsDecision,
   ) => boolean;
 }
+const decodeLoad = Schema.decodeUnknownEffect(GitSettingsLoad, strict);
 const read = (host: Host) =>
   Effect.try({
     try: () => ({ snapshot: host.current(), retained: host.retained() }),
     catch: unavailable,
   }).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(GitSettingsLoad, strict)),
+    Effect.flatMap(decodeLoad),
     Effect.mapError(unavailable),
     Effect.map(({ snapshot }) => snapshot),
   );
@@ -353,7 +354,9 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   return { ...moved, settled: [...settled, head] };
 });
 
-const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
+const proposalBase = Effect.fnUntraced(function* ({
+  snapshot,
+}: Pick<Session, "snapshot">) {
   const tip = snapshot.accepted;
   if (!consistent(snapshot)) return yield* unavailable();
   // Git supplies the actual parent of the next patch. Only an accepted
@@ -377,6 +380,19 @@ const proposalBase = Effect.fnUntraced(function* ({ snapshot }: Session) {
     prior,
     afterRejection: snapshot.rejected.at(-1) ?? null,
   };
+});
+
+// A matching snapshot and archive can still name an unusable source or
+// decision history. Check the same evidence needed for the next proposal
+// before the host claims ownership. This cannot authenticate either input.
+export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
+  input: unknown,
+) {
+  const loaded = yield* decodeLoad(input).pipe(Effect.mapError(unavailable));
+  if (!gitSource(loaded.snapshot.source)) return yield* conflict();
+  const { prior } = yield* proposalBase(loaded);
+  if (prior.revision === Number.MAX_SAFE_INTEGER) return yield* conflict();
+  return loaded;
 });
 
 const assess = Effect.fnUntraced(function* (

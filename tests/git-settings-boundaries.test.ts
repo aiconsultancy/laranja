@@ -69,6 +69,93 @@ test.each([
     }).pipe(Effect.runPromise),
 );
 
+test.each([
+  ["symbolic ref", { source: { ...state.source, ref: "HEAD" } }, "conflict"],
+  [
+    "provider",
+    { source: { ...state.source, provider: "local-git" } },
+    "conflict",
+  ],
+  [
+    "connection",
+    { source: { ...state.source, connectionId: "alias" } },
+    "conflict",
+  ],
+  [
+    "repository",
+    { source: { ...state.source, repositoryId: "0123" } },
+    "conflict",
+  ],
+  [
+    "issuer",
+    { policy: { ...access, issuer: "https://other.cloudflareaccess.com" } },
+    "conflict",
+  ],
+  ["audience", { policy: { ...access, audience: "b".repeat(64) } }, "conflict"],
+  [
+    "exhausted revision",
+    {
+      prior: {
+        ...state.prior,
+        origin: "project",
+        revision: Number.MAX_SAFE_INTEGER,
+      },
+    },
+    "conflict",
+  ],
+  ["orphan rejection", { rejected: [initialized.head] }, "store"],
+  ["extra settlement", { settled: [initialized.head] }, "store"],
+  ["missing receipt", initialized, "store"],
+] as const)(
+  "a matching archive cannot reserve an invalid seed (%s)",
+  (_, change, phase) =>
+    Effect.gen(function* () {
+      const current = { ...state, ...change };
+      const storage = fixture();
+      expect(
+        yield* Effect.flip(openProject(storage, current, retain(current))),
+      ).toMatchObject({ phase });
+      expect(storage.values.size).toBe(0);
+      const project = yield* openProject(storage);
+      expect(project.current()).toEqual(state);
+    }).pipe(Effect.runPromise),
+);
+
+test("a failed receipt check leaves the same store available for a verified restart", () =>
+  Effect.gen(function* () {
+    const { accepted, retained } = yield* reviewed();
+    const storage = fixture();
+    const current = { ...initialized, accepted };
+    for (const [change, phase] of [
+      [{ acceptedHead: null }, "store"],
+      [{ settled: [accepted.base] }, "store"],
+      [{ rejected: [accepted.head] }, "store"],
+      [{ accepted: { ...accepted, yaml: accepted.yaml + "\n" } }, "conflict"],
+      [
+        {
+          accepted: {
+            ...accepted,
+            review: { ...accepted.review, history: [] },
+          },
+        },
+        "evidence",
+      ],
+    ] as const) {
+      const damaged = { ...current, ...change };
+      expect(
+        yield* Effect.flip(openProject(storage, damaged, retain(damaged))),
+      ).toMatchObject({ phase });
+      expect(storage.values.size).toBe(0);
+    }
+    const project = yield* openProject(storage, current, retained);
+    const child = yield* project.next(
+      yaml.replace("expected: 0", "expected: 1") + "\n",
+    );
+    const receipt = yield* verifySettingsAcceptance(child.writer(), request());
+    expect(receipt.base).toBe(accepted.head);
+    expect(Number(receipt.refGeneration)).toBe(2);
+  }).pipe(Effect.runPromise));
+
 test("a restored scope mismatch stops intake until the exact project returns", () =>
   Effect.gen(function* () {
     const project = yield* openProject();

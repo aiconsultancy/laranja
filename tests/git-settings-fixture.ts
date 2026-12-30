@@ -6,6 +6,7 @@ import {
   coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
 import {
+  checkSettingsSeed,
   GitSettingsArchive,
   type GitSettingsDecision,
   GitSettingsLoad,
@@ -193,13 +194,18 @@ function scoped({ policy, source, prior }: Snapshot) {
   );
 }
 
-const initialLoad = Schema.decodeUnknownEffect(GitSettingsLoad, strict);
 const reserve = Effect.fnUntraced(function* (
   { snapshot, retained: initial }: typeof GitSettingsLoad.Type,
   storage: ReturnType<typeof fixture>,
   priorTree?: GitTree,
 ) {
-  if (!scoped(snapshot)) return yield* PlanError.make({ phase: "conflict" });
+  const { policy: originPolicy, locked } = snapshot;
+  if (
+    !scoped(snapshot) ||
+    originPolicy.issuer !== access.issuer ||
+    originPolicy.audience !== access.audience
+  )
+    return yield* PlanError.make({ phase: "conflict" });
   const tree = yield* trustedTree(
     priorTree === undefined ? initialTree(snapshot) : priorTree,
   );
@@ -210,7 +216,6 @@ const reserve = Effect.fnUntraced(function* (
   )
     return yield* PlanError.make({ phase: "tree" });
   const { settings, values } = storage;
-  const { policy: originPolicy, locked } = snapshot;
   const scopeKey = configKey(originPolicy, snapshot.source.scope);
   const marker = yield* Schema.encodeEffect(
     Schema.fromJsonString(GitConfigFence),
@@ -858,7 +863,7 @@ const submitted = Effect.fnUntraced(function* (
   priorTree?: GitTree,
   { retained = empty }: { readonly retained?: Archive } = {},
 ) {
-  const initial = yield* initialLoad({
+  const initial = yield* checkSettingsSeed({
     snapshot: current,
     retained: retained(),
   });
@@ -878,7 +883,7 @@ const openProject = Effect.fnUntraced(function* (
   current: Fixture = state,
   retained: Archive = empty,
 ) {
-  const initial = yield* initialLoad({
+  const initial = yield* checkSettingsSeed({
     snapshot: current,
     retained: retained(),
   });
