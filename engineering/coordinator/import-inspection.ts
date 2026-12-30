@@ -57,7 +57,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
   // Existing rules still require the nominated human and the original
   // direct Admin grant. A service token cannot use that path.
   if (Option.isNone(decoded)) {
-    const { order, recheck } = yield* checkedOrder(
+    const { order, digest, recheck } = yield* checkedOrder(
       ctx,
       bindings,
       request,
@@ -65,7 +65,7 @@ export const inspectionOrder = Effect.fnUntraced(function* (
     );
     return {
       order,
-      inspectionDigest: undefined,
+      inspectionDigest: digest,
       recheck: Effect.asVoid(recheck),
     };
   }

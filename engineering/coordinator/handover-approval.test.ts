@@ -16,6 +16,7 @@ import {
   restore,
   restorePaused,
   staff,
+  unsignedImport,
   withoutApprovals,
 } from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
@@ -955,6 +956,9 @@ test(
         yield* site.importPilot;
         yield* expectStaged(yield* readImport(operator, named), true);
         expect(yield* stage(site.importOrder, null)).toBe(issued);
+        expect((yield* readImport(operator, issued)).status).toBe(409);
+        const signed = yield* snapshot;
+        yield* site.loadSnapshot(unsignedImport(signed.storage, named));
         yield* inspectOnly(true);
       }),
     ),

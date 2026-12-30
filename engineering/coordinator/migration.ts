@@ -723,36 +723,34 @@ export const importStatus = Effect.fnUntraced(function* (
     if (Option.isNone(staged) || !sameSource(source, staged.value))
       return conflict();
   }
-  if (inspectionDigest !== undefined) {
-    // No dispatch can be attributed to an unsigned pilot comparison.
-    // Never use that compatibility case for a signed history or order.
-    if (hasReservations(kv)) return conflict();
-    if (saved === undefined || !order.approval) {
-      if (
-        hasExecutions(kv) ||
-        kv.get(importIndexKey) !== undefined ||
-        kv.get(legacyKey) !== undefined
+  // No dispatch can be attributed to an unsigned pilot comparison.
+  // Never use that compatibility case for a signed history or order.
+  if (hasReservations(kv)) return conflict();
+  if (saved === undefined || !order.approval) {
+    if (
+      hasExecutions(kv) ||
+      kv.get(importIndexKey) !== undefined ||
+      kv.get(legacyKey) !== undefined
+    )
+      return conflict();
+  } else {
+    const history = executionWindows(
+      kv,
+      instruction.scope,
+      yield* Clock.currentTimeMillis,
+      receiptExecutionLimit,
+    );
+    if (
+      !history ||
+      history.transitions.size ||
+      !matchesImports(kv, history.imports, inspectionDigest) ||
+      !history.imports.some(
+        ({ approval }) =>
+          approval.digest === inspectionDigest &&
+          sameOrder(approval.order, order),
       )
-        return conflict();
-    } else {
-      const history = executionWindows(
-        kv,
-        instruction.scope,
-        yield* Clock.currentTimeMillis,
-        receiptExecutionLimit,
-      );
-      if (
-        !history ||
-        history.transitions.size ||
-        !matchesImports(kv, history.imports) ||
-        !history.imports.some(
-          ({ approval }) =>
-            approval.digest === inspectionDigest &&
-            sameOrder(approval.order, order),
-        )
-      )
-        return conflict();
-    }
+    )
+      return conflict();
   }
   yield* checkPilot(bindings.STORE, pilot);
   yield* recheck;

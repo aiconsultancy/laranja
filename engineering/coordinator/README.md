@@ -1087,11 +1087,14 @@ cloudflared access curl "$site/p/coordinator-import-status" -X POST -H "Content-
 ~~~
 
 For a scoped check, grant the same [inspection permission](import-inspection.ts)
-to a person or agent using their own Access identity. An authorised agent
-can set up, run and close the check unattended. Use a reviewed coordinator
-with this capability. An older installation
-needs its own compatibility and rollback checks first. Reserve both CONTROL
-keys exclusively. Create each only if absent. Stage the original unchanged order at
+to a person or agent using their own Access identity. Automate setup and cleanup under the
+installation’s policy owner identity. Give the inspector a separate identity
+without CONTROL access. Check coordinator compatibility and rollback first.
+Reserve both CONTROL keys exclusively. If earlier temporary controls remain,
+close their routes, settle outstanding requests and archive the exact records.
+Verify ownership and versions before retiring those temporary controls.
+Stop on an active policy or uncertain ownership. Create each new record
+only if absent. Stage the original unchanged order at
 `<scope>/handover` and the compact JSON below at `<scope>/rules` in the
 shown field order without a trailing newline. Substitute the production scope, SHA-256 of the original
 order bytes, principal, verified Access issuer and application
@@ -1113,12 +1116,15 @@ Retire any temporary Access admission and credentials. Never mix this window
 with normal rules or replace a live policy. Reinstalling rules changes their
 version and requires fresh approval for any subsequent command.
 
-For a signed order the scoped check requires the matching execution and
-approval history before reporting presence. Different orders with identical
+For a signed order both paths require matching execution and approval
+history and the current staging digest at the front of the Import index.
+An earlier order cannot establish presence after a new staging, even if the
+pilot bytes are identical. A signed installation without the index gives an
+inconclusive result. Preserve its evidence for independent reconciliation. Different orders with identical
 content cannot substitute for one another. Orders from before signed
 approvals can only establish the presence or absence of a matching source
-comparison. They cannot establish which request stored it. Conflicting
-signed records leave the check inconclusive.
+comparison. They cannot establish which request stored it. An index that disagrees with
+the saved executions leaves the check inconclusive.
 
 A `200` with `{"staged":true}` confirms the exact Import comparison is in the
 coordinator and matches the current verified pilot pointer, R2 version and

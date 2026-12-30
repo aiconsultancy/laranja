@@ -64,7 +64,7 @@ Keep local Git available. Store provider identifiers as scoped aliases. Migrate 
 
 ### One contract for people and agents
 
-An authorised agent can complete its task unattended under its own identity.
+**Design requirement.** An authorised agent must be able to complete its task unattended under its own identity.
 People and agents in the same role use the same permissions and checks.
 An independent authorised agent can verify another agent’s work.
 Test the full workflow through recovery and cleanup without human approval,
@@ -82,7 +82,7 @@ to one authenticated person or agent for one environment and exact order for up 
 ten minutes. This lets automation reconcile a lost reply without a human
 session. The original operator remains on the order. The temporary window
 grants no command or approval rights. Close it after inspection and retire
-this path with pilot handover.
+this path with pilot handover. The pilot command and approval paths still require human identities. That limitation remains outside this inspection change.
 
 1. **Prepare.** Record the target, artefacts, policy, verified inputs, compatibility and plan digest. Use [Alchemy.Domain](alchemy-domain.md) for release decisions inside one Durable Object per organisation, project and environment. An infrastructure adapter may use Alchemy to plan and apply resources. It cannot approve them.
 2. **Reserve and authorise.** Journal the operation ID and exact inputs. An identical retry returns the prior outcome. Reject conflicting reuse, stale generation and competing reservations. When approval is required, bind it to a distinct authorised principal and the exact plan. Recheck both grants, evidence and freshness at execution.

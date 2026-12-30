@@ -58,13 +58,17 @@ export function inventoryDigest(imports: readonly Decision[]) {
 export function matchesImports(
   kv: InspectionStore,
   imports: readonly Decision[],
+  current?: typeof OrderDigest.Type,
 ) {
   const raw = kv.get(importIndexKey);
-  if (raw === undefined) return imports.length === 0;
+  if (raw === undefined) return current === undefined && imports.length === 0;
   const index = Option.getOrUndefined(decode(raw));
   const legacy = legacySource(kv);
   if (
     !index ||
+    // stagingLabels prepends the exact order atomically with the source.
+    // The remaining rows reserve labels and are not chronological.
+    (current !== undefined && index.executed[0] !== current) ||
     index.executed.length !== imports.length ||
     legacy === undefined ||
     !sameLegacy(index.legacy, legacy)

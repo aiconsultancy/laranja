@@ -104,6 +104,21 @@ test(
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         yield* install(signedWindow);
         const saved = yield* site.snapshot;
+        for (const storage of [
+          unsignedImport(saved.storage, signed),
+          { ...saved.storage, ["handover:approval:" + signed]: undefined },
+          {
+            ...saved.storage,
+            "migration:executed-imports": {
+              legacy: null,
+              executed: [otherSigned],
+            },
+          },
+        ]) {
+          yield* site.loadSnapshot(storage);
+          expect((yield* site.readImport(service, signed)).status).toBe(409);
+        }
+        yield* site.loadSnapshot(saved.storage);
         yield* host.restartWithRelay({
           channel: "import-status",
           origin,
@@ -133,6 +148,21 @@ test(
         yield* site.configure(site.staffed);
         expect(yield* site.stage(site.importOrder)).toBe(signed);
         yield* expectStaged(yield* site.readImport(human, signed), true);
+        // The same bytes can be staged again under a new version and order.
+        const store = yield* host.bucket;
+        const rewritten = yield* Effect.promise(() =>
+          store.put("release", site.bytes),
+        );
+        expect(rewritten.version).not.toBe(site.firstVersion);
+        expect(yield* site.run(site.importOrder, site.imported, covered)).toBe(
+          otherSigned,
+        );
+        yield* expectStaged(yield* site.readImport(human, otherSigned), true);
+        expect(yield* site.stage(site.importOrder)).toBe(signed);
+        expect((yield* site.readImport(human, signed)).status).toBe(409);
+        yield* install(signedWindow);
+        expect((yield* inspect(service)).status).toBe(503);
+        yield* site.configure(site.staffed);
         const paused = yield* site.run(pause, site.paused);
         yield* site.pinReceipt(pause);
         expect((yield* site.readReceipt(human, paused)).status).toBe(200);
