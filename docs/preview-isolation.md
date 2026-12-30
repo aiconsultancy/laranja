@@ -8,6 +8,14 @@ Use a fresh [revocation trial registration](cloud-preview.md#register-the-trial)
 
 Seed the same path in two independent stores with different bytes. Register SHA-256 digests of the two seeds and of a third, distinct PUT body. Use a single record per key. A PUT replaces its value and repeating that PUT does no further work. Keep the fixture free of unrelated writes.
 
+## Compare anonymous refusals before the seed reads
+
+Run `bun test tests/preview-anonymous.test.ts` for the [offline check](../src/hosts/preview-anonymous.ts). Pass the original isolation registration, B’s independently registered route list and the authenticated observations to `assessAnonymousPreviews`. Both candidates must have reached at least generation one and have at least one alternate URL. Include each moving Preview URL, every Deployment generation from zero through the current one and all alternates. Preserve the order in each list. Keep the two inventories separate from each other, the API origins and the issuers. Pin exactly one current Deployment URL on each side.
+
+Start the independent mutation audit before the first probe. Use a separate anonymous client without cookies or credentials. Disable redirects. Perform the registered GET and PUT on every origin in both lists. Finish all probes before the first authorised seed read. Record the exact route, run, operation and interval for each. Require an authenticated Access denial with HTTP 403, no redirect, no protected data in headers or body, no store access and no mutation. For each probe, correlate the authenticated edge decision with independent, complete backend and store access logs, including reads. A mutation log alone cannot prove this. Withhold evidence for any gap. Follow with the complete positive read, write and replay sequence in the same audit. Assess within 60 seconds of audit start.
+
+The observer must independently authenticate the decisions and confirm inventory completeness. This comparison cannot discover omitted aliases, test a live network or prove that an older URL still serves authorised clients. Direct API and authenticated sibling checks remain separate.
+
 ## Compare the observations
 
 Retain the complete registration with the authenticated trace. Compare every field, including the registered aliases outside the current read trial. Preserve route order for comparison. Before starting, keep a separate complete inventory of both candidates’ hostnames for containment, including older and alternate URLs.
@@ -44,14 +52,6 @@ This test covers UPDATE statements in its own fixture. Only the store associatio
 
 ## Limits and recovery
 
-The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The original `preview-isolation.test.ts` rehearsal uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. The sibling comparison covers denials at the two registered APIs only. Successful writes by B to its own API, denial at other backends, alternate and older URLs, direct database and namespace isolation, revocation and provider cleanup need separate evidence.
+The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The original `preview-isolation.test.ts` rehearsal uses two in-memory maps of synthetic digests. It cannot establish these facts. The comparison covers one resource and the current URL pair for each candidate. The sibling comparison covers denials at the two registered APIs only. Successful writes by B to its own API, denial at other backends, authenticated access controls on alternate and older URLs, direct database and namespace isolation, revocation and provider cleanup need separate evidence.
 
 After a refusal or interruption, stop the trial. A failure at any stage, including malformed evidence, can hide a write to the wrong store. Immediately contain each potentially affected private API and every Preview, Deployment and alternate URL. If the affected bindings are unclear, contain both candidates until reconciliation. Apply the [revocation recovery steps](cloud-preview.md#recover-and-verify) to each affected candidate and verify denial with an independent healthy control. Reconcile outstanding effects. Before retrying or starting the separate revocation rehearsal, drain writes, independently restore and verify both seeds or use fresh stores, and register a new run. Never use this result as an access or lifecycle decision.
-
-## Compare anonymous refusals before the seed reads
-
-Run `bun test tests/preview-anonymous.test.ts` for the [offline check](../src/hosts/preview-anonymous.ts). Pass the original isolation registration, B’s independently registered route list and the authenticated observations to `assessAnonymousPreviews`. Use the same inventory rules for both candidates. Include each moving Preview URL, every Deployment generation from zero through the current one and all alternates. Preserve the order in each list. Keep the two inventories separate from each other, the API origins and the issuers. Pin exactly one current Deployment URL on each side.
-
-Start the independent mutation audit before the first probe. Use a separate anonymous client without cookies or credentials. Disable redirects. Perform the registered GET and PUT on every origin in both lists. Finish all probes before the first authorised seed read. Record the exact route, run, operation and interval for each. Require an authenticated Access denial with HTTP 403, no redirect, no protected data in headers or body, no store access and no mutation. Follow with the complete positive read, write and replay sequence in the same audit.
-
-The observer must independently authenticate the decisions and confirm inventory completeness. This comparison cannot discover omitted aliases, test a live network or prove that an older URL still serves authorised clients. Direct API and authenticated sibling checks remain separate.

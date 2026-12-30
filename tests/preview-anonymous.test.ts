@@ -138,10 +138,18 @@ test("require independent history, distinct origins and positive controls", () =
     yield* TestClock.setTime(start + 60);
     for (const invalid of [
       inventory.slice(0, 3),
+      [
+        ...inventory,
+        { ...inventory[1], origin: "https://duplicate.example.org" },
+      ],
+      inventory.map((route, i) =>
+        i === 1 ? { ...route, origin: "https://wrong.example.org" } : route,
+      ),
       inventory.filter((route) => route.generation !== 0),
       ...[
         routes[2].origin,
         context.issuer,
+        context.client.issuer,
         registration.siblingApi,
         registration.trial.apiOrigin,
       ].map((origin) => [
@@ -154,6 +162,19 @@ test("require independent history, distinct origins and positive controls", () =
       );
     }
     const { before } = sample;
+    for (const side of ["retired", "sibling"] as const) {
+      for (const key of ["preview", "deployment", "control"] as const) {
+        const earlier = { ...before[side][key], startedAt: start - 2 };
+        const changed = {
+          ...before,
+          [side]: { ...before[side], [key]: earlier },
+        };
+        const isolation = { ...trace.isolation, before: changed };
+        expect(
+          (yield* Effect.flip(assess({ ...trace, isolation }))).reason,
+        ).toBe("timing");
+      }
+    }
     const bad = { ...before.sibling.control, markerRows: 1 };
     expect(
       (yield* Effect.flip(
