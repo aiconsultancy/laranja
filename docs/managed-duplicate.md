@@ -21,6 +21,6 @@ Loss of access or a malformed or changing snapshot stops the comparison, includi
 
 Run `bun test tests/managed-duplicate.test.ts` for the [synthetic examples](../tests/managed-duplicate.test.ts).
 
-The [command replay rehearsal](../tests/managed-command-replay.test.ts) runs a fixed Bun test, reopens its journal and compares two synthetic triggers before requesting the integrated test. A matching pass or failure shows the recorded elapsed time. Contradicting the exit result or withdrawing the report hides the cost. Replacing or disabling the proposed trigger or changing its event prevents advice. Changing the lock file requires a second run. The trigger bindings and permissions are fixtures. Only the journal decides reuse.
+The [command replay rehearsal](../tests/managed-command-replay.test.ts) runs a fixed Bun test, reopens its journal and compares two synthetic triggers before requesting the integrated test. A matching pass or failure shows the recorded elapsed time. Contradicting the exit result, changing the measured duration or withdrawing the in-memory report verification record hides the cost. Replacing or disabling the proposed trigger or changing its event prevents advice. Changing the lock file requires a second run. The trigger bindings and permissions are fixtures. Advice never decides reuse. The journal requires current grants and a verified original report.
 
 Run `bun test tests/managed-command-replay.test.ts` with the pinned Bun version.

@@ -22,6 +22,7 @@ import {
   ManagedRegistrationCheck,
 } from "../src/hosts/managed-registration.ts";
 import {
+  ManagedTestResult,
   ManagedExecution,
   ManagedTestSetup,
 } from "../src/hosts/managed-results.ts";
@@ -243,7 +244,6 @@ test.each(["matching", "red", "different lock"] as const)(
               trigger.id === proposed.id &&
               existing.enabled &&
               trigger.enabled &&
-              existing.id !== trigger.id &&
               existing.event === trigger.event &&
               sameSetup(pair.active, preview) &&
               sameSetup(pair.proposed, merge),
@@ -291,12 +291,17 @@ test.each(["matching", "red", "different lock"] as const)(
             durationMs: proofOfFirst.exit.durationMs,
           },
         });
-        expect(
-          yield* advice(proposed, {
-            ...measurement,
-            result: { ...replay.origin, result: green ? "failed" : "passed" },
-          }),
-        ).toEqual({ ...warning, cost: { status: "unknown" } });
+        const altered = ManagedTestResult.fields.durationMs.make(
+          replay.origin.durationMs + 1,
+        );
+        for (const result of [
+          { ...replay.origin, result: green ? "failed" : "passed" } as const,
+          { ...replay.origin, durationMs: altered },
+        ])
+          expect(yield* advice(proposed, { ...measurement, result })).toEqual({
+            ...warning,
+            cost: { status: "unknown" },
+          });
       }
       expect(runs).toHaveLength(1);
       const attempt = yield* reserveMerge;
