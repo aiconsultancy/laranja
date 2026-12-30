@@ -826,7 +826,9 @@ This relies on trustworthy, immutable coordinator records. The header binds
 the pin, epoch and scoped sources. Each occupied label and a final terminator
 record the preceding occupied label. One sorted successor lookup proves a
 name lies inside an open interval or is already taken. A missing boundary
-cannot widen the adjacent interval. A damaged lookup blocks that name.
+cannot widen the adjacent interval. Each live lookup must also agree with
+the labels replayed from the retained stagings. A damaged lookup or a
+disagreement blocks that name.
 No projection, approval or new writer can populate this prefix at runtime.
 A substituted snapshot or lost custody requires independent reconciliation.
 
@@ -892,8 +894,10 @@ independently.
 A Restore receipt requires the gate to be `restored`, which blocks new
 coordinator releases. An earlier R2 write can still land late, even if the
 fence looks unchanged. For a pending or confirmed attempt, the recorded
-fence cannot name the R2 version containing the reopened bytes. Before
-returning a confirmed Restore, inspection requires the reopened pointer or
+fence cannot name the R2 version containing the reopened bytes. While
+the marker is present, a pending attempt must name that exact version.
+On reopened bytes, a stamp must match a retained attempt if present.
+Before returning a confirmed Restore, inspection requires the reopened pointer or
 a later pilot generation. A conflicting stamp on the original reopened bytes
 blocks the receipt. Closing the pilot again also makes that historical
 confirmation unavailable. Save it before applying a new fence.

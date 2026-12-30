@@ -557,6 +557,32 @@ test.each([false, true])(
           expect((yield* post("Rollback", site.earlier.operation)).status).toBe(
             409,
           );
+          if (distinct) {
+            // A valid older export of this installation can have the same
+            // source and epoch but lack one superseded staging.
+            const id = (999).toString(16).padStart(64, "0");
+            const earlier = yield* encode({
+              ...history,
+              ["handover:execution:" + id]: undefined,
+              ["handover:approval:" + id]: undefined,
+            });
+            const prior = upgradeLegacyImport(
+              earlier,
+              scope,
+              FrozenImportDigest.make(hash(earlier)),
+              policy,
+            );
+            ok(prior);
+            const label = Target.fields.operation.make("past-999");
+            expect(
+              importedOperations(frozenStore(prior), scope)?.has(label),
+            ).toBe(false);
+            yield* site.loadSnapshot({ ...prior, ...history });
+            yield* host.restart;
+            const before = yield* site.snapshot;
+            expect((yield* post("Rollback", label)).status).toBe(409);
+            expect(yield* site.snapshot).toEqual(before);
+          }
           yield* site.loadSnapshot(upgraded);
           yield* host.restart;
           yield* site.configure({

@@ -13,6 +13,7 @@ import {
   decodeRecord,
   drill,
   execution,
+  inspect,
   pause,
   restorePaused,
 } from "./approval-site-fixture.ts";
@@ -20,6 +21,7 @@ import { refreshKey } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
   approvalKey,
+  Confirmation,
   reopeningAttemptsKey,
   reopeningKey,
   restoreOrderKey,
@@ -106,6 +108,48 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
         expect((yield* site.approve(pin)).status).toBe(200);
         expect((yield* site.submit(operator, pin)).status).toBe(200);
         expect(execution(yield* site.snapshot, pin)).toEqual(admitted);
+      }),
+    ),
+  30_000,
+);
+
+test.each(["wrong fence", "replaced fence", "foreign stamp"])(
+  "pending Restore inspection rejects a contradictory R2 record (%s)",
+  (fault) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        yield* site.importPilot;
+        yield* site.run(pause, site.paused);
+        const pin = yield* site.stage(restorePaused);
+        expect((yield* site.approve(pin)).status).toBe(200);
+        const key = scope + "/approval-fault";
+        yield* site.put(key, "fail-reopening");
+        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        const control = yield* host.control;
+        yield* Effect.promise(() => control.delete(key));
+        yield* site.pinReceipt(restorePaused);
+        const storage = { ...(yield* site.snapshot).storage };
+        yield* inspect(site, pin, storage, 200);
+        const fence = yield* site.readRelease;
+        const store = yield* host.bucket;
+        if (fault === "wrong fence") {
+          storage[reopeningAttemptsKey] = {
+            fence: "different-version",
+            approvals: [storage["handover:execution:" + pin]],
+          };
+        } else if (fault === "replaced fence")
+          yield* Effect.promise(() => store.put("release", fence.text));
+        else
+          yield* Effect.promise(() =>
+            store.put("release", site.bytes + "\n", {
+              customMetadata: { approval: "foreign" },
+            }),
+          );
+        yield* host.restart;
+        const before = yield* site.readRelease;
+        yield* inspect(site, pin, storage, 409);
+        expect((yield* site.submit(operator, pin)).status).toBe(409);
+        expect(yield* site.readRelease).toEqual(before);
       }),
     ),
   30_000,
@@ -749,6 +793,7 @@ test.each([true, false])(
         const limit = size({ winner: smaller, history });
         expect(size(history)).toBeLessThan(limit);
         expect(size({ winner: larger, history })).toBeGreaterThan(limit);
+        const separateWinners: boolean[] = [];
         let rows = new Map<string, unknown>([
           [reopeningAttemptsKey, attempts],
           ["migration:source", storage["migration:source"]],
@@ -758,6 +803,16 @@ test.each([true, false])(
             kv: {
               get: (key) => rows.get(key),
               put: (key, value) => {
+                // A shared reference would be encoded as a back-reference,
+                // understating capacity for the separately read winner.
+                if (
+                  key === reopeningKey &&
+                  Schema.is(Confirmation)(value) &&
+                  "winner" in value
+                )
+                  separateWinners.push(
+                    !value.history.approvals.includes(value.winner),
+                  );
                 if (size(value) > limit)
                   throw new RangeError("value too large");
                 rows.set(key, value);
@@ -782,6 +837,7 @@ test.each([true, false])(
         expect(yield* site.readRelease).toEqual(fence);
         expect(rows.get(reopeningAttemptsKey)).toEqual(attempts);
         expect(rows.has(reopeningKey)).toBe(false);
+        expect(separateWinners).toEqual(largerFirst ? [true] : [true, true]);
         expect(result).toMatchObject({ status: 409 });
       }),
     ),

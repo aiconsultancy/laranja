@@ -190,6 +190,7 @@ function importedTimeline(
   if (!audit) return;
   return {
     applied: history.applied,
+    labels: audit.staging.labels,
     ...audit.times,
     gates: audit.gates,
     imports: saved.imports,
@@ -497,9 +498,11 @@ export function importedOperations(
         )?.labels;
   const index = Option.getOrUndefined(header(saved));
   if (!index || !sameBinding(index.binding, binding)) return;
-  // The frozen index proves label occupancy, never the continuing integrity
-  // of signed Import approvals. Replay once per live lookup, before probing.
-  if (check && !switchJournal(kv, scope, check.now, check.policy)) return;
+  // Two exports with the same source and epoch may retain different
+  // stagings. Replay once, then require agreement for every live probe.
+  const replay = check && switchJournal(kv, scope, check.now, check.policy);
+  const labels = replay && "labels" in replay ? replay.labels : undefined;
+  if (check && !labels) return;
   return {
     has(label: Operation) {
       // Only a proved open interval is free. If a boundary disappears,
@@ -518,7 +521,9 @@ export function importedOperations(
           (row.next !== null && row.next < label)
         )
           return;
-        return row.next === label;
+        const occupied = row.next === label;
+        if (labels && labels.has(label) !== occupied) return;
+        return occupied;
       }
       return undefined;
     },
@@ -690,6 +695,10 @@ export const handoverReceipt = Effect.fnUntraced(function* (
     // confirms a pending attempt or writes either store.
     const pilot = yield* readPilot(bindings.STORE);
     const found = yield* findReopening(kv, pilot, receipt.fence.pointer);
+    if (reopening._tag === "Unconfirmed") {
+      const paused = pilot.text === (yield* marker(source));
+      if (paused !== (pilot.version === reopening.fence)) return conflict();
+    }
     if (
       reopening._tag === "Confirmed" &&
       (!found || (!found.unchanged && !found.published))
