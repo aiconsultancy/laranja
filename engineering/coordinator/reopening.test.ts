@@ -498,6 +498,7 @@ test.each(["lose-reopening", "late-reopening"])(
           },
         });
         expect((yield* submit(operator, pin)).status).toBe(409);
+        expect((yield* approve(pin)).status).toBe(409);
         const truncated = {
           ...settled.storage,
           ["handover:reopening"]: {
@@ -518,7 +519,15 @@ test.each(["lose-reopening", "late-reopening"])(
         expect(denied.status).toBe(409);
         expect(yield* Effect.promise(() => denied.text())).toBe("");
         expect((yield* submit(operator, pin)).status).toBe(409);
+        expect((yield* approve(pin)).status).toBe(409);
+        expect(yield* stage(restorePaused, covered)).toBe(other);
+        expect((yield* approve(other, backup)).status).toBe(409);
+        expect(yield* stage(restorePaused)).toBe(pin);
         expect((yield* snapshot).storage).toEqual(wrongWinner);
+        expect(yield* readRelease).toEqual(written);
+        yield* site.loadSnapshot(settled.storage);
+        expect((yield* approve(pin)).status).toBe(200);
+        expect(reopening(yield* snapshot)).toEqual(winner);
         yield* site.loadSnapshot(truncated);
         expect((yield* site.readReceipt(operator, pin)).status).toBe(409);
         yield* site.loadSnapshot({

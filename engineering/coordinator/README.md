@@ -285,9 +285,11 @@ text is compact JSON with no trailing newline.
 
 A later approval cannot resolve contradictory records. Before a renewal
 or transition, Restore checks each order named by the retained attempts or
-confirmation. Before closing the coordinator or reopening the pilot, it
-replays the application journal with the same timing checks as receipt
-inspection. An earlier writer can lack signed Pause or Activate approvals.
+confirmation. Renewing a confirmed Restore also checks the winner against
+the reopened pointer or a later pilot generation, as receipt inspection does.
+Before closing the coordinator or reopening the pilot, Restore replays
+the application journal with the same timing checks as receipt inspection.
+An earlier writer can lack signed Pause or Activate approvals.
 The retained transitions and release decisions must still agree. A policy
 version cannot return after another version has replaced it.
 Matching timestamps for one order must name the same decision.
@@ -896,7 +898,8 @@ coordinator releases. An earlier R2 write can still land late, even if the
 fence looks unchanged. For a pending or confirmed attempt, the recorded
 fence cannot name the R2 version containing the reopened bytes. While
 the marker is present, a pending attempt must name that exact version.
-On reopened bytes, a stamp must match a retained attempt if present.
+A pending attempt can carry a stamp only on the exact reopened bytes.
+That stamp must match a retained attempt.
 Before returning a confirmed Restore, inspection requires the reopened pointer or
 a later pilot generation. A conflicting stamp on the original reopened bytes
 blocks the receipt. Closing the pilot again also makes that historical

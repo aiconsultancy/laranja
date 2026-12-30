@@ -958,28 +958,44 @@ function retainedDecisions(
   return selected;
 }
 
+const sameConfirmation = Schema.toEquivalence(Confirmation);
+
 // An exact retry is read-only. A replacement must follow the retained
 // approval and any decision that already admitted a transition.
-export const approveOrder = Effect.fnUntraced(function* (
-  ctx: Pick<DurableObjectState, "id" | "storage">,
-  bindings: OrderBindings,
-  request: Request,
+export const recordApproval = Effect.fnUntraced(function* (
+  storage: DurableObjectState["storage"],
+  {
+    digest,
+    order,
+    text,
+    session,
+    recheck,
+  }: Effect.Success<ReturnType<typeof checkedOrder>>,
+  confirmed: typeof Confirmation.Type | undefined,
 ) {
-  const { digest, order, text, session, recheck } = yield* checkedOrder(
-    ctx,
-    bindings,
-    request,
-    "approver",
-  );
-  if (!Schema.is(ApprovedOrder)(order)) return deny();
+  if (
+    !Schema.is(ApprovedOrder)(order) ||
+    session.principal !== order.approval.approver
+  )
+    return deny();
   // Reject a repeated key, which could show the approver a different order.
   if (text !== (yield* canonical(text))) return conflict();
   const since = yield* recheck;
   const clock = yield* Clock.Clock;
   const { authority, principal } = session;
-  const { storage } = ctx;
   const refused = storage.transactionSync(() => {
     const { kv } = storage;
+    if (order.instruction._tag === "Restore") {
+      // The confirmation checked against R2 must still be the one we retain.
+      const saved = kv.get(reopeningKey);
+      if (
+        confirmed
+          ? !Schema.is(Confirmation)(saved) ||
+            !sameConfirmation(confirmed, saved)
+          : saved !== undefined
+      )
+        return conflict();
+    }
     const retained = retainedDecisions(kv, digest, order, since, session);
     if (!retained) return conflict();
     const now = authorityTime(session, clock.currentTimeMillisUnsafe(), since);

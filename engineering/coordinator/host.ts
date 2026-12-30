@@ -20,11 +20,11 @@ import {
 import { Target } from "./delivery.ts";
 import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
-import { approveOrder } from "./handover-approval.ts";
 import { history } from "./history.ts";
 import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
 import {
   afterPredecessor,
+  approveOrder,
   switchJournal,
   canSeed,
   checkWriter,

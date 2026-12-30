@@ -113,7 +113,7 @@ test.each(["attempt", "confirmation", "earlier attempt", "repeat stamp"])(
   30_000,
 );
 
-test.each(["wrong fence", "replaced fence", "foreign stamp"])(
+test.each(["wrong fence", "replaced fence", "foreign stamp", "foreign bytes"])(
   "pending Restore inspection rejects a contradictory R2 record (%s)",
   (fault) =>
     drill((site, host) =>
@@ -141,9 +141,13 @@ test.each(["wrong fence", "replaced fence", "foreign stamp"])(
           yield* Effect.promise(() => store.put("release", fence.text));
         else
           yield* Effect.promise(() =>
-            store.put("release", site.bytes + "\n", {
-              customMetadata: { approval: "foreign" },
-            }),
+            store.put(
+              "release",
+              fault === "foreign bytes" ? "{}" : site.bytes + "\n",
+              {
+                customMetadata: { approval: "foreign" },
+              },
+            ),
           );
         yield* host.restart;
         const before = yield* site.readRelease;

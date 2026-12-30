@@ -182,6 +182,11 @@ const rehearse = Effect.fnUntraced(function* (
       .pipe(Effect.flatMap(result));
     const before = yield* inspect;
     const manifest = manifestKey(restored);
+    yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+    const interrupted = yield* environment;
+    expect(interrupted.actions).toEqual([]);
+    expect(interrupted.blockers.join(" ")).toContain("manifest");
+    expect(yield* inspect).toEqual(before);
     yield* put(manifest, yield* json({ ...restored, operation: "other" }));
     const blocked = yield* environment;
     const refused = yield* start;
@@ -206,6 +211,18 @@ const rehearse = Effect.fnUntraced(function* (
     expect((yield* start).status).toBe(409);
     expect((yield* act(offered)).status).toBe(200);
     const target = { ...rollback, operation: exact.operation };
+    const accepted = yield* inspect;
+    expect((yield* environment).actions.map(({ action }) => action)).toEqual([
+      "Deliver",
+    ]);
+    yield* client.put(scope + "/approval-fault", "occupy-during-proof");
+    const occupied = yield* environment;
+    expect(occupied.actions).toEqual([]);
+    expect(occupied.blockers.join(" ")).toContain("manifest");
+    expect((yield* run(human, "Deliver", target)).status).toBe(409);
+    expect(yield* inspect).toEqual(accepted);
+    expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
+    yield* Effect.promise(() => restarted.put(manifest, bytes));
     expect((yield* run(human, "Deliver", target)).status).toBe(200);
     yield* observe(client, exact);
     expect(yield* status).toEqual({ attempts: 3, switches: 3, target: exact });

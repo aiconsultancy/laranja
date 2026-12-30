@@ -13,6 +13,9 @@ import { inFlight, Scope, type Generation } from "./environment.ts";
 import {
   approvedOrder,
   checkedOrder,
+  Confirmation,
+  recordApproval,
+  reopeningKey,
   committedApprovals,
   decisionWindow,
   executedBy,
@@ -629,6 +632,35 @@ function canAdvance(
   );
 }
 
+const confirmedReopening = Effect.fnUntraced(function* (
+  kv: InspectionStore,
+  store: R2Bucket,
+  pointer: typeof State.Type,
+) {
+  const found = yield* findReopening(kv, yield* readPilot(store), pointer);
+  if (!found || (!found.unchanged && !found.published))
+    return yield* Effect.fail(conflict());
+});
+
+export const approveOrder = Effect.fnUntraced(function* (
+  ctx: DurableObjectState,
+  bindings: TrustedBindings,
+  request: Request,
+) {
+  const checked = yield* checkedOrder(ctx, bindings, request, "approver");
+  const { kv } = ctx.storage;
+  const saved =
+    checked.order.instruction._tag === "Restore"
+      ? kv.get(reopeningKey)
+      : undefined;
+  if (saved !== undefined) {
+    const gate = currentHandover(kv);
+    if (!gate || !Schema.is(Confirmation)(saved)) return conflict();
+    yield* confirmedReopening(kv, bindings.STORE, gate.pointer);
+  }
+  return yield* recordApproval(ctx.storage, checked, saved);
+});
+
 // A private inspection uses a separate CONTROL key. Supplying an old order
 // here cannot make it available to the approval or execution handlers.
 export const handoverReceipt = Effect.fnUntraced(function* (
@@ -690,20 +722,14 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   const superseded = result?._tag === "Superseded";
   const reopening =
     !superseded && instruction._tag === "Restore" ? result : undefined;
-  if (reopening?._tag === "Confirmed" || reopening?._tag === "Unconfirmed") {
-    // Match the same R2 evidence as a Restore retry. Inspection never
-    // confirms a pending attempt or writes either store.
+  if (reopening?._tag === "Confirmed")
+    yield* confirmedReopening(kv, bindings.STORE, receipt.fence.pointer);
+  if (reopening?._tag === "Unconfirmed") {
+    // Inspection never confirms a pending attempt or writes either store.
     const pilot = yield* readPilot(bindings.STORE);
-    const found = yield* findReopening(kv, pilot, receipt.fence.pointer);
-    if (reopening._tag === "Unconfirmed") {
-      const paused = pilot.text === (yield* marker(source));
-      if (paused !== (pilot.version === reopening.fence)) return conflict();
-    }
-    if (
-      reopening._tag === "Confirmed" &&
-      (!found || (!found.unchanged && !found.published))
-    )
-      return conflict();
+    yield* findReopening(kv, pilot, receipt.fence.pointer);
+    const paused = pilot.text === (yield* marker(source));
+    if (paused !== (pilot.version === reopening.fence)) return conflict();
   }
   yield* recheck;
   // A pre-approval staging is indistinguishable from a missing execution.

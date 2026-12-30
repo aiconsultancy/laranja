@@ -406,13 +406,14 @@ const options = Effect.fnUntraced(function* (
       observed &&
       afterPredecessor(kv, scope, generation, now, who)
     ) {
+      const verified = yield* retained(rollback);
       if (
         !(yield* canPrepareDelivery(bindings.STORE, rollback, observed).pipe(
           Effect.orElseSucceed(() => false),
         ))
       )
         blocker ??= desiredUnavailable;
-      else if (yield* retained(rollback)) offer("Rollback", rollback);
+      else if (verified) offer("Rollback", rollback);
     }
     return { offers, evidence, blocker };
   }
@@ -439,6 +440,10 @@ const options = Effect.fnUntraced(function* (
       else {
         // Before dispatch a rollback can still advance from its confirmed
         // predecessor. A pending switch requires the exact new desired state.
+        // The archive read can outlive a manifest change. Check desired
+        // state after proof, leaving provider-confirmed retries read-only.
+        const verified =
+          state._tag === "recovering" && (yield* retained(target));
         const dispatched = kv.get("pending") !== undefined;
         if (
           (dispatched || state._tag === "recovering") &&
@@ -452,7 +457,7 @@ const options = Effect.fnUntraced(function* (
         if (state._tag === "executing") {
           // Defensive only. The dedicated promotion runner cannot read this view.
           yield* propose("Deliver", target).pipe(Effect.ignore);
-        } else if (yield* retained(target)) offer("Deliver", target);
+        } else if (verified) offer("Deliver", target);
       }
     }
   } else {
