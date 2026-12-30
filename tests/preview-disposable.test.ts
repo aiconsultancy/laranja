@@ -21,6 +21,7 @@ export type Contract = [
 const { context, operations } = registration.trial;
 const destination = {
   disposable: true,
+  controlDigest: "6".repeat(64),
   backend: "trial-api",
   storeId: "trial-store",
   controlRef: "9".repeat(64),
@@ -49,13 +50,20 @@ const good = {
   redirected: false,
 } as const;
 const { audit } = siblingTrace.isolation;
+const target = { ...operations.write, bodyDigest: destination.controlDigest };
+const mutation = {
+  storeId: destination.storeId,
+  actor: good.actor,
+  at: start + 16,
+  target,
+};
 const trace = {
   siblingDenials: siblingTrace,
   retired: forDisposableApi(siblingTrace.retiredToSibling),
   sibling: forDisposableApi(siblingTrace.siblingToRetired),
   write: {
     ...good,
-    target: operations.write,
+    target,
     startedAt: start + 15,
     completedAt: start + 17,
     mutationApplied: true,
@@ -63,7 +71,7 @@ const trace = {
   control: {
     ...good,
     target: operations.read,
-    dataDigest: operations.write.bodyDigest,
+    dataDigest: destination.controlDigest,
     startedAt: start + 18,
     completedAt: start + 45,
     mutationApplied: false,
@@ -75,7 +83,7 @@ const trace = {
     startedAt: audit.startedAt,
     completedAt: audit.completedAt,
     allEffectsAccountedFor: true,
-    onlyControlWrite: true,
+    mutations: [mutation],
   },
 } satisfies typeof DisposableDenialTrace.Encoded;
 const check = (data: unknown, expected: unknown = destination) =>
@@ -95,6 +103,7 @@ test("compare both authenticated preview sources with an independently pinned di
     });
     for (const patch of [
       { disposable: false },
+      { controlDigest: operations.write.bodyDigest },
       { backend: registration.trial.sibling.backend.toUpperCase() },
       { storeId: registration.trial.retired.backend },
       { storeId: destination.backend },
@@ -114,7 +123,9 @@ test("compare both authenticated preview sources with an independently pinned di
         .reason,
     ).toBe("identity");
     for (const patch of [
-      { onlyControlWrite: false },
+      { mutations: [] },
+      { mutations: [mutation, mutation] },
+      { completedAt: audit.completedAt - 1 },
       { allEffectsAccountedFor: false },
       { startedAt: start + 1 },
       { storeId: "another" },
@@ -124,7 +135,43 @@ test("compare both authenticated preview sources with an independently pinned di
         check({ ...trace, audit: { ...trace.audit, ...patch } }),
       );
     }
+    for (const patch of [
+      { actor: context.controlRef },
+      { storeId: "another" },
+      { target: operations.write },
+      { at: trace.write.startedAt },
+      { at: trace.write.completedAt },
+    ]) {
+      expect(
+        (yield* Effect.flip(
+          check({
+            ...trace,
+            audit: { ...trace.audit, mutations: [{ ...mutation, ...patch }] },
+          }),
+        )).reason,
+      ).toBe("isolation");
+    }
+    for (const wrong of [operations.write, { ...target, path: "/other" }]) {
+      expect(
+        (yield* Effect.flip(
+          check({
+            ...trace,
+            write: { ...trace.write, target: wrong },
+            control: { ...trace.control, dataDigest: wrong.bodyDigest },
+            audit: {
+              ...trace.audit,
+              mutations: [{ ...mutation, target: wrong }],
+            },
+          }),
+        )).reason,
+      ).toBe("isolation");
+    }
     for (const key of ["control", "write"] as const) {
+      expect(
+        (yield* Effect.flip(
+          check({ ...trace, [key]: { ...trace[key], run: "1".repeat(64) } }),
+        )).reason,
+      ).toBe("identity");
       for (const patch of [
         { actor: context.controlRef },
         { redirected: true },
@@ -185,6 +232,7 @@ test.each(["retired", "sibling"] as const)(
             { target: { ...probe.target, path: "/other" } },
             { issuedAt: probe.startedAt + 1 },
             { expiresAt: probe.completedAt },
+            { completedAt: probe.startedAt },
             { startedAt: start + 33 },
             { completedAt: start + 39 },
           ]) {
@@ -203,3 +251,48 @@ test.each(["retired", "sibling"] as const)(
       }
     }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise),
 );
+
+test("each of the three controls independently brackets every disposable probe", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(audit.completedAt);
+    const { controls } = siblingTrace;
+    const { preview } = trace.retired;
+    const earlier = {
+      ...trace.retired,
+      preview: { ...preview, read: { ...preview.read, startedAt: start + 33 } },
+    };
+    const isolation = {
+      ...siblingTrace.isolation,
+      replay: { ...siblingTrace.isolation.replay, completedAt: start + 31 },
+    };
+    const both = {
+      retired: { ...controls.retired, startedAt: start + 32 },
+      sibling: { ...controls.sibling, startedAt: start + 32 },
+    };
+    const trial = {
+      ...trace,
+      retired: earlier,
+      siblingDenials: { ...siblingTrace, controls: both, isolation },
+    };
+    expect((yield* check(trial)).advisory).toBe(true);
+    for (const side of ["retired", "sibling"] as const) {
+      const outside = {
+        ...trial,
+        siblingDenials: {
+          ...trial.siblingDenials,
+          controls: { ...both, [side]: controls[side] },
+        },
+      };
+      expect((yield* Effect.flip(check(outside))).reason).toBe("timing");
+    }
+    for (const patch of [
+      { startedAt: start + 34 },
+      { completedAt: start + 38 },
+    ]) {
+      expect(
+        (yield* Effect.flip(
+          check({ ...trace, control: { ...trace.control, ...patch } }),
+        )).reason,
+      ).toBe("timing");
+    }
+  }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));

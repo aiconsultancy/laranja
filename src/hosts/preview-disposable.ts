@@ -18,6 +18,7 @@ export const DisposableApi = Schema.Struct({
   storeId,
   audience,
   controlRef: source.actor,
+  controlDigest: write.fields.target.fields.bodyDigest,
   disposable: Schema.Literal(true),
 });
 const denied = {
@@ -61,7 +62,14 @@ export const DisposableDenialTrace = Schema.Struct({
     startedAt,
     completedAt,
     allEffectsAccountedFor: Schema.Literal(true),
-    onlyControlWrite: Schema.Literal(true),
+    mutations: Schema.Tuple([
+      Schema.Struct({
+        storeId,
+        actor,
+        at: completedAt,
+        target: write.fields.target,
+      }),
+    ]),
   }),
   retired: routes,
   sibling: routes,
@@ -104,11 +112,23 @@ function separate(
   return (
     !origins.has(api.apiOrigin) &&
     new Set(ids.map((id) => id.toLowerCase())).size === ids.length &&
+    api.controlDigest !== trial.operations.write.bodyDigest &&
     api.audience !== context.audience &&
     api.audience !== siblingAudience &&
     ![context.sessionRef, context.assertionRef, context.controlRef].includes(
       api.controlRef,
     )
+  );
+}
+
+function corroborate({ audit, write }: Trace) {
+  const [change] = audit.mutations;
+  return (
+    change.actor === write.actor &&
+    change.storeId === audit.storeId &&
+    sameWrite(change.target, write.target) &&
+    write.startedAt < change.at &&
+    change.at < write.completedAt
   );
 }
 
@@ -132,11 +152,15 @@ function checkControl(api: Api, trace: Trace) {
   )
     return refuse("identity");
   if (
-    !sameWrite(write.target, operations.write) ||
+    !sameWrite(write.target, {
+      ...operations.write,
+      bodyDigest: api.controlDigest,
+    }) ||
     control.target.path !== operations.read.path ||
     control.dataDigest !== write.target.bodyDigest
   )
     return refuse("isolation");
+  if (!corroborate(trace)) return refuse("isolation");
   if (!(
     audit.startedAt === isolation.audit.startedAt &&
     audit.completedAt === isolation.audit.completedAt &&

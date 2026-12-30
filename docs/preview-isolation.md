@@ -82,8 +82,9 @@ outside the registration. Refuse ambiguous ownership. Never give either
 preview a route to this API. Use a separate trusted observer for the trial.
 
 1. Audit the third store for exactly the same interval as the preview stores.
-   Use the separate control to PUT the registered bytes once. Verify the one
-   resulting change independently and exclude every other effect, including
+   Use the separate control to PUT distinct, independently pinned bytes once
+   on the registered path. Match the one audited store, actor, time, path
+   and digest to that PUT. Exclude every other effect, including
    transient and delayed writes. Read back that digest continuously with
    the same control and registered GET. Require HTTP 200 without redirects.
 2. While all three controls are healthy, compare eight independent API
