@@ -94,7 +94,9 @@ Record the initial comparison only at `sequenceAtMove`. At observation, refresh 
 
 Check the initial tree against the protected tip, including the exact settings blob in any pending observation or receipt for that tip. At every observation, validate the revision, root names, modes and object identities before appending the tree. A previously observed commit must retain its original tree. If a tree is incomplete, stop intake and recover the complete observation before advancing. The fixture checks structure and retained history. A host must independently verify completeness against Git.
 
-The first settlement must differ from the original tip. If the branch rewinds to that commit’s parent, a later reviewed return can produce a pending decision or rejection. Preserve that evidence during recovery. A rewind can repeat an earlier commit in the settlement list. Only its first settlement can record acceptance or rejection. Require rejections in that order, once per commit. A receipt must refer to an earlier, unrejected settlement for any previous acceptance and to the last rejection before its own generation. Later rejections affect future proposals and leave that receipt intact.
+The first settlement must differ from the original tip. A reviewed move proves that the previous tip was its Git parent. Refuse a chain of known parents that leads back to the same commit, including a proposed move that would create a cycle. An undecided rewind alone proves no Git parent. A reviewed return from the original commit’s actual parent can carry a valid decision. Preserve that evidence during recovery.
+
+A rewind can repeat an earlier commit in the settlement list. Only its first settlement can record acceptance or rejection. Require rejections in that order, once per commit. A receipt must refer to an earlier, unrejected settlement for any previous acceptance and to the last rejection before its own generation. Later rejections affect future proposals and leave that receipt intact.
 
 Reserve the project once in operator custody outside the local backup. Losing the local marker must never create a second owner. Keep an append-only operator history from the first reservation. Append a private copy of the version 1 `GitSettingsArchive`, tree, live controls and any observed evidence for each move, authenticated refresh and decision. Retain the original observation even if a later move overtakes it or the tip is rejected. Keep superseded receipts after cleanup.
 
@@ -128,7 +130,7 @@ If the last accepted commit was A and the branch moved to B without a valid acce
 
 ### Before hosting
 
-Before importing version 1 history, compare every contradictory record with the independent observation, decision journal and Git history. Stop if those sources cannot establish the exact record. Never fill gaps from a later comparison or discard a rejection.
+A version 1 snapshot retains a single comparison. A later receipt can replace the original base. Before importing history, verify parents against Git and check each authenticated comparison in order with `continuesSettingsReview`. The latest pair alone cannot establish what changed between refreshes. Compare any contradictions with the independent observation and decision journal. Stop if those sources cannot establish the exact record. Never fill gaps from a later comparison or discard a rejection.
 
 Create the reservation and project ledger atomically or provide authenticated recovery of the original reservation after an interruption. A matching marker alone cannot establish ownership. Fence the gateway editor and writer for the scope, including in-flight writes. Supply fresh, consistent ownership, policy, locks, parent preferences and repository evidence through the synchronous `current()` snapshot. Preserve the separate journal namespaces and restrict access to their respective trusted entrypoints.
 

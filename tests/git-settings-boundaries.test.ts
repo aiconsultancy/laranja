@@ -6,6 +6,7 @@ import { coordinateSettingsChange } from "../src/hosts/change-coordinator.ts";
 import {
   acceptedSettings,
   checkSettingsSeed,
+  continuesSettingsReview,
   GitSettingsSnapshot,
   observeSettingsMove,
   verifySettingsAcceptance,
@@ -15,7 +16,6 @@ import { projectConfig } from "../src/hosts/project-config.ts";
 import { ChangeScope, GitRef, Revision } from "../src/preview-plan/index.ts";
 import {
   access,
-  continuesReview,
   firstMove,
   gitMove,
   host,
@@ -827,6 +827,9 @@ test("the first receipt keeps the origin identifiable through a rewind and forwa
       accepted.head,
       accepted.base,
     ]);
+    expect(
+      yield* Effect.flip(seed({ ...rewind, rejected: [accepted.base] })),
+    ).toMatchObject({ phase: "store" });
     const patch = yield* project.next(
       yaml.replace("expected: 0", "expected: 1"),
     );
@@ -952,7 +955,15 @@ test("approvals occupying every sequence after the move leave no room for a cand
           : candidate,
       ),
     });
-    expect(continuesReview(moved.incoming, newer)).toBe(false);
+    // A version 1 pair can only see the last comparison. Reconcile
+    // against each authenticated predecessor before importing it.
+    const pair = yield* seed({
+      ...latest,
+      incoming: { ...later.incoming, review: newer },
+    });
+    const comparison = pair.snapshot.incoming?.review;
+    if (!comparison) return yield* Effect.die("Missing comparison");
+    expect(continuesSettingsReview(moved.incoming, comparison)).toBe(false);
     for (const view of [single, repeated]) {
       const bad = yield* Schema.decodeUnknownEffect(Comparison)({
         ...view,
@@ -965,7 +976,7 @@ test("approvals occupying every sequence after the move leave no room for a cand
           seed({ ...snapshot, incoming: { ...first.incoming, review: bad } }),
         ),
       ).toMatchObject({ phase: "store" });
-      expect(continuesReview(first.incoming, bad)).toBe(false);
+      expect(continuesSettingsReview(first.incoming, bad)).toBe(false);
     }
     const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
     expect(

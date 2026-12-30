@@ -29,6 +29,7 @@ import { hash } from "./import-site.ts";
 import { planPreferences, readPreferences } from "./project-config-file.ts";
 import { prepareConfigPlan, ProjectConfig } from "./project-config.ts";
 export {
+  continuesSettingsReview,
   settingsScopesMatch,
   GitSettings,
   GitSettingsArchive,
@@ -301,7 +302,7 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   };
   if (
     incoming &&
-    pendingSettingsMove(moved, incoming) &&
+    consistentSettingsHistory({ ...moved, incoming }, previous) &&
     incoming.base === snapshot.head &&
     incoming.review.sequence === incoming.sequenceAtMove &&
     matchesPending(incoming, base)

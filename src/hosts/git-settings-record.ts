@@ -11,7 +11,7 @@ import {
   ChangeSequence,
   ChangeStreamId,
   Comparison,
-  type DecisionEvent,
+  DecisionEvent,
   DecisionRecord,
 } from "./hosted-change.ts";
 import {
@@ -227,6 +227,32 @@ export function approvalAtMove(tip: Tip, previous?: Tip["review"]) {
   return undefined;
 }
 
+// An advanced sequence can belong to a fork. Keep the whole decision
+// prefix, including the original approval event, across every refresh.
+const sameEvents = Schema.toEquivalence(Schema.Array(DecisionEvent));
+export function continuesSettingsReview(
+  tip: Tip,
+  next: typeof Comparison.Type,
+) {
+  const prior = tip.review;
+  const { history } = next;
+  if (
+    !prior.history ||
+    !history ||
+    next.streamId !== tip.streamId ||
+    next.sequence < prior.sequence ||
+    (next.sequence === prior.sequence && next.review !== prior.review) ||
+    !sameEvents(prior.history, history.slice(0, prior.history.length))
+  )
+    return false;
+
+  const firstNewEvent = history[prior.history.length];
+  return (
+    (!firstNewEvent || firstNewEvent.sequence > prior.sequence) &&
+    approvalAtMove({ ...tip, review: next }, prior) !== undefined
+  );
+}
+
 type Settlements = ReadonlyMap<typeof Revision.Type, number>;
 
 function orderedRejections(
@@ -262,15 +288,37 @@ function orderedAcceptance(
   );
 }
 
+// A decision proves that the previous tip was its Git parent. Every
+// edge leads to an earlier first settlement except the first move's
+// edge to the original tip. Only a chain back to that tip can cycle.
+// A later receipt replaces the original base, leaving that edge unknown.
+function acyclicParents(
+  { accepted, base, rejected, settled, incoming }: Snapshot,
+  first: Settlements,
+  overtaken?: Tip,
+) {
+  if (accepted && accepted.refGeneration > 1) return true;
+  if (base === settled[0]) return false;
+  const known = new Set(rejected);
+  if (accepted) known.add(accepted.head);
+  if (overtaken) known.add(overtaken.head);
+  if (incoming) known.add(incoming.head);
+  let child = base;
+  while (known.has(child)) {
+    // A pending child follows the last settlement. Reaching position
+    // zero proves the first move's parent is its own descendant.
+    const index = first.get(child) ?? settled.length;
+    const parent = settled[index - 1];
+    if (!parent) return false;
+    child = parent;
+  }
+  return true;
+}
+
 // A rewind can settle the same SHA again. Only its first settlement
 // could have accepted or rejected it.
-export function consistentSettingsHistory(snapshot: Snapshot) {
+export function consistentSettingsHistory(snapshot: Snapshot, overtaken?: Tip) {
   const { incoming, head, refGeneration, settled } = snapshot;
-  // A first move must change the tip. After a rewind to the original
-  // commit's parent, a reviewed return can carry an authentic decision.
-  const originKnown =
-    !snapshot.accepted || snapshot.accepted.refGeneration === 1;
-  if (originKnown && snapshot.base === settled[0]) return false;
   const first = new Map<typeof Revision.Type, number>();
   for (const [index, revision] of settled.entries()) {
     if (revision === settled[index - 1]) return false;
@@ -278,7 +326,8 @@ export function consistentSettingsHistory(snapshot: Snapshot) {
   }
   if (
     !orderedAcceptance(snapshot, first) ||
-    !orderedRejections(snapshot, first)
+    !orderedRejections(snapshot, first) ||
+    !acyclicParents(snapshot, first, overtaken)
   )
     return false;
   if (incoming) return pendingSettingsMove(snapshot, incoming);

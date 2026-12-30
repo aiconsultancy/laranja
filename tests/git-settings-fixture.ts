@@ -5,9 +5,9 @@ import {
   changeReviewDigest,
   coordinateSettingsChange,
 } from "../src/hosts/change-coordinator.ts";
-import { approvalAtMove } from "../src/hosts/git-settings-record.ts";
 import {
   checkSettingsSeed,
+  continuesSettingsReview as continuesReview,
   settingsScopesMatch,
   GitSettingsArchive,
   type GitSettingsDecision,
@@ -24,7 +24,6 @@ import {
 import {
   ChangeDecision,
   Comparison,
-  DecisionEvent,
   SyncChange,
 } from "../src/hosts/hosted-change.ts";
 import { hash } from "../src/hosts/import-site.ts";
@@ -347,32 +346,6 @@ const policyControl = (project: Project) =>
       return yield* PlanError.make({ phase: "conflict" });
     updateControls(project, { policy });
   });
-
-// An advanced sequence can belong to a fork. Keep the whole decision
-// prefix, including the original approval event, across every refresh.
-const sameEvents = Schema.toEquivalence(Schema.Array(DecisionEvent));
-function continuesReview(
-  tip: NonNullable<Snapshot["incoming"]>,
-  next: typeof Comparison.Type,
-) {
-  const prior = tip.review;
-  const { history } = next;
-  if (
-    !prior.history ||
-    !history ||
-    next.streamId !== tip.streamId ||
-    next.sequence < prior.sequence ||
-    (next.sequence === prior.sequence && next.review !== prior.review) ||
-    !sameEvents(prior.history, history.slice(0, prior.history.length))
-  )
-    return false;
-
-  const firstNewEvent = history[prior.history.length];
-  return (
-    (!firstNewEvent || firstNewEvent.sequence > prior.sequence) &&
-    approvalAtMove({ ...tip, review: next }, prior) !== undefined
-  );
-}
 
 // The host cannot select the outcome. It checks that the supplied pair
 // closes just the pending move without changing earlier history.
