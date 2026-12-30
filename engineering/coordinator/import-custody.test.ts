@@ -13,10 +13,21 @@ import {
   type Site,
 } from "./approval-site-fixture.ts";
 import { OrderDigest } from "./handover-order.ts";
-import { ImportIndex } from "./import-custody.ts";
+import { ImportIndex, matchesImports, stagingKey } from "./import-custody.ts";
+import { hasImport } from "./migration.ts";
 import { human as operator, scope } from "./signed-fixture.ts";
 
 const index = "migration:executed-imports";
+
+test("even a damaged Import pin rules out both direct and unsigned admission", () => {
+  const rows = new Map<string, unknown>();
+  const store = { get: (key: string) => rows.get(key), list: () => [] };
+  expect(hasImport(store)).toBe(false);
+  expect(matchesImports(store, [])).toBe(true);
+  rows.set(stagingKey, null);
+  expect(hasImport(store)).toBe(true);
+  expect(matchesImports(store, [])).toBe(false);
+});
 
 const refused = Effect.fnUntraced(function* (
   site: Site,

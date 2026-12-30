@@ -461,6 +461,15 @@ test(
           if (!key.startsWith("handover:execution:")) rows[key] = value;
         }
         delete rows["migration:executed-imports"];
+        // A surviving comparison proves this is a damaged signed history.
+        const damaged = { ...rows };
+        expect(damaged["migration:current-import"]).toBeDefined();
+        yield* site.loadSnapshot(damaged);
+        const incomplete = yield* site.snapshot;
+        expect((yield* request()).status).toBe(409);
+        expect((yield* request(site.earlier.operation)).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(incomplete);
+        delete rows["migration:current-import"];
         // Legacy switches still reserve labels. Unused approvals do not.
         const unused = "f".repeat(64);
         rows["handover:approval:" + unused] = {
@@ -518,6 +527,13 @@ test(
           expect((yield* request()).status).toBe(409);
           expect(yield* site.snapshot).toEqual(before);
         }
+        yield* site.loadSnapshot(damaged);
+        yield* site.run(
+          restore,
+          { epoch: 4, writer: "pilot", pointer: site.state },
+          parties,
+          site.applied,
+        );
       }),
     ),
   30_000,
@@ -985,8 +1001,13 @@ test.each(["Import", "Request", "offer"])(
           approvedAt: earlier.approvedAt - 2,
           authority: { ...later.authority, expires: earlier.approvedAt },
         };
+        // Change both copies so only the conflicting windows block Import.
+        const comparison = snapshot.storage["migration:current-import"];
+        if (!comparison || typeof comparison !== "object")
+          return yield* Effect.die("Missing Import comparison");
         yield* site.loadSnapshot({
           ...snapshot.storage,
+          "migration:current-import": { ...comparison, execution: changed },
           ["handover:execution:" + second]: changed,
           ["handover:approval:" + second]: changed,
         });
