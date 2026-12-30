@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ok } from "node:assert";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -982,6 +983,12 @@ test("the recovery archive needs both exact profiles for the stamped platform pa
     ])
       yield* refused(compare({ ...retained, ...patch }));
     yield* refused(compare(retained, { ...data, report: null }));
+    // A complete, independently readable archive still cannot live under
+    // the mutable build index. The reverse layout uses the pilot below.
+    const nested = join(host.directory, "recovery");
+    cpSync(directory, nested, { recursive: true });
+    yield* verifyRecovery(nested, recovery.approval);
+    yield* refused(compare(retained, data, host.directory, nested));
     const missing = join(host.directory, "missing");
     const locked = join(host.directory, pair.fingerprint + ".json.lock");
     for (const index of [missing, join(directory, "pilot")])
