@@ -574,25 +574,33 @@ test(
         };
         yield* site.loadSnapshot(tied);
         expect((yield* site.readReceipt(human, paused)).status).toBe(200);
-        // Both the index and pin now claim the first policy was last.
-        // The second policy could not also have admitted Pause afterwards.
         yield* site.loadSnapshot({
           ...tied,
-          "migration:executed-imports": signedImports(earlier, latest),
-          "migration:current-import": {
-            execution: first,
-            rawOrder: earlier,
-            version,
-          },
+          "migration:current-import": undefined,
         });
-        const partial = yield* site.readReceipt(human, paused);
-        expect(partial.status).toBe(409);
-        expect(
-          yield* Effect.promise<unknown>(() => partial.json()),
-        ).toMatchObject({ importExecution: "unverified" });
-        const next = yield* site.stage(activate);
-        expect((yield* site.approve(next)).status).toBe(200);
-        expect((yield* site.submit(human, next)).status).toBe(409);
+        expect((yield* site.readReceipt(human, paused)).status).toBe(200);
+        // The index claims the first policy was last. The second policy
+        // could not also have admitted Pause afterwards, with or without a pin.
+        for (const pin of [
+          { execution: first, rawOrder: earlier, version },
+          undefined,
+        ]) {
+          yield* site.loadSnapshot({
+            ...tied,
+            "migration:executed-imports": signedImports(earlier, latest),
+            "migration:current-import": pin,
+          });
+          const partial = yield* site.readReceipt(human, paused);
+          expect(partial.status).toBe(409);
+          expect(
+            yield* Effect.promise<unknown>(() => partial.json()),
+          ).toMatchObject({ importExecution: "unverified" });
+          const next = yield* site.stage(activate);
+          expect((yield* site.approve(next)).status).toBe(200);
+          const before = yield* site.snapshot;
+          expect((yield* site.submit(human, next)).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
         yield* site.run(restorePaused, {
           epoch: 3,
           writer: "pilot",

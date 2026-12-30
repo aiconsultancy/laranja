@@ -115,25 +115,32 @@ export function signedStaging(
   policy: InspectionPolicy,
   now: number,
 ) {
+  const history = beforeTransfer(kv, source, policy, now);
+  return !!history && corroborates(kv, source, order, digest, policy, history);
+}
+
+function beforeTransfer(
+  kv: InspectionStore,
+  source: typeof Source.Type,
+  policy: InspectionPolicy,
+  now: number,
+): StagingHistory | undefined {
   const history = executionWindows(
     kv,
     source.instruction.scope,
     now,
     receiptExecutionLimit,
   );
-  return (
-    !!history &&
-    !history.transitions.size &&
-    corroborates(kv, source, order, digest, policy, {
-      imports: history.imports,
-      timeline: {
-        prefix: [],
-        windows: [],
-        suffix: [policyUse(policy.authority, now)],
-      },
-      transitions: [],
-    })
-  );
+  if (!history || history.transitions.size) return;
+  return {
+    imports: history.imports,
+    timeline: {
+      prefix: [],
+      windows: [],
+      suffix: [policyUse(policy.authority, now)],
+    },
+    transitions: [],
+  };
 }
 
 type StagingHistory = {
@@ -145,7 +152,7 @@ type StagingHistory = {
 function corroborates(
   kv: InspectionStore,
   source: typeof Source.Type,
-  order: typeof Order.Type,
+  order: typeof Order.Type | undefined,
   digest: typeof OrderDigest.Type,
   policy: InspectionPolicy,
   { imports, timeline, transitions }: StagingHistory,
@@ -154,9 +161,10 @@ function corroborates(
   const legacy = legacySource(kv);
   if (
     !latest ||
-    !sameOrder(latest.approval.order, order) ||
+    (order !== undefined &&
+      (!sameOrder(latest.approval.order, order) ||
+        !currentStaging(kv, latest.approval, source))) ||
     !sameStaging(latest.approval.order, source) ||
-    !currentStaging(kv, latest.approval, source) ||
     legacy === undefined ||
     !matchesImports(kv, imports, digest) ||
     !orderedPolicies(
@@ -182,36 +190,40 @@ function corroborates(
   );
 }
 
-// Older coordinators did not record this evidence. If present, it must
-// corroborate the prior source before a replay, replacement or first fence.
+// The index predates the supplemental pin. Its head still names the
+// current Import even if the pin is absent. Neither existed before indexing.
 export function intactStaging(
   kv: InspectionStore,
   source: typeof Source.Type | undefined,
   policy: PolicySnapshot,
-  now: number,
-  history?: StagingHistory,
+  at: number | StagingHistory,
 ) {
   const raw = kv.get(stagingKey);
-  if (raw === undefined) return true;
+  const index = kv.get(importIndexKey);
+  if (raw === undefined && index === undefined) return true;
+  if (!source) return false;
+  const history =
+    typeof at === "number" ? beforeTransfer(kv, source, policy, at) : at;
+  if (!history) return false;
+  if (raw === undefined) {
+    const saved = Option.getOrUndefined(decode(index));
+    return (
+      !!saved &&
+      corroborates(kv, source, undefined, saved.executed[0], policy, history)
+    );
+  }
   const saved = Option.getOrUndefined(decodeCurrent(raw));
-  if (!source || !saved) return false;
-  return history
-    ? corroborates(
-        kv,
-        source,
-        saved.execution.order,
-        saved.rawOrder,
-        policy,
-        history,
-      )
-    : signedStaging(
-        kv,
-        source,
-        saved.execution.order,
-        saved.rawOrder,
-        policy,
-        now,
-      );
+  return (
+    !!saved &&
+    corroborates(
+      kv,
+      source,
+      saved.execution.order,
+      saved.rawOrder,
+      policy,
+      history,
+    )
+  );
 }
 
 // Reserve room for Pause, Activate and Restore in the signed receipt

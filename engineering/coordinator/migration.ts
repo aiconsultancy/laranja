@@ -569,7 +569,7 @@ function canAdvance(
   return (
     orderedPolicies(timeline, saved.imports, gates, session) &&
     ((fenced && pause) ||
-      intactStaging(kv, source, session, now, {
+      intactStaging(kv, source, session, {
         imports: saved.imports,
         timeline,
         transitions: gates,
@@ -680,7 +680,7 @@ export const handoverReceipt = Effect.fnUntraced(function* (
   // the retained executions proves the signed history is incomplete.
   const unverified =
     imports.length === 0 ||
-    !intactStaging(kv, source, checked.session, now, {
+    !intactStaging(kv, source, checked.session, {
       imports,
       timeline,
       transitions: steps,
