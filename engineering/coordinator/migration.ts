@@ -44,6 +44,7 @@ import {
   HandoverInstruction,
   permits,
   readyToFence,
+  unseededPilot,
   savedHandover,
   transitionReceipts,
   transitionChain,
@@ -728,7 +729,13 @@ export const importStatus = Effect.fnUntraced(function* (
   }
   // No dispatch can be attributed to an unsigned pilot comparison.
   // Never use that compatibility case for a signed history or order.
-  if (hasReservations(kv)) return conflict();
+  if (
+    !unseededPilot(kv) ||
+    hasJournal(kv) ||
+    hasReopening(kv) ||
+    hasReservations(kv)
+  )
+    return conflict();
   if (saved === undefined || !order.approval) {
     if (
       hasExecutions(kv) ||

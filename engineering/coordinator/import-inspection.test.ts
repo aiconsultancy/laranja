@@ -292,6 +292,36 @@ test(
     drill((site, _host, keys) =>
       Effect.gen(function* () {
         const order = yield* site.importPilot;
+        const initial = (yield* site.snapshot).storage;
+        const since = yield* Clock.currentTimeMillis;
+        for (const extra of [
+          { applied: site.applied },
+          {
+            "handover:receipt:3": {
+              instruction: { _tag: "Restore", scope, epoch: 3 },
+            },
+          },
+          { "order:1": "later" },
+          { "recovery:hold": true },
+          { pending: site.applied },
+          { dispatch: "later" },
+        ]) {
+          yield* site.loadSnapshot({ ...initial, ...extra });
+          expect((yield* site.readImport(human, order)).status).toBe(409);
+          yield* site.put(scope + "/rules", {
+            kind: "InspectImport",
+            scope,
+            order,
+            principal: service,
+            issuer: keys.issuer,
+            audience: keys.audience,
+            starts: since,
+            expires: since + 600_000,
+          });
+          expect((yield* site.readImport(service, order)).status).toBe(409);
+          yield* site.configure(site.staffed);
+        }
+        yield* site.loadSnapshot(initial);
         const later = yield* site.stage(
           { ...site.importOrder, original: site.state, expected: site.state },
           parties,

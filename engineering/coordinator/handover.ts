@@ -206,6 +206,16 @@ const emptySeed = (kv: Pick<Store, "get">) =>
 export const hasReceipts = (kv: InspectionStore) =>
   Array.from(kv.list({ prefix: receiptPrefix, limit: 1 })).length > 0;
 
+// A partial restore can leave later writer evidence without its fence.
+export function unseededPilot(kv: InspectionStore) {
+  return (
+    emptySeed(kv) &&
+    kv.get("dispatch") === undefined &&
+    kv.get("appliedAt") === undefined &&
+    !hasReceipts(kv)
+  );
+}
+
 // Check the state that Import will seed and Activate must read before
 // making the external pilot fence durable.
 export function readyToFence(
@@ -216,10 +226,7 @@ export function readyToFence(
 ) {
   const initial = Schema.decodeOption(model)(snapshot(scope, original));
   return (
-    emptySeed(kv) &&
-    kv.get("dispatch") === undefined &&
-    kv.get("appliedAt") === undefined &&
-    !hasReceipts(kv) &&
+    unseededPilot(kv) &&
     Option.isSome(initial) &&
     possibleSnapshot(original, initial.value, target) &&
     proofBindings(original, stages, initial.value) !== undefined
