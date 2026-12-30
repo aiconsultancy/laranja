@@ -623,6 +623,7 @@ test.each([
   ["route", 403],
   ["aborted", 503],
   ["invalid window", 503],
+  ["missing observer", 503],
   ["interrupt", 0],
   ["interrupt during cancellation", 0],
 ] as const)(
@@ -635,7 +636,9 @@ test.each([
         [recoveryReader]:
           fault === "invalid window"
             ? { ...window, timeout: undefined }
-            : window,
+            : fault === "missing observer"
+              ? { ...window, observeAbort: undefined }
+              : window,
       });
       const waiting = yield* Latch.make();
       const cancelling = yield* Latch.make();
@@ -878,9 +881,9 @@ test.each([true, false])(
           observeAbort(source: AbortSignal) {
             const release = window.observeAbort(source);
             observed++;
-            return () => {
+            return (check: () => boolean) => {
               observed--;
-              release();
+              return release(check);
             };
           },
         },

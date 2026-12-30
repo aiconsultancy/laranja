@@ -408,9 +408,9 @@ test.each(["classification", "before dispatch", "after headers"])(
         observeAbort(source) {
           const release = window.observeAbort(source);
           observed++;
-          return () => {
+          return (check) => {
             observed--;
-            release();
+            return release(check);
           };
         },
         current() {
@@ -581,6 +581,7 @@ test.each([
   "control",
   "standalone abort",
   "guarded abort",
+  "abort during release",
   "abort on recheck",
   "rebound during detach",
   "rebound",
@@ -607,7 +608,7 @@ test.each([
       let joined = false;
       let delivered = false;
       let bound = true;
-      let detached = false;
+      let detaching = false;
       let sibling = false;
       input.signal.addEventListener(
         "abort",
@@ -651,14 +652,22 @@ test.each([
               ...window,
               observeAbort: (source) => {
                 const release = window.observeAbort(source);
-                return () => {
-                  release();
-                  detached = true;
+                return (check) => {
+                  detaching = true;
                   if (mode === "rebound during detach") bound = false;
+                  const admitted = release(() => {
+                    if (mode === "abort during release") caller.abort();
+                    return check();
+                  });
+                  // An earlier source listener tries a sibling as soon as
+                  // observation ends, if admission hasn't run yet.
+                  if (mode === "abort during release" && !input.signal.aborted)
+                    caller.abort();
+                  return admitted;
                 };
               },
               current: () => {
-                if (detached && mode === "abort on recheck") caller.abort();
+                if (detaching && mode === "abort on recheck") caller.abort();
                 return bound;
               },
             },

@@ -5,6 +5,7 @@ import { TestClock } from "effect/testing";
 import { customFetch } from "jose";
 
 import { verifier } from "../src/hosts/access.ts";
+import { guardRecovery } from "../src/hosts/environment-binding.ts";
 import { recoveryReader } from "../src/hosts/environment-contract.ts";
 import { gatewayHandler } from "../src/hosts/gateway.ts";
 import { environmentSite } from "./environment-client-fixture.ts";
@@ -17,11 +18,74 @@ test("a second admission retains observation of a shared signal", () => {
     const window = heldWindow(yield* Clock.Clock);
     const first = window.observeAbort(caller.signal);
     const second = window.observeAbort(caller.signal);
-    first();
+    expect(first(() => true)).toBe(true);
+    expect(first(() => true)).toBe(false);
     expect(window.active()).toBe(true);
     caller.abort();
     expect(window.active()).toBe(false);
-    second();
+    expect(second(() => true)).toBe(false);
+    expect(window.active()).toBe(false);
+  }).pipe(Effect.runPromise);
+});
+
+test.each(["closed", "aborted", "refused"])(
+  "final observation cannot admit a %s request",
+  (fault) => {
+    const caller = new AbortController();
+    return Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const finish = window.observeAbort(caller.signal);
+      if (fault === "closed") window.close();
+      if (fault === "aborted") caller.abort();
+      expect(finish(() => fault !== "refused")).toBe(false);
+      expect(window.active()).toBe(false);
+    }).pipe(Effect.runPromise);
+  },
+);
+
+test("gateway delivery keeps a sibling blocked during final abort observation", () => {
+  const caller = new AbortController();
+  const input = new Request("https://example.org/p/mcp", {
+    signal: caller.signal,
+  });
+  return Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    let sibling = false;
+    input.signal.addEventListener(
+      "abort",
+      (event) => {
+        event.stopImmediatePropagation();
+        sibling = window.active();
+      },
+      { once: true },
+    );
+    const result = yield* guardRecovery(
+      input,
+      {
+        ...window,
+        observeAbort(source) {
+          const release = window.observeAbort(source);
+          return (check) => {
+            const admitted = release(() => {
+              caller.abort();
+              return check();
+            });
+            // Expose an unobserved interval if release drops the source
+            // instead of running the final check while still observed.
+            if (!input.signal.aborted) caller.abort();
+            return admitted;
+          };
+        },
+      },
+      Effect.succeed(Response.json({})),
+    ).pipe(Effect.result);
+    expect(input.signal.aborted).toBe(true);
+    expect(sibling).toBe(false);
+    expect(
+      result._tag === "Failure" &&
+        result.failure instanceof Response &&
+        result.failure.status,
+    ).toBe(503);
     expect(window.active()).toBe(false);
   }).pipe(Effect.runPromise);
 });

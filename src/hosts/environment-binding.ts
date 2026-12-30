@@ -85,13 +85,13 @@ export function guardRecovery<E>(
           window.timeout(close),
         ),
       ),
-    (detach) => Effect.sync(detach),
-  ).pipe(
-    Effect.flatMap((response) =>
-      !signal.aborted && window.active()
-        ? Effect.succeed(response)
-        : Effect.fail(unavailable()),
-    ),
+    (finish, exit) =>
+      Effect.suspend(() => {
+        const admitted = finish(() => exit._tag === "Success");
+        return exit._tag === "Failure" || admitted
+          ? Effect.void
+          : Effect.fail(unavailable());
+      }),
   );
 }
 

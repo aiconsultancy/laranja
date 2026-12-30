@@ -123,28 +123,24 @@ export function recoveryWindow(
     open() &&
     inWindow((now) => valid(now) && now <= last && eligible(now)) &&
     open();
-  const observeAbort = (source: AbortSignal) => {
-    // Multiple requests can share a signal and finish independently.
-    const entry = { source };
-    signals.add(entry);
-    return () => {
-      if (signals.delete(entry) && source.aborted) closed = true;
-    };
-  };
   return Object.freeze({
-    observeAbort,
-    // At delivery the long-lived subscriptions have been released. An
-    // authority callback can still trigger a disconnect synchronously.
-    atDelivery(source: AbortSignal, check: () => boolean) {
-      const release = observeAbort(source);
-      let eligible = false;
-      try {
-        eligible = check();
-        return eligible;
-      } finally {
-        if (!eligible) closed = true;
-        release();
-      }
+    observeAbort(source: AbortSignal) {
+      // Multiple requests can share a signal and finish independently.
+      const entry = { source };
+      signals.add(entry);
+      // Keep the source registered while the last authority and clock
+      // checks run. A synchronous disconnect can attempt sibling delivery.
+      return (check: () => boolean) => {
+        if (!signals.has(entry)) return false;
+        let admitted = false;
+        try {
+          admitted = check() && active();
+          return admitted;
+        } finally {
+          if (!admitted) closed = true;
+          signals.delete(entry);
+        }
+      };
     },
     timeout: (refuse: () => void) =>
       operatorTimeout(sample, refuse, pending, active),

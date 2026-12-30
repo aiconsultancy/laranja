@@ -50,10 +50,7 @@ interface OperatorRelay {
   readonly orderDigest: string;
 }
 
-type Admission = Pick<
-  RecoveryWindow,
-  "close" | "active" | "observeAbort" | "atDelivery"
-> & {
+type Admission = Pick<RecoveryWindow, "close" | "active" | "observeAbort"> & {
   readonly current: () => boolean;
 };
 
@@ -181,22 +178,22 @@ function watchStatus(request: Request, window?: Admission) {
   const local = new AbortController();
   const signal = AbortSignal.any([source, local.signal]);
   const close = () => window?.close();
-  const release = window?.observeAbort(source);
+  const finish = window?.observeAbort(source);
   signal.addEventListener("abort", close, { once: true });
   if (source.aborted || signal.aborted) close();
   const active = () => !source.aborted && !signal.aborted;
   return {
     signal,
     active,
-    admitted: (check: () => boolean) =>
-      (!window || window.atDelivery(source, check)) && active(),
     revoke: () => {
       close();
       local.abort();
     },
-    detach: () => {
+    finish: (success: boolean) => {
       signal.removeEventListener("abort", close);
-      release?.();
+      return finish && window
+        ? finish(() => success && window.current() && active())
+        : success && active();
     },
   };
 }
@@ -264,19 +261,22 @@ const statusRequest = Effect.fnUntraced(function* (
         Effect.uninterruptible,
         operatorGuard(watch.revoke),
         Effect.interruptible,
-        Effect.map((response) => ({ response, admitted: watch.admitted })),
       ),
-    ({ detach }, exit) =>
-      (exit._tag === "Failure" ? abandon() : Effect.void).pipe(
-        Effect.ensuring(Effect.sync(detach)),
-      ),
+    (watch, exit) => {
+      if (exit._tag === "Failure")
+        return abandon().pipe(
+          Effect.ensuring(Effect.sync(() => watch.finish(false))),
+        );
+      // The uninterruptible release makes the final authority decision
+      // after every join, before dropping shared observation.
+      return Effect.suspend(() => {
+        const success = exit.value.status === 200;
+        const admitted = watch.finish(success);
+        return !success || admitted ? Effect.void : Effect.fail(error(503));
+      });
+    },
   ).pipe(
-    // Admission may expire as the reader joins and its subscriptions detach.
-    Effect.map(({ response, admitted }) => {
-      if (response.status !== 200 || admitted(guard.active)) return response;
-      guard.close();
-      return error(503);
-    }),
+    Effect.catchIf((failure) => failure instanceof Response, Effect.succeed),
     Effect.catchDefect(() => {
       guard.close();
       return Effect.fail(refusal());

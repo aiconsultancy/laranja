@@ -415,7 +415,6 @@ export const bindClients = Effect.fnUntraced(function* (
       close: window.close,
       active: window.active,
       observeAbort: window.observeAbort,
-      atDelivery: window.atDelivery,
       current,
     }).pipe(
       // Join the Workerd fetch. Its bounded stream reader handles interruption.
