@@ -179,7 +179,10 @@ const accessDenial = {
   route: Route,
   decision: Schema.Literal("access-denied"),
 };
-const anonymous = denied({ ...accessDenial, actor: Schema.Null });
+export const AnonymousRouteDenial = denied({
+  ...accessDenial,
+  actor: Schema.Null,
+});
 // Anonymous callers and client sessions have no direct API grant,
 // even while the preview is open.
 const apiAccess = { ...apiTarget, decision: Schema.Literal("access-denied") };
@@ -207,7 +210,7 @@ const denial = Schema.Struct({
   }),
   routes: Schema.NonEmptyArray(
     Schema.Struct({
-      anonymous,
+      anonymous: AnonymousRouteDenial,
       formerClient: denied({ ...accessDenial, actor }),
     }),
   ),
@@ -245,7 +248,10 @@ export const RevocationTrace = Schema.Struct({
     sibling: serving,
     originalSubject: allowed(apiTarget),
     routes: Schema.NonEmptyArray(
-      Schema.Struct({ ...allowed({ route: Route }).fields, anonymous }),
+      Schema.Struct({
+        ...allowed({ route: Route }).fields,
+        anonymous: AnonymousRouteDenial,
+      }),
     ),
   }),
   revocation: Schema.Struct({ run, at, ...apiTarget, subject }),
