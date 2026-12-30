@@ -14,11 +14,12 @@ const testType = "13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b";
 const maxTests = 128;
 const failureLines = 14;
 const driftTicks = 1000n;
+const maxQueueDelayTicks = 10n;
 const guid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const root =
   /^<TestRun id="([a-f0-9-]+)" name="@([A-Za-z0-9._-]+) ([\d :-]{19})" xmlns="http:\/\/microsoft\.com\/schemas\/VisualStudio\/TeamTest\/2010">$/;
 const times =
-  /^  <Times creation="([^"]+)" queuing="\1" start="([^"]+)" finish="([^"]+)" \/>$/;
+  /^  <Times creation="([^"]+)" queuing="([^"]+)" start="([^"]+)" finish="([^"]+)" \/>$/;
 const settings = /^  <TestSettings name="default" id="([a-f0-9-]+)">$/;
 const result =
   /^    <UnitTestResult executionId="([a-f0-9-]+)" testId="([a-f0-9-]+)" testName="([A-Za-z_]\w{0,127})" computerName="([A-Za-z0-9._-]+)" duration="([^"]+)" startTime="([^"]+)" endTime="([^"]+)" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="(Passed|Failed)" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="\1"( \/>|>)$/;
@@ -88,17 +89,22 @@ function header(lines: string[], durationMs: number) {
 
 // The logger can create the TRX record while later tests are still running.
 function windowForRun(raw: string, stamp: string, durationMs: number) {
-  const [, recorded, from, until] = times.exec(raw) ?? [];
+  const [, recorded, queue, from, until] = times.exec(raw) ?? [];
   if (!recorded || stamp !== recorded.slice(0, 19).replace("T", " ")) return;
   const start = instant(from);
   const created = instant(recorded);
+  const queued = instant(queue);
   const finish = instant(until);
   if (
     start === undefined ||
     created === undefined ||
     finish === undefined ||
     start >= created ||
-    created > finish ||
+    queued === undefined ||
+    // The pinned logger can sample queuing one microsecond later.
+    queued < created ||
+    queued - created > maxQueueDelayTicks ||
+    queued > finish ||
     finish - start > BigInt(durationMs) * 10000n
   )
     return;
