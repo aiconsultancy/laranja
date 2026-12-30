@@ -19,7 +19,7 @@ type Selection = {
   readonly catalog: unknown;
 };
 type Host = {
-  // The trusted operator holds the complete setup and policy stable until
+  // Build one host per selection. The trusted operator holds the complete setup and policy stable until
   // delivery. Only allow insertion for an independently fresh reservation.
   readonly canRead: (reservation: Reservation) => boolean;
   readonly canCreate: (reservation: Reservation, pin: Pin) => boolean;

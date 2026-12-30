@@ -585,7 +585,7 @@ test.each(["withdraw", "throw", "missing", "replaced"] as const)(
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
-test.each(["lost access", "same pin"] as const)(
+test.each(["lost access", "same pin", "readback error"] as const)(
   "recover the original export after commit (%s)",
   (mode) =>
     Effect.gen(function* () {
@@ -598,11 +598,19 @@ test.each(["lost access", "same pin"] as const)(
         reserved,
         catalog,
       );
+      if (mode === "readback error") {
+        const prepare = db.prepare.bind(db);
+        db.prepare = (sql) => {
+          if (peer.prepare("SELECT operation FROM preview_pins").get())
+            throw new Error("readback unavailable after commit");
+          return prepare(sql);
+        };
+      }
       const save = retainManagedPreview(
         db,
         {
           canRead: () =>
-            mode === "same pin" ||
+            mode !== "lost access" ||
             !peer.prepare("SELECT operation FROM preview_pins").get(),
           canCreate: (preview, pin) => {
             if (mode === "same pin")
@@ -615,7 +623,10 @@ test.each(["lost access", "same pin"] as const)(
         selection,
       );
       if (mode === "same pin") expect(yield* save).toBe(manifest);
-      else expect((yield* Effect.flip(save)).phase).toBe("grant");
+      else
+        expect((yield* Effect.flip(save)).phase).toBe(
+          mode === "lost access" ? "grant" : "store",
+        );
       peer.exec("PRAGMA query_only=ON");
       expect(
         yield* retainManagedPreview(
