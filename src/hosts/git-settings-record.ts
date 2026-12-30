@@ -7,7 +7,13 @@ import {
   SourceAlias,
 } from "../preview-plan/index.ts";
 import { Policy, Principal } from "./access.ts";
-import { ChangeSequence, ChangeStreamId, Comparison } from "./hosted-change.ts";
+import {
+  ChangeSequence,
+  ChangeStreamId,
+  Comparison,
+  type DecisionEvent,
+  DecisionRecord,
+} from "./hosted-change.ts";
 import {
   ConfigApplyInput,
   ConfigPlanInput,
@@ -117,18 +123,87 @@ export function settingsScopesMatch({ policy, source, prior }: Snapshot) {
   );
 }
 
+// After a later acceptance, base names its parent and the original
+// protected tip may no longer be present in the snapshot.
+function knownOrigin({ base, accepted }: Snapshot) {
+  return !accepted || accepted.refGeneration === 1 ? base : undefined;
+}
+
 export function pendingSettingsMove(
   snapshot: Snapshot,
   tip: typeof incoming.Type,
 ) {
   return (
     tip.head === snapshot.head &&
+    tip.head !== knownOrigin(snapshot) &&
     tip.refGeneration === snapshot.refGeneration &&
     tip.refGeneration === snapshot.settled.length + 1 &&
     tip.base === (snapshot.settled.at(-1) ?? snapshot.base) &&
     !snapshot.settled.includes(tip.head) &&
     !snapshot.rejected.includes(tip.head)
   );
+}
+
+type Tip = typeof incoming.Type;
+type Row = Tip["review"]["candidates"][number];
+const samePin = Schema.toEquivalence(CandidatePin);
+const sameDecision = Schema.toEquivalence(DecisionRecord);
+
+// A refresh may move or remove the branch after the observation. It
+// cannot change the approved candidate's identity or original approval.
+function preservesPin({ pin, sequenceAtMove, review }: Tip, row: Row) {
+  const { generation, revision } = row.pin;
+  if (generation === pin.generation)
+    return (
+      row.available &&
+      samePin(row.pin, pin) &&
+      (row.approvalStatus === "current" || row.approvalStatus === "revoked")
+    );
+  return (
+    generation > pin.generation &&
+    review.sequence > sequenceAtMove &&
+    row.approvalStatus === "stale" &&
+    samePin(row.pin, { ...pin, generation, revision })
+  );
+}
+
+// Sequence one is the initial source report. Settings journals contain
+// only approvals, with gaps for later source reports.
+function latestApproval({ review, pin }: Tip) {
+  if (review.selection !== null) return;
+  let previous = 1;
+  let latest: typeof DecisionEvent.Type | undefined;
+  for (const event of review.history ?? []) {
+    if (
+      event.action !== "approve" ||
+      event.sequence <= previous ||
+      event.sequence > review.sequence
+    )
+      return;
+    if (event.candidateId === pin.candidateId) latest = event;
+    previous = event.sequence;
+  }
+  return latest;
+}
+
+export function approvalAtMove(tip: Tip) {
+  const { pin, review, approvalSequence, sequenceAtMove } = tip;
+  const rows = review.candidates.filter(
+    (row) => row.pin.candidateId === pin.candidateId,
+  );
+  const row = rows[0];
+  if (rows.length !== 1 || !row?.approval || !preservesPin(tip, row)) return;
+  const event = latestApproval(tip);
+  if (
+    event?.sequence === approvalSequence &&
+    event.sequence <= sequenceAtMove &&
+    sequenceAtMove <= review.sequence &&
+    event.generation === pin.generation &&
+    event.revision === pin.revision &&
+    sameDecision(event, row.approval)
+  )
+    return { by: event.by, current: row.approvalStatus === "current" };
+  return undefined;
 }
 
 type Settlements = ReadonlyMap<typeof Revision.Type, number>;
@@ -170,6 +245,9 @@ function orderedAcceptance(
 // could have accepted or rejected it.
 export function consistentSettingsHistory(snapshot: Snapshot) {
   const { incoming, head, refGeneration, settled } = snapshot;
+  const origin = knownOrigin(snapshot);
+  if (origin && (origin === settled[0] || snapshot.rejected.includes(origin)))
+    return false;
   const first = new Map<typeof Revision.Type, number>();
   for (const [index, revision] of settled.entries()) {
     if (revision === settled[index - 1]) return false;

@@ -846,19 +846,26 @@ const submitPatch = Effect.fnUntraced(function* (
 });
 
 // Disposable trials can replace the local snapshot once for fault injection.
-// Shared stores always use the resumable project handle below.
+// A trial may reuse its store after a refused seed. Shared stores always
+// use the resumable project handle below.
 const submitted = Effect.fnUntraced(function* (
   text: string = yaml,
   current: Fixture = state,
   scenario: Scenario = "normal",
   priorTree?: GitTree,
-  { retained = empty }: { readonly retained?: Archive } = {},
+  {
+    retained = empty,
+    storage,
+  }: {
+    readonly retained?: Archive;
+    readonly storage?: ReturnType<typeof fixture>;
+  } = {},
 ) {
   const initial = yield* checkSettingsSeed({
     snapshot: current,
     retained: retained(),
   });
-  const project = yield* reserve(initial, fixture(), priorTree);
+  const project = yield* reserve(initial, storage ?? fixture(), priorTree);
   const patch = yield* submitPatch(
     project,
     text,

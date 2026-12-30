@@ -6,6 +6,7 @@ import {
   acceptedSettings,
   checkSettingsSeed,
   GitSettingsSnapshot,
+  observeSettingsMove,
   verifySettingsAcceptance,
 } from "../src/hosts/git-settings.ts";
 import { projectConfig } from "../src/hosts/project-config.ts";
@@ -110,6 +111,16 @@ test.each([
   ["orphan rejection", { rejected: [initialized.head] }, "store"],
   ["extra settlement", { settled: [initialized.head] }, "store"],
   ["missing receipt", initialized, "store"],
+  ["no-op first move", { refGeneration: 1, settled: [state.base] }, "store"],
+  [
+    "rejected original base",
+    {
+      refGeneration: 2,
+      settled: [firstMove.head, state.base],
+      rejected: [state.base],
+    },
+    "store",
+  ],
 ] as const)(
   "a matching archive cannot reserve an invalid seed (%s)",
   (_, change, phase) =>
@@ -496,7 +507,8 @@ test("seed validation itself requires matching policy, source and prior scopes",
 
 test("an incoming seed binds the parent history and all project scopes before review", () =>
   Effect.gen(function* () {
-    const { incoming } = yield* submitted();
+    const trial = yield* submitted();
+    const { incoming } = trial;
     const pending = { ...firstMove, incoming };
     expect((yield* seed(pending)).snapshot.incoming).toEqual(incoming);
     const { proposal, pin, review, source } = incoming;
@@ -509,6 +521,15 @@ test("an incoming seed binds the parent history and all project scopes before re
       locked: { ...state.locked, warningHours: true },
     };
     expect((yield* seed(revoked)).snapshot.incoming).toEqual(incoming);
+    yield* trial.setPolicy(revoked.policy);
+    const refreshed = (yield* trial.refresh(revoked.policy)).writer();
+    const restored = yield* checkSettingsSeed({
+      snapshot: yield* localSnapshot(refreshed),
+      retained: refreshed.retained(),
+    });
+    expect(
+      restored.snapshot.incoming?.review.candidates[0].approvalStatus,
+    ).toBe("revoked");
     const [row, other] = review.candidates;
     if (!other?.pin.source) return yield* Effect.die("Missing alternative");
     for (const change of [
@@ -565,7 +586,7 @@ test("a pending seed requires the observed settings blob even before acceptance"
   Effect.gen(function* () {
     const { incoming, tree } = yield* submitted();
     const pending = { ...firstMove, incoming };
-    const archive = { retained: retain(pending) };
+    const archive = { retained: retain(pending), storage: fixture() };
     const text = yaml + "\n";
     for (const damaged of [
       initialTree(pending),
@@ -577,6 +598,220 @@ test("a pending seed requires the observed settings blob even before acceptance"
         ),
       ).toMatchObject({ phase: "tree" });
     }
+    expect(archive.storage.values.size).toBe(0);
     const next = yield* submitted(text, pending, "normal", tree, archive);
     expect(next.incoming.base).toBe(incoming.head);
+  }).pipe(Effect.runPromise));
+
+test("the observed intake survives a restart even when another Admin's patch was approved", () =>
+  Effect.gen(function* () {
+    const trial = yield* submitted(yaml, state, "other-intake");
+    const writer = trial.writer();
+    const snapshot = yield* localSnapshot(writer);
+    const retained = writer.retained();
+    expect(snapshot.incoming?.proposal.author).not.toBe(
+      trial.incoming.proposal.author,
+    );
+    expect(snapshot.incoming?.pin.specification).toBe(
+      trial.incoming.proposal.digest,
+    );
+    const loaded = yield* checkSettingsSeed({ snapshot, retained });
+    const recovered = {
+      ...writer,
+      current: () => loaded.snapshot,
+      retained: () => loaded.retained,
+    };
+    expect(
+      yield* Effect.flip(verifySettingsAcceptance(recovered, request())),
+    ).toMatchObject({ phase: "conflict" });
+    const closed = yield* localSnapshot(writer);
+    expect(closed.rejected).toEqual([snapshot.head]);
+    expect(closed.accepted).toBeNull();
+    expect(
+      (yield* checkSettingsSeed({
+        snapshot: closed,
+        retained: writer.retained(),
+      })).snapshot,
+    ).toEqual(closed);
+  }).pipe(Effect.runPromise));
+
+test("an inconsistent pending approval cannot reserve the store or survive observation", () =>
+  Effect.gen(function* () {
+    const trial = yield* submitted(yaml, state, "alternative-first");
+    const writer = trial.writer();
+    const snapshot = yield* localSnapshot(writer);
+    const incoming = snapshot.incoming;
+    if (!incoming?.pin.source)
+      return yield* Effect.die("Missing pending branch");
+    const { pin, review, sequenceAtMove, approvalSequence } = incoming;
+    const [row, other] = review.candidates;
+    const event = review.history?.[0];
+    if (!other || !event || !row.approval)
+      return yield* Effect.die("Missing comparison");
+    const approval = row.approval;
+    expect(sequenceAtMove).toBeGreaterThan(approvalSequence);
+    const changed = {
+      ...pin,
+      source: { ...pin.source, ref: GitRef.make("refs/heads/substitute") },
+    };
+    const start = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)(state);
+    const storage = fixture();
+    const text = yaml + "\n";
+    for (const change of [
+      { pin: changed },
+      { pin: { ...pin, candidateId: other.pin.candidateId } },
+      { pin: { ...pin, generation: pin.generation + 1 } },
+      { review: { ...review, candidates: [row, row] } },
+      { review: { ...review, history: [] } },
+      { review: { ...review, history: [event, event] } },
+      { review: { ...review, history: [{ ...event, action: "select" }] } },
+      {
+        review: {
+          ...review,
+          history: [event, { ...event, sequence: sequenceAtMove }],
+        },
+      },
+      {
+        review: {
+          ...review,
+          history: [{ ...event, candidateId: other.pin.candidateId }],
+        },
+      },
+      ...[
+        { generation: event.generation + 1 },
+        { revision: incoming.base },
+      ].map((patch) => ({
+        review: {
+          ...review,
+          history: [{ ...event, ...patch }],
+          candidates: [{ ...row, approval: { ...approval, ...patch } }, other],
+        },
+      })),
+      {
+        review: {
+          ...review,
+          history: [{ ...event, reason: "Changed after approval" }],
+        },
+      },
+      { approvalSequence: sequenceAtMove },
+      { sequenceAtMove: approvalSequence - 1 },
+      { sequenceAtMove: review.sequence + 1 },
+      { proposal: { ...incoming.proposal, parentGeneration: 1 } },
+    ]) {
+      const bad = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)({
+        ...snapshot,
+        incoming: { ...incoming, ...change },
+      });
+      expect(
+        yield* Effect.flip(
+          submitted(text, bad, "normal", trial.tree, {
+            storage,
+            retained: retain(bad),
+          }),
+        ),
+      ).toMatchObject({ phase: "store" });
+      expect(storage.values.size).toBe(0);
+      const closed = yield* observeSettingsMove(
+        start,
+        snapshot.head,
+        bad.incoming,
+      );
+      expect(closed).not.toHaveProperty("incoming");
+      expect(closed.settled).toEqual([snapshot.head]);
+    }
+    const next = yield* submitted(text, snapshot, "normal", trial.tree, {
+      storage,
+      retained: writer.retained,
+    });
+    const receipt = yield* verifySettingsAcceptance(next.writer(), request());
+    expect(receipt.base).toBe(snapshot.head);
+  }).pipe(Effect.runPromise));
+
+test("a refreshed pending comparison can report deletion but cannot replace the original branch", () =>
+  Effect.gen(function* () {
+    const trial = yield* submitted();
+    yield* trial.cleanup;
+    const writer = (yield* trial.refresh(access)).writer();
+    const snapshot = yield* localSnapshot(writer);
+    const incoming = snapshot.incoming;
+    if (!incoming?.pin.source) return yield* Effect.die("Missing retained pin");
+    const { pin, review } = incoming;
+    expect(review.candidates[0].pin.generation).toBeGreaterThan(pin.generation);
+    expect(review.candidates[0].available).toBe(false);
+    const loaded = yield* checkSettingsSeed({
+      snapshot,
+      retained: writer.retained(),
+    });
+    expect(loaded.snapshot.incoming?.pin).toEqual(trial.incoming.pin);
+    for (const change of [
+      {
+        pin: {
+          ...pin,
+          source: { ...pin.source, ref: "refs/heads/substitute" },
+        },
+      },
+      { sequenceAtMove: review.sequence },
+      {
+        review: {
+          ...review,
+          candidates: [{ ...review.candidates[0], approvalStatus: "current" }],
+        },
+      },
+    ]) {
+      expect(
+        yield* Effect.flip(
+          seed({ ...snapshot, incoming: { ...incoming, ...change } }),
+        ),
+      ).toMatchObject({ phase: "store" });
+    }
+  }).pipe(Effect.runPromise));
+
+test("returning to the original base closes the move without a pending decision", () =>
+  Effect.gen(function* () {
+    const current = yield* Schema.decodeUnknownEffect(GitSettingsSnapshot)({
+      ...firstMove,
+      base: "c".repeat(40),
+      settled: [firstMove.head],
+    });
+    const trial = yield* submitted(yaml, current, "normal", undefined, {
+      retained: retain(current),
+    });
+    const { incoming } = trial;
+    expect(incoming.head).toBe(current.base);
+    const closed = yield* localSnapshot(trial.writer());
+    expect(closed).not.toHaveProperty("incoming");
+    expect(closed.settled).toEqual([current.head, current.base]);
+    expect((yield* seed(closed)).snapshot).toEqual(closed);
+    expect(
+      yield* Effect.flip(
+        seed({
+          ...closed,
+          settled: current.settled,
+          incoming,
+        }),
+      ),
+    ).toMatchObject({ phase: "store" });
+  }).pipe(Effect.runPromise));
+
+test("the first receipt keeps the origin identifiable through a rewind and forward recovery", () =>
+  Effect.gen(function* () {
+    const { first, accepted, project } = yield* reviewed();
+    yield* first.advanceRef(initialTree(state));
+    const rewind = yield* localSnapshot(project);
+    expect((yield* seed(rewind)).snapshot.settled).toEqual([
+      accepted.head,
+      accepted.base,
+    ]);
+    expect(
+      yield* Effect.flip(seed({ ...rewind, rejected: [accepted.base] })),
+    ).toMatchObject({ phase: "store" });
+    const patch = yield* project.next(
+      yaml.replace("expected: 0", "expected: 1"),
+    );
+    const receipt = yield* verifySettingsAcceptance(patch.writer(), request());
+    expect(receipt.base).toBe(accepted.base);
+    expect(receipt.proposal.acceptedHead).toBe(accepted.head);
+    expect(
+      (yield* seed(yield* localSnapshot(project))).snapshot.accepted,
+    ).toEqual(receipt);
   }).pipe(Effect.runPromise));

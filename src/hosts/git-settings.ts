@@ -1,7 +1,6 @@
 import { Clock, Effect, Result, Schema } from "effect";
 
 import {
-  CandidatePin,
   ChangeScope,
   PlanError,
   type Revision,
@@ -10,6 +9,7 @@ import {
 import { Policy, Principal, type verifier } from "./access.ts";
 import { changeStreamId } from "./change-coordinator.ts";
 import {
+  approvalAtMove,
   consistentSettingsHistory,
   pendingSettingsMove,
   settingsScopesMatch,
@@ -24,7 +24,7 @@ import {
   GithubConnectedBranch,
   GithubRepositoryId,
 } from "./github-connection.ts";
-import { type Comparison, DecisionRecord } from "./hosted-change.ts";
+import type { Comparison } from "./hosted-change.ts";
 import { hash } from "./import-site.ts";
 import { planPreferences, readPreferences } from "./project-config-file.ts";
 import { prepareConfigPlan, ProjectConfig } from "./project-config.ts";
@@ -46,8 +46,6 @@ const conflict = () => PlanError.make({ phase: "conflict" });
 const unavailable = () => PlanError.make({ phase: "store" });
 const sameScope = Schema.toEquivalence(ChangeScope);
 const sameSource = Schema.toEquivalence(SourceAlias);
-const samePin = Schema.toEquivalence(CandidatePin);
-const sameDecision = Schema.toEquivalence(DecisionRecord);
 const evidence = () => PlanError.make({ phase: "evidence" });
 const { current: values, yaml } = SettingsPatch.fields;
 const sameSnapshot = Schema.toEquivalence(GitSettingsSnapshot);
@@ -237,35 +235,6 @@ function matchesChange(tip: Tip, { policy, source }: ReviewBase) {
   );
 }
 
-function approvedBy({ pin, review, approvalSequence, sequenceAtMove }: Tip) {
-  const rows = review.candidates.filter(
-    (row) => row.pin.candidateId === pin.candidateId,
-  );
-  const row = rows[0];
-  if (
-    rows.length !== 1 ||
-    !row?.available ||
-    !samePin(row.pin, pin) ||
-    !row.approval ||
-    row.approvalStatus !== "current"
-  )
-    return;
-  const event = review.history?.findLast(
-    (decision) =>
-      decision.action === "approve" && decision.candidateId === pin.candidateId,
-  );
-  if (
-    event?.sequence === approvalSequence &&
-    event.sequence <= sequenceAtMove &&
-    sequenceAtMove <= review.sequence &&
-    event.generation === pin.generation &&
-    event.revision === pin.revision &&
-    sameDecision(event, row.approval)
-  )
-    return event.by;
-  return undefined;
-}
-
 const samePatch = Schema.toEquivalence(SettingsPatch);
 
 // Verify one complete decision, including the exact candidate and event.
@@ -281,8 +250,9 @@ const verifyDecision = Effect.fnUntraced(function* (
     !matchesCommit(tip)
   )
     return yield* conflict();
-  const by = approvedBy(tip);
-  if (!by || by === tip.proposal.author) return yield* evidence();
+  const approval = approvalAtMove(tip);
+  if (!approval?.current || approval.by === tip.proposal.author)
+    return yield* evidence();
   const checked = yield* inspect(snapshot, tip.proposal.author, tip.yaml).pipe(
     Effect.mapError((e) =>
       e.phase === "arguments" || e.phase === "access" ? evidence() : e,
@@ -301,7 +271,7 @@ const verifyDecision = Effect.fnUntraced(function* (
     guidance,
     warningHours,
   });
-  return { current, by };
+  return { current, by: approval.by };
 });
 
 // Pure transition for the trusted host to persist with the ref observation.
@@ -332,7 +302,8 @@ export const observeSettingsMove = Effect.fnUntraced(function* (
   if (
     incoming &&
     pendingSettingsMove(moved, incoming) &&
-    incoming.base === snapshot.head
+    incoming.base === snapshot.head &&
+    matchesPending(incoming, yield* proposalBase({ snapshot }))
   )
     return { ...moved, incoming };
   return { ...moved, settled: [...settled, head] };
@@ -366,15 +337,15 @@ const proposalBase = Effect.fnUntraced(function* ({
   };
 });
 
-// A pending observation may still be rejected. Check its provenance
-// without asking for a current approval or applying today's field locks.
+// Preserve the observed intake even when a different patch was approved.
+// Only the decision checks its digest, live grants and current field locks.
 const sameValues = Schema.toEquivalence(values);
-function pendingSeed(tip: Tip, current: ReviewBase) {
+function matchesPending(tip: Tip, current: ReviewBase) {
   const { proposal } = tip;
   return (
     matchesChange(tip, current) &&
     matchesCommit(tip) &&
-    tip.pin.specification === proposal.digest &&
+    approvalAtMove(tip) !== undefined &&
     sameSource(proposal.source, current.source) &&
     sameValues(proposal.current, current.prior) &&
     proposal.base === tip.base &&
@@ -395,7 +366,7 @@ export const checkSettingsSeed = Effect.fn("config.checkGitSeed")(function* (
   if (!settingsScopesMatch(snapshot) || !gitSource(snapshot.source))
     return yield* conflict();
   const current = yield* proposalBase(loaded);
-  if (snapshot.incoming && !pendingSeed(snapshot.incoming, current))
+  if (snapshot.incoming && !matchesPending(snapshot.incoming, current))
     return yield* unavailable();
   if (current.prior.revision === Number.MAX_SAFE_INTEGER)
     return yield* conflict();
