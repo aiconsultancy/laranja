@@ -84,7 +84,7 @@ const command = Effect.fnUntraced(function* (
         importedOperations(kv, target.scope, {
           now: checked,
           policy: session,
-        })?.has(target.operation) === undefined
+        })?.has(target.operation) !== false
       )
         return yield* Effect.fail(deny(409));
       yield* writer;

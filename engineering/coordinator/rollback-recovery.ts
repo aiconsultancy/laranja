@@ -148,7 +148,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     if (
       importedOperations(kv, scope, { now: checked, policy: session })?.has(
         target.operation,
-      ) === undefined ||
+      ) !== false ||
       kv.get(reconcileKey(target)) !== undefined ||
       !afterPredecessor(kv, scope, generation, checked, session, saved)
     )

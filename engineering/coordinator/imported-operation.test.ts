@@ -275,8 +275,30 @@ test.each([false, true])(
           ).toBe(409);
           expect(yield* site.snapshot).toEqual(before);
           yield* site.loadSnapshot(started);
-        }
-        yield* send(runner, "Deliver");
+          // A lost reply after a real switch needs only an acknowledgement.
+          yield* site.put(scope + "/approval-fault", "replace-after-provider");
+          const deliver = post(
+            runner,
+            { action: "Deliver", target },
+            scope,
+            "3",
+          );
+          expect((yield* deliver).status).toBe(403);
+          const landed = yield* site.snapshot;
+          expect(landed.storage["pending"]).toBeDefined();
+          yield* site.loadSnapshot({
+            ...landed.storage,
+            "migration:executed-imports": undefined,
+          });
+          expect((yield* deliver).status).toBe(200);
+          const acknowledged = yield* site.snapshot;
+          expect(acknowledged.storage["pending"]).toBeUndefined();
+          expect(acknowledged.storage["applied"]).toEqual(
+            landed.storage["pending"],
+          );
+          expect(acknowledged.store).toEqual(landed.store);
+          expect(acknowledged.provider).toEqual(landed.provider);
+        } else yield* send(runner, "Deliver");
         expect((yield* site.snapshot).provider).toMatchObject({
           attempts: 3,
           switches: 3,
