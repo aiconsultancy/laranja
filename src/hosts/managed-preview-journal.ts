@@ -45,6 +45,12 @@ const authorize = Effect.fnUntraced(function* (host: Host, reserved: unknown) {
   return preview;
 });
 
+// A failed comparison can disclose as much as a successful read.
+const disclosure = (host: Host, preview: Reservation) => (failure: PlanError) =>
+  failure.phase === "grant" || allowed(() => host.canRead(preview))
+    ? failure
+    : denied();
+
 // Provision once. Never recreate a lost table during recovery.
 export const initializePreviewPins = (db: DatabaseSync) =>
   managedStore(db, () =>
@@ -74,7 +80,7 @@ export const retainManagedPreview = Effect.fn("hosts.retainManagedPreview")(
       preview,
       catalog,
       overrides,
-    );
+    ).pipe(Effect.mapError(disclosure(host, preview)));
     const result = yield* managedStore(db, () => {
       if (!allowed(() => host.canRead(preview))) return "denied";
       let pin = read(db, operation);
@@ -92,7 +98,7 @@ export const retainManagedPreview = Effect.fn("hosts.retainManagedPreview")(
       }
       if (!allowed(() => host.canRead(preview))) return "denied";
       return pin === fingerprint ? "saved" : "conflict";
-    });
+    }).pipe(Effect.mapError(disclosure(host, preview)));
     if (result === "denied") return yield* denied();
     if (result !== "saved") return yield* mismatch();
     return manifest;
@@ -110,7 +116,7 @@ export const reopenManagedPreview = Effect.fn("hosts.reopenManagedPreview")(
     const { operation } = preview;
     const retained = yield* managedStore(db, () =>
       allowed(() => host.canRead(preview)) ? read(db, operation) : null,
-    );
+    ).pipe(Effect.mapError(disclosure(host, preview)));
     if (retained === null) return yield* denied();
     if (!retained) return yield* mismatch();
     const plan = yield* importManagedPreview(
@@ -119,12 +125,12 @@ export const reopenManagedPreview = Effect.fn("hosts.reopenManagedPreview")(
       catalog,
       retained,
       manifest,
-    );
+    ).pipe(Effect.mapError(disclosure(host, preview)));
     const final = yield* managedStore(db, () => {
       if (!allowed(() => host.canRead(preview))) return null;
       const pin = read(db, operation);
       return allowed(() => host.canRead(preview)) ? pin : null;
-    });
+    }).pipe(Effect.mapError(disclosure(host, preview)));
     if (final === null) return yield* denied();
     if (final !== retained) return yield* mismatch();
     return plan;

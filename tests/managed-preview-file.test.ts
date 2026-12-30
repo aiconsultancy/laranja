@@ -626,3 +626,31 @@ test.each(["lost access", "same pin"] as const)(
       ).toBe(manifest);
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("withdrawal during a refused plan hides the reason on export and reopen", () =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    yield* initializePreviewPins(db);
+    let live = true;
+    const host = { canRead: () => live, canCreate: () => true };
+    const source = yield* retainManagedPreview(db, host, selection);
+    const stale = {
+      ...selection,
+      catalog: {
+        ...catalog,
+        get target() {
+          live = false;
+          return { ...target, operation: "preview-other" };
+        },
+      },
+    };
+    for (const plan of [
+      Effect.asVoid(retainManagedPreview(db, host, stale)),
+      Effect.asVoid(reopenManagedPreview(db, host, stale, source)),
+    ]) {
+      live = true;
+      const failure = yield* Effect.flip(plan);
+      expect(live).toBe(false);
+      expect(failure.phase).toBe("grant");
+    }
+  }).pipe(Effect.scoped, Effect.runPromise));
