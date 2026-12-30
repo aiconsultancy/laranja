@@ -78,8 +78,10 @@ and synthetic data. Independently confirm that it has no production or
 Staging credentials, bindings, routes or cookies. Authenticate its policy,
 origin, audience, backend, store and separate service control. Check every
 alias against both complete URL inventories, including older sibling aliases
-outside the registration. Refuse ambiguous ownership. Never give either
-preview a route to this API. Use a separate trusted observer for the trial.
+outside the registration. Refuse ambiguous ownership. Use a separate trusted observer.
+Allow only the controlled trial requests through an isolated test harness.
+Keep tokens inside the issuing workload. Never add a standing route or a
+production binding. Retain the disposable pin alongside the run and result.
 
 1. Audit the third store for exactly the same interval as the preview stores.
    Use the separate control to PUT distinct, independently pinned bytes once

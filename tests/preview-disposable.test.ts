@@ -119,6 +119,8 @@ test("compare both authenticated preview sources with an independently pinned di
       { backend: registration.trial.sibling.backend.toUpperCase() },
       { storeId: registration.trial.retired.backend },
       { storeId: destination.backend },
+      { storeId: registration.trial.retired.storeId },
+      { storeId: registration.trial.sibling.storeId },
       { controlRef: context.sessionRef },
       { controlRef: context.controlRef },
       { audience: registration.siblingAudience },
@@ -133,6 +135,35 @@ test("compare both authenticated preview sources with an independently pinned di
     expect(
       (yield* Effect.flip(check(trace, { ...destination, backend: "another" })))
         .reason,
+    ).toBe("identity");
+    const storeId = "another";
+    expect(
+      (yield* Effect.flip(
+        check({
+          ...trace,
+          audit: {
+            ...trace.audit,
+            storeId,
+            mutations: [{ ...mutation, storeId }],
+          },
+        }),
+      )).reason,
+    ).toBe("identity");
+    const { retiredToSibling } = siblingTrace;
+    const preview = {
+      ...retiredToSibling.preview,
+      read: { ...retiredToSibling.preview.read, audience: context.audience },
+    };
+    expect(
+      (yield* Effect.flip(
+        check({
+          ...trace,
+          siblingDenials: {
+            ...siblingTrace,
+            retiredToSibling: { ...retiredToSibling, preview },
+          },
+        }),
+      )).reason,
     ).toBe("identity");
     for (const patch of [
       { mutations: [] },
@@ -326,6 +357,52 @@ test("each of the three controls independently brackets every disposable probe",
         (yield* Effect.flip(
           check({ ...trace, control: { ...trace.control, ...patch } }),
         )).reason,
+      ).toBe("timing");
+    }
+  }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));
+
+test("either preview control can finish before a disposable denial", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(audit.completedAt);
+    const { controls, isolation } = siblingTrace;
+    const later = (side: typeof isolation.afterReplay.retired) => ({
+      preview: { ...side.preview, startedAt: start + 41 },
+      deployment: { ...side.deployment, startedAt: start + 41 },
+      control: { ...side.control, startedAt: start + 41 },
+    });
+    const afterReplay = {
+      retired: later(isolation.afterReplay.retired),
+      sibling: later(isolation.afterReplay.sibling),
+    };
+    const both = {
+      retired: { ...controls.retired, completedAt: start + 40 },
+      sibling: { ...controls.sibling, completedAt: start + 40 },
+    };
+    const { preview } = trace.retired;
+    const retired = {
+      ...trace.retired,
+      preview: {
+        ...preview,
+        read: { ...preview.read, completedAt: start + 39 },
+      },
+    };
+    const trial = {
+      ...trace,
+      retired,
+      siblingDenials: {
+        ...siblingTrace,
+        controls: both,
+        isolation: { ...isolation, afterReplay },
+      },
+    };
+    expect((yield* check(trial)).advisory).toBe(true);
+    for (const side of ["retired", "sibling"] as const) {
+      const siblingDenials = {
+        ...trial.siblingDenials,
+        controls: { ...both, [side]: controls[side] },
+      };
+      expect(
+        (yield* Effect.flip(check({ ...trial, siblingDenials }))).reason,
       ).toBe("timing");
     }
   }).pipe(Effect.provide(TestClock.layer()), Effect.runPromise));
