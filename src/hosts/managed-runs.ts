@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Scheduler, Schema } from "effect";
 
 import {
   CandidatePin,
@@ -780,31 +780,44 @@ export const readManagedTestHistory = Effect.fn("managed.history")(function* (
   const permitted = () =>
     (!attempt || host.eligible(setup, attempt) === true) &&
     host.authorizedHistory(setup, key) === true;
-  const result = yield* store(db, () => {
-    if (!permitted()) return null;
-    const row = read(db, key);
-    if (row) attempt = permission(row);
-    const snapshot = (entry: typeof Stored.Type | undefined) =>
-      entry && encode(entry);
-    const bytes = snapshot(row);
-    const checked = row
-      ? inspectReservation(host, setup, report, row, (selection, entry) =>
-          host.eligible(selection, entry),
-        )
-      : true;
-    if (!checked || host.authorizedHistory(setup, key) !== true) return null;
-    // Even an evidence error discloses a stored result. Require independent
-    // confirmation of the entire chain, including a missing row, first.
-    if (!confirm(row) || !permitted()) return null;
-    const latest = read(db, key);
-    if (!permitted()) return null;
-    if (snapshot(row) !== bytes || snapshot(latest) !== bytes) return "changed";
-    if (checked === "unverified") return checked;
-    return history(
-      latest
-        ? projectAttempt(pin, required, latest)
-        : { status: "held", reason: "unreserved", required },
+  // Observe cancellation raised by a grant callback before either query.
+  // Keep the grant and the read in the same scheduler turn.
+  const lookup = <A>(query: () => A) =>
+    Effect.interruptible(Effect.try({ try: permitted, catch: denied })).pipe(
+      Effect.flatMap((ok) => (ok ? store(db, query) : Effect.fail(denied()))),
+      Effect.provideService(Scheduler.PreventSchedulerYield, true),
     );
+  const snapshot = (entry: typeof Stored.Type | undefined) =>
+    entry && encode(entry);
+  const result = yield* Effect.gen(function* () {
+    const first = yield* lookup(() => {
+      const row = read(db, key);
+      if (row) attempt = permission(row);
+      const bytes = snapshot(row);
+      const checked = row
+        ? inspectReservation(host, setup, report, row, (selection, entry) =>
+            host.eligible(selection, entry),
+          )
+        : true;
+      if (!checked || host.authorizedHistory(setup, key) !== true) return null;
+      // Even an evidence error discloses a stored result. Require independent
+      // confirmation of the entire chain, including a missing row, first.
+      return confirm(row) ? { row, bytes, checked } : null;
+    });
+    if (!first) return null;
+    const { row, bytes, checked } = first;
+    return yield* lookup(() => {
+      const latest = read(db, key);
+      if (!permitted()) return null;
+      if (snapshot(row) !== bytes || snapshot(latest) !== bytes)
+        return "changed";
+      if (checked === "unverified") return checked;
+      return history(
+        latest
+          ? projectAttempt(pin, required, latest)
+          : { status: "held", reason: "unreserved", required },
+      );
+    });
   }).pipe(
     Effect.catch((failure) =>
       Effect.try({ try: permitted, catch: denied }).pipe(

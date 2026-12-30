@@ -761,3 +761,48 @@ test.each([url, url + "/view"])(
     }).pipe(Effect.scoped, Effect.runPromise);
   },
 );
+
+for (const address of [url, url + "/view"]) {
+  test.each([0, 1])(
+    "fiber cancellation before SQL lookup with %i previous reads at " + address,
+    (prior) => {
+      const controller = new AbortController();
+      return Effect.gen(function* () {
+        const { db, reader, host } = yield* fixture;
+        const input = request(reader, address);
+        const run = Effect.runPromiseExitWith(yield* Effect.context<never>());
+        let samples = 0;
+        let queries = 0;
+        const prepare = db.prepare.bind(db);
+        db.prepare = (sql) => {
+          if (sql.startsWith("SELECT entry")) queries++;
+          return prepare(sql);
+        };
+        const read = readPipeline(
+          db,
+          {
+            ...host,
+            reader(who) {
+              const source = host.reader(who);
+              return {
+                ...source,
+                authorizedHistory(...args) {
+                  if (++samples === (prior === 0 ? 2 : 4)) controller.abort();
+                  return source.authorizedHistory(...args);
+                },
+              };
+            },
+          },
+          input,
+        );
+        const exit = yield* Effect.promise(() =>
+          run(read, { signal: controller.signal }),
+        );
+        expect(controller.signal.aborted).toBe(true);
+        expect(input.signal.aborted).toBe(false);
+        expect(queries).toBe(prior);
+        expect(exit._tag).toBe("Failure");
+      }).pipe(Effect.scoped, Effect.runPromise);
+    },
+  );
+}
