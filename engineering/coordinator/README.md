@@ -1074,17 +1074,40 @@ the manual write.
 
 ### Check an uncertain Import
 
-If the Import reply is missing and the exact Import order and nominated
-Admin’s authority are still current, remove the Admin relay and its route.
+If the Import reply is missing, keep the exact order. Remove the Admin relay
+and its route. Close approval and execution.
 Use the separate [read-only relay](import-status-channel.ts) with the same
 verified binding, scope, origin and order digest. Expose only the exact
 `/p/coordinator-import-status` route behind the same Access application, with
-workers.dev, preview URLs, logging and other triggers disabled. The same
+workers.dev, preview URLs, logging and other triggers disabled. With ordinary rules the
 nominated Admin checks the order and uses their own Access login.
 
 ~~~sh
 cloudflared access curl "$site/p/coordinator-import-status" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
 ~~~
+
+For unattended inspection the installation owner can instead nominate a
+dedicated Access service with no other grants. Use a reviewed coordinator
+that supports [service inspection](import-inspection.ts). An older installation
+needs its own compatibility and rollback checks first. Reserve both CONTROL
+keys exclusively, starting empty. Stage the original unchanged order at
+`<scope>/handover` and the compact JSON below at `<scope>/rules` in the
+shown field order. Substitute the production scope, SHA-256 of the original
+order bytes, service principal, verified Access issuer and application
+audience, and a fresh interval in Unix milliseconds of at most ten minutes.
+
+~~~json
+{"kind":"InspectImport","scope":"example/app/production","order":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","service":"service:inspect.access","issuer":"https://example.cloudflareaccess.com","audience":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","starts":1900000000000,"expires":1900000600000}
+~~~
+
+Use the service's own Access credentials from the secret manager for the
+same empty POST. Keep credentials and assertions out of logs. Only the
+status handler accepts this window. It checks both storage versions and
+the session and window deadlines before returning. Freeze control changes
+through the read since separate storage reads cannot lock both records.
+Arrange automatic cleanup even on error. Remove the route and relay,
+verify and remove only the two owned versions and confirm closure.
+Never mix this window with normal rules or replace a live policy.
 
 A `200` with `{"staged":true}` confirms the exact Import comparison is in the
 coordinator and matches the current verified pilot pointer, R2 version and
@@ -1389,7 +1412,7 @@ The CLI reads no remote configuration or credentials for this operation. The sta
 
 ### Stage the updated coordinator builder
 
-The coordinator profile now needs `handover-records.ts`, `import-custody.ts` and
+The coordinator profile now needs `import-inspection.ts`, `handover-records.ts`, `import-custody.ts` and
 `restore-close.ts` in its fixed source list. A retained builder without those
 entries cannot compile this coordinator. Use the retained pilot profile to
 build the reviewed successor CLI from the same commit first. Verify that CLI

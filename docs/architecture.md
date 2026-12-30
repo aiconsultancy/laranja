@@ -70,6 +70,14 @@ Use one Effect Schema contract for Effect UI, CLI JSON and MCP. Decode identifie
 
 ### One release authority
 
+For an uncertain pilot Import, the installation owner may delegate the
+[staged status check](../engineering/coordinator/README.md#check-an-uncertain-import)
+to one authenticated service for one environment and exact order for up to
+ten minutes. This lets automation reconcile a lost reply without a human
+session. The original operator remains on the order. The temporary window
+grants no command or approval rights. Close it after inspection and retire
+this path with pilot handover.
+
 1. **Prepare.** Record the target, artefacts, policy, verified inputs, compatibility and plan digest. Use [Alchemy.Domain](alchemy-domain.md) for release decisions inside one Durable Object per organisation, project and environment. An infrastructure adapter may use Alchemy to plan and apply resources. It cannot approve them.
 2. **Reserve and authorise.** Journal the operation ID and exact inputs. An identical retry returns the prior outcome. Reject conflicting reuse, stale generation and competing reservations. When approval is required, bind it to a distinct authorised principal and the exact plan. Recheck both grants, evidence and freshness at execution.
 3. **Execute.** Store immutable manifests in R2. Advance the desired pointer conditionally. Bind dispatch to the operation, generation and digest. After interruption, compare the journal, pointer and provider state before repeating an external action. A queue acknowledgement cannot establish success.

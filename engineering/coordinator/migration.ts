@@ -65,6 +65,7 @@ import {
   inventoryDigest,
   matchesImports,
 } from "./import-custody.ts";
+import { inspectionOrder } from "./import-inspection.ts";
 import {
   hasJournal,
   recoveryHoldKey,
@@ -700,7 +701,7 @@ export const importStatus = Effect.fnUntraced(function* (
   const {
     order: { instruction, target },
     recheck,
-  } = yield* checkedOrder(ctx, bindings, request, "operator");
+  } = yield* inspectionOrder(ctx, bindings, request);
   if (instruction._tag !== "Import") return conflict();
   if (!(yield* emptyInspection(request))) return deny(400);
   const { kv } = ctx.storage;

@@ -40,6 +40,8 @@ const Fault = Schema.fromJsonString(
     "switch-during-proof",
     "replace-on-writer",
     "replace-rules",
+    "refresh-import-order",
+    "refresh-import-window",
     "replace-receipt-order",
     "replace-receipt-rules",
     "fail-reopening",
@@ -331,6 +333,16 @@ export class TrustedHost extends Host {
           provider.read(scope).pipe(
             Effect.tap(({ target }) =>
               fault.pipe(
+                Effect.tap(
+                  Effect.fnUntraced(function* (name) {
+                    if (name === "refresh-import-window") yield* replaceRules;
+                    if (name !== "refresh-import-order") return;
+                    const text = yield* read(orderKey);
+                    if (text !== undefined)
+                      yield* Effect.promise(() => CONTROL.put(orderKey, text));
+                    yield* Effect.promise(() => CONTROL.delete(faultKey));
+                  }),
+                ),
                 Effect.map((name) => {
                   checks = 0;
                   disturb(name, target);

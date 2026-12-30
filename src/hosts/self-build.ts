@@ -68,6 +68,7 @@ const coordinatorSources = [
   "host.ts",
   "identity.ts",
   "import-custody.ts",
+  "import-inspection.ts",
   "journal.ts",
   "migration.ts",
   "permissions.ts",
