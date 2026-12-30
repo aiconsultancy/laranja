@@ -1350,3 +1350,15 @@ In this rehearsal, invoke `projectCommand(["pipeline", "get", "--json"], {pipeli
 Supply a synchronous local sink with `Effect.provideService(Console.Console, sink)` as in the [client test](pipeline-clients.test.ts). A delayed log transport would need its own permission check before delivery.
 
 The CLI reads no remote configuration or credentials for this operation. The standalone CLI refuses before using a configured gateway. Both local clients return the redacted JSON history, including a failed result when verified. The private adapter rechecks the signed assertion locally. It never requests a caller-supplied URL. The gateway rechecks the signed session and any selected grants after encoding and request cleanup, before handing off a Pipeline reply or MCP tool list. Tool discovery requires general history access and may still lead to refusal for a particular attempt. An unavailable tool returns a protocol denial. After selection both transports return an empty 403 for missing proof, store faults and lost permissions. Verify the selected service, signed session, history grants and journal with the operator before retrying. No client can start a job or infer deployment health from this read.
+
+### Stage the updated coordinator builder
+
+The coordinator profile now needs `handover-records.ts`, `import-custody.ts` and
+`restore-close.ts` in its fixed source list. A retained builder without those
+entries cannot compile this coordinator. Use the retained pilot profile to
+build the reviewed successor CLI from the same commit first. Verify that CLI
+independently before using it outside the checkout for the coordinator build.
+Retain the original CLI and both original archives for their own revision.
+Do not swap builders within a build or reuse an earlier coordinator fingerprint.
+Stop if either pair cannot be verified. Building the pair does not satisfy the
+frozen installation preflight or permit a writer change.
