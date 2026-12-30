@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Scheduler, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import {
@@ -640,6 +640,43 @@ test.each([url, url + "/view"])(
         ),
       ).pipe(Effect.provideService(Clock.Clock, clock));
       expect(samples).toBe(1);
+      expect(opened).toBe(false);
+      expect(error.phase).toBe("grant");
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each([url, url + "/view"])(
+  "withdrawal between selection and opening the reader denies %s",
+  (address) =>
+    Effect.gen(function* () {
+      const { db, reader, host } = yield* fixture;
+      let armed = false;
+      let withdrawn = false;
+      let opened = false;
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (!armed || withdrawn || opened) return false;
+        withdrawn = true;
+        return true;
+      };
+      const error = yield* Effect.flip(
+        readPipeline(
+          db,
+          {
+            ...host,
+            canDiscloseHistory: (who, destination) => {
+              armed = true;
+              return !withdrawn && host.canDiscloseHistory(who, destination);
+            },
+            reader: (who) => {
+              opened = true;
+              return host.reader(who);
+            },
+          },
+          request(reader, address),
+        ),
+      ).pipe(Effect.provideService(Scheduler.Scheduler, scheduler));
+      expect(withdrawn).toBe(true);
       expect(opened).toBe(false);
       expect(error.phase).toBe("grant");
     }).pipe(Effect.scoped, Effect.runPromise),

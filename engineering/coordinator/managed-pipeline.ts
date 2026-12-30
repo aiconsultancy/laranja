@@ -232,6 +232,7 @@ const readAttempt = Effect.fn("pipeline.read")(
     let attemptAllowed = () => true;
     let timeoutAllowed = () => true;
     const outcome = yield* Effect.suspend(() => {
+      if (!current()) return Effect.fail(denied());
       const reader = host.reader(actor.principal);
       return attempt(
         db,

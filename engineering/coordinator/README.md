@@ -875,7 +875,8 @@ Use an isolated local browser profile with service workers disabled and only the
 ### Compare Pipeline in the CLI and MCP
 
 Run `bun test ./pipeline-clients.test.ts ./pipeline-binding.test.ts ./pipeline-client-clock.test.ts ./pipeline-delivery.test.ts ./pipeline-admission.test.ts ./managed-pipeline.test.ts` for the local signed client rehearsal. The operator supplies `pipelineReader(db, host)` as the third argument to `gateway` for MCP and `gatewayHandler` for the CLI in the same process, with the same tracked verifier, origin, private journal and policy as the HTML view. Use a plain object with its own methods for the host and `pipelineAccess(load)` for both verifications.
-Tracked local handlers recheck the session on entry and suppress automatic scheduler yields during dispatch. Explicit yields, I/O and interruption remain available. Keep synchronous work bounded. Untracked handlers use the normal scheduler.
+
+Tracked local handlers recheck the session on entry and suppress automatic scheduler yields during the entire handler, including work resumed after I/O. Explicit yields, I/O and interruption remain available. Keep synchronous work bounded. Untracked handlers use the normal scheduler.
 
 
 - Supply a trusted local key transport that observes cancellation through body consumption. Return a key set of at most 64 KiB with status 200. The verifier cancels error and oversized bodies and waits for cleanup. Complete teardown before the fetch or body promise settles. Detached work cannot be joined. Every verification on this local gateway loads keys independently and waits for the lookup to settle on disconnect or timeout. Budget for repeated key reads on other operations too, including event resumption.
