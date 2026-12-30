@@ -54,6 +54,7 @@ export function guardRecovery<E>(
     !window ||
     typeof window.active !== "function" ||
     typeof window.close !== "function" ||
+    typeof window.observeAbort !== "function" ||
     typeof window.timeout !== "function"
   )
     return Effect.fail(unavailable());
@@ -61,21 +62,30 @@ export function guardRecovery<E>(
   const { close } = window;
   // Abort must interrupt stalled authorization and input as well as a
   // namespace read. Join the interrupted work before returning a refusal.
-  return Effect.raceFirst(
-    recoveryDisconnect(signal, close),
-    Effect.suspend((): Effect.Effect<Response, E | Response> =>
-      !signal.aborted && window.active() ? work : Effect.fail(unavailable()),
-    ).pipe(
-      Effect.flatMap((response) =>
-        response.status === 200 || response.status === 202
-          ? Effect.succeed(response)
-          : Effect.fail(response),
+  return Effect.acquireUseRelease(
+    Effect.sync(() => window.observeAbort(signal)),
+    () =>
+      Effect.raceFirst(
+        // A listener installed by the caller can stop propagation on the
+        // source, but cannot suppress the private dependent signal.
+        recoveryDisconnect(AbortSignal.any([signal]), close),
+        Effect.suspend((): Effect.Effect<Response, E | Response> =>
+          !signal.aborted && window.active()
+            ? work
+            : Effect.fail(unavailable()),
+        ).pipe(
+          Effect.flatMap((response) =>
+            response.status === 200 || response.status === 202
+              ? Effect.succeed(response)
+              : Effect.fail(response),
+          ),
+          // The deadline or disconnect can interrupt a masked signing-key
+          // lookup. Cancel any untouched input in parallel with that join.
+          operatorGuard(close, Effect.never, releaseRecoveryInput(request)),
+          window.timeout(close),
+        ),
       ),
-      // The deadline or disconnect can interrupt a masked signing-key
-      // lookup. Cancel any untouched input in parallel with that join.
-      operatorGuard(close, Effect.never, releaseRecoveryInput(request)),
-      window.timeout(close),
-    ),
+    (detach) => Effect.sync(detach),
   ).pipe(
     Effect.flatMap((response) =>
       !signal.aborted && window.active()

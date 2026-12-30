@@ -11,9 +11,25 @@ import { environmentSite } from "./environment-client-fixture.ts";
 import { heldWindow } from "./held-gateway-fixture.ts";
 import { owner, signingKeys } from "./site-fixture.ts";
 
+test("a second admission retains observation of a shared signal", () => {
+  const caller = new AbortController();
+  return Effect.gen(function* () {
+    const window = heldWindow(yield* Clock.Clock);
+    const first = window.observeAbort(caller.signal);
+    const second = window.observeAbort(caller.signal);
+    first();
+    expect(window.active()).toBe(true);
+    caller.abort();
+    expect(window.active()).toBe(false);
+    second();
+    expect(window.active()).toBe(false);
+  }).pipe(Effect.runPromise);
+});
+
 test.each([
   "abort",
   "synchronous abort",
+  "suppressed abort",
   "interrupt",
   "deadline",
   "shared lookup",
@@ -71,6 +87,16 @@ test.each([
           { highWaterMark: 0 },
         ),
       });
+      let sibling = false;
+      if (fault === "suppressed abort")
+        incoming.signal.addEventListener(
+          "abort",
+          (event) => {
+            event.stopImmediatePropagation();
+            sibling = window.active();
+          },
+          { once: true },
+        );
       const pending = yield* run(incoming, bindings).pipe(
         Effect.ensuring(waiting.open),
         Effect.forkChild,
@@ -84,7 +110,8 @@ test.each([
             ).pipe(Effect.forkChild)
           : undefined;
       if (ordinary) yield* TestClock.adjust("0 millis");
-      if (fault === "abort" || ordinary) caller.abort();
+      if (fault === "abort" || fault === "suppressed abort" || ordinary)
+        caller.abort();
       if (fault === "interrupt")
         yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
       const immediate = !window.active();
@@ -102,6 +129,7 @@ test.each([
       if (!ordinary) releaseKeys();
       else finish.resolve();
       const result = yield* Fiber.await(pending);
+      expect(sibling).toBe(false);
       if (caller.signal.aborted) expect(immediate).toBe(true);
       expect(early).toBe(1);
       expect(closed).toBe(true);

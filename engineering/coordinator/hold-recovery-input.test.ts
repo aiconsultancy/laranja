@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
 
-import { Cause, Clock, Effect, Fiber, Latch } from "effect";
+import { Cause, Clock, Effect, Fiber, Latch, Scheduler } from "effect";
 import { Response as WorkerdResponse } from "miniflare";
 
 import { recoveryReader } from "../../src/hosts/environment-contract.ts";
@@ -128,6 +128,8 @@ test.each([
   "already aborted",
   "lookup abort",
   "guarded lookup abort",
+  "suppressed lookup abort",
+  "guarded suppressed lookup abort",
   "lookup settles first",
   "lookup interrupt",
   "closed",
@@ -147,6 +149,7 @@ test.each([
     "lookup failure",
     "already aborted",
     "lookup abort",
+    "suppressed lookup abort",
   ].includes(fault);
   return Effect.gen(function* () {
     const clock = yield* Clock.Clock;
@@ -188,6 +191,18 @@ test.each([
         ),
       },
     );
+    let observed = false;
+    let sibling = false;
+    if (fault.includes("suppressed"))
+      input.signal.addEventListener(
+        "abort",
+        (event) => {
+          event.stopImmediatePropagation();
+          observed = true;
+          sibling = guarded && window.active();
+        },
+        { once: true },
+      );
     const current = () => {
       if (changed && fault === "current throws")
         throw new Error("private diagnostic");
@@ -243,6 +258,8 @@ test.each([
     lookup.resolve();
     finish.resolve();
     const result = yield* Fiber.await(pending);
+    expect(observed).toBe(fault.includes("suppressed"));
+    expect(sibling).toBe(false);
     expect(seen._tag).toBe("Some");
     expect(joined).toBe(true);
     if (guarded) expect(closed).toBe(true);
@@ -354,28 +371,20 @@ test.each(["classification", "before dispatch", "after headers"])(
       let eligible = false;
       let delivered: Response | undefined;
       let cancelled = false;
+      let observed = 0;
       const probe = () => {
         if (caller.signal.aborted) return;
-        eligible = window.active();
+        eligible = window.active() && observed === 1;
         caller.abort();
         if (window.active()) delivered = queued;
       };
-      // At a phase change, try delivery immediately after detachment. With
-      // continuous coverage the next admission check exercises the same edge.
+      // Attempt delivery at each transition while the signed reader
+      // changes its own subscriptions.
       const boundary = () => {
         if (phase === "before dispatch" && input.bodyUsed && !sent) probe();
         if (phase === "after headers" && sent) probe();
       };
       const before = getEventListeners(input.signal, "abort");
-      let removals = 0;
-      const remove = input.signal.removeEventListener.bind(input.signal);
-      Object.defineProperty(input.signal, "removeEventListener", {
-        value: (...args: Parameters<AbortSignal["removeEventListener"]>) => {
-          removals++;
-          remove(...args);
-          boundary();
-        },
-      });
       if (phase === "classification")
         Object.defineProperty(input, "url", {
           get() {
@@ -396,6 +405,14 @@ test.each(["classification", "before dispatch", "after headers"])(
       );
       const pending = yield* signed(scope, input, {
         ...window,
+        observeAbort(source) {
+          const release = window.observeAbort(source);
+          observed++;
+          return () => {
+            observed--;
+            release();
+          };
+        },
         current() {
           boundary();
           return true;
@@ -412,7 +429,7 @@ test.each(["classification", "before dispatch", "after headers"])(
       const result = yield* Fiber.join(pending);
       expect(eligible).toBe(true);
       expect(delivered).toBeUndefined();
-      expect(removals).toBe(1);
+      expect(observed).toBe(0);
       expect(getEventListeners(input.signal, "abort")).toEqual(before);
       expect(window.active()).toBe(false);
       expect(sent).toBe(phase === "after headers");
@@ -465,72 +482,199 @@ test("a private authority failure after dispatch cannot imply a local input refu
     expect(result.cause).toBe("Recovery transport unavailable");
   }).pipe(Effect.runPromise));
 
-test("interrupting a masked signed header wait revokes siblings and joins late body cleanup", () => {
-  const headers = Promise.withResolvers<WorkerdResponse>();
-  const finish = Promise.withResolvers<void>();
-  return Effect.gen(function* () {
-    const window = heldWindow(yield* Clock.Clock);
-    const waiting = yield* Latch.make();
-    const cancelling = yield* Latch.make();
-    const stopped = yield* Latch.make();
-    const input = new Request(url, { method: "POST", body: "{}" });
-    const before = getEventListeners(input.signal, "abort");
-    let aborted = false;
-    let cancelled = false;
-    const signed = coordinatorRequest(
-      Effect.succeed((_scope, _url, init) => {
-        init.signal.addEventListener(
-          "abort",
-          () => {
-            aborted = !window.active();
-            stopped.openUnsafe();
-          },
-          { once: true },
+test.each(["interrupt", "standalone abort", "guarded abort"])(
+  "a masked header wait signals the transport and joins late cleanup (%s)",
+  (mode) => {
+    const caller = new AbortController();
+    const standalone = mode === "standalone abort";
+    const headers = Promise.withResolvers<WorkerdResponse>();
+    const finish = Promise.withResolvers<void>();
+    return Effect.gen(function* () {
+      const window = heldWindow(yield* Clock.Clock);
+      const waiting = yield* Latch.make();
+      const cancelling = yield* Latch.make();
+      const stopped = yield* Latch.make();
+      const input = new Request(url, {
+        method: "POST",
+        body: "{}",
+        signal: caller.signal,
+      });
+      if (mode !== "interrupt")
+        input.signal.addEventListener("abort", (event) =>
+          event.stopImmediatePropagation(),
         );
-        waiting.openUnsafe();
-        return headers.promise;
-      }),
-    );
-    const pending = yield* signed(scope, input, {
-      ...window,
-      current: () => true,
+      const before = getEventListeners(input.signal, "abort");
+      let aborted = false;
+      let cancelled = false;
+      const signed = coordinatorRequest(
+        Effect.succeed((_scope, _url, init) => {
+          init.signal.addEventListener(
+            "abort",
+            () => {
+              aborted = standalone || !window.active();
+              stopped.openUnsafe();
+            },
+            { once: true },
+          );
+          waiting.openUnsafe();
+          return headers.promise;
+        }),
+      );
+      const pending = yield* signed(
+        scope,
+        input,
+        standalone
+          ? undefined
+          : {
+              ...window,
+              current: () => true,
+            },
+      ).pipe(
+        Effect.uninterruptible,
+        Effect.ensuring(waiting.open),
+        Effect.forkChild,
+      );
+      yield* waiting.await;
+      const during = getEventListeners(input.signal, "abort").length;
+      if (mode === "interrupt")
+        yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
+      else caller.abort();
+      yield* stopped.await.pipe(Effect.timeoutOption("1 second"));
+      const revoked = aborted && (standalone || !window.active());
+      const reply = unreadReply(() => {
+        cancelled = standalone || !window.active();
+        cancelling.openUnsafe();
+        return finish.promise;
+      });
+      headers.resolve(reply);
+      const seen = yield* cancelling.await.pipe(
+        Effect.timeoutOption("1 second"),
+      );
+      const joined = pending.pollUnsafe() === undefined;
+      finish.resolve();
+      const outcome = yield* Fiber.await(pending);
+      expect(revoked).toBe(true);
+      expect(during).toBe(before.length);
+      expect(getEventListeners(input.signal, "abort")).toEqual(before);
+      expect(input.signal.aborted).toBe(mode !== "interrupt");
+      expect(seen._tag).toBe("Some");
+      expect(cancelled).toBe(true);
+      expect(joined).toBe(true);
+      if (mode === "interrupt")
+        expect(
+          outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
+        ).toBe(true);
+      else expect(outcome._tag === "Success" && outcome.value.status).toBe(503);
     }).pipe(
-      Effect.uninterruptible,
-      Effect.ensuring(waiting.open),
-      Effect.forkChild,
+      Effect.ensuring(
+        Effect.sync(() => {
+          finish.resolve();
+          headers.resolve(new WorkerdResponse(null, { status: 503 }));
+        }),
+      ),
+      Effect.runPromise,
     );
-    yield* waiting.await;
-    const during = getEventListeners(input.signal, "abort").length;
-    yield* Fiber.interrupt(pending).pipe(Effect.forkChild);
-    yield* stopped.await.pipe(Effect.timeoutOption("1 second"));
-    const revoked = aborted && !window.active();
-    const reply = unreadReply(() => {
-      cancelled = !window.active();
-      cancelling.openUnsafe();
-      return finish.promise;
-    });
-    headers.resolve(reply);
-    const seen = yield* cancelling.await.pipe(Effect.timeoutOption("1 second"));
-    const joined = pending.pollUnsafe() === undefined;
-    finish.resolve();
-    const outcome = yield* Fiber.await(pending);
-    expect(revoked).toBe(true);
-    expect(during).toBe(before.length + 1);
-    expect(getEventListeners(input.signal, "abort")).toEqual(before);
-    expect(input.signal.aborted).toBe(false);
-    expect(seen._tag).toBe("Some");
-    expect(cancelled).toBe(true);
-    expect(joined).toBe(true);
-    expect(
-      outcome._tag === "Failure" && Cause.hasInterruptsOnly(outcome.cause),
-    ).toBe(true);
-  }).pipe(
-    Effect.ensuring(
-      Effect.sync(() => {
-        finish.resolve();
-        headers.resolve(new WorkerdResponse(null, { status: 503 }));
-      }),
-    ),
-    Effect.runPromise,
-  );
-});
+  },
+);
+
+test.each([
+  "control",
+  "standalone abort",
+  "guarded abort",
+  "abort on recheck",
+  "rebound during detach",
+  "rebound",
+  "expired",
+])(
+  "final status delivery samples live admission after the reader joins (%s)",
+  (mode) => {
+    const caller = new AbortController();
+    return Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      let paused = 0n;
+      const window = heldWindow({
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+        monotonicTimeNanosUnsafe: () =>
+          clock.monotonicTimeNanosUnsafe() + paused,
+      });
+      const standalone = mode === "standalone abort";
+      const input = new Request(url, {
+        method: "POST",
+        body: "{}",
+        signal: caller.signal,
+      });
+      let sent = false;
+      let joined = false;
+      let delivered = false;
+      let bound = true;
+      let detached = false;
+      let sibling = false;
+      input.signal.addEventListener(
+        "abort",
+        (event) => {
+          event.stopImmediatePropagation();
+          sibling = !standalone && window.active();
+        },
+        { once: true },
+      );
+      const signed = coordinatorRequest(
+        Effect.succeed(() => {
+          sent = true;
+          return Promise.resolve(
+            new WorkerdResponse("{}", {
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+              },
+            }),
+          );
+        }),
+      );
+      const adapter = yield* Effect.fiber;
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = (running) => {
+        // The signed reader runs in operatorGuard's child. Resume the
+        // adapter with a stale reply after that child has returned.
+        if (running !== adapter || !sent || joined || delivered) return false;
+        joined = true;
+        if (mode.endsWith("abort")) caller.abort();
+        if (mode === "rebound") bound = false;
+        if (mode === "expired") paused = 31_000_000_000n;
+        return true;
+      };
+      const reply = yield* signed(
+        scope,
+        input,
+        standalone
+          ? undefined
+          : {
+              ...window,
+              observeAbort: (source) => {
+                const release = window.observeAbort(source);
+                return () => {
+                  release();
+                  detached = true;
+                  if (mode === "rebound during detach") bound = false;
+                };
+              },
+              current: () => {
+                if (detached && mode === "abort on recheck") caller.abort();
+                return bound;
+              },
+            },
+      ).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            delivered = true;
+          }),
+        ),
+        Effect.provideService(Scheduler.Scheduler, scheduler),
+      );
+      expect(joined).toBe(true);
+      expect(sibling).toBe(false);
+      expect(reply.status).toBe(mode === "control" ? 200 : 503);
+      if (mode !== "control") expect(reply.body).toBeNull();
+      if (!standalone) expect(window.active()).toBe(mode === "control");
+    }).pipe(Effect.runPromise);
+  },
+);

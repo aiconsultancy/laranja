@@ -103,15 +103,49 @@ export function recoveryWindow(
   const inWindow = eligibility(sample, pending);
   let closed = !last;
   let notificationFailed = false;
+  // An earlier abort listener can attempt sibling delivery before the
+  // protected listener runs. Observe the source state on every admission.
+  const signals = new Set<{ source: AbortSignal }>();
+  const open = () => {
+    if (closed) return false;
+    for (const { source } of signals)
+      if (source.aborted) {
+        closed = true;
+        return false;
+      }
+    return true;
+  };
   // One failed eligibility sample permanently stops every reader sharing
   // this assertion, including when a single caller observes its expiry.
   const active = (
     eligible: (now: typeof Timestamp.Type) => boolean = () => true,
   ) =>
-    !closed &&
+    open() &&
     inWindow((now) => valid(now) && now <= last && eligible(now)) &&
-    !closed;
+    open();
+  const observeAbort = (source: AbortSignal) => {
+    // Multiple requests can share a signal and finish independently.
+    const entry = { source };
+    signals.add(entry);
+    return () => {
+      if (signals.delete(entry) && source.aborted) closed = true;
+    };
+  };
   return Object.freeze({
+    observeAbort,
+    // At delivery the long-lived subscriptions have been released. An
+    // authority callback can still trigger a disconnect synchronously.
+    atDelivery(source: AbortSignal, check: () => boolean) {
+      const release = observeAbort(source);
+      let eligible = false;
+      try {
+        eligible = check();
+        return eligible;
+      } finally {
+        if (!eligible) closed = true;
+        release();
+      }
+    },
     timeout: (refuse: () => void) =>
       operatorTimeout(sample, refuse, pending, active),
     active,

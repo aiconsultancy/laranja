@@ -50,7 +50,10 @@ interface OperatorRelay {
   readonly orderDigest: string;
 }
 
-type Admission = Pick<RecoveryWindow, "close" | "active"> & {
+type Admission = Pick<
+  RecoveryWindow,
+  "close" | "active" | "observeAbort" | "atDelivery"
+> & {
   readonly current: () => boolean;
 };
 
@@ -75,9 +78,9 @@ export interface CoordinatorRuntime {
     Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
     CoordinatorRuntimeError
   >;
-  // A signed reader owns the request signal and must close its window and
-  // abort the signal on interruption. Mask interruption while joining this
-  // fetch, as bindClients does, so late headers still reach recoveryResponse.
+  // The signed adapter owns interruption masking and late reply cleanup.
+  // The host must signal disconnect, supply bounded transports, and check
+  // live authority again synchronously when delivering a private reply.
   readonly request: (
     scope: typeof Scope.Type,
     request: Request,
@@ -170,22 +173,31 @@ const recoveryInput = Effect.fnUntraced(function* (
   ).pipe(Effect.interruptible);
 });
 
-// Keep one listener on the caller for the entire signed request. The
-// phase-specific readers can replace their listeners on the private signal
-// without opening a delivery gap for a sibling using the same window.
-function watchStatus(request: Request, close: () => void) {
+// A prior listener can stop propagation on the caller signal. Observe a
+// private dependent signal across the entire signed request, including the
+// intervals when a reader or the transport changes its own subscriptions.
+function watchStatus(request: Request, window?: Admission) {
   const source = request.signal;
   const local = new AbortController();
-  const revoke = () => {
-    close();
-    local.abort();
-  };
-  source.addEventListener("abort", revoke, { once: true });
-  if (source.aborted) revoke();
+  const signal = AbortSignal.any([source, local.signal]);
+  const close = () => window?.close();
+  const release = window?.observeAbort(source);
+  signal.addEventListener("abort", close, { once: true });
+  if (source.aborted || signal.aborted) close();
+  const active = () => !source.aborted && !signal.aborted;
   return {
-    signal: local.signal,
-    revoke,
-    detach: () => source.removeEventListener("abort", revoke),
+    signal,
+    active,
+    admitted: (check: () => boolean) =>
+      (!window || window.atDelivery(source, check)) && active(),
+    revoke: () => {
+      close();
+      local.abort();
+    },
+    detach: () => {
+      signal.removeEventListener("abort", close);
+      release?.();
+    },
   };
 }
 
@@ -198,13 +210,13 @@ const statusRequest = Effect.fnUntraced(function* (
   request: Request,
   target: { readonly window: Admission } | { readonly url: string },
 ) {
-  const guard =
-    "window" in target
-      ? {
-          close: target.window.close,
-          active: () => target.window.current() && target.window.active(),
-        }
-      : standalone;
+  const window = "window" in target ? target.window : undefined;
+  const guard = window
+    ? {
+        close: window.close,
+        active: () => window.current() && window.active(),
+      }
+    : standalone;
   let dispatched = false;
   const refusal = () => (dispatched ? deniedTransport() : deniedInput());
   const abandon = () => {
@@ -213,6 +225,7 @@ const statusRequest = Effect.fnUntraced(function* (
   };
   const send = Effect.fnUntraced(function* ({
     signal,
+    active,
   }: ReturnType<typeof watchStatus>) {
     const url = "url" in target ? target.url : request.url;
     if ("window" in target && !statusPath(url)) return yield* deniedInput();
@@ -224,7 +237,10 @@ const statusRequest = Effect.fnUntraced(function* (
     );
     const response = yield* attempt("request", (interrupted) => {
       const abort = AbortSignal.any([signal, interrupted]);
-      if (!guard.active() || abort.aborted) throw deniedInput();
+      if (!guard.active() || !active() || abort.aborted) {
+        guard.close();
+        throw deniedInput();
+      }
       dispatched = true;
       return dispatch(scope, url, {
         method,
@@ -238,7 +254,7 @@ const statusRequest = Effect.fnUntraced(function* (
   });
   return yield* Effect.acquireUseRelease(
     Effect.try({
-      try: () => watchStatus(request, guard.close),
+      try: () => watchStatus(request, window),
       catch: deniedInput,
     }).pipe(Effect.onError(abandon)),
     // Signal the transport on fiber interruption, but retain late headers
@@ -248,12 +264,24 @@ const statusRequest = Effect.fnUntraced(function* (
         Effect.uninterruptible,
         operatorGuard(watch.revoke),
         Effect.interruptible,
+        Effect.map((response) => ({ response, admitted: watch.admitted })),
       ),
     ({ detach }, exit) =>
       (exit._tag === "Failure" ? abandon() : Effect.void).pipe(
         Effect.ensuring(Effect.sync(detach)),
       ),
-  ).pipe(Effect.catchDefect(() => Effect.fail(refusal())));
+  ).pipe(
+    // Admission may expire as the reader joins and its subscriptions detach.
+    Effect.map(({ response, admitted }) => {
+      if (response.status !== 200 || admitted(guard.active)) return response;
+      guard.close();
+      return error(503);
+    }),
+    Effect.catchDefect(() => {
+      guard.close();
+      return Effect.fail(refusal());
+    }),
+  );
 });
 
 export const coordinatorRequest = (

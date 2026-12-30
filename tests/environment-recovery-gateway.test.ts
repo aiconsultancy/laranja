@@ -866,17 +866,31 @@ test.each(["authorization", "input"])(
 
 test.each([true, false])(
   "the recovery gateway removes its abort watcher after completion (success %s)",
-  (success) =>
-    Effect.gen(function* () {
+  (success) => {
+    const caller = new AbortController();
+    return Effect.gen(function* () {
       const { bindings } = environmentSite();
       const window = heldWindow(yield* Clock.Clock);
-      Object.assign(bindings, { [recoveryReader]: window });
+      let observed = 0;
+      Object.assign(bindings, {
+        [recoveryReader]: {
+          ...window,
+          observeAbort(source: AbortSignal) {
+            const release = window.observeAbort(source);
+            observed++;
+            return () => {
+              observed--;
+              release();
+            };
+          },
+        },
+      });
       let during = 0;
       if (success)
         bindings.ENVIRONMENTS = {
           getByName: () => ({
             fetch: () => {
-              during = getEventListeners(input.signal, "abort").length;
+              during = observed;
               return Promise.resolve(
                 Response.json(heldGateway, {
                   headers: { "Cache-Control": "no-store" },
@@ -885,13 +899,18 @@ test.each([true, false])(
             },
           }),
         };
-      const input = request(encode(get));
+      const input = new Request(request(encode(get)), {
+        signal: caller.signal,
+      });
       const before = getEventListeners(input.signal, "abort");
       yield* handle(input, bindings);
+      caller.abort();
+      expect(observed).toBe(0);
       expect(window.active()).toBe(success);
-      if (success) expect(during).toBeGreaterThan(before.length);
+      if (success) expect(during).toBe(1);
       expect(getEventListeners(input.signal, "abort")).toEqual(before);
-    }).pipe(Effect.runPromise),
+    }).pipe(Effect.runPromise);
+  },
 );
 
 test("bounded reads do not invoke chunk accessors or prototype traps", () => {
