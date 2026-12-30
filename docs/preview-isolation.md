@@ -63,3 +63,37 @@ This test covers UPDATE statements in its own fixture. Only the store associatio
 The result identifies the run and audit completion time only. The caller verifies freshness, authentication, physical isolation, complete monitoring and audit coverage. The original `preview-isolation.test.ts` rehearsal uses two in-memory maps of synthetic digests. It cannot establish these facts. Authorised seed reads cover one resource and the current URL pair for each candidate. The anonymous check covers both registered URL histories. Record which assessment ran alongside its result. The sibling comparison covers denials at the two registered APIs only. Successful writes by B to its own API, denial at other backends, authenticated access controls on alternate and older URLs, direct database and namespace isolation, revocation and provider cleanup need separate evidence.
 
 After a refusal or interruption, stop the trial. A failure at any stage, including malformed evidence, can hide a write to the wrong store. Immediately contain each potentially affected private API and every Preview, Deployment and alternate URL. If the affected bindings are unclear, contain both candidates until reconciliation. Apply the [revocation recovery steps](cloud-preview.md#recover-and-verify) to each affected candidate and verify denial with an independent healthy control. Reconcile outstanding effects. Before retrying or starting the separate revocation rehearsal, drain writes, independently restore and verify both seeds or use fresh stores, and register a new run. Never use this result as an access or lifecycle decision.
+
+## Compare denials at a disposable API
+
+Run `bun test tests/preview-disposable.test.ts` for a synthetic self-test.
+For the [offline assessment](../src/hosts/preview-disposable.ts), supply
+`assessDisposableDenials` with the original registration, an independently
+pinned disposable destination and the authenticated observations. This adds
+a separate trial to the complete sibling denial rehearsal. It makes no
+requests and issues no tokens.
+
+Use only an isolated non-production API with the production access policy
+and synthetic data. Independently confirm that it has no production or
+Staging credentials, bindings, routes or cookies. Authenticate its policy,
+origin, audience, backend, store and separate service control. Check every
+alias against both complete URL inventories, including older sibling aliases
+outside the registration. Refuse ambiguous ownership. Never give either
+preview a route to this API. Use a separate trusted observer for the trial.
+
+1. Audit the third store for exactly the same interval as the preview stores.
+   Use the separate control to PUT the registered bytes once. Verify the one
+   resulting change independently and exclude every other effect, including
+   transient and delayed writes. Read back that digest continuously with
+   the same control and registered GET. Require HTTP 200 without redirects.
+2. While all three controls are healthy, compare eight independent API
+   responses to the registered GET and PUT. Use each preview identity from
+   both its current Preview and Deployment URLs. Verify each token as in
+   the sibling comparison, with the disposable API’s audience. Authenticate
+   a 403 for the exact subject at that API. Reject a redirect, disclosure,
+   store access or mutation. Verify every decision against independent logs.
+3. Complete the sibling rehearsal and assess within 60 seconds of audit
+   start. The report is advisory. It cannot verify the policy copy,
+   credentials, log completeness or physical isolation. Withhold evidence
+   on any uncertainty. Contain affected candidates and the disposable API,
+   reconcile effects and retire the trial resources independently.
