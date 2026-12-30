@@ -12,6 +12,7 @@ import {
   drill,
   execution,
   pause,
+  publish,
   restore,
 } from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
@@ -45,7 +46,7 @@ const admit = (approval: Approval, approvedAt: number, expires: number) => {
 test(
   "a signed receipt needs a feasible sequence of approval windows, with independent support for each reopening stamp",
   () =>
-    drill((site) =>
+    drill((site, host) =>
       Effect.gen(function* () {
         const imported = yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
@@ -54,6 +55,7 @@ test(
           writer: "coordinator",
           pointer: site.first,
         });
+        const fence = (yield* site.readRelease).version;
         const pin = yield* site.run(restore, {
           epoch: 4,
           writer: "pilot",
@@ -81,6 +83,7 @@ test(
           ...admit(stopped, 30, 40),
           ...admit(opened, 50, 60),
           ...admit(closed, 70, 80),
+          "handover:restore-order": pin,
           [confirm]: at(closed, 70, 80),
         };
         const read = Effect.fnUntraced(function* (
@@ -94,6 +97,10 @@ test(
           expect(yield* site.snapshot).toEqual(saved);
           return response;
         });
+        // The synthetic times contradict the original R2 stamp. Only after
+        // a later pilot release can we inspect these historical windows.
+        yield* read({}, 409);
+        yield* publish(site, host);
         const replaced = (decision: Approval) => ({
           ...decision,
           authority: {
@@ -110,7 +117,7 @@ test(
             [confirm]: undefined,
             [other]: at(replaced(alternate), 70, 80),
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [
                 at(closed, 70, 80),
                 at(replaced(alternate), 70, 80),
@@ -148,7 +155,7 @@ test(
             [other]: at(alternate, 92, 99),
             [original]: at(closed, 84, 95),
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [
                 at(alternate, 62, 90),
                 at(closed, 84, 95),
@@ -176,7 +183,7 @@ test(
             [confirm]: undefined,
             [other]: at(alternate, 90, 99),
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [at(alternate, 62, 99), at(alternate, 68, 99)],
             },
           },
@@ -195,7 +202,7 @@ test(
             [other]: at(alternate, 81, 90),
             [confirm]: undefined,
             [attempts]: {
-              fence: "v",
+              fence,
               approvals: [at(alternate, 81, 90), at(closed, 70, 80)],
             },
           },
@@ -212,7 +219,7 @@ test(
             { [confirm]: displaced },
             {
               [confirm]: undefined,
-              [attempts]: { fence: "v", approvals: [displaced] },
+              [attempts]: { fence, approvals: [displaced] },
             },
           ]) {
             const response = yield* read(

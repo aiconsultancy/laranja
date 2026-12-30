@@ -76,9 +76,17 @@ const readManifest = Effect.fnUntraced(function* (
 const readPointer = Effect.fnUntraced(function* (
   bucket: DesiredBucket,
   key: string,
+  maxBytes?: number,
 ) {
   const object = yield* attempt("read-pointer", () => bucket.get(key));
   if (!object) return null;
+  if (
+    maxBytes !== undefined &&
+    (!Number.isSafeInteger(object.size) ||
+      object.size <= 0 ||
+      object.size > maxBytes)
+  )
+    return { etag: object.etag, target: null };
   const body = yield* attempt("read-pointer", () => object.text());
   return { etag: object.etag, target: Option.getOrNull(decode(body)) };
 });
@@ -100,20 +108,80 @@ function encodeBytes(target: typeof Target.Type) {
 }
 
 export const matchesDesired = Effect.fn("coordinator.matchesDesired")(
-  function* (bucket: DesiredBucket, target: typeof Target.Type) {
-    const current = yield* readPointer(bucket, pointerKey(target.scope));
+  function* (
+    bucket: DesiredBucket,
+    target: typeof Target.Type,
+    maxPointerBytes?: number,
+  ) {
+    const current = yield* readPointer(
+      bucket,
+      pointerKey(target.scope),
+      maxPointerBytes,
+    );
     if (!matches(target, current?.target)) return false;
-    const bytes = yield* encodeBytes(target);
-    return (yield* readManifest(bucket, manifestKey(target), bytes)) === true;
+    return yield* matchesManifest(bucket, target);
   },
 );
+
+export const matchesManifest = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  target: typeof Target.Type,
+) {
+  const bytes = yield* encodeBytes(target);
+  return (yield* readManifest(bucket, manifestKey(target), bytes)) === true;
+});
+
+const manifestAvailable = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  target: typeof Target.Type,
+) {
+  const bytes = yield* encodeBytes(target);
+  return (yield* readManifest(bucket, manifestKey(target), bytes)) !== false;
+});
+
+// A new execution must still be able to advance from the applied generation.
+// Unlike a Deliver retry, it cannot explain an already advanced pointer.
+export const canPrepareDelivery = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  base: typeof Target.Type,
+  previous: typeof Target.Type | null,
+) {
+  if (base.generation === Number.MAX_SAFE_INTEGER) return false;
+  if (previous) {
+    if (!(yield* matchesDesired(bucket, previous))) return false;
+  } else if (
+    yield* attempt("read-pointer", () => bucket.get(pointerKey(base.scope)))
+  )
+    return false;
+  return yield* manifestAvailable(
+    bucket,
+    Target.make({
+      ...base,
+      generation: Target.fields.generation.make(base.generation + 1),
+    }),
+  );
+});
+
+// A fresh rollback can resume after writing its immutable manifest, but
+// never replace a different manifest occupying the same generation.
+export const deliveryReady = Effect.fnUntraced(function* (
+  bucket: DesiredBucket,
+  target: typeof Target.Type,
+  predecessor: typeof Target.Type | null,
+) {
+  if (yield* matchesDesired(bucket, target)) return true;
+  if (!predecessor || !(yield* matchesDesired(bucket, predecessor)))
+    return false;
+  return yield* manifestAvailable(bucket, target);
+});
 
 export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   bucket: DesiredBucket,
   previous: typeof Target.Type | null,
   target: typeof Target.Type,
   stopAfterManifest: boolean,
-  beforeWrite: Effect.Effect<void, Response>,
+  beforeManifest: Effect.Effect<void, Response>,
+  beforePointer = beforeManifest,
 ): Effect.fn.Return<
   "ready" | "conflict" | "interrupted",
   DesiredUnavailable | Response
@@ -138,7 +206,7 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   if (existing === false) return "conflict";
   if (existing === null) {
     if (alreadyReady) return "conflict";
-    yield* beforeWrite;
+    yield* beforeManifest;
     const saved = yield* attempt("write-manifest", () =>
       bucket.put(manifest, bytes, { onlyIf: createOnly }),
     );
@@ -148,7 +216,7 @@ export const advance = Effect.fn("coordinator.advanceDesired")(function* (
   if (alreadyReady) return "ready";
   if (stopAfterManifest) return "interrupted";
 
-  yield* beforeWrite;
+  yield* beforePointer;
   const written = yield* attempt("write-pointer", () =>
     bucket.put(key, bytes, {
       onlyIf: current ? { etagMatches: current.etag } : createOnly,

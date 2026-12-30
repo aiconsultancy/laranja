@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 
 import { Effect, Schema } from "effect";
 
-import { State } from "../../src/release/index.ts";
+import { Generation, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
 import type { identities } from "./identity-fixture.ts";
@@ -20,14 +20,20 @@ type HandoverPath =
   | "/_import-status"
   | "/_handover-receipt";
 
-// A pilot that serves generation 16, with generation 17 archived and ready,
+// A pilot serving one generation with its successor archived and ready,
 // plus the operator and approver calls that a handover needs.
 export const pilot = Effect.fnUntraced(function* (
   host: CoordinatorRuntime,
   keys: Effect.Success<ReturnType<typeof identities>>,
   scope: typeof Target.Type.scope,
+  generation: typeof Generation.Type = Generation.make(17),
 ) {
-  const { state, serving, retained: prior } = yield* history("admitted");
+  const {
+    state: initial,
+    serving,
+    retained: prior,
+  } = yield* history("admitted");
+  const state = { ...initial, generation };
   const targetOf = (
     operation: string,
     generation: number,
@@ -46,7 +52,7 @@ export const pilot = Effect.fnUntraced(function* (
     });
   const applied = yield* targetOf("initial", state.generation, serving);
   const first = yield* Schema.decodeEffect(State)({
-    generation: 16,
+    generation: generation - 1,
     current: prior.digest,
     previous: null,
     currentEvidence: prior.evidence,

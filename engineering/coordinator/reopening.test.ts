@@ -10,7 +10,6 @@ import { encodeFence, State } from "../../src/release/index.ts";
 import {
   activate,
   deliverAfterActivate,
-  publish,
   attempts,
   backup,
   covered,
@@ -23,8 +22,6 @@ import {
   reopening,
   requester,
   restore,
-  restorePaused,
-  type Site,
 } from "./approval-site-fixture.ts";
 import { Report } from "./authority.ts";
 import { Target } from "./delivery.ts";
@@ -34,10 +31,11 @@ import { OrderDigest } from "./handover-order.ts";
 import {
   Authority,
   JournalEntry,
+  RecoveryReceipt,
+  reconcileKey,
   RollbackRecoveryReceipt,
   rollbackRecoveryKey,
 } from "./journal.ts";
-import type { CoordinatorRuntime } from "./runtime.ts";
 import {
   agent,
   human as operator,
@@ -76,6 +74,9 @@ test(
         });
         const fence = yield* readRelease;
 
+        const intact = Object.entries((yield* snapshot).storage).filter(
+          ([key]) => key.startsWith("handover:approval:"),
+        );
         // Both approvals lapse after the SQLite gate and before the R2 write.
         const fault = scope + "/approval-fault";
         const interrupt = Effect.fnUntraced(function* (named: typeof parties) {
@@ -98,7 +99,19 @@ test(
         const closed = yield* decodeRecord(
           execution(closing.after, closing.pin),
         );
+        // Even a backup order cannot continue past contradictory evidence
+        // from the original close. Rehearse the second interruption only
+        // after independently restoring the intact synthetic decisions.
+        const alternate = yield* stage(restore, covered);
+        expect((yield* approve(alternate, covered.approver)).status).toBe(409);
+        expect((yield* snapshot).storage).toEqual(closing.after.storage);
+        yield* site.loadSnapshot({
+          ...closing.after.storage,
+          ...Object.fromEntries(intact),
+          [approvalKey(closed.digest)]: closed,
+        });
         const failed = yield* interrupt(covered);
+        expect(failed.pin).toBe(alternate);
         expect(execution(failed.after, failed.pin)).toBeUndefined();
         yield* site.pinReceipt(restore);
         // The expiry fault rewrote retained authorities under their original
@@ -107,7 +120,15 @@ test(
         expect(damaged.status).toBe(409);
         expect(yield* Effect.promise(() => damaged.text())).toBe("");
 
-        // The first order finishes. Each write keeps the approval it used.
+        // A later renewal cannot repair the deliberately corrupted history.
+        yield* stage(restore);
+        expect((yield* approve(closing.pin)).status).toBe(409);
+        // Resume from the intact committed decision in this synthetic fixture.
+        yield* site.loadSnapshot({
+          ...failed.after.storage,
+          ...Object.fromEntries(intact),
+          [approvalKey(closed.digest)]: closed,
+        });
         expect(yield* site.run(restore, reopened)).toBe(closing.pin);
         expect((yield* readRelease).text).toBe(site.bytes + "\n");
         const done = yield* snapshot;
@@ -161,6 +182,14 @@ test(
         expect(yield* Effect.promise<unknown>(() => reply.json())).toEqual(
           reopened,
         );
+        // A later pilot release cannot retain a reopening stamp.
+        yield* Effect.promise(() =>
+          store.put("release", next, {
+            customMetadata: { approval: "foreign" },
+          }),
+        );
+        expect((yield* submit(operator, closing.pin)).status).toBe(409);
+        expect((yield* approve(closing.pin)).status).toBe(409);
         // The pilot refuses each of these pointers, so the order does too.
         for (const text of [
           "{}",
@@ -171,272 +200,6 @@ test(
           yield* Effect.promise(() => store.put("release", text));
           expect((yield* submit(operator, closing.pin)).status).toBe(409);
         }
-      }),
-    ),
-  30_000,
-);
-
-const interruptReopening = Effect.fnUntraced(function* (
-  site: Site,
-  host: CoordinatorRuntime,
-  fault: `${"fail" | "lose" | "beat" | "fence"}-reopening`,
-) {
-  yield* site.importPilot;
-  yield* site.run(pause, site.paused);
-  const fence = yield* site.readRelease;
-  const pin = yield* site.stage(restorePaused);
-  expect((yield* site.approve(pin)).status).toBe(200);
-  yield* site.put(scope + "/approval-fault", fault);
-  const admitted = (yield* site.snapshot).storage[
-    approvalKey(OrderDigest.make(pin))
-  ];
-  expect((yield* site.submit(operator, pin)).status).not.toBe(200);
-  const control = yield* host.control;
-  yield* Effect.promise(() => control.delete(scope + "/approval-fault"));
-  const after = yield* site.snapshot;
-  expect(attempts(after)).toEqual({
-    fence: fence.version,
-    approvals: [admitted],
-  });
-  expect(reopening(after)).toBeUndefined();
-  return { pin, admitted, fence, after };
-});
-test.each(["same order", "backup order"])(
-  "a lost R2 confirmation keeps its original approval: %s",
-  (next) =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { pin, admitted } = yield* interruptReopening(
-          site,
-          host,
-          "lose-reopening",
-        );
-        const reopened = { epoch: 3, writer: "pilot", pointer: site.first };
-        const written = yield* site.readRelease;
-        expect(written.text).toBe(site.bytes + "\n");
-        // Each repeat has a newer approval than the write that landed.
-        if (next === "backup order") {
-          yield* site.run(restorePaused, reopened, covered);
-          expect(reopening(yield* site.snapshot)).toEqual(admitted);
-        }
-        expect(yield* site.run(restorePaused, reopened)).toBe(pin);
-        const settled = yield* site.snapshot;
-        expect(settled.storage[approvalKey(OrderDigest.make(pin))]).not.toEqual(
-          admitted,
-        );
-        expect(reopening(settled)).toEqual(admitted);
-        expect(attempts(settled)).toBeUndefined();
-        expect(yield* site.readRelease).toEqual(written);
-      }),
-    ),
-  30_000,
-);
-
-test.each(["same approval", "backup order"])(
-  "a Restore write that never reached R2 can be repeated: %s",
-  (next) =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { approve, first, readRelease, snapshot, stage, submit } = site;
-        const { pin, admitted, fence } = yield* interruptReopening(
-          site,
-          host,
-          "fail-reopening",
-        );
-        expect(yield* readRelease).toEqual(fence);
-        const backedUp = next === "backup order";
-        const order = backedUp ? yield* stage(restorePaused, covered) : pin;
-        if (backedUp) expect((yield* approve(order, backup)).status).toBe(200);
-        const response = yield* submit(operator, order);
-        expect(response.status).toBe(200);
-        expect(yield* Effect.promise<unknown>(() => response.json())).toEqual({
-          epoch: 3,
-          writer: "pilot",
-          pointer: first,
-        });
-        expect((yield* readRelease).text).toBe(site.bytes + "\n");
-        const settled = yield* snapshot;
-        expect(reopening(settled)).toEqual(
-          backedUp
-            ? settled.storage[approvalKey(OrderDigest.make(order))]
-            : admitted,
-        );
-        expect(attempts(settled)).toBeUndefined();
-        // Inspect through the original order even if the backup reopened R2.
-        yield* site.pinReceipt(restorePaused);
-        const beforeRead = yield* snapshot;
-        const read = yield* site.readReceipt(operator, pin);
-        expect(read.status).toBe(200);
-        const winner = yield* decodeRecord(reopening(settled));
-        expect(yield* Effect.promise<unknown>(() => read.json())).toEqual({
-          order: pin,
-          approvedAt: (yield* decodeRecord(admitted)).approvedAt,
-          receipt: settled.storage["handover:receipt:" + restorePaused.epoch],
-          reopening: {
-            _tag: "Confirmed",
-            stamp: order + ":" + winner.approvedAt,
-          },
-        });
-        expect(yield* snapshot).toEqual(beforeRead);
-        // Renewing the winning order replaces its approval. Only the exact
-        // SQLite execution can still corroborate the old decision.
-        expect(
-          (yield* approve(order, backedUp ? backup : approver)).status,
-        ).toBe(200);
-        const renewed = yield* snapshot;
-        const latest = yield* decodeRecord(
-          renewed.storage[approvalKey(OrderDigest.make(order))],
-        );
-        expect(latest.approvedAt).toBeGreaterThan(winner.approvedAt);
-        const checked = yield* site.readReceipt(operator, pin);
-        expect(checked.status).toBe(backedUp ? 409 : 200);
-        expect(yield* Effect.promise<unknown>(() => checked.json())).toEqual({
-          order: pin,
-          approvedAt: (yield* decodeRecord(admitted)).approvedAt,
-          receipt: settled.storage["handover:receipt:" + restorePaused.epoch],
-          ...(backedUp
-            ? { reopeningEvidence: "unverified" }
-            : {
-                reopening: {
-                  _tag: "Confirmed",
-                  stamp: order + ":" + winner.approvedAt,
-                },
-              }),
-        });
-        expect(yield* snapshot).toEqual(renewed);
-      }),
-    ),
-  30_000,
-);
-
-test.each(["fail-reopening", "lose-reopening", "beat-reopening"] as const)(
-  "without R2's stamp an unconfirmed Restore stays unresolved: %s",
-  (fault) =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { approve, readRelease, snapshot, stage, submit } = site;
-        const { pin, fence, after } = yield* interruptReopening(
-          site,
-          host,
-          fault,
-        );
-        const other = yield* stage(restorePaused, covered);
-        expect((yield* approve(other, backup)).status).toBe(200);
-        const store = yield* host.bucket;
-        const refuseBoth = Effect.gen(function* () {
-          const before = yield* readRelease;
-          for (const named of [covered, parties]) {
-            const order = yield* stage(restorePaused, named);
-            expect([pin, other]).toContain(order);
-            expect((yield* submit(operator, order)).status).toBe(409);
-          }
-          const { storage } = yield* snapshot;
-          expect(yield* readRelease).toEqual(before);
-          expect(attempts({ ...after, storage })).toEqual(attempts(after));
-          expect(reopening({ ...after, storage })).toBeUndefined();
-        });
-        // Somebody writes the same bytes by hand, closes the pilot again or
-        // publishes a later release. None of these shows which write landed.
-        if (fault !== "beat-reopening")
-          yield* Effect.promise(() => store.put("release", site.bytes + "\n"));
-        expect((yield* readRelease).text).toBe(site.bytes + "\n");
-        yield* refuseBoth;
-        yield* Effect.promise(() => store.put("release", fence.text));
-        yield* refuseBoth;
-        yield* publish(site, host);
-        yield* refuseBoth;
-      }),
-    ),
-  30_000,
-);
-
-test(
-  "R2 refuses a Restore that a new recovery fence overtakes",
-  () =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { approve, first, readRelease, snapshot, stage, submit } = site;
-        const { pin } = yield* interruptReopening(
-          site,
-          host,
-          "fence-reopening",
-        );
-        // A new fence version changes the ETag, and the pilot still serves the
-        // same files without accepting a release.
-        const closed = yield* readRelease;
-        expect(closed.text).toBe(yield* encodeFence("recovery-1", first));
-        const store = yield* host.bucket;
-        expect(yield* servingState(store)).toEqual(first);
-        const refused = yield* Effect.flip(readPilotRelease(store));
-        expect(refused).toMatchObject({ status: 409 });
-        const other = yield* stage(restorePaused, covered);
-        expect((yield* approve(other, backup)).status).toBe(200);
-        const before = yield* snapshot;
-        expect((yield* submit(operator, other)).status).toBe(409);
-        expect(yield* stage(restorePaused)).toBe(pin);
-        expect((yield* submit(operator, pin)).status).toBe(409);
-        expect((yield* snapshot).storage).toEqual(before.storage);
-        expect(yield* readRelease).toEqual(closed);
-      }),
-    ),
-  30_000,
-);
-
-test.each(["lose-reopening", "late-reopening"])(
-  "R2's stamp picks the approval that landed from several attempts: %s",
-  (outcome) =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { approve, first, put, readRelease, snapshot, stage, submit } =
-          site;
-        const { pin, admitted, fence } = yield* interruptReopening(
-          site,
-          host,
-          "fail-reopening",
-        );
-        const other = yield* stage(restorePaused, covered);
-        expect((yield* approve(other, backup)).status).toBe(200);
-        const fault = scope + "/approval-fault";
-        yield* put(fault, outcome);
-        expect((yield* submit(operator, other)).status).not.toBe(200);
-        const control = yield* host.control;
-        yield* Effect.promise(() => control.delete(fault));
-        const uncertain = yield* snapshot;
-        const newest = uncertain.storage[approvalKey(OrderDigest.make(other))];
-        expect(attempts(uncertain)).toEqual({
-          fence: fence.version,
-          approvals: [admitted, newest],
-        });
-        const reopened = { epoch: 3, writer: "pilot", pointer: first };
-        const written = yield* readRelease;
-        // The second order tried the write too. Reading through the first
-        // order must not confirm either one, even with a stamp visible in R2.
-        yield* site.pinReceipt(restorePaused);
-        yield* host.restart;
-        const beforeRead = yield* snapshot;
-        const read = yield* site.readReceipt(operator, pin);
-        expect(read.status).toBe(200);
-        const firstAttempt = yield* decodeRecord(admitted);
-        const secondAttempt = yield* decodeRecord(newest);
-        expect(yield* Effect.promise<unknown>(() => read.json())).toEqual({
-          order: pin,
-          approvedAt: firstAttempt.approvedAt,
-          receipt: uncertain.storage["handover:receipt:" + restorePaused.epoch],
-          reopening: {
-            _tag: "Unconfirmed",
-            fence: fence.version,
-            stamps: [
-              pin + ":" + firstAttempt.approvedAt,
-              other + ":" + secondAttempt.approvedAt,
-            ],
-          },
-        });
-        expect(yield* snapshot).toEqual(beforeRead);
-        expect(yield* site.run(restorePaused, reopened)).toBe(pin);
-        expect(reopening(yield* snapshot)).toEqual(
-          outcome === "late-reopening" ? admitted : newest,
-        );
-        expect(yield* readRelease).toEqual(written);
       }),
     ),
   30_000,
@@ -596,8 +359,6 @@ test(
             "3",
           )).status,
         ).toBe(200);
-        yield* site.configure(site.staffed);
-        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
         const { storage } = yield* site.snapshot;
         const recoveryKey = rollbackRecoveryKey(restored);
         const recovery = yield* Schema.decodeUnknownEffect(
@@ -606,6 +367,92 @@ test(
         const acknowledged = yield* Schema.decodeUnknownEffect(Schema.Natural)(
           storage["appliedAt"],
         );
+        const resume = site.candidate.recovery(
+          requester,
+          "ResumeRollback",
+          restored,
+          "3",
+        );
+        expect((yield* resume).status).toBe(200);
+        const previousAt = yield* Schema.decodeUnknownEffect(Schema.Natural)(
+          waiting["appliedAt"],
+        );
+        const early = {
+          ...waiting,
+          [recoveryKey]: { ...recovery, recordedAt: previousAt - 1 },
+        };
+        yield* site.loadSnapshot(early);
+        expect((yield* resume).status).toBe(409);
+        yield* site.loadSnapshot({ ...early, pending: restored });
+        const held = yield* site.snapshot;
+        expect(
+          (yield* site.candidate.recovery(
+            requester,
+            "Reconcile",
+            restored,
+            "3",
+          )).status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(held);
+        yield* site.loadSnapshot({
+          ...storage,
+          [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 },
+        });
+        const changed = yield* site.snapshot;
+        expect((yield* resume).status).toBe(409);
+        expect(yield* site.snapshot).toEqual(changed);
+        yield* site.loadSnapshot(storage);
+        yield* site.configure(site.staffed);
+        expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+        const conflict = { ...recovery, original: backup };
+        yield* site.loadSnapshot({ ...storage, [recoveryKey]: conflict });
+        const untouched = yield* site.snapshot;
+        expect(
+          (yield* site.candidate.recovery(operator, "Reconcile", restored, "3"))
+            .status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(untouched);
+        yield* site.loadSnapshot(storage);
+        const replay = site.candidate.recovery(
+          operator,
+          "Reconcile",
+          restored,
+          "3",
+        );
+        expect((yield* replay).status).toBe(200);
+        const acknowledgedStorage = (yield* site.snapshot).storage;
+        expect((yield* replay).status).toBe(200);
+        const key = reconcileKey(restored);
+        const receipt = yield* Schema.decodeUnknownEffect(RecoveryReceipt)(
+          acknowledgedStorage[key],
+        );
+        for (const invalid of [
+          { ...receipt, acknowledgedAt: acknowledged - 1 },
+          {
+            ...receipt,
+            authority: {
+              ...receipt.authority,
+              expires: receipt.acknowledgedAt,
+            },
+          },
+          { ...receipt, acknowledgedAt: receipt.authority.expires - 1 },
+        ]) {
+          yield* site.loadSnapshot({ ...acknowledgedStorage, [key]: invalid });
+          const before = yield* site.snapshot;
+          expect((yield* replay).status).toBe(409);
+          expect(yield* site.snapshot).toEqual(before);
+        }
+        yield* site.loadSnapshot({
+          ...acknowledgedStorage,
+          [recoveryKey]: conflict,
+        });
+        expect((yield* replay).status).toBe(409);
+        yield* site.loadSnapshot({
+          ...acknowledgedStorage,
+          [recoveryKey]: { ...recovery, recordedAt: acknowledged + 1 },
+        });
+        expect((yield* replay).status).toBe(409);
+        yield* site.loadSnapshot(storage);
         // A takeover can be recorded before dispatch. A late refresh
         // does not invalidate a successor's freshly authorised retry.
         const observedAt = yield* Clock.currentTimeMillis;

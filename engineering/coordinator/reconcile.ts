@@ -2,26 +2,37 @@ import type {
   DurableObjectState,
   SyncKvStorage,
 } from "@cloudflare/workers-types";
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
-import { current, deny, type Session } from "./authority.ts";
+import {
+  authorityTime,
+  current,
+  deny,
+  reconciliation,
+  type Session,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment, inFlight } from "./environment.ts";
+import { Environment, Generation, inFlight } from "./environment.ts";
 import {
   RecoveryReceipt,
+  matchesRollbackClaim,
   reconcileKey,
   recoveryAttribution,
   rollbackRecovery,
   started,
 } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
+import {
+  afterPredecessor,
+  switchJournal,
+  checkWriter,
+  type TrustedBindings,
+} from "./migration.ts";
 import { confirmed, execution } from "./worker.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
 const strict = { onExcessProperty: "error" } as const;
 const readApplied = Schema.decodeUnknownOption(Schema.NullOr(Target), strict);
 const readPending = Schema.decodeUnknownOption(Target, strict);
-const readReceipt = Schema.decodeUnknownOption(RecoveryReceipt, strict);
 
 function acknowledgement(kv: SyncKvStorage, target: typeof Target.Type) {
   const applied = readApplied(kv.get("applied"));
@@ -76,32 +87,70 @@ export const reconcile = Effect.fnUntraced(function* (
     state.staticScope !== scope ||
     !inFlight(state) ||
     !sameTarget(execution(state), target) ||
-    !started(kv, target)
+    !started(kv, target, state.executor)
   )
     return deny(409);
 
   const ack = acknowledgement(kv, target);
   const recovery = rollbackRecovery(kv, target);
-  if (!ack || recovery === null) return deny(409);
+  if (
+    !ack ||
+    recovery === null ||
+    (recovery && recovery.original !== state.executor)
+  )
+    return deny(409);
   const key = reconcileKey(target);
+  const clock = yield* Clock.Clock;
+  const before = clock.currentTimeMillisUnsafe();
+  if (!switchJournal(kv, scope, before, session)) return deny(409);
   const saved = kv.get(key);
   if (saved !== undefined) {
-    const receipt = readReceipt(saved);
     if (
       !ack.applied ||
-      Option.isNone(receipt) ||
-      !sameTarget(receipt.value.target, target)
+      !matchesRollbackClaim(kv, target, recovery, ack.since) ||
+      !reconciliation(kv, target, ack.since, before)
     )
       return deny(409);
   }
 
   if (!(yield* confirmed(bindings, target))) return deny(409);
-  yield* checkWriter(kv, bindings, request, scope);
-  const now = yield* current(bindings.CONTROL, session);
-  if (ack.applied && ack.since > now) return deny(409);
+  const checked = yield* current(bindings.CONTROL, session, {
+    writer: checkWriter(kv, bindings, request, scope),
+    started: before,
+  });
+  if (ack.applied && ack.since > checked) return deny(409);
 
   if (saved === undefined) {
-    storage.transactionSync(() => {
+    const refused = storage.transactionSync(() => {
+      const latest = acknowledgement(kv, target);
+      if (
+        !latest ||
+        latest.applied !== ack.applied ||
+        (!latest.applied &&
+          !afterPredecessor(
+            kv,
+            scope,
+            Generation.make(target.generation - 1),
+            checked,
+            session,
+            recovery,
+          )) ||
+        (latest.applied && latest.since !== ack.since) ||
+        !matchesRollbackClaim(
+          kv,
+          target,
+          recovery,
+          ack.applied ? ack.since : checked,
+        ) ||
+        kv.get(key) !== undefined
+      )
+        return deny(409);
+      const now = authorityTime(
+        session,
+        clock.currentTimeMillisUnsafe(),
+        checked,
+      );
+      if (now === undefined) return deny();
       if (!ack.applied) {
         kv.put("appliedAt", now);
         kv.put("applied", target);
@@ -116,7 +165,9 @@ export const reconcile = Effect.fnUntraced(function* (
           authority,
         }),
       );
+      return undefined;
     });
+    if (refused) return refused;
   }
   return Response.json(
     {

@@ -1,17 +1,32 @@
 import type { DurableObjectState } from "@cloudflare/workers-types";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
-import { checkRollback, current, deny, type Session } from "./authority.ts";
+import {
+  authorityTime,
+  checkRollback,
+  reconciliation,
+  current,
+  deny,
+  type Session,
+} from "./authority.ts";
 import { Target } from "./delivery.ts";
+import { deliveryReady } from "./desired.ts";
 import { Environment } from "./environment.ts";
 import {
   executionEntry,
+  reconcileKey,
+  matchesRollbackClaim,
   recoveryAttribution,
   rollbackRecovery,
   rollbackRecoveryKey,
   RollbackRecoveryReceipt,
 } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
+import {
+  afterPredecessor,
+  switchJournal,
+  checkWriter,
+  type TrustedBindings,
+} from "./migration.ts";
 import { grant } from "./permissions.ts";
 import { confirmed, deliver, execution } from "./worker.ts";
 
@@ -67,24 +82,38 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       nomination.expires > now &&
       !grant(rules, state.executor, "Rollback", reserved, now);
     const writer = checkWriter(kv, bindings, request, scope);
-    const recheck = Effect.gen(function* () {
+    const clock = yield* Clock.Clock;
+    let checked = yield* current(bindings.CONTROL, session);
+    if (!permitted(checked)) return deny();
+    const saved = rollbackRecovery(kv, target);
+    let expected = saved ?? undefined;
+    const recheck = Effect.fnUntraced(function* (admission: typeof writer) {
       yield* writer;
       const { now } = yield* checkRollback(
         bindings.CONTROL,
         bindings.STORE,
         session,
         generation,
+        admission,
       );
-      if (!permitted(now)) return yield* Effect.fail(deny());
-      return now;
+      if (!(checked <= now) || !permitted(now))
+        return yield* Effect.fail(deny());
+      if (
+        kv.get(reconcileKey(target)) !== undefined ||
+        !matchesRollbackClaim(kv, target, expected, now) ||
+        !afterPredecessor(kv, scope, generation, now, session, expected)
+      )
+        return yield* Effect.fail(deny(409));
+      checked = now;
     });
 
-    if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
-    const saved = rollbackRecovery(kv, target);
     if (
       saved === null ||
       (saved &&
-        (saved.original !== state.executor || saved.operator !== principal)) ||
+        (saved.original !== state.executor ||
+          saved.operator !== principal ||
+          saved.recordedAt > checked ||
+          saved.recordedAt >= saved.authority.expires)) ||
       kv.get("pending") !== undefined
     )
       return deny(409);
@@ -100,43 +129,103 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
         { headers: { "Cache-Control": "no-store" } },
       );
     if (sameTarget(applied, target)) {
-      if (!saved || !(yield* confirmed(bindings, target))) return deny(409);
+      const since = kv.get("appliedAt");
+      if (
+        !switchJournal(kv, scope, checked, session)?.acknowledged ||
+        !saved ||
+        !Schema.is(Schema.Natural)(since) ||
+        since > checked ||
+        !matchesRollbackClaim(kv, target, saved, since) ||
+        !reconciliation(kv, target, since, checked) ||
+        !(yield* confirmed(bindings, target))
+      )
+        return deny(409);
       yield* writer;
       if (!permitted(yield* current(bindings.CONTROL, session))) return deny();
       return reply(saved);
     }
-    const provider = yield* bindings.PROVIDER.read(scope);
     if (
-      applied.scope !== scope ||
-      applied.generation !== generation ||
-      provider.target === null ||
-      !sameTarget(provider.target, applied)
+      kv.get(reconcileKey(target)) !== undefined ||
+      !afterPredecessor(kv, scope, generation, checked, session, saved)
     )
       return deny(409);
-    const now = yield* recheck;
+    if (applied.scope !== scope || applied.generation !== generation)
+      return deny(409);
+    // The claim is durable. Check delivery readiness after the retained
+    // archive read and inside the final ownership and policy window.
+    const prepare = Effect.gen(function* () {
+      const provider = yield* bindings.PROVIDER.read(scope);
+      if (
+        !provider.target ||
+        !sameTarget(provider.target, applied) ||
+        !(yield* deliveryReady(bindings.STORE, target, applied))
+      )
+        return yield* Effect.fail(deny(409));
+      yield* writer;
+    }).pipe(
+      Effect.mapError((error) =>
+        error instanceof Response ? error : deny(503),
+      ),
+    );
+    yield* recheck(prepare);
+    const commitTime = () => {
+      const at = clock.currentTimeMillisUnsafe();
+      return permitted(at) ? authorityTime(session, at, checked) : undefined;
+    };
+    // A claim fences the original operator, even if dispatch never starts.
     const receipt =
       saved ??
-      RollbackRecoveryReceipt.make({
-        target,
-        original: state.executor,
-        operator: principal,
-        recordedAt: now,
-        authority,
+      storage.transactionSync(() => {
+        const latest = kv.get("applied");
+        if (
+          kv.get("pending") !== undefined ||
+          kv.get(rollbackRecoveryKey(target)) !== undefined ||
+          kv.get(reconcileKey(target)) !== undefined ||
+          !Schema.is(Target)(latest) ||
+          !afterPredecessor(kv, scope, generation, checked, session) ||
+          !sameTarget(latest, applied)
+        )
+          return deny(409);
+        const recordedAt = commitTime();
+        if (recordedAt === undefined) return deny();
+        checked = recordedAt;
+        const claim = RollbackRecoveryReceipt.make({
+          target,
+          original: state.executor,
+          operator: principal,
+          recordedAt,
+          authority,
+        });
+        kv.put(rollbackRecoveryKey(target), claim);
+        return claim;
       });
-    if (!saved) kv.put(rollbackRecoveryKey(target), receipt);
+    if (receipt instanceof Response) return receipt;
+    expected = receipt;
     const delivered = yield* deliver(
       storage,
       bindings,
       state,
       { _tag: "Deliver", target },
       {
-        beforeWrite: recheck.pipe(Effect.asVoid),
-        beforeAcknowledge: Effect.gen(function* () {
-          const pending = kv.get("pending");
-          if (!Schema.is(Target)(pending) || !sameTarget(pending, target))
-            return yield* Effect.fail(deny(409));
-          yield* recheck;
-        }),
+        beforeWrite: (inspect) =>
+          Effect.gen(function* () {
+            yield* inspect.pipe(Effect.andThen(writer), recheck);
+            const at = commitTime();
+            if (at === undefined) return yield* Effect.fail(deny());
+            checked = at;
+          }),
+        beforeAcknowledge: (inspect) =>
+          Effect.gen(function* () {
+            const pending = kv.get("pending");
+            if (!Schema.is(Target)(pending) || !sameTarget(pending, target))
+              return yield* Effect.fail(deny(409));
+            yield* inspect.pipe(Effect.andThen(writer), recheck);
+          }),
+        acknowledgementTime: () =>
+          afterPredecessor(kv, scope, generation, checked, session, receipt) &&
+          matchesRollbackClaim(kv, target, receipt, checked)
+            ? commitTime()
+            : deny(409),
       },
     );
     return delivered.ok ? reply(receipt) : delivered;

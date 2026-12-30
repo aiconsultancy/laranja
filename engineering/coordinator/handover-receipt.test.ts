@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
+import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import {
   activate,
   activateSite,
@@ -9,6 +10,7 @@ import {
   covered,
   decodeRecord,
   drill,
+  signedImports,
   execution,
   pause,
   requester,
@@ -16,12 +18,14 @@ import {
   restorePaused,
   type Site,
 } from "./approval-site-fixture.ts";
+import { Target } from "./delivery.ts";
+import { Environment } from "./environment.ts";
 import { committedApprovals, validDecision } from "./handover-approval.ts";
 import { transitionReceipts, type InspectionStore } from "./handover.ts";
+import { JournalEntry } from "./journal.ts";
 import { sha256 } from "./proof.ts";
 import { reopeningRecord } from "./reopening.ts";
 import {
-  access,
   agent,
   human as operator,
   observer,
@@ -302,6 +306,7 @@ test(
           writer: "coordinator",
           pointer: site.first,
         });
+        const fence = (yield* site.readRelease).version;
         const pin = yield* site.run(restore, {
           epoch: 4,
           writer: "pilot",
@@ -311,6 +316,7 @@ test(
         const committed = yield* decodeRecord(execution(snapshot, pin));
         const key = "handover:execution:" + pin;
         const records = new Map(Object.entries(snapshot.storage));
+        records.set("handover:restore-order", pin);
         const now = yield* Clock.currentTimeMillis;
         const read = () =>
           committedApprovals(stored(records), committed, now)?.execution;
@@ -327,7 +333,7 @@ test(
           records.set(confirm, borrowed);
           yield* refused;
           records.delete(confirm);
-          records.set(attempts, { fence: "v", approvals: [borrowed] });
+          records.set(attempts, { fence, approvals: [borrowed] });
           yield* refused;
           records.delete(attempts);
         }
@@ -381,7 +387,7 @@ test(
           records.set(confirm, invalid);
           yield* refused;
           records.delete(confirm);
-          records.set(attempts, { fence: "v", approvals: [invalid] });
+          records.set(attempts, { fence, approvals: [invalid] });
           yield* refused;
           records.delete(attempts);
         }
@@ -400,7 +406,7 @@ test(
           records.set(confirm, invalid);
           yield* refused;
           records.delete(confirm);
-          records.set(attempts, { fence: "v", approvals: [invalid] });
+          records.set(attempts, { fence, approvals: [invalid] });
           yield* refused;
           records.delete(attempts);
         }
@@ -411,14 +417,14 @@ test(
           )).status,
         ).toBe(409);
         records.delete(confirm);
-        records.set(attempts, { fence: "v", approvals: [committed] });
+        records.set(attempts, { fence, approvals: [committed] });
         expect(
           (yield* Effect.flip(
             reopeningRecord(records, undefined, site.firstVersion, now),
           )).status,
         ).toBe(409);
         records.delete(attempts);
-        records.set(attempts, { fence: "v", approvals: [winning, winning] });
+        records.set(attempts, { fence, approvals: [winning, winning] });
         yield* refused;
       }),
     ),
@@ -462,6 +468,7 @@ test(
       Effect.gen(function* () {
         const imported = yield* site.importPilot;
         const paused = yield* site.run(pause, site.paused);
+        const version = (yield* site.readRelease).version;
         const pin = yield* site.run(restorePaused, {
           epoch: 3,
           writer: "pilot",
@@ -487,7 +494,14 @@ test(
           changes: Record<string, unknown>,
           status: number,
         ) {
-          yield* site.loadSnapshot({ ...before.storage, ...changes });
+          yield* site.loadSnapshot({
+            ...before.storage,
+            ...(changes[confirm] !== undefined ||
+            "handover:reopening-attempts" in changes
+              ? { "handover:restore-order": pin }
+              : {}),
+            ...changes,
+          });
           const initial = yield* site.snapshot;
           const response = yield* site.readReceipt(operator, pin);
           expect(response.status).toBe(status);
@@ -520,6 +534,7 @@ test(
         });
         const legacyAttempts = yield* read(
           {
+            "handover:restore-order": pin,
             [importKey]: undefined,
             [confirm]: undefined,
             "handover:reopening-attempts": {
@@ -610,12 +625,15 @@ test(
             original: pointer,
             expected: pointer,
           };
+          const step = {
+            ...staged,
+            digest: displaced,
+            order: { ...staged.order, target, instruction },
+          };
           return {
-            ["handover:execution:" + displaced]: {
-              ...staged,
-              digest: displaced,
-              order: { ...staged.order, target, instruction },
-            },
+            "migration:executed-imports": signedImports(imported, displaced),
+            ["handover:execution:" + displaced]: step,
+            ["handover:approval:" + displaced]: step,
           };
         };
         // Reusing a pilot operation label alone is legitimate. A single
@@ -637,12 +655,9 @@ test(
             },
           },
         });
-        const noAttempt = yield* read({ [confirm]: undefined }, 200);
-        expect(
-          yield* Effect.promise<unknown>(() => noAttempt.json()),
-        ).toMatchObject({
-          reopening: { _tag: "NoRecord" },
-        });
+        yield* refused({ [confirm]: undefined });
+        // The older closing digest cannot corroborate a stamp by itself.
+        yield* refused({ [confirm]: undefined, "handover:restore-order": pin });
         const other = { ...site.earlier, operation: "other" };
         const previous = { ...site.first, previous: site.applied.plan.release };
         const changed = {
@@ -662,13 +677,17 @@ test(
           ...renewed,
           authority: { ...renewed.authority, policyVersion: "other" },
         };
-        yield* read({ [latestKey]: renewed, [confirm]: renewed }, 200);
+        yield* read({ [latestKey]: renewed }, 200);
+        yield* refused({ [latestKey]: renewed, [confirm]: renewed });
         const unused = { ...committed, digest: "a".repeat(64) };
         for (const changes of [
           { [confirm]: unused },
           {
             [confirm]: undefined,
-            "handover:reopening-attempts": { fence: "v", approvals: [unused] },
+            "handover:reopening-attempts": {
+              fence: version,
+              approvals: [unused],
+            },
           },
           { [latestKey]: undefined, [confirm]: renewed },
           { [importKey]: undefined, [confirm]: unused },
@@ -708,7 +727,7 @@ test(
             [latestKey]: renewed,
             [confirm]: undefined,
             "handover:reopening-attempts": {
-              fence: "v",
+              fence: version,
               approvals: [contradictory],
             },
           },
@@ -717,10 +736,13 @@ test(
 
         // Repeated Import stagings are allowed. A 65th execution must not be
         // hidden by the Workerd prefix scan, even if all its keys decode.
-        const extra: Record<string, unknown> = {};
+        const extra: Record<string, unknown> = {
+          "migration:executed-imports": undefined,
+        };
         for (let i = 0; i < 62; i++) {
           const digest = i.toString(16).padStart(64, "0");
           extra["handover:execution:" + digest] = { ...staged, digest };
+          extra["handover:approval:" + digest] = { ...staged, digest };
           if (i === 60) yield* read(extra, 200);
         }
         yield* refused(extra);
@@ -793,23 +815,76 @@ test(
   30_000,
 );
 
+// Recreate the pre-guard history from signed direct decisions. Change the
+// label throughout the coordinator journal, keeping the pilot records intact.
+const legacyCollision = Effect.fnUntraced(function* (site: Site) {
+  const { storage } = yield* site.snapshot;
+  const state = yield* Schema.decodeUnknownEffect(Environment.definition.state)(
+    storage["state"],
+  );
+  if (state._tag === "idle") return yield* Effect.die("Missing reservation");
+  const { operation } = site.applied;
+  const result: Record<string, unknown> = {
+    ...storage,
+    state: { ...state, operation },
+  };
+  for (const [index, prefix] of ["admit:", "Approve:", "Start:"].entries()) {
+    const key = prefix + state.operation;
+    if (storage[key] === undefined) break;
+    const entry = yield* Schema.decodeUnknownEffect(JournalEntry)(storage[key]);
+    result[key] = undefined;
+    result["order:" + (index + 1)] = prefix + operation;
+    result[prefix + operation] = {
+      ...entry,
+      input: { ...entry.input, operation },
+      receipt: { ...entry.receipt, operation },
+    };
+  }
+  return result;
+});
+
 test(
   "a whole idle snapshot cannot conceal Start under the imported operation label",
   () =>
-    drill((site, host, keys) =>
+    drill((site, host) =>
       Effect.gen(function* () {
-        const { active, send } = yield* activateSite(site, host);
-        const { target } = yield* access(
-          host,
-          keys,
-          site.state.generation,
-          site.applied.operation,
-        );
+        const { active, live, send } = yield* activateSite(site, host);
+        const target = {
+          ...site.candidate.target,
+          operation: site.applied.operation,
+        };
+        const post = (who: string, action: string) =>
+          site.candidate.post(who, { action, target }, scope, "3");
         const idle = (yield* site.snapshot).storage["state"];
-        yield* send(agent, "Request", target);
-        yield* send(reviewer, "Approve", target);
-        yield* send(runner, "Start", target);
-        const { storage } = yield* site.snapshot;
+        yield* send(operator, "Request");
+        const reserved = yield* legacyCollision(site);
+        yield* send(reviewer, "Approve");
+        const approved = yield* legacyCollision(site);
+        yield* send(runner, "Start");
+        const storage = yield* legacyCollision(site);
+        for (const [prior, who, action] of [
+          [reserved, reviewer, "Approve"],
+          [approved, runner, "Start"],
+        ] as const) {
+          yield* site.loadSnapshot(prior);
+          yield* send(operator, "Request", target);
+          if (action === "Start") yield* send(reviewer, "Approve", target);
+          const initial = yield* site.snapshot;
+          const response = yield* post(who, action);
+          expect(response.status).toBe(409);
+          expect(yield* site.snapshot).toEqual(initial);
+          const cancelled = yield* send(operator, "Cancel", target);
+          expect(
+            yield* Effect.promise<unknown>(() => cancelled.json()),
+          ).toEqual({
+            result: "cancelled",
+            actor: operator,
+            delegator: null,
+            operation: target.operation,
+            generation: target.generation,
+          });
+          expect((yield* site.snapshot).storage["state"]).toEqual(idle);
+        }
         expect(storage["Start:" + target.operation]).toBeDefined();
         yield* site.loadSnapshot({ ...storage, state: idle });
         const before = yield* site.snapshot;
@@ -824,8 +899,117 @@ test(
         });
         expect((yield* site.readReceipt(operator, active)).status).toBe(409);
         yield* site.loadSnapshot(storage);
+        yield* send(runner, "Start", target);
+        const delivery = yield* post(runner, "Deliver");
+        expect(delivery.status).toBe(409);
+        const pending = yield* site.snapshot;
+        expect(pending.storage["pending"]).toEqual({
+          ...live,
+          operation: target.operation,
+        });
+        expect(pending.provider).toMatchObject({
+          attempts: 3,
+          switches: 2,
+          target: site.applied,
+        });
+        expect(
+          (yield* site.candidate.recovery(
+            operator,
+            "Reconcile",
+            { ...live, operation: target.operation },
+            "3",
+          )).status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(pending);
         expect((yield* site.readReceipt(operator, active)).status).toBe(200);
+
+        yield* site.loadSnapshot(reserved);
+        const { policy } = site.staffed;
+        yield* site.configure({
+          ...site.staffed,
+          policy: {
+            ...policy,
+            changeScope: { organizationId: "example", projectId: "app" },
+            grants: policy.grants.map((grant) =>
+              grant.team === "build"
+                ? { ...grant, production: "Viewer" }
+                : grant,
+            ),
+          },
+        });
+        const read = Effect.fnUntraced(function* (who: string) {
+          const { post } = site.candidate;
+          const response = yield* post(who, {}, scope, "3", "/_environment");
+          expect(response.status).toBe(200);
+          return yield* Schema.decodeUnknownEffect(EnvironmentView)(
+            yield* Effect.promise<unknown>(() => response.json()),
+          );
+        });
+        const view = yield* read(reviewer);
+        expect(view.actions).toEqual([]);
+        expect(view.blockers.join(" ")).toContain("labels");
+        const available = yield* read(operator);
+        expect(available.actions.map(({ action }) => action)).toEqual([
+          "Cancel",
+        ]);
+        expect(available.blockers).toEqual(view.blockers);
+        yield* site.loadSnapshot(storage);
+        const inFlight = yield* read(operator);
+        expect(inFlight.blockers).toEqual(view.blockers);
       }),
     ),
   30000,
+);
+
+test(
+  "a legacy Rollback keeps its dispatch evidence when ResumeRollback hits the pilot label",
+  () =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const { live, send } = yield* activateSite(site, host);
+        const plan = site.earlier.plan;
+        if (!plan.evidence)
+          return yield* Effect.die("Missing retained evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...site.candidate.target,
+          plan: { ...plan, id: plan.evidence },
+        });
+        yield* send(operator, "Rollback", rollback);
+        yield* site.loadSnapshot(yield* legacyCollision(site));
+        const prior = { ...rollback, operation: site.applied.operation };
+        yield* send(operator, "Rollback", prior);
+        const target = { ...prior, generation: live.generation };
+        yield* site.configure({
+          ...site.staffed,
+          revoked: [operator],
+          rollbackRecovery: {
+            target,
+            successor: requester,
+            expires: (yield* Clock.currentTimeMillis) + 60_000,
+          },
+        });
+        const resume = site.candidate.recovery(
+          requester,
+          "ResumeRollback",
+          target,
+          "3",
+        );
+        expect((yield* resume).status).toBe(409);
+        const pending = yield* site.snapshot;
+        expect(pending.storage["pending"]).toEqual(target);
+        expect(pending.provider).toMatchObject({
+          attempts: 3,
+          switches: 2,
+          target: site.applied,
+        });
+        yield* host.restart;
+        expect((yield* resume).status).toBe(409);
+        expect(
+          (yield* site.candidate.recovery(requester, "Reconcile", target, "3"))
+            .status,
+        ).toBe(409);
+        expect(yield* site.snapshot).toEqual(pending);
+      }),
+    ),
+  30_000,
 );

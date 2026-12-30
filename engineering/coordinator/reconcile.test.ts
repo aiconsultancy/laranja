@@ -223,9 +223,14 @@ test(
   30000,
 );
 
-test(
-  "reconciliation requires durable intent and preserves the observation window after acknowledgement",
-  () =>
+test.each([
+  "external switch",
+  "external without desired",
+  "external after manifest",
+  "acknowledged delivery",
+])(
+  "reconciliation requires durable intent and preserves the observation window (%s)",
+  (scenario) =>
     Effect.runPromise(
       Effect.gen(function* () {
         const keys = yield* identities();
@@ -240,22 +245,57 @@ test(
                 ...target,
                 generation: Generation.make(target.generation + 1),
               });
-              // Establish exact external state independently of the journaled delivery.
-              const bucket = yield* host.bucket;
-              expect(
-                yield* advance(bucket, null, live, false, Effect.void),
-              ).toBe("ready");
-              const namespace = yield* host.provider;
-              const body = yield* Schema.encodeEffect(
-                Schema.fromJsonString(Schema.Unknown),
-              )({ previous: null, target: live });
-              const switched = yield* Effect.promise(() =>
-                namespace
-                  .get(namespace.idFromName(scope))
-                  .fetch("https://provider.test/", { method: "POST", body }),
-              );
-              expect(switched.status).toBe(200);
               const reconcile = recovery(human, "Reconcile", live);
+              if (scenario !== "acknowledged delivery") {
+                // Establish exact external state independently of the journaled delivery.
+                const bucket = yield* host.bucket;
+                if (scenario !== "external without desired") {
+                  const interrupted = scenario === "external after manifest";
+                  expect(
+                    yield* advance(
+                      bucket,
+                      null,
+                      live,
+                      interrupted,
+                      Effect.void,
+                    ),
+                  ).toBe(interrupted ? "interrupted" : "ready");
+                }
+                const desired = Effect.gen(function* () {
+                  const store = yield* host.bucket;
+                  return yield* Effect.forEach(
+                    [pointerKey(scope), manifestKey(live)],
+                    (key) =>
+                      Effect.promise(() => store.head(key)).pipe(
+                        Effect.map((row) => row?.version),
+                      ),
+                  );
+                });
+                const before = yield* desired;
+                const namespace = yield* host.provider;
+                const body = yield* Schema.encodeEffect(
+                  Schema.fromJsonString(Schema.Unknown),
+                )({ previous: null, target: live });
+                const switched = yield* Effect.promise(() =>
+                  namespace
+                    .get(namespace.idFromName(scope))
+                    .fetch("https://provider.test/", { method: "POST", body }),
+                );
+                expect(switched.status).toBe(200);
+                expect((yield* reconcile).status).toBe(409);
+                expect(yield* status(runner, "Deliver")).toBe(409);
+                expect(yield* desired).toEqual(before);
+                yield* host.restart;
+                expect((yield* reconcile).status).toBe(409);
+                expect(yield* status(runner, "Deliver")).toBe(409);
+                expect(yield* desired).toEqual(before);
+                expect(yield* provider(host)).toEqual({
+                  target: live,
+                  attempts: 1,
+                  switches: 1,
+                });
+                return;
+              }
               expect((yield* reconcile).status).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(200);
               yield* put(scope + "/observation", {
@@ -286,4 +326,54 @@ test(
       }),
     ),
   30000,
+);
+
+test(
+  "an unexplained switch during Deliver leaves only the first manifest",
+  () =>
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      yield* withRuntime(
+        (host) =>
+          Effect.gen(function* () {
+            const client = yield* access(host, keys);
+            yield* client.approve;
+            yield* client.accepted(runner, "Start", "executing");
+            const live = Target.make({
+              ...client.target,
+              generation: Generation.make(1),
+            });
+            const inspect = host
+              .request(scope, new Request("https://coordinator.test/"))
+              .pipe(Effect.flatMap(json));
+            const before = yield* inspect;
+            yield* client.put(
+              scope + "/approval-fault",
+              "switch-after-manifest",
+            );
+            expect(yield* client.status(runner, "Deliver")).toBe(409);
+            yield* host.restart;
+            expect(yield* provider(host)).toEqual({
+              attempts: 1,
+              switches: 1,
+              target: live,
+            });
+            const store = yield* host.bucket;
+            expect(
+              yield* Effect.promise(() => store.head(manifestKey(live))),
+            ).not.toBeNull();
+            expect(
+              yield* Effect.promise(() => store.head(pointerKey(scope))),
+            ).toBeNull();
+            expect(
+              (yield* client.recovery(human, "Reconcile", live)).status,
+            ).toBe(409);
+            expect(yield* inspect).toEqual(before);
+          }),
+        keys.jwks,
+        undefined,
+        "approval",
+      );
+    }).pipe(Effect.runPromise),
+  30_000,
 );

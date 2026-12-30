@@ -18,6 +18,7 @@ import {
   HandoverInstruction,
   HandoverPermit,
   permits,
+  readyToFence,
   transitionReceipts,
 } from "./handover.ts";
 import { snapshot } from "./snapshot.ts";
@@ -216,6 +217,21 @@ test("an imported pilot cannot name the current release as its own predecessor",
       expected: impossible,
     }),
   ).toBe(false);
+});
+
+test("preflight rejects a seed that would reuse the current evidence for a different predecessor", () => {
+  const kv = store();
+  expect(readyToFence(kv, instruction, applied(legacy), [legacy])).toBe(true);
+  const original = State.make({ ...legacy, previousEvidence: priorEvidence });
+  expect(
+    readyToFence(
+      kv,
+      { ...instruction, original, expected: original },
+      applied(original),
+      [original],
+    ),
+  ).toBe(false);
+  expect(currentHandover(kv)).toBeNull();
 });
 
 test("historical receipts require a continuous legal history through the current gate", () => {

@@ -1,10 +1,22 @@
 import { Option, Schema } from "effect";
 
-import { State } from "../../src/release/index.ts";
+import { State, initialState } from "../../src/release/index.ts";
+import { journalChronology, unobserved } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment, inFlight, Scope } from "./environment.ts";
+import {
+  Environment,
+  Generation,
+  ReleaseId,
+  inFlight,
+  Scope,
+} from "./environment.ts";
 import { Epoch } from "./handover-order.ts";
-import { possibleSnapshot, snapshot } from "./snapshot.ts";
+import {
+  inspectJournal,
+  reconcileKey,
+  linkedJournalEvidence,
+} from "./journal.ts";
+import { possibleSnapshot, proofBindings, snapshot } from "./snapshot.ts";
 import { execution, seed } from "./worker.ts";
 
 export { Epoch } from "./handover-order.ts";
@@ -22,6 +34,13 @@ export const HandoverInstruction = Schema.TaggedUnion({
   Restore: transition,
 });
 
+export const ImportSource = Schema.Struct({
+  instruction: HandoverInstruction.cases.Import,
+  target: Target,
+  etag: Schema.NonEmptyString,
+  version: Schema.NonEmptyString,
+});
+
 const Fence = Schema.Struct({
   scope: Scope,
   epoch: Epoch,
@@ -35,7 +54,7 @@ const Receipt = Schema.Struct({
 const model = Environment.definition.state;
 const sameSnapshot = Schema.toEquivalence(Schema.toEncoded(model));
 const samePointer = Schema.toEquivalence(State);
-const sameInstruction = Schema.toEquivalence(HandoverInstruction);
+export const sameInstruction = Schema.toEquivalence(HandoverInstruction);
 const decodeFence = Schema.decodeUnknownOption(Fence, {
   onExcessProperty: "error",
 });
@@ -172,7 +191,39 @@ function follows(
 
 export interface InspectionStore {
   get(key: string): unknown;
-  list(options: { prefix: string; limit: number }): Iterable<[string, unknown]>;
+  list(options: {
+    prefix: string;
+    limit: number;
+    startAfter?: string;
+  }): Iterable<[string, unknown]>;
+}
+
+const emptySeed = (kv: Pick<Store, "get">) =>
+  ["original", "state", "count", "applied", "pending"].every(
+    (key) => kv.get(key) === undefined,
+  );
+
+export const hasReceipts = (kv: InspectionStore) =>
+  Array.from(kv.list({ prefix: receiptPrefix, limit: 1 })).length > 0;
+
+// Check the state that Import will seed and Activate must read before
+// making the external pilot fence durable.
+export function readyToFence(
+  kv: InspectionStore,
+  { scope, original }: typeof HandoverInstruction.cases.Import.Type,
+  target: typeof Target.Type,
+  stages: Iterable<typeof State.Type>,
+) {
+  const initial = Schema.decodeOption(model)(snapshot(scope, original));
+  return (
+    emptySeed(kv) &&
+    kv.get("dispatch") === undefined &&
+    kv.get("appliedAt") === undefined &&
+    !hasReceipts(kv) &&
+    Option.isSome(initial) &&
+    possibleSnapshot(original, initial.value, target) &&
+    proofBindings(original, stages, initial.value) !== undefined
+  );
 }
 
 const sameTarget = Schema.toEquivalence(Target);
@@ -221,7 +272,7 @@ function activeState(
 
 // Four slots at most. Fetch a fifth to catch truncation and account for
 // every key, including gaps and orphan receipts outside the legal range.
-export function transitionReceipts(
+export function transitionChain(
   kv: InspectionStore,
   expectedScope: typeof Scope.Type,
 ) {
@@ -263,6 +314,17 @@ export function transitionReceipts(
   }
   if (slots.size !== receipts.length + 1 || !sameFence(previous, current))
     return undefined;
+  return { instruction: start.instruction, receipts, current };
+}
+
+export function transitionReceipts(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+) {
+  const chain = transitionChain(kv, scope);
+  if (!chain) return;
+  const { instruction, receipts, current } = chain;
+  const original = instruction.original;
   const coordinator = Option.getOrUndefined(
     decodeCoordinator({
       state: kv.get("state"),
@@ -283,18 +345,18 @@ export function transitionReceipts(
     const pointer = idlePointer(kv, scope);
     if (!pointer || !samePointer(pointer, current.pointer)) return undefined;
   }
-  return { instruction: start.instruction, receipts, ...coordinator };
+  return { instruction, receipts, ...coordinator };
 }
 
 // Reads the receipt of an accepted instruction. It cannot start a transition.
 export function savedHandover(
-  kv: Pick<Store, "get">,
+  kv: InspectionStore,
   instruction: typeof HandoverInstruction.Type,
 ) {
   const saved = kv.get(receiptSlot(instruction));
   if (saved === undefined) return undefined;
   const receipt = decodeReceipt(saved);
-  return readFence(kv) &&
+  return transitionChain(kv, instruction.scope) &&
     Option.isSome(receipt) &&
     sameInstruction(instruction, receipt.value.instruction)
     ? reply(receipt.value.fence)
@@ -305,7 +367,7 @@ export function savedHandover(
 // concurrency gate. Accepted receipts have one slot per source epoch and stay
 // available for retries. Replaying a receipt never changes the current fence.
 export function handover(
-  kv: Store,
+  kv: Store & InspectionStore,
   instruction: typeof HandoverInstruction.Type,
 ) {
   const before = readFence(kv);
@@ -322,9 +384,7 @@ export function handover(
       before !== null ||
       original.current === null ||
       !samePointer(original, expected) ||
-      ["original", "state", "count", "applied", "pending"].some(
-        (key) => kv.get(key) !== undefined,
-      )
+      !emptySeed(kv)
     )
       return conflict();
     if (!seed(kv, scope, original, true).ok) return conflict();
@@ -359,4 +419,280 @@ export function handover(
   kv.put(fenceKey, fence);
   kv.put(receiptSlot(instruction), Receipt.make({ instruction, fence }));
   return reply(fence);
+}
+
+// Replay from the original pilot or the empty direct seed. Observe moves
+// live into rollback, so both slots must match before it can settle.
+function switchTimes(
+  kv: InspectionStore,
+  state: typeof model.Type,
+  applied: typeof Target.Type | null,
+  now: number,
+  pilot?: {
+    source: typeof ImportSource.Type;
+    stages: Iterable<typeof State.Type>;
+    activated: boolean;
+  },
+) {
+  if (!linkedJournalEvidence(kv)) return;
+  const since = kv.get("appliedAt");
+  const source = pilot?.source.target;
+  const original = pilot?.source.instruction.original ?? initialState;
+  if (
+    source &&
+    (!applied ||
+      applied.scope !== source.scope ||
+      applied.generation < source.generation)
+  )
+    return;
+  const acknowledged =
+    inFlight(state) && state.generation === applied?.generation;
+  if (
+    state._tag !== "idle" &&
+    !acknowledged &&
+    kv.get(reconcileKey(state)) !== undefined
+  )
+    return;
+  // Pause clears the acknowledgement time. Only coordinator switches
+  // have a dated acknowledgement and an observation.
+  if (!applied || source?.generation === applied.generation) {
+    if (
+      since !== undefined ||
+      (applied &&
+        (!source ||
+          !sameTarget(applied, source) ||
+          kv.get(reconcileKey(applied)) !== undefined ||
+          !unobserved(kv, applied)))
+    )
+      return;
+  } else if (!Schema.is(Schema.Natural)(since) || since > now) return;
+  const chronology = journalChronology(
+    kv,
+    original,
+    state,
+    applied,
+    since,
+    now,
+  );
+  const journal = inspectJournal(
+    kv,
+    original,
+    source ?? null,
+    state,
+    applied,
+    pilot?.stages ?? [],
+    chronology.record,
+  );
+  if (!journal || (journal.count > 0 && pilot && !pilot.activated)) return;
+  const times = chronology.finish(
+    acknowledged,
+    kv.get("pending") !== undefined,
+  );
+  return times && { ...times, acknowledged };
+}
+
+export const legacyKey = "migration:legacy-source";
+export const decodeSource = Schema.decodeUnknownOption(ImportSource, {
+  onExcessProperty: "error",
+});
+const decodeAppliedTarget = Schema.decodeUnknownOption(Schema.NullOr(Target), {
+  onExcessProperty: "error",
+});
+const decodeModel = Schema.decodeUnknownOption(model, {
+  onExcessProperty: "error",
+});
+
+export function directTimeline(
+  kv: InspectionStore,
+  scope: typeof Scope.Type,
+  through: number,
+) {
+  const state = Option.getOrUndefined(decodeModel(kv.get("state")));
+  const applied = Option.getOrUndefined(decodeAppliedTarget(kv.get("applied")));
+  const original = Option.getOrUndefined(decodePointer(kv.get("original")));
+  if (
+    !state ||
+    state.staticScope !== scope ||
+    applied === undefined ||
+    !original ||
+    !samePointer(original, initialState) ||
+    kv.get("dispatch") !== true
+  )
+    return;
+  const times = switchTimes(kv, state, applied, through);
+  return times && { applied, ...times, gates: [], imports: [] };
+}
+
+export function matchesTarget(
+  pointer: typeof State.Type,
+  target: typeof Target.Type,
+) {
+  return (
+    pointer.current !== null &&
+    Generation.make(pointer.generation) === target.generation &&
+    ReleaseId.make(pointer.current) === target.plan.release &&
+    pointer.currentEvidence === target.plan.evidence
+  );
+}
+
+export type Staging = {
+  readonly instruction: typeof HandoverInstruction.Type;
+  readonly target: typeof Target.Type;
+};
+
+export const sameStaging = (a: Staging, b: Staging) =>
+  sameInstruction(a.instruction, b.instruction) &&
+  sameTarget(a.target, b.target);
+
+// A source superseded before execution rows existed can reserve a label,
+// but can never count as an approval or establish authority.
+export function legacySource(kv: Pick<InspectionStore, "get">) {
+  const raw = kv.get(legacyKey);
+  return raw === undefined ? null : Option.getOrUndefined(decodeSource(raw));
+}
+
+export function matchesImport(
+  source: typeof ImportSource.Type,
+  imports: readonly Staging[],
+  applied: typeof Target.Type,
+  pending: typeof Target.Type | undefined,
+  legacy: typeof ImportSource.Type | undefined,
+) {
+  if (
+    source.instruction.scope !== source.target.scope ||
+    !samePointer(source.instruction.original, source.instruction.expected) ||
+    !matchesTarget(source.instruction.original, source.target) ||
+    ((imports.length || legacy) &&
+      !imports.some((stage) => sameStaging(stage, source)))
+  )
+    return;
+  // confirmed() and dispatch both require a create-only manifest for
+  // this scope and generation. Operation labels alone are not unique
+  // across pilot stagings and the coordinator's own journal.
+  const manifests = new Map([[applied.generation, applied]]);
+  const agrees = (target: typeof Target.Type) => {
+    const prior = manifests.get(target.generation);
+    if (prior) return sameTarget(prior, target);
+    manifests.set(target.generation, target);
+    return true;
+  };
+  if (!agrees(source.target) || (pending !== undefined && !agrees(pending)))
+    return;
+  // Every staging needed confirmed() before Pause. advance() cannot
+  // rewind desired.json, and a pilot release always increments generation.
+  const original = source.instruction.original;
+  const labels = new Set([source.target.operation]);
+  const pointers = new Map([[original.generation, original]]);
+  for (const { instruction, target } of legacy
+    ? [legacy, ...imports]
+    : imports) {
+    if (
+      instruction._tag !== "Import" ||
+      instruction.scope !== source.target.scope ||
+      target.scope !== source.target.scope
+    )
+      return;
+    const pointer = instruction.original;
+    const prior = pointers.get(pointer.generation);
+    if (
+      pointer.generation > original.generation ||
+      (prior && !samePointer(prior, pointer)) ||
+      !samePointer(pointer, instruction.expected) ||
+      !matchesTarget(pointer, target) ||
+      !agrees(target)
+    )
+      return;
+    labels.add(target.operation);
+    pointers.set(pointer.generation, pointer);
+  }
+  return { labels, pointers: [...pointers.values()] };
+}
+
+// Inspect only the staged order and its time window. The caller retains
+// the full approval for the independent policy checks.
+type TransferWindow = {
+  readonly approval: { readonly order: Staging; readonly approvedAt: number };
+  readonly through: number;
+};
+
+// Receipt reads, a fresh activation, Restore and offline conversion must
+// agree on every retained execution. Legacy receipts can lack signed steps.
+export function inspectTransfer<Decision extends TransferWindow>(
+  kv: InspectionStore,
+  source: typeof ImportSource.Type,
+  history: NonNullable<ReturnType<typeof transitionReceipts>>,
+  {
+    imports,
+    transitions,
+  }: {
+    readonly imports: readonly Decision[];
+    readonly transitions: ReadonlyMap<
+      typeof HandoverInstruction.Type._tag,
+      Decision
+    >;
+  },
+  now: number,
+  mode:
+    | "signed"
+    | "restore"
+    | { readonly staticOrigin: typeof Target.Type | undefined },
+) {
+  if (!sameInstruction(source.instruction, history.instruction)) return;
+  const { receipts, applied } = history;
+  let earliest = 0;
+  for (const { approval } of imports)
+    earliest = Math.max(earliest, approval.approvedAt);
+  const legacy = legacySource(kv);
+  if (legacy === undefined) return;
+  const staging = matchesImport(
+    source,
+    imports.map(({ approval }) => approval.order),
+    applied,
+    history.pending,
+    legacy ?? undefined,
+  );
+  if (!staging) return;
+  // Only a frozen static conversion can corroborate an otherwise
+  // ambiguous acknowledgement. Signed inspection never takes this path.
+  const origin = typeof mode === "object" ? mode.staticOrigin : undefined;
+  if (origin) {
+    if (!sameTarget(origin, applied)) return;
+  } else if (
+    mode !== "restore" &&
+    applied.generation !== source.target.generation &&
+    staging.labels.has(applied.operation)
+  )
+    return;
+  const times = switchTimes(kv, history.state, applied, now, {
+    source,
+    stages: staging.pointers,
+    activated: receipts.some((step) => step.instruction._tag === "Activate"),
+  });
+  if (!times) return;
+  const gates: Decision[] = [];
+  for (const step of receipts) {
+    // Restore captures the last applied target. Earlier transitions used
+    // the staged pilot target, even if the coordinator has since advanced.
+    const expected =
+      step.instruction._tag === "Restore" ? applied : source.target;
+    const window = transitions.get(step.instruction._tag);
+    if (!window && mode !== "signed") continue;
+    if (!window) return;
+    gates.push(window);
+    const admission = window.approval;
+    earliest = Math.max(
+      earliest,
+      admission.approvedAt,
+      step.instruction._tag === "Restore" ? times.restoreAfter : 0,
+    );
+    if (
+      earliest > window.through ||
+      !sameInstruction(step.instruction, admission.order.instruction) ||
+      !sameTarget(expected, admission.order.target) ||
+      !matchesTarget(step.fence.pointer, admission.order.target)
+    )
+      return;
+  }
+  if (gates.length !== transitions.size) return;
+  return { staging, gates, times, earliest };
 }

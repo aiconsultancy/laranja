@@ -55,8 +55,9 @@ export const RecoveryReceipt = Schema.Struct({
   acknowledgedAt: Schema.Natural,
   authority: Authority,
 });
+const reconcilePrefix = "recovery:reconcile:";
 export const reconcileKey = (target: typeof Target.Type) =>
-  "recovery:reconcile:" + target.operation;
+  reconcilePrefix + target.operation;
 
 export const RollbackRecoveryReceipt = Schema.Struct({
   target: Target,
@@ -69,12 +70,14 @@ const decodeRollbackRecovery = Schema.decodeUnknownOption(
   RollbackRecoveryReceipt,
   strict,
 );
+const resumePrefix = "recovery:resume-rollback:";
 export const rollbackRecoveryKey = (target: typeof Target.Type) =>
-  "recovery:resume-rollback:" + target.operation;
+  resumePrefix + target.operation;
 
 export function rollbackRecovery(
   kv: ExecutionReader,
   target: typeof Target.Type,
+  through = Number.MAX_SAFE_INTEGER,
 ) {
   const saved = kv.get(rollbackRecoveryKey(target));
   if (saved === undefined) return undefined;
@@ -83,12 +86,31 @@ export function rollbackRecovery(
     Option.isNone(receipt) ||
     !sameTarget(receipt.value.target, target) ||
     receipt.value.authority.delegation ||
+    !isRollback(target.plan) ||
+    receipt.value.original !== executionEntry(kv, target)?.input.actor ||
+    receipt.value.recordedAt > through ||
+    receipt.value.recordedAt >= receipt.value.authority.expires ||
     !receipt.value.original.startsWith("user:") ||
     !receipt.value.operator.startsWith("user:") ||
     receipt.value.original === receipt.value.operator
   )
     return null;
   return receipt.value;
+}
+
+const sameClaim = Schema.toEquivalence(RollbackRecoveryReceipt);
+
+// Re-read under the acknowledgement transaction. A persisted takeover can
+// predate this request, but cannot postdate the switch it authorised.
+export function matchesRollbackClaim(
+  kv: ExecutionReader,
+  target: typeof Target.Type,
+  expected: typeof RollbackRecoveryReceipt.Type | undefined,
+  through: number,
+) {
+  const saved = rollbackRecovery(kv, target, through);
+  if (!expected) return saved === undefined;
+  return !!saved && sameClaim(saved, expected);
 }
 
 export function recoveryAttribution(
@@ -125,6 +147,9 @@ export function executionEntry(
   if (
     authority !== undefined &&
     input.action._tag === action &&
+    (input.action._tag === "Start"
+      ? input.action.fresh
+      : input.action.artifactVerified) &&
     input.allowed &&
     receipt.result === "executing" &&
     receipt.operation === operation &&
@@ -138,8 +163,13 @@ export function executionEntry(
   return undefined;
 }
 
-export function started(kv: ExecutionReader, target: typeof Target.Type) {
-  return executionEntry(kv, target) !== undefined;
+export function started(
+  kv: ExecutionReader,
+  target: typeof Target.Type,
+  executor?: Change["actor"],
+) {
+  const entry = executionEntry(kv, target);
+  return !!entry && (executor === undefined || entry.input.actor === executor);
 }
 
 // Both indexes and the snapshot commit in the caller's single SQLite transaction.
@@ -232,14 +262,39 @@ export function* slots(kv: JournalReader, prefix: string) {
   }
 }
 
+export const recoveryHoldKey = "recovery:hold";
+const commandPrefixes = ["admit:", "Approve:", "Start:", "Observe:", "Cancel:"];
+export function hasJournal(kv: JournalReader) {
+  return ["order:", ...commandPrefixes, "refresh:", "recovery:"].some(
+    (prefix) => Array.from(kv.list({ prefix, limit: 1 })).length > 0,
+  );
+}
+
+// On a frozen export, every auxiliary record must belong to a command
+// that replay checks. Chronology validates its contents and phase, including
+// rejection of recoveries on cancelled or incompatible admissions.
+export function linkedJournalEvidence(kv: JournalReader) {
+  for (const key of slots(kv, "refresh:"))
+    if (kv.get("Observe:" + key.slice("refresh:".length)) === undefined)
+      return false;
+  for (const key of slots(kv, "recovery:")) {
+    const prefix = [reconcilePrefix, resumePrefix].find((p) =>
+      key.startsWith(p),
+    );
+    if (!prefix || kv.get("admit:" + key.slice(prefix.length)) === undefined)
+      return false;
+  }
+  return true;
+}
+
 // Reuse the aggregate's pure prediction and reply. The receipt reader
 // supplies the same report checks used for the last applied target.
 export function inspectJournal(
   kv: JournalReader,
   original: typeof State.Type,
-  source: typeof Target.Type,
+  source: typeof Target.Type | null,
   retained: typeof Environment.definition.state.Type,
-  applied: typeof Target.Type,
+  applied: typeof Target.Type | null,
   stages: Iterable<typeof State.Type>,
   chronological: (
     input: Change,
@@ -247,10 +302,12 @@ export function inspectJournal(
     after: typeof Environment.definition.state.Type,
   ) => boolean,
 ) {
+  const environment = source?.scope ?? retained.staticScope;
+  if (!environment) return;
   const count = kv.get("count");
   if (!Schema.is(counter)(count)) return;
   const seed = Schema.decodeOption(Environment.definition.state)(
-    snapshot(source.scope, original),
+    snapshot(environment, original),
     strict,
   );
   const bind = proofBindings(original, stages, retained);
@@ -276,7 +333,7 @@ export function inspectJournal(
     const { scope, operation, plan, generation, action } = input;
     if (
       !authority ||
-      scope !== source.scope ||
+      scope !== environment ||
       commandKey(input) !== key ||
       operation !== receipt.operation ||
       cancelled.has(operation) ||
@@ -300,13 +357,14 @@ export function inspectJournal(
     state = outcome.state;
   }
   if (position !== count || !sameState(state, retained)) return;
-  if (inFlight(state) && state.generation === applied.generation)
+  if (inFlight(state) && state.generation === applied?.generation)
     served = state;
-  if (!sameTarget(served, applied)) return;
+  if (served && applied ? !sameTarget(served, applied) : served !== applied)
+    return;
 
   // Every indexed row above is distinct. Equal cardinality rules out
   // orphan commands, including a completely unindexed cancellation.
-  for (const prefix of ["admit:", "Approve:", "Start:", "Observe:", "Cancel:"])
+  for (const prefix of commandPrefixes)
     for (const _ of slots(kv, prefix)) if (--position < 0) return;
   return position === 0 ? { count } : undefined;
 }

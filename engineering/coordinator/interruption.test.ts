@@ -270,3 +270,34 @@ test(
     ),
   30000,
 );
+
+test(
+  "unsigned delivery returns a permanent conflict when the provider drifts",
+  () =>
+    Effect.runPromise(
+      withRuntime((runtime) =>
+        Effect.gen(function* () {
+          const scope = Scope.make("example/drift/staging");
+          const { target, deliver, provider } = yield* prepare(runtime, scope);
+          const replacement = { ...target, operation: "foreign" };
+          const namespace = yield* runtime.provider;
+          const body = yield* Schema.encodeEffect(
+            Schema.fromJsonString(Schema.Unknown),
+          )({ previous: null, target: replacement });
+          const response = yield* Effect.promise(() =>
+            namespace
+              .get(namespace.idFromName(scope))
+              .fetch("https://provider.test/", { method: "POST", body }),
+          );
+          expect(response.status).toBe(200);
+          expect(yield* deliver()).toBe(409);
+          expect(yield* provider).toEqual({
+            attempts: 1,
+            switches: 1,
+            target: replacement,
+          });
+        }),
+      ),
+    ),
+  30_000,
+);

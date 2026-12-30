@@ -15,7 +15,7 @@ import {
 
 import { State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
-import { advance, matchesDesired } from "./desired.ts";
+import { advance, matchesDesired, matchesManifest } from "./desired.ts";
 import {
   Change,
   Environment,
@@ -29,6 +29,7 @@ import {
   commandKey,
   JournalEntry,
   Receipt,
+  reconcileKey,
   records,
 } from "./journal.ts";
 import { rebuild, readHistory } from "./projection.ts";
@@ -60,8 +61,9 @@ const Message = Schema.TaggedUnion({
   Decide: { input: Change },
 });
 const model = Environment.definition.state;
-const sameTarget = Schema.toEquivalence(Target);
+const sameTarget = Schema.toEquivalence(Schema.NullOr(Target));
 const strict = { onExcessProperty: "error" } satisfies SchemaAST.ParseOptions;
+const readPending = Schema.decodeUnknownOption(Target, strict);
 const samePointer = Schema.toEquivalence(State);
 const sameCommand = Schema.toEquivalence(Change);
 const failure = (status: number) => new Response(null, { status });
@@ -159,34 +161,47 @@ export const confirmed = Effect.fnUntraced(function* (
   return current.target !== null && sameTarget(current.target, target);
 });
 
+// Inspect the records needed by each write after archive proof, inside the
+// caller's final writer and authority checks.
+type Admission = (
+  inspect: Effect.Effect<void, Response>,
+) => Effect.Effect<void, Response>;
+
 export const deliver = Effect.fnUntraced(function* (
   storage: DurableObjectState["storage"],
   bindings: Bindings,
   state: typeof model.Type,
   message: typeof Message.cases.Deliver.Type,
   checks: {
-    readonly beforeWrite: Effect.Effect<void, Response>;
-    readonly beforeAcknowledge?: Effect.Effect<void, Response>;
+    readonly beforeWrite: Admission;
+    readonly beforeAcknowledge?: Admission;
     // Inside the transaction, validate durable facts first, then return
     // the exact authorised clock sample or refuse without clearing pending.
-    readonly acknowledgementTime?: () => number | undefined;
+    readonly acknowledgementTime?: () => number | Response | undefined;
   },
 ) {
   const { kv } = storage;
   if (kv.get("dispatch") !== true || !inFlight(state)) return failure(409);
   const target = execution(state);
   if (!sameTarget(target, message.target)) return failure(409);
+  const requireMatch = (check: ReturnType<typeof matchesDesired>) =>
+    check.pipe(
+      Effect.mapError(() => failure(503)),
+      Effect.flatMap((ok) => (ok ? Effect.void : Effect.fail(failure(409)))),
+    );
+  const desiredTarget = requireMatch(matchesDesired(bindings.STORE, target));
   const previous = kv.get("applied");
   if (previous !== null && !Schema.is(Target)(previous)) return failure(500);
   const pending = kv.get("pending");
+  const dispatched = (record: unknown) =>
+    Option.exists(readPending(record), (intent) => sameTarget(intent, target));
   const applied = previous !== null && sameTarget(previous, target);
+  const reconciled = () => kv.get(reconcileKey(target)) !== undefined;
+  if (!applied && reconciled()) return failure(409);
   if (pending !== undefined || applied) {
     // Once a switch may have escaped, reconciliation must never re-create
     // missing or superseded desired state to make it agree with the journal.
-    if (
-      pending !== undefined &&
-      (!Schema.is(Target)(pending) || !sameTarget(pending, target))
-    )
+    if (pending !== undefined && (applied || !dispatched(pending)))
       return failure(500);
     if (applied)
       return (yield* confirmed(bindings, target))
@@ -195,23 +210,30 @@ export const deliver = Effect.fnUntraced(function* (
     if (!(yield* matchesDesired(bindings.STORE, target))) return failure(409);
   } else {
     const beforeAdvance = Effect.gen(function* () {
-      if (
-        state._tag === "recovering" &&
-        (!previous ||
-          !(yield* confirmed(bindings, previous).pipe(
-            Effect.mapError(() => failure(503)),
-          )))
-      ) {
+      // Preserve the original desired evidence on an unexplained switch.
+      // No pending record means the provider must still serve our predecessor.
+      const current = yield* bindings.PROVIDER.read(target.scope).pipe(
+        Effect.mapError(() => failure(503)),
+      );
+      if (!sameTarget(current.target, previous))
         return yield* Effect.fail(failure(409));
+      if (state._tag === "recovering") {
+        if (!previous) return yield* Effect.fail(failure(409));
+        yield* requireMatch(matchesDesired(bindings.STORE, previous));
       }
-      yield* checks.beforeWrite;
     });
     const desired = yield* advance(
       bindings.STORE,
       previous,
       target,
       message.stop === "manifest",
-      beforeAdvance,
+      checks.beforeWrite(beforeAdvance),
+      checks.beforeWrite(
+        Effect.andThen(
+          beforeAdvance,
+          requireMatch(matchesManifest(bindings.STORE, target)),
+        ),
+      ),
     );
     if (desired === "conflict") return failure(409);
     if (desired === "interrupted") return failure(503);
@@ -221,13 +243,7 @@ export const deliver = Effect.fnUntraced(function* (
     previous,
     target,
     Effect.gen(function* () {
-      if (
-        !(yield* matchesDesired(bindings.STORE, target).pipe(
-          Effect.mapError(() => failure(503)),
-        ))
-      )
-        return yield* Effect.fail(failure(409));
-      yield* checks.beforeWrite;
+      yield* checks.beforeWrite(desiredTarget);
       // Only mark a dispatch uncertain once the provider write is next.
       // A failure checking grants after advancing desired can be resumed.
       if (pending === undefined) kv.put("pending", target);
@@ -235,12 +251,16 @@ export const deliver = Effect.fnUntraced(function* (
   );
   if (provider === "conflict") return failure(409);
   if (message.stop === "provider") return failure(503);
-  if (checks.beforeAcknowledge) yield* checks.beforeAcknowledge;
+  if (checks.beforeAcknowledge) yield* checks.beforeAcknowledge(desiredTarget);
   const clock = yield* Clock.Clock;
   return storage.transactionSync(() => {
+    // An already matching provider can skip the dispatch hook entirely.
+    // Only the exact durable intent permits a new acknowledgement.
+    if (!dispatched(kv.get("pending")) || reconciled()) return failure(409);
     const appliedAt = checks.acknowledgementTime
       ? checks.acknowledgementTime()
       : clock.currentTimeMillisUnsafe();
+    if (appliedAt instanceof Response) return appliedAt;
     if (appliedAt === undefined) return failure(403);
     kv.put("appliedAt", appliedAt);
     kv.put("applied", target);
@@ -298,7 +318,7 @@ const handle = Effect.fnUntraced(function* (
       return storage.transactionSync(() => decide(kv, state, message.input));
     case "Deliver":
       return yield* deliver(storage, bindings, state, message, {
-        beforeWrite: Effect.void,
+        beforeWrite: (inspect) => inspect,
       });
     case "Provider":
       return Response.json(yield* bindings.PROVIDER.read(scope));
@@ -346,7 +366,11 @@ export class EnvironmentHost {
             onFailure: () => Effect.succeed(failure(400)),
             onSuccess: (message) =>
               handle(this.ctx, this.bindings, message).pipe(
-                Effect.orElseSucceed(() => failure(503)),
+                Effect.catch((error) =>
+                  Effect.succeed(
+                    error instanceof Response ? error : failure(503),
+                  ),
+                ),
               ),
           }),
         ),

@@ -9,6 +9,7 @@ import {
   decodeRecord,
   deliverAfterActivate,
   drill,
+  signedImports,
   execution,
   parties,
   pause,
@@ -68,9 +69,11 @@ test(
           gate[key] = timed;
           gate["handover:approval:" + approval.digest] = timed;
         }
-        const imported = decisions.find(
+        const imports = decisions.filter(
           (item) => item.order.instruction._tag === "Import",
         );
+        const imported = imports[0];
+        const executed = imports.map(({ digest }) => digest);
         const pause = decisions.find(
           (item) => item.order.instruction._tag === "Pause",
         );
@@ -136,34 +139,54 @@ test(
               },
             },
           };
-          yield* check(waiting, patch, status);
-          yield* check(settled, patch, status);
+          const signed = {
+            ...patch,
+            "migration:executed-imports": signedImports(...executed, digest),
+            ["handover:approval:" + digest]:
+              patch["handover:execution:" + digest],
+          };
+          yield* check(waiting, signed, status);
+          yield* check(settled, signed, status);
         }
         // A second order for the final generation can be approved
         // earlier, but must remain usable until the lower generation ran.
         const repeated = "c".repeat(64);
-        const versions = (expires: number, version: string) => ({
-          ["handover:execution:" + digest]: {
-            ...imported,
-            digest,
-            approvedAt: 8,
-            order: {
-              ...imported.order,
-              target: site.earlier,
-              instruction: site.importOrder,
+        const versions = (expires: number, version: string) => {
+          const rows = {
+            ["handover:execution:" + digest]: {
+              ...imported,
+              digest,
+              approvedAt: 8,
+              order: {
+                ...imported.order,
+                target: site.earlier,
+                instruction: site.importOrder,
+              },
             },
-          },
-          ["handover:execution:" + repeated]: {
-            ...imported,
-            digest: repeated,
-            approvedAt: 1,
-            authority: {
-              ...imported.authority,
-              expires,
-              policyVersion: version,
+            ["handover:execution:" + repeated]: {
+              ...imported,
+              digest: repeated,
+              approvedAt: 1,
+              authority: {
+                ...imported.authority,
+                expires,
+                policyVersion: version,
+              },
             },
-          },
-        });
+          };
+          return {
+            ...rows,
+            "migration:executed-imports": signedImports(
+              ...executed,
+              digest,
+              repeated,
+            ),
+            ["handover:approval:" + digest]:
+              rows["handover:execution:" + digest],
+            ["handover:approval:" + repeated]:
+              rows["handover:execution:" + repeated],
+          };
+        };
         const version = imported.authority.policyVersion;
         yield* check(waiting, versions(9, version), 200);
         yield* check(waiting, versions(8, version), 409);

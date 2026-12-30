@@ -1,26 +1,37 @@
-import type { DurableObjectStorage, R2Bucket } from "@cloudflare/workers-types";
+import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import { Effect, Option, Schema } from "effect";
 
 import { State } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
-import { Target } from "./delivery.ts";
 import {
-  HandoverApproval,
-  hasExecution,
-  decisionWindow,
+  type HandoverApproval,
+  ReopeningAttempts as Attempts,
+  reopeningAttemptsKey as attemptsKey,
+  reopeningKey as confirmedKey,
+  type Confirmation,
+  retainedReopenings,
   sameDecision,
+  attemptOrder,
+  decisionWindow,
   type ReadStore,
   type Decision,
 } from "./handover-approval.ts";
-import { HandoverInstruction } from "./handover.ts";
+import { LegacyConfirmation, readConfirmation } from "./handover-records.ts";
+import { readClose, recordClose, restoreOrderKey } from "./restore-close.ts";
 
 // Restore's last write returns control to the pilot in R2. SQLite keeps every
 // approval that attempted it and the exact fence version they could replace,
 // then one final record of the approval that R2 shows reopened the pilot.
-const confirmedKey = "handover:reopening";
-const attemptsKey = "handover:reopening-attempts";
+export const hasReopening = (kv: ReadStore) =>
+  kv.get(restoreOrderKey) !== undefined ||
+  kv.get(attemptsKey) !== undefined ||
+  kv.get(confirmedKey) !== undefined;
 
 type Approval = typeof HandoverApproval.Type;
+interface ReopeningStorage {
+  readonly transactionSync: DurableObjectStorage["transactionSync"];
+  readonly kv: ReadStore & Pick<DurableObjectStorage["kv"], "put" | "delete">;
+}
 type Pointer = typeof State.Type;
 interface Pilot {
   readonly text: string;
@@ -34,11 +45,8 @@ const strict = { onExcessProperty: "error" } as const;
 const PointerText = Schema.fromJsonString(State);
 const encodePointer = Schema.encodeEffect(PointerText);
 const decodePointer = Schema.decodeOption(PointerText, strict);
-const decodeConfirmed = Schema.decodeUnknownEffect(HandoverApproval, strict);
-const Attempts = Schema.Struct({
-  fence: Schema.String,
-  approvals: Schema.Array(HandoverApproval),
-});
+const confirmedWinner = (record: typeof Confirmation.Type) =>
+  "winner" in record ? record.winner : record;
 const decodeAttempts = Schema.decodeUnknownEffect(Attempts, strict);
 const stampOf = ({ digest, approvedAt }: Approval) => digest + ":" + approvedAt;
 
@@ -51,9 +59,6 @@ const readAttempts = Effect.fnUntraced(function* (kv: ReadStore) {
 
 // Project only the evidence needed to compare with R2. Never try to confirm
 // a write here, even if a stamp is visible on the live object.
-const sameTarget = Schema.toEquivalence(Target);
-const sameInstruction = Schema.toEquivalence(HandoverInstruction);
-const sameOrder = Schema.toEquivalence(HandoverApproval.fields.order);
 export const reopeningRecord = Effect.fnUntraced(function* (
   kv: ReadStore,
   execution: Approval | undefined,
@@ -61,6 +66,13 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   now: number,
   earliest: number = execution?.approvedAt ?? 0,
 ) {
+  const close = readClose(kv);
+  if (
+    close === null ||
+    (close &&
+      (close.digest !== execution?.digest || close.fence === sourceVersion))
+  )
+    return yield* Effect.fail(conflict());
   const decisions: Decision[] = [];
   const attempts = yield* readAttempts(kv);
   const saved = kv.get(confirmedKey);
@@ -68,50 +80,33 @@ export const reopeningRecord = Effect.fnUntraced(function* (
     if (attempts || saved !== undefined) return yield* Effect.fail(conflict());
     return { decisions, record: undefined };
   }
-  // A renewed approval can change time, and a backup can have a different
-  // order. One digest must always identify the same complete order.
-  // Each known renewal ended its predecessor's window, even when both
-  // have since been replaced. Keep the earliest feasible use per digest.
-  const orders = new Map([
-    [execution.digest, { approval: execution, earliest }],
-  ]);
+  const ordered = attemptOrder(kv, execution, earliest);
   let superseded = false;
   const matches = (approval: Approval) => {
     const window = decisionWindow(kv, approval, now, execution);
-    earliest = Math.max(earliest, approval.approvedAt);
-    if (!window || earliest > window.through) return false;
+    if (!window || !ordered(approval, window.through)) return false;
     if (!window.exact) superseded = true;
-    const { digest, order } = approval;
-    const previous = orders.get(digest);
-    if (previous) {
-      const prior = previous.approval;
-      if (
-        !sameOrder(prior.order, order) ||
-        (approval.approvedAt === prior.approvedAt
-          ? !sameDecision(approval, prior)
-          : approval.approvedAt < previous.earliest)
-      )
-        return false;
-    } else if (
-      hasExecution(kv, digest) ||
-      !sameInstruction(order.instruction, execution.order.instruction) ||
-      !sameTarget(order.target, execution.order.target)
-    )
-      return false;
     decisions.push(window);
-    orders.set(digest, { approval, earliest });
     return true;
   };
   if (saved !== undefined) {
-    const approval = yield* decodeConfirmed(saved).pipe(
-      Effect.mapError(conflict),
-    );
-    if (attempts || !matches(approval)) return yield* Effect.fail(conflict());
+    const confirmed = readConfirmation(saved, close);
+    if (!confirmed) return yield* Effect.fail(conflict());
+    const records = retainedReopenings(kv);
+    if (
+      !records ||
+      new Set(records.map(stampOf)).size !== records.length ||
+      !records.every(matches)
+    )
+      return yield* Effect.fail(conflict());
     return {
       decisions,
       record: superseded
         ? ({ _tag: "Superseded" } as const)
-        : ({ _tag: "Confirmed", stamp: stampOf(approval) } as const),
+        : ({
+            _tag: "Confirmed",
+            stamp: stampOf(confirmedWinner(confirmed)),
+          } as const),
     };
   }
   if (!attempts) return { decisions, record: { _tag: "NoRecord" } as const };
@@ -121,6 +116,7 @@ export const reopeningRecord = Effect.fnUntraced(function* (
   if (
     !fence ||
     fence === sourceVersion ||
+    (close?.fence && fence !== close.fence) ||
     !approvals.length ||
     !approvals.every(matches)
   )
@@ -148,61 +144,158 @@ export const findReopening = Effect.fnUntraced(function* (
   kv: ReadStore,
   pilot: Pilot,
   restored: Pointer,
+  marker: string,
 ) {
+  const close = readClose(kv);
+  if (close === null) return yield* Effect.fail(conflict());
   const unchanged = pilot.text === (yield* reopenedText(restored));
+  if (pilot.stamp !== undefined && !unchanged)
+    return yield* Effect.fail(conflict());
   const published = Option.exists(
     decodePointer(pilot.text),
     ({ generation }) => generation > restored.generation,
   );
   const saved = kv.get(confirmedKey);
   if (saved !== undefined) {
-    const approval = yield* decodeConfirmed(saved).pipe(
-      Effect.mapError(conflict),
-    );
+    const confirmed = readConfirmation(saved, close);
+    if (!confirmed) return yield* Effect.fail(conflict());
+    const approval = confirmedWinner(confirmed);
+    if (
+      close?.fence === pilot.version ||
+      ("winner" in confirmed && confirmed.history.fence === pilot.version)
+    )
+      return yield* Effect.fail(conflict());
+    if (pilot.stamp !== undefined && pilot.stamp !== stampOf(approval))
+      return yield* Effect.fail(conflict());
     return { approval, unchanged, published };
   }
   const attempts = yield* readAttempts(kv);
-  const approval = attempts?.approvals.find(
+  if (!attempts) {
+    if (
+      pilot.text !== marker ||
+      (close?.fence && close.fence !== pilot.version)
+    )
+      return yield* Effect.fail(conflict());
+    return;
+  }
+  // The original marker, exact reopened bytes or a later pilot generation
+  // are the only readable outcomes. Only an exact stamp can name a winner.
+  const paused = pilot.text === marker;
+  if (
+    (close?.fence && attempts.fence !== close.fence) ||
+    paused !== (attempts.fence === pilot.version) ||
+    (!paused && !unchanged && !published)
+  )
+    return yield* Effect.fail(conflict());
+  if (pilot.stamp === undefined) return;
+  const approval = attempts.approvals.find(
     (attempt) => stampOf(attempt) === pilot.stamp,
   );
-  return approval && unchanged ? { approval, unchanged, published } : undefined;
+  if (!approval) return yield* Effect.fail(conflict());
+  return { approval, unchanged, published };
 });
+
+function confirmation(
+  winner: Approval,
+  history: typeof Attempts.Type,
+  index: number,
+  legacy: boolean,
+) {
+  if (!legacy) return { winner, history };
+  return history.approvals.length === 1
+    ? winner
+    : LegacyConfirmation.make([history.fence, index, history.approvals]);
+}
 
 // The first confirmed reopening is final. No order can write another.
 export const confirmReopening = (
-  storage: Pick<DurableObjectStorage, "kv" | "transactionSync">,
+  storage: ReopeningStorage,
   approval: Approval,
+  validNow: () => boolean,
 ) =>
-  storage.transactionSync(() => {
-    const { kv } = storage;
-    if (kv.get(confirmedKey) === undefined) kv.put(confirmedKey, approval);
-    kv.delete(attemptsKey);
+  Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        const { kv } = storage;
+        if (kv.get(confirmedKey) !== undefined) return validNow();
+        const records = retainedReopenings(kv);
+        const index = records?.findIndex((row) => sameDecision(row, approval));
+        const history = kv.get(attemptsKey);
+        if (index === undefined || index < 0 || !Schema.is(Attempts)(history))
+          return false;
+        const close = readClose(kv);
+        if (close === null) return false;
+        const saved = confirmation(approval, history, index, !close?.fence);
+        if (!validNow()) return false;
+        kv.put(confirmedKey, saved);
+        if (close?.fence)
+          recordClose(kv, close.digest, close.fence, history.approvals.length);
+        kv.delete(attemptsKey);
+        return true;
+      }),
+    catch: () => deny(503),
   });
 
 export const reopenPilot = Effect.fnUntraced(function* (
-  storage: Pick<DurableObjectStorage, "kv" | "transactionSync">,
-  bucket: R2Bucket,
+  storage: ReopeningStorage,
+  bucket: {
+    put(
+      key: string,
+      value: string,
+      options: {
+        onlyIf: { etagMatches: string };
+        customMetadata: { approval: string };
+      },
+    ): Promise<unknown>;
+  },
   fence: Pilot,
   restored: Pointer,
-  approval: Approval,
+  { approval, validNow }: { approval: Approval; validNow: () => boolean },
 ) {
   const { kv } = storage;
   const body = yield* reopenedText(restored);
   const attempts = yield* readAttempts(kv);
   // A new version of the fence means that somebody closed the pilot again after
   // an attempt whose outcome is unknown.
-  if (attempts && attempts.fence !== fence.version)
+  const close = readClose(kv);
+  if (
+    close === null ||
+    (close?.fence && close.fence !== fence.version) ||
+    (attempts && attempts.fence !== fence.version)
+  )
     return yield* Effect.fail(conflict());
   const approvals = attempts?.approvals ?? [];
   const stamp = stampOf(approval);
-  if (!approvals.some((attempt) => stampOf(attempt) === stamp))
-    kv.put(
-      attemptsKey,
-      Attempts.make({
-        fence: fence.version,
-        approvals: [...approvals, approval],
+  const history = Attempts.make({
+    fence: fence.version,
+    approvals: approvals.some((attempt) => stampOf(attempt) === stamp)
+      ? approvals
+      : [...approvals, approval],
+  });
+  // An older write can still win. Let SQLite check every possible final
+  // value, including its extra winner, before risking an open pilot. No
+  // confirmation becomes visible until the R2 write is actually witnessed.
+  yield* Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        if (kv.get(confirmedKey) !== undefined) throw conflict();
+        for (const [index, winner] of history.approvals.entries())
+          kv.put(
+            confirmedKey,
+            confirmation(
+              structuredClone(winner),
+              history,
+              index,
+              !close?.fence,
+            ),
+          );
+        kv.delete(confirmedKey);
+        if (!validNow()) throw deny();
+        kv.put(attemptsKey, history);
       }),
-    );
+    catch: (error) => (error instanceof Response ? error : conflict()),
+  });
+  if (!validNow()) return yield* Effect.fail(deny());
   const saved = yield* Effect.tryPromise({
     try: () =>
       bucket.put("release", body, {
@@ -213,5 +306,6 @@ export const reopenPilot = Effect.fnUntraced(function* (
   });
   // An earlier attempt may have won. Repeating the order reads its stamp.
   if (!saved) return yield* Effect.fail(conflict());
-  confirmReopening(storage, approval);
+  if (!(yield* confirmReopening(storage, approval, validNow)))
+    return yield* Effect.fail(deny());
 });
