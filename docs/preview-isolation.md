@@ -16,6 +16,14 @@ Start the independent mutation audit before the first probe. Use a separate anon
 
 The observer must independently authenticate the decisions and confirm inventory completeness. This comparison cannot discover omitted aliases, test a live network or prove that an older URL still serves authorised clients. Direct API and authenticated sibling checks remain separate.
 
+## Check both private APIs directly
+
+Run `bun test tests/preview-direct-api.test.ts` for the [offline comparison](../src/hosts/preview-direct-api.ts). Give `assessDirectApiDenials` the original isolation registration and one authenticated trace. Begin the same independent mutation audit before the controls. Continuously verify HTTP 200 on the registered health path of each private API with the control identity. Correlate each control with the actual backend. Finish both controls before the first authorised seed read.
+
+While both controls are healthy, compare GET and PUT on each registered API origin twice, once anonymously and once with the registered client session. Neither caller has a Worker grant. Disable redirects. The observer must authenticate each 403 decision and correlate it with the exact request, backend and complete store access logs. Withhold the trace on disclosure, a read, a mutation, a gap in monitoring or an unknown ingress. Never include a token in the evidence. Follow with the complete authorised isolation rehearsal within the same 60-second audit window.
+
+This checks the supplied evidence for those two API origins only. Independently inventory all ingress and verify the controls and logs. Record which assessment ran. A matching advisory result grants no access and cannot establish namespace or database isolation.
+
 ## Compare the observations
 
 Retain the complete registration with the authenticated trace. Compare every field, including the registered aliases outside the current read trial. Preserve route order for comparison. Before starting, keep a separate complete inventory of both candidates’ hostnames for containment, including older and alternate URLs.
