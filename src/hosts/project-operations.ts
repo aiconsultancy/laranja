@@ -1,4 +1,4 @@
-import { Context, Effect, Equal, Schema, Struct } from "effect";
+import { Context, Effect, Equal, Scheduler, Schema, Struct } from "effect";
 
 import { RecordedOutcomeAcceptance } from "../release/index.ts";
 import type { verifier } from "./access.ts";
@@ -140,6 +140,25 @@ const describeConfig = Effect.fnUntraced(function* (
   }).pipe(Effect.mapError(() => reject(503)));
 });
 
+// A lazy handler may start in a later scheduler turn. On the local host,
+// sample again at entry and keep that check and the first synchronous work
+// together. Explicit suspension and interruption are still available.
+export function atDispatch<A, E, D, F>(
+  current: (() => boolean) | undefined,
+  run: () => Effect.Effect<A, E>,
+  refused: () => Effect.Effect<D, F>,
+) {
+  if (!current) return run();
+  if (!current()) return refused();
+  return Effect.gen(function* () {
+    if (!current()) return yield* refused();
+    return yield* Effect.suspend(run);
+  }).pipe(
+    Effect.interruptible,
+    Effect.provideService(Scheduler.PreventSchedulerYield, true),
+  );
+}
+
 // Keep the typed handler together with the codecs at the heterogeneous transport boundary.
 function operation<const N extends string, I, E, O, F>(
   {
@@ -172,12 +191,16 @@ function operation<const N extends string, I, E, O, F>(
       return yield* Effect.fail(reject(403));
     if (!allowed(session)) return yield* Effect.fail(reject(403));
     const parsed = yield* decode(args).pipe(Effect.mapError(() => reject(400)));
-    if (
-      (handoff && !handoff.current()) ||
-      (session.dispatchCurrent && !session.dispatchCurrent())
-    )
-      return yield* Effect.fail(reject(403));
-    const result = yield* execute(session, parsed);
+    const current = handoff
+      ? () =>
+          handoff.current() &&
+          (!session.dispatchCurrent || session.dispatchCurrent())
+      : session.dispatchCurrent;
+    const result = yield* atDispatch(
+      current,
+      () => execute(session, parsed),
+      () => Effect.fail(reject(403)),
+    );
     return yield* Schema.encodeEffect(output)(result).pipe(
       Effect.mapError(() => reject(503)),
     );

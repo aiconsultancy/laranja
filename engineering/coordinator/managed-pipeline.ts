@@ -315,10 +315,10 @@ function deliverPipeline<A>(
             return project(outcome.value, current);
           }),
         );
-      if (!current()) return Effect.fail(denied());
-      if (Exit.hasInterrupts(outcome) || Exit.hasDies(outcome))
-        return Effect.fail(unavailable());
-      return Effect.failCause(outcome.cause);
+      // A failure instruction can yield before its handler receives it.
+      // Keep every unsuccessful history lookup indistinguishable from a
+      // refusal, even if the session expires while the handler is queued.
+      return Effect.fail(denied());
     }),
     Effect.catchDefect(() => Effect.fail(denied())),
   );

@@ -384,7 +384,7 @@ test.each([
     }).pipe(Effect.scoped, Effect.runPromise),
 );
 
-test("a reader interruption with continuing authority withholds the result as unavailable", () =>
+test("a reader interruption with continuing authority reveals no history-specific error", () =>
   Effect.gen(function* () {
     const { db, reader, host } = yield* fixture;
     const halted: Host = {
@@ -393,7 +393,7 @@ test("a reader interruption with continuing authority withholds the result as un
     };
     expect(
       (yield* Effect.flip(readPipeline(db, halted, request(reader)))).phase,
-    ).toBe("store");
+    ).toBe("grant");
   }).pipe(Effect.scoped, Effect.runPromise));
 test("the private Pipeline page shows the signed result only while both grants hold", () =>
   Effect.gen(function* () {

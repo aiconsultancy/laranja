@@ -18,6 +18,7 @@ import {
   type ApplicationRelease,
 } from "./mcp-release.ts";
 import {
+  atDispatch,
   operations,
   projectCall,
   ProjectCall,
@@ -422,34 +423,36 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     return yield* dispatchProject(project, params);
   const parsed = decodeTool(params);
   if (!parsed) return invalidTool;
-  if (!permitted(local)) return toolError(-32003, "Access denied");
-  if (parsed.kind === "change")
-    return yield* dispatchChange(parsed.value, change);
-  const op = parsed.value;
-  switch (op.name) {
-    case "promote_preview":
-    case "rollback_release": {
-      const result = yield* Effect.result(dispatchRelease(op, release));
-      if (Result.isFailure(result)) return { error: result.failure };
-      return yield* structured(result.success);
+  const run = Effect.fnUntraced(function* () {
+    if (parsed.kind === "change")
+      return yield* dispatchChange(parsed.value, change);
+    const op = parsed.value;
+    switch (op.name) {
+      case "promote_preview":
+      case "rollback_release": {
+        const result = yield* Effect.result(dispatchRelease(op, release));
+        if (Result.isFailure(result)) return { error: result.failure };
+        return yield* structured(result.success);
+      }
+      case "release_handover":
+        return yield* readHandover(handover);
+      case "import_preview":
+        return yield* dispatchImport(op.arguments, endpoint, publish);
+      case "runner_status":
+      case "request_runner_update":
+        return yield* dispatchRunner(runner, op);
+      case "list_previews": {
+        const rows = yield* Effect.option(active);
+        if (rows._tag === "None")
+          return toolError(-32603, "Preview records unavailable");
+        return yield* structured(previewList(rows.value, endpoint));
+      }
     }
-    case "release_handover":
-      return yield* readHandover(handover);
-    case "import_preview":
-      return yield* dispatchImport(op.arguments, endpoint, publish);
-    case "runner_status":
-    case "request_runner_update":
-      return yield* dispatchRunner(runner, op);
-    case "list_previews": {
-      const rows = yield* Effect.option(active);
-      if (rows._tag === "None")
-        return toolError(-32603, "Preview records unavailable");
-      return yield* structured(previewList(rows.value, endpoint));
-    }
-  }
+  });
+  return yield* atDispatch(local, run, () =>
+    Effect.succeed(toolError(-32003, "Access denied")),
+  );
 });
-const permitted = (current?: () => boolean) =>
-  current === undefined || current();
 
 type SessionCheck = (stage?: "discovery") => boolean;
 const finishDiscovery = (response: Response, current?: SessionCheck) =>

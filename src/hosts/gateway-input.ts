@@ -1,7 +1,7 @@
 import { Clock, Effect, Stream } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
-import type { PipelineHandoff } from "./project-operations.ts";
+import { PipelineHandoff } from "./project-operations.ts";
 import { verificationClock } from "./verification-clock.ts";
 const error = (status: number) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
@@ -160,24 +160,37 @@ export class PipelineRequest extends Request {
 
 // A fresh runtime drops the local handoff. The request still belongs to
 // the CLI and cannot become an ordinary project request in that runtime.
-export const admitPipeline = Effect.fnUntraced(function* (
+// Capture ownership once in acquire, before interruption can skip cleanup.
+export function admitPipeline<A, E>(
   request: Request,
-  handoff: typeof PipelineHandoff.Service,
   installed: boolean,
+  scoped: boolean,
+  handle: Effect.Effect<A, E>,
 ) {
-  if (
-    handoff
-      ? handoff.accept(request, yield* Effect.fiber) && installed
-      : !(request instanceof PipelineRequest) &&
-        (!request.headers.has(pipelineMarker) ||
-          new URL(request.url).pathname !== "/p/project")
-  )
-    return;
-  yield* Effect.uninterruptible(
-    handoff ? handoff.release(request) : releaseUnread(request),
+  const admission = Effect.gen(function* () {
+    const handoff = yield* PipelineHandoff;
+    const caller = yield* Effect.fiber;
+    const accepted = yield* Effect.try({
+      try: () =>
+        handoff
+          ? handoff.accept(request, caller) && installed
+          : !(request instanceof PipelineRequest) &&
+            (!request.headers.has(pipelineMarker) ||
+              new URL(request.url).pathname !== "/p/project"),
+      catch: () => error(403),
+    }).pipe(Effect.orElseSucceed(() => false));
+    return { accepted, handoff };
+  });
+  return Effect.acquireUseRelease(
+    admission,
+    ({ accepted }): Effect.Effect<A, E | Response> =>
+      accepted ? handle : Effect.fail(error(403)),
+    ({ accepted, handoff }) => {
+      if (!accepted && handoff) return handoff.release(request);
+      return !accepted || scoped ? releaseUnread(request) : Effect.void;
+    },
   );
-  return yield* Effect.fail(error(403));
-});
+}
 
 // Sync checks deferred interruption before the next continuation.
 export function deliverResponse(ready: Response | (() => Response)) {

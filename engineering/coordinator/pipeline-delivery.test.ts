@@ -220,3 +220,127 @@ test("interruption at MCP admission joins cancellation of the unread body", () =
     expect(joined).toBe(true);
   }).pipe(Effect.scoped, Effect.runPromise);
 });
+
+test.each(["json", "html"])(
+  "a %s lookup failure stays private through a scheduler yield",
+  (mode) =>
+    Effect.gen(function* () {
+      const { db, host, reader } = yield* fixture;
+      const input = request(reader, mode === "html" ? url + "/view" : url);
+      let joined = false;
+      const remove = input.signal.removeEventListener.bind(input.signal);
+      input.signal.removeEventListener = (
+        ...args: Parameters<AbortSignal["removeEventListener"]>
+      ) => {
+        remove(...args);
+        if (args[0] === "abort") {
+          joined = true;
+        }
+      };
+      let withdrawn = false;
+      let delivered = false;
+      const scheduler = new Scheduler.MixedScheduler();
+      scheduler.shouldYield = () => {
+        if (!joined || withdrawn || delivered) return false;
+        withdrawn = true;
+        return true;
+      };
+      const read = readPipeline(
+        db,
+        {
+          ...host,
+          permitted(...args) {
+            return !withdrawn && host.permitted(...args);
+          },
+          reader(who) {
+            return { ...host.reader(who), read: () => Effect.interrupt };
+          },
+        },
+        input,
+      );
+      yield* read.pipe(
+        Effect.catch((failure) => {
+          delivered = true;
+          expect(failure.phase).toBe("grant");
+          return Effect.void;
+        }),
+        Effect.provideService(Scheduler.Scheduler, scheduler),
+      );
+      expect(joined).toBe(true);
+      expect(withdrawn).toBe(true);
+      expect(delivered).toBe(true);
+    }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each(["authorization", "mcp-auth", "project", "mcp", "unscoped"] as const)(
+  "abort before dispatch joins %s cleanup",
+  (phase) => {
+    const controller = new AbortController();
+    return Effect.gen(function* () {
+      const { db, host, reader } = yield* fixture;
+      const env = {
+        ...site().env,
+        ACCESS_POLICY: yield* Schema.encodeEffect(
+          Schema.fromJsonString(Schema.Unknown),
+        )(binding.policy),
+      };
+      if (phase === "unscoped") env.ACCESS_POLICY = site().env.ACCESS_POLICY;
+      const authenticate = phase === "authorization" || phase === "mcp-auth";
+      let verifierClosed = false;
+      let bodyClosed = false;
+      const execute = Effect.runPromiseWith(yield* Effect.context<never>());
+      const stalled = Effect.callback<never>(() => {
+        controller.abort();
+        return Effect.delay(
+          Effect.sync(() => {
+            verifierClosed = true;
+          }),
+          "10 millis",
+        );
+      });
+      const handle = gatewayHandler(
+        authenticate ? () => stalled : trackedAccess,
+        undefined,
+        pipelineReader(db, host),
+      );
+      const input = new Request(
+        origin +
+          "/p/" +
+          (phase === "mcp-auth" || phase === "mcp" || phase === "unscoped"
+            ? "mcp"
+            : "project"),
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Cf-Access-Jwt-Assertion": reader,
+            "Content-Length": "1",
+            "Content-Type": "application/json",
+            "X-Laranja-Command": "1",
+          },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                controller.abort();
+              },
+              cancel() {
+                return execute(
+                  Effect.sync(() => {
+                    bodyClosed = true;
+                  }).pipe(Effect.delay("12 millis")),
+                );
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        },
+      );
+      const response = yield* handle(input, env).pipe(
+        Effect.timeout("1 second"),
+      );
+      expect(response.status).toBe(403);
+      expect(verifierClosed).toBe(authenticate);
+      expect(bodyClosed).toBe(true);
+    }).pipe(Effect.scoped, Effect.runPromise);
+  },
+);

@@ -40,7 +40,6 @@ import {
   admitPipeline,
   commandBody,
   form,
-  releaseUnread,
   deliverResponse,
 } from "./gateway-input.ts";
 import {
@@ -940,7 +939,6 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
   ) {
-    yield* admitPipeline(request, yield* PipelineHandoff, Boolean(preview));
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");
@@ -980,12 +978,12 @@ export function gatewayHandler(
   });
   // Keep the request inside the caller's lifetime for in-process clients.
   return (request: Request, env: Bindings) =>
-    handle(request, env).pipe(
-      Effect.ensuring(
-        scopedInput(new URL(request.url).pathname)
-          ? releaseUnread(request)
-          : Effect.void,
-      ),
+    admitPipeline(
+      request,
+      Boolean(preview),
+      scopedInput(new URL(request.url).pathname),
+      handle(request, env),
+    ).pipe(
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
       ),
