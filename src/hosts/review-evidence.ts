@@ -25,6 +25,8 @@ const critical = Schema.Struct({
   authors: Schema.Array(ReviewDispatch.fields.identity).check(
     Schema.isMinLength(1),
   ),
+  // The attempt whose reviewer holds approval rights on the component.
+  approver: ReviewDispatch.fields.dispatchId,
   // A clean slate of three original dispatches in journal order. Never
   // select three favourable rows out of a longer or unresolved history.
   attempts: Schema.Tuple([independent, independent, independent]),
@@ -32,7 +34,8 @@ const critical = Schema.Struct({
 type Verified = typeof critical.Type;
 type Host = {
   // Re-authenticate the complete independent dispatch log, evidence bytes
-  // and scope under a single exclusive operator fence.
+  // and scope under a single exclusive operator fence. Name an approver only
+  // after checking their current approval rights. Otherwise return null.
   readonly current: () => typeof critical.Encoded | null;
 };
 const decode = Schema.decodeUnknownOption(critical, strict);
@@ -48,7 +51,7 @@ const snapshot = Option.liftThrowable((value: typeof ReviewSubject.Type) =>
   structuredClone(value),
 );
 
-function eligible({ attempts, authors, subject }: Verified) {
+function eligible({ approver, attempts, authors, subject }: Verified) {
   const models = new Set<string>();
   for (const { dispatch, submission } of attempts) {
     if (
@@ -63,13 +66,15 @@ function eligible({ attempts, authors, subject }: Verified) {
     )
       return false;
     if (reviewerRefusal(dispatch)) return false;
+    if (dispatch.dispatchId === approver) continue;
     if (dispatch.role._tag === "agent" && dispatch.role.model)
       models.add(dispatch.role.model);
   }
-  // Both prescribed models review. The third approver can be a person or
-  // another eligible agent, always under a separate identity.
+  // The approver can be a person or an agent, and never fills a reviewer
+  // slot. The other two must cover both prescribed models.
   return (
     models.size === 2 &&
+    attempts.some(({ dispatch }) => dispatch.dispatchId === approver) &&
     (["identity", "principal", "provenance", "dispatchId"] as const).every(
       (field) =>
         new Set(attempts.map(({ dispatch }) => dispatch[field])).size === 3,
@@ -130,6 +135,7 @@ export const criticalReviewEvidence = (
       return {
         subject: verified.subject,
         preset: "critical" as const,
+        approver: verified.approver,
         dispatches: verified.attempts.map(
           ({ dispatch }) => dispatch.dispatchId,
         ),
