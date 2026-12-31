@@ -21,10 +21,16 @@ import { Target } from "./delivery.ts";
 import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { history } from "./history.ts";
-import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
+import {
+  recoveryHoldKey,
+  rollbackRecovery,
+  started,
+  startedEmpty,
+} from "./journal.ts";
 import { platformPreflight } from "./platform.ts";
 import { reconcile } from "./reconcile.ts";
 import { resumeRollback } from "./rollback-recovery.ts";
+import { afterPredecessor, switchJournal } from "./timeline.ts";
 import {
   environmentRequest,
   servingRequest,
@@ -32,13 +38,7 @@ import {
   validApplied,
 } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
-import {
-  afterPredecessor,
-  canSeed,
-  checkWriter,
-  switchJournal,
-  type TrustedBindings,
-} from "./writer.ts";
+import { canSeed, checkWriter, type TrustedBindings } from "./writer.ts";
 
 const sameTarget = Schema.toEquivalence(Schema.NullOr(Target));
 const samePlan = Schema.toEquivalence(Target.fields.plan);
@@ -448,6 +448,7 @@ const execute = Effect.fnUntraced(function* (
       saved.staticScope !== scope
     )
       return deny(500);
+    if (!startedEmpty(kv)) return deny(409);
     const prior = replay(kv, session);
     if (prior) {
       yield* current(bindings.CONTROL, session);

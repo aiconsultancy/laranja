@@ -29,7 +29,7 @@ test("a missing environment binding cannot silently enable pilot writes or serve
   ).toBe(503);
 });
 
-test("the gateway binds the operator to its own origin, scope and trusted writer epoch", async () => {
+test("the gateway binds the operator to its own origin and scope", async () => {
   const bindings = env();
   const origin = "https://example.test";
   const check = {

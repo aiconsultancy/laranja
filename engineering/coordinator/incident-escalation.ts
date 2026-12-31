@@ -327,12 +327,11 @@ function appliedExecution(kv: JournalReader, snapshot: Escalation) {
       source,
       state.value,
       target,
-      [original.value],
       chronology.record,
     )
   )
     return false;
-  const window = chronology.finish(true, false)?.windows[0];
+  const window = chronology.finish(true, false)?.[0];
   return window !== undefined && corroborated(snapshot, window);
 }
 

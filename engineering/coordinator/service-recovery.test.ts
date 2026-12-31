@@ -6,8 +6,8 @@ import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { identities } from "./identity-fixture.ts";
 import { HistoryRow } from "./journal.ts";
-import { withRuntime } from "./runtime.ts";
-import { json, success } from "./selected-fixture.ts";
+import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
+import { success } from "./selected-fixture.ts";
 import {
   access,
   agent,
@@ -17,26 +17,14 @@ import {
   runner,
   scope,
 } from "./signed-fixture.ts";
-import { applyOrigin, readOrigin } from "./static-origin.ts";
-
-const withServices = <E>(
-  use: (
-    host: Parameters<Parameters<typeof withRuntime>[0]>[0],
-    keys: Effect.Success<ReturnType<typeof identities>>,
-  ) => Effect.Effect<void, E>,
-) =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const keys = yield* identities();
-      yield* withRuntime((host) => use(host, keys), keys.jwks);
-    }),
-  );
+import { readOrigin } from "./static-origin.ts";
 
 test.each([false, true])(
   "direct service rollback survives restart (replace operator %s)",
   (replace) =>
-    withServices((host, keys) =>
-      Effect.gen(function* () {
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      const recover = Effect.fnUntraced(function* (host: CoordinatorRuntime) {
         const approver = "service:review.access";
         const successor = "service:recovery.access";
         const expires = (yield* Clock.currentTimeMillis) + 600_000;
@@ -55,15 +43,7 @@ test.each([false, true])(
             ...client.target,
             generation: base + 1,
           });
-          yield* client.put(scope + "/observation", {
-            observer,
-            target: live,
-            healthy: true,
-            observedAt: yield* Clock.currentTimeMillis,
-          });
-          yield* success(
-            yield* client.post(observer, { action: "Observe", target: live }),
-          );
+          yield* client.observe(live);
           return { client, live };
         });
         const first = yield* promote(0);
@@ -72,17 +52,7 @@ test.each([false, true])(
         const plan = first.live.plan;
         if (!plan.evidence)
           return yield* Effect.die("Missing retained evidence");
-        const store = yield* host.bucket;
-        const bundle = yield* json({
-          html: Buffer.from(first.client.html).toString("base64"),
-          css: null,
-        });
-        yield* Effect.promise(() =>
-          store.put("verified/" + plan.evidence, first.client.bytes),
-        );
-        yield* Effect.promise(() =>
-          store.put("assets/" + plan.release, bundle),
-        );
+        yield* first.client.archive;
         const rules = {
           ...candidate.rules,
           policy: {
@@ -100,10 +70,7 @@ test.each([false, true])(
             (principal) => ({ principal, expires }),
           ),
         };
-        yield* host.restartWithOrigin;
-        expect(
-          yield* applyOrigin(yield* host.origin, null, applied, Effect.void),
-        ).toBe("applied");
+        expect(yield* readOrigin(yield* host.origin, scope)).toEqual(applied);
         yield* configure(rules);
         const rollback = yield* Schema.decodeEffect(Target)({
           ...applied,
@@ -143,7 +110,7 @@ test.each([false, true])(
           actor: agent,
           result: "executing",
         });
-        yield* host.restartWithOrigin;
+        yield* host.restart;
         if (replace) {
           const nominated = {
             ...rules,
@@ -178,7 +145,7 @@ test.each([false, true])(
           yield* configure({ ...nominated, revoked: [agent] });
           expect((yield* send(agent, "Deliver")).status).toBe(403);
           expect((yield* resume).status).toBe(200);
-          yield* host.restartWithOrigin;
+          yield* host.restart;
           expect((yield* resume).status).toBe(200);
         } else {
           expect((yield* send(successor, "Deliver")).status).toBe(409);
@@ -221,7 +188,7 @@ test.each([false, true])(
         expect(yield* observe(successor)).toBe(409);
         yield* configure(current);
         expect(yield* observe(observer)).toBe(200);
-        yield* host.restartWithOrigin;
+        yield* host.restart;
         const observedAt = yield* Clock.currentTimeMillis;
         yield* put(scope + "/observation", {
           observer,
@@ -257,7 +224,8 @@ test.each([false, true])(
             result: "verified",
           });
         }
-      }),
-    ),
+      });
+      yield* withRuntime(recover, keys.jwks, "origin");
+    }).pipe(Effect.runPromise),
   30000,
 );

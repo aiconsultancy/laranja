@@ -34,53 +34,27 @@ import {
   runner,
   scope,
 } from "./signed-fixture.ts";
-import { seed } from "./worker.ts";
 
-test.each(["empty seed", "cancelled reservation"])(
-  "a new Request rechecks the writer after proof verification across restart (%s)",
-  (history) =>
+test(
+  "a new Request rechecks the writer after proof verification across restart",
+  () =>
     Effect.gen(function* () {
       const keys = yield* identities();
       yield* withRuntime(
         (host) =>
           Effect.gen(function* () {
             const client = yield* access(host, keys);
-            if (history === "empty seed") {
-              // Previous direct writers seeded before they verified the proof.
-              const rows = new Map<string, unknown>();
-              expect(
-                seed(
-                  { get: rows.get.bind(rows), put: rows.set.bind(rows) },
-                  scope,
-                  initialState,
-                  true,
-                ).status,
-              ).toBe(201);
-              const loaded = yield* host.request(
-                scope,
-                new Request("https://coordinator.test/fixture-snapshot", {
-                  method: "PUT",
-                  body: yield* json(Object.fromEntries(rows)),
-                }),
-              );
-              expect(loaded.status).toBe(200);
-            } else {
-              const target = {
-                ...client.target,
-                operation: Target.fields.operation.make("earlier"),
-              };
-              for (const action of ["Request", "Cancel"])
-                yield* success(
-                  yield* client.post(operator, { action, target }),
-                );
-            }
+            const target = {
+              ...client.target,
+              operation: Target.fields.operation.make("earlier"),
+            };
+            for (const action of ["Request", "Cancel"])
+              yield* success(yield* client.post(operator, { action, target }));
             const inspect = host
               .request(scope, new Request("https://coordinator.test/"))
               .pipe(Effect.flatMap(success));
             const before = yield* inspect;
-            expect(before).toMatchObject({
-              count: history === "empty seed" ? 0 : 2,
-            });
+            expect(before).toMatchObject({ count: 2 });
             yield* host.restart;
             yield* client.put(scope + "/approval-fault", "publish-gateway");
             const status = yield* client.status(operator, "Request");
@@ -95,6 +69,83 @@ test.each(["empty seed", "cancelled reservation"])(
             yield* client.accepted(operator, "Request", "reserved");
             yield* client.accepted(operator, "Cancel", "cancelled");
             yield* client.accepted(operator, "Request", "reserved");
+          }),
+        keys.jwks,
+        "approval",
+      );
+    }).pipe(Effect.runPromise),
+  30000,
+);
+
+test(
+  "damaged or foreign storage refuses every command and stays unchanged",
+  () =>
+    Effect.gen(function* () {
+      const keys = yield* identities();
+      yield* withRuntime(
+        (host) =>
+          Effect.gen(function* () {
+            const client = yield* access(host, keys);
+            const { policy } = client.rules;
+            const changeScope = { organizationId: "example", projectId: "app" };
+            yield* client.configure({
+              ...client.rules,
+              policy: { ...policy, changeScope },
+            });
+            const inspect = host
+              .request(scope, new Request("https://coordinator.test/"))
+              .pipe(Effect.flatMap(success));
+            const refuse = Effect.fnUntraced(function* (
+              rows: Record<string, unknown>,
+              commands: readonly (readonly [string, string])[],
+            ) {
+              const loaded = yield* host.request(
+                scope,
+                new Request("https://coordinator.test/fixture-snapshot", {
+                  method: "PUT",
+                  body: yield* json(rows),
+                }),
+              );
+              expect(loaded.status).toBe(200);
+              for (const [who, action] of commands)
+                expect(yield* client.status(who, action)).toBe(409);
+              expect(yield* inspect).toEqual(rows);
+            });
+            // Records without a state must never be seeded over.
+            for (const rows of [{ count: 3 }, { "refresh:other": {} }])
+              yield* refuse(rows, [[operator, "Request"]]);
+            const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+              yield* success(
+                yield* client.post(operator, {}, scope, "/_environment"),
+              ),
+            );
+            expect(view.actions).toEqual([]);
+            expect(view.blockers.join(" ")).toContain("not empty");
+
+            yield* client.configure(client.rules);
+            yield* refuse({}, []);
+            yield* client.accepted(operator, "Request", "reserved");
+            const decode = Schema.decodeUnknownEffect(
+              Schema.Record(Schema.String, Schema.Unknown),
+            );
+            const reserved = yield* decode(yield* inspect);
+            const other = { ...initialState, generation: 1 };
+            yield* refuse({ ...reserved, original: other }, [
+              [operator, "Request"],
+              [reviewer, "Approve"],
+              [operator, "Cancel"],
+            ]);
+            yield* refuse(reserved, []);
+            yield* client.accepted(reviewer, "Approve", "approved");
+            const approved = yield* decode(yield* inspect);
+            for (const orphan of [
+              "refresh:other",
+              "recovery:reconcile:other",
+              "recovery:other",
+            ])
+              yield* refuse({ ...approved, [orphan]: {} }, [[runner, "Start"]]);
+            yield* refuse(approved, []);
+            yield* client.accepted(runner, "Start", "executing");
           }),
         keys.jwks,
         "approval",

@@ -22,13 +22,9 @@ import {
   started,
 } from "./journal.ts";
 import { recoveryRole } from "./permissions.ts";
+import { afterPredecessor, switchJournal } from "./timeline.ts";
 import { confirmed, execution } from "./worker.ts";
-import {
-  afterPredecessor,
-  checkWriter,
-  switchJournal,
-  type TrustedBindings,
-} from "./writer.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
 const strict = { onExcessProperty: "error" } as const;

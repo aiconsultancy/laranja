@@ -201,13 +201,23 @@ take over from. The first signed Request creates the journal at generation zero.
 2. Create `<scope>/rules` in CONTROL with the installation policy, the observer
    and an expiry for each principal. People and agents use the same roles.
 3. [Check Access](#check-access) with each identity.
-4. Set `ENVIRONMENTS` and `ENVIRONMENT_SCOPE` on the gateway. It then refuses
-   direct promotion and rollback and serves the coordinator's confirmed target.
+4. Deploy a new gateway bound to the new STORE with `ENVIRONMENTS` and
+   `ENVIRONMENT_SCOPE` set. It refuses direct promotion and rollback and serves
+   the coordinator's confirmed target. It has nothing to serve until step 5, so
+   do not add these bindings to a gateway that is already serving a site.
 5. Ship a release through Request, Approve, Start, Deliver and Observe.
 
-To replace an existing site, publish it again as the first release of a new
-environment and move the route once it has been observed. Keep the old gateway
-and its bucket until then. Moving the route back is the recovery path.
+To replace an existing site:
+
+1. Stop publishing on the old gateway. A later release there would be lost when
+   the route moves.
+2. Publish the site again as the first release of a new environment.
+3. Once it has been observed, move the route. Check the live hostname, sign-in
+   and content from outside.
+4. Keep the old gateway and its bucket unchanged. Moving the route back is the
+   only recovery path, because a first release has no predecessor to roll back to.
+5. Retire the old gateway after the new environment has a second observed release
+   and a rollback has been proven.
 
 Run `bun test trusted.test.ts selected.test.ts writer-admission.test.ts` here.
 
@@ -447,7 +457,7 @@ Run `bun test ./hold-approval.test.ts -t "lost provider reply|readback-hold"` he
 
 1. Keep the original incident digest, application target, gateway evidence, signed identity and frozen policy under independent operator control. Start the elapsed clock before sampling `ownerAfter`, before sign-in or the recovery probe. Use a trusted monotonic clock that counts suspension. Retain the original window and wall-clock readings across client sessions and coordinator restarts. The test simulates suspension with an offset. It does not verify a system clock during real sleep.
 2. Compare the dashboard at `/p/environment`, the `laranja environment get --json` request and HTTP MCP `get_environment` before and after restart. Check the incident and held application against the operator’s records. Compare the installed, promoted and restored gateway deployments separately. The coordinator supplies the reconciliation timestamp `recordedAt` from its saved receipt. Compare the full UTC value in the dashboard time element’s `datetime` attribute. The visible text omits milliseconds. Check application health independently.
-3. Keep the same grants, approval and dispatch deadlines and 30-second confirmation window through final output. Forward the exact original signed assertion with its original deadline across both restarts. A new signed session cannot renew the confirmation. The operator gateway permits the dashboard read and the project and MCP endpoints for that one tool. Missing bindings and a mixed writer epoch fail closed. The fixture uses the ordinary CLI parser with a private in-process handler bound to the operator’s origin and assertion. It ignores CLI connection settings. The public CLI has no recovery switch.
+3. Keep the same grants, approval and dispatch deadlines and 30-second confirmation window through final output. Forward the exact original signed assertion with its original deadline across both restarts. A new signed session cannot renew the confirmation. The operator gateway permits the dashboard read and the project and MCP endpoints for that one tool. Missing bindings fail closed. The fixture uses the ordinary CLI parser with a private in-process handler bound to the operator’s origin and assertion. It ignores CLI connection settings. The public CLI has no recovery switch.
 4. Keep HTTP replies private until the independent operator host checks the same window and hands them to the client synchronously. Retain the same operator binding across all three comparisons.
 
 **Host duties.** Forward every disconnect to the original signal. Use intact same-runtime Request and AbortSignal objects with working native accessors. Bound signing-key lookup, transport lookup and dispatch so they settle promptly even after disconnect. A stalled transport prevents cleanup from finishing. Keep an interruption guard around the read and client handoff. The signed adapter retains the shared window through its resource cleanup and returns the private reply synchronously after a final check. From that return the host owns the reply and must recheck live authority before delivery.
@@ -460,7 +470,7 @@ Run `bun test ./hold-approval.test.ts -t "lost provider reply|readback-hold"` he
 
 On interruption the gateway closes the window, starts cancelling unread input and waits for both cancellation and pending JWT verification, including signing-key lookup. When refusing a request before reading its body, the gateway closes the window first and joins cancellation of the untouched input. The adapter cancels stalled input on abort and joins both cancellation and any pending transport lookup. Interrupting a read closes the shared window and signals the Workerd fetch, including while it waits for headers. The adapter masks interruption during response acquisition. Both the gateway and adapter wait for outstanding requests to finish, including cancellation of unread bodies that arrive late. After cleanup the adapter checks the binding, abort signal and operator window before returning success.
 
-**Evidence.** Only a 200 with the expected canonical recovery record keeps the window open. Check the exact project response, MCP tool catalogue and both MCP representations against the operator’s pinned evidence before delivery. A leading byte-order mark also invalidates a canonical reply. The host compares dashboard bytes to the same renderer’s output for the pinned record before delivery. The rehearsal checks the rendered fields against the CLI output. A missing namespace, writer epoch, failed read or CLI failure closes the window across all clients and coordinator restarts. The rehearsal keeps one successful window across both restarts and uses separate windows for independent failures, including each client’s refusal before reconciliation.
+**Evidence.** Only a 200 with the expected canonical recovery record keeps the window open. Check the exact project response, MCP tool catalogue and both MCP representations against the operator’s pinned evidence before delivery. A leading byte-order mark also invalidates a canonical reply. The host compares dashboard bytes to the same renderer’s output for the pinned record before delivery. The rehearsal checks the rendered fields against the CLI output. A missing namespace, failed read or CLI failure closes the window across all clients and coordinator restarts. The rehearsal keeps one successful window across both restarts and uses separate windows for independent failures, including each client’s refusal before reconciliation.
 
 **Stop on refusal.** If the gateway reports a refused action or stale input during this read, treat the recovery evidence as unconfirmed. Keep writes held and reconcile independently. Do the same after withdrawal, clock regression, loss of the operator process or its clock state, or any mismatch or expired authority. Discard queued replies. With an established operator context and status permission, the recovery dashboard and MCP tool show the same stop instruction on a refused read. Apply it also to generic MCP protocol errors and empty 403 or 503 replies. Missing status permission, a closed or expired window and incomplete or mixed bindings can produce an empty reply. Keep this handler private. Any refused request closes the window, including a request to an unrelated path. A disconnect or deadline during cleanup can replace an earlier refusal with a 503. Forward only GET on `/p/environment` and POST on `/p/project` or `/p/mcp` to this private handler. Answer GET and DELETE on `/p/mcp` with 405 at the host before forwarding. Filter incidental browser requests such as `/favicon.ico` at the host. Show the stop instruction independently if a dashboard refresh returns an empty 503 after expiry. Only the exact MCP initialization acknowledgement can receive 202 without closing the window. Surface the held CLI’s `HeldReadError.guidance` directly. Its `notificationFailed` flag remains set even when a second stop notification succeeds. Never apply the ordinary CLI’s retry instructions to this error. Do not retry a release action to recover a missing read.
 

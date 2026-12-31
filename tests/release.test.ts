@@ -67,10 +67,18 @@ test("serving stops on a malformed release pointer or missing files", async () =
   expect((await send(live.promote)).status).toBe(200);
   const pointer = values.get("release");
   if (typeof pointer !== "string") throw new Error("Missing release pointer");
-  for (const malformed of ["{}", "\uFEFF" + pointer, pointer + "}"]) {
+  const next = await verified("next", 1);
+  const wrapped = `{"_tag":"PilotWriterFence","version":"r2-v1","pointer":${pointer}}`;
+  for (const malformed of ["{}", "\uFEFF" + pointer, pointer + "}", wrapped]) {
     values.set("release", malformed);
     expect((await call("/")).status).toBe(503);
-    expect((await send({ action: "status" })).status).toBe(503);
+    for (const command of [
+      { action: "status" },
+      { action: "rollback", generation: 1 },
+      next.promote,
+    ])
+      expect((await send(command)).status).toBe(503);
+    expect(values.get("release")).toBe(malformed);
   }
   values.set("release", pointer);
   expect((await call("/")).status).toBe(200);

@@ -40,9 +40,9 @@ import { Generation, isRollback } from "./environment.ts";
 import { Authority, JournalEntry, journalKey, started } from "./journal.ts";
 import { active, Delegation, grant, Rules } from "./permissions.ts";
 import { verifyCandidate } from "./proof.ts";
-import { settledRelease } from "./timeline.ts";
+import { settledRelease, switchJournal } from "./timeline.ts";
 import { confirmed } from "./worker.ts";
-import { checkWriter, switchJournal, type TrustedBindings } from "./writer.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const conflict = () => deny(409);

@@ -20,11 +20,7 @@ import {
   Order,
   GatewayDecision,
 } from "./hold-contract.ts";
-import {
-  freshApplicationWriter,
-  gatewayReservation,
-  replayHeldApplication,
-} from "./hold-gateway.ts";
+import { gatewayReservation, replayHeldApplication } from "./hold-gateway.ts";
 import {
   applicationCheckpoint,
   canonicalControl,
@@ -36,7 +32,7 @@ import {
   verifyIncident,
 } from "./hold-reconcile.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { started } from "./journal.ts";
+import { started, startedEmpty } from "./journal.ts";
 import { grant, Expiry, type Rules } from "./permissions.ts";
 import { orderedPolicies } from "./policy-order.ts";
 import { TrustedHost as Host } from "./trusted-fixture.ts";
@@ -333,7 +329,7 @@ const handleRecovery = Effect.fnUntraced(function* (
       if (
         Option.isNone(previous) ||
         !incident ||
-        !freshApplicationWriter(kv) ||
+        !startedEmpty(kv) ||
         target.generation === 0
       )
         return deny(409);
@@ -363,7 +359,7 @@ const handleRecovery = Effect.fnUntraced(function* (
         !orderedPolicies(
           {
             prefix: [],
-            windows: times.windows,
+            windows: times,
             suffix: [
               policyUse(held.authority, held.recordedAt, held.recordedAt, [
                 { action: "GatewayRecovery", principal: operator, target },

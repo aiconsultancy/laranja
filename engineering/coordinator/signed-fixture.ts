@@ -162,6 +162,28 @@ export const access = Effect.fnUntraced(function* (
     yield* accepted(agent, "Request", "reserved");
     yield* accepted(reviewer, "Approve", "approved");
   });
+  const observe = Effect.fnUntraced(function* (live: typeof Target.Type) {
+    yield* put(scope + "/observation", {
+      target: live,
+      healthy: true,
+      observer,
+      observedAt: yield* Clock.currentTimeMillis,
+    });
+    const response = yield* post(observer, { action: "Observe", target: live });
+    expect(response.status).toBe(200);
+    expect(yield* Effect.promise<unknown>(() => response.json())).toMatchObject(
+      { result: "verified", generation: live.generation },
+    );
+  });
+  // Independent recovery reads the evidence and bundle retained in STORE.
+  const archive = Effect.gen(function* () {
+    const store = yield* host.bucket;
+    const bundle = yield* Schema.encodeEffect(
+      Schema.fromJsonString(Schema.Unknown),
+    )({ html: Buffer.from(candidate.html).toString("base64"), css: null });
+    yield* Effect.promise(() => store.put("verified/" + proof.id, bytes));
+    yield* Effect.promise(() => store.put("assets/" + proof.release, bundle));
+  });
   const untouched = Effect.gen(function* () {
     const bucket = yield* host.bucket;
     expect((yield* Effect.promise(() => bucket.list())).objects).toHaveLength(
@@ -194,6 +216,8 @@ export const access = Effect.fnUntraced(function* (
     status,
     approve,
     accepted,
+    observe,
+    archive,
     untouched,
   };
 });

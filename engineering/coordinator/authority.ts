@@ -6,7 +6,7 @@ import type {
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { changeAuthority } from "../../src/hosts/access.ts";
-import { Principal, type State as Pilot } from "../../src/release/index.ts";
+import { Principal, type State as Pointer } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
   alreadyLive,
@@ -458,7 +458,7 @@ function promotionWindow(
   kv: Reader,
   base: typeof Target.Type,
   phase: Exclude<Phase, { _tag: "recovering" }>,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
   executor?: typeof Principal.Type,
 ) {
   const request = participant(kv, base, "Request");
@@ -547,7 +547,7 @@ function rollbackWindow(
   phase: Extract<Phase, { _tag: "executing" | "recovering" | "settled" }>,
   entry: NonNullable<ReturnType<typeof executionEntry>>,
   through: number,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ): Admission | undefined {
   const { action, actor, generation } = entry.input;
   const recovery = rollbackRecovery(kv, target);
@@ -633,7 +633,7 @@ export function admissionWindow(
   target: typeof Target.Type,
   phase: Phase,
   through: number,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ): Admission | undefined {
   if (
     target.plan.kind !== "static" ||
@@ -705,7 +705,7 @@ function cancelledWindow(
   state: Extract<State, { _tag: "idle" }>,
   input: Change,
   authority: typeof Authority.Type,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ) {
   const { scope, operation, generation, plan, actor } = input;
   const target = { scope, operation, generation, plan };
@@ -735,7 +735,7 @@ function openWindow(
   kv: Reader,
   state: State,
   through: number,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ) {
   if (state._tag === "idle") return { steps: [] };
   if (!unobserved(kv, state)) return;
@@ -841,7 +841,7 @@ export type JournalWindow = {
 
 export function journalChronology(
   kv: Reader,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
   retained: State,
   applied: typeof Target.Type | null,
   appliedAt: number | undefined,
@@ -940,7 +940,7 @@ export function journalChronology(
       through,
       after: reconciled.steps,
     });
-    return { windows, restoreAfter };
+    return windows;
   }
   return { record, finish };
 }

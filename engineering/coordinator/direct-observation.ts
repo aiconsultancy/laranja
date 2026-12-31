@@ -215,7 +215,6 @@ export function directSnapshot(
     target,
     state.value,
     target,
-    [],
     (command, saved) => {
       if (saved.delegation || saved.policyVersion !== policyVersion)
         return false;

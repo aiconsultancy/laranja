@@ -89,7 +89,6 @@ export interface CoordinatorRuntime {
     window?: Admission,
   ) => Effect.Effect<Response, CoordinatorRuntimeError>;
   readonly restart: Effect.Effect<void, CoordinatorRuntimeError>;
-  readonly restartWithOrigin: Effect.Effect<void, CoordinatorRuntimeError>;
   readonly restartWithGateway: (
     worker: V4WorkerOptions,
   ) => Effect.Effect<
@@ -536,7 +535,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   jwks: string | undefined,
   profile: Profile | undefined,
   issuer: string,
-  relay?: V4WorkerOptions,
+  gateway?: V4WorkerOptions,
 ) {
   // One observer for all objects in the namespace, private to this boot.
   const calls: unknown[] = [];
@@ -550,16 +549,15 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     compatibilityFlags: ["nodejs_compat"],
     r2Buckets: origin ? ["STORE", "CONTROL", "PROVIDER"] : ["STORE", "CONTROL"],
     bindings: fault ? { HOLD_FAULT: fault } : {},
-    serviceBindings:
-      relay?.name === "gateway"
-        ? {
-            TRACE: (request) =>
-              request.json().then((entry) => {
-                calls.push(entry);
-                return new MiniflareResponse(null);
-              }),
-          }
-        : {},
+    serviceBindings: gateway
+      ? {
+          TRACE: (request) =>
+            request.json().then((entry) => {
+              calls.push(entry);
+              return new MiniflareResponse(null);
+            }),
+        }
+      : {},
     outboundService: (request) =>
       jwks !== undefined &&
       request.method === "GET" &&
@@ -584,7 +582,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
           ...convertV4MiniflareOptions({
             host: "127.0.0.1",
             cf: false,
-            workers: [unmatched, host, ...(relay ? [relay] : [])],
+            workers: [unmatched, host, ...(gateway ? [gateway] : [])],
           }),
           resourcePersistencePath: directory,
         }),
@@ -613,23 +611,18 @@ export function withRuntime<A, E, R>(
         ).pipe(Effect.orDie),
     );
     const script = yield* bundle(hostEntry(jwks !== undefined, profile));
-    const open = (relay?: V4WorkerOptions, originScript?: string) =>
-      boot(
-        originScript ?? script,
-        directory,
-        jwks,
-        originScript ? "origin" : profile,
-        issuer,
-        relay,
-      ).pipe(Effect.asSome);
+    const open = (gateway?: V4WorkerOptions) =>
+      boot(script, directory, jwks, profile, issuer, gateway).pipe(
+        Effect.asSome,
+      );
     const active = yield* ScopedRef.fromAcquire(open());
     const restartLock = yield* Semaphore.make(1);
-    const restart = (relay?: V4WorkerOptions, originScript?: string) =>
+    const restart = (gateway?: V4WorkerOptions) =>
       restartLock.withPermit(
         Effect.gen(function* () {
           // Release the first boot's SQLite handles before reopening its files.
           yield* ScopedRef.set(active, Effect.succeedNone);
-          yield* ScopedRef.set(active, open(relay, originScript));
+          yield* ScopedRef.set(active, open(gateway));
         }).pipe(Effect.uninterruptible),
       );
     const resources = Effect.gen(function* () {
@@ -652,10 +645,6 @@ export function withRuntime<A, E, R>(
     return yield* use({
       request,
       restart: restart(),
-      // Reopen the same SQLite and R2 files with the production host.
-      restartWithOrigin: bundle("./trusted.ts").pipe(
-        Effect.flatMap((source) => restart(undefined, source)),
-      ),
       restartWithGateway: Effect.fnUntraced(function* (worker) {
         if ((profile !== "hold" && !holdFault(profile)) || jwks === undefined)
           return yield* CoordinatorRuntimeError.make({

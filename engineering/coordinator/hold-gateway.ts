@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import {
@@ -13,7 +13,7 @@ import {
   observedSwitch,
   Update,
 } from "../../src/hosts/platform-receipts.ts";
-import { initialState, State } from "../../src/release/index.ts";
+import { initialState } from "../../src/release/index.ts";
 import {
   deny,
   observationWindowMs,
@@ -36,15 +36,6 @@ import {
   slots,
   type JournalReader,
 } from "./journal.ts";
-
-const original = Schema.decodeUnknownOption(State, {
-  onExcessProperty: "error",
-});
-export function freshApplicationWriter(kv: Pick<JournalReader, "get">) {
-  return Option.exists(original(kv.get("original")), (value) =>
-    Schema.toEquivalence(State)(value, initialState),
-  );
-}
 
 // Replay from zero. Only settled operations and the current applied
 // execution can own recovery receipts. Chronology checks their contents.
@@ -78,7 +69,6 @@ export function replayHeldApplication(
       target,
       state,
       target,
-      [],
       (input, authority, after) => {
         if (!chronology.record(input, authority, after)) return false;
         if (input.action._tag === "Observe") {

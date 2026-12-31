@@ -1,7 +1,7 @@
 import type { SyncKvStorage } from "@cloudflare/workers-types";
 import { DateTime, Option, Schema, type SchemaAST } from "effect";
 
-import { Principal, type State } from "../../src/release/index.ts";
+import { initialState, Principal, State } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
   Change,
@@ -48,6 +48,8 @@ const strict = {
 const decodeEntry = Schema.decodeUnknownOption(JournalEntry, strict);
 const counter = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const sameTarget = Schema.toEquivalence(Target);
+const samePointer = Schema.toEquivalence(State);
+const decodePointer = Schema.decodeUnknownOption(State, strict);
 
 export const RecoveryReceipt = Schema.Struct({
   target: Target,
@@ -241,6 +243,12 @@ export interface JournalReader extends ExecutionReader {
 }
 const sameState = Schema.toEquivalence(Environment.definition.state);
 
+// Every environment owns its whole history from an empty release.
+export const startedEmpty = (kv: Pick<JournalReader, "get">) =>
+  Option.exists(decodePointer(kv.get("original")), (original) =>
+    samePointer(original, initialState),
+  );
+
 // KV order is lexical (1, 10, 11, 2). Count real slots in fixed pages,
 // then fetch by numeric position. Never iterate up to a stored count.
 export function* slots(kv: JournalReader, prefix: string) {
@@ -287,7 +295,6 @@ export function inspectJournal(
   source: typeof Target.Type | null,
   retained: typeof Environment.definition.state.Type,
   applied: typeof Target.Type | null,
-  stages: Iterable<typeof State.Type>,
   chronological: (
     input: Change,
     authority: typeof Authority.Type,
@@ -302,7 +309,7 @@ export function inspectJournal(
     snapshot(environment, original),
     strict,
   );
-  const bind = proofBindings(original, stages, retained);
+  const bind = proofBindings(original, retained);
   if (!bind || Option.isNone(seed)) return;
   let state = seed.value;
   let served = source;

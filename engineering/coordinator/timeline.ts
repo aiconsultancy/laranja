@@ -1,35 +1,38 @@
 import { Option, Schema } from "effect";
 
-import { initialState, State } from "../../src/release/index.ts";
-import { journalChronology } from "./authority.ts";
+import { initialState } from "../../src/release/index.ts";
+import { journalChronology, policyUse } from "./authority.ts";
 import { Target } from "./delivery.ts";
-import { Environment, inFlight, type Scope } from "./environment.ts";
+import {
+  Environment,
+  type Generation,
+  inFlight,
+  type Scope,
+} from "./environment.ts";
 import {
   inspectJournal,
   linkedJournalEvidence,
   reconcileKey,
+  startedEmpty,
   type JournalReader,
+  type RollbackRecoveryReceipt,
 } from "./journal.ts";
+import { orderedPolicies, type PolicySnapshot } from "./policy-order.ts";
 
 const strict = { onExcessProperty: "error" } as const;
-const samePointer = Schema.toEquivalence(State);
-const decodePointer = Schema.decodeUnknownOption(State, strict);
 const decodeModel = Schema.decodeUnknownOption(
   Environment.definition.state,
   strict,
 );
 const decodeApplied = Schema.decodeUnknownOption(Schema.NullOr(Target), strict);
 
-// Every environment starts empty and owns its whole history.
 function readEnvironment(kv: JournalReader) {
   const state = Option.getOrUndefined(decodeModel(kv.get("state")));
   const applied = Option.getOrUndefined(decodeApplied(kv.get("applied")));
-  const original = Option.getOrUndefined(decodePointer(kv.get("original")));
   if (
     !state?.staticScope ||
     applied === undefined ||
-    !original ||
-    !samePointer(original, initialState) ||
+    !startedEmpty(kv) ||
     kv.get("dispatch") !== true
   )
     return;
@@ -58,7 +61,7 @@ export function settledRelease(kv: JournalReader) {
 
 // Replay from the empty start. Observe moves live into rollback, so both
 // slots must match before it can settle.
-export function releaseTimeline(
+function releaseTimeline(
   kv: JournalReader,
   scope: typeof Scope.Type,
   through: number,
@@ -88,20 +91,49 @@ export function releaseTimeline(
     through,
   );
   if (
-    !inspectJournal(
-      kv,
-      initialState,
-      null,
-      state,
-      applied,
-      [],
-      chronology.record,
-    )
+    !inspectJournal(kv, initialState, null, state, applied, chronology.record)
   )
     return;
-  const times = chronology.finish(
+  const windows = chronology.finish(
     acknowledged,
     kv.get("pending") !== undefined,
   );
-  return times && { ...times, applied, acknowledged };
+  return windows && { windows, applied, acknowledged };
+}
+
+export function switchJournal(
+  kv: JournalReader,
+  scope: typeof Scope.Type,
+  through: number,
+  policy: PolicySnapshot,
+) {
+  const result = releaseTimeline(kv, scope, through);
+  if (
+    result &&
+    orderedPolicies(
+      {
+        prefix: [],
+        windows: result.windows,
+        suffix: [policyUse(policy.authority, through)],
+      },
+      policy,
+    )
+  )
+    return result;
+  return undefined;
+}
+
+export function afterPredecessor(
+  kv: JournalReader,
+  scope: typeof Scope.Type,
+  generation: typeof Generation.Type,
+  through: number,
+  policy: PolicySnapshot,
+  claim?: typeof RollbackRecoveryReceipt.Type,
+) {
+  if (claim && claim.recordedAt > through) return false;
+  const prior = switchJournal(kv, scope, through, policy);
+  if (!prior || prior.acknowledged) return false;
+  if (!prior.applied) return generation === 0;
+  return prior.applied.generation === generation;
 }

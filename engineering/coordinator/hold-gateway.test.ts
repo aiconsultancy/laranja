@@ -21,12 +21,9 @@ import {
   type RecoveryQuery,
   Order,
 } from "./hold-contract.ts";
-import {
-  freshApplicationWriter,
-  GatewayEvidence,
-  gatewayReservation,
-} from "./hold-gateway.ts";
+import { GatewayEvidence, gatewayReservation } from "./hold-gateway.ts";
 import type { Reconciled } from "./hold-reconcile.ts";
+import { startedEmpty } from "./journal.ts";
 
 type GatewayOnly<T extends Brand.Brand<"GatewayGeneration">> = T;
 type IncidentOnly<T extends Brand.Brand<"IncidentEvidencePin">> = T;
@@ -47,15 +44,15 @@ export type GatewayContract = [
 
 test("the held application must have started empty", () => {
   const values = new Map<string, unknown>([["original", initialState]]);
-  expect(freshApplicationWriter(values)).toBe(true);
+  expect(startedEmpty(values)).toBe(true);
   values.set("original", {
     generation: 1,
     current: "c".repeat(64),
     previous: null,
   });
-  expect(freshApplicationWriter(values)).toBe(false);
+  expect(startedEmpty(values)).toBe(false);
   values.delete("original");
-  expect(freshApplicationWriter(values)).toBe(false);
+  expect(startedEmpty(values)).toBe(false);
 });
 
 test("only a witnessed installation and its exact first promotion can establish a gateway base", () =>

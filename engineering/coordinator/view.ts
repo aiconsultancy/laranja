@@ -52,14 +52,9 @@ import {
   verifyRetained,
 } from "./proof.ts";
 import { snapshot } from "./snapshot.ts";
+import { afterPredecessor, switchJournal } from "./timeline.ts";
 import { execution } from "./worker.ts";
-import {
-  afterPredecessor,
-  canSeed,
-  checkWriter,
-  switchJournal,
-  type TrustedBindings,
-} from "./writer.ts";
+import { canSeed, checkWriter, type TrustedBindings } from "./writer.ts";
 
 type Model = typeof Environment.definition.state.Type;
 type Delivery = typeof Target.Type;
@@ -295,7 +290,7 @@ function pending(state: Exclude<Model, { _tag: "idle" }>) {
 }
 const operationProbeLimit = 64;
 const writerUnavailable =
-  "Another release writer owns this environment. Remove its release record before publishing here.";
+  "Another release writer may own this environment. Check that STORE is readable and holds no gateway release. If it does, use a separate bucket and leave that release in place.";
 const desiredUnavailable =
   "Check the desired pointer and manifest before proceeding.";
 const occupiedLabels =

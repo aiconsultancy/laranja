@@ -6,7 +6,6 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
 import { hash } from "../../src/hosts/import-site.ts";
-import { initialState, State as Pointer } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
@@ -16,7 +15,12 @@ import {
 } from "./direct-reservation.ts";
 import { Change, Environment } from "./environment.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { commandKey, JournalEntry, journalKey } from "./journal.ts";
+import {
+  commandKey,
+  JournalEntry,
+  journalKey,
+  startedEmpty,
+} from "./journal.ts";
 import { decide } from "./worker.ts";
 import { checkWriter, type TrustedBindings } from "./writer.ts";
 
@@ -35,8 +39,6 @@ const sameRegistration = Schema.toEquivalence(DirectRegistration);
 const entry = Schema.decodeUnknownOption(JournalEntry, strict);
 const sameCommand = Schema.toEquivalence(Change);
 const sameTarget = Schema.toEquivalence(Target);
-const pointer = Schema.decodeUnknownOption(Pointer, strict);
-const samePointer = Schema.toEquivalence(Pointer);
 
 // The target already binds policyVersion. In this isolated service each
 // version identifies one registration for the lifetime of the journal.
@@ -175,10 +177,8 @@ export function installFolder(kv: SyncKvStorage, next: Folder, first: boolean) {
 }
 
 export function directOwner(kv: SyncKvStorage) {
-  const original = pointer(kv.get("original"));
   return (
-    Option.isSome(original) &&
-    samePointer(original.value, initialState) &&
+    startedEmpty(kv) &&
     kv.get(recoveryHoldKey) === undefined &&
     kv.get(directHold) === undefined
   );

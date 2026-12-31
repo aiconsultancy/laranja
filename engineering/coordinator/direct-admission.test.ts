@@ -360,7 +360,6 @@ test(
         "pending",
         "applied",
         "refresh:other",
-        "unknown:record",
       ]);
       expect((yield* send(owner, reserve)).status).toBe(200);
       yield* refuse(reviewer, approve, [

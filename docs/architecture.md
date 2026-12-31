@@ -115,8 +115,8 @@ LAR-2 groups v1. LAR-3 established the earlier model and local tests. It does no
 
 ## Migration and change control
 
-Laranja is greenfield. Replace a component by starting the new one clean and moving traffic to it once it is verified. Do not build importers, handover protocols or compatibility paths for the earlier gateway’s records. Keep the existing deployment and its storage unchanged until the replacement has served and been observed, so moving the route back recovers it. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions.
+Laranja is greenfield. Replace a component by starting the new one clean and moving traffic to it once it is verified. Do not build importers, handover protocols or compatibility paths for the earlier gateway’s records. Keep the existing deployment and its storage unchanged, and publish nothing new on it, until the replacement has served live traffic and proven its own rollback. Until then, moving the route back is the recovery path. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions.
 
 An existing coordinator environment keeps its journal across upgrades. Never rewind its generations.
 
-For any proposed deviation, identify the affected invariant, user impact, alternatives, migration, recovery and acceptance test. Obtain a maintainer decision for a change to an invariant and update this document, owning issue and checks together. Record temporary exceptions with an owner and removal condition. Do not infer a permanent decision from a prototype, passing CI or a successful rollout.
+For any proposed deviation, identify the affected invariant, user impact, alternatives, migration, recovery and acceptance test. Obtain a maintainer decision and update this document, owning issue and checks together. Record temporary exceptions with an owner and removal condition. Do not infer a permanent decision from a prototype, passing CI or a successful rollout.
