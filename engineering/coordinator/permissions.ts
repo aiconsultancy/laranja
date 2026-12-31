@@ -114,6 +114,19 @@ export function directRole(
   );
 }
 
+// Service recovery needs an explicit production project. Existing human
+// installations can predate project bindings.
+export function recoveryRole(
+  rules: typeof Rules.Type,
+  principal: typeof Principal.Type,
+  target: typeof Target.Type,
+) {
+  return principal.startsWith("user:")
+    ? matchesProject(rules.policy, target)
+    : rules.policy.changeScope !== undefined &&
+        directRole(rules, principal, target);
+}
+
 // The target uses the reservation's base generation. The host resolves the
 // caller and rechecks the grants for previously journalled participants.
 export function grant(
@@ -164,12 +177,9 @@ export function grant(
     (action === "Deliver" && isRollback(target.plan))
   ) {
     if (isRunner || isObserver || !grants.some(admin)) return;
-    if (principal.startsWith("user:"))
-      return matchesProject(policy, target) ? result : undefined;
     // The separate gateway hold and consent contracts retain their own policy.
-    return action !== "GatewayRecovery" && directRole(rules, principal, target)
-      ? result
-      : undefined;
+    if (action === "GatewayRecovery" && !principal.startsWith("user:")) return;
+    return recoveryRole(rules, principal, target) ? result : undefined;
   }
   if (action === "Start" || action === "Deliver" || action === "Observe") {
     if (
@@ -227,7 +237,7 @@ export function grant(
 // historical verifier, not an approver under the rollback policy.
 type Actor = typeof Principal.Type;
 export type RequiredGrant = {
-  readonly direct?: boolean;
+  readonly direct?: "handover" | "recovery" | undefined;
   readonly principal: Actor;
   readonly target: typeof Target.Type;
 } & (
@@ -250,7 +260,10 @@ export function possibleGrant(
   through: number,
 ) {
   const { principal, target, action } = required;
-  if (required.direct && !directRole(rules, principal, target)) return false;
+  if (required.direct === "handover" && !directRole(rules, principal, target))
+    return false;
+  if (required.direct === "recovery" && !recoveryRole(rules, principal, target))
+    return false;
   let at = from;
   if (action === "Rollback" && required.replacing) {
     const { actor, reserved } = required.replacing;

@@ -141,6 +141,39 @@ test.each(["promotion", "rollback"] as const)(
         policyVersion: changed.policyVersion,
         rules: valid,
       };
+      // Historical authority can differ from today's observer assignment.
+      for (const actor of ["service:replacement.access", rules.observer]) {
+        const previous = {
+          ...valid,
+          observer: "service:earlier.access",
+          policy: {
+            ...valid.policy,
+            members: valid.policy.members.map((row) =>
+              row.principal === backup ? { ...row, principal: actor } : row,
+            ),
+          },
+          expiries: valid.expiries.map((row) => {
+            if (row.principal === rules.observer)
+              return { ...row, principal: "service:earlier.access" };
+            return row.principal === backup
+              ? { ...row, principal: actor }
+              : row;
+          }),
+          rollbackRecovery: { ...rollbackRecovery, successor: actor },
+        };
+        const sample = historical({ ...fact, rules: previous });
+        const receipt = yield* Schema.decodeEffect(Escalation)({
+          ...sample,
+          dispatch: { ...sample.dispatch, actor },
+        });
+        put({ ...accepted, operator: actor });
+        if (actor === rules.observer) yield* refuse(() => receipt);
+        else
+          expect(yield* poll(() => receipt, store, undefined, receipt)).toEqual(
+            first,
+          );
+      }
+      put(accepted);
       const { rollbackRecovery: _omitted, ...missing } = valid;
       const refreshed = { ...fact, policyVersion: "refreshed" };
       for (const invalid of [

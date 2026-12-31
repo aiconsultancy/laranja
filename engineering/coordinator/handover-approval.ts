@@ -152,17 +152,22 @@ function approvalUse(
   const grants: RequiredGrant[] = [
     {
       action: "Request",
-      direct: true,
+      direct: "handover",
       principal: approval.requester,
       target,
       delegation: undefined,
     },
-    { action: "Approve", direct: true, principal: approval.approver, target },
+    {
+      action: "Approve",
+      direct: "handover",
+      principal: approval.approver,
+      target,
+    },
   ];
   if (executed)
     grants.push({
       action: "Cancel",
-      direct: true,
+      direct: "handover",
       principal: operator,
       target,
     });

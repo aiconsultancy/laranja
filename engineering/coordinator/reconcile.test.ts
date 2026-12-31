@@ -164,6 +164,10 @@ test.each([human, "service:recovery.access"])(
                   ...expired,
                   policy: {
                     ...expired.policy,
+                    changeScope: {
+                      organizationId: "example",
+                      projectId: "app",
+                    },
                     members: [
                       ...expired.policy.members,
                       { principal: admin, team: "ops" },

@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
-import { activate, drill, pause, publish } from "./approval-site-fixture.ts";
+import {
+  activate,
+  drill,
+  pause,
+  publish,
+  restore,
+} from "./approval-site-fixture.ts";
 import { Target } from "./delivery.ts";
 import { HistoryRow } from "./journal.ts";
 import { agent, observer, runner, scope } from "./signed-fixture.ts";
@@ -21,6 +27,7 @@ test.each([false, true])(
           ...staffed,
           policy: {
             ...staffed.policy,
+            changeScope: { organizationId: "example", projectId: "app" },
             verifiers: [approver],
             members: [
               { principal: agent, team: "ops" },
@@ -39,22 +46,29 @@ test.each([false, true])(
           yield* applyOrigin(yield* host.origin, null, applied, Effect.void),
         ).toBe("applied");
         yield* configure(rules);
+        const handover = Effect.fnUntraced(function* (
+          operator: string,
+          instruction: object,
+          target: typeof Target.Type,
+        ) {
+          const step = {
+            operator,
+            approval: { requester: operator, approver },
+            instruction,
+            target,
+          };
+          const pin = yield* Schema.encodeEffect(
+            Schema.fromJsonString(Schema.Unknown),
+          )(step).pipe(Effect.flatMap(site.stageText));
+          expect((yield* site.approve(pin, approver)).status).toBe(200);
+          expect((yield* site.submit(operator, pin)).status).toBe(200);
+        });
         for (const instruction of [
           { ...site.importOrder, original: state, expected: state },
           pause,
           activate,
-        ]) {
-          const pin = yield* Schema.encodeEffect(
-            Schema.fromJsonString(Schema.Unknown),
-          )({
-            operator: agent,
-            approval: { requester: agent, approver },
-            instruction,
-            target: applied,
-          }).pipe(Effect.flatMap(site.stageText));
-          expect((yield* site.approve(pin, approver)).status).toBe(200);
-          expect((yield* site.submit(agent, pin)).status).toBe(200);
-        }
+        ])
+          yield* handover(agent, instruction, applied);
         const plan = site.earlier.plan;
         if (!plan.evidence)
           return yield* Effect.die("Missing retained evidence");
@@ -78,6 +92,19 @@ test.each([false, true])(
           );
         for (const who of [approver, observer, runner])
           expect((yield* send(who, "Rollback")).status).toBe(403);
+        const { changeScope, ...unbound } = rules.policy;
+        const invalid = [
+          unbound,
+          {
+            ...unbound,
+            changeScope: { ...changeScope, projectId: "elsewhere" },
+          },
+        ];
+        for (const policy of invalid) {
+          yield* configure({ ...rules, policy });
+          expect((yield* send(agent, "Rollback")).status).toBe(403);
+        }
+        yield* configure(rules);
         const accepted = yield* send(agent, "Rollback");
         expect(accepted.status).toBe(200);
         expect(yield* Effect.promise(() => accepted.json())).toMatchObject({
@@ -127,6 +154,16 @@ test.each([false, true])(
           expect((yield* send(agent, "Deliver")).status).toBe(200);
         }
         expect(yield* readOrigin(yield* host.origin, scope)).toEqual(restored);
+        const current = replace ? { ...rules, revoked: [agent] } : rules;
+        for (const policy of invalid) {
+          yield* configure({ ...current, policy });
+          for (const action of ["History", "Rebuild", "Reconcile"])
+            expect(
+              (yield* candidate.recovery(successor, action, restored, "3"))
+                .status,
+            ).toBe(403);
+        }
+        yield* configure(current);
         if (!replace)
           expect(
             (yield* candidate.recovery(successor, "Reconcile", restored, "3"))
@@ -142,7 +179,7 @@ test.each([false, true])(
           return (yield* send(who, "Observe")).status;
         });
         yield* configure({
-          ...rules,
+          ...current,
           observer: successor,
           policy: {
             ...rules.policy,
@@ -152,7 +189,7 @@ test.each([false, true])(
           },
         });
         expect(yield* observe(successor)).toBe(409);
-        yield* configure(rules);
+        yield* configure(current);
         expect(yield* observe(observer)).toBe(200);
         yield* host.restartWithOrigin;
         const observedAt = yield* Clock.currentTimeMillis;
@@ -192,6 +229,7 @@ test.each([false, true])(
             result: "verified",
           });
         }
+        yield* handover(replace ? successor : agent, restore, restored);
       }),
     ),
   30000,

@@ -1215,16 +1215,16 @@ Use the read-only Import check after an uncertain Import. For subsequent steps, 
 ## Independent static rollback
 
 People and services use the same signed commands under their own identities.
-Check direct production Admin grants before upgrading. Existing service admins
+Check direct production Admin grants before upgrading. Project-bound service admins
 gain rollback, reconciliation and history access. An operation delegation
 precludes direct recovery by that agent even if the generation changes.
 The runner and observer cannot act as admins. Keep the observer separate
 from the initiating, replacement and reconciling operators across rotations.
 After a service acts, retain a coordinator that understands its receipts.
 Earlier hosts reject this history and block subsequent releases and Restore.
-Verify that the project in changeScope matches the production scope before
-upgrading. Existing human reconciliation receipts retain their original
-permission check. Run
+Service recovery requires an explicit `changeScope`. Verify that the project
+matches the production scope before upgrading. Existing human reconciliation
+receipts retain their original permission check. Run
 `bun test service-recovery.test.ts` for both paths through the production origin.
 
 Run `bun test rollback.test.ts` here. This local rehearsal calls the private [signed host](host.ts) directly. It needs a valid Access assertion, the coordinator, the archive, the provider and an independent observer. It works without the dashboard, the active preview, the Change journal or the original publisher.

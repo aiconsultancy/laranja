@@ -288,6 +288,8 @@ function appliedExecution(kv: JournalReader, snapshot: Escalation) {
     Option.isNone(applied) ||
     !sameTarget(applied.value, target) ||
     !inFlight(state.value) ||
+    // dispatchChecks binds this actor to the original or replacement executor.
+    snapshot.dispatch.actor === observer ||
     state.value.executor === observer ||
     state.value.verifier === observer ||
     (state.value._tag === "executing" &&

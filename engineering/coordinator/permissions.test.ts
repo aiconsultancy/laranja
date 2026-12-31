@@ -361,7 +361,7 @@ test("an operation nomination precludes direct handover and rollback across gene
       action,
       target: next.value,
       principal: agent,
-      direct: true,
+      direct: action === "Rollback" ? undefined : "handover",
     } satisfies GrantFact["required"];
     const direct = { ...interval, required };
     expect(compatibleGrants([direct])).toBe(true);
@@ -415,7 +415,19 @@ test("a service application grant does not confer separate gateway authority", (
     },
     delegations: [],
   };
-  expect(decide(agent, "Rollback", rules)).toEqual({ principal: agent });
-  expect(decide(agent, "GatewayRecovery", rules)).toBeUndefined();
+  expect(decide(agent, "Rollback", rules)).toBeUndefined();
+  const production = { ...target, scope: "example/demo/production" };
+  const scoped = {
+    ...rules,
+    scope: production.scope,
+    policy: {
+      ...rules.policy,
+      changeScope: { organizationId: "example", projectId: "demo" },
+    },
+  };
+  expect(decide(agent, "Rollback", scoped, production)).toEqual({
+    principal: agent,
+  });
+  expect(decide(agent, "GatewayRecovery", scoped, production)).toBeUndefined();
   expect(decide(owner, "GatewayRecovery", rules)).toEqual({ principal: owner });
 });

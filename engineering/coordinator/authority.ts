@@ -803,7 +803,9 @@ export function reconciliation(
           // Cancel grant. Service receipts always required a direct role.
           {
             action: "Cancel",
-            direct: saved.operator.startsWith("service:"),
+            direct: saved.operator.startsWith("service:")
+              ? "recovery"
+              : undefined,
             principal: saved.operator,
             target,
           },
