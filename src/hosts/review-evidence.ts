@@ -35,7 +35,8 @@ type Verified = typeof critical.Type;
 type Host = {
   // Re-authenticate the complete independent dispatch log, evidence bytes
   // and scope under a single exclusive operator fence. Name an approver only
-  // after checking their current approval rights. Otherwise return null.
+  // after checking their current approval rights and their independence from
+  // the authors. Otherwise return null.
   readonly current: () => typeof critical.Encoded | null;
 };
 const decode = Schema.decodeUnknownOption(critical, strict);
